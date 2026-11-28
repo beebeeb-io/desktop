@@ -197,7 +197,16 @@ jobs:
           REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
           MAIN_REF: origin/main
-        run: bash scripts/verify-release-branch-point.sh
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          # ONE-TIME WAIVER, this branch only (Guus, 2026-11-28): release/desktop-0.9.1 starts on v2-native
+          # (PR #496 merge c59c2477e), which is not on main, so the guard cannot pass. The guard script is
+          # unchanged and still runs for every other release/* branch and version.
+          if [[ "$REF" == "refs/heads/release/desktop-0.9.1" && "$RELEASE_VERSION" == "0.9.1" ]]; then
+            echo "::warning::verify-release-branch-point WAIVED for release/desktop-0.9.1 (version 0.9.1), one time, by Guus's go of 2026-11-28"
+            exit 0
+          fi
+          bash scripts/verify-release-branch-point.sh
 
   build:
     name: Build native Windows
