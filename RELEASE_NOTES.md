@@ -22,12 +22,12 @@
 
 ### Verification
 
-- Test suite, CI run 46117032610 on pull request #489 (head 1586980), all jobs green:
+- Test suite, CI run 46146582743 on the merge of pull request #496 (c59c2477e), all jobs green:
   - Engine crate, Linux: test result: ok. 3375 passed; 0 failed; 8 ignored (3375 pass / 0 fail).
   - Engine crate, Windows: test result: ok. 3272 passed; 0 failed; 12 ignored (3272 pass / 0 fail).
   - Engine crate, macOS: test result: ok. 3397 passed; 0 failed; 7 ignored (3397 pass / 0 fail).
-  - Native app, Linux: test result: ok. 3663 passed; 0 failed; 7 ignored (3663 pass / 0 fail).
-  - Native app, macOS: test result: ok. 3850 passed; 0 failed; 7 ignored (3850 pass / 0 fail).
+  - Native app, Linux: test result: ok. 3670 passed; 0 failed; 8 ignored (3670 pass / 0 fail).
+  - Native app, macOS: test result: ok. 3857 passed; 0 failed; 8 ignored (3857 pass / 0 fail).
   - Updater crate: 88 passed (Windows-only tests: 89 passed); 0 failed.
   - Media helper: 58 passed; Office renderer: 28 passed; 0 failed.
 - Real hardware smoke test: the macOS build was run by the team on a Mac (0.9.0-mac.21); the 0.9.1 build itself has not been run on a clean machine yet.
