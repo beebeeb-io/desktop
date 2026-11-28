@@ -39,7 +39,7 @@ This release is published to the alpha channel first. Windows installs following
 
 macOS: not in this release; it follows in a later version.
 
-The macOS `.dmg` and update archive are attached to this release page once they are notarised; install the Mac build from there. For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
+The macOS `.dmg` is attached to this release page once it is notarised. For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
 <!-- changelog
 title: Desktop 0.9.1: the native app, now for Mac as well
