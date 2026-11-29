@@ -1,41 +1,37 @@
-# Beebeeb Desktop 0.9.0 - Windows: the new native app
+# Beebeeb Desktop 0.9.1 - the native app, now for Mac as well
 
-0.9.0 is a new Beebeeb for Windows, rebuilt from the ground up as a native app. It starts faster, uses less memory and no longer needs a web view. This release is for Windows and Linux; macOS follows in a later version.
+0.9.1 is the first alpha of the native Beebeeb Drive app on macOS, and it carries the fixes made to the native Windows app since 0.9.0. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **Linux:** the Linux app cannot sign in yet, because it has no support for a system password store.
 - **Office files:** you can open and view Word, Excel and PowerPoint files. Editing them follows in a later version.
+- **macOS:** the device checks of the Finder integration (sign-out with saves still waiting, the menu-bar popover, the main window follow-ups) were waived for this alpha and have not been run on a signed build.
 
 ### What's New
 
-- **A new native app.** Files, Photos, Shared, Trash and Search are built into one fast window.
-- **Photos, PDFs, Office files, video and audio open inside Beebeeb.** Video and audio play in the app.
-- **Sharing.** Create a link, set when it expires, add a password, or ask others to send you files.
-- **Backups.** Back up your Documents, Desktop and Pictures folders.
-- **Settings.** Choose your theme, storage location, notifications and speed limit, and lock Beebeeb again after a set time.
-- **Sign-in.** Sign in with a password, a passkey or Windows Hello. If you quit while Windows Hello is asking, the prompt closes.
+- **Beebeeb for Mac (native, alpha).** The same native app as on Windows, with a Finder integration through File Provider. It is signed with a Developer ID and notarised by Apple.
+- **Folder digests.** Backups find changed folders from a digest of each folder, and check for drift from the top down, instead of listing everything again.
+- **Photos and video.** RAW photo types are recognised, and the tray shows a photo and video tile.
 
 ### Bug Fixes / Hardening
 
-- **Sign-out:** signing out clears what the app kept for your account on this PC.
-- **Window size:** the window stays inside your screen the first time you open it.
-- **Shared view:** the footer shows your own account and storage use.
-- **First load:** your file list appears faster when you open the app.
-- **Video:** video streams and plays in the app without a full download first.
-- **Video:** video plays in the app while it downloads, with a buffering indicator.
-- **Backup:** backup no longer lists your whole tree every 10 minutes.
-- **First load:** the app downloads your file list once at start.
-- **Loading:** a loading state shows while your files load, instead of "Nothing here yet".
-- **Paused sync:** when sync is paused, the app shows Resume.
-- **Sign-in:** a sign-in problem found on real accounts is fixed.
-- **Dates:** file dates show correctly.
-- **System files:** system files are hidden from your lists.
-- **Search, Trash and folders:** fixes to search, to Trash and to folders.
+- **Real-account fixes:** fixes found by signing in with real accounts, including a request flood and first-load behaviour.
+- **Video:** playback fixes.
+- **Settings, Trash, thumbnails and search:** retry and display fixes.
+- **Windows Hello:** a race in the Hello prompt is fixed.
 
 ### Verification
 
-- Real hardware smoke test: not run on this release yet.
-- Not verified: Linux on real hardware; macOS is not in this release.
+- Test suite, CI run 46146582743 on the merge of pull request #496 (c59c2477e), all jobs green:
+  - Engine crate, Linux: test result: ok. 3375 passed; 0 failed; 8 ignored (3375 pass / 0 fail).
+  - Engine crate, Windows: test result: ok. 3272 passed; 0 failed; 12 ignored (3272 pass / 0 fail).
+  - Engine crate, macOS: test result: ok. 3397 passed; 0 failed; 7 ignored (3397 pass / 0 fail).
+  - Native app, Linux: test result: ok. 3670 passed; 0 failed; 8 ignored (3670 pass / 0 fail).
+  - Native app, macOS: test result: ok. 3857 passed; 0 failed; 8 ignored (3857 pass / 0 fail).
+  - Updater crate: 88 passed (Windows-only tests: 89 passed); 0 failed.
+  - Media helper: 58 passed; Office renderer: 28 passed; 0 failed.
+- Real hardware smoke test: the macOS build was run by the team on a Mac (0.9.0-mac.21); the 0.9.1 build itself has not been run on a clean machine yet.
+- Not verified: Linux on real hardware; the Windows 0.9.1 installer on real hardware.
 
 ### Install / Update
 
@@ -43,25 +39,20 @@ This release is published to the alpha channel first. Windows installs following
 
 macOS: not in this release; it follows in a later version.
 
-For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
+The macOS `.dmg` is attached to this release page once it is notarised. For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
 <!-- changelog
-title: Desktop 0.9.0: the new native app for Windows
-date: 2026-11-21
+title: Desktop 0.9.1: the native app, now for Mac as well
+date: 2026-11-28
 tags: desktop
-release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.0
-summary: Beebeeb for Windows is now a native app that starts faster and opens your files inside Beebeeb.
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.1
+summary: The first alpha of the native Beebeeb app for Mac, plus fixes to the native Windows app.
 new:
-- A new native app with Files, Photos, Shared, Trash and Search in one window
-- Photos, PDFs, Word, Excel and PowerPoint files open inside Beebeeb, and video and audio play there
-- Create share links with an expiry date and a password
-- Back up your Documents, Desktop and Pictures folders
-- Sign in with a password, a passkey or Windows Hello
+- Beebeeb for Mac (alpha): the native app with Finder integration
+- Backups find changed folders faster
 improved:
-- The window stays inside your screen the first time you open it
+- RAW photos are recognised and the tray shows photo and video tiles
 fixed:
-- The Shared view now shows your own account and storage use
-- Signing out clears what the app kept for your account on this PC
-security:
-note: Windows only for now: macOS follows in a later version.
+- Fixes to sign-in, first load, video, Settings, Trash, thumbnails and search
+note: Alpha channel only.
 -->
