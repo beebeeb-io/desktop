@@ -227,25 +227,24 @@ mod tests {
 
         let began = Instant::now();
         let (mut asks_taken, mut redraws) = (0, 0);
-        let mut wakes = None;
-        // Until the engine is done and the gate has been quiet for three of its intervals.
+        // Until the engine is done AND the window has read its last count: the last ring's ask comes after the
+        // gate's interval, however late a loaded machine runs it, so the end is that condition, not a quiet spell.
         loop {
-            match asks.recv_timeout(AT_MOST_EVERY * 3) {
-                Ok(()) => {
-                    asks_taken += 1;
-                    if rt.update_if(engine_woke) {
-                        rt.frame(0.016);
-                        redraws += 1;
-                    }
+            if let Ok(()) = asks.recv_timeout(AT_MOST_EVERY) {
+                asks_taken += 1;
+                if rt.update_if(engine_woke) {
+                    rt.frame(0.016);
+                    redraws += 1;
                 }
-                Err(_) if engine.is_finished() => break,
-                Err(_) => {}
             }
-            if engine.is_finished() && wakes.is_none() {
-                // Kept alive past the burst: the last ring's ask still comes.
-                wakes = Some(());
+            if engine.is_finished() && listed(&rt) == Some(ROWS) {
+                break;
             }
-            assert!(began.elapsed() < Duration::from_secs(20), "the burst never ended");
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the burst never ended: the window last read {:?}",
+                listed(&rt)
+            );
         }
         let _wakes = engine.join().expect("the engine's thread");
         assert!(asks_taken >= 1, "the window was never asked");
