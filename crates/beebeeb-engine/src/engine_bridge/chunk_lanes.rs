@@ -60,7 +60,9 @@ pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
     for cause in error.chain() {
         if let Some(api) = cause.downcast_ref::<DesktopApiError>() {
             return match api {
-                DesktopApiError::Transport(e) => e.is_connect() || e.is_timeout() || e.is_request(),
+                // No answer (refused, reset, timed out, cut mid-body): the chunk PUT names its index, so sending it
+                // again is safe.
+                DesktopApiError::Transport(e) => transport_retryable(e),
                 DesktopApiError::HttpStatus { status, snippet } if status.as_u16() == 429 => {
                     // A policy refusal (a long wait or a ban) is the account's state, not a moment's.
                     let banned = serde_json::from_str::<serde_json::Value>(snippet)
@@ -73,13 +75,19 @@ pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
             };
         }
         if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
-            return match e.status() {
-                Some(status) => transient_status(status.as_u16()),
-                None => e.is_connect() || e.is_timeout() || e.is_request(),
-            };
+            return transport_retryable(e);
         }
     }
     false
+}
+
+/// A `reqwest` failure a lane sends again: a 429 or a 502/503/504 answer, or no answer at all. A request
+/// that could not be built is not.
+fn transport_retryable(e: &reqwest::Error) -> bool {
+    match e.status() {
+        Some(status) => matches!(status.as_u16(), 429 | 502..=504),
+        None => !e.is_builder(),
+    }
 }
 
 /// Send `chunk_count` chunks over up to `lanes` lanes.

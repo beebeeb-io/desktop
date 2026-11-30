@@ -19,8 +19,17 @@ fn client(base_url: String) -> ApiClient {
 async fn chunk_lanes_chunk_2_of_6_failing_twice_is_sent_again_and_the_session_completes_whole() {
     let server = ResumableUploadMock::start(ResumeMockMode::Plain);
     let api = client(server.base_url.clone());
-    // Nothing listens here: a send to it fails to connect, as a dropped link does.
-    let dead = client("http://127.0.0.1:1".into());
+    // A link that drops: this listener takes chunk 2's first two sends and closes each connection
+    // without an answer (a real transport error, at once on every OS).
+    let dropper = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = client(format!("http://{}", dropper.local_addr().unwrap()));
+    let dropping = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = dropper.accept().unwrap();
+            drop(stream);
+        }
+    });
+    let started = std::time::Instant::now();
     let frames = frames();
     let attempts_of_2 = AtomicU32::new(0);
     let mut sealed = Vec::new();
@@ -51,6 +60,12 @@ async fn chunk_lanes_chunk_2_of_6_failing_twice_is_sent_again_and_the_session_co
     )
     .await
     .expect("every chunk is held");
+    dropping.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the lane resends at once, not after a timeout: {:?}",
+        started.elapsed()
+    );
     api.complete_upload_session("session-1", None).await.expect("complete");
     let requests = server.finish();
 
