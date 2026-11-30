@@ -459,52 +459,69 @@ impl EngineBridge {
         let upload_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.upload_kbps_limit)
             .unwrap_or(0);
-        for chunk_index in 0..chunk_count {
-            let encrypted = writer
-                .next_chunk()?
-                .ok_or_else(|| anyhow::anyhow!("backup source ended early"))?;
-            if chunk_index == 0 {
-                let (name, mime) =
-                    upload_v2::completion_plain_name(&name_key, &op.name_encrypted, None, op.content_type.as_deref())?;
-                let sealed = upload_v2::seal_completion_name(
-                    &self.db,
-                    &session.server_file_id,
-                    &writer,
-                    &name_key,
-                    record,
-                    !op.replace,
-                    &name,
-                    mime.as_deref(),
-                )?;
-                // Stored BEFORE the first chunk is sent: a retry that finds every chunk acknowledged completes
-                // with it, without the writer.
-                self.db.set_backup_upload_completion_name(&op.op_id, &sealed)?;
-                completion_name = Some(sealed);
-            }
-            let read = encrypted.data.len().saturating_sub(28);
-            let chunk_start = std::time::Instant::now();
-            self.backup_api()
-                .upload_session_chunk(&session.upload_session_id, chunk_index as u32, &encrypted.data)
-                .await?;
-            self.db
-                .set_backup_upload_resume_acked(&op.op_id, chunk_index as i64 + 1)?;
-            progress.update(crate::transfer_progress::uploaded_bytes(
-                chunk_index + 1,
-                chunk_size,
-                total,
-            ));
-            self.wire.upload_bytes.fetch_add(read as u64, Ordering::Relaxed);
-            if upload_kbps_limit > 0 {
-                let budget_secs = read as f64 / (upload_kbps_limit as f64 * 1024.0);
-                let elapsed_secs = chunk_start.elapsed().as_secs_f64();
-                if budget_secs > elapsed_secs {
-                    let sleep_ms = ((budget_secs - elapsed_secs) * 1000.0) as u64;
-                    if sleep_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        let upload_session_id = session.upload_session_id.as_str();
+        let op_id = op.op_id.as_str();
+        let api = self.backup_api();
+        // Up to four chunks in flight (`chunk_lanes`); each acknowledgement is persisted, in order, before the next
+        // chunk is sealed.
+        super::chunk_lanes::send_in_lanes(
+            chunk_count,
+            super::chunk_lanes::lanes_for(upload_kbps_limit),
+            |chunk_index| {
+                let encrypted = writer
+                    .next_chunk()?
+                    .ok_or_else(|| anyhow::anyhow!("backup source ended early"))?;
+                if chunk_index == 0 {
+                    let (name, mime) = upload_v2::completion_plain_name(
+                        &name_key,
+                        &op.name_encrypted,
+                        None,
+                        op.content_type.as_deref(),
+                    )?;
+                    let sealed = upload_v2::seal_completion_name(
+                        &self.db,
+                        &session.server_file_id,
+                        &writer,
+                        &name_key,
+                        record,
+                        !op.replace,
+                        &name,
+                        mime.as_deref(),
+                    )?;
+                    // Stored BEFORE the first chunk is sent: a retry that finds every chunk acknowledged completes
+                    // with it, without the writer.
+                    self.db.set_backup_upload_completion_name(op_id, &sealed)?;
+                    completion_name = Some(sealed);
+                }
+                Ok(encrypted.data)
+            },
+            |chunk_index, frame| async move {
+                let chunk_start = std::time::Instant::now();
+                api.upload_session_chunk(upload_session_id, chunk_index as u32, &frame)
+                    .await?;
+                if upload_kbps_limit > 0 {
+                    let read = frame.len().saturating_sub(28);
+                    let budget_secs = read as f64 / (upload_kbps_limit as f64 * 1024.0);
+                    let elapsed_secs = chunk_start.elapsed().as_secs_f64();
+                    if budget_secs > elapsed_secs {
+                        let sleep_ms = ((budget_secs - elapsed_secs) * 1000.0) as u64;
+                        if sleep_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        }
                     }
                 }
-            }
-        }
+                Ok(())
+            },
+            |acked| {
+                self.db.set_backup_upload_resume_acked(op_id, acked.committed as i64)?;
+                progress.update(crate::transfer_progress::uploaded_bytes(acked.done, chunk_size, total));
+                self.wire
+                    .upload_bytes
+                    .fetch_add(acked.frame_len.saturating_sub(28) as u64, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .await?;
         writer.finish()?;
         let completion_name =
             completion_name.ok_or_else(|| anyhow::anyhow!("a backup upload sealed no chunk and so no name"))?;
