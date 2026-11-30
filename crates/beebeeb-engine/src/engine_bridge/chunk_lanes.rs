@@ -152,6 +152,8 @@ where
     Acked: FnMut(ChunkAcked) -> Result<(), EngineError>,
 {
     let mut lanes = lanes.max(1);
+    // Set by a lane whose chunk timed out; read before any new send. Declared before the lanes that borrow it.
+    let timed_out = AtomicBool::new(false);
     let mut in_flight = FuturesUnordered::new();
     let mut in_flight_bytes = 0usize;
     let mut peak = LanePeak::default();
@@ -160,8 +162,6 @@ where
     let mut committed = 0u64;
     // Timed-out chunks waiting for the one lane, by index, with the attempts they have had.
     let mut resend: BTreeMap<u64, (Bytes, u32)> = BTreeMap::new();
-    // Set by a lane whose chunk timed out; read before any new send.
-    let timed_out = AtomicBool::new(false);
     let send = &send;
     let timed_out_flag = &timed_out;
     let lane = move |index: u64, frame: Bytes, first_attempt: u32| async move {
