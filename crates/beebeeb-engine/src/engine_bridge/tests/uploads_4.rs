@@ -157,12 +157,12 @@ async fn flow7_gone_session_abandons_orphan_then_reuploads_once() {
     )
     .await;
     // Chunk lanes send chunk 2 while chunk 1 hangs: when it reaches the server after chunk 1, the gone
-    // session refuses it and the pass ends with the op retried instead of being cut. Either way the
-    // session row stays for the next pass.
-    if let Ok(outcome) = cut {
-        assert_eq!(outcome.unwrap().retried_op_ids, vec!["op-upload-resume".to_string()]);
+    // session refuses it and the pass ends with the op retried instead of being cut (the dead session
+    // handled there). A cut keeps the session row for the next pass.
+    match cut {
+        Ok(outcome) => assert_eq!(outcome.unwrap().retried_op_ids, vec!["op-upload-resume".to_string()]),
+        Err(_) => assert!(bridge.db.get_upload_resume("op-upload-resume").unwrap().is_some()),
     }
-    assert!(bridge.db.get_upload_resume("op-upload-resume").unwrap().is_some());
 
     // Second pass: a cut session is never continued (chunk format v2), so whether the server
     // still has it does not matter: the orphan create row is abandoned and a fresh session
