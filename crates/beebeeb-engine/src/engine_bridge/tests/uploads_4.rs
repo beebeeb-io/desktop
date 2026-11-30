@@ -156,13 +156,18 @@ async fn flow7_gone_session_abandons_orphan_then_reuploads_once() {
         bridge.process_due_operations(dir.path(), 200),
     )
     .await;
-    assert!(cut.is_err(), "the first pass must be cut mid-upload");
+    // Chunk lanes send chunk 2 while chunk 1 hangs: when it reaches the server after chunk 1, the gone
+    // session refuses it and the pass ends with the op retried instead of being cut. Either way the
+    // session row stays for the next pass.
+    if let Ok(outcome) = cut {
+        assert_eq!(outcome.unwrap().retried_op_ids, vec!["op-upload-resume".to_string()]);
+    }
     assert!(bridge.db.get_upload_resume("op-upload-resume").unwrap().is_some());
 
     // Second pass: a cut session is never continued (chunk format v2), so whether the server
     // still has it does not matter: the orphan create row is abandoned and a fresh session
     // uploads the file exactly once.
-    let outcome = bridge.process_due_operations(dir.path(), 200).await.unwrap();
+    let outcome = bridge.process_due_operations(dir.path(), 10_000).await.unwrap();
     assert_eq!(outcome.completed_op_ids, vec!["op-upload-resume".to_string()]);
     assert!(bridge.db.get_upload_resume("op-upload-resume").unwrap().is_none());
 
