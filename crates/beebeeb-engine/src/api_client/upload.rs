@@ -62,14 +62,29 @@ impl ApiClient {
         chunk_idx: u32,
         data: &[u8],
     ) -> anyhow::Result<UploadChunkResponse> {
+        self.upload_session_chunk_shared(upload_session_id, chunk_idx, bytes::Bytes::copy_from_slice(data))
+            .await
+    }
+
+    /// [`Self::upload_session_chunk`] with the frame as a shared buffer: every attempt (a 429 resend) sends
+    /// `data` itself as the body, so a chunk in flight costs its frame once. The request may take as long as
+    /// its body needs on a slow link (`direct::storage_timeout`), not the API's 30 s: lanes share the uplink.
+    pub async fn upload_session_chunk_shared(
+        &self,
+        upload_session_id: &str,
+        chunk_idx: u32,
+        data: bytes::Bytes,
+    ) -> anyhow::Result<UploadChunkResponse> {
         let url = self.upload_chunk_url(UploadSessionId::new(upload_session_id), chunk_idx);
+        let timeout = super::direct::storage_timeout(data.len() as u64);
         let resp = self
             .send_paced(&self.client, || {
                 self.client
                     .put(&url)
+                    .timeout(timeout)
                     .header(CAPABILITIES_HEADER_NAME, WRITE_CAPABILITIES)
                     .header("Content-Type", "application/octet-stream")
-                    .body(data.to_vec())
+                    .body(data.clone())
             })
             .await?;
         Ok(upload_response(resp).await?.json().await?)

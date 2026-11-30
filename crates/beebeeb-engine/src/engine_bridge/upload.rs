@@ -818,23 +818,17 @@ impl EngineBridge {
                 },
                 |chunk_index, frame| async move {
                     let chunk_start = std::time::Instant::now();
+                    let len = frame.len();
                     self.api
-                        .upload_session_chunk(upload_session_id, chunk_index as u32, &frame)
+                        .upload_session_chunk_shared(upload_session_id, chunk_index as u32, frame)
                         .await?;
-                    // E — token-bucket pacing (one lane when a limit is set): if the chunk transferred
-                    // faster than the budget allows, sleep the remainder.
-                    if upload_kbps_limit > 0 {
-                        let read = frame.len().saturating_sub(28);
-                        let budget_secs = read as f64 / (upload_kbps_limit as f64 * 1024.0);
-                        let elapsed_secs = chunk_start.elapsed().as_secs_f64();
-                        if budget_secs > elapsed_secs {
-                            let sleep_ms = ((budget_secs - elapsed_secs) * 1000.0) as u64;
-                            if sleep_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                            }
-                        }
-                    }
-                    Ok(())
+                    // E — token-bucket pacing (one lane when a limit is set): the lanes sleep the remainder
+                    // after the ack is persisted.
+                    Ok(super::chunk_lanes::pacing_wait(
+                        len,
+                        upload_kbps_limit,
+                        chunk_start.elapsed(),
+                    ))
                 },
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
