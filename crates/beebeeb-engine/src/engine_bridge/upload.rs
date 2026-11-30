@@ -839,7 +839,7 @@ impl EngineBridge {
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
                     progress.update(crate::transfer_progress::uploaded_bytes(
-                        acked.done,
+                        acked.committed,
                         chunk_size as u64,
                         payload_total,
                     ));

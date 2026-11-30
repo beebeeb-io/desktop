@@ -514,7 +514,11 @@ impl EngineBridge {
             },
             |acked| {
                 self.db.set_backup_upload_resume_acked(op_id, acked.committed as i64)?;
-                progress.update(crate::transfer_progress::uploaded_bytes(acked.done, chunk_size, total));
+                progress.update(crate::transfer_progress::uploaded_bytes(
+                    acked.committed,
+                    chunk_size,
+                    total,
+                ));
                 self.wire
                     .upload_bytes
                     .fetch_add(acked.frame_len.saturating_sub(28) as u64, Ordering::Relaxed);
