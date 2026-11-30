@@ -320,7 +320,11 @@ fn throttled_chunk_server(requests: usize, per_request: Duration) -> (String, th
                 })
             })
             .collect();
-        readers.into_iter().filter(|r| matches!(r.join(), Ok(true))).count()
+        readers
+            .into_iter()
+            .map(|r| r.join())
+            .filter(|r| matches!(r, Ok(true)))
+            .count()
     });
     (base_url, handle)
 }
