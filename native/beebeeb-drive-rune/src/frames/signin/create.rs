@@ -17,15 +17,13 @@ use std::time::Duration;
 use rune::{SecretCopy, TextEdit, Tx};
 
 use super::create_source::{
-    CONFIRM_WORDS, CodeProblem, CodeSent, CreateProblem, PasswordProblem, PasswordVerdict, SendProblem, SignUpEvent,
+    CodeProblem, CodeSent, CreateProblem, PasswordProblem, PasswordVerdict, SendProblem, SignUpEvent,
 };
 use super::source::NextAfterSignIn;
-use super::{EMAIL_KEY, FIRST_BUTTON_KEY, Intent, PASSWORD_KEY, Screen, TITLE_KEY, Ui};
+use super::{Intent, Screen, Ui, EMAIL_KEY, FIRST_BUTTON_KEY, PASSWORD_KEY, TITLE_KEY};
 
 /// The email code's field.
 pub const CODE_KEY: &str = "signup-code";
-/// The three fields of the words typed back.
-pub const WORD_KEYS: [&str; CONFIRM_WORDS] = ["signup-word-a", "signup-word-b", "signup-word-c"];
 pub const DEVICE_KEY: &str = "signup-device-name";
 
 /// "Up to 40 characters" (DW-A42).
@@ -33,7 +31,8 @@ pub const DEVICE_NAME_MAX: usize = 40;
 /// "The clipboard is cleared after 60 seconds" (DW-A39).
 pub const PHRASE_COPY_SECONDS: u64 = 60;
 
-/// The six steps (the progress line counts them), and the two screens after the last.
+/// The six steps (the progress line counts them), and the two screens after the last. The two frames that had the person
+/// type three words back (A40, A41) are retired: the phrase step goes straight to the device's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// DW-A31.
@@ -46,8 +45,6 @@ pub enum Step {
     Password,
     /// DW-A39. The one screen that shows the recovery phrase.
     Phrase,
-    /// DW-A40, DW-A41.
-    Confirm,
     /// DW-A42.
     Device,
     /// DW-A43.
@@ -60,7 +57,7 @@ impl Step {
     /// The password is typed, or the phrase is shown or typed back, on this step.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn shows_secret(self) -> bool {
-        matches!(self, Step::Password | Step::Phrase | Step::Confirm)
+        matches!(self, Step::Password | Step::Phrase)
     }
 }
 
@@ -70,7 +67,6 @@ pub enum Pictured {
     Email,
     Code,
     Password,
-    Word(usize),
     Device,
 }
 
@@ -85,8 +81,6 @@ pub enum EmailProblem {
 pub struct Create {
     /// The digits from the email: a secure field, shown as typed.
     pub code: TextEdit,
-    /// The three words typed back: secure fields, shown as typed.
-    pub words: [TextEdit; CONFIRM_WORDS],
     pub device: TextEdit,
     /// Sign-up was opened from the sign-in screen, not from the first screen: Back returns there.
     from_sign_in: bool,
@@ -109,11 +103,10 @@ pub struct Create {
     saved: bool,
     /// The phrase on the clipboard, while this window put it there.
     pub(super) phrase_copy: Option<SecretCopy>,
-    positions: [usize; CONFIRM_WORDS],
-    /// The word field that was typed in last: the suggestions are for it.
-    active_word: usize,
-    confirming: bool,
-    mismatch: bool,
+    /// "Continue" was pressed on the phrase step: the engine is recording that the phrase was saved.
+    recording: bool,
+    /// The engine would not record the phrase as saved (nothing was shown): the step says so.
+    not_recorded: bool,
     creating: bool,
     create_problem: Option<CreateProblem>,
     pub(super) pictured: Option<Pictured>,
@@ -124,7 +117,6 @@ impl Create {
     pub fn new() -> Self {
         Create {
             code: TextEdit::new("").secure().revealed(true),
-            words: std::array::from_fn(|_| TextEdit::new("").secure().revealed(true)),
             device: TextEdit::new(""),
             from_sign_in: false,
             sending: false,
@@ -143,12 +135,10 @@ impl Create {
             password_problem: None,
             saved: false,
             phrase_copy: None,
-            positions: [0, 1, 2],
-            active_word: 0,
-            confirming: false,
-            mismatch: false,
+            recording: false,
             creating: false,
             create_problem: None,
+            not_recorded: false,
             pictured: None,
         }
     }
@@ -157,21 +147,16 @@ impl Create {
     /// in [`Create::new`]: they are emptied (and so wiped), never replaced.
     fn reset(&mut self) {
         self.code.clear();
-        for word in &mut self.words {
-            word.clear();
-        }
         self.device.clear();
         if let Some(copy) = self.phrase_copy.take() {
             copy.clear_now();
         }
-        let (code, words, device) = (
+        let (code, device) = (
             std::mem::replace(&mut self.code, TextEdit::new("")),
-            std::mem::replace(&mut self.words, std::array::from_fn(|_| TextEdit::new(""))),
             std::mem::replace(&mut self.device, TextEdit::new("")),
         );
         *self = Create {
             code,
-            words,
             device,
             ..Create::new()
         };
@@ -280,15 +265,14 @@ impl Ui {
                 self.to(Step::Terms, TITLE_KEY);
             }
             Step::Phrase => {
+                if self.create.recording {
+                    return;
+                }
                 self.hide_phrase();
                 self.to(Step::Password, PASSWORD_KEY);
             }
-            Step::Confirm => self.show_words_again(),
-            Step::Device => {
-                self.clear_typed_words();
-                self.to(Step::Confirm, WORD_KEYS[0]);
-            }
-            Step::Creating | Step::Ready => {}
+            // The phrase was wiped from core's hands when it was recorded as saved: there is nothing to go back to.
+            Step::Device | Step::Creating | Step::Ready => {}
         }
     }
 
@@ -584,110 +568,25 @@ impl Ui {
         self.source.sign_up_phrase_left();
     }
 
-    fn clear_typed_words(&mut self) {
-        for word in &mut self.create.words {
-            word.clear();
-        }
-        self.create.mismatch = false;
-        self.create.confirming = false;
-        self.create.active_word = 0;
-    }
-
-    /// "I saved it, verify": on once the box is ticked.
-    pub fn verify_saved(&mut self) {
-        if !self.at(Step::Phrase) || !self.create.saved {
+    /// "Continue": on once the box is ticked. The engine records, in core, that the phrase was saved; the
+    /// answer takes the person to the device's name.
+    pub fn phrase_continue(&mut self) {
+        if !self.at(Step::Phrase) || !self.create.saved || self.create.recording {
             return;
         }
-        let Some(positions) = self.source.sign_up_confirm_positions() else {
-            return;
-        };
-        self.create.positions = positions;
-        self.hide_phrase();
-        self.clear_typed_words();
-        self.to(Step::Confirm, WORD_KEYS[0]);
-    }
-
-    // ---- Step 5, second half: three words typed back (DW-A40, DW-A41) ----
-
-    /// Which words are asked for, counted from zero.
-    pub fn confirm_positions(&self) -> [usize; CONFIRM_WORDS] {
-        self.create.positions
-    }
-
-    pub fn confirming(&self) -> bool {
-        self.create.confirming
-    }
-
-    /// DW-A41. It does not say which word is wrong.
-    pub fn words_mismatch(&self) -> bool {
-        self.create.mismatch
-    }
-
-    /// A word field changed: lowercase letters only, as the phrase's own boxes (DW-A23).
-    pub fn typed_word_changed(&mut self, i: usize) {
+        self.create.recording = true;
+        self.create.not_recorded = false;
         self.create.pictured = None;
-        let Some(word) = self.create.words.get_mut(i) else {
-            return;
-        };
-        word.text.make_ascii_lowercase();
-        keep_only(word, 12, |b| b.is_ascii_lowercase());
-        self.create.active_word = i;
-        if !self.create.confirming {
-            self.create.mismatch = false;
-        }
-    }
-
-    /// Words of the list that complete the word being typed. They only complete what the
-    /// person typed: nothing is offered for an empty field.
-    pub fn suggestions(&self) -> Vec<&'static str> {
-        if !self.at(Step::Confirm) {
-            return Vec::new();
-        }
-        let typed = &self.create.words[self.create.active_word.min(CONFIRM_WORDS - 1)].text;
-        if typed.is_empty() {
-            return Vec::new();
-        }
-        self.source.sign_up_suggestions(typed)
-    }
-
-    /// A suggestion was pressed: it fills the field being typed in, and the next one is next.
-    pub fn take_suggestion(&mut self, n: usize) {
-        let Some(word) = self.suggestions().get(n).copied() else {
-            return;
-        };
-        let at = self.create.active_word.min(CONFIRM_WORDS - 1);
-        self.create.words[at].replace_text(word);
-        self.create.pictured = None;
-        self.create.mismatch = false;
-        let next = (at + 1).min(CONFIRM_WORDS - 1);
-        self.create.active_word = next;
-        self.focus = Some(WORD_KEYS[next]);
-    }
-
-    pub fn can_confirm_words(&self) -> bool {
-        self.at(Step::Confirm) && !self.create.confirming && self.create.words.iter().all(|w| !w.text.is_empty())
-    }
-
-    /// Confirm: the engine compares, so the phrase is not held here to compare with.
-    pub fn confirm_words(&mut self) {
-        if !self.can_confirm_words() {
-            return;
-        }
-        self.create.confirming = true;
-        self.create.mismatch = false;
-        let words: [&str; CONFIRM_WORDS] = std::array::from_fn(|i| self.create.words[i].text.as_str());
-        self.source.begin_sign_up_confirm(&words);
+        self.source.begin_sign_up_phrase_saved();
         self.pump();
     }
 
-    /// "Show the words again": back to the phrase, its box unticked. Always available.
-    pub fn show_words_again(&mut self) {
-        if !self.at(Step::Confirm) || self.create.confirming {
-            return;
-        }
-        self.clear_typed_words();
-        self.create.saved = false;
-        self.to(Step::Phrase, TITLE_KEY);
+    pub fn not_recorded(&self) -> bool {
+        self.create.not_recorded
+    }
+
+    pub fn recording_phrase(&self) -> bool {
+        self.create.recording
     }
 
     // ---- Step 6: this device (DW-A42), creating (DW-A43), ready (DW-A44) ----
@@ -821,18 +720,17 @@ impl Ui {
                     }
                 }
             }
-            SignUpEvent::PhraseConfirmed(right) if self.create.confirming && self.at(Step::Confirm) => {
-                self.create.confirming = false;
-                if right {
-                    self.clear_typed_words();
+            SignUpEvent::PhraseSaved(recorded) if self.create.recording && self.at(Step::Phrase) => {
+                self.create.recording = false;
+                if recorded {
+                    self.hide_phrase();
                     if self.create.device.text.is_empty() {
                         let system = self.source.sign_up_device_name();
                         self.create.device.replace_text(system);
                     }
                     self.to(Step::Device, DEVICE_KEY);
                 } else {
-                    self.create.mismatch = true;
-                    self.focus = Some(WORD_KEYS[0]);
+                    self.create.not_recorded = true;
                 }
             }
             SignUpEvent::Created(result) if self.create.creating && self.at(Step::Creating) => {
@@ -869,13 +767,13 @@ impl Ui {
 // Scenes: each board frame, reached through the same calls a person's presses make
 // ---------------------------------------------------------------------------
 
-use super::create_source::{SignUpScript, sample};
-use super::source::{Script, board};
+use super::create_source::{sample, SignUpScript};
+use super::source::{board, Script};
 use crate::State;
 
-pub const FRAME_IDS: [&str; 14] = [
-    "DW-A31", "DW-A32", "DW-A33", "DW-A34", "DW-A35", "DW-A36", "DW-A37", "DW-A38", "DW-A39", "DW-A40", "DW-A41",
-    "DW-A42", "DW-A43", "DW-A44",
+pub const FRAME_IDS: [&str; 12] = [
+    "DW-A31", "DW-A32", "DW-A33", "DW-A34", "DW-A35", "DW-A36", "DW-A37", "DW-A38", "DW-A39", "DW-A42", "DW-A43",
+    "DW-A44",
 ];
 
 /// The frames of sign-up, for `frames::scenes`.
@@ -889,8 +787,6 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-A37", |s| super::set_scene(s, "DW-A37")),
     ("DW-A38", |s| super::set_scene(s, "DW-A38")),
     ("DW-A39", |s| super::set_scene(s, "DW-A39")),
-    ("DW-A40", |s| super::set_scene(s, "DW-A40")),
-    ("DW-A41", |s| super::set_scene(s, "DW-A41")),
     ("DW-A42", |s| super::set_scene(s, "DW-A42")),
     ("DW-A43", |s| super::set_scene(s, "DW-A43")),
     ("DW-A44", |s| super::set_scene(s, "DW-A44")),
@@ -937,24 +833,9 @@ fn at_phrase(sign_up: SignUpScript) -> Ui {
     ui
 }
 
-fn at_confirm(words: [&str; CONFIRM_WORDS]) -> Ui {
-    let mut ui = at_phrase(SignUpScript::default());
-    ui.verify_saved();
-    for (i, word) in words.iter().enumerate() {
-        ui.create.words[i].replace_text(*word);
-    }
-    ui.create.active_word = CONFIRM_WORDS - 1;
-    ui.create.pictured = Some(Pictured::Word(CONFIRM_WORDS - 1));
-    ui
-}
-
 fn at_device(sign_up: SignUpScript) -> Ui {
     let mut ui = at_phrase(sign_up);
-    ui.verify_saved();
-    for (i, at) in sample::POSITIONS.iter().enumerate() {
-        ui.create.words[i].replace_text(board::WORDS[*at]);
-    }
-    ui.confirm_words();
+    ui.phrase_continue();
     ui.create.pictured = Some(Pictured::Device);
     ui
 }
@@ -1020,14 +901,6 @@ fn drawn(frame: &str) -> Option<Ui> {
             ui
         }
         "DW-A39" => at_phrase(SignUpScript::default()),
-        // Two words typed, the third begun.
-        "DW-A40" => at_confirm([board::WORDS[2], board::WORDS[6], &board::WORDS[10][..4]]),
-        "DW-A41" => {
-            let mut ui = at_confirm([board::WORDS[2], sample::WRONG_WORD, board::WORDS[10]]);
-            ui.confirm_words();
-            ui.create.pictured = Some(Pictured::Word(CONFIRM_WORDS - 1));
-            ui
-        }
         "DW-A42" => at_device(SignUpScript::default()),
         // The account is being made: no answer yet.
         "DW-A43" => {

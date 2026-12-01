@@ -4,14 +4,12 @@
 //! Where the secrets live. The password and the recovery phrase belong to the ENGINE for the
 //! length of sign-up: the window hands the password over once (`begin_sign_up_password`, a
 //! borrowed `&str`) and forgets it, and it never holds the phrase at all. The phrase is lent for
-//! one draw (`with_sign_up_phrase`) and the three typed words are compared in the engine
-//! (`begin_sign_up_confirm`), so none of these types has a secret for a field: every one of
+//! one draw (`with_sign_up_phrase`) and the tick is recorded in the engine
+//! (`begin_sign_up_phrase_saved`), so none of these types has a secret for a field: every one of
 //! them is `Debug` and `Clone`, and may be logged.
 
 // The whole contract is written down, also the problems only the engine can answer with.
 #![allow(dead_code)]
-
-use super::source::board;
 
 /// What a sent code allows (the server's sign-up policy; the client reads it, never hard-codes it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,13 +86,10 @@ pub enum SignUpEvent {
     Verified(Result<(), CodeProblem>),
     /// The breach check. On `Ok` the engine keeps the password for the account it will create.
     PasswordChecked(Result<(), PasswordProblem>),
-    /// The three typed words, compared in the engine. It does not say which one was wrong.
-    PhraseConfirmed(bool),
+    /// "I have saved it" was recorded in core by the engine (`true`), or could not be (`false`).
+    PhraseSaved(bool),
     Created(Result<(), CreateProblem>),
 }
-
-/// How many of the twelve words are asked back (policy `verify_word_count`).
-pub const CONFIRM_WORDS: usize = 3;
 
 /// The board's sample values of sign-up.
 pub mod sample {
@@ -105,15 +100,9 @@ pub mod sample {
     pub const CODE_DIGITS: u8 = 8;
     /// "You can ask for a new code in 0:42".
     pub const RESEND_SECONDS: u32 = 42;
-    /// Word 3, Word 7 and Word 11 (DW-A40), counted from zero.
-    pub const POSITIONS: [usize; super::CONFIRM_WORDS] = [2, 6, 10];
-    /// DW-A41's second word.
-    pub const WRONG_WORD: &str = "meador";
     pub const MIN_PASSWORD: usize = 12;
     /// DW-A37: ten characters typed.
     pub const SHORT_PASSWORD_LEN: usize = 10;
-    /// The words DW-A40 offers under "thun".
-    pub const SUGGESTED: [&str; 2] = ["thunder", "thus"];
 }
 
 /// What the fixture answers to sign-up's calls. `None`: the step succeeds.
@@ -187,27 +176,7 @@ impl SignUpScript {
         }
     }
 
-    pub fn confirmed(words: &[&str]) -> SignUpEvent {
-        let right = words.len() == CONFIRM_WORDS
-            && words
-                .iter()
-                .zip(sample::POSITIONS)
-                .all(|(typed, at)| *typed == board::WORDS[at]);
-        SignUpEvent::PhraseConfirmed(right)
-    }
-
     pub fn created(&self) -> SignUpEvent {
         SignUpEvent::Created(self.create.map_or(Ok(()), Err))
-    }
-
-    /// The board draws "thunder" and "thus" under "thun", and under "thunder" too: the fixture
-    /// offers them for anything that starts as they do. The engine's list is core's 2048 words.
-    pub fn suggestions(prefix: &str) -> Vec<&'static str> {
-        let starts_alike = |start: &str| sample::SUGGESTED.iter().any(|w| w.starts_with(start));
-        if prefix.get(..2).is_some_and(starts_alike) {
-            sample::SUGGESTED.to_vec()
-        } else {
-            Vec::new()
-        }
     }
 }

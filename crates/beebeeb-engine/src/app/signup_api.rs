@@ -34,9 +34,6 @@ use crate::session::Session;
 use crate::signin::key_owner;
 use crate::signin::store;
 
-/// How many words are asked back. The screens draw three boxes; a server that asks for more is refused honestly.
-pub const CONFIRM_WORDS: usize = 3;
-
 /// The most of a breach answer that is read (a range answer is a few hundred lines of a few dozen bytes).
 const BREACH_BODY_CAP: usize = 4 * 1024 * 1024;
 
@@ -118,8 +115,11 @@ pub struct SignupAttempt {
     flow: Mutex<Option<SignupFlow>>,
     /// The server's numbers, copied out so the window's thread can evaluate a password without the flow's lock.
     policy: Mutex<Option<SignupPolicy>>,
-    /// Which words are asked back, counted from zero: known once the phrase exists.
-    positions: Mutex<Option<[usize; CONFIRM_WORDS]>>,
+    /// Whether the worker has made the phrase (the window may then ask to draw it).
+    phrase_made: Mutex<bool>,
+    /// Whether a draw of the phrase was lent (`with_phrase` ran `show`): core's "phrase was shown" gate. Saying it
+    /// was saved is refused until then.
+    phrase_shown: Mutex<bool>,
     /// The page the server named for signing up on the web.
     web: Mutex<Option<String>>,
     /// Bumped by every [`SignupAttempt::cancel`]: a call compares it with the value it started under.
@@ -141,7 +141,8 @@ impl SignupAttempt {
         Self {
             flow: Mutex::new(None),
             policy: Mutex::new(None),
-            positions: Mutex::new(None),
+            phrase_made: Mutex::new(false),
+            phrase_shown: Mutex::new(false),
             web: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
@@ -169,7 +170,8 @@ impl SignupAttempt {
             flow.wipe();
         }
         *locked(&self.policy) = None;
-        *locked(&self.positions) = None;
+        *locked(&self.phrase_made) = false;
+        *locked(&self.phrase_shown) = false;
         *locked(&self.web) = None;
     }
 
@@ -198,18 +200,12 @@ impl SignupAttempt {
         }
     }
 
-    /// Which words are asked back, counted from zero. `None`: the phrase does not exist yet, or the server asks
-    /// for a number of words the screens cannot draw.
-    pub fn confirm_positions(&self) -> Option<[usize; CONFIRM_WORDS]> {
-        *locked(&self.positions)
-    }
-
     /// Lend the twelve words for one draw or one copy: `show` is called once while core holds them, and not at
-    /// all when there is no phrase (not made yet, or already confirmed) or the worker is busy with the flow.
+    /// all when there is no phrase (not made yet, or already saved) or the worker is busy with the flow.
     /// Each word is a wiping buffer; none is kept.
     pub fn with_phrase(&self, show: &mut dyn FnMut(&[&str])) {
-        // Only a phrase the worker made (it records the positions then): never one made here, on the window's thread.
-        if locked(&self.positions).is_none() {
+        // Only a phrase the worker made: never one made here, on the window's thread.
+        if !*locked(&self.phrase_made) {
             return;
         }
         let Ok(mut guard) = self.flow.try_lock() else { return };
@@ -217,6 +213,12 @@ impl SignupAttempt {
         let Ok(words) = flow.phrase_words() else { return };
         let borrowed: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
         show(&borrowed);
+        *locked(&self.phrase_shown) = true;
+    }
+
+    /// Whether a draw of the phrase was lent since it was made.
+    pub(crate) fn phrase_was_shown(&self) -> bool {
+        *locked(&self.phrase_shown)
     }
 
     fn with_flow<R>(&self, step: impl FnOnce(&mut SignupFlow) -> R) -> Option<R> {
@@ -257,20 +259,6 @@ fn own_https_address(value: Option<&serde_json::Value>) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
     (plain && (host == "beebeeb.io" || host.ends_with(".beebeeb.io"))).then(|| text.to_owned())
-}
-
-/// The words of the public list that complete what is typed (at most `limit`), as static strings: what is typed is
-/// never copied to make them. Nothing for an empty prefix.
-pub fn word_suggestions(typed: &str, limit: usize) -> Vec<&'static str> {
-    if typed.is_empty() {
-        return Vec::new();
-    }
-    bip39::Language::English
-        .words_by_prefix(typed)
-        .iter()
-        .take(limit)
-        .copied()
-        .collect()
 }
 
 fn seconds_of(retry_after: u64) -> u32 {
@@ -409,11 +397,11 @@ impl<C: CredentialStores> Engine<C> {
                     flow.set_password(&password, &password)?;
                     // Core makes the phrase now (idempotent); the words are wiped as they drop.
                     drop(flow.phrase_words()?);
-                    flow.challenge_positions()
+                    Ok::<(), SignupError>(())
                 })
                 .ok_or(SignupPasswordProblem::Left)?;
             drop(password);
-            let asked = asked.map_err(|error| match error {
+            asked.map_err(|error| match error {
                 SignupError::PasswordBreached => SignupPasswordProblem::Breached,
                 SignupError::BreachCheckBlocked | SignupError::BreachCheckMissing => {
                     SignupPasswordProblem::CheckUnreachable
@@ -423,11 +411,8 @@ impl<C: CredentialStores> Engine<C> {
             if !attempt.current(epoch) {
                 return Err(SignupPasswordProblem::Left);
             }
-            // The screens ask for exactly three words (the board's rule and core's floor). A server that asks for
-            // more is refused here, not drawn wrongly.
-            let [a, b, c]: [u32; CONFIRM_WORDS] = asked.try_into().map_err(|_| SignupPasswordProblem::Other)?;
-            let zero_based = |position: u32| (position as usize).saturating_sub(1);
-            *locked(&attempt.positions) = Some([zero_based(a), zero_based(b), zero_based(c)]);
+            *locked(&attempt.phrase_made) = true;
+            *locked(&attempt.phrase_shown) = false;
             Ok(())
         })
     }
@@ -449,20 +434,22 @@ impl<C: CredentialStores> Engine<C> {
         (Some(status), Zeroizing::new(text))
     }
 
-    /// Step 5, second half: compare the typed-back words with the phrase, in core. The person ticked "I saved it"
-    /// to reach this; core records that now. `true`: right. Says nothing of which word was wrong.
-    pub fn signup_confirm_phrase(&self, attempt: &SignupAttempt, words: &[&str]) -> bool {
+    /// Step 5: the person ticked "I have saved…" and went on; core records it. `true`: recorded. A left attempt
+    /// answers `false` (the epoch is compared before and after, as every step does).
+    pub fn signup_phrase_saved(&self, attempt: &SignupAttempt) -> bool {
         let epoch = attempt.epoch();
-        let right = attempt
-            .with_flow(|flow| {
-                flow.acknowledge_phrase()?;
-                flow.confirm_phrase(words)
-            })
-            .is_some_and(|checked| checked.is_ok());
-        if right && attempt.current(epoch) {
-            *locked(&attempt.positions) = None;
+        // The grid must have drawn the words: a phrase nobody was shown is not one that was saved.
+        if !attempt.phrase_was_shown() {
+            return false;
         }
-        right && attempt.current(epoch)
+        let saved = attempt
+            .with_flow(|flow| flow.acknowledge_phrase_saved())
+            .is_some_and(|done| done.is_ok());
+        if saved && attempt.current(epoch) {
+            *locked(&attempt.phrase_made) = false;
+            *locked(&attempt.phrase_shown) = false;
+        }
+        saved && attempt.current(epoch)
     }
 
     /// Step 6: register the account (OPAQUE, in core), then sign it in on this computer: the session token, the
@@ -542,7 +529,7 @@ impl<C: CredentialStores> Engine<C> {
         if let Some(mut flow) = locked(&attempt.flow).take() {
             flow.wipe();
         }
-        *locked(&attempt.positions) = None;
+        *locked(&attempt.phrase_made) = false;
         Ok(())
     }
 

@@ -158,12 +158,6 @@ if (auMac) {
   // "You can ask for a new code in 0:42".
   const resend = q('.au-stack.is-tight > span:not(.kit-go)', col);
   if (resend && q(':scope > .au-mono', resend)) { api.textNode('resend', resend); text('resend-time', q(':scope > .au-mono', resend)); }
-  // The suggestions under the word being typed (DW-A40, DW-A41).
-  const suggest = q('.au-row.is-between > .au-row', col);
-  if (suggest && q('.kit-chip', suggest)) {
-    text('suggest-label', q(':scope > span:not(.kit-chip)', suggest));
-    each(':scope > .kit-chip', suggest, (c, i) => { box(`chip-${i}`, c); api.textNode(`chip-${i}-text`, c); });
-  }
   // The "Next" card of DW-A44: a tile, a caption and the product's step. Only a card built that way: the
   // first run's own cards (DW-0204, DW-0206) are keyed in keymap-signin-setup.js.
   qa(':scope > .kit-card', col).filter((c) => q(':scope > .kit-card-body > .au-row > .kit-tile', c)).forEach((c, i) => {
