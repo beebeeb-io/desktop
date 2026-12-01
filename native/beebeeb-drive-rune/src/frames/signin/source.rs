@@ -713,7 +713,8 @@ impl SignInSource for FixtureSignInSource {
 
     fn begin_sign_up_phrase_saved(&mut self) {
         self.called("sign_up_phrase_saved");
-        self.queue.push_back(SignInEvent::SignUp(SignUpEvent::PhraseSaved(true)));
+        self.queue
+            .push_back(SignInEvent::SignUp(SignUpEvent::PhraseSaved(true)));
     }
 
     fn sign_up_device_name(&self) -> String {

@@ -382,5 +382,9 @@ fn recording_the_phrase_as_saved_before_it_exists_or_after_leaving_says_no() {
     to_the_phrase(&mut source);
     source.cancel_sign_up();
     source.begin_sign_up_phrase_saved();
-    assert_eq!(next(&mut source), SignUpEvent::PhraseSaved(false), "the attempt was left");
+    assert_eq!(
+        next(&mut source),
+        SignUpEvent::PhraseSaved(false),
+        "the attempt was left"
+    );
 }

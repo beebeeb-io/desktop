@@ -186,7 +186,10 @@ fn a_windows_hello_answer_that_arrives_while_locked_changes_nothing() {
     // The engine's status event reads the session before the next poll does.
     rt.update(|s, _| assert!(s.shell.refresh(), "the lock shows"));
     settle(&mut rt);
-    assert_the_approval_is_gone(&rt, beebeeb_engine::os_words::for_this_os("locked with Windows Hello up").as_str());
+    assert_the_approval_is_gone(
+        &rt,
+        beebeeb_engine::os_words::for_this_os("locked with Windows Hello up").as_str(),
+    );
     let sent = rt.state.account.source.as_deref().expect("the fixture").sent();
     assert_eq!(
         sent.iter().filter(|line| line.starts_with("cancel approval")).count(),
@@ -370,7 +373,11 @@ fn the_tray_tip_opens_once_at_its_step_and_hides_on_dismiss() {
     settle(&mut rt);
     settle(&mut rt);
     assert_eq!(rt.state.guide.step, Some(Step::Tray));
-    assert_eq!(rt.state.shell.tray_tip_counts, (1, 0), "opened once, however many polls run");
+    assert_eq!(
+        rt.state.shell.tray_tip_counts,
+        (1, 0),
+        "opened once, however many polls run"
+    );
 
     // "Got it" or Esc in the tip's window (`tray_tip_window::dismiss`).
     rt.update(on_tray_tip_dismissed);
