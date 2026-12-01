@@ -33,7 +33,6 @@ pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {
         Step::Terms => terms(ui, k, t),
         Step::Password => password(ui, k, t),
         Step::Phrase => later::phrase(ui, k, t),
-        Step::Confirm => later::confirm(ui, k, t),
         Step::Device => later::device(ui, k, t),
         Step::Creating => later::creating(ui, k, t),
         Step::Ready => later::ready(ui, k, t),
