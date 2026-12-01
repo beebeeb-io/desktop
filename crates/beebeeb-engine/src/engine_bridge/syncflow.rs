@@ -175,6 +175,13 @@ pub(super) const FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS: u32 = 3;
 /// endpoint that times out on a large tree) stopped every upload on the Mac. A successful
 /// snapshot resets the count. Elsewhere the request was taken before the snapshot, so a failure
 /// ends only this tick.
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub(super) fn after_failed_snapshot(
     bridge: &EngineBridge,
     cursor: i64,
@@ -183,6 +190,16 @@ pub(super) fn after_failed_snapshot(
     #[cfg(target_os = "macos")]
     {
         let failures = bridge.failed_snapshots.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        // dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause
+        // the client already waited out (Retry-After) is on top of that.
+        let retry_after = match error.downcast_ref::<crate::api_client::DesktopApiError>() {
+            Some(crate::api_client::DesktopApiError::HttpStatus { status, .. }) if status.as_u16() == 429 || status.as_u16() == 503 => {
+                Some(StateDb::SNAPSHOT_BACKOFF_MIN_SECS)
+            }
+            _ => None,
+        };
+        let wait = bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
+        tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
         if failures >= FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS {
             tracing::warn!(
                 failures,
@@ -300,21 +317,48 @@ async fn sync_tick_pull(
     // Elsewhere the flag is taken here, once.
     #[cfg(target_os = "macos")]
     let resnapshot_request = {
-        // §6.3.2: while any upload waits for its base, every pass asks for a snapshot.
-        if bridge.db().has_base_pending_uploads()? {
+        // §6.3.2 / dm-110: an upload waiting for its base asks for a snapshot at most once per 10 minutes;
+        // in between it waits for its ops (the ops pull below runs every tick).
+        if bridge.db().has_base_pending_uploads()? && bridge.db().base_pending_snapshot_due(unix_now_secs())? {
             bridge.db().request_resnapshot()?;
         }
         bridge.db().peek_resnapshot_request()?
     };
+    // dm-110: a failed snapshot's back-off holds every snapshot, whoever asked, until it runs out.
     #[cfg(target_os = "macos")]
-    let needs_resnapshot = resnapshot_request.is_some();
+    let snapshot_held = bridge.db().snapshot_backoff_until()? > unix_now_secs();
+    #[cfg(target_os = "macos")]
+    let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
     #[cfg(not(target_os = "macos"))]
     let needs_resnapshot = bridge.db().take_needs_resnapshot()?;
 
     let cursor = match bridge.db().get_sync_cursor()? {
         // Never bootstrapped, or a re-snapshot was explicitly requested → full
         // snapshot. (Some(0) is a real cursor and does NOT bootstrap here.)
+        #[cfg(target_os = "macos")]
+        None if snapshot_held => {
+            tracing::info!("sync_tick: first listing waits out its back-off");
+            return Ok(SyncTickOutcome {
+                conflicts,
+                applied_item_ids: dedupe(applied_item_ids),
+                reached_server: false,
+                pull_failure: None,
+                rebuilt_agreed: 0,
+            });
+        }
         None => {
+            #[cfg(target_os = "macos")]
+            let applied = match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
+                Ok(applied) => applied,
+                Err(e) => {
+                    bridge
+                        .db()
+                        .note_snapshot_failed(unix_now_secs(), None)
+                        .map_err(anyhow::Error::from)?;
+                    return Err(e.into());
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
             let applied = bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await?;
             #[cfg(target_os = "macos")]
             {
@@ -390,7 +434,8 @@ async fn sync_tick_pull(
     // Idle ticks need no full tree fetch. Keep the snapshot probe only for a
     // reset (cursor ahead) or an old server that does not advertise its head.
     if ops.ops.is_empty() {
-        if ops.head_seq.is_some_and(|head| head >= cursor) {
+        // dm-110: a server that does not say its head is not asked for the whole tree: the ops pull is the probe.
+        if ops.head_seq.is_none_or(|head| head >= cursor) {
             // The delta came back (empty, at the head): this tick reached the server.
             super::drift_check::after_idle_pull(bridge, sync_root).await;
             return Ok(SyncTickOutcome {
@@ -758,6 +803,9 @@ pub(super) async fn bootstrap_from_snapshot(
     #[cfg(not(target_os = "macos"))]
     if asked_meanwhile && ingested.is_err() {
         bridge.db().request_resnapshot()?;
+    }
+    if ingested.is_ok() {
+        bridge.db().note_snapshot_ok(unix_now_secs())?;
     }
     ingested
 }
