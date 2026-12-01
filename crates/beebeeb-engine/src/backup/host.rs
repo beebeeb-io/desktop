@@ -679,7 +679,7 @@ impl DesktopBackupHost {
         if asked {
             *listings += 1;
         }
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) = snapshot.filter(|s| s.knows(folder)) {
             return Ok((self.bridge.backup_children_in(&snapshot, folder), true));
         }
         *listings += 1;
@@ -779,6 +779,11 @@ impl DesktopBackupHost {
         // every pass); every other full listing is the snapshot. A rebuild's listing is not kept (no cursor): the
         // next pass lists from the snapshot, once, and keeps that.
         let snapshot = if clocked { None } else { self.snapshot().await };
+        // dm-111: a folder the local mirror does not hold is listed from the server's snapshot, as before.
+        let snapshot = match snapshot {
+            Some(local) if !local.knows(&folder_id) => self.bridge.backup_snapshot_remote().await.ok().map(Arc::new),
+            other => other,
+        };
         let (mut tree, clock) = match &snapshot {
             Some(snapshot) => self.list_category(&folder_id, Listing::Snapshot(snapshot)).await?,
             None => self.list_category(&folder_id, Listing::Pages { paced: true }).await?,

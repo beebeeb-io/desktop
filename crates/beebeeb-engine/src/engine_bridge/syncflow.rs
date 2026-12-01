@@ -193,7 +193,9 @@ pub(super) fn after_failed_snapshot(
         // dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause
         // the client already waited out (Retry-After) is on top of that.
         let retry_after = match error.downcast_ref::<crate::api_client::DesktopApiError>() {
-            Some(crate::api_client::DesktopApiError::HttpStatus { status, .. }) if status.as_u16() == 429 || status.as_u16() == 503 => {
+            Some(crate::api_client::DesktopApiError::HttpStatus { status, .. })
+                if status.as_u16() == 429 || status.as_u16() == 503 =>
+            {
                 Some(StateDb::SNAPSHOT_BACKOFF_MIN_SECS)
             }
             _ => None,
@@ -227,10 +229,7 @@ pub async fn sync_tick(
 /// ids for the working-set signal. RC2-4: after a pull that reached the server, a rebuilt
 /// `state.db`'s check of the files on disk runs, bounded ([`EngineBridge::check_after_rebuild`]);
 /// it never fails the tick.
-pub async fn sync_tick_outcome(
-    bridge: &EngineBridge,
-    sync_root: &Path,
-) -> anyhow::Result<SyncTickOutcome> {
+pub async fn sync_tick_outcome(bridge: &EngineBridge, sync_root: &Path) -> anyhow::Result<SyncTickOutcome> {
     let mut outcome = sync_tick_pull(bridge, sync_root).await?;
     if outcome.reached_server {
         // RC3-4: files agreed here leave the "not checked yet" row; the runner counts the tick as a change so the
@@ -840,7 +839,8 @@ pub(crate) async fn ingest_snapshot(
     snapshot.nodes = prepared.into_iter().map(|p| p.row).collect();
     progress.phase("ingest");
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut applied = apply_snapshot_reporting(bridge, sync_root, &snapshot, now_secs, fetched_at, conflicts, progress)?;
+    let mut applied =
+        apply_snapshot_reporting(bridge, sync_root, &snapshot, now_secs, fetched_at, conflicts, progress)?;
     // §6.3.3: an upload still waiting for its base after this successful snapshot counts
     // one more; at the 10th it parks with its bytes. The park changes how its item is
     // presented (spec §9.1), and the snapshot did not list the file, so its id joins the
@@ -879,7 +879,15 @@ pub fn apply_snapshot(
 ) -> Result<Vec<String>, EngineError> {
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
     progress.phase("ingest");
-    let applied = apply_snapshot_reporting(bridge, sync_root, snapshot, now_secs, snapshot_fetched_at, conflicts, &mut progress)?;
+    let applied = apply_snapshot_reporting(
+        bridge,
+        sync_root,
+        snapshot,
+        now_secs,
+        snapshot_fetched_at,
+        conflicts,
+        &mut progress,
+    )?;
     progress.whole();
     Ok(applied)
 }
@@ -896,7 +904,15 @@ fn apply_snapshot_reporting(
 ) -> Result<Vec<String>, EngineError> {
     // RE3-e: a re-snapshot this apply asks for itself is served by this very list.
     StateDb::during_snapshot_apply(|| {
-        apply_snapshot_rows(bridge, sync_root, snapshot, now_secs, snapshot_fetched_at, conflicts, progress)
+        apply_snapshot_rows(
+            bridge,
+            sync_root,
+            snapshot,
+            now_secs,
+            snapshot_fetched_at,
+            conflicts,
+            progress,
+        )
     })
 }
 
@@ -1097,7 +1113,11 @@ impl ListingProgress {
     /// `done` rows are ingested (called between write batches, with the database lock free).
     fn ingested(&mut self, done: usize) {
         let left = self.total - self.ingest_from;
-        let part = (done as u64).min(self.total).saturating_mul(left).checked_div(self.total).unwrap_or(0);
+        let part = (done as u64)
+            .min(self.total)
+            .saturating_mul(left)
+            .checked_div(self.total)
+            .unwrap_or(0);
         self.at(self.ingest_from + part);
     }
 
@@ -1121,7 +1141,8 @@ impl ListingProgress {
 
     /// The current phase ended; `next` begins. Entering `ingest` puts the bar at the decrypt pass's share.
     fn phase(&mut self, next: &'static str) {
-        self.phases.push((self.phase, self.phase_started.elapsed().as_millis() as u64));
+        self.phases
+            .push((self.phase, self.phase_started.elapsed().as_millis() as u64));
         self.phase = next;
         self.phase_started = std::time::Instant::now();
         if next == "ingest" {
@@ -1134,8 +1155,15 @@ impl ListingProgress {
 
     /// The list is whole: one line with every phase's time.
     fn whole(&mut self) {
-        self.phases.push((self.phase, self.phase_started.elapsed().as_millis() as u64));
-        let ms = |name: &str| self.phases.iter().filter(|(phase, _)| *phase == name).map(|(_, ms)| ms).sum::<u64>();
+        self.phases
+            .push((self.phase, self.phase_started.elapsed().as_millis() as u64));
+        let ms = |name: &str| {
+            self.phases
+                .iter()
+                .filter(|(phase, _)| *phase == name)
+                .map(|(_, ms)| ms)
+                .sum::<u64>()
+        };
         tracing::info!(
             rows = self.total,
             decrypt_ms = ms("decrypt"),
@@ -1207,9 +1235,10 @@ pub(super) fn order_snapshot_nodes(nodes: &[serde_json::Value]) -> Vec<&serde_js
     // Defensive: emit any node not reached (a parent_id cycle) so nothing is lost.
     for n in nodes {
         if let Some(id) = n["id"].as_str()
-            && emitted.insert(id) {
-                ordered.push(n);
-            }
+            && emitted.insert(id)
+        {
+            ordered.push(n);
+        }
     }
     ordered
 }
@@ -1713,7 +1742,11 @@ mod shared_folder_index_dirty_tests {
     }
 
     fn run(bridge: &EngineBridge, sync_root: &Path, op_type: &str, payload: serde_json::Value) {
-        let op = crate::api_client::SyncOp { seq_id: 1, op_type: op_type.into(), payload };
+        let op = crate::api_client::SyncOp {
+            seq_id: 1,
+            op_type: op_type.into(),
+            payload,
+        };
         apply_sync_op(bridge, sync_root, &op, now_secs(), &mut Vec::new()).unwrap();
     }
 
@@ -1723,11 +1756,30 @@ mod shared_folder_index_dirty_tests {
     fn has_thumbnail_is_stored_from_file_update_ops() {
         let (_dir, sync_root, bridge) = setup();
         assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), None);
-        run(&bridge, &sync_root, "file_update", serde_json::json!({ "id": FILE, "has_thumbnail": true }));
+        run(
+            &bridge,
+            &sync_root,
+            "file_update",
+            serde_json::json!({ "id": FILE, "has_thumbnail": true }),
+        );
         assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), Some(true));
-        run(&bridge, &sync_root, "file_update", serde_json::json!({ "id": FILE, "has_large_thumbnail": true }));
-        assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), Some(true), "no field, kept");
-        run(&bridge, &sync_root, "file_update", serde_json::json!({ "id": FILE, "has_thumbnail": false }));
+        run(
+            &bridge,
+            &sync_root,
+            "file_update",
+            serde_json::json!({ "id": FILE, "has_large_thumbnail": true }),
+        );
+        assert_eq!(
+            bridge.db().server_has_thumbnail(FILE, 1).unwrap(),
+            Some(true),
+            "no field, kept"
+        );
+        run(
+            &bridge,
+            &sync_root,
+            "file_update",
+            serde_json::json!({ "id": FILE, "has_thumbnail": false }),
+        );
         assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), Some(false));
     }
 
@@ -1735,20 +1787,31 @@ mod shared_folder_index_dirty_tests {
     fn shared_folder_index_is_dirty_after_a_trash() {
         let (_d, root, bridge) = setup();
         run(&bridge, &root, "file_trash", serde_json::json!({ "id": FILE }));
-        assert_eq!(bridge.db().dirty_shared_index_roots().unwrap(), vec![ROOT_A.to_string()]);
+        assert_eq!(
+            bridge.db().dirty_shared_index_roots().unwrap(),
+            vec![ROOT_A.to_string()]
+        );
     }
 
     #[test]
     fn shared_folder_index_is_dirty_after_a_delete() {
         let (_d, root, bridge) = setup();
         run(&bridge, &root, "file_delete", serde_json::json!({ "id": FILE }));
-        assert_eq!(bridge.db().dirty_shared_index_roots().unwrap(), vec![ROOT_A.to_string()]);
+        assert_eq!(
+            bridge.db().dirty_shared_index_roots().unwrap(),
+            vec![ROOT_A.to_string()]
+        );
     }
 
     #[test]
     fn shared_folder_index_is_dirty_for_both_roots_after_a_move() {
         let (_d, root, bridge) = setup();
-        run(&bridge, &root, "file_move", serde_json::json!({ "id": FILE, "new_parent_id": ROOT_B }));
+        run(
+            &bridge,
+            &root,
+            "file_move",
+            serde_json::json!({ "id": FILE, "new_parent_id": ROOT_B }),
+        );
         let mut dirty = bridge.db().dirty_shared_index_roots().unwrap();
         dirty.sort();
         assert_eq!(dirty, vec![ROOT_A.to_string(), ROOT_B.to_string()]);
@@ -1824,7 +1887,10 @@ mod first_pull_batch_tests {
     }
 
     fn rows(db: &Path, sql: &str) -> i64 {
-        rusqlite::Connection::open(db).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1840,7 +1906,10 @@ mod first_pull_batch_tests {
         let started = std::time::Instant::now();
         first_pull(&bridge, &sync_root, &nodes).await;
         let commits = bridge.db().wal_commits_for_test() - before;
-        println!("first pull of {ITEMS} items: {commits} commits, {:?}", started.elapsed());
+        println!(
+            "first pull of {ITEMS} items: {commits} commits, {:?}",
+            started.elapsed()
+        );
         // dc-170: batches also commit every BATCH_MAX_TIME, so a slow (debug) build commits more often than
         // ITEMS / PULL_BATCH_ROWS; one commit per row (the dc-086 bug) is still 100x over this bound.
         assert!(commits <= ITEMS / 100, "{commits} commits for {ITEMS} items");
@@ -1886,22 +1955,104 @@ mod first_pull_batch_tests {
             .unwrap();
         assert_eq!(check, "ok");
         let landed = rows(&db, "SELECT COUNT(*) FROM files");
-        assert!(landed > 0 && landed < (ITEMS / 2) as i64, "{landed} rows after a crash at half");
+        assert!(
+            landed > 0 && landed < (ITEMS / 2) as i64,
+            "{landed} rows after a crash at half"
+        );
         // dc-170: a batch also commits by time (BATCH_MAX_TIME), so the count need not be a multiple of
         // PULL_BATCH_ROWS; whole rows only is what the folder check below proves.
         assert_eq!(
-            rows(&db, "SELECT COUNT(*) FROM files f WHERE f.parent_id IS NOT NULL
-                        AND NOT EXISTS(SELECT 1 FROM files p WHERE p.file_id = f.parent_id)"),
+            rows(
+                &db,
+                "SELECT COUNT(*) FROM files f WHERE f.parent_id IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM files p WHERE p.file_id = f.parent_id)"
+            ),
             0,
             "a row landed without its folder"
         );
         let bridge = bridge_at(&db);
-        assert_eq!(bridge.db().get_sync_cursor().unwrap(), None, "a cursor after half a pull");
+        assert_eq!(
+            bridge.db().get_sync_cursor().unwrap(),
+            None,
+            "a cursor after half a pull"
+        );
 
         // The next pull goes over it and finishes.
         let sync_root = dir.path().join("Beebeeb");
         first_pull(&bridge, &sync_root, &nodes()).await;
         assert_eq!(rows(&db, "SELECT COUNT(*) FROM files"), ITEMS as i64);
         assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(41));
+    }
+}
+
+/// dm-111: a server that does not say its head is probed by the ops pull, never by the whole tree.
+#[cfg(test)]
+mod resnapshot_probe_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const KEY: [u8; 32] = [111u8; 32];
+
+    /// Answers every request with `ops` (an empty page without a `head_seq`); returns the base URL, the paths asked
+    /// and a stop flag.
+    fn serve() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, s) = (paths.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                p.lock().unwrap().push(path);
+                let body = r#"{"since":7,"ops":[]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        (url, paths, stop)
+    }
+
+    /// The freshness probe without `head_seq` pulls ops and fetches no snapshot (on dm-110's parent it fetched
+    /// `/sync/snapshot` on every idle tick).
+    #[tokio::test]
+    async fn resnapshot_probe_without_head_seq_pulls_ops_and_fetches_no_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, paths, stop) = serve();
+        let db = Arc::new(StateDb::open(dir.path().join("state.db")).unwrap());
+        let api = Arc::new(ApiClient::new(url, "token".into(), KEY));
+        let bridge = EngineBridge::new(&crate::identity::TEST, db, api);
+        bridge.db().set_sync_cursor(7).unwrap();
+
+        let _ = sync_tick(&bridge, dir.path()).await;
+        let _ = sync_tick(&bridge, dir.path()).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let asked = paths.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|p| p.starts_with("/api/v1/sync/ops")),
+            "the ops pull is the probe: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|p| p.contains("/sync/snapshot")),
+            "no snapshot for a head-less idle probe: {asked:?}"
+        );
     }
 }
