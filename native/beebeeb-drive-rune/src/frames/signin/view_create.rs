@@ -39,11 +39,16 @@ pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {
     }
 }
 
-/// The back link and the progress line every step starts with.
+/// The back link and the progress line every step starts with. An empty `back` draws no link:
+/// the device-name step has none (core wipes the phrase once it is acknowledged).
 pub(super) fn head(back: &str, step: usize, name: &str, t: &Theme) -> El {
-    au::column()
-        .child(au::back_link(back, &icons::BACK, t).on_press_tx(cact(Ui::create_back)))
-        .child(ck::steps_line(step, name, t))
+    let column = au::column();
+    let column = if back.is_empty() {
+        column
+    } else {
+        column.child(au::back_link(back, &icons::BACK, t).on_press_tx(cact(Ui::create_back)))
+    };
+    column.child(ck::steps_line(step, name, t))
 }
 
 /// The amber button at the foot of a step. Enter presses it while it is on.
