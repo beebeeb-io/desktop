@@ -17,7 +17,7 @@ use crate::State;
 use crate::theme::scale::{self, space};
 use crate::theme::tokens::{self, Theme, type_};
 use crate::ui::au::{self, Keys, Tone, type_au};
-use crate::ui::au_entry::{self, mono_width};
+use crate::ui::au_entry::mono_width;
 use crate::ui::kit;
 
 /// The checkbox's tick: the board's path at its own 2.5 stroke (the kit's check is 1.6).
