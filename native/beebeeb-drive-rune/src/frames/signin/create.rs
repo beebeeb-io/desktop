@@ -41,10 +41,11 @@ pub enum Step {
     Verify,
     /// DW-A35.
     Terms,
+    /// DW-A39. The one screen that shows the master key (it comes before the password: core refuses the
+    /// password until the master key is recorded as saved).
+    Phrase,
     /// DW-A36, DW-A37, DW-A38.
     Password,
-    /// DW-A39. The one screen that shows the master key.
-    Phrase,
     /// DW-A42.
     Device,
     /// DW-A43.
@@ -254,25 +255,15 @@ impl Ui {
             // "Use a different email" and Back are the same way: the code that was sent is not
             // asked for again, and a verified one is spent.
             Step::Verify | Step::Terms => self.different_email(),
-            Step::Password => {
-                if self.create.checking {
-                    return;
-                }
-                self.password.clear();
-                self.password.set_revealed(false);
-                self.confirm.clear();
-                self.create.password_problem = None;
-                self.to(Step::Terms, TITLE_KEY);
-            }
             Step::Phrase => {
                 if self.create.recording {
                     return;
                 }
                 self.hide_phrase();
-                self.to(Step::Password, PASSWORD_KEY);
+                self.to(Step::Terms, TITLE_KEY);
             }
-            // The phrase was wiped from core's hands when it was recorded as saved: there is nothing to go back to.
-            Step::Device | Step::Creating | Step::Ready => {}
+            // The master key was wiped from core's hands when it was recorded as saved: there is nothing to go back to.
+            Step::Password | Step::Device | Step::Creating | Step::Ready => {}
         }
     }
 
@@ -454,7 +445,8 @@ impl Ui {
         self.password.clear();
         self.confirm.clear();
         self.create.password_problem = None;
-        self.to(Step::Password, PASSWORD_KEY);
+        self.create.saved = false;
+        self.to(Step::Phrase, TITLE_KEY);
     }
 
     // ---- Step 4: the password (DW-A36, DW-A37, DW-A38) ----
@@ -712,7 +704,11 @@ impl Ui {
                         self.password.set_revealed(false);
                         self.confirm.clear();
                         self.create.saved = false;
-                        self.to(Step::Phrase, TITLE_KEY);
+                        if self.create.device.text.is_empty() {
+                            let system = self.source.sign_up_device_name();
+                            self.create.device.replace_text(system);
+                        }
+                        self.to(Step::Device, DEVICE_KEY);
                     }
                     Err(problem) => {
                         self.create.password_problem = Some(problem);
@@ -724,11 +720,7 @@ impl Ui {
                 self.create.recording = false;
                 if recorded {
                     self.hide_phrase();
-                    if self.create.device.text.is_empty() {
-                        let system = self.source.sign_up_device_name();
-                        self.create.device.replace_text(system);
-                    }
-                    self.to(Step::Device, DEVICE_KEY);
+                    self.to(Step::Password, PASSWORD_KEY);
                 } else {
                     self.create.not_recorded = true;
                 }
@@ -810,7 +802,8 @@ fn at_verify() -> Ui {
     ui
 }
 
-fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
+/// The master key comes first: the terms lead to it, and it leads to the password.
+fn at_phrase(sign_up: SignUpScript) -> Ui {
     let mut ui = at_email(sign_up);
     ui.send_code();
     ui.create.code.replace_text(sample::CODE);
@@ -818,6 +811,13 @@ fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
     ui.toggle_accepted();
     ui.toggle_understood();
     ui.accept_terms();
+    ui.toggle_saved();
+    ui
+}
+
+fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
+    let mut ui = at_phrase(sign_up);
+    ui.phrase_continue();
     // The fixture's password is x's, never a real one.
     ui.password.replace_text("x".repeat(typed));
     ui.confirm.replace_text("x".repeat(typed));
@@ -825,17 +825,9 @@ fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
     ui
 }
 
-fn at_phrase(sign_up: SignUpScript) -> Ui {
+fn at_device(sign_up: SignUpScript) -> Ui {
     let mut ui = at_password(sign_up, board::PASSWORD_LEN);
     ui.check_password();
-    ui.create.pictured = None;
-    ui.toggle_saved();
-    ui
-}
-
-fn at_device(sign_up: SignUpScript) -> Ui {
-    let mut ui = at_phrase(sign_up);
-    ui.phrase_continue();
     ui.create.pictured = Some(Pictured::Device);
     ui
 }

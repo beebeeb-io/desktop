@@ -95,7 +95,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let print = out(ck::small_button(k, "Print", &DOC_GENERIC, t), |ui| {
         ui.phrase_out(Intent::PrintPhrase)
     });
-    head("Back", 5, "Master key", t)
+    head("Back", 4, "Master key", t)
         .child(au::heading(
             "Your master key",
             Some("This master key protects Drive, Pass, VPN, Chat and Mail. The same 12 words."),

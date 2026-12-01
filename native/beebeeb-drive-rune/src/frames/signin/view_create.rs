@@ -371,7 +371,7 @@ fn password(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         None,
         t,
     );
-    let mut column = head("Back", 4, "Password", t)
+    let mut column = head("", 5, "Password", t)
         .child(au::heading(
             "Set a password",
             Some(concat!(

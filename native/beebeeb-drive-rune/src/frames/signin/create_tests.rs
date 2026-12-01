@@ -84,8 +84,8 @@ fn walked_to(step: Step, sign_up: SignUpScript) -> (Runtime<State>, Calls) {
         Step::Email,
         Step::Verify,
         Step::Terms,
-        Step::Password,
         Step::Phrase,
+        Step::Password,
         Step::Device,
     ];
     for now in order {
@@ -211,9 +211,9 @@ fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
         [
             "sign_up_code",
             "sign_up_verify",
-            "sign_up_password",
             "sign_up_phrase_saved",
             "sign_up_phrase_left",
+            "sign_up_password",
             "sign_up_create"
         ]
     );
@@ -226,10 +226,12 @@ fn back_and_escape_go_one_step_back_and_forget_what_was_typed() {
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Device);
 
-    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    // The master key is recorded as saved before the password: the password step has no way back either.
+    let (mut rt, _) = walked_to(Step::Password, SignUpScript::default());
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Password);
-    assert!(ui(&mut rt).password.text.is_empty() && ui(&mut rt).confirm.text.is_empty());
+
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Terms);
     press(&mut rt, Key::Escape);
@@ -394,8 +396,7 @@ fn both_boxes_must_be_ticked_and_the_pages_open_outside_the_app() {
     space(&mut rt);
     tab_to(&mut rt, "btn-0");
     press(&mut rt, Key::Enter);
-    assert_eq!(at(&mut rt), Step::Password);
-    assert_eq!(focused(&rt).as_deref(), Some(PASSWORD_KEY));
+    assert_eq!(at(&mut rt), Step::Phrase);
 }
 
 #[test]
@@ -480,7 +481,7 @@ fn the_password_is_in_no_tree_and_does_not_stay_behind_the_next_screens() {
         }
     }
     ui(&mut rt).check_password();
-    assert_eq!(at(&mut rt), Step::Phrase);
+    assert_eq!(at(&mut rt), Step::Device);
     assert!(ui(&mut rt).password.text.is_empty() && ui(&mut rt).confirm.text.is_empty());
     assert!(
         !ui(&mut rt).password.is_revealed(),
@@ -554,7 +555,7 @@ fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_c
 }
 
 #[test]
-fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_device_name() {
+fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_password() {
     let (mut rt, calls) = walked_to(Step::Phrase, SignUpScript::default());
     assert_eq!(said(&rt, "btn-3-label").as_deref(), Some("Continue"));
     // Not ticked: Continue does nothing, and the engine is not asked.
@@ -562,13 +563,14 @@ fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_device_nam
     ui(&mut rt).phrase_continue();
     assert_eq!(at(&mut rt), Step::Phrase);
     assert!(!calls.borrow().contains(&"sign_up_phrase_saved"));
-    // Ticked: it goes to the device's name, with no word typed back.
+    // Ticked: it goes to the password, with no word typed back.
     tab_to(&mut rt, "check-0-row");
     space(&mut rt);
     assert!(ui(&mut rt).phrase_saved());
     tab_to(&mut rt, "btn-3");
     press(&mut rt, Key::Enter);
-    assert_eq!(at(&mut rt), Step::Device);
+    assert_eq!(at(&mut rt), Step::Password);
+    assert_eq!(focused(&rt).as_deref(), Some(PASSWORD_KEY));
     assert_eq!(
         calls.borrow().iter().filter(|c| **c == "sign_up_phrase_saved").count(),
         1
