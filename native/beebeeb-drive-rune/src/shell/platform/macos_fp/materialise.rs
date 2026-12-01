@@ -693,12 +693,13 @@ mod tests {
             &finder,
             "item-7",
             Path::new("/finder/IMG.MOV"),
-            &wait(Duration::from_millis(60), &|| true, &|| None, &|_, _| {}),
+            &wait(Duration::from_millis(500), &|| true, &|| None, &|_, _| {}),
             Some(stuck),
         );
         assert_eq!(got, Err(Stop::Stalled { done: 0, total: 384 }));
-        // Well past the watch's own limit: it ended with the wait and said nothing.
-        std::thread::sleep(Duration::from_millis(300));
+        // Well past the watch's own limit (stall + one look): it ended with the wait and said nothing. The margins are
+        // wide because a loaded CI Mac stretches a 60 ms sleep past a 120 ms limit.
+        std::thread::sleep(Duration::from_millis(900));
         assert!(!told.load(Ordering::SeqCst));
     }
 
