@@ -80,7 +80,7 @@ enum Wait {
     SignUpCode,
     SignUpVerify,
     SignUpPassword,
-    SignUpConfirm,
+    SignUpPhraseSaved,
     SignUpCreate,
     SignUpTick,
     /// A request to be signed in by another device (`signin_device.rs`): its code, ticks and ending.
@@ -756,16 +756,8 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
     /// The window holds none of the words, so leaving the screen that shows them has nothing to wipe here.
     fn sign_up_phrase_left(&mut self) {}
 
-    fn sign_up_confirm_positions(&self) -> Option<[usize; crate::frames::signin::create_source::CONFIRM_WORDS]> {
-        self.signup.confirm_positions()
-    }
-
-    fn sign_up_suggestions(&self, typed: &str) -> Vec<&'static str> {
-        self.signup_suggestions(typed)
-    }
-
-    fn begin_sign_up_confirm(&mut self, words: &[&str]) {
-        self.signup_begin_confirm(words);
+    fn begin_sign_up_phrase_saved(&mut self) {
+        self.signup_begin_phrase_saved();
     }
 
     fn sign_up_device_name(&self) -> String {

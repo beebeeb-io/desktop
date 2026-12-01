@@ -1,28 +1,28 @@
-//! Create an account, drawn, from the recovery phrase on: the phrase shown once (DW-A39), three
-//! of its words typed back (DW-A40, DW-A41), this device's name (DW-A42), the account being
+//! Create an account, drawn, from the recovery phrase on: the phrase shown once (DW-A39; no word
+//! is typed back, the two frames that did are retired), this device's name (DW-A42), the account being
 //! made (DW-A43) and "Your account is ready" (DW-A44).
 //!
 //! The phrase. DW-A39 is the one screen that shows it. The view borrows the twelve words from
 //! the source for this one draw and hands each to a secure text node (`au_entry::shown_secret`):
-//! no element label, no accessibility text, no shared layout cache, no `String`. The three
-//! words typed back are secure fields shown as typed, and the suggestions are secure text too.
+//! no element label, no accessibility text, no shared layout cache, no `String`. The phrase is
+//! not held by the window: Continue asks the engine to record, in core, that it was saved.
 
-use rune::{el, row, El};
+use rune::{El, el, row};
 
-use super::create::{Pictured, DEVICE_KEY, WORD_KEYS};
-use super::create_kit::{self as ck, cact, Field};
+use super::create::{DEVICE_KEY, Pictured};
+use super::create_kit::{self as ck, Field, cact};
 use super::create_source::CreateProblem;
 use super::view::actions;
 use super::view_create::{head, primary, state};
 use super::view_steps::{escape_first, open};
-use super::{icons, Intent, Ui};
+use super::{Intent, Ui, icons};
+use crate::State;
 use crate::theme::icons::{DOC_GENERIC, FILES};
 use crate::theme::scale::space;
-use crate::theme::tokens::{type_, Theme};
+use crate::theme::tokens::Theme;
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
-use crate::ui::au_entry::{self, type_entry, WORD_WIDTH};
+use crate::ui::au_entry::{self, WORD_WIDTH, type_entry};
 use crate::ui::kit;
-use crate::State;
 
 // ---------------------------------------------------------------------------
 // DW-A39
@@ -119,96 +119,9 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         )
         .child(actions(6.0).child(primary(
             k,
-            "I saved it, verify",
-            state(false, ui.phrase_saved()),
-            Ui::verify_saved,
-            t,
-        )))
-}
-
-// ---------------------------------------------------------------------------
-// DW-A40, DW-A41
-// ---------------------------------------------------------------------------
-
-/// The typed word's handlers cannot capture which field they belong to (`fn` pointers).
-const WORD_CHANGED: [fn(&mut Ui); 3] = [
-    |ui| ui.typed_word_changed(0),
-    |ui| ui.typed_word_changed(1),
-    |ui| ui.typed_word_changed(2),
-];
-const TAKE: [fn(&mut Ui); 4] = [
-    |ui| ui.take_suggestion(0),
-    |ui| ui.take_suggestion(1),
-    |ui| ui.take_suggestion(2),
-    |ui| ui.take_suggestion(3),
-];
-
-pub fn confirm(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
-    let c = ui.create_state();
-    let mut column = head("Back", 5, "Confirm the phrase", t).child(au::heading(
-        "Confirm your phrase",
-        Some("Type the words you wrote down."),
-        false,
-        t,
-    ));
-    for (i, at) in ui.confirm_positions().iter().enumerate() {
-        // The message stands under the middle field and does not say which word is wrong.
-        let wrong = ui.words_mismatch() && i == 1;
-        let label = format!("Word {}", at + 1);
-        let name = format!("Recovery word {}", at + 1);
-        column = column.child(ck::field(
-            k,
-            Field {
-                label: &label,
-                name: Some(&name),
-                icon: None,
-                message: wrong.then_some("Those words do not match your recovery phrase."),
-                error: wrong,
-                mono: true,
-                pictured: c.pictured == Some(Pictured::Word(i)),
-            },
-            &c.words[i],
-            WORD_KEYS[i],
-            move |s: &mut State| &mut open(s).create.words[i],
-            ck::changed(WORD_CHANGED[i]),
-            escape_first,
-            None,
-            None,
-            t,
-        ));
-    }
-    let suggestions = ui.suggestions();
-    let mut offered = row().gap(space::S10).center_y();
-    if !suggestions.is_empty() {
-        offered = offered.child(kit::label(
-            "suggest-label",
-            "Suggestions:",
-            type_::CAPTION,
-            t.text_tertiary,
-        ));
-        for (i, word) in suggestions.iter().take(TAKE.len()).enumerate() {
-            offered = offered.child(ck::chip(i, word, t).on_press_tx(cact(TAKE[i])));
-        }
-    }
-    column
-        .child(
-            row()
-                .key("suggest-row")
-                .w_full()
-                .h(26.0)
-                .center_y()
-                .child(offered)
-                .child(el().grow(1.0))
-                .child(
-                    au_entry::link_in(k, "Show the words again", type_::CAPTION, 13.0, 0.875, t)
-                        .on_press_tx(cact(Ui::show_words_again)),
-                ),
-        )
-        .child(actions(6.0).child(primary(
-            k,
-            "Confirm",
-            state(ui.confirming(), ui.can_confirm_words()),
-            Ui::confirm_words,
+            "Continue",
+            state(ui.recording_phrase(), ui.phrase_saved()),
+            Ui::phrase_continue,
             t,
         )))
 }

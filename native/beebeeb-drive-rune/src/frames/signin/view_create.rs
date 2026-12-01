@@ -3,20 +3,20 @@
 //! them. Every string is the board's; a state the board gives a rule and no drawing for uses
 //! the rule's own words.
 
-use rune::{col, el, El};
+use rune::{El, col, el};
 
-use super::create::{EmailProblem, Step, CODE_KEY};
-use super::create_kit::{self as ck, cact, changed, Field};
+use super::create::{CODE_KEY, EmailProblem, Step};
+use super::create_kit::{self as ck, Field, cact, changed};
 use super::create_source::{CodeProblem, PasswordProblem, SendProblem};
 use super::steps::CONFIRM_KEY;
 use super::view::actions;
 use super::view_steps::{escape_first, open};
-use super::{icons, view_create_phrase as later, Intent, Ui, EMAIL_KEY, PASSWORD_KEY};
+use super::{EMAIL_KEY, Intent, PASSWORD_KEY, Ui, icons, view_create_phrase as later};
+use crate::State;
 use crate::theme::scale::space;
-use crate::theme::tokens::{type_, Theme};
+use crate::theme::tokens::{Theme, type_};
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys};
 use crate::ui::kit;
-use crate::State;
 
 const NOT_SENT: &str = "We could not send the email. Check your connection and try again.";
 const BREACH_NOTE: &str = concat!(
@@ -33,7 +33,6 @@ pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {
         Step::Terms => terms(ui, k, t),
         Step::Password => password(ui, k, t),
         Step::Phrase => later::phrase(ui, k, t),
-        Step::Confirm => later::confirm(ui, k, t),
         Step::Device => later::device(ui, k, t),
         Step::Creating => later::creating(ui, k, t),
         Step::Ready => later::ready(ui, k, t),
