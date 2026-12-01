@@ -117,6 +117,9 @@ pub struct SignupAttempt {
     policy: Mutex<Option<SignupPolicy>>,
     /// Whether the worker has made the phrase (the window may then ask to draw it).
     phrase_made: Mutex<bool>,
+    /// Whether a draw of the phrase was lent (`with_phrase` ran `show`): core's "phrase was shown" gate. Saying it
+    /// was saved is refused until then.
+    phrase_shown: Mutex<bool>,
     /// The page the server named for signing up on the web.
     web: Mutex<Option<String>>,
     /// Bumped by every [`SignupAttempt::cancel`]: a call compares it with the value it started under.
@@ -139,6 +142,7 @@ impl SignupAttempt {
             flow: Mutex::new(None),
             policy: Mutex::new(None),
             phrase_made: Mutex::new(false),
+            phrase_shown: Mutex::new(false),
             web: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
@@ -167,6 +171,7 @@ impl SignupAttempt {
         }
         *locked(&self.policy) = None;
         *locked(&self.phrase_made) = false;
+        *locked(&self.phrase_shown) = false;
         *locked(&self.web) = None;
     }
 
@@ -208,6 +213,12 @@ impl SignupAttempt {
         let Ok(words) = flow.phrase_words() else { return };
         let borrowed: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
         show(&borrowed);
+        *locked(&self.phrase_shown) = true;
+    }
+
+    /// Whether a draw of the phrase was lent since it was made.
+    pub(crate) fn phrase_was_shown(&self) -> bool {
+        *locked(&self.phrase_shown)
     }
 
     fn with_flow<R>(&self, step: impl FnOnce(&mut SignupFlow) -> R) -> Option<R> {
@@ -401,6 +412,7 @@ impl<C: CredentialStores> Engine<C> {
                 return Err(SignupPasswordProblem::Left);
             }
             *locked(&attempt.phrase_made) = true;
+            *locked(&attempt.phrase_shown) = false;
             Ok(())
         })
     }
@@ -426,11 +438,16 @@ impl<C: CredentialStores> Engine<C> {
     /// answers `false` (the epoch is compared before and after, as every step does).
     pub fn signup_phrase_saved(&self, attempt: &SignupAttempt) -> bool {
         let epoch = attempt.epoch();
+        // The grid must have drawn the words: a phrase nobody was shown is not one that was saved.
+        if !attempt.phrase_was_shown() {
+            return false;
+        }
         let saved = attempt
             .with_flow(|flow| flow.acknowledge_phrase_saved())
             .is_some_and(|done| done.is_ok());
         if saved && attempt.current(epoch) {
             *locked(&attempt.phrase_made) = false;
+            *locked(&attempt.phrase_shown) = false;
         }
         saved && attempt.current(epoch)
     }

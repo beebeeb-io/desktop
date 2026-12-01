@@ -20,7 +20,7 @@ use super::create_source::{
     CodeProblem, CodeSent, CreateProblem, PasswordProblem, PasswordVerdict, SendProblem, SignUpEvent,
 };
 use super::source::NextAfterSignIn;
-use super::{EMAIL_KEY, FIRST_BUTTON_KEY, Intent, PASSWORD_KEY, Screen, TITLE_KEY, Ui};
+use super::{Intent, Screen, Ui, EMAIL_KEY, FIRST_BUTTON_KEY, PASSWORD_KEY, TITLE_KEY};
 
 /// The email code's field.
 pub const CODE_KEY: &str = "signup-code";
@@ -105,6 +105,8 @@ pub struct Create {
     pub(super) phrase_copy: Option<SecretCopy>,
     /// "Continue" was pressed on the phrase step: the engine is recording that the phrase was saved.
     recording: bool,
+    /// The engine would not record the phrase as saved (nothing was shown): the step says so.
+    phrase_problem: bool,
     creating: bool,
     create_problem: Option<CreateProblem>,
     pub(super) pictured: Option<Pictured>,
@@ -136,6 +138,7 @@ impl Create {
             recording: false,
             creating: false,
             create_problem: None,
+            phrase_problem: false,
             pictured: None,
         }
     }
@@ -262,6 +265,9 @@ impl Ui {
                 self.to(Step::Terms, TITLE_KEY);
             }
             Step::Phrase => {
+                if self.create.recording {
+                    return;
+                }
                 self.hide_phrase();
                 self.to(Step::Password, PASSWORD_KEY);
             }
@@ -569,9 +575,14 @@ impl Ui {
             return;
         }
         self.create.recording = true;
+        self.create.phrase_problem = false;
         self.create.pictured = None;
         self.source.begin_sign_up_phrase_saved();
         self.pump();
+    }
+
+    pub fn phrase_problem(&self) -> bool {
+        self.create.phrase_problem
     }
 
     pub fn recording_phrase(&self) -> bool {
@@ -718,6 +729,8 @@ impl Ui {
                         self.create.device.replace_text(system);
                     }
                     self.to(Step::Device, DEVICE_KEY);
+                } else {
+                    self.create.phrase_problem = true;
                 }
             }
             SignUpEvent::Created(result) if self.create.creating && self.at(Step::Creating) => {
@@ -754,8 +767,8 @@ impl Ui {
 // Scenes: each board frame, reached through the same calls a person's presses make
 // ---------------------------------------------------------------------------
 
-use super::create_source::{SignUpScript, sample};
-use super::source::{Script, board};
+use super::create_source::{sample, SignUpScript};
+use super::source::{board, Script};
 use crate::State;
 
 pub const FRAME_IDS: [&str; 12] = [

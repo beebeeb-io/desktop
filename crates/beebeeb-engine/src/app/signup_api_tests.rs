@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::{SignupAttempt, SignupHint, own_https_address};
+use super::{own_https_address, SignupAttempt, SignupHint};
 
 fn address(text: &str) -> Option<String> {
     own_https_address(Some(&json!(text)))
@@ -51,6 +51,23 @@ fn the_password_is_judged_by_cores_rules_with_no_server_numbers_yet() {
     );
     let strong = attempt.verdict("Mixed-Case-and-1-number");
     assert_eq!((strong.level, strong.hint), (4, SignupHint::None));
+}
+
+#[test]
+fn the_phrase_counts_as_shown_only_after_a_draw_was_lent() {
+    let attempt = SignupAttempt::new();
+    assert!(
+        !attempt.phrase_was_shown(),
+        "nothing drawn yet: signup_phrase_saved refuses"
+    );
+    // The grid asks, but the worker holds no flow: nothing is lent, so nothing was shown.
+    *super::locked(&attempt.phrase_made) = true;
+    attempt.with_phrase(&mut |_| {});
+    assert!(!attempt.phrase_was_shown());
+    *super::locked(&attempt.phrase_shown) = true;
+    assert!(attempt.phrase_was_shown());
+    attempt.cancel();
+    assert!(!attempt.phrase_was_shown());
 }
 
 #[test]

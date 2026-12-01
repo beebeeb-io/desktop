@@ -7,22 +7,22 @@
 //! no element label, no accessibility text, no shared layout cache, no `String`. The phrase is
 //! not held by the window: Continue asks the engine to record, in core, that it was saved.
 
-use rune::{El, el, row};
+use rune::{el, row, El};
 
-use super::create::{DEVICE_KEY, Pictured};
-use super::create_kit::{self as ck, Field, cact};
+use super::create::{Pictured, DEVICE_KEY};
+use super::create_kit::{self as ck, cact, Field};
 use super::create_source::CreateProblem;
 use super::view::actions;
 use super::view_create::{head, primary, state};
 use super::view_steps::{escape_first, open};
-use super::{Intent, Ui, icons};
-use crate::State;
+use super::{icons, Intent, Ui};
 use crate::theme::icons::{DOC_GENERIC, FILES};
 use crate::theme::scale::space;
 use crate::theme::tokens::Theme;
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
-use crate::ui::au_entry::{self, WORD_WIDTH, type_entry};
+use crate::ui::au_entry::{self, type_entry, WORD_WIDTH};
 use crate::ui::kit;
+use crate::State;
 
 // ---------------------------------------------------------------------------
 // DW-A39
@@ -117,6 +117,17 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             ck::checkbox(k, ui.phrase_saved(), "I have saved my recovery phrase offline.", false, t)
                 .on_press_tx(cact(Ui::toggle_saved)),
         )
+        .children(ui.phrase_problem().then(|| {
+            au::banner(
+                k,
+                Tone::Red,
+                &icons::INFO,
+                None,
+                Some("We could not record that you saved your recovery phrase. Check that the 12 words are showing, then try again."),
+                true,
+                t,
+            )
+        }))
         .child(actions(6.0).child(primary(
             k,
             "Continue",
