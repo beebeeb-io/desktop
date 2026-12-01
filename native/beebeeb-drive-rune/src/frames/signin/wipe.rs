@@ -23,9 +23,14 @@ impl Ui {
     ///   Under a lock that is Back's own path too: from the code to the lock's password.
     /// - Left as they are: a step on its way (its own answer ends it), a passkey dialog, a request to another device
     ///   (nothing secret is here before that device answers), the twelve words of a session that waits for its key
-    ///   (the session is the account's, not the step's: only the typed words go), and sign-up (its own screens).
+    ///   (the session is the account's, not the step's: only the typed words go), and sign-up (its own screens), except that the terms and the master key end the attempt: the words and the key
+    ///   were made at the code and may never have been shown (not while Continue is recording the key).
     pub fn window_closed(&mut self) {
-        if self.step_running() || self.passkey_waiting || matches!(self.screen, super::Screen::Create(_)) {
+        if self.step_running() || self.passkey_waiting {
+            return;
+        }
+        if matches!(self.screen, super::Screen::Create(_)) {
+            self.window_closed_in_create();
             return;
         }
         if matches!(

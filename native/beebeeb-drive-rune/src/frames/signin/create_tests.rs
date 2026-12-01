@@ -739,3 +739,29 @@ fn each_shown_word_says_its_place_of_twelve_and_never_the_word() {
         assert!(!tree.contains(&format!("\"{word}\"")), "a recovery word in the tree");
     }
 }
+
+fn cancels(calls: &Calls) -> usize {
+    calls.borrow().iter().filter(|call| **call == "cancel_sign_up").count()
+}
+
+#[test]
+fn signin_wipe_closing_the_window_on_the_terms_or_the_master_key_ends_the_attempt() {
+    for step in [Step::Terms, Step::Phrase] {
+        let (mut rt, calls) = walked_to(step, SignUpScript::default());
+        let before = cancels(&calls);
+        super::wipe::on_window_closed(&mut rt.state);
+        assert_eq!(cancels(&calls), before + 1, "{step:?}: the engine wipes the words and the key");
+        assert_eq!(at(&mut rt), Step::Email, "{step:?}: sign-up starts again at the email");
+        assert!(!ui(&mut rt).phrase_saved() && ui(&mut rt).create.phrase_copy.is_none());
+    }
+}
+
+#[test]
+fn signin_wipe_closing_the_window_while_the_key_is_being_recorded_leaves_it_to_the_answer() {
+    let (mut rt, calls) = walked_to(Step::Phrase, SignUpScript::default());
+    let before = cancels(&calls);
+    ui(&mut rt).create.recording = true;
+    super::wipe::on_window_closed(&mut rt.state);
+    assert_eq!(cancels(&calls), before);
+    assert_eq!(at(&mut rt), Step::Phrase);
+}

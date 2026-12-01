@@ -105,7 +105,7 @@ pub struct Create {
     /// The phrase on the clipboard, while this window put it there.
     pub(super) phrase_copy: Option<SecretCopy>,
     /// "Continue" was pressed on the phrase step: the engine is recording that the phrase was saved.
-    recording: bool,
+    pub(super) recording: bool,
     /// The engine would not record the phrase as saved (nothing was shown): the step says so.
     not_recorded: bool,
     creating: bool,
@@ -234,6 +234,20 @@ impl Ui {
         self.password.set_revealed(false);
         self.confirm.clear();
         self.create.reset();
+    }
+
+    /// The window closed on the terms or on the master key (not while "Continue" is recording it): the words and the
+    /// key were made at the code and may never have been shown, so the attempt ends here, wiped, and sign-up starts
+    /// again at the email when the window comes back. Other steps keep their screens (see `wipe.rs`).
+    pub(super) fn window_closed_in_create(&mut self) {
+        if !matches!(self.step(), Some(Step::Terms | Step::Phrase)) || self.create.recording {
+            return;
+        }
+        self.source.cancel_sign_up();
+        let from_sign_in = self.create.from_sign_in;
+        self.create.reset();
+        self.create.from_sign_in = from_sign_in;
+        self.to(Step::Email, EMAIL_KEY);
     }
 
     /// The back link, and Escape. DW-A43 has no Back and no Cancel while it runs.

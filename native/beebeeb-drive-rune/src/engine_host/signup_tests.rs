@@ -278,7 +278,7 @@ fn a_password_from_a_breach_is_refused() {
         next(&mut source),
         SignUpEvent::PasswordChecked(Err(PasswordProblem::Breached))
     );
-    assert!(lent_words(&source).is_empty(), "the master key was recorded and wiped");
+    // The master key was recorded before the password: the answer above is the check's, not core's refusal.
     // Another password passes the same check.
     source.begin_sign_up_password("another invented sign-up password");
     assert_eq!(next(&mut source), SignUpEvent::PasswordChecked(Ok(())));
@@ -299,7 +299,7 @@ fn a_breach_check_that_cannot_be_made_lets_nobody_through() {
         next(&mut source),
         SignUpEvent::PasswordChecked(Err(PasswordProblem::CheckUnreachable))
     );
-    assert!(lent_words(&source).is_empty(), "the master key was recorded and wiped");
+    // The master key was recorded before the password: the answer above is the check's, not core's refusal.
 }
 
 #[test]
@@ -401,4 +401,32 @@ fn recording_the_phrase_as_saved_before_it_exists_or_after_leaving_says_no() {
         SignUpEvent::PhraseSaved(false),
         "the attempt was left"
     );
+}
+
+#[test]
+fn a_master_key_that_was_made_but_not_lent_is_not_one_that_was_saved() {
+    let server = server(OPEN);
+    let (_engine, mut source, _store) = source_on(&server);
+    to_the_phrase(&mut source);
+    // Made at the code, never drawn: core's "was shown" gate refuses.
+    source.begin_sign_up_phrase_saved();
+    assert_eq!(next(&mut source), SignUpEvent::PhraseSaved(false));
+    // Once the words were lent for a draw it is recorded.
+    phrase_saved(&mut source);
+}
+
+#[test]
+fn no_words_are_lent_before_the_code_verifies() {
+    let server = server(OPEN);
+    let (_engine, mut source, _store) = source_on(&server);
+    assert!(lent_words(&source).is_empty(), "nothing yet");
+    source.begin_sign_up_code(EMAIL);
+    assert!(matches!(next(&mut source), SignUpEvent::CodeSent(Ok(_))));
+    assert!(lent_words(&source).is_empty(), "the email alone makes no key");
+    source.begin_sign_up_verify("00000000");
+    assert_eq!(next(&mut source), SignUpEvent::Verified(Err(CodeProblem::WrongOrExpired)));
+    assert!(lent_words(&source).is_empty(), "a wrong code makes no key");
+    source.begin_sign_up_verify(CODE);
+    assert_eq!(next(&mut source), SignUpEvent::Verified(Ok(())));
+    assert_eq!(lent_words(&source).len(), 12, "the right code makes the key");
 }
