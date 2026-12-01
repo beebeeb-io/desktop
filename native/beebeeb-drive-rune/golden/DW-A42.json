@@ -362,46 +362,10 @@
     "pad": "20px"
    }
   },
-  "back-icon": {
-   "kind": "icon",
-   "x": 467,
-   "y": 204.5,
-   "w": 14,
-   "h": 14,
-   "icon": [
-    "M15 5l-7 7 7 7"
-   ],
-   "filled": false,
-   "color": [
-    108,
-    104,
-    99,
-    255
-   ]
-  },
-  "back": {
-   "kind": "text",
-   "x": 485,
-   "y": 204,
-   "w": 28.03,
-   "h": 14.5,
-   "text": "Back",
-   "family": "sans",
-   "fontFamily": "Inter",
-   "size": 12,
-   "weight": 400,
-   "color": [
-    108,
-    104,
-    99,
-    255
-   ],
-   "tracking": 0
-  },
   "title": {
    "kind": "text",
    "x": 467,
-   "y": 255,
+   "y": 242,
    "w": 344,
    "h": 28,
    "text": "Name this PC",
@@ -422,7 +386,7 @@
   "subtitle": {
    "kind": "text",
    "x": 467,
-   "y": 289,
+   "y": 276,
    "w": 344,
    "h": 30,
    "text": "You'll see this name in Devices and sessions, and when you approve a sign-in on another device.",
@@ -443,7 +407,7 @@
   "btn-0": {
    "kind": "box",
    "x": 467,
-   "y": 434,
+   "y": 421,
    "w": 344,
    "h": 32,
    "bg": [
@@ -461,7 +425,7 @@
   "btn-0-label": {
    "kind": "text",
    "x": 580.82,
-   "y": 440.25,
+   "y": 427.25,
    "w": 116.35,
    "h": 19.5,
    "text": "Create my account",
@@ -482,7 +446,7 @@
   "field-0-label": {
    "kind": "text",
    "x": 469,
-   "y": 330,
+   "y": 317,
    "w": 340,
    "h": 15,
    "text": "Device name",
@@ -503,7 +467,7 @@
   "field-0": {
    "kind": "box",
    "x": 467,
-   "y": 351,
+   "y": 338,
    "w": 344,
    "h": 28,
    "bg": [
@@ -523,7 +487,7 @@
   "field-0-icon": {
    "kind": "icon",
    "x": 476,
-   "y": 357,
+   "y": 344,
    "w": 16,
    "h": 16,
    "icon": [
@@ -541,7 +505,7 @@
   "field-0-value": {
    "kind": "text",
    "x": 498,
-   "y": 357.5,
+   "y": 344.5,
    "w": 80.1,
    "h": 15.5,
    "text": "Anna-Laptop",
@@ -561,7 +525,7 @@
   "field-0-caret": {
    "kind": "box",
    "x": 579.1,
-   "y": 356,
+   "y": 343,
    "w": 1.5,
    "h": 17,
    "bg": [
@@ -577,7 +541,7 @@
   "field-0-msg": {
    "kind": "text",
    "x": 471,
-   "y": 385,
+   "y": 372,
    "w": 336,
    "h": 32,
    "text": "The system name is suggested. You can change it later in Devices and sessions.",
@@ -598,7 +562,7 @@
   "step-0": {
    "kind": "box",
    "x": 467,
-   "y": 235.5,
+   "y": 222.5,
    "w": 34,
    "h": 3,
    "bg": [
@@ -614,7 +578,7 @@
   "step-1": {
    "kind": "box",
    "x": 505,
-   "y": 235.5,
+   "y": 222.5,
    "w": 34.01,
    "h": 3,
    "bg": [
@@ -630,7 +594,7 @@
   "step-2": {
    "kind": "box",
    "x": 543.01,
-   "y": 235.5,
+   "y": 222.5,
    "w": 34,
    "h": 3,
    "bg": [
@@ -646,7 +610,7 @@
   "step-3": {
    "kind": "box",
    "x": 581.01,
-   "y": 235.5,
+   "y": 222.5,
    "w": 34,
    "h": 3,
    "bg": [
@@ -662,7 +626,7 @@
   "step-4": {
    "kind": "box",
    "x": 619.01,
-   "y": 235.5,
+   "y": 222.5,
    "w": 34,
    "h": 3,
    "bg": [
@@ -678,7 +642,7 @@
   "step-5": {
    "kind": "box",
    "x": 657.01,
-   "y": 235.5,
+   "y": 222.5,
    "w": 34,
    "h": 3,
    "bg": [
@@ -694,7 +658,7 @@
   "steps-count": {
    "kind": "text",
    "x": 701.01,
-   "y": 230,
+   "y": 217,
    "w": 39.61,
    "h": 14,
    "text": "6 of 6",
@@ -715,7 +679,7 @@
   "steps-name": {
    "kind": "text",
    "x": 750.62,
-   "y": 230,
+   "y": 217,
    "w": 60.38,
    "h": 14,
    "text": "This device",
