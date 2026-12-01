@@ -936,19 +936,11 @@ async fn test_sync_tick_seq_id_zero_bootstrap_then_takes_ops_path_not_resnapshot
         "seq_id": 0,
         "nodes": [ snap_node(&mk, only, "only.txt", None, false, 10) ],
     });
-    // Empty ops list at since=0 (nothing happened yet). Because the ops list
-    // is empty, the freshness-probe snapshot also fires; it returns seq_id 0,
-    // which is NOT < cursor(0), so it does NOT re-bootstrap.
+    // Empty ops list at since=0 (nothing happened yet), no head_seq. dm-110: the ops pull is the probe; no
+    // snapshot follows it.
     let ops_empty = serde_json::json!({ "since": 0, "ops": [] });
-    let probe = serde_json::json!({ "seq_id": 0, "nodes": [
-            snap_node(&mk, only, "only.txt", None, false, 10)
-        ] });
 
-    let server = SyncMockServer::start(vec![
-        ("200 OK".into(), boot),
-        ("200 OK".into(), ops_empty),
-        ("200 OK".into(), probe),
-    ]);
+    let server = SyncMockServer::start(vec![("200 OK".into(), boot), ("200 OK".into(), ops_empty)]);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), mk);
 
     // Tick 1: cursor UNSET → bootstrap snapshot, stores cursor Some(0).
@@ -963,14 +955,12 @@ async fn test_sync_tick_seq_id_zero_bootstrap_then_takes_ops_path_not_resnapshot
     sync_tick(&bridge, dir.path()).await.unwrap();
 
     let requests = server.finish();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2, "no probe snapshot after the empty ops page");
     assert_eq!(requests[0].path, "/api/v1/sync/snapshot", "tick1 = bootstrap");
     assert_eq!(
         requests[1].path, "/api/v1/sync/ops?since=0",
         "tick2 takes the ops delta path (NOT a re-bootstrap snapshot)"
     );
-    // The 3rd request is the empty-delta freshness probe, not a re-bootstrap.
-    assert_eq!(requests[2].path, "/api/v1/sync/snapshot");
     // The row from bootstrap survives (no spurious re-prune).
     assert!(bridge.db().get_file(only).unwrap().is_some());
 }
