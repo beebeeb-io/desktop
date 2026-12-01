@@ -378,6 +378,63 @@ impl StateDb {
         tx.commit()?;
         Ok(outcome)
     }
+    fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+    fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+    /// dm-110: seconds a failed snapshot keeps the next one away: 1 min, doubling to 30 min.
+    pub const SNAPSHOT_BACKOFF_MIN_SECS: i64 = 60;
+    pub const SNAPSHOT_BACKOFF_MAX_SECS: i64 = 1800;
+    /// dm-110: at most one snapshot per this many seconds for uploads waiting on their base.
+    pub const BASE_PENDING_SNAPSHOT_EVERY_SECS: i64 = 600;
+    /// dm-110: is a snapshot allowed at `now` (no failure back-off running)?
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn snapshot_backoff_until(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(Self::sync_state_i64(&conn, "snapshot_backoff_until")?.unwrap_or(0))
+    }
+    /// dm-110: a snapshot failed at `now`: back off (doubling, from `retry_after` at least).
+    /// Returns the seconds the next one waits.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_snapshot_failed(&self, now: i64, retry_after_secs: Option<i64>) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
+        let doubled = if prev <= 0 { Self::SNAPSHOT_BACKOFF_MIN_SECS } else { prev.saturating_mul(2) };
+        let step = doubled.min(Self::SNAPSHOT_BACKOFF_MAX_SECS);
+        let wait = step.max(retry_after_secs.unwrap_or(0));
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
+        Ok(wait)
+    }
+    /// dm-110: a snapshot landed at `now`: clears the back-off, stamps the time.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_snapshot_ok(&self, now: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until')",
+            [],
+        )?;
+        Self::set_sync_state_i64(&conn, "snapshot_last_ok_at", now)
+    }
+    /// dm-110: may an upload waiting for its base ask for a snapshot at `now`? Once per 10 minutes.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn base_pending_snapshot_due(&self, now: i64) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let last = Self::sync_state_i64(&conn, "snapshot_last_ok_at")?.unwrap_or(0);
+        Ok(now.saturating_sub(last) >= Self::BASE_PENDING_SNAPSHOT_EVERY_SECS)
+    }
     /// An upload waits for a snapshot to learn its base (spec §6.3.3).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn has_base_pending_uploads(&self) -> Result<bool> {
