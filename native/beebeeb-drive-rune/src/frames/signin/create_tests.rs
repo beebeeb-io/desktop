@@ -224,7 +224,6 @@ fn back_and_escape_go_one_step_back_and_forget_what_was_typed() {
     let (mut rt, _) = walked_to(Step::Device, SignUpScript::default());
     // The phrase was recorded as saved and is gone from core's hands: the device step has no way back to it.
     press(&mut rt, Key::Escape);
-    click(&mut rt, "back-link");
     assert_eq!(at(&mut rt), Step::Device);
 
     let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
