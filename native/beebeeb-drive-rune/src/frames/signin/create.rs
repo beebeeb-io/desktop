@@ -106,7 +106,7 @@ pub struct Create {
     /// "Continue" was pressed on the phrase step: the engine is recording that the phrase was saved.
     recording: bool,
     /// The engine would not record the phrase as saved (nothing was shown): the step says so.
-    phrase_problem: bool,
+    not_recorded: bool,
     creating: bool,
     create_problem: Option<CreateProblem>,
     pub(super) pictured: Option<Pictured>,
@@ -138,7 +138,7 @@ impl Create {
             recording: false,
             creating: false,
             create_problem: None,
-            phrase_problem: false,
+            not_recorded: false,
             pictured: None,
         }
     }
@@ -575,14 +575,14 @@ impl Ui {
             return;
         }
         self.create.recording = true;
-        self.create.phrase_problem = false;
+        self.create.not_recorded = false;
         self.create.pictured = None;
         self.source.begin_sign_up_phrase_saved();
         self.pump();
     }
 
-    pub fn phrase_problem(&self) -> bool {
-        self.create.phrase_problem
+    pub fn not_recorded(&self) -> bool {
+        self.create.not_recorded
     }
 
     pub fn recording_phrase(&self) -> bool {
@@ -730,7 +730,7 @@ impl Ui {
                     }
                     self.to(Step::Device, DEVICE_KEY);
                 } else {
-                    self.create.phrase_problem = true;
+                    self.create.not_recorded = true;
                 }
             }
             SignUpEvent::Created(result) if self.create.creating && self.at(Step::Creating) => {

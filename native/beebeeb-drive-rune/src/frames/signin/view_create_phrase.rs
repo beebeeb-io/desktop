@@ -117,7 +117,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             ck::checkbox(k, ui.phrase_saved(), "I have saved my recovery phrase offline.", false, t)
                 .on_press_tx(cact(Ui::toggle_saved)),
         )
-        .children(ui.phrase_problem().then(|| {
+        .children(ui.not_recorded().then(|| {
             au::banner(
                 k,
                 Tone::Red,
