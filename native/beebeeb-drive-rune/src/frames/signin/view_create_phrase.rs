@@ -132,7 +132,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
 
 pub fn device(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let c = ui.create_state();
-    head("Back", 6, "This device", t)
+    head("", 6, "This device", t)
         .child(au::heading(
             concat!("Name ", beebeeb_engine::device_word!()),
             Some("You'll see this name in Devices and sessions, and when you approve a sign-in on another device."),
