@@ -28,6 +28,8 @@ pub struct ApiClient {
     /// no default headers (so no `X-Beebeeb-*`), no cookies, no `Authorization`, redirects
     /// refused, https only (loopback http when the API itself is on loopback http).
     pub(super) storage_client: std::sync::OnceLock<Option<Client>>,
+    /// The pause after a 429, shared by every client of this account at this API base (`shared_rate_pause`).
+    pub(super) rate_pause: std::sync::Arc<RatePause>,
 }
 
 impl Drop for ApiClient {
@@ -49,6 +51,17 @@ impl zeroize::ZeroizeOnDrop for ApiClient {}
 /// The longest a bulk GET may run in all, however steadily its body arrives.
 const BULK_GET_CEILING: Duration = Duration::from_secs(15 * 60);
 
+/// The longest the body of a 429 is waited for before the pause starts from the header alone.
+const RATE_BODY_WAIT: Duration = Duration::from_secs(2);
+
+/// The `retry_after` (whole seconds) a 429's JSON body names, if it names one.
+pub(super) fn body_retry_after(body: &str) -> Option<u64> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let hint = value.get("retry_after")?;
+    hint.as_u64()
+        .or_else(|| hint.as_f64().filter(|secs| *secs >= 0.0).map(|secs| secs.ceil() as u64))
+}
+
 impl ApiClient {
     #[cfg(target_os = "windows")]
     pub fn credential_lifetime(&self) -> std::sync::Weak<()> {
@@ -68,6 +81,7 @@ impl ApiClient {
             .default_headers(provenance_headers())
             .build()
             .expect("reqwest client");
+        let rate_pause = shared_rate_pause(&base_url, &token);
         Self {
             #[cfg(target_os = "windows")]
             credential_lifetime: std::sync::Arc::new(()),
@@ -78,13 +92,43 @@ impl ApiClient {
             link: std::sync::Arc::new(crate::link_health::LinkMonitor::new()),
             direct_discovery: tokio::sync::Mutex::new(beebeeb_core::direct_transfer::DiscoveryCache::new()),
             storage_client: std::sync::OnceLock::new(),
+            rate_pause,
         }
+    }
+
+    /// Sign-out: drop the 429 pause and streak kept for this client's account, so the next sign-in starts clean.
+    pub fn forget_rate_pause(&self) {
+        forget_rate_pause(&self.base_url, &self.token);
+    }
+
+    /// [`Self::forget_rate_pause`] for a caller that holds the session's base and token but no client.
+    pub fn clear_rate_pause(base_url: &str, token: &str) {
+        forget_rate_pause(base_url, token);
+    }
+
+    /// The whole seconds a 429 asked this client to wait (the larger of its `Retry-After` header and its body's
+    /// `retry_after`), when `error` is one. A policy refusal always names its wait this way, unless it is a ban
+    /// without one.
+    pub fn rate_limited_wait(error: &DesktopApiError) -> Option<u64> {
+        match error {
+            DesktopApiError::HttpStatus { status, snippet } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                body_retry_after(snippet)
+            }
+            _ => None,
+        }
+    }
+
+    /// Tests: this client with a shorter 429 pause (`floor` doubling up to `cap`) so a refusal does not cost seconds.
+    #[cfg(test)]
+    pub(crate) fn with_rate_limits(mut self, floor: Duration, cap: Duration) -> Self {
+        self.rate_pause = std::sync::Arc::new(RatePause::with_limits(floor, cap));
+        self
     }
 
     /// This client with `timeout` for each request in place of the app's
     /// [`crate::link_health::API_REQUEST_TIMEOUT_SECS`]: for a listing that may move a whole tree on a slow link and
     /// that nobody waits on (task 2267's ownership proof, self-review F5).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.client = api_base_client_builder(&self.base_url)
             .timeout(timeout)
@@ -118,6 +162,7 @@ impl ApiClient {
             link: self.link.clone(),
             direct_discovery: tokio::sync::Mutex::new(beebeeb_core::direct_transfer::DiscoveryCache::new()),
             storage_client: std::sync::OnceLock::new(),
+            rate_pause: self.rate_pause.clone(),
         }
     }
 
@@ -296,13 +341,12 @@ impl ApiClient {
     // `GET`/`DELETE`/`POST` calls returning typed DTOs from `account_dto`.
     // Unlike the sync-engine binary paths above, they go through
     // `get_typed` / `send_with_retry`, which:
-    //   * retry on HTTP 429 (rate limit) — up to `MAX_429_RETRIES` extra
-    //     attempts — honouring `Retry-After` / `x-ratelimit-reset` for the
-    //     per-attempt wait (capped at `RETRY_WAIT_CAP_SECS`) and bounding the
-    //     CUMULATIVE wait at `RETRY_TOTAL_BUDGET_SECS` so a hammered endpoint
-    //     can't stall a view indefinitely. This makes a transient 429 (the prod
-    //     account-data endpoints currently 429 under load) retry gracefully
-    //     instead of surfacing "Couldn't load" to the view.
+    //   * on HTTP 429 (rate limit) start one pause every request of this account
+    //     waits out (`RatePause`: `Retry-After`, or a 2 s floor that doubles, with
+    //     jitter, capped at 60 s), and send a GET again (or a write that carries
+    //     an idempotency key) up to `MAX_429_RETRIES` times. Other writes surface
+    //     the 429: they are never replayed. A policy refusal (a ban, or a wait
+    //     above 60 s) comes back at once for every request: no pause, no resend.
     //   * surface a clean `<status>: <body-snippet>` error on any other
     //     non-2xx instead of reqwest's opaque default.
 
@@ -359,14 +403,13 @@ impl ApiClient {
         Ok(resp.json::<T>().await?)
     }
 
-    /// Internal: issue an arbitrary request (built by `build`) with bounded 429
-    /// backoff + retry, returning a 2xx response or a descriptive error.
+    /// Internal: issue an arbitrary request (built by `build`) with the shared 429 pause,
+    /// returning a 2xx response or a descriptive error.
     ///
-    /// On a 429 we read the server's hint (`Retry-After` seconds or
-    /// `x-ratelimit-reset` epoch-seconds), clamp it to a sane per-attempt cap,
-    /// sleep, and retry — up to `MAX_429_RETRIES` extra attempts and a total
-    /// sleep budget of `RETRY_TOTAL_BUDGET_SECS`. The final 429 (or a non-429
-    /// non-2xx at any point) is surfaced via `check_status`.
+    /// On a 429 the client's [`RatePause`] starts (the server's `Retry-After`, or a doubling
+    /// floor with jitter, capped at 60 s); every request waits for it before it is sent. A GET
+    /// (or a write with an idempotency key) is then sent again, up to `MAX_429_RETRIES` times;
+    /// any other request is not replayed and gets the 429 as its error.
     pub(super) async fn send_with_retry(
         &self,
         build: impl Fn() -> reqwest::RequestBuilder,
@@ -380,29 +423,68 @@ impl ApiClient {
         http: &reqwest::Client,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> ApiResult<reqwest::Response> {
-        let mut spent: u64 = 0;
+        Self::check_status(self.send_under_pause(http, build, true).await?).await
+    }
+
+    /// One API request under the shared 429 pause, for a caller with status branches of its own (404 = absent, a
+    /// typed refusal): every answer that is not a 429 comes back unchecked. `build` must not add `Authorization`;
+    /// it is added here.
+    ///
+    /// The request waits for a running pause before it goes out. A 429 starts the pause from the larger of the
+    /// `Retry-After` header and the body's `retry_after`. A GET (or a write with an idempotency key) is then sent
+    /// again, up to `MAX_429_RETRIES` times; any other request is sent exactly once and its 429 is the error
+    /// (`DesktopApiError::HttpStatus`), as is the last 429 of a request that was sent again.
+    ///
+    /// A policy refusal (`is_policy_refusal`: `"error": "banned"`, or a wait above 60 s) is never waited out and
+    /// never sent again, whatever the method: the 429 comes back at once and no pause starts. Its snippet names the
+    /// wait as `retry_after` ([`Self::rate_limited_wait`] reads it), also when only the header carried it.
+    ///
+    /// Only the 429 is handled here. A connection that fails, a timeout and a 502/503/504 come back at once and are
+    /// not sent again: these callers were single sends before they waited on the pause, and the layers above them
+    /// (the sync and transfer retries, the adapter's own read-again) already decide what a failure means.
+    pub(super) async fn send_paced(
+        &self,
+        http: &reqwest::Client,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> ApiResult<reqwest::Response> {
+        self.send_under_pause(http, build, false).await
+    }
+
+    /// The send loop behind [`Self::send_paced`] and [`Self::send_with_retry_on`]. `transport_retries` adds the
+    /// bounded resend after a connect failure, a timeout or a 502/503/504 (`transport_retry_decision`): the typed
+    /// data-layer wrappers have it, the engine's own calls do not.
+    async fn send_under_pause(
+        &self,
+        http: &reqwest::Client,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        transport_retries: bool,
+    ) -> ApiResult<reqwest::Response> {
         let mut attempt: u32 = 0;
         // Transport/5xx retries are counted apart from 429 retries; each class is bounded on its own.
         let mut transport_attempt: u32 = 0;
         // The last 502/503/504 seen: surfaced if the retry that followed it fails to connect at all.
         let mut held: Option<reqwest::Response> = None;
         loop {
+            self.rate_pause.wait().await;
             let request = build()
                 .header("Authorization", format!("Bearer {}", self.token))
                 .build()?;
             let idempotent = is_idempotent(request.method());
+            let again_after_429 = retries_after_429(&request);
             let resp = match http.execute(request).await {
                 Ok(resp) => resp,
                 Err(e) => {
                     if let Some(old) = held.take() {
-                        return Self::check_status(old).await;
+                        return Ok(old);
                     }
-                    if let Some(wait) = transport_retry_decision(
-                        transport_attempt,
-                        e.is_connect(),
-                        e.is_timeout() || e.is_request(),
-                        idempotent,
-                    ) {
+                    if transport_retries
+                        && let Some(wait) = transport_retry_decision(
+                            transport_attempt,
+                            e.is_connect(),
+                            e.is_timeout() || e.is_request(),
+                            idempotent,
+                        )
+                    {
                         tokio::time::sleep(wait).await;
                         transport_attempt += 1;
                         continue;
@@ -412,7 +494,8 @@ impl ApiClient {
                 }
             };
             self.link.note_status(resp.status(), now_unix_secs() as i64);
-            if matches!(resp.status().as_u16(), 502..=504)
+            if transport_retries
+                && matches!(resp.status().as_u16(), 502..=504)
                 && let Some(wait) = transport_retry_decision(transport_attempt, false, true, idempotent)
             {
                 tokio::time::sleep(wait).await;
@@ -420,25 +503,39 @@ impl ApiClient {
                 held = Some(resp);
                 continue;
             }
-            if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Self::check_status(resp).await;
+            let status = resp.status();
+            if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.rate_pause.answered();
+                return Ok(resp);
             }
-            // 429: decide whether (and how long) to wait before retrying.
-            let retry_after = header_secs(resp.headers(), reqwest::header::RETRY_AFTER.as_str());
-            let reset_in =
-                header_secs(resp.headers(), "x-ratelimit-reset").map(|epoch| epoch.saturating_sub(now_unix_secs()));
-            match retry_decision(attempt, spent, retry_after, reset_in) {
-                Some(wait) => {
-                    if wait > 0 {
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+            // 429: everyone waits; only a request that is safe to repeat is sent again. The body is a few bytes of
+            // JSON; one that does not arrive must not hold the pause back.
+            let header = header_secs(resp.headers(), reqwest::header::RETRY_AFTER.as_str());
+            let body = tokio::time::timeout(RATE_BODY_WAIT, resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let in_body = body_retry_after(&body);
+            let hint = header.max(in_body);
+            if is_policy_refusal(hint, &body) {
+                // The wait travels in the snippet; a body that does not name it (header only) is replaced by one
+                // that does.
+                let snippet = match hint {
+                    Some(secs) if in_body != hint => {
+                        let error = if is_banned(&body) { "banned" } else { "rate_limited" };
+                        serde_json::json!({ "error": error, "retry_after": secs }).to_string()
                     }
-                    spent = spent.saturating_add(wait);
-                    attempt += 1;
-                    // Loop back and retry.
-                }
-                // Budget/attempt exhausted — surface the 429 as a clean error.
-                None => return Self::check_status(resp).await,
+                    _ => body.chars().take(300).collect(),
+                };
+                return Err(DesktopApiError::HttpStatus { status, snippet });
             }
+            self.rate_pause.refused(hint);
+            if !again_after_429 || attempt >= MAX_429_RETRIES {
+                let snippet: String = body.chars().take(300).collect();
+                return Err(DesktopApiError::HttpStatus { status, snippet });
+            }
+            attempt += 1;
         }
     }
 

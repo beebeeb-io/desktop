@@ -2,20 +2,20 @@
 //! two limit dialogs (DW-0713 thumbnails and previews, DW-0714 downloaded files) and the
 //! question before downloaded copies are removed (DW-0780).
 
-use crate::State;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::space as sp;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{type_, Theme};
 use crate::ui::kit;
 use crate::ui::settings_controls::{self as controls, Emphasis};
-use crate::ui::settings_dialog::{self as dialogs, DIALOG_TITLE, Weight};
+use crate::ui::settings_dialog::{self as dialogs, Weight, DIALOG_TITLE};
 use crate::ui::settings_list::{self as lists, Item, Trailing};
 use crate::ui::settings_meter as meters;
 use crate::ui::settings_notice::{self as notices, Tone};
 use crate::ui::settings_shell::{self as shell, PANE_TITLE, SUB};
-use crate::ui::view_state::{ViewState, try_again, view_state};
+use crate::ui::view_state::{try_again, view_state, ViewState};
+use crate::State;
 use rune::tok::Family;
-use rune::{El, col, el, row};
+use rune::{col, el, row, El};
 
 use super::drive::{Control, Insights, Kept, KeptOnPc, UseKind};
 use super::{Dialog, SettingsUi};
@@ -35,9 +35,33 @@ fn previews_row_shown(shows: bool, previews: &KeptOnPc) -> bool {
     shows && !previews.used.is_empty() && previews.limit.max_gb > 0
 }
 
-/// Storage has no answer of its own: its usage arrives with the insights. Loading while that is out, Failed
-/// (with a retry that really asks again) when it did not come, never a blank " used of ".
+/// "Change limit" is drawn only where a limit really exists. On a Mac the downloaded copies are the File Provider's
+/// and nothing evicts to a size, so a limit there would be a button that does nothing.
+fn change_limit_shown(mac: bool, which: Kept) -> bool {
+    !(mac && which == Kept::Downloaded)
+}
+
+/// What the row says under its title: "367 MB of 20 GB", or on a Mac just the size ("of 0 GB" is no limit).
+fn kept_sub(mac: bool, which: Kept, used: &str, gb: u32) -> String {
+    if mac && which == Kept::Downloaded {
+        used.to_string()
+    } else {
+        format!("{used} of {gb} GB")
+    }
+}
+
+/// Whether the bar has its two figures. Once it has, the pane draws: the bar and what this PC keeps do not wait
+/// for the insights, whose rows by type fill in when they arrive.
+fn use_known(st: &super::drive::Storage) -> bool {
+    !st.used.is_empty() && !st.total.is_empty()
+}
+
+/// Only while the use itself is unknown: Loading while the read is out, Failed (with a retry that really asks
+/// again) when it did not come, never a blank " used of ".
 fn unanswered(ui: &SettingsUi, st: &super::drive::Storage, t: &Theme) -> Option<El> {
+    if use_known(st) {
+        return None;
+    }
     let why = match ui.drive.insights() {
         Insights::Loading => {
             return Some(view_state(
@@ -48,8 +72,7 @@ fn unanswered(ui: &SettingsUi, st: &super::drive::Storage, t: &Theme) -> Option<
             ));
         }
         Insights::Failed(why) => why.as_str(),
-        _ if st.used.is_empty() || st.total.is_empty() => "Beebeeb could not read how much space you use.",
-        _ => return None,
+        _ => "Beebeeb could not read how much space you use.",
     };
     Some(view_state(
         ViewState::Failed {
@@ -151,25 +174,20 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 s.settings.toast = Some("Thumbnails and previews cleared");
             }
         });
-        let change = controls::button(first + 1, "Change limit", None, Emphasis::Plain, t)
-            .on_press(move |s: &mut State| s.settings.open_limit(which));
-        let mut it = Item::new(Some(icon), which.title()).sub(format!("{} of {} GB", k.used, k.limit.gb));
+        let mac = cfg!(target_os = "macos");
+        let change = change_limit_shown(mac, which).then(|| {
+            controls::button(first + 1, "Change limit", None, Emphasis::Plain, t)
+                .on_press(move |s: &mut State| s.settings.open_limit(which))
+        });
+        let mut it = Item::new(Some(icon), which.title()).sub(kept_sub(mac, which, &k.used, k.limit.gb));
         if index > 0 {
             it = it.ruled();
         }
-        lists::item_with(
-            1,
-            index,
-            &it,
-            vec![
-                row()
-                    .key(format!("item-1-{index}-actions"))
-                    .gap(sp::S6)
-                    .child(clear)
-                    .child(change),
-            ],
-            t,
-        )
+        let mut actions = row().key(format!("item-1-{index}-actions")).gap(sp::S6).child(clear);
+        if let Some(change) = change {
+            actions = actions.child(change);
+        }
+        lists::item_with(1, index, &it, vec![actions], t)
     };
     let mut pc = vec![kept(0, 0, Kept::Downloaded, &ic::DOWNLOAD_TRAY, "Clear…")];
     if previews_row_shown(ui.drive.shows(Control::PreviewsRow), &st.previews) {
@@ -207,11 +225,13 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             ),
         lists::list(
             1,
-            Some("On this PC"),
+            Some(concat!("On ", beebeeb_engine::device_word!())),
             pc,
-            Some(
-                "Clearing only removes copies on this PC. Your files stay safe in Beebeeb, and your file list is always kept.",
-            ),
+            Some(concat!(
+                "Clearing only removes copies on ",
+                beebeeb_engine::device_word!(),
+                ". Your files stay safe in Beebeeb, and your file list is always kept."
+            )),
             t,
         ),
     ];
@@ -289,7 +309,10 @@ pub fn free_up(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             .on_press(|s: &mut State| {
                 s.settings.drive.clear(Kept::Downloaded);
                 s.settings.dialog = None;
-                s.settings.toast = Some("Downloaded copies removed from this PC");
+                s.settings.toast = Some(concat!(
+                    "Downloaded copies removed from ",
+                    beebeeb_engine::device_word!()
+                ));
             }),
         dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
@@ -298,7 +321,11 @@ pub fn free_up(ui: &SettingsUi, first: usize, t: &Theme) -> El {
         380.0,
         notices::tile(0, Tone::Neutral, &ic::DOWNLOAD_TRAY, t),
         &format!("Free up {used}?"),
-        "Downloaded copies are removed from this PC. Your files stay in Beebeeb and download again when you open them. Available offline files stay.",
+        concat!(
+            "Downloaded copies are removed from ",
+            beebeeb_engine::device_word!(),
+            ". Your files stay in Beebeeb and download again when you open them. Available offline files stay."
+        ),
         foot,
         t,
     )
@@ -323,10 +350,38 @@ mod tests {
         assert!(!previews_row_shown(true, &no_limit));
     }
 
-    fn keys_with(insights: crate::frames::settings::drive::Insights) -> Vec<String> {
+    #[test]
+    fn a_mac_has_no_change_limit_on_downloaded_files() {
+        assert!(!change_limit_shown(true, Kept::Downloaded));
+        assert!(change_limit_shown(true, Kept::Previews));
+        assert!(change_limit_shown(false, Kept::Downloaded));
+        assert_eq!(kept_sub(true, Kept::Downloaded, "367 MB", 0), "367 MB");
+        assert_eq!(kept_sub(false, Kept::Downloaded, "367 MB", 20), "367 MB of 20 GB");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn storage_on_a_mac_draws_clear_and_no_change_limit() {
         let mut state = crate::init();
         assert!(crate::frames::settings::scene("DW-0712", &mut state));
-        state.settings.drive = Box::new(BoardDrive::new().with_insights(insights));
+        state.settings.drive = Box::new(BoardDrive::new());
+        let env = rune::Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = rune::Runtime::new(state, crate::view, (958.0, 718.0), env);
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let said: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(said.iter().any(|t| t == "Clear…"), "{said:?}");
+        // Only the previews row has one.
+        assert_eq!(said.iter().filter(|t| *t == "Change limit").count(), 1, "{said:?}");
+    }
+
+    fn keys_of(drive: Box<dyn DriveSettings>) -> Vec<String> {
+        let mut state = crate::init();
+        assert!(crate::frames::settings::scene("DW-0712", &mut state));
+        state.settings.drive = drive;
         let env = rune::Env {
             system_dark: false,
             scale: 2.0,
@@ -337,14 +392,50 @@ mod tests {
         rt.elements().into_iter().filter_map(|e| e.key).collect()
     }
 
+    fn keys_with(insights: Insights) -> Vec<String> {
+        keys_of(Box::new(BoardDrive::new().with_insights(insights)))
+    }
+
+    /// The use is known and the insights are still out (or did not come): the bar and both cards draw at once,
+    /// with no loading state and no row by type that was not read.
+    #[test]
+    fn storage_draws_the_bar_and_this_device_before_the_insights_arrive() {
+        for insights in [Insights::Loading, Insights::Failed("offline".into()), Insights::Empty] {
+            let keys = keys_with(insights.clone());
+            assert!(keys.iter().any(|k| k == "usage"), "{insights:?}: the bar");
+            assert!(
+                keys.iter().any(|k| k == "item-1-0-actions"),
+                "{insights:?}: what this device keeps"
+            );
+            assert!(!keys.iter().any(|k| k == "loading"), "{insights:?}: no loading state");
+            assert!(
+                !keys.iter().any(|k| k == "storage-failed-retry"),
+                "{insights:?}: no failed state"
+            );
+        }
+    }
+
+    /// The use itself is unknown: Loading while the read is out, Failed with a retry when it did not come, never a
+    /// blank figure.
     #[test]
     fn storage_says_loading_and_failed_never_a_blank_figure() {
-        use crate::frames::settings::drive::Insights;
-        let loading = keys_with(Insights::Loading);
-        assert!(loading.iter().any(|k| k == "loading") && !loading.iter().any(|k| k == "usage"));
-        let failed = keys_with(Insights::Failed("offline".into()));
-        assert!(failed.iter().any(|k| k == "storage-failed-retry") && !failed.iter().any(|k| k == "usage"));
-        let ready = keys_with(Insights::Empty);
-        assert!(ready.iter().any(|k| k == "usage"));
+        let mut blank = BoardDrive::new().storage();
+        assert!(use_known(&blank));
+        blank.total = String::new();
+        assert!(!use_known(&blank), "half a figure is no figure");
+        blank.used = String::new();
+        assert!(!use_known(&blank));
+
+        let t = crate::theme::tokens::theme(false);
+        let said = |insights: Insights| {
+            let ui = SettingsUi {
+                drive: Box::new(BoardDrive::new().with_insights(insights)),
+                ..SettingsUi::default()
+            };
+            unanswered(&ui, &blank, &t).is_some()
+        };
+        assert!(said(Insights::Loading));
+        assert!(said(Insights::Failed("offline".into())));
+        assert!(said(Insights::Empty), "no use read: could not load, never a blank bar");
     }
 }

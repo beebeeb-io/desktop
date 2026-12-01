@@ -704,6 +704,7 @@ fn office_sheets_the_viewer_without_the_editor_has_no_surface() {
 }
 
 #[test]
+#[ignore = "timing: wall-clock frame budget; runs in the non-blocking Timing tests job (scripts/ci-timing-tests.txt)"]
 fn office_sheets_editing_keeps_the_frame_budget_at_the_cell_cap() {
     use std::time::{Duration, Instant};
     let cells = 65_536u32;
@@ -931,7 +932,7 @@ fn office_focus_palette_close_returns_to_the_sheets_grid() {
         viewers::ui(&mut rig.rt.state).expect("a file").office.over,
         Some(Over::Palette(_))
     );
-    assert!(open, "Ctrl+K from the grid opened the command search");
+    assert!(open, concat!(beebeeb_engine::primary_key!(), "K from the grid opened the command search"));
     assert_ne!(rig.focused().as_deref(), Some(GRID_KEY), "the search took the keyboard");
     rig.key(Key::Escape);
     assert!(

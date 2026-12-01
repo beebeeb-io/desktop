@@ -119,6 +119,7 @@ mod backup_upload;
 // LD-0113: the Backups root, the merge's moves and the device manifest.
 mod backup_root;
 mod chunk_frames;
+mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
 mod hydrate;
@@ -317,6 +318,8 @@ mod tests {
     mod parked_exit;
     // Task 2409: Try again on a change that failed.
     mod unsent_retry;
+    // Chunk lanes: a chunk that fails twice is sent again by its lane; the session completes whole.
+    mod chunk_lanes;
 
     use basics::{
         RecordedRequest, UploadMockServer, read_http_request_or_hangup, test_bridge, test_bridge_with_api,
@@ -562,6 +565,8 @@ pub use landing::{
 pub use staging_bases::FinderStagingBases;
 
 pub mod syncflow;
+// Folder digests (task 13): the sync drift check, started from the idle pull.
+mod drift_check;
 #[cfg(any(test, feature = "test-support"))]
 pub use syncflow::sync_tick;
 pub use syncflow::sync_tick_outcome;

@@ -1,6 +1,6 @@
+!
 # The words of every string literal and field name at the engine's and this crate's tracing calls, one per line,
 # sorted, lowercase. A test (vocabulary_sync.rs) fails, naming the words, when a log call's word is missing here.
-!
 $home
 +
 0x
@@ -28,6 +28,8 @@ accounts
 ack
 acknowledged
 acquire
+action
+active
 activity
 add
 added
@@ -85,6 +87,7 @@ authenticated
 auto-resolving
 auto_resolve_keep_both
 av1
+available
 away
 back
 backed-up
@@ -103,6 +106,7 @@ bases
 batch
 be
 beat
+became
 because
 beebeeb
 beebeeb-sync
@@ -113,11 +117,13 @@ belong
 belongs
 beside
 best-effort
+between
 bind
 binding
 bit
 bitmap
 blobs
+bookmarks
 bootstrapping
 both
 branch
@@ -144,6 +150,7 @@ candidate
 candidates
 cannot
 cap
+capped
 category
 cf
 cf_callback_info
@@ -166,6 +173,7 @@ child
 chosen
 chunk
 chunk_count
+chunks
 claims
 claims_cleared
 class
@@ -211,6 +219,7 @@ connected
 connection
 content
 content_unknown
+contents_checked
 context
 continued
 continuing
@@ -248,6 +257,7 @@ database
 dated
 db
 db_ms
+debt
 decision
 declared
 decline
@@ -264,6 +274,7 @@ dehydrated
 delete
 delete_count
 deleted
+delivered
 depth
 descendant
 descending
@@ -278,25 +289,32 @@ differ
 different
 differing
 differs
+digest
+digest_requests
+digests
 dir
 direct
 directory
 dirs
 dirs_listed
 disabled
+disagreeing
 discard
 discarded
 disk
+dismissed
 dispatch
 dispatched
 dnxhd
 does
+domain
 done
 down
 download
 downloaded
 downloading
 drained
+drift
 driver
 dropped
 dropping
@@ -375,10 +393,13 @@ filename
 files
 final
 finalization
+find
 finder
+finish
 finished
 fired
 first
+first-listing
 first_ids
 first_pass
 flac
@@ -390,6 +411,9 @@ folded
 folder
 folder_id
 folders
+folders_changed
+folders_from_cache
+folders_listed
 following
 follows
 for
@@ -414,9 +438,11 @@ further
 fuse
 gap
 gate
+generated
 generation
 getpwuid_r
 getthumbnail
+given
 given-up
 go
 goes
@@ -442,6 +468,7 @@ held_for_review
 held_key_replaced
 helper
 helper_ms
+here
 hevc
 hit
 holds
@@ -467,6 +494,7 @@ in
 in-flight
 in-progress
 in-sync
+in_flux
 incoming
 index
 indexed_file_count
@@ -511,6 +539,8 @@ known
 landed
 landed_after_ms
 landing
+lane
+lanes
 large
 last
 last_pass_at
@@ -525,6 +555,7 @@ legacy_state_dir
 len
 length
 let
+lifecycle
 lifetime
 limit
 limits
@@ -534,6 +565,8 @@ list_by_status
 listed
 listening
 listing
+listing_requests
+lists
 live
 load
 local
@@ -541,14 +574,17 @@ local_id
 local_prunable
 locally-removed
 locally-renamed
+location
 lock
 locked
+log
 longer
 longest_ms
 longest_rows
 looked
 lookup
 loop
+mac
 machine
 macos
 made
@@ -562,12 +598,14 @@ marks
 master
 match
 matched
+materialise
 materialized
 max
 max_attempts
 max_bytes
 max_new_uploads
 may
+mb
 meanwhile
 media
 merged
@@ -577,6 +615,7 @@ metadata
 mid-hydrate
 migrated
 migration
+millis
 min
 mine
 mints
@@ -593,6 +632,7 @@ moved_files
 moved_items
 moved_legacy_device_identity
 moved_legacy_lock
+moving
 mp2
 mp3
 mpeg2
@@ -635,6 +675,12 @@ notify_conflict
 notify_quota_warning
 notify_sync_complete
 now
+nscocoaerrordomain
+nsfileprovidererrordomain
+nsosstatuserrordomain
+nsposixerrordomain
+nsurlerrordomain
+nsworkspace
 null
 null-envelope
 object
@@ -646,6 +692,7 @@ offset
 ok
 old
 old_version
+older
 on
 on-demand
 on_disk_whole
@@ -693,8 +740,10 @@ ownership
 pace
 paced
 page
+pages
 panic
 panicked
+parallel
 parameters
 parent
 parent_id
@@ -708,6 +757,7 @@ passes
 password
 path
 paths
+pause
 paused
 payload
 pc
@@ -748,7 +798,9 @@ post-queue
 pre-upload
 presentation_read_failed
 presented
+preserved
 preserving
+preview
 previews
 previous
 primary
@@ -795,12 +847,14 @@ raised
 ran
 range
 ranges
+rate
 rc
 re-bootstrapping
 re-download
 re-materialise
 re-snapshot
 reach
+reached
 reaches
 reactivation
 read
@@ -808,6 +862,7 @@ read-only
 read_ms
 readable
 reader
+reading
 reads
 real
 reaps
@@ -819,6 +874,7 @@ receiver
 reconcile
 reconcile_os_state
 reconcile_placeholder_state
+reconciler
 record
 recorded
 records
@@ -835,6 +891,7 @@ refusing
 register
 registered
 registration
+reimport
 rejected
 rejecting
 relative
@@ -851,6 +908,7 @@ removing
 ren
 rename
 renamed
+reopened
 repair
 replaced
 replacement
@@ -864,6 +922,7 @@ requester
 requester_image
 requester_pid
 requesting
+requests
 required_length
 required_offset
 reset
@@ -876,9 +935,11 @@ resolving
 rest
 restart
 restarting
+restarts
 restore
 restore_bookkeeping_failed
 restored
+result
 resume
 resumed
 ret
@@ -910,6 +971,7 @@ same_payload
 sandbox
 save
 saved
+says
 scaffold
 scaffold_dropped
 scaffolded
@@ -920,6 +982,8 @@ scheduling
 scope
 sealed-key
 search
+search-index
+secs
 seeded
 seeding
 seen
@@ -941,6 +1005,7 @@ setting
 settings
 settled
 settling
+setup
 several
 shard
 shards
@@ -971,10 +1036,13 @@ size-resolve
 size_bytes
 sizes
 skipped
+skipped_gone
 skipping
+slides
 small
 smart
 snapshot
+so
 socket
 something
 sound
@@ -1092,9 +1160,11 @@ trashing
 tree
 tried
 tries
+trigger
 true_size_bytes
 trying
 ttl
+turn-off
 turned
 turned_off
 type
@@ -1104,6 +1174,7 @@ unavailable
 unchanged
 under
 undone
+unexpected
 unfinished
 uninstall
 unjournalled
@@ -1159,6 +1230,7 @@ vp8
 vp9
 w2
 w3
+wait
 waiting
 waits
 walk
@@ -1173,6 +1245,7 @@ web
 went
 were
 what
+when
 where
 which
 while
@@ -1183,6 +1256,7 @@ whose
 why
 will
 window
+window_secs
 windows
 wipe
 with

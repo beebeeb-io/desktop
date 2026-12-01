@@ -60,7 +60,7 @@ pub fn pane(source: &dyn AccountSource, t: &Theme) -> El {
         t,
     );
 
-    // The phrase was shown once, at sign-up, and never again: this row only says so. It is
+    // The master key was shown once, at sign-up, and never again: this row only says so. It is
     // text, not a button: no reveal, no re-authentication, no regenerate.
     let recovery = crate::ui::settings_list::list(
         1,
@@ -117,7 +117,7 @@ pub fn pane(source: &dyn AccountSource, t: &Theme) -> El {
         2,
         Some("This account uses"),
         products,
-        Some("State on this PC. One account and one master key; each product keeps its own keys."),
+        Some(concat!("State on ", beebeeb_engine::device_word!(), ". One account and one master key; each product keeps its own keys.")),
         t,
     );
 

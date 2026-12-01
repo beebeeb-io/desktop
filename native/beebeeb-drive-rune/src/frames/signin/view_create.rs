@@ -19,7 +19,11 @@ use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys};
 use crate::ui::kit;
 
 const NOT_SENT: &str = "We could not send the email. Check your connection and try again.";
-const BREACH_NOTE: &str = "Checked against known breaches on Beebeeb's own servers. Only a short hash prefix leaves this PC, never the password.";
+const BREACH_NOTE: &str = concat!(
+    "Checked against known breaches on Beebeeb's own servers. Only a short hash prefix leaves ",
+    beebeeb_engine::device_word!(),
+    ", never the password."
+);
 const BREACH_UNREACHABLE: &str = "We could not check this password against known breaches, and we do not let you continue without that check. Try again.";
 
 pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {
@@ -29,18 +33,22 @@ pub fn view(ui: &Ui, step: Step, k: &mut Keys, t: &Theme) -> El {
         Step::Terms => terms(ui, k, t),
         Step::Password => password(ui, k, t),
         Step::Phrase => later::phrase(ui, k, t),
-        Step::Confirm => later::confirm(ui, k, t),
         Step::Device => later::device(ui, k, t),
         Step::Creating => later::creating(ui, k, t),
         Step::Ready => later::ready(ui, k, t),
     }
 }
 
-/// The back link and the progress line every step starts with.
+/// The back link and the progress line every step starts with. An empty `back` draws no link:
+/// the device-name step has none (core wipes the phrase once it is acknowledged).
 pub(super) fn head(back: &str, step: usize, name: &str, t: &Theme) -> El {
-    au::column()
-        .child(au::back_link(back, &icons::BACK, t).on_press_tx(cact(Ui::create_back)))
-        .child(ck::steps_line(step, name, t))
+    let column = au::column();
+    let column = if back.is_empty() {
+        column
+    } else {
+        column.child(au::back_link(back, &icons::BACK, t).on_press_tx(cact(Ui::create_back)))
+    };
+    column.child(ck::steps_line(step, name, t))
 }
 
 /// The amber button at the foot of a step. Enter presses it while it is on.
@@ -94,7 +102,7 @@ fn email(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head(back, 1, "Email", t)
         .child(au::heading(
             "Create your Beebeeb account",
-            Some("Start with your email. Everything you store is encrypted on this PC before it leaves it, so we can't read any of it. The same account works in Drive, Pass, VPN, Chat and Mail."),
+            Some(concat!("Start with your email. Everything you store is encrypted on ", beebeeb_engine::device_word!(), " before it leaves it, so we can't read any of it. The same account works in Drive, Pass, VPN, Chat and Mail.")),
             false,
             t,
         ))
@@ -366,7 +374,11 @@ fn password(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let mut column = head("Back", 4, "Password", t)
         .child(au::heading(
             "Set a password",
-            Some("It unlocks your vault on this PC. Your master key stays the ultimate backup."),
+            Some(concat!(
+                "It unlocks your vault on ",
+                beebeeb_engine::device_word!(),
+                ". Your master key stays the ultimate backup."
+            )),
             false,
             t,
         ))

@@ -1,15 +1,15 @@
-//! Create an account, drawn, from the master key on: the phrase shown once (DW-A39), three
-//! of its words typed back (DW-A40, DW-A41), this device's name (DW-A42), the account being
+//! Create an account, drawn, from the master key on: the phrase shown once (DW-A39; no word
+//! is typed back, the two frames that did are retired), this device's name (DW-A42), the account being
 //! made (DW-A43) and "Your account is ready" (DW-A44).
 //!
 //! The phrase. DW-A39 is the one screen that shows it. The view borrows the twelve words from
 //! the source for this one draw and hands each to a secure text node (`au_entry::shown_secret`):
-//! no element label, no accessibility text, no shared layout cache, no `String`. The three
-//! words typed back are secure fields shown as typed, and the suggestions are secure text too.
+//! no element label, no accessibility text, no shared layout cache, no `String`. The phrase is
+//! not held by the window: Continue asks the engine to record, in core, that it was saved.
 
 use rune::{el, row, El};
 
-use super::create::{Pictured, DEVICE_KEY, WORD_KEYS};
+use super::create::{Pictured, DEVICE_KEY};
 use super::create_kit::{self as ck, cact, Field};
 use super::create_source::CreateProblem;
 use super::view::actions;
@@ -18,7 +18,7 @@ use super::view_steps::{escape_first, open};
 use super::{icons, Intent, Ui};
 use crate::theme::icons::{DOC_GENERIC, FILES};
 use crate::theme::scale::space;
-use crate::theme::tokens::{type_, Theme};
+use crate::theme::tokens::Theme;
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
 use crate::ui::au_entry::{self, type_entry, WORD_WIDTH};
 use crate::ui::kit;
@@ -98,7 +98,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head("Back", 5, "Master key", t)
         .child(au::heading(
             "Your master key",
-            Some("Your master key: 12 words. Your password only unlocks it on this device. Anyone with these words can open your files; without them, a forgotten password means the data is gone. Beebeeb can't recover it."),
+            Some("This master key protects Drive, Pass, VPN, Chat and Mail. The same 12 words."),
             false,
             t,
         ))
@@ -114,108 +114,25 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         ))
         .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).child(print))
         .child(
-            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key somewhere safe, outside Beebeeb.", false, t)
+            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key offline.", false, t)
                 .on_press_tx(cact(Ui::toggle_saved)),
         )
+        .children(ui.not_recorded().then(|| {
+            au::banner(
+                k,
+                Tone::Red,
+                &icons::INFO,
+                None,
+                Some("We could not record that you saved your master key. Check that the 12 words are showing, then try again."),
+                true,
+                t,
+            )
+        }))
         .child(actions(6.0).child(primary(
             k,
-            "I saved it, verify",
-            state(false, ui.phrase_saved()),
-            Ui::verify_saved,
-            t,
-        )))
-}
-
-// ---------------------------------------------------------------------------
-// DW-A40, DW-A41
-// ---------------------------------------------------------------------------
-
-/// The typed word's handlers cannot capture which field they belong to (`fn` pointers).
-const WORD_CHANGED: [fn(&mut Ui); 3] = [
-    |ui| ui.typed_word_changed(0),
-    |ui| ui.typed_word_changed(1),
-    |ui| ui.typed_word_changed(2),
-];
-const TAKE: [fn(&mut Ui); 4] = [
-    |ui| ui.take_suggestion(0),
-    |ui| ui.take_suggestion(1),
-    |ui| ui.take_suggestion(2),
-    |ui| ui.take_suggestion(3),
-];
-
-pub fn confirm(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
-    let c = ui.create_state();
-    let p = ui.confirm_positions();
-    let sub = format!(
-        "Type words {}, {} and {} of your master key.",
-        p[0] + 1,
-        p[1] + 1,
-        p[2] + 1
-    );
-    let mut column = head("Back", 5, "Confirm your master key", t).child(au::heading(
-        "Confirm your master key",
-        Some(sub.as_str()),
-        false,
-        t,
-    ));
-    for (i, at) in ui.confirm_positions().iter().enumerate() {
-        // The message stands under the middle field and does not say which word is wrong.
-        let wrong = ui.words_mismatch() && i == 1;
-        let label = format!("Word {}", at + 1);
-        let name = format!("Master key word {}", at + 1);
-        column = column.child(ck::field(
-            k,
-            Field {
-                label: &label,
-                name: Some(&name),
-                icon: None,
-                message: wrong.then_some("These words don't match your master key. Check them against what you saved."),
-                error: wrong,
-                mono: true,
-                pictured: c.pictured == Some(Pictured::Word(i)),
-            },
-            &c.words[i],
-            WORD_KEYS[i],
-            move |s: &mut State| &mut open(s).create.words[i],
-            ck::changed(WORD_CHANGED[i]),
-            escape_first,
-            None,
-            None,
-            t,
-        ));
-    }
-    let suggestions = ui.suggestions();
-    let mut offered = row().gap(space::S10).center_y();
-    if !suggestions.is_empty() {
-        offered = offered.child(kit::label(
-            "suggest-label",
-            "Suggestions:",
-            type_::CAPTION,
-            t.text_tertiary,
-        ));
-        for (i, word) in suggestions.iter().take(TAKE.len()).enumerate() {
-            offered = offered.child(ck::chip(i, word, t).on_press_tx(cact(TAKE[i])));
-        }
-    }
-    column
-        .child(
-            row()
-                .key("suggest-row")
-                .w_full()
-                .h(26.0)
-                .center_y()
-                .child(offered)
-                .child(el().grow(1.0))
-                .child(
-                    au_entry::link_in(k, "Show my master key", type_::CAPTION, 13.0, 0.875, t)
-                        .on_press_tx(cact(Ui::show_words_again)),
-                ),
-        )
-        .child(actions(6.0).child(primary(
-            k,
-            "Confirm",
-            state(ui.confirming(), ui.can_confirm_words()),
-            Ui::confirm_words,
+            "Continue",
+            state(ui.recording_phrase(), ui.phrase_saved()),
+            Ui::phrase_continue,
             t,
         )))
 }
@@ -226,9 +143,9 @@ pub fn confirm(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
 
 pub fn device(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let c = ui.create_state();
-    head("Back", 6, "This device", t)
+    head("", 6, "This device", t)
         .child(au::heading(
-            "Name this PC",
+            concat!("Name ", beebeeb_engine::device_word!()),
             Some("You'll see this name in Devices and sessions, and when you approve a sign-in on another device."),
             false,
             t,
@@ -284,7 +201,11 @@ pub fn creating(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         // No Back and no Cancel while it runs.
         None | Some(CreateProblem::CodeExpired) => au::column().child(ck::hero_ring(0.55, t)).child(au::heading(
             "Creating your account",
-            Some("Setting up account encryption on this PC. This takes a few seconds."),
+            Some(concat!(
+                "Setting up account encryption on ",
+                beebeeb_engine::device_word!(),
+                ". This takes a few seconds."
+            )),
             true,
             t,
         )),
@@ -333,18 +254,23 @@ fn first_name(email: &str) -> String {
 pub fn ready(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let email = ui.email.text.trim();
     let line = format!(
-        "{email} works in Drive, Pass, VPN, Chat and Mail. Sign in once on this PC; the other apps can continue as {}.",
-        first_name(email)
+        concat!(
+            "{email} works in Drive, Pass, VPN, Chat and Mail. Sign in once on ",
+            beebeeb_engine::device_word!(),
+            "; the other apps can continue as {}."
+        ),
+        first_name(email),
+        email = email
     );
     au::column()
         .child(au::hero_tile(&icons::CHECK, Tone::Green, 0.0, t))
         .child(au::heading("Your account is ready", Some(&line), true, t))
-        .child(ck::next_card(&FILES, "Set up Drive on this PC", t))
+        .child(ck::next_card(&FILES, concat!("Set up Drive on ", beebeeb_engine::device_word!()), t))
         .child(au::banner(
             k,
             Tone::Amber,
             &icons::LOCK,
-            Some("Encrypted on this PC"),
+            Some(concat!("Encrypted on ", beebeeb_engine::device_word!())),
             Some("Your master key was shown once and can't be shown again. It is the way back in if you lose your password and have no other signed-in device."),
             false,
             t,

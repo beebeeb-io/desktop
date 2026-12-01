@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 27] = [
+pub(super) const ACCOUNT_TABLES: [&str; 29] = [
     "owned_key_records",
     "files",
     "operation_queue",
@@ -47,6 +47,10 @@ pub(super) const ACCOUNT_TABLES: [&str; 27] = [
     "backup_root",
     // Chunk format v2: the highest version counter this device wrote or authenticated per file (file ids): the account's.
     "file_version_counters",
+    // Folder digests (task 13): the server folder digests the sync drift check trusts (folder ids): the account's.
+    "remote_folder_digests",
+    // fd-18: the backups' folder digests and listings (folder ids, file ids, names): the account's.
+    "backup_digest_cache",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
@@ -640,21 +644,21 @@ pub(super) fn is_content_kind(kind: &OperationKind) -> bool {
 }
 
 /// the `sync_state` keys of "Keep on this PC only" (`found_while_paused.rs`).
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 pub(super) const KEEP_JOURNAL_KEY: &str = "found_while_paused.keep_journal";
 
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 pub(super) const KEPT_DIR_KEY: &str = "found_while_paused.kept_dir";
 
 /// an op (aliased `o`) that creates its item on the server: a folder's
 /// create, or an upload whose metadata says it creates the file (`engine_bridge::is_create_file_operation`).
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 pub(super) const CREATE_OP_SQL: &str = "(o.kind = 'create_folder'
      OR (o.kind IN ('upload_version', 'upload_file')
          AND COALESCE(CASE WHEN json_valid(o.metadata_json) THEN json_extract(o.metadata_json, '$.operation') END = 'create_file', 0)))";
 
 /// A [`ProofOp`] from `op_id, file_id, parent_id, kind`.
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 pub(super) fn proof_op_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProofOp> {
     Ok(ProofOp {
         op_id: row.get(0)?,

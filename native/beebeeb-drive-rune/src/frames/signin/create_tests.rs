@@ -1,10 +1,10 @@
 //! Tests of sign-up (DW-A31 to DW-A44): every frame's scene, the whole flow from the keyboard,
 //! Back from every step, the engine's answers, and that the password, the master key, the
-//! email code and the words typed back are in no tree a tool or assistive technology can read.
+//! email code and the words shown are in no tree a tool or assistive technology can read.
 
 use rune::{Key, Runtime};
 
-use super::create::{CODE_KEY, DEVICE_KEY, FRAME_IDS, Step, WORD_KEYS, scene};
+use super::create::{CODE_KEY, DEVICE_KEY, FRAME_IDS, Step, scene};
 use super::create_source::{
     CodeProblem, CreateProblem, PasswordProblem, SendProblem, SignUpEvent, SignUpScript, sample,
 };
@@ -15,7 +15,7 @@ use super::{EMAIL_KEY, Intent, PASSWORD_KEY, Screen, TITLE_KEY, Ui};
 use crate::State;
 use crate::ui::kit;
 
-const HEADINGS: [&str; 14] = [
+const HEADINGS: [&str; 12] = [
     "Create your Beebeeb account",
     "Check your email",
     "Check your email",
@@ -25,9 +25,7 @@ const HEADINGS: [&str; 14] = [
     "Set a password",
     "Set a password",
     "Your master key",
-    "Confirm your master key",
-    "Confirm your master key",
-    "Name this PC",
+    concat!("Name ", beebeeb_engine::device_word!()),
     "Creating your account",
     "Your account is ready",
 ];
@@ -88,7 +86,6 @@ fn walked_to(step: Step, sign_up: SignUpScript) -> (Runtime<State>, Calls) {
         Step::Terms,
         Step::Password,
         Step::Phrase,
-        Step::Confirm,
         Step::Device,
     ];
     for now in order {
@@ -125,13 +122,6 @@ fn walked_to(step: Step, sign_up: SignUpScript) -> (Runtime<State>, Calls) {
                 tab_to(&mut rt, "btn-3");
                 press(&mut rt, Key::Enter);
             }
-            Step::Confirm => {
-                for (i, position) in sample::POSITIONS.iter().enumerate() {
-                    click(&mut rt, WORD_KEYS[i]);
-                    type_(&mut rt, board::WORDS[*position]);
-                }
-                press(&mut rt, Key::Enter);
-            }
             _ => unreachable!(),
         }
         assert_ne!(at(&mut rt), now, "the keys did not leave {now:?}");
@@ -153,7 +143,7 @@ fn every_frame_has_a_scene_its_heading_and_fits_the_window_in_both_themes() {
             );
         }
     }
-    assert_eq!(super::create::FRAMES.len(), 14);
+    assert_eq!(super::create::FRAMES.len(), 12);
 }
 
 #[test]
@@ -222,8 +212,8 @@ fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
             "sign_up_code",
             "sign_up_verify",
             "sign_up_password",
+            "sign_up_phrase_saved",
             "sign_up_phrase_left",
-            "sign_up_confirm",
             "sign_up_create"
         ]
     );
@@ -232,12 +222,11 @@ fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
 #[test]
 fn back_and_escape_go_one_step_back_and_forget_what_was_typed() {
     let (mut rt, _) = walked_to(Step::Device, SignUpScript::default());
+    // The phrase was recorded as saved and is gone from core's hands: the device step has no way back to it.
     press(&mut rt, Key::Escape);
-    assert_eq!(at(&mut rt), Step::Confirm);
-    assert!(ui(&mut rt).create.words.iter().all(|w| w.text.is_empty()));
-    click(&mut rt, "back-link");
-    assert_eq!(at(&mut rt), Step::Phrase);
-    assert!(!ui(&mut rt).phrase_saved(), "the box is unticked again");
+    assert_eq!(at(&mut rt), Step::Device);
+
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Password);
     assert!(ui(&mut rt).password.text.is_empty() && ui(&mut rt).confirm.text.is_empty());
@@ -519,7 +508,7 @@ fn the_shown_phrase_is_in_no_tree_and_no_label() {
         "the list and its places have names"
     );
     // Left, the screen draws no word: the source is told, and the words are asked for again only there.
-    let (mut rt, calls) = walked_to(Step::Confirm, SignUpScript::default());
+    let (mut rt, calls) = walked_to(Step::Device, SignUpScript::default());
     assert!(calls.borrow().contains(&"sign_up_phrase_left"));
     assert!(!has(&rt, "word-0-text-box"));
     let mut lent = false;
@@ -565,70 +554,25 @@ fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_c
 }
 
 #[test]
-fn three_words_are_typed_back_into_named_secure_fields_and_a_suggestion_fills_one() {
-    const WORD: &str = "xylophone";
-    let (mut rt, _) = walked_to(Step::Confirm, SignUpScript::default());
-    assert_eq!(focused(&rt).as_deref(), Some(WORD_KEYS[0]));
-    assert_eq!(said(&rt, "field-2-label").as_deref(), Some("Word 11"));
-    type_(&mut rt, "Xylo phone9");
-    assert_eq!(ui(&mut rt).create.words[0].text, WORD, "lowercase letters only");
-    let mut dumps = readable(&rt).to_vec();
-    dumps.push(("Debug", format!("{:?}", ui(&mut rt).create.words)));
-    for (name, dump) in &dumps {
-        assert!(!dump.contains(WORD), "the word is in the {name}");
-    }
-    assert!(dumps[1].1.contains("Master key word 3"), "the field has a name");
-    assert!(
-        !has(&rt, "chip-0"),
-        "nothing is offered for a word the list does not know"
-    );
-    assert!(!ui(&mut rt).can_confirm_words());
-
-    click(&mut rt, WORD_KEYS[2]);
-    type_(&mut rt, "thun");
-    let chip = info(&rt, "chip-0");
-    assert_eq!((chip.role, chip.label.as_deref()), ("button", Some("Use suggestion 1")));
-    for (name, dump) in &readable(&rt) {
-        assert!(
-            !dump.contains("thun"),
-            "what is typed, or what completes it, is in the {name}"
-        );
-    }
-    click(&mut rt, "chip-0");
-    assert_eq!(ui(&mut rt).create.words[2].text, "thunder");
-}
-
-#[test]
-fn words_that_do_not_match_are_said_without_saying_which_and_the_words_can_be_shown_again() {
-    let (mut rt, calls) = walked_to(Step::Confirm, SignUpScript::default());
-    for (i, word) in [board::WORDS[2], sample::WRONG_WORD, board::WORDS[10]]
-        .iter()
-        .enumerate()
-    {
-        click(&mut rt, WORD_KEYS[i]);
-        type_(&mut rt, word);
-    }
-    press(&mut rt, Key::Enter);
-    assert_eq!(at(&mut rt), Step::Confirm);
-    assert_eq!(info(&rt, "field-1-msg").role, "alert");
-    assert_eq!(
-        said(&rt, "field-1-msg").as_deref(),
-        Some("These words don't match your master key. Check them against what you saved.")
-    );
-    assert!(!has(&rt, "field-0-msg") && !has(&rt, "field-2-msg"));
-    // The same place whichever word is wrong.
-    ui(&mut rt).create.words[1].replace_text(board::WORDS[6]);
-    ui(&mut rt).create.words[2].replace_text("thus");
-    ui(&mut rt).confirm_words();
-    rt.invalidate();
-    rt.frame(0.0);
-    assert!(has(&rt, "field-1-msg") && !has(&rt, "field-2-msg"));
-    tab_to(&mut rt, "link-0-box");
-    press(&mut rt, Key::Enter);
-    assert_eq!(at(&mut rt), Step::Phrase);
+fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_device_name() {
+    let (mut rt, calls) = walked_to(Step::Phrase, SignUpScript::default());
+    assert_eq!(said(&rt, "btn-3-label").as_deref(), Some("Continue"));
+    // Not ticked: Continue does nothing, and the engine is not asked.
     assert!(!ui(&mut rt).phrase_saved());
-    assert!(has(&rt, "word-0-text-box"), "the words are on screen again");
-    assert_eq!(calls.borrow().iter().filter(|c| **c == "sign_up_confirm").count(), 2);
+    ui(&mut rt).phrase_continue();
+    assert_eq!(at(&mut rt), Step::Phrase);
+    assert!(!calls.borrow().contains(&"sign_up_phrase_saved"));
+    // Ticked: it goes to the device's name, with no word typed back.
+    tab_to(&mut rt, "check-0-row");
+    space(&mut rt);
+    assert!(ui(&mut rt).phrase_saved());
+    tab_to(&mut rt, "btn-3");
+    press(&mut rt, Key::Enter);
+    assert_eq!(at(&mut rt), Step::Device);
+    assert_eq!(
+        calls.borrow().iter().filter(|c| **c == "sign_up_phrase_saved").count(),
+        1
+    );
 }
 
 #[test]
@@ -700,7 +644,7 @@ fn an_answer_nobody_waits_for_changes_nothing() {
         SignUpEvent::CodeSent(Err(SendProblem::Offline)),
         SignUpEvent::Verified(Err(CodeProblem::WrongOrExpired)),
         SignUpEvent::PasswordChecked(Ok(())),
-        SignUpEvent::PhraseConfirmed(true),
+        SignUpEvent::PhraseSaved(true),
         SignUpEvent::Created(Ok(())),
     ] {
         rt.update(|s, _| s.signin.as_mut().unwrap().apply(SignInEvent::SignUp(event.clone())));
@@ -750,7 +694,6 @@ fn only_the_password_and_phrase_steps_are_named_secret_bearing() {
         Step::Terms,
         Step::Password,
         Step::Phrase,
-        Step::Confirm,
         Step::Device,
         Step::Creating,
         Step::Ready,
@@ -758,7 +701,7 @@ fn only_the_password_and_phrase_steps_are_named_secret_bearing() {
     .into_iter()
     .filter(|step| step.shows_secret())
     .collect();
-    assert_eq!(secret, [Step::Password, Step::Phrase, Step::Confirm]);
+    assert_eq!(secret, [Step::Password, Step::Phrase]);
 }
 
 #[test]
@@ -784,7 +727,10 @@ fn each_shown_word_says_its_place_of_twelve_and_never_the_word() {
         assert_eq!(nodes.len(), 1, "word-{i}");
         assert_eq!(nodes[0]["name"], format!("Word {}", i + 1));
         assert_eq!(nodes[0]["position"], i + 1, "{} of 12", i + 1);
-        assert_eq!(super::steps_tests::a11y_set_size_of(&rt, &format!("word-{i}")), Some(12));
+        assert_eq!(
+            super::steps_tests::a11y_set_size_of(&rt, &format!("word-{i}")),
+            Some(12)
+        );
     }
     let tree = rt.accessibility_json().to_string();
     for word in board::WORDS {

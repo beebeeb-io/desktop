@@ -18,12 +18,10 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use zeroize::Zeroizing;
-
 use beebeeb_engine::app::CredentialStores;
 use beebeeb_engine::app::Engine;
 use beebeeb_engine::app::signup_api::{
-    SignupCodeProblem, SignupCreateProblem, SignupHint, SignupPasswordProblem, SignupSendProblem, word_suggestions,
+    SignupCodeProblem, SignupCreateProblem, SignupHint, SignupPasswordProblem, SignupSendProblem,
 };
 
 use super::{Answer, EngineSignInSource, WAITS, Wait, secret};
@@ -31,9 +29,6 @@ use crate::frames::signin::create_source::{
     CodeProblem, CodeSent, CreateProblem, PasswordProblem, PasswordVerdict, SendProblem, SignUpEvent,
 };
 use crate::frames::signin::source::SignInEvent;
-
-/// How many words are offered under what is typed.
-const SUGGESTIONS: usize = 4;
 
 /// The longest name a device may have (the screen's own rule, `DEVICE_NAME_MAX`).
 const DEVICE_NAME_FALLBACK: &str = "This computer";
@@ -81,7 +76,7 @@ pub(super) const SIGN_UP_WAITS: [Wait; 6] = [
     Wait::SignUpCode,
     Wait::SignUpVerify,
     Wait::SignUpPassword,
-    Wait::SignUpConfirm,
+    Wait::SignUpPhraseSaved,
     Wait::SignUpCreate,
     Wait::SignUpTick,
 ];
@@ -186,23 +181,13 @@ impl<C: CredentialStores> EngineSignInSource<C> {
         );
     }
 
-    pub(super) fn signup_begin_confirm(&mut self, words: &[&str]) {
+    pub(super) fn signup_begin_phrase_saved(&mut self) {
         let attempt = self.signup.clone();
-        let words: Vec<Zeroizing<String>> = words.iter().map(|word| secret(word)).collect();
         self.ask(
-            Wait::SignUpConfirm,
-            event(SignUpEvent::PhraseConfirmed(false)),
-            move |engine| {
-                let typed: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
-                event(SignUpEvent::PhraseConfirmed(
-                    engine.signup_confirm_phrase(&attempt, &typed),
-                ))
-            },
+            Wait::SignUpPhraseSaved,
+            event(SignUpEvent::PhraseSaved(false)),
+            move |engine| event(SignUpEvent::PhraseSaved(engine.signup_phrase_saved(&attempt))),
         );
-    }
-
-    pub(super) fn signup_suggestions(&self, typed: &str) -> Vec<&'static str> {
-        word_suggestions(typed, SUGGESTIONS)
     }
 
     pub(super) fn signup_device_name(&self) -> String {
@@ -234,7 +219,7 @@ impl<C: CredentialStores> EngineSignInSource<C> {
             attempt.cancel();
             engine.wake_host();
         });
-        if !self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok()) {
+        if self.jobs.as_ref().is_none_or(|jobs| jobs.send(job).is_err()) {
             // No worker to wipe in: wipe here, waiting for a step that holds the flow.
             self.signup.cancel();
         }

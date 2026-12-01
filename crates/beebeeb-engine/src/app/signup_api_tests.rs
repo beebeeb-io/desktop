@@ -1,10 +1,10 @@
-//! The pure parts of creating an account: which addresses the engine keeps, the password's verdict, the word list,
+//! The pure parts of creating an account: which addresses the engine keeps, the password's verdict
 //! and an attempt that was left. The steps against a server are tested through the native source
 //! (`engine_host/signup_tests.rs`), on the engine's fake server.
 
 use serde_json::json;
 
-use super::{SignupAttempt, SignupHint, own_https_address, word_suggestions};
+use super::{own_https_address, SignupAttempt, SignupHint};
 
 fn address(text: &str) -> Option<String> {
     own_https_address(Some(&json!(text)))
@@ -54,25 +54,32 @@ fn the_password_is_judged_by_cores_rules_with_no_server_numbers_yet() {
 }
 
 #[test]
-fn words_complete_what_is_typed_up_to_the_limit_and_nothing_for_nothing() {
-    assert!(word_suggestions("", 4).is_empty());
-    let some = word_suggestions("th", 3);
-    assert_eq!(some.len(), 3);
-    assert!(some.iter().all(|word| word.starts_with("th")));
-    assert!(word_suggestions("qqqq", 4).is_empty());
+fn the_phrase_counts_as_shown_only_after_a_draw_was_lent() {
+    let attempt = SignupAttempt::new();
+    assert!(
+        !attempt.phrase_was_shown(),
+        "nothing drawn yet: signup_phrase_saved refuses"
+    );
+    // The grid asks, but the worker holds no flow: nothing is lent, so nothing was shown.
+    *super::locked(&attempt.phrase_made) = true;
+    attempt.with_phrase(&mut |_| {});
+    assert!(!attempt.phrase_was_shown());
+    *super::locked(&attempt.phrase_shown) = true;
+    assert!(attempt.phrase_was_shown());
+    attempt.cancel();
+    assert!(!attempt.phrase_was_shown());
 }
 
 #[test]
 fn a_left_attempt_holds_nothing_and_calls_that_started_before_see_it() {
     let attempt = SignupAttempt::new();
     let epoch = attempt.epoch();
-    *super::locked(&attempt.positions) = Some([1, 2, 3]);
+    *super::locked(&attempt.phrase_made) = true;
     *super::locked(&attempt.web) = Some("https://beebeeb.io/x".to_string());
-    assert_eq!(attempt.confirm_positions(), Some([1, 2, 3]));
     attempt.leave();
     assert!(!attempt.current(epoch), "a call that began before sees it was left");
     attempt.cancel();
-    assert_eq!(attempt.confirm_positions(), None);
+    assert!(!*super::locked(&attempt.phrase_made));
     assert_eq!(attempt.web_address(), None);
     let mut lent = false;
     attempt.with_phrase(&mut |_| lent = true);

@@ -41,7 +41,7 @@ thread_local! {
 }
 
 /// one `files` row as the ownership proof judges it.
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofRow {
     pub file_id: String,
@@ -57,7 +57,7 @@ pub struct ProofRow {
 }
 
 /// one queued operation, by what it acts on.
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofOp {
     pub op_id: String,
@@ -68,7 +68,7 @@ pub struct ProofOp {
 }
 
 /// one change held as `found_while_paused`, as the card counts it.
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldChange {
     pub op_id: String,
@@ -653,6 +653,10 @@ mod system_role;
 mod thumbnail_flag;
 // dc-136b: a row whose newest server name could not be read.
 mod name_unreadable;
+// Folder digests (task 13): what the sync drift check trusts of the server tree, and the mirror reads it compares.
+pub(crate) mod folder_digests;
+// fd-18: the backup digest cache, kept across restarts.
+pub(crate) mod backup_digest_cache;
 mod test_hooks;
 // Task 2409: the changes "Not sent" counts, one row each.
 mod unsent;

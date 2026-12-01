@@ -1,7 +1,7 @@
-//! Writer-provenance headers and the bounded 429 retry policy.
+//! Writer-provenance headers, the shared 429 pause and the bounded retry policy.
 //!
-//! Owns: the `X-Beebeeb-Client*` values every request carries and
-//! `retry_decision`'s backoff arithmetic. Must not: touch the network or the
+//! Owns: the `X-Beebeeb-Client*` values every request carries, the 429 pause
+//! (`RatePause`) and the transport retry arithmetic. Must not: touch the network or the
 //! client's credentials. Tests: `api_client/tests/` (provenance and retry).
 
 use super::*;
@@ -61,30 +61,24 @@ pub fn provenance_headers() -> HeaderMap {
     headers
 }
 
-// ── 429 backoff/retry tuning (account-data GETs) ───────────────────────────────
-//
-// The account-data endpoints (auth/me, billing/*, account/*, clients/*) can 429
-// under load. The client must ride out a transient 429 rather than surfacing a
-// "Couldn't load" to the view, but must stay BOUNDED — it is not a hot loop and
-// must never hang a view waiting on a hammered endpoint.
+// ── 429 retry bounds ───────────────────────────────────────────────────────────
 //
 /// Extra attempts after the first 429 (so up to 1 + this total requests).
 pub(super) const MAX_429_RETRIES: u32 = 3;
 
-/// Hard cap on any SINGLE backoff wait, regardless of what the server asks for.
-/// Protects against an absurd `Retry-After`/`x-ratelimit-reset` value pinning a
-/// view. ~5s keeps the UI responsive while still letting a short window clear.
+// The three constants below and `retry_decision` are the old per-request 429 backoff. Only `previews.rs`
+// (`preview_retry_wait`) still calls it; everything else waits on the shared `RatePause` further down.
+
+/// Hard cap on any SINGLE backoff wait of `retry_decision`, regardless of what the server asks for.
 pub(super) const RETRY_WAIT_CAP_SECS: u64 = 5;
 
 /// Cap on the CUMULATIVE time spent sleeping across all retries for one call.
 pub(super) const RETRY_TOTAL_BUDGET_SECS: u64 = 8;
 
-/// Backoff used when the server gives no usable hint (no Retry-After / reset).
+/// Backoff used when the server gives no usable hint (no `Retry-After`).
 pub(super) const RETRY_DEFAULT_WAIT_SECS: u64 = 1;
 
-/// Current UNIX time in seconds (for interpreting `x-ratelimit-reset`, which is
-/// an absolute epoch). Falls back to 0 on the (impossible) pre-epoch clock so
-/// the reset delta just reads as "0s" rather than panicking.
+/// Current UNIX time in seconds. Falls back to 0 on the (impossible) pre-epoch clock rather than panicking.
 pub(super) fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -131,6 +125,197 @@ pub(super) fn retry_decision(attempt: u32, spent: u64, retry_after: Option<u64>,
     let remaining = RETRY_TOTAL_BUDGET_SECS.saturating_sub(spent);
     let wait = wait.min(remaining);
     Some(wait)
+}
+
+// ── Shared 429 pause (one per account and API base) ────────────────────────────
+//
+// A 429 means the account is over its window, so every request of the account waits, not only the refused one and
+// not only those of the client that met it: about 30 call sites build a client for one call, and they all take the
+// account's pause from `shared_rate_pause`.
+// The wait is defined by `beebeeb_core::retry::rate_limit_wait_ms` (the epic's Client pause rule); this is the
+// engine's own copy of it until its core pin moves to a revision that has the function:
+//
+//   base = max(min(2 s << streak, 60 s), min(Retry-After, MAX_RETRY_AFTER_SECONDS))
+//   wait = base + 0-25 % of base (random)
+//
+// The 60 s cap bounds the doubling floor only: a server wait above 60 s is waited in full. `x-ratelimit-reset` is
+// not read. A 429 that arrives while a pause runs does not start or double a new one, and the streak ends on the
+// first answer that is not a 429. Only requests that are safe to send twice (a GET, or a write carrying an
+// idempotency key) are sent again on their own; the rest surface the 429.
+//
+// A policy refusal (`is_policy_refusal`: a ban, or a wait above 60 s) is not a pause: nobody sleeps through it and
+// nothing is sent again. The refused request gets its 429 back at once, with the wait.
+
+/// The shortest pause after a 429; doubles with each refusal in a row. Core: `RATE_LIMIT_WAIT_FLOOR_MS`.
+pub(super) const RATE_FLOOR: Duration = Duration::from_secs(2);
+
+/// Where the doubling floor stops. Not a cap on the server's `Retry-After`. Core: `RATE_LIMIT_WAIT_CAP_MS`.
+pub(super) const RATE_CAP: Duration = Duration::from_secs(60);
+
+/// The most jitter added on top of a pause, in percent of it. Core: `CLIENT_429_WAIT_JITTER_PERCENT`.
+pub(super) const RATE_JITTER_PERCENT: u64 = 25;
+
+/// A server wait above this many seconds is a policy refusal, not a pause.
+pub(super) const POLICY_REFUSAL_SECS: u64 = beebeeb_core::retry::CLIENT_429_POLICY_REFUSAL_SECONDS;
+
+/// Whether a 429 is a policy refusal: the body says `"error": "banned"`, or the wait (`hint`: the larger of the
+/// `Retry-After` header and the body's `retry_after`) is above [`POLICY_REFUSAL_SECS`].
+pub(super) fn is_policy_refusal(hint: Option<u64>, body: &str) -> bool {
+    hint.is_some_and(|secs| secs > POLICY_REFUSAL_SECS) || is_banned(body)
+}
+
+pub(super) fn is_banned(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| value["error"] == "banned")
+}
+
+/// The header that makes a write safe to send twice.
+pub(super) const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+/// Whether a request refused with 429 may be sent again without the caller's say: it was not processed, but a
+/// write the server may have half-applied is only repeated when its idempotency key lets the server dedupe it.
+pub(super) fn retries_after_429(request: &reqwest::Request) -> bool {
+    matches!(
+        *request.method(),
+        reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
+    ) || request.headers().contains_key(IDEMPOTENCY_KEY_HEADER)
+}
+
+/// The pause after the `streak`-th refusal in a row (0 for the first): `beebeeb_core::retry::rate_limit_wait_ms`
+/// with the floor and its cap as arguments. `jitter_permille` (0..=1000) picks how much of the 25 % is added.
+pub(super) fn rate_limit_wait(
+    streak: u32,
+    retry_after: Option<u64>,
+    floor: Duration,
+    cap: Duration,
+    jitter_permille: u32,
+) -> Duration {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let (floor_ms, cap_ms) = (millis(floor), millis(cap));
+    let ladder = floor_ms.saturating_mul(1u64 << streak.min(32)).min(cap_ms);
+    let hint = retry_after
+        .unwrap_or(0)
+        .min(beebeeb_types::limits::MAX_RETRY_AFTER_SECONDS)
+        .saturating_mul(1000);
+    let base = ladder.max(hint);
+    let jitter = base.saturating_mul(RATE_JITTER_PERCENT * u64::from(jitter_permille.min(1000))) / 100_000;
+    Duration::from_millis(base.saturating_add(jitter))
+}
+
+pub(super) struct PauseState {
+    pub(super) until: Option<tokio::time::Instant>,
+    pub(super) streak: u32,
+}
+
+/// What an account's clients know about being refused: shared by every request any of them sends.
+pub(super) struct RatePause {
+    pub(super) state: std::sync::Mutex<PauseState>,
+    floor: Duration,
+    cap: Duration,
+}
+
+impl RatePause {
+    pub(super) fn new() -> Self {
+        Self::with_limits(RATE_FLOOR, RATE_CAP)
+    }
+
+    pub(super) fn with_limits(floor: Duration, cap: Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PauseState { until: None, streak: 0 }),
+            floor,
+            cap,
+        }
+    }
+
+    /// Returns once no pause is running.
+    pub(super) async fn wait(&self) {
+        loop {
+            let until = self.state.lock().unwrap_or_else(|e| e.into_inner()).until;
+            match until {
+                Some(at) if at > tokio::time::Instant::now() => tokio::time::sleep_until(at).await,
+                _ => return,
+            }
+        }
+    }
+
+    /// A 429 came back. Starts the pause, unless one is already running: the refusals of one burst are one event
+    /// and do not double the wait again. A wait above [`POLICY_REFUSAL_SECS`] starts none: it is a policy refusal,
+    /// which the caller returns instead of waiting out.
+    pub(super) fn refused(&self, retry_after: Option<u64>) {
+        if retry_after.is_some_and(|secs| secs > POLICY_REFUSAL_SECS) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        if state.until.is_some_and(|at| at > now) {
+            return;
+        }
+        let jitter: u32 = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=1000);
+        let wait = rate_limit_wait(state.streak, retry_after, self.floor, self.cap, jitter);
+        state.until = Some(now + wait);
+        state.streak = state.streak.saturating_add(1);
+    }
+
+    /// A request got an answer that is not a 429: the streak ends.
+    pub(super) fn answered(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).streak = 0;
+    }
+}
+
+// ── The registry: one pause per (API base, account) in the process ─────────────
+
+/// How long a pause nobody holds is kept after it ran out, so that a run of one-call clients keeps its streak. In
+/// tests an unheld pause goes at once: a later test may be handed the same loopback port.
+const UNHELD_PAUSE_KEEP: Duration = if cfg!(any(test, feature = "test-support")) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(300)
+};
+
+/// The API base and a SHA-256 of the session token. The token is what every client of one signed-in account has in
+/// common; the digest keeps the token itself out of a map that outlives the clients.
+type PauseKey = (String, [u8; 32]);
+
+type PauseRegistry = std::sync::Mutex<std::collections::HashMap<PauseKey, std::sync::Arc<RatePause>>>;
+
+fn pause_registry() -> &'static PauseRegistry {
+    static REGISTRY: std::sync::OnceLock<PauseRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+fn pause_key(base_url: &str, token: &str) -> PauseKey {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"beebeeb-engine/rate-pause/v1\0");
+    hasher.update(token.as_bytes());
+    (base_url.trim_end_matches('/').to_string(), hasher.finalize().into())
+}
+
+/// The pause of the account `token` signs in to at `base_url`: the same one for every client built with them.
+pub(super) fn shared_rate_pause(base_url: &str, token: &str) -> std::sync::Arc<RatePause> {
+    let mut registry = pause_registry().lock().unwrap_or_else(|e| e.into_inner());
+    // Entries of sessions that ended (no client left, pause long over) go here, so the map cannot grow.
+    let now = tokio::time::Instant::now();
+    registry.retain(|_, pause| {
+        std::sync::Arc::strong_count(pause) > 1 || {
+            let state = pause.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .until
+                .is_some_and(|at| at > now || (state.streak > 0 && at + UNHELD_PAUSE_KEEP > now))
+        }
+    });
+    registry
+        .entry(pause_key(base_url, token))
+        .or_insert_with(|| std::sync::Arc::new(RatePause::new()))
+        .clone()
+}
+
+/// Sign-out: the account's pause and streak are dropped. A client still alive keeps the one it holds; the next
+/// client built for this base and token starts clean.
+pub(super) fn forget_rate_pause(base_url: &str, token: &str) {
+    pause_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pause_key(base_url, token));
 }
 
 // ── Transport / 5xx retry (bounded) ────────────────────────────────────────────

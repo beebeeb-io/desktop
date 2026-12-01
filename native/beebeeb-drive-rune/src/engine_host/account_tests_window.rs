@@ -145,7 +145,7 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
         "backup codes",
         "Nothing to do",
         " of 7",
-        "anyone using this PC",
+        &beebeeb_engine::os_words::for_this_os("anyone using this PC"),
     ] {
         assert!(!says_anywhere(&rt, sample), "a sample or a guess shows: {sample}");
     }
@@ -154,8 +154,8 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     // the test waits on that answer, then reads the engine's values (on, and the delay with nothing stored: five
     // minutes, decision 2519), never a sample's.
     wait_for(&mut rt, "app lock's answer", |rt| has(rt, "item-1-0-switch"));
-    assert_eq!(text(&rt, "item-1-0-sub"), "Windows Hello · locks again after");
-    assert!(!says_anywhere(&rt, "anyone using this PC"));
+    assert_eq!(text(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Windows Hello · locks again after"));
+    assert!(!says_anywhere(&rt, &beebeeb_engine::os_words::for_this_os("anyone using this PC")));
     assert!(has(&rt, "item-1-0-pop"), "the time choice: the away lock acts on it");
     assert!(
         shows(&rt, "Locks again after, 5 min"),
@@ -184,7 +184,10 @@ fn the_security_page_drops_the_first_account_when_another_signs_in() {
     sign_in(&engine, &server.people[1]);
     rt.poll = Some(|s: &mut State, _: f64, tx: &mut Tx| crate::frames::account::poll(s, tx));
     wait_for(&mut rt, "the second account's page", |rt| shows(rt, "1 signed in"));
-    assert!(shows(&rt, "Off: your password alone signs you in"));
+    // Two-factor has its own read after the sign-in: wait for it, as for the first account.
+    wait_for(&mut rt, "the second account's two-factor read", |rt| {
+        shows(rt, "Off: your password alone signs you in")
+    });
     assert!(!has(&rt, "item-0-1-check") && !says_anywhere(&rt, "3 signed in"));
 }
 
