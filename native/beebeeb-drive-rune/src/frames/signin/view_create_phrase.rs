@@ -19,7 +19,7 @@ use super::{Intent, Ui, icons};
 use crate::State;
 use crate::theme::icons::{DOC_GENERIC, FILES};
 use crate::theme::scale::space;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::Theme;
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
 use crate::ui::au_entry::{self, WORD_WIDTH, type_entry};
 use crate::ui::kit;

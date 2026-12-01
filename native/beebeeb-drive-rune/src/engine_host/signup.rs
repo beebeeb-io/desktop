@@ -18,8 +18,6 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use zeroize::Zeroizing;
-
 use beebeeb_engine::app::CredentialStores;
 use beebeeb_engine::app::Engine;
 use beebeeb_engine::app::signup_api::{
