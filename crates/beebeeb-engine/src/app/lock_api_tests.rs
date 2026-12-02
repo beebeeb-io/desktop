@@ -33,18 +33,6 @@ fn engine_with_a_session() -> Arc<Engine<MemoryCredentials>> {
     engine
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn tmp_fd_count_one_engine() {
-    let n = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-    let before = n();
-    let e = engine_with_a_session();
-    let after = n();
-    eprintln!("FDCOUNT before={before} after={after} delta={} cpus={}", after - before, std::thread::available_parallelism().unwrap());
-    drop(e);
-    eprintln!("FDCOUNT after_drop={}", n());
-}
-
 #[test]
 fn a_person_call_takes_the_token_in_the_same_hold_as_the_locks_answer() {
     let engine = engine_with_a_session();
