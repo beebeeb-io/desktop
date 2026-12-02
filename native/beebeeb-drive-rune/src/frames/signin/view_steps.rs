@@ -359,7 +359,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         "Set up this device",
         Some(concat!(
             beebeeb_engine::device_word_cap!(),
-            " doesn't have your encryption keys yet. Restore them to continue."
+            " doesn't have your master key yet. Enter it to continue."
         )),
         false,
         t,
