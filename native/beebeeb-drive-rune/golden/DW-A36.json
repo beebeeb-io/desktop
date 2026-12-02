@@ -362,46 +362,10 @@
     "pad": "20px"
    }
   },
-  "back-icon": {
-   "kind": "icon",
-   "x": 467,
-   "y": 162.5,
-   "w": 14,
-   "h": 14,
-   "icon": [
-    "M15 5l-7 7 7 7"
-   ],
-   "filled": false,
-   "color": [
-    108,
-    104,
-    99,
-    255
-   ]
-  },
-  "back": {
-   "kind": "text",
-   "x": 485,
-   "y": 162,
-   "w": 28.03,
-   "h": 14.5,
-   "text": "Back",
-   "family": "sans",
-   "fontFamily": "Inter",
-   "size": 12,
-   "weight": 400,
-   "color": [
-    108,
-    104,
-    99,
-    255
-   ],
-   "tracking": 0
-  },
   "title": {
    "kind": "text",
    "x": 467,
-   "y": 213,
+   "y": 200,
    "w": 344,
    "h": 28,
    "text": "Set a password",
@@ -422,10 +386,10 @@
   "subtitle": {
    "kind": "text",
    "x": 467,
-   "y": 247,
+   "y": 234,
    "w": 344,
    "h": 30,
-   "text": "It unlocks your vault on this PC. Your recovery phrase stays the ultimate backup.",
+   "text": "It unlocks your vault on this PC. Your master key stays the ultimate backup.",
    "family": "sans",
    "fontFamily": "Inter",
    "size": 12,
@@ -443,7 +407,7 @@
   "btn-0": {
    "kind": "box",
    "x": 467,
-   "y": 476,
+   "y": 463,
    "w": 344,
    "h": 32,
    "bg": [
@@ -461,7 +425,7 @@
   "btn-0-label": {
    "kind": "text",
    "x": 611.16,
-   "y": 482.25,
+   "y": 469.25,
    "w": 55.66,
    "h": 19.5,
    "text": "Continue",
@@ -482,7 +446,7 @@
   "field-0-label": {
    "kind": "text",
    "x": 469,
-   "y": 288,
+   "y": 275,
    "w": 340,
    "h": 15,
    "text": "Password",
@@ -503,7 +467,7 @@
   "field-0": {
    "kind": "box",
    "x": 467,
-   "y": 309,
+   "y": 296,
    "w": 344,
    "h": 28,
    "bg": [
@@ -523,7 +487,7 @@
   "field-0-icon": {
    "kind": "icon",
    "x": 476,
-   "y": 315,
+   "y": 302,
    "w": 16,
    "h": 16,
    "icon": [
@@ -540,7 +504,7 @@
   "field-0-value": {
    "kind": "text",
    "x": 498,
-   "y": 315.5,
+   "y": 302.5,
    "w": 124.22,
    "h": 15.5,
    "text": "••••••••••••••",
@@ -560,7 +524,7 @@
   "field-0-caret": {
    "kind": "box",
    "x": 623.22,
-   "y": 314,
+   "y": 301,
    "w": 1.5,
    "h": 17,
    "bg": [
@@ -576,7 +540,7 @@
   "field-0-act": {
    "kind": "box",
    "x": 780,
-   "y": 312,
+   "y": 299,
    "w": 22,
    "h": 22,
    "css": {
@@ -586,7 +550,7 @@
   "field-0-act-icon": {
    "kind": "icon",
    "x": 783,
-   "y": 315,
+   "y": 302,
    "w": 16,
    "h": 16,
    "icon": [
@@ -603,7 +567,7 @@
   "field-0-strength-0": {
    "kind": "box",
    "x": 469,
-   "y": 349.5,
+   "y": 336.5,
    "w": 69.66,
    "h": 4,
    "bg": [
@@ -619,7 +583,7 @@
   "field-0-strength-1": {
    "kind": "box",
    "x": 542.66,
-   "y": 349.5,
+   "y": 336.5,
    "w": 69.66,
    "h": 4,
    "bg": [
@@ -635,7 +599,7 @@
   "field-0-strength-2": {
    "kind": "box",
    "x": 616.33,
-   "y": 349.5,
+   "y": 336.5,
    "w": 69.66,
    "h": 4,
    "bg": [
@@ -651,7 +615,7 @@
   "field-0-strength-3": {
    "kind": "box",
    "x": 689.99,
-   "y": 349.5,
+   "y": 336.5,
    "w": 69.67,
    "h": 4,
    "bg": [
@@ -667,7 +631,7 @@
   "field-0-strength": {
    "kind": "text",
    "x": 769.66,
-   "y": 343,
+   "y": 330,
    "w": 39.34,
    "h": 17,
    "text": "Strong.",
@@ -688,7 +652,7 @@
   "field-1-label": {
    "kind": "text",
    "x": 469,
-   "y": 371,
+   "y": 358,
    "w": 340,
    "h": 15,
    "text": "Confirm password",
@@ -709,7 +673,7 @@
   "field-1": {
    "kind": "box",
    "x": 467,
-   "y": 392,
+   "y": 379,
    "w": 344,
    "h": 28,
    "bg": [
@@ -729,7 +693,7 @@
   "field-1-icon": {
    "kind": "icon",
    "x": 476,
-   "y": 398,
+   "y": 385,
    "w": 16,
    "h": 16,
    "icon": [
@@ -746,7 +710,7 @@
   "field-1-value": {
    "kind": "text",
    "x": 498,
-   "y": 398,
+   "y": 385,
    "w": 124.22,
    "h": 15.5,
    "text": "••••••••••••••",
@@ -766,7 +730,7 @@
   "note-0": {
    "kind": "text",
    "x": 467,
-   "y": 431,
+   "y": 418,
    "w": 344,
    "h": 28,
    "text": "Checked against known breaches on Beebeeb's own servers. Only a short hash prefix leaves this PC, never the password.",
@@ -787,7 +751,7 @@
   "step-0": {
    "kind": "box",
    "x": 467,
-   "y": 193.5,
+   "y": 180.5,
    "w": 35.48,
    "h": 3,
    "bg": [
@@ -803,7 +767,7 @@
   "step-1": {
    "kind": "box",
    "x": 506.48,
-   "y": 193.5,
+   "y": 180.5,
    "w": 35.48,
    "h": 3,
    "bg": [
@@ -819,7 +783,7 @@
   "step-2": {
    "kind": "box",
    "x": 545.95,
-   "y": 193.5,
+   "y": 180.5,
    "w": 35.48,
    "h": 3,
    "bg": [
@@ -835,7 +799,7 @@
   "step-3": {
    "kind": "box",
    "x": 585.43,
-   "y": 193.5,
+   "y": 180.5,
    "w": 35.48,
    "h": 3,
    "bg": [
@@ -851,14 +815,14 @@
   "step-4": {
    "kind": "box",
    "x": 624.91,
-   "y": 193.5,
+   "y": 180.5,
    "w": 35.48,
    "h": 3,
    "bg": [
-    22,
-    22,
-    11,
-    23
+    20,
+    17,
+    13,
+    255
    ],
    "css": {
     "radius": "2px"
@@ -867,7 +831,7 @@
   "step-5": {
    "kind": "box",
    "x": 664.38,
-   "y": 193.5,
+   "y": 180.5,
    "w": 35.48,
    "h": 3,
    "bg": [
@@ -883,10 +847,10 @@
   "steps-count": {
    "kind": "text",
    "x": 709.86,
-   "y": 188,
+   "y": 175,
    "w": 39.61,
    "h": 14,
-   "text": "4 of 6",
+   "text": "5 of 6",
    "family": "mono",
    "fontFamily": "JetBrains Mono",
    "size": 11,
@@ -904,7 +868,7 @@
   "steps-name": {
    "kind": "text",
    "x": 759.47,
-   "y": 188,
+   "y": 175,
    "w": 51.53,
    "h": 14,
    "text": "Password",

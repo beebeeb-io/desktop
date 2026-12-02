@@ -31,7 +31,7 @@ Gate state per frame is in the PR body; `0` = all six counts at 0 failing in bot
 | DW-A33 | Step 2: that code is not right, or it has expired | built; tree gate 0, pixels owed (PR body) |
 | DW-A34 | Step 2: a new code was sent | built; tree gate 0, pixels owed (PR body) |
 | DW-A35 | Step 3: the terms, both boxes ticked | built; tree gate 0, pixels owed (PR body) |
-| DW-A36 | Step 5: the password, strong | built (the order is now master key 4, password 5, no Back on the password; the golden still shows the board's old order, "4 of 6" with Back, until the board is redrawn); tree gate 0, pixels owed (PR body) |
+| DW-A36 | Step 5: the password, strong | built (master key 4, password 5, no Back on the password; golden regenerated from the redrawn board, workspace mkn35-board); tree gate 0, pixels owed (PR body) |
 | DW-A37 | Step 5: the password is two characters short | built; tree gate 0, pixels owed (PR body) |
 | DW-A38 | Step 5: the password is known from a breach | built; tree gate 0, pixels owed (PR body) |
 | DW-A39 | Step 4: the master key, shown once | built; tree gate 0, pixels owed (PR body) |
