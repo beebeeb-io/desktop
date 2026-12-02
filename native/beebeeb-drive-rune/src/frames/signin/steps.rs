@@ -273,7 +273,7 @@ impl Ui {
         self.pump();
     }
 
-    /// "I've lost my recovery phrase" (DW-A25) and "I found my phrase".
+    /// "I've lost my master key" (DW-A25) and "I found my master key".
     pub fn lost_phrase(&mut self, lost: bool) {
         if self.restoring {
             return;
@@ -376,7 +376,7 @@ impl Ui {
         self.focus = Some(TITLE_KEY);
     }
 
-    /// "Recover with phrase" (DW-A45), and Back from the new password: recovery's first step,
+    /// "Enter your master key" (DW-A45), and Back from the new password: recovery's first step,
     /// the email and the twelve words (DW-A47).
     pub fn recover_with_phrase(&mut self) {
         if !self.in_app_doors() && matches!(self.screen, Screen::Forgot | Screen::NewPassword) {
@@ -409,7 +409,7 @@ impl Ui {
         self.recovering
     }
 
-    /// Verify phrase is dimmed until the email and all twelve words are in (DW-A47).
+    /// Verify master key is dimmed until the email and all twelve words are in (DW-A47).
     pub fn can_verify_phrase(&self) -> bool {
         self.screen == Screen::Recover
             && !self.recovering
@@ -417,7 +417,7 @@ impl Ui {
             && self.words.iter().all(|w| !w.text.is_empty())
     }
 
-    /// Verify phrase: the key is derived on this device; the phrase never leaves it.
+    /// Verify master key: the key is derived on this device; it never leaves it.
     pub fn verify_phrase(&mut self) {
         if !self.can_verify_phrase() {
             return;

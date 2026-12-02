@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::{own_https_address, SignupAttempt, SignupHint};
+use super::{key_made, own_https_address, SignupAttempt, SignupCodeProblem, SignupHint};
 
 fn address(text: &str) -> Option<String> {
     own_https_address(Some(&json!(text)))
@@ -84,4 +84,21 @@ fn a_left_attempt_holds_nothing_and_calls_that_started_before_see_it() {
     let mut lent = false;
     attempt.with_phrase(&mut |_| lent = true);
     assert!(!lent, "no phrase is lent by an attempt that holds none");
+}
+
+#[test]
+fn a_master_key_that_could_not_be_made_is_an_error_unless_it_was_already_recorded() {
+    assert_eq!(key_made(Some(true), false), Ok(true));
+    assert_eq!(key_made(Some(false), false), Err(SignupCodeProblem::Other));
+    assert_eq!(key_made(None, false), Err(SignupCodeProblem::Left));
+    // A code asked again after the key was recorded as saved: nothing to make, nothing to say.
+    assert_eq!(key_made(Some(false), true), Ok(false));
+}
+
+#[test]
+fn cancelling_forgets_that_the_key_was_recorded() {
+    let attempt = SignupAttempt::new();
+    *super::locked(&attempt.phrase_recorded) = true;
+    attempt.cancel();
+    assert!(!*super::locked(&attempt.phrase_recorded));
 }

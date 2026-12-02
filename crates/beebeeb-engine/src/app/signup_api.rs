@@ -120,6 +120,8 @@ pub struct SignupAttempt {
     /// Whether a draw of the phrase was lent (`with_phrase` ran `show`): core's "phrase was shown" gate. Saying it
     /// was saved is refused until then.
     phrase_shown: Mutex<bool>,
+    /// Whether the phrase was recorded as saved: after that, nothing is left to make (a code asked again).
+    phrase_recorded: Mutex<bool>,
     /// The page the server named for signing up on the web.
     web: Mutex<Option<String>>,
     /// Bumped by every [`SignupAttempt::cancel`]: a call compares it with the value it started under.
@@ -129,6 +131,18 @@ pub struct SignupAttempt {
 impl Default for SignupAttempt {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// What making the master key at code verify means: `made` is None when the attempt holds no flow, else whether
+/// core made (or already held) the words. A failure is the person's to see (an empty grid with a Continue that
+/// always fails helps nobody), except after the key was recorded as saved: then nothing is left to make.
+fn key_made(made: Option<bool>, recorded: bool) -> Result<bool, SignupCodeProblem> {
+    match made {
+        None => Err(SignupCodeProblem::Left),
+        Some(true) => Ok(true),
+        Some(false) if recorded => Ok(false),
+        Some(false) => Err(SignupCodeProblem::Other),
     }
 }
 
@@ -143,6 +157,7 @@ impl SignupAttempt {
             policy: Mutex::new(None),
             phrase_made: Mutex::new(false),
             phrase_shown: Mutex::new(false),
+            phrase_recorded: Mutex::new(false),
             web: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
@@ -172,6 +187,7 @@ impl SignupAttempt {
         *locked(&self.policy) = None;
         *locked(&self.phrase_made) = false;
         *locked(&self.phrase_shown) = false;
+        *locked(&self.phrase_recorded) = false;
         *locked(&self.web) = None;
     }
 
@@ -363,7 +379,19 @@ impl<C: CredentialStores> Engine<C> {
                 .with_flow(|flow| flow.on_code_verified(&response))
                 .ok_or(SignupCodeProblem::Left)?;
             match verified {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // The master key comes first (core refuses the password until it is recorded as saved): make
+                    // it now, so the window can draw it on the next screens. Idempotent; after it was recorded as
+                    // saved (a code asked again while the account is being made) there is nothing to make.
+                    let made = attempt.with_flow(|flow| flow.phrase_words().map(drop).is_ok());
+                    let recorded = *locked(&attempt.phrase_recorded);
+                    let made = key_made(made, recorded)?;
+                    if made && attempt.current(epoch) && !*locked(&attempt.phrase_made) {
+                        *locked(&attempt.phrase_made) = true;
+                        *locked(&attempt.phrase_shown) = false;
+                    }
+                    Ok(())
+                }
                 Err(SignupError::WrongCode) => Err(SignupCodeProblem::WrongOrExpired),
                 Err(SignupError::RateLimited { .. }) => Err(SignupCodeProblem::TooManyWrong),
                 Err(_) => Err(SignupCodeProblem::Other),
@@ -371,9 +399,8 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
-    /// Step 4: the breach check, then core keeps the password for the account it will create, then core makes
-    /// the recovery phrase (Argon2id, about a second: this is the slow step, so the screen shows its wait here
-    /// and never while the words are drawn). Nobody goes on without the check's answer unless the server says the
+    /// Step 5 (after the master key was recorded as saved): the breach check, then core keeps the password for the
+    /// account it will create. Nobody goes on without the check's answer unless the server says the
     /// check may fail open (core applies that, not this module).
     pub fn signup_set_password(
         &self,
@@ -395,8 +422,6 @@ impl<C: CredentialStores> Engine<C> {
             let asked = attempt
                 .with_flow(|flow| {
                     flow.set_password(&password, &password)?;
-                    // Core makes the phrase now (idempotent); the words are wiped as they drop.
-                    drop(flow.phrase_words()?);
                     Ok::<(), SignupError>(())
                 })
                 .ok_or(SignupPasswordProblem::Left)?;
@@ -411,8 +436,6 @@ impl<C: CredentialStores> Engine<C> {
             if !attempt.current(epoch) {
                 return Err(SignupPasswordProblem::Left);
             }
-            *locked(&attempt.phrase_made) = true;
-            *locked(&attempt.phrase_shown) = false;
             Ok(())
         })
     }
@@ -434,7 +457,7 @@ impl<C: CredentialStores> Engine<C> {
         (Some(status), Zeroizing::new(text))
     }
 
-    /// Step 5: the person ticked "I have saved…" and went on; core records it. `true`: recorded. A left attempt
+    /// Step 4: the person ticked "I have saved…" and went on; core records it. `true`: recorded. A left attempt
     /// answers `false` (the epoch is compared before and after, as every step does).
     pub fn signup_phrase_saved(&self, attempt: &SignupAttempt) -> bool {
         let epoch = attempt.epoch();
@@ -448,6 +471,7 @@ impl<C: CredentialStores> Engine<C> {
         if saved && attempt.current(epoch) {
             *locked(&attempt.phrase_made) = false;
             *locked(&attempt.phrase_shown) = false;
+            *locked(&attempt.phrase_recorded) = true;
         }
         saved && attempt.current(epoch)
     }

@@ -1,5 +1,5 @@
 //! Tests of sign-up (DW-A31 to DW-A44): every frame's scene, the whole flow from the keyboard,
-//! Back from every step, the engine's answers, and that the password, the recovery phrase, the
+//! Back from every step, the engine's answers, and that the password, the master key, the
 //! email code and the words shown are in no tree a tool or assistive technology can read.
 
 use rune::{Key, Runtime};
@@ -24,7 +24,7 @@ const HEADINGS: [&str; 12] = [
     "Set a password",
     "Set a password",
     "Set a password",
-    "Your recovery phrase",
+    "Your master key",
     concat!("Name ", beebeeb_engine::device_word!()),
     "Creating your account",
     "Your account is ready",
@@ -84,8 +84,8 @@ fn walked_to(step: Step, sign_up: SignUpScript) -> (Runtime<State>, Calls) {
         Step::Email,
         Step::Verify,
         Step::Terms,
-        Step::Password,
         Step::Phrase,
+        Step::Password,
         Step::Device,
     ];
     for now in order {
@@ -211,9 +211,9 @@ fn the_whole_flow_runs_from_the_keyboard_and_ends_at_the_products_first_step() {
         [
             "sign_up_code",
             "sign_up_verify",
-            "sign_up_password",
             "sign_up_phrase_saved",
             "sign_up_phrase_left",
+            "sign_up_password",
             "sign_up_create"
         ]
     );
@@ -226,10 +226,12 @@ fn back_and_escape_go_one_step_back_and_forget_what_was_typed() {
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Device);
 
-    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    // The master key is recorded as saved before the password: the password step has no way back either.
+    let (mut rt, _) = walked_to(Step::Password, SignUpScript::default());
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Password);
-    assert!(ui(&mut rt).password.text.is_empty() && ui(&mut rt).confirm.text.is_empty());
+
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
     press(&mut rt, Key::Escape);
     assert_eq!(at(&mut rt), Step::Terms);
     press(&mut rt, Key::Escape);
@@ -379,7 +381,7 @@ fn both_boxes_must_be_ticked_and_the_pages_open_outside_the_app() {
     assert!(boxes.iter().all(|b| b.role == "checkbox"));
     assert_eq!(
         boxes[1].label.as_deref(),
-        Some("I understand that Beebeeb cannot recover my account if I lose both my password and my recovery phrase.")
+        Some("I understand that Beebeeb cannot recover my account if I lose both my password and my master key.")
     );
     tab_to(&mut rt, "check-0-row");
     space(&mut rt);
@@ -394,8 +396,7 @@ fn both_boxes_must_be_ticked_and_the_pages_open_outside_the_app() {
     space(&mut rt);
     tab_to(&mut rt, "btn-0");
     press(&mut rt, Key::Enter);
-    assert_eq!(at(&mut rt), Step::Password);
-    assert_eq!(focused(&rt).as_deref(), Some(PASSWORD_KEY));
+    assert_eq!(at(&mut rt), Step::Phrase);
 }
 
 #[test]
@@ -480,7 +481,7 @@ fn the_password_is_in_no_tree_and_does_not_stay_behind_the_next_screens() {
         }
     }
     ui(&mut rt).check_password();
-    assert_eq!(at(&mut rt), Step::Phrase);
+    assert_eq!(at(&mut rt), Step::Device);
     assert!(ui(&mut rt).password.text.is_empty() && ui(&mut rt).confirm.text.is_empty());
     assert!(
         !ui(&mut rt).password.is_revealed(),
@@ -504,7 +505,7 @@ fn the_shown_phrase_is_in_no_tree_and_no_label() {
         }
     }
     assert!(
-        dumps[1].1.contains("Recovery phrase") && dumps[1].1.contains("Word 12"),
+        dumps[1].1.contains("Master key") && dumps[1].1.contains("Word 12"),
         "the list and its places have names"
     );
     // Left, the screen draws no word: the source is told, and the words are asked for again only there.
@@ -554,7 +555,7 @@ fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_c
 }
 
 #[test]
-fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_device_name() {
+fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_password() {
     let (mut rt, calls) = walked_to(Step::Phrase, SignUpScript::default());
     assert_eq!(said(&rt, "btn-3-label").as_deref(), Some("Continue"));
     // Not ticked: Continue does nothing, and the engine is not asked.
@@ -562,13 +563,14 @@ fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_device_nam
     ui(&mut rt).phrase_continue();
     assert_eq!(at(&mut rt), Step::Phrase);
     assert!(!calls.borrow().contains(&"sign_up_phrase_saved"));
-    // Ticked: it goes to the device's name, with no word typed back.
+    // Ticked: it goes to the password, with no word typed back.
     tab_to(&mut rt, "check-0-row");
     space(&mut rt);
     assert!(ui(&mut rt).phrase_saved());
     tab_to(&mut rt, "btn-3");
     press(&mut rt, Key::Enter);
-    assert_eq!(at(&mut rt), Step::Device);
+    assert_eq!(at(&mut rt), Step::Password);
+    assert_eq!(focused(&rt).as_deref(), Some(PASSWORD_KEY));
     assert_eq!(
         calls.borrow().iter().filter(|c| **c == "sign_up_phrase_saved").count(),
         1
@@ -631,7 +633,7 @@ fn creating_has_no_way_back_and_each_failure_has_its_one_way_on() {
     assert!(
         said(&rt, "field-0-msg")
             .unwrap_or_default()
-            .ends_with("Your password and recovery phrase are kept.")
+            .ends_with("Your password and master key are kept.")
     );
     assert!(ui(&mut rt).can_resend(), "a new code can be asked for at once");
 }
@@ -736,4 +738,30 @@ fn each_shown_word_says_its_place_of_twelve_and_never_the_word() {
     for word in board::WORDS {
         assert!(!tree.contains(&format!("\"{word}\"")), "a recovery word in the tree");
     }
+}
+
+fn cancels(calls: &Calls) -> usize {
+    calls.borrow().iter().filter(|call| **call == "cancel_sign_up").count()
+}
+
+#[test]
+fn signin_wipe_closing_the_window_on_the_terms_or_the_master_key_ends_the_attempt() {
+    for step in [Step::Terms, Step::Phrase] {
+        let (mut rt, calls) = walked_to(step, SignUpScript::default());
+        let before = cancels(&calls);
+        super::wipe::on_window_closed(&mut rt.state);
+        assert_eq!(cancels(&calls), before + 1, "{step:?}: the engine wipes the words and the key");
+        assert_eq!(at(&mut rt), Step::Email, "{step:?}: sign-up starts again at the email");
+        assert!(!ui(&mut rt).phrase_saved() && ui(&mut rt).create.phrase_copy.is_none());
+    }
+}
+
+#[test]
+fn signin_wipe_closing_the_window_while_the_key_is_being_recorded_leaves_it_to_the_answer() {
+    let (mut rt, calls) = walked_to(Step::Phrase, SignUpScript::default());
+    let before = cancels(&calls);
+    ui(&mut rt).create.recording = true;
+    super::wipe::on_window_closed(&mut rt.state);
+    assert_eq!(cancels(&calls), before);
+    assert_eq!(at(&mut rt), Step::Phrase);
 }

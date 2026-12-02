@@ -1,11 +1,11 @@
-//! Create an account (DW-A31 to DW-A44): email, verify, terms, password, the recovery phrase
+//! Create an account (DW-A31 to DW-A44): email, verify, terms, password, the master key
 //! shown and confirmed, this device. State and rules only; `view_create.rs` and
 //! `view_create_phrase.rs` draw them.
 //!
 //! Secrets. The password is typed into the group's ONE password field and "Confirm password"
 //! (`Ui::password`, `Ui::confirm`), handed to the source as a borrowed `&str` for the breach
 //! check, and cleared here the moment the check passes: the engine keeps it from then on. The
-//! recovery phrase is never in this state: the view borrows it for one draw
+//! master key is never in this state: the view borrows it for one draw
 //! (`SignInSource::with_sign_up_phrase`). The email code and the three words typed back are
 //! secure fields made ONCE in [`Create::new`], shown as typed, cleared when their step is over.
 //!
@@ -41,10 +41,11 @@ pub enum Step {
     Verify,
     /// DW-A35.
     Terms,
+    /// DW-A39. The one screen that shows the master key (it comes before the password: core refuses the
+    /// password until the master key is recorded as saved).
+    Phrase,
     /// DW-A36, DW-A37, DW-A38.
     Password,
-    /// DW-A39. The one screen that shows the recovery phrase.
-    Phrase,
     /// DW-A42.
     Device,
     /// DW-A43.
@@ -104,7 +105,7 @@ pub struct Create {
     /// The phrase on the clipboard, while this window put it there.
     pub(super) phrase_copy: Option<SecretCopy>,
     /// "Continue" was pressed on the phrase step: the engine is recording that the phrase was saved.
-    recording: bool,
+    pub(super) recording: bool,
     /// The engine would not record the phrase as saved (nothing was shown): the step says so.
     not_recorded: bool,
     creating: bool,
@@ -235,6 +236,20 @@ impl Ui {
         self.create.reset();
     }
 
+    /// The window closed on the terms or on the master key (not while "Continue" is recording it): the words and the
+    /// key were made at the code and may never have been shown, so the attempt ends here, wiped, and sign-up starts
+    /// again at the email when the window comes back. Other steps keep their screens (see `wipe.rs`).
+    pub(super) fn window_closed_in_create(&mut self) {
+        if !matches!(self.step(), Some(Step::Terms | Step::Phrase)) || self.create.recording {
+            return;
+        }
+        self.source.cancel_sign_up();
+        let from_sign_in = self.create.from_sign_in;
+        self.create.reset();
+        self.create.from_sign_in = from_sign_in;
+        self.to(Step::Email, EMAIL_KEY);
+    }
+
     /// The back link, and Escape. DW-A43 has no Back and no Cancel while it runs.
     pub fn create_back(&mut self) {
         let Some(step) = self.step() else { return };
@@ -254,25 +269,15 @@ impl Ui {
             // "Use a different email" and Back are the same way: the code that was sent is not
             // asked for again, and a verified one is spent.
             Step::Verify | Step::Terms => self.different_email(),
-            Step::Password => {
-                if self.create.checking {
-                    return;
-                }
-                self.password.clear();
-                self.password.set_revealed(false);
-                self.confirm.clear();
-                self.create.password_problem = None;
-                self.to(Step::Terms, TITLE_KEY);
-            }
             Step::Phrase => {
                 if self.create.recording {
                     return;
                 }
                 self.hide_phrase();
-                self.to(Step::Password, PASSWORD_KEY);
+                self.to(Step::Terms, TITLE_KEY);
             }
-            // The phrase was wiped from core's hands when it was recorded as saved: there is nothing to go back to.
-            Step::Device | Step::Creating | Step::Ready => {}
+            // The master key was wiped from core's hands when it was recorded as saved: there is nothing to go back to.
+            Step::Password | Step::Device | Step::Creating | Step::Ready => {}
         }
     }
 
@@ -454,7 +459,8 @@ impl Ui {
         self.password.clear();
         self.confirm.clear();
         self.create.password_problem = None;
-        self.to(Step::Password, PASSWORD_KEY);
+        self.create.saved = false;
+        self.to(Step::Phrase, TITLE_KEY);
     }
 
     // ---- Step 4: the password (DW-A36, DW-A37, DW-A38) ----
@@ -712,7 +718,11 @@ impl Ui {
                         self.password.set_revealed(false);
                         self.confirm.clear();
                         self.create.saved = false;
-                        self.to(Step::Phrase, TITLE_KEY);
+                        if self.create.device.text.is_empty() {
+                            let system = self.source.sign_up_device_name();
+                            self.create.device.replace_text(system);
+                        }
+                        self.to(Step::Device, DEVICE_KEY);
                     }
                     Err(problem) => {
                         self.create.password_problem = Some(problem);
@@ -724,11 +734,7 @@ impl Ui {
                 self.create.recording = false;
                 if recorded {
                     self.hide_phrase();
-                    if self.create.device.text.is_empty() {
-                        let system = self.source.sign_up_device_name();
-                        self.create.device.replace_text(system);
-                    }
-                    self.to(Step::Device, DEVICE_KEY);
+                    self.to(Step::Password, PASSWORD_KEY);
                 } else {
                     self.create.not_recorded = true;
                 }
@@ -810,7 +816,8 @@ fn at_verify() -> Ui {
     ui
 }
 
-fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
+/// The master key comes first: the terms lead to it, and it leads to the password.
+fn at_phrase(sign_up: SignUpScript) -> Ui {
     let mut ui = at_email(sign_up);
     ui.send_code();
     ui.create.code.replace_text(sample::CODE);
@@ -818,6 +825,13 @@ fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
     ui.toggle_accepted();
     ui.toggle_understood();
     ui.accept_terms();
+    ui.toggle_saved();
+    ui
+}
+
+fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
+    let mut ui = at_phrase(sign_up);
+    ui.phrase_continue();
     // The fixture's password is x's, never a real one.
     ui.password.replace_text("x".repeat(typed));
     ui.confirm.replace_text("x".repeat(typed));
@@ -825,17 +839,9 @@ fn at_password(sign_up: SignUpScript, typed: usize) -> Ui {
     ui
 }
 
-fn at_phrase(sign_up: SignUpScript) -> Ui {
+fn at_device(sign_up: SignUpScript) -> Ui {
     let mut ui = at_password(sign_up, board::PASSWORD_LEN);
     ui.check_password();
-    ui.create.pictured = None;
-    ui.toggle_saved();
-    ui
-}
-
-fn at_device(sign_up: SignUpScript) -> Ui {
-    let mut ui = at_phrase(sign_up);
-    ui.phrase_continue();
     ui.create.pictured = Some(Pictured::Device);
     ui
 }

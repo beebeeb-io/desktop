@@ -1,4 +1,4 @@
-//! Create an account, drawn, from the recovery phrase on: the phrase shown once (DW-A39; no word
+//! Create an account, drawn, from the master key on: the phrase shown once (DW-A39; no word
 //! is typed back, the two frames that did are retired), this device's name (DW-A42), the account being
 //! made (DW-A43) and "Your account is ready" (DW-A44).
 //!
@@ -67,7 +67,7 @@ fn phrase_grid(ui: &Ui, t: &Theme) -> El {
     let mut grid = rune::col()
         .key("au-pw")
         .role("list")
-        .label("Recovery phrase")
+        .label("Master key")
         .w_full()
         .gap(space::S6);
     let mut boxes = boxes.into_iter().peekable();
@@ -95,10 +95,10 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let print = out(ck::small_button(k, "Print", &DOC_GENERIC, t), |ui| {
         ui.phrase_out(Intent::PrintPhrase)
     });
-    head("Back", 5, "Recovery phrase", t)
+    head("Back", 4, "Master key", t)
         .child(au::heading(
-            "Your recovery phrase",
-            Some("This phrase protects Drive, Pass, VPN, Chat and Mail. The same 12 words."),
+            "Your master key",
+            Some("This master key protects Drive, Pass, VPN, Chat and Mail. The same 12 words."),
             false,
             t,
         ))
@@ -114,7 +114,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         ))
         .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).child(print))
         .child(
-            ck::checkbox(k, ui.phrase_saved(), "I have saved my recovery phrase offline.", false, t)
+            ck::checkbox(k, ui.phrase_saved(), "I have saved my master key offline.", false, t)
                 .on_press_tx(cact(Ui::toggle_saved)),
         )
         .children(ui.not_recorded().then(|| {
@@ -123,7 +123,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 Tone::Red,
                 &icons::INFO,
                 None,
-                Some("We could not record that you saved your recovery phrase. Check that the 12 words are showing, then try again."),
+                Some("We could not record that you saved your master key. Check that the 12 words are showing, then try again."),
                 true,
                 t,
             )
@@ -271,7 +271,7 @@ pub fn ready(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             Tone::Amber,
             &icons::LOCK,
             Some(concat!("Encrypted on ", beebeeb_engine::device_word!())),
-            Some("Your recovery phrase was shown once and can't be shown again. It is the way back in if you lose your password and have no other signed-in device."),
+            Some("Your master key was shown once and can't be shown again. It is the way back in if you lose your password and have no other signed-in device."),
             false,
             t,
         ))
