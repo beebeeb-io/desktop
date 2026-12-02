@@ -90,6 +90,7 @@ av1
 available
 away
 back
+back-off
 backed-up
 backend
 backing
@@ -1229,6 +1230,7 @@ vp9
 w2
 w3
 wait
+wait_secs
 waiting
 waits
 walk
