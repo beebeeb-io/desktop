@@ -254,6 +254,47 @@ fn add_children(
     next
 }
 
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// dm-117: the server's snapshot for a folder the mirror lacks, asked at most once per `memo` (a tick) and not at
+/// all while the snapshot back-off runs (the folder lists as unknown this pass; the next pass retries). Success
+/// and failure are recorded like the sync path does.
+async fn remote_snapshot_once<F, Fut>(
+    memo: &tokio::sync::Mutex<Option<Option<Arc<BackupSnapshot>>>>,
+    db: &crate::state_db::StateDb,
+    now: i64,
+    fetch: F,
+) -> Option<Arc<BackupSnapshot>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<BackupSnapshot, ()>>,
+{
+    let mut memo = memo.lock().await;
+    if let Some(read) = memo.as_ref() {
+        return read.clone();
+    }
+    if db.snapshot_backoff_until().unwrap_or(0) > now {
+        return None;
+    }
+    let read = match fetch().await {
+        Ok(snapshot) => {
+            let _ = db.note_snapshot_ok(now);
+            Some(Arc::new(snapshot))
+        }
+        Err(()) => {
+            let _ = db.note_snapshot_failed(now, None);
+            None
+        }
+    };
+    *memo = Some(read.clone());
+    read
+}
+
 pub struct DesktopBackupHost {
     bridge: Arc<EngineBridge>,
     layout: BackupLayout,
@@ -265,6 +306,9 @@ pub struct DesktopBackupHost {
     /// RE3-a: this tick's one snapshot and when it was read (`None` inside: it could not be read; the listing goes
     /// page by page).
     snapshot: tokio::sync::Mutex<Option<(std::time::Instant, Option<Arc<BackupSnapshot>>)>>,
+    /// dm-117: this tick's one server snapshot, for category folders the local mirror does not hold (`None` inside:
+    /// the read failed or was held by the back-off).
+    remote_snapshot: tokio::sync::Mutex<Option<Option<Arc<BackupSnapshot>>>>,
     /// RE3-a: this tick's ops reads by cursor (`None`: the read failed), so backups kept at one cursor read once.
     ops: tokio::sync::Mutex<HashMap<i64, Option<OpsRead>>>,
     /// fd-12: the backups' digest caches (`None`: no digests, the RE3-a listing).
@@ -281,6 +325,7 @@ impl DesktopBackupHost {
             enabled,
             listed: std::sync::Mutex::default(),
             snapshot: tokio::sync::Mutex::default(),
+            remote_snapshot: tokio::sync::Mutex::default(),
             ops: tokio::sync::Mutex::default(),
             digests: None,
             round: tokio::sync::Mutex::default(),
@@ -781,7 +826,13 @@ impl DesktopBackupHost {
         let snapshot = if clocked { None } else { self.snapshot().await };
         // dm-111: a folder the local mirror does not hold is listed from the server's snapshot, as before.
         let snapshot = match snapshot {
-            Some(local) if !local.knows(&folder_id) => self.bridge.backup_snapshot_remote().await.ok().map(Arc::new),
+            Some(local) if !local.knows(&folder_id) => {
+                // dm-117: one server snapshot per tick, none while the back-off runs; a failure is recorded.
+                remote_snapshot_once(&self.remote_snapshot, self.bridge.db(), unix_now_secs(), || async {
+                    self.bridge.backup_snapshot_remote().await.map_err(|_| ())
+                })
+                .await
+            }
             other => other,
         };
         let (mut tree, clock) = match &snapshot {
@@ -1169,5 +1220,58 @@ impl DesktopBackupHost {
             "backup: turned off"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod remote_snapshot_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn db() -> (tempfile::TempDir, crate::state_db::StateDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::state_db::StateDb::open(dir.path().join("state.db")).unwrap();
+        (dir, db)
+    }
+
+    /// dm-117: two category listings in one pass with a missing mirror folder make one snapshot request.
+    #[tokio::test]
+    async fn two_listings_make_one_request() {
+        let (_dir, db) = db();
+        let memo = tokio::sync::Mutex::default();
+        let calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let got = remote_snapshot_once(&memo, &db, 1_000, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BackupSnapshot::new(7, Vec::new()))
+            })
+            .await;
+            assert_eq!(got.unwrap().seq_id, 7);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// dm-117: none while the back-off is set; a failure sets it; a later pass retries once it ran out.
+    #[tokio::test]
+    async fn no_request_while_backed_off_and_failure_is_recorded() {
+        let (_dir, db) = db();
+        let calls = AtomicUsize::new(0);
+        let failing = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(())
+        };
+        let memo = tokio::sync::Mutex::default();
+        assert!(remote_snapshot_once(&memo, &db, 1_000, failing).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(db.snapshot_backoff_until().unwrap() > 1_000);
+        // a new pass (fresh memo) inside the back-off asks nothing
+        let memo = tokio::sync::Mutex::default();
+        assert!(remote_snapshot_once(&memo, &db, 1_001, failing).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // after it: asks again, and success clears it
+        let later = db.snapshot_backoff_until().unwrap() + 1;
+        let got = remote_snapshot_once(&memo, &db, later, || async { Ok(BackupSnapshot::new(1, Vec::new())) }).await;
+        assert!(got.is_some());
+        assert_eq!(db.snapshot_backoff_until().unwrap(), 0);
     }
 }
