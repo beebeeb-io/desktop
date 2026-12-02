@@ -427,15 +427,25 @@ async fn chunk_lanes_a_timed_out_chunk_drops_the_upload_to_one_lane() {
         starts.iter().any(|&(_, others, after)| !after && others > 0),
         "four lanes before the timeout: {starts:?}"
     );
-    let after: Vec<_> = starts.iter().filter(|s| s.2).collect();
-    assert_eq!(
-        after.first().map(|s| s.0),
-        Some(1),
-        "the timed-out chunk goes first: {starts:?}"
+    // The flag is set inside the failing send, before the scheduler has seen the error: a lane may still
+    // start one chunk in that gap. The scheduler's reaction is observed at the resend of chunk 1: that is the
+    // first send it makes after the timeout, and from there on every send is alone and in order.
+    let resend = starts
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.0 == 1)
+        .nth(1)
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("chunk 1 was never sent again: {starts:?}"));
+    let before_max = starts[..resend].iter().map(|s| s.0).max().unwrap();
+    let after = &starts[resend..];
+    assert!(
+        after.iter().all(|&(_, others, _)| others == 0),
+        "every send from the resend on is alone: {starts:?}"
     );
     assert!(
-        after.iter().all(|&&(_, others, _)| others == 0),
-        "every send after the timeout is alone: {starts:?}"
+        after[1..].iter().map(|s| s.0).eq(before_max + 1..10),
+        "after the resend the rest follows in order, each once: {starts:?}"
     );
     assert_eq!(
         starts.iter().filter(|s| s.0 == 1).count(),
@@ -448,7 +458,7 @@ async fn chunk_lanes_a_timed_out_chunk_drops_the_upload_to_one_lane() {
 /// A bandwidth cap's wait is taken after the ack is persisted: a cut during the wait loses no acknowledged chunk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chunk_lanes_the_pacing_wait_comes_after_the_ack_is_persisted() {
-    const PAUSE: Duration = Duration::from_millis(300);
+    const PAUSE: Duration = Duration::from_secs(1);
     let events = Mutex::new(Vec::<(&str, u64, std::time::Instant)>::new());
     send_in_lanes(
         3,
