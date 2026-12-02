@@ -475,10 +475,11 @@ jobs:
       - release
     runs-on: ubuntu-latest
     environment: desktop-release
-    # One publish at a time, in the order they were started: two runs that finish out of order would leave the
-    # older manifest on the host, and clients that saw the newer one would refuse it as stale.
+    # One publish per channel at a time: release-native-macos.yml uses the same group, so a macOS and a Windows publish
+    # never read-modify-write the same manifest together. GitHub keeps one pending run per group and CANCELS the oldest
+    # pending one when a third is dispatched: if a run shows as cancelled, redispatch it.
     concurrency:
-      group: desktop-native-publish-manifest
+      group: desktop-manifest-${{ inputs.channel }}
       cancel-in-progress: false
     timeout-minutes: 15
     permissions:

@@ -9,7 +9,7 @@ name: Desktop release (native macOS)
 #
 # Its own GitHub environment, `desktop-release-macos`, holds the updater key as the secrets UPDATER_V2_PRIVATE_KEY and
 # UPDATER_V2_PRIVATE_KEY_PASSWORD. Secrets appear only in `env:` of the step that uses them, never on a command line.
-# It shares the concurrency group of release-native-windows.yml: both write the same channel file, one at a time.
+# It shares the per-channel concurrency group (desktop-manifest-<channel>) of release-native-windows.yml: both write the same channel file, one at a time.
 # It fails closed while RELEASE_BLOCKERS.md lists a macOS item.
 
 on:
@@ -122,11 +122,12 @@ jobs:
     needs: gate
     runs-on: ubuntu-latest
     environment: desktop-release-macos
-    # One group per run: GitHub keeps a single pending run per group and drops older pending ones, so a shared group
-    # would lose a dispatch. Every run queues on its own. The channel file is serialised in the last step instead:
-    # the push to the releases repo is the compare-and-swap, and a rejected push re-reads, re-merges and re-signs.
+    # One publish per channel at a time: release-native-windows.yml uses the same group, so a macOS and a Windows publish
+    # never read-modify-write the same manifest together. GitHub keeps one pending run per group and CANCELS the oldest
+    # pending one when a third is dispatched: if a run shows as cancelled, redispatch it. The push to the releases repo
+    # stays the compare-and-swap in the last step.
     concurrency:
-      group: desktop-native-publish-manifest-${{ github.run_id }}
+      group: desktop-manifest-${{ inputs.channel }}
       cancel-in-progress: false
     timeout-minutes: 15
     permissions:
