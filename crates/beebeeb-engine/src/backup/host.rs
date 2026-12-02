@@ -1278,10 +1278,10 @@ mod remote_snapshot_tests {
         let got = remote_snapshot_once(&memo, &db, 1_000, || async { Err(Some(600)) }).await;
         assert!(got.is_none());
         assert_eq!(db.snapshot_backoff_until().unwrap(), 1_600);
-        let (_dir, db) = db();
+        let (_dir2, db2) = db();
         let memo = tokio::sync::Mutex::default();
-        remote_snapshot_once(&memo, &db, 1_000, || async { Err(Some(99_999)) }).await;
-        assert_eq!(db.snapshot_backoff_until().unwrap(), 1_000 + 1800);
+        remote_snapshot_once(&memo, &db2, 1_000, || async { Err(Some(99_999)) }).await;
+        assert_eq!(db2.snapshot_backoff_until().unwrap(), 1_000 + 1800);
     }
 
     /// dm-117: none while the back-off is set; a failure sets it; a later pass retries once it ran out.
