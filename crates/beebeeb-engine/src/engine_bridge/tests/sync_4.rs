@@ -40,10 +40,12 @@ async fn base_pending_parks_after_ten_successful_snapshots_without_the_file() {
                 .push_back(("500 Internal Server Error".into(), serde_json::json!({ "error": "busy" })));
             s.snapshots.push_back(("200 OK".into(), listed.clone()));
         }
+        bridge.db.rewind_snapshot_clock().unwrap();
         assert!(
             sync_tick_outcome(&bridge, &sync_root).await.is_err(),
             "a failed snapshot costs nothing"
         );
+        bridge.db.rewind_snapshot_clock().unwrap();
         sync_tick_outcome(&bridge, &sync_root).await.unwrap();
         let op = bridge.db.get_operation(&op_id).unwrap().unwrap();
         if success < 10 {
@@ -95,6 +97,7 @@ async fn a_snapshot_count_park_puts_its_item_in_the_ticks_signal() {
             .unwrap()
             .snapshots
             .push_back(("200 OK".into(), listed.clone()));
+        bridge.db.rewind_snapshot_clock().unwrap();
         let tick = sync_tick_outcome(&bridge, &sync_root).await.unwrap();
         let carried = tick
             .applied_item_ids
@@ -170,6 +173,7 @@ async fn a_save_after_a_snapshot_count_park_takes_over_and_parks_without_a_reque
             .unwrap()
             .snapshots
             .push_back(("200 OK".into(), listed.clone()));
+        bridge.db.rewind_snapshot_clock().unwrap();
         sync_tick_outcome(&bridge, &sync_root).await.unwrap();
     }
     let parked = bridge.db.get_operation(&w_op).unwrap().unwrap();

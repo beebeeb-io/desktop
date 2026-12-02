@@ -432,6 +432,16 @@ impl StateDb {
         )?;
         Self::set_sync_state_i64(&conn, "snapshot_last_ok_at", now)
     }
+    /// Tests only: move the snapshot clock past the back-off and the 10-minute spacing (as if the time had passed).
+    #[cfg(test)]
+    pub fn rewind_snapshot_clock(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until', 'snapshot_last_ok_at')",
+            [],
+        )?;
+        Ok(())
+    }
     /// dm-110: may an upload waiting for its base ask for a snapshot at `now`? Once per 10 minutes.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn base_pending_snapshot_due(&self, now: i64) -> Result<bool> {
