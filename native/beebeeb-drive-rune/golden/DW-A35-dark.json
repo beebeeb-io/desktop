@@ -922,7 +922,7 @@
    "y": 407.75,
    "w": 292,
    "h": 58.5,
-   "text": "I understand that Beebeeb cannot recover my account if I lose both my password and my recovery phrase.",
+   "text": "I understand that Beebeeb cannot recover my account if I lose both my password and my master key.",
    "family": "sans",
    "fontFamily": "Inter",
    "size": 12,
