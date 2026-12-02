@@ -343,34 +343,52 @@ pub(super) struct SyncMockServer {
     pub(super) base_url: String,
     pub(super) requests: Arc<Mutex<Vec<RecordedRequest>>>,
     pub(super) handle: thread::JoinHandle<()>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SyncMockServer {
     /// `responses`: ordered `(http_status, json_body)` answered one per
-    /// incoming request. The server serves exactly `responses.len()`
-    /// requests then exits, so the test must drive precisely that many.
+    /// incoming request. A request past the list (the client retries a 5xx on its own) gets the last response again, so
+    /// the client is never left waiting; `finish` stops the server whether or not every response was used.
     pub(super) fn start(responses: Vec<(String, serde_json::Value)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let server_requests = Arc::clone(&requests);
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let request = read_http_request(&mut stream);
-                server_requests.lock().unwrap().push(request);
-                let response = http_json(&status, body);
-                stream.write_all(response.as_bytes()).unwrap();
+            let mut served = 0usize;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        // Darwin may inherit the listener's nonblocking flag.
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let request = read_http_request(&mut stream);
+                        server_requests.lock().unwrap().push(request);
+                        let (status, body) = &responses[served.min(responses.len() - 1)];
+                        served += 1;
+                        let _ = stream.write_all(http_json(status, body.clone()).as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
             }
         });
         Self {
             base_url,
             requests,
             handle,
+            stop,
         }
     }
 
     pub(super) fn finish(self) -> Vec<RecordedRequest> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         self.handle.join().unwrap();
         Arc::try_unwrap(self.requests).unwrap().into_inner().unwrap()
     }
