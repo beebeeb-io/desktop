@@ -125,6 +125,7 @@ impl ApiClient {
                         return Err(DesktopApiError::HttpStatus {
                             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                             snippet,
+                            retry_after_secs: retry_after,
                         }
                         .into());
                     }

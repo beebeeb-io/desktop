@@ -298,20 +298,15 @@ where
 }
 
 /// dm-118: the pause a failed snapshot request asks for: a 429/503 asks for a wait, as the sync path reads it
-/// (`after_failed_snapshot`); any other failure asks for none. `DesktopApiError::HttpStatus` does not carry the
-/// `Retry-After` header yet, so the wait is the minimum back-off; once it does, this is the one place to read it.
+/// (`after_failed_snapshot`); any other failure asks for none. dm-119: the wait is the 429/503's `Retry-After`
+/// (clamped to [60, 1800] s), else the minimum back-off.
 fn snapshot_retry_after(error: crate::engine_bridge::EngineError) -> Option<i64> {
     let crate::engine_bridge::EngineError::Api(error) = &error else {
         return None;
     };
-    match error.downcast_ref::<crate::api_client::DesktopApiError>() {
-        Some(crate::api_client::DesktopApiError::HttpStatus { status, .. })
-            if status.as_u16() == 429 || status.as_u16() == 503 =>
-        {
-            Some(crate::state_db::StateDb::SNAPSHOT_BACKOFF_MIN_SECS)
-        }
-        _ => None,
-    }
+    error
+        .downcast_ref::<crate::api_client::DesktopApiError>()
+        .and_then(|e| e.snapshot_retry_after())
 }
 
 pub struct DesktopBackupHost {

@@ -6,6 +6,11 @@ use super::*;
 /// Serve one request with the given status line and body, and hand back the
 /// response exactly as `reqwest` read it — the input `check_status` maps.
 async fn answered(status: &'static str, body: String) -> reqwest::Response {
+    answered_with(status, "", body).await
+}
+
+/// `answered` with extra raw header lines (each ending in CRLF).
+async fn answered_with(status: &'static str, headers: &'static str, body: String) -> reqwest::Response {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -14,7 +19,7 @@ async fn answered(status: &'static str, body: String) -> reqwest::Response {
             let mut request = [0u8; 4096];
             let _ = stream.read(&mut request);
             let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes());
@@ -48,7 +53,7 @@ async fn a_500_answer_keeps_its_status_and_trims_the_body_to_300_chars() {
     let body = "x".repeat(400);
     let response = answered("500 Internal Server Error", body).await;
     let error = ApiClient::check_status(response).await.unwrap_err();
-    let DesktopApiError::HttpStatus { status, snippet } = &error else {
+    let DesktopApiError::HttpStatus { status, snippet, .. } = &error else {
         panic!("a 500 is a plain status error, got {error:?}");
     };
     assert_eq!(*status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
@@ -149,5 +154,62 @@ fn an_adoption_answer_without_a_boolean_is_its_own_failure() {
     assert_eq!(
         DesktopApiError::InvalidAdoptionResponse.to_string(),
         "invalid adoption response"
+    );
+}
+
+/// dm-119: a 429 with Retry-After 600 carries 600 s to the snapshot back-off (sync and backup read the same helper);
+/// an over-cap value clamps to 1800 s, a 503 without the header asks the 60 s minimum, other statuses ask nothing.
+#[tokio::test]
+async fn retry_after_reaches_the_snapshot_back_off() {
+    let response = answered_with("429 Too Many Requests", "Retry-After: 600\r\n", "{}".to_string()).await;
+    let error = ApiClient::check_status(response).await.unwrap_err();
+    assert!(matches!(
+        &error,
+        DesktopApiError::HttpStatus {
+            retry_after_secs: Some(600),
+            ..
+        }
+    ));
+    assert_eq!(error.snapshot_retry_after(), Some(600));
+
+    let response = answered_with("429 Too Many Requests", "Retry-After: 99999\r\n", "{}".to_string()).await;
+    assert_eq!(
+        ApiClient::check_status(response)
+            .await
+            .unwrap_err()
+            .snapshot_retry_after(),
+        Some(1800)
+    );
+
+    let response = answered_with("503 Service Unavailable", "", "{}".to_string()).await;
+    assert_eq!(
+        ApiClient::check_status(response)
+            .await
+            .unwrap_err()
+            .snapshot_retry_after(),
+        Some(60)
+    );
+
+    let response = answered_with(
+        "503 Service Unavailable",
+        "Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n",
+        "{}".to_string(),
+    )
+    .await;
+    assert_eq!(
+        ApiClient::check_status(response)
+            .await
+            .unwrap_err()
+            .snapshot_retry_after(),
+        Some(60)
+    );
+
+    let response = answered_with("500 Internal Server Error", "Retry-After: 600\r\n", "{}".to_string()).await;
+    assert_eq!(
+        ApiClient::check_status(response)
+            .await
+            .unwrap_err()
+            .snapshot_retry_after(),
+        None
     );
 }
