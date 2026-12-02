@@ -1273,11 +1273,11 @@ mod remote_snapshot_tests {
     /// dm-118: a 429 with Retry-After 600 sets the back-off to 600 s; one over the cap is clamped to 1800 s.
     #[tokio::test]
     async fn retry_after_sets_the_backoff() {
-        let (_dir, db) = db();
+        let (_dir1, db1) = db();
         let memo = tokio::sync::Mutex::default();
-        let got = remote_snapshot_once(&memo, &db, 1_000, || async { Err(Some(600)) }).await;
+        let got = remote_snapshot_once(&memo, &db1, 1_000, || async { Err(Some(600)) }).await;
         assert!(got.is_none());
-        assert_eq!(db.snapshot_backoff_until().unwrap(), 1_600);
+        assert_eq!(db1.snapshot_backoff_until().unwrap(), 1_600);
         let (_dir2, db2) = db();
         let memo = tokio::sync::Mutex::default();
         remote_snapshot_once(&memo, &db2, 1_000, || async { Err(Some(99_999)) }).await;
