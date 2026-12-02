@@ -33,6 +33,14 @@ on:
           - beta
           - stable
 
+# S3 has no compare-and-swap, so two publishes of one channel must not read-modify-write the manifest at once: one
+# run per channel at a time, a later dispatch waits (never cancels) and then reads the first one's manifest. Builds and
+# signing happen elsewhere; only this workflow's publish queues. GitHub keeps ONE pending run per group and drops an
+# older pending one, so dispatch the next publish only after the previous one has started.
+concurrency:
+  group: desktop-native-macos-publish-${{ inputs.channel }}
+  cancel-in-progress: false
+
 permissions: {}
 
 jobs:
