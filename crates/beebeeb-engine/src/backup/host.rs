@@ -272,7 +272,7 @@ async fn remote_snapshot_once<F, Fut>(
 ) -> Option<Arc<BackupSnapshot>>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<BackupSnapshot, ()>>,
+    Fut: std::future::Future<Output = Result<BackupSnapshot, Option<i64>>>,
 {
     let mut memo = memo.lock().await;
     if let Some(read) = memo.as_ref() {
@@ -286,13 +286,32 @@ where
             let _ = db.note_snapshot_ok(now);
             Some(Arc::new(snapshot))
         }
-        Err(()) => {
-            let _ = db.note_snapshot_failed(now, None);
+        Err(retry_after) => {
+            // dm-118: a 429/503's Retry-After is on top of the doubling, clamped like the sync path (max 30 min).
+            let retry_after = retry_after.map(|s| s.clamp(0, crate::state_db::StateDb::SNAPSHOT_BACKOFF_MAX_SECS));
+            let _ = db.note_snapshot_failed(now, retry_after);
             None
         }
     };
     *memo = Some(read.clone());
     read
+}
+
+/// dm-118: the pause a failed snapshot request asks for: a 429/503 asks for a wait, as the sync path reads it
+/// (`after_failed_snapshot`); any other failure asks for none. `DesktopApiError::HttpStatus` does not carry the
+/// `Retry-After` header yet, so the wait is the minimum back-off; once it does, this is the one place to read it.
+fn snapshot_retry_after(error: crate::engine_bridge::EngineError) -> Option<i64> {
+    let crate::engine_bridge::EngineError::Api(error) = &error else {
+        return None;
+    };
+    match error.downcast_ref::<crate::api_client::DesktopApiError>() {
+        Some(crate::api_client::DesktopApiError::HttpStatus { status, .. })
+            if status.as_u16() == 429 || status.as_u16() == 503 =>
+        {
+            Some(crate::state_db::StateDb::SNAPSHOT_BACKOFF_MIN_SECS)
+        }
+        _ => None,
+    }
 }
 
 pub struct DesktopBackupHost {
@@ -829,7 +848,7 @@ impl DesktopBackupHost {
             Some(local) if !local.knows(&folder_id) => {
                 // dm-117: one server snapshot per tick, none while the back-off runs; a failure is recorded.
                 remote_snapshot_once(&self.remote_snapshot, self.bridge.db(), unix_now_secs(), || async {
-                    self.bridge.backup_snapshot_remote().await.map_err(|_| ())
+                    self.bridge.backup_snapshot_remote().await.map_err(snapshot_retry_after)
                 })
                 .await
             }
@@ -1251,6 +1270,20 @@ mod remote_snapshot_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// dm-118: a 429 with Retry-After 600 sets the back-off to 600 s; one over the cap is clamped to 1800 s.
+    #[tokio::test]
+    async fn retry_after_sets_the_backoff() {
+        let (_dir, db) = db();
+        let memo = tokio::sync::Mutex::default();
+        let got = remote_snapshot_once(&memo, &db, 1_000, || async { Err(Some(600)) }).await;
+        assert!(got.is_none());
+        assert_eq!(db.snapshot_backoff_until().unwrap(), 1_600);
+        let (_dir, db) = db();
+        let memo = tokio::sync::Mutex::default();
+        remote_snapshot_once(&memo, &db, 1_000, || async { Err(Some(99_999)) }).await;
+        assert_eq!(db.snapshot_backoff_until().unwrap(), 1_000 + 1800);
+    }
+
     /// dm-117: none while the back-off is set; a failure sets it; a later pass retries once it ran out.
     #[tokio::test]
     async fn no_request_while_backed_off_and_failure_is_recorded() {
@@ -1258,7 +1291,7 @@ mod remote_snapshot_tests {
         let calls = AtomicUsize::new(0);
         let failing = || async {
             calls.fetch_add(1, Ordering::SeqCst);
-            Err(())
+            Err(None)
         };
         let memo = tokio::sync::Mutex::default();
         assert!(remote_snapshot_once(&memo, &db, 1_000, failing).await.is_none());
