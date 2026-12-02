@@ -139,6 +139,8 @@ async fn a_snapshot_that_keeps_failing_no_longer_holds_the_queue() {
     bridge.db.request_resnapshot().unwrap();
     // The runner runs the queue only after a tick that returned `Ok`.
     async fn tick(bridge: &EngineBridge, sync_root: &Path) -> bool {
+        // The test's clock: each tick comes after the back-off and the spacing have run out.
+        bridge.db.rewind_snapshot_clock().unwrap();
         let ok = sync_tick_outcome(bridge, sync_root).await.is_ok();
         if ok {
             bridge.process_due_operations(sync_root, now_secs()).await.unwrap();

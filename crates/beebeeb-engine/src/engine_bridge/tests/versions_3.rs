@@ -440,6 +440,7 @@ async fn i2_a_failed_snapshot_keeps_the_request_and_base_pending_resolves_on_the
         ));
     }
     // The runner runs the queue only after an Ok tick (RUN:1293-1315).
+    bridge.db.rewind_snapshot_clock().unwrap();
     assert!(
         sync_tick_outcome(&bridge, &sync_root).await.is_err(),
         "the failed snapshot fails the tick"
@@ -448,6 +449,7 @@ async fn i2_a_failed_snapshot_keeps_the_request_and_base_pending_resolves_on_the
         bridge.db.peek_resnapshot_request().unwrap().is_some(),
         "the request survives a failed snapshot"
     );
+    bridge.db.rewind_snapshot_clock().unwrap();
     sync_tick_outcome(&bridge, &sync_root).await.unwrap();
     drain_upload_queue(&bridge, &sync_root).await;
     let state = server.finish();
