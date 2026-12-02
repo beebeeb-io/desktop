@@ -172,6 +172,7 @@ fn answered(status: u16, body: &str) -> anyhow::Error {
     anyhow::Error::from(crate::api_client::DesktopApiError::HttpStatus {
         status: reqwest::StatusCode::from_u16(status).unwrap(),
         snippet: body.to_string(),
+        retry_after_secs: None,
     })
 }
 
