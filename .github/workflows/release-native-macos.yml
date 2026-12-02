@@ -114,9 +114,11 @@ jobs:
     needs: gate
     runs-on: ubuntu-latest
     environment: desktop-release-macos
-    # Shared with release-native-windows.yml (publish-manifest): both rewrite the same channel file, so one at a time.
+    # One group per run: GitHub keeps a single pending run per group and drops older pending ones, so a shared group
+    # would lose a dispatch. Every run queues on its own. The channel file is serialised in the last step instead:
+    # the push to the releases repo is the compare-and-swap, and a rejected push re-reads, re-merges and re-signs.
     concurrency:
-      group: desktop-native-publish-manifest
+      group: desktop-native-publish-manifest-${{ github.run_id }}
       cancel-in-progress: false
     timeout-minutes: 15
     permissions:
@@ -295,23 +297,57 @@ jobs:
           bash desktop-src/scripts/publish-release-files.sh --self-test
           bash desktop-src/scripts/publish-release-files.sh stage "$PUBLISH_TARGET"
 
-      - name: Commit and push to releases repo
+      # Serialises the manifest read-modify-write. A concurrent publish (another macOS run, or the Windows workflow)
+      # that pushed first makes our push non-fast-forward; we then reset to the new tip, merge our entry into the
+      # manifest that publish left (keeping its platform entries), sign and verify again, and push again.
+      - name: Commit and push to releases repo (retry on a lost race)
         if: ${{ startsWith(env.PUBLISH_TARGET, 'dir:') }}
-        working-directory: releases-repo
         shell: bash
         env:
           RELEASES_PUSH_TOKEN: ${{ secrets.RELEASES_PUSH_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_V2_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_V2_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          name="Beebeeb_${VER}_aarch64.app.tar.gz"
+          pub=desktop-src/crates/beebeeb-updater/keys/updater-v2.pub
+          cd releases-repo
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
           # shellcheck disable=SC2016
           git config credential.helper '!f() { echo username=x-access-token; echo "password=$RELEASES_PUSH_TOKEN"; }; f'
           git remote set-url origin "https://github.com/beebeeb-io/releases.git"
-          git add "desktop/v2/$MANIFEST_FILE" "desktop/v2/$MANIFEST_FILE.sig" "desktop/artifacts/$VER"
-          if git diff --cached --quiet; then
-            echo "desktop/v2/$MANIFEST_FILE already up to date"
-          else
+          branch="$(git rev-parse --abbrev-ref HEAD)"
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if [[ "$attempt" -gt 1 ]]; then
+              echo "Push lost a race; attempt $attempt: re-reading the manifest from the new tip"
+              git fetch origin "$branch"
+              git reset --hard "origin/$branch"
+              existing=()
+              if [[ -s "desktop/v2/$MANIFEST_FILE" ]]; then
+                existing=(--existing "desktop/v2/$MANIFEST_FILE")
+              fi
+              node ../desktop-src/scripts/native-channel-manifest.mjs --version "$VER" --channel "$CHANNEL" \
+                --mac-artifact "../work/mac/$name" --mac-sig "../work/mac/$name.sig" --notes ../work/notes.md \
+                --pubkey "../$pub" "${existing[@]}" --out "../stage/desktop/v2/$MANIFEST_FILE"
+              (cd ../desktop-src && ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../stage/desktop/v2/$MANIFEST_FILE" > /dev/null)
+              (cd ../desktop-src && node scripts/native-channel-manifest.mjs --verify "../stage/desktop/v2/$MANIFEST_FILE" \
+                --sig "../stage/desktop/v2/$MANIFEST_FILE.sig" --signed-name "$MANIFEST_FILE" --pubkey "../$pub")
+            fi
+            # Stage into the (possibly refreshed) checkout.
+            mkdir -p desktop/v2 "desktop/artifacts/$VER"
+            cp "../stage/desktop/v2/$MANIFEST_FILE" "../stage/desktop/v2/$MANIFEST_FILE.sig" desktop/v2/
+            cp "../stage/desktop/artifacts/$VER/$name" "desktop/artifacts/$VER/$name"
+            git add "desktop/v2/$MANIFEST_FILE" "desktop/v2/$MANIFEST_FILE.sig" "desktop/artifacts/$VER"
+            if git diff --cached --quiet; then
+              echo "desktop/v2/$MANIFEST_FILE already up to date"
+              exit 0
+            fi
             git commit -m "desktop: publish native macOS $CHANNEL manifest $TAG"
-            git push
-          fi
+            if git push origin "HEAD:$branch"; then
+              exit 0
+            fi
+            sleep $(( (RANDOM % 10) + attempt * 3 ))
+          done
+          echo "::error::Could not push the manifest after 8 attempts."
+          exit 1
