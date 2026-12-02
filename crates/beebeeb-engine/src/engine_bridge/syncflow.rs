@@ -192,14 +192,9 @@ pub(super) fn after_failed_snapshot(
         let failures = bridge.failed_snapshots.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         // dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause
         // the client already waited out (Retry-After) is on top of that.
-        let retry_after = match error.downcast_ref::<crate::api_client::DesktopApiError>() {
-            Some(crate::api_client::DesktopApiError::HttpStatus { status, .. })
-                if status.as_u16() == 429 || status.as_u16() == 503 =>
-            {
-                Some(StateDb::SNAPSHOT_BACKOFF_MIN_SECS)
-            }
-            _ => None,
-        };
+        let retry_after = error
+            .downcast_ref::<crate::api_client::DesktopApiError>()
+            .and_then(|e| e.snapshot_retry_after());
         let wait = bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
         tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
         if failures >= FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS {
