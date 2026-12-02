@@ -327,6 +327,8 @@ impl<C: CredentialStores> Engine<C> {
         // A test build keeps its list in memory, one per handle: the machine's own store is never touched and one
         // test's owed token is never paid to another test's server.
         #[cfg(test)]
+        crate::test_sandbox::raise_fd_limit();
+        #[cfg(test)]
         let owed = Arc::new(crate::keychain::owed_revocations::OwedRevocations::with_backend(Box::new(
             crate::keychain::owed_revocations::MemoryOwed::default(),
         )));
