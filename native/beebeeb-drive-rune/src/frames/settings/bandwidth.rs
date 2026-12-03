@@ -157,7 +157,11 @@ pub fn chosen(ui: &SettingsUi, direction: Direction) -> Option<usize> {
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let bw = ui.drive.bandwidth();
     let crop = ui.bandwidth.crop;
+    // Every card of the page goes in ONE flow item, stacked: the cards differ a lot in height (Right now
+    // is about half the chart, the devices card about half the stack), and any pairing left an empty
+    // area beside the shorter one. Each takes a full row; the heading stays above, a lead piece.
     let mut children = Vec::new();
+    let mut stack = Vec::new();
     if crop != Crop::FromDevices {
         children.push(shell::heading(
             "Bandwidth",
@@ -170,20 +174,20 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             )),
             t,
         ));
-        children.push(right_now(&bw, t));
-        children.push(last_20_hours(&bw.history, ui.bandwidth.tip, t));
+        stack.push(right_now(&bw, t));
+        stack.push(last_20_hours(&bw.history, ui.bandwidth.tip, t));
     }
     // Lists are numbered in the order the pane draws them.
     let mut list = 0;
     if matches!(crop, Crop::Whole | Crop::FromDevices) {
         // No source of other devices' reports: no card, never one with zero rows.
         if !bw.devices.is_empty() {
-            children.push(devices(list, &bw.devices, t));
+            stack.push(devices(list, &bw.devices, t));
             list += 1;
         }
     }
     if crop != Crop::Head {
-        children.push(limits(
+        stack.push(limits(
             list,
             &bw,
             ui.menu,
@@ -193,8 +197,13 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         list += 1;
     }
     if matches!(crop, Crop::Whole | Crop::FromDevices) && ui.drive.shows(Control::SpeedTest) {
-        children.push(speed_test(list, &bw.test, t));
+        stack.push(speed_test(list, &bw.test, t));
     }
+    let mut live = col().key("live-stack").w_full().gap(shell::FLOW_GAP);
+    for card in stack {
+        live = live.child(card);
+    }
+    children.push(live);
     let overlay = [Direction::Upload, Direction::Download]
         .into_iter()
         .find_map(|direction| limit_menu(ui, direction, t));
