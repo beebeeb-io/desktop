@@ -170,8 +170,16 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             )),
             t,
         ));
-        children.push(right_now(&bw, t));
-        children.push(last_20_hours(&bw.history, ui.bandwidth.tip, t));
+        // One flow item, the two cards stacked: Right now is much shorter than the chart, so side by
+        // side it leaves an empty area under it; each takes a full row instead.
+        children.push(
+            col()
+                .key("live-stack")
+                .w_full()
+                .gap(shell::FLOW_GAP)
+                .child(right_now(&bw, t))
+                .child(last_20_hours(&bw.history, ui.bandwidth.tip, t)),
+        );
     }
     // Lists are numbered in the order the pane draws them.
     let mut list = 0;
