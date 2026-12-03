@@ -448,7 +448,7 @@ mod settings_flow_tests {
     }
 
     #[test]
-    fn column_fills_the_window_up_to_four_cards() {
+    fn column_fills_the_window_up_to_two_cards() {
         let need = |n: usize| n as f32 * CARD_MIN_W + (n - 1) as f32 * FLOW_GAP;
         // content area = window - sidebar; 30 pt either side
         let room = |window: f32| window - SIDEBAR_W - 60.0;
@@ -457,17 +457,17 @@ mod settings_flow_tests {
             assert_eq!(shape(need(n) + 60.0 - 2.0).1, n - 1);
             assert_eq!(shape(need(n) + 60.0).1, n);
         }
-        // 1600 leaves 1316 pt: three cards (1288 pt) fit, four (1722 pt) do not. From 2000 on:
-        // four, never five, and the column is as wide as the room at every width.
+        // Two cards fit from 914 pt of room on; wider stays two, never three, and the column is as wide as the
+        // room at every width (Guus 12-03: at most 2 cards wide).
         for (window, want) in [
             (1000.0, 1),
             (1400.0, 2),
-            (1600.0, 3),
-            (2010.0, 4),
-            (2440.0, 4),
-            (2500.0, 4),
-            (3400.0, 4),
-            (5000.0, 4),
+            (1600.0, 2),
+            (2010.0, 2),
+            (2440.0, 2),
+            (2500.0, 2),
+            (3400.0, 2),
+            (5000.0, 2),
         ] {
             let (w, cols) = shape(window - SIDEBAR_W);
             assert!(
@@ -503,11 +503,10 @@ mod settings_flow_tests {
         }
     }
 
-    /// Five cards in four columns leave the fifth alone in the last row; in two columns too, and
-    /// in three there are two. None stretches over the empty columns.
+    /// Five cards in two columns leave the fifth alone in the last row. It does not stretch over the empty column.
     #[test]
     fn a_lone_last_card_keeps_the_column_width() {
-        for (window, in_last_row) in [(1400.0_f32, 1), (1600.0, 2), (2500.0, 1), (3400.0, 1)] {
+        for (window, in_last_row) in [(1400.0_f32, 1), (1600.0, 1), (2500.0, 1), (3400.0, 1)] {
             let rt = at(window - SIDEBAR_W);
             let first = rect(&rt, "card-0");
             let last = rect(&rt, "card-4");
@@ -582,7 +581,7 @@ mod settings_flow_tests {
         rt.settle_all();
         rt.frame(0.0);
         let col = rect(&rt, "set-col")[2];
-        let one = (col - 3.0 * FLOW_GAP) / 4.0;
+        let one = (col - FLOW_GAP) / 2.0;
         assert!((col - (2500.0 - SIDEBAR_W - 60.0)).abs() < 0.5, "column {col}");
         assert!(
             (rect(&rt, "card-0")[2] - one).abs() < 0.5,
