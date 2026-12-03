@@ -782,3 +782,37 @@ fn the_section_says_loading_empty_and_failed_and_try_again_reads_again() {
     click(&mut rt, "backups-failed-retry");
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst), "Try again reads again");
 }
+
+/// The page is a grid of at most two cards a row: status and This Mac side by side, Other devices under the status
+/// and the OneDrive hint beside it; one column when the window is narrow. Equal widths, one gap, top-aligned.
+#[test]
+fn the_page_is_a_grid_of_at_most_two_columns() {
+    let at = |width: f32| {
+        let mut state = init();
+        scene("DW-0737")(&mut state);
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, view, (width, 800.0), env);
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        let r: Vec<[f32; 4]> = (0..4).map(|i| info(&rt, &format!("set-item-{i}")).rect).collect();
+        r
+    };
+    for width in [1280.0, 2560.0] {
+        let r = at(width);
+        assert!((r[0][1] - r[1][1]).abs() < 0.5, "{width}: status and This Mac share a row");
+        assert!(r[1][0] > r[0][0] + 300.0, "{width}: This Mac is the second column");
+        assert!((r[0][2] - r[1][2]).abs() < 0.5, "{width}: equal column widths");
+        assert!(r[2][1] > r[0][1] + 40.0 && (r[2][0] - r[0][0]).abs() < 0.5, "{width}: devices start the next row");
+        assert!(r[3][0] > r[2][0] + 300.0 && (r[3][1] - r[2][1]).abs() < 0.5, "{width}: the hint beside devices");
+        assert!(r[3][0] + r[3][2] <= width, "{width}: never more than two columns");
+    }
+    let narrow = at(700.0);
+    assert!(
+        narrow.iter().all(|c| (c[0] - narrow[0][0]).abs() < 0.5) && narrow[1][1] > narrow[0][1],
+        "a narrow window is one column"
+    );
+}

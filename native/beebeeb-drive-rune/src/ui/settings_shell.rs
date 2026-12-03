@@ -29,7 +29,7 @@ pub const SIDEBAR_W: f32 = 224.0;
 /// A pane's column (`.mk-set-col`): at least this wide.
 pub const COLUMN_W: f32 = 540.0;
 /// A pane never shows more card columns than this, however wide the window is.
-pub const MAX_COLUMNS: usize = 4;
+pub const MAX_COLUMNS: usize = 2;
 /// A card is never narrower than this: n columns need room for n of them and the gaps between.
 pub const CARD_MIN_W: f32 = 420.0;
 /// The gap between a pane's children, in both directions.
@@ -61,7 +61,7 @@ fn item_min_w(column_w: f32) -> f32 {
 /// A pane's column: the lead pieces (crumb, heading) stacked full width, then the rest in a
 /// row that wraps. The column takes the whole content width. Each flowing child sits in an
 /// item at least [`CARD_MIN_W`] wide that grows, so the row holds as many items side by side as
-/// fit (854 pt: two, 1288 pt: three, 1722 pt: four) and never more than [`MAX_COLUMNS`]
+/// fit (854 pt: two; wider stays two) and never more than [`MAX_COLUMNS`]
 /// ([`item_min_w`], from the column's width in the last layout).
 /// Every item is one column wide, also alone in the last row: empty items after the last
 /// card take the columns it would otherwise stretch over.

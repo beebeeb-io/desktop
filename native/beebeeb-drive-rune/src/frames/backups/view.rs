@@ -1,7 +1,7 @@
 //! What Backups draws: the section (DW-0737, DW-1411), one device's backup (DW-0739), what
 //! could not back up (DW-0741), and the two dialogs (DW-1410, DW-0742).
 
-use rune::{Cx, El, col, row};
+use rune::{Cx, El, col, el, row};
 
 use super::source::{Backed, BackupsSource, Device, DeviceKind, Folder, NotBackedUp, Part, Status};
 use super::{BackupsUi, Dialog, Page, mail_view};
@@ -236,6 +236,29 @@ fn device_row(index: usize, device: &Device, t: &Theme) -> El {
     .on_press(move |s: &mut State| s.backups.show(Page::Device(id.clone())))
 }
 
+/// One grid cell: the cards that belong together, one gap apart.
+fn cell_of(cards: Vec<El>) -> El {
+    let mut cell = col().gap(shell::FLOW_GAP);
+    for card in cards {
+        cell = cell.child(card);
+    }
+    cell
+}
+
+/// A card's last row: a line of small words inside the card, under a hairline.
+fn card_note(key: &str, words: &str, t: &Theme) -> El {
+    col()
+        .key(format!("{key}-box"))
+        .w_full()
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col()
+                .px(14.0)
+                .py(10.0)
+                .child(crate::ui::kit::label(key.to_string(), words, shell::SUB, t.text_tertiary)),
+        )
+}
+
 /// DW-0737, DW-1411. Returns the pane's children and how many buttons they hold.
 fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
     // Nothing is drawn as read before the engine answered: the loading state, then the answer or why there is none.
@@ -267,14 +290,17 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
             1,
         );
     }
-    let (mut children, mut buttons) = if source.wired(Part::Status) {
+    // The page is a grid of at most two cards a row (`settings_shell::flow`), filled left to right: status, This Mac,
+    // then Other devices and the OneDrive hint. Each cell is one item, so what belongs to a card stays in its cell.
+    let mut children = vec![shell::heading("Backups", None, t)];
+    let (mut status_cell, mut buttons) = if source.wired(Part::Status) {
         let (card, buttons) = status_card(&source.status(), t);
-        (vec![shell::heading("Backups", None, t), card], buttons)
+        (vec![card], buttons)
     } else {
-        (vec![shell::heading("Backups", None, t)], 0)
+        (Vec::new(), 0)
     };
     if let Some(words) = refusal {
-        children.push(controls::banner_toned(
+        status_cell.push(controls::banner_toned(
             0,
             true,
             &ic::WARN_CIRCLE,
@@ -296,7 +322,7 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         } else {
             format!("{} items", thousands(failures as u32))
         };
-        children.push(
+        status_cell.push(
             bk::link_card(1, &ic::WARN_CIRCLE, "Couldn't back up", &strong, t)
                 .on_press(|s: &mut State| s.backups.show(Page::Failures)),
         );
@@ -321,7 +347,8 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         );
     }
     if folders.is_empty() {
-        children.push(view_state(
+        // Inside the This Mac card, above Add a folder: never a block of its own.
+        rows.insert(0, view_state(
             ViewState::Empty {
                 key: "backups-empty",
                 icon: &drive_icons::BACKUPS,
@@ -337,19 +364,20 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         ));
     }
     let root = source.root();
-    children.push(lists::list(
-        0,
-        Some(concat!(beebeeb_engine::device_word_cap!())),
-        rows,
-        Some(&format!(
+    // The one-line explanation sits inside the card, as its last row.
+    rows.push(card_note(
+        "list-0-foot",
+        &format!(
             concat!("Beebeeb copies these folders into Backups \u{203A} {}; they stay where they are. Deleting a file from ", beebeeb_engine::device_word!(), " keeps its backup."),
             root.device_folder
-        )),
+        ),
         t,
     ));
+    let mac_cell = vec![lists::list(0, Some(concat!(beebeeb_engine::device_word_cap!())), rows, None, t)];
+    let mut one_cell: Vec<El> = Vec::new();
     // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
     if source.wired(Part::AddFolder) && source.onedrive_folder_backup_on() {
-        children.push(controls::banner(
+        one_cell.push(controls::banner(
             0,
             &ic::CLOUD,
             "OneDrive may back up Desktop, Documents and Pictures too",
@@ -364,10 +392,11 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
     } else {
         (Vec::new(), None, false)
     };
+    let mut dev_cell: Vec<El> = Vec::new();
     let devices_retry = || try_again("backups-devices-failed", t).on_press(|s: &mut State| s.backups.read_again());
     if failed && devices.is_empty() {
         // Could not be read and nothing older is held: the failed state with Try again, as the other views.
-        children.push(lists::list(
+        dev_cell.push(lists::list(
             1,
             Some("Other devices"),
             vec![view_state(
@@ -384,21 +413,27 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         ));
         buttons += 1;
     } else if !devices.is_empty() {
-        children.push(lists::list(
+        dev_cell.push(lists::list(
             1,
             Some("Other devices"),
-            devices.iter().enumerate().map(|(i, d)| device_row(i, d, t)).collect(),
-            note,
+            {
+                let mut rows: Vec<El> = devices.iter().enumerate().map(|(i, d)| device_row(i, d, t)).collect();
+                if let Some(note) = note {
+                    rows.push(card_note("list-1-foot", note, t));
+                }
+                rows
+            },
+            None,
             t,
         ));
         if failed {
             // The older list stays, said under it; Try again reads it again.
-            children.push(row().px(space::S14).child(devices_retry()));
+            dev_cell.push(row().px(space::S14).child(devices_retry()));
             buttons += 1;
         }
     } else if let Some(note) = note {
         // Still reading, or why there is no list: said in the list's place, never an empty card.
-        children.push(lists::list(
+        dev_cell.push(lists::list(
             1,
             Some("Other devices"),
             vec![lists::item(1, 0, &Item::new(None, note), t)],
@@ -406,7 +441,12 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
             t,
         ));
     }
-    if source.mail_backup_offered() {
+        for cell in [status_cell, mac_cell, dev_cell, one_cell] {
+        if !cell.is_empty() {
+            children.push(cell_of(cell));
+        }
+    }
+if source.mail_backup_offered() {
         children.push(lists::list(
             2,
             Some("Beebeeb services"),
