@@ -644,7 +644,6 @@ dependencies = [
  "raw-window-handle",
  "rune",
  "rune-kit",
- "rune-notify",
  "rusqlite",
  "serde_json",
  "sysinfo",
@@ -5135,17 +5134,6 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=c92e462e#c92e462e9b0acfe6aab191a062bd33b1fcd25823"
-
-[[package]]
-name = "rune-notify"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=c92e462e#c92e462e9b0acfe6aab191a062bd33b1fcd25823"
-dependencies = [
- "block2 0.5.1",
- "objc2 0.5.3",
- "windows 0.62.2",
- "windows-registry",
-]
 
 [[package]]
 name = "rune-staging"

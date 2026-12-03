@@ -133,6 +133,8 @@ pub struct StateRead {
 
 /// The backup rows of the signed-in account's state database.
 pub fn read_state(db: &StateDb) -> Result<StateRead, BackupsError> {
+    // LD-133: the last scans stored by an earlier run, served before the first pass.
+    crate::backup::stats::load(db);
     let root = db
         .backup_layout()
         .map_err(|_| BackupsError::State)?

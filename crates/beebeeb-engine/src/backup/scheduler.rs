@@ -499,7 +499,7 @@ pub async fn run_passes_with_digests(
             .ok();
             let skips = scan.as_ref().map(|s| s.skips.clone()).unwrap_or_default();
             if let Some(scan) = &scan {
-                super::stats::record(&category.key(), scan.into()); // LD-130: the card's numbers
+                super::stats::record_and_persist(bridge.db(), &category.key(), scan.into()); // LD-130/133: the card's numbers
             }
             tracing::info!(category = %category.key(), skipped_folders = skips.len(), "backup: default skips");
             all.extend(skips);
