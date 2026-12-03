@@ -1,11 +1,13 @@
 //! LD-130: what the last completed scan of each backup folder found, for the Backups card: files, bytes and the
-//! folders skipped by rule ("12,400 files · 3.1 GB · skips 41 build folders"). In memory, per category key: set
-//! when a pass's pre-scan completes, read by the Backups overview; before the first pass after a start there is none.
+//! folders skipped by rule ("12,400 files · 3.1 GB · skips 41 build folders"). Per category key, in memory and
+//! (LD-133) in the state db: set when a pass's pre-scan completes, loaded from the db when the overview is read, so a
+//! restart shows the last numbers before the first pass.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::skips::SourceScan;
+use crate::state_db::{BackupScanRow, StateDb};
 
 /// A folder's counts from its last completed scan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -14,6 +16,8 @@ pub struct FolderScan {
     pub bytes: u64,
     /// Folders left out by 127's rules (build output, caches, VCS internals).
     pub skipped_folders: u64,
+    /// When the scan finished (this device's clock, Unix milliseconds); 0 when not known.
+    pub scanned_at_ms: i64,
 }
 
 impl From<&SourceScan> for FolderScan {
@@ -22,6 +26,9 @@ impl From<&SourceScan> for FolderScan {
             files: scan.files,
             bytes: scan.bytes,
             skipped_folders: scan.skips.len() as u64,
+            scanned_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
         }
     }
 }
@@ -35,7 +42,40 @@ pub fn record(key: &str, scan: FolderScan) {
     }
 }
 
-/// The last completed scan of the category `key`, if one finished since the app started.
+/// [`record`], and keep it in `db` for the next start.
+pub fn record_and_persist(db: &StateDb, key: &str, scan: FolderScan) {
+    record(key, scan);
+    let row = BackupScanRow {
+        files: scan.files,
+        bytes: scan.bytes,
+        skipped_folders: scan.skipped_folders,
+        scanned_at_ms: scan.scanned_at_ms,
+    };
+    if let Err(error) = db.put_backup_scan(key, &row) {
+        tracing::warn!(%key, %error, "backup: scan stats not stored");
+    }
+}
+
+/// Replace what is held with the current account's stored scans (an unreadable table leaves it as it is).
+pub fn load(db: &StateDb) {
+    let Ok(rows) = db.backup_scans() else { return };
+    if let Ok(mut all) = SCANS.lock() {
+        *all = rows
+            .into_iter()
+            .map(|(key, r)| {
+                let scan = FolderScan {
+                    files: r.files,
+                    bytes: r.bytes,
+                    skipped_folders: r.skipped_folders,
+                    scanned_at_ms: r.scanned_at_ms,
+                };
+                (key, scan)
+            })
+            .collect();
+    }
+}
+
+/// The last completed scan of the category `key`: one of this run, else the one stored by an earlier run.
 pub fn last_scan(key: &str) -> Option<FolderScan> {
     SCANS.lock().ok().and_then(|all| all.get(key).copied())
 }
@@ -53,6 +93,7 @@ mod tests {
                 files: 3,
                 bytes: 9,
                 skipped_folders: 1,
+                scanned_at_ms: 5,
             },
         );
         record(
@@ -61,8 +102,36 @@ mod tests {
                 files: 4,
                 bytes: 10,
                 skipped_folders: 2,
+                scanned_at_ms: 6,
             },
         );
         assert_eq!(last_scan("custom:stats-test").map(|s| s.files), Some(4));
+    }
+
+    #[test]
+    fn a_stored_scan_is_served_after_the_engine_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let scan = FolderScan {
+            files: 12_400,
+            bytes: 3_100_000_000,
+            skipped_folders: 41,
+            scanned_at_ms: 1_770_000_000_000,
+        };
+        {
+            let db = StateDb::open(&path).unwrap();
+            db.set_owner(&crate::account_binding::Identity::new(
+                Some("u-a"),
+                Some("a@beebeeb.io"),
+            ))
+            .unwrap();
+            record_and_persist(&db, "custom:persist-test", scan);
+        }
+        // A new run: nothing in memory, a re-opened database.
+        SCANS.lock().unwrap().clear();
+        assert_eq!(last_scan("custom:persist-test"), None);
+        let db = StateDb::open(&path).unwrap();
+        load(&db);
+        assert_eq!(last_scan("custom:persist-test"), Some(scan));
     }
 }

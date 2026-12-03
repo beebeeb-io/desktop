@@ -563,6 +563,7 @@ impl StateDb {
         Self::migrate_backup_schema(conn)?;
         super::folder_digests::create_table(conn)?;
         super::backup_digest_cache::create_table(conn)?;
+        super::backup_scan_stats::create_table(conn)?;
         // Upgrade inventory: old one-shot Keep Mine rows may have no queue
         // owner. Preserve their plaintext reference before any resume purge.
         conn.execute(

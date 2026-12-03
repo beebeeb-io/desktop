@@ -51,6 +51,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 29] = [
     "remote_folder_digests",
     // fd-18: the backups' folder digests and listings (folder ids, file ids, names): the account's.
     "backup_digest_cache",
+    // LD-133: each backup's last scan (counts and a time): the account's.
+    "backup_scan_stats",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no

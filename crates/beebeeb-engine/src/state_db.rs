@@ -657,6 +657,9 @@ mod name_unreadable;
 pub(crate) mod folder_digests;
 // fd-18: the backup digest cache, kept across restarts.
 pub(crate) mod backup_digest_cache;
+// LD-133: each backup folder's last completed scan, kept across restarts.
+mod backup_scan_stats;
+pub use backup_scan_stats::BackupScanRow;
 mod test_hooks;
 // Task 2409: the changes "Not sent" counts, one row each.
 mod unsent;
