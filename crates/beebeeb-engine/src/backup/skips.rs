@@ -153,7 +153,7 @@ mod tests {
         let skips = default_skips(root, Some(&home));
         let rel: std::collections::BTreeSet<String> = skips
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
             .collect();
         let want: std::collections::BTreeSet<String> = [
             "proj/target",
