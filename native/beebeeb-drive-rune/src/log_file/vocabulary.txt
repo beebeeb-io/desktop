@@ -1074,6 +1074,7 @@ stat
 state
 state_db
 state_dir
+stats
 status
 status-flyout
 status-ui
