@@ -71,14 +71,14 @@ pub const PAIR_MIN_RATIO: f32 = 0.6;
 
 /// Which flow children take a full row, from the heights each had in the last layout (`None`: not
 /// laid out yet, taken as a match). Greedy in order: i and i+1 share a row when the shorter is at
-/// least [`PAIR_MIN_RATIO`] of the taller, else i takes a full row. A last child with no neighbour
-/// (after a pair, or alone) keeps one column's width. With one column nothing needs a full row.
+/// least [`PAIR_MIN_RATIO`] of the taller, else i takes a full row. A child left without a neighbour
+/// (the last one, or the only one) takes a full row too. With one column nothing needs a full row.
 fn full_rows(heights: &[Option<f32>], columns: usize) -> Vec<bool> {
     let mut full = vec![false; heights.len()];
     if columns < 2 {
         return full;
     }
-    let (mut i, mut after_pair) = (0, false);
+    let mut i = 0;
     while i < heights.len() {
         if i + 1 < heights.len() {
             let close = match (heights[i], heights[i + 1]) {
@@ -87,14 +87,10 @@ fn full_rows(heights: &[Option<f32>], columns: usize) -> Vec<bool> {
             };
             if close {
                 i += 2;
-                after_pair = true;
                 continue;
             }
-        } else if i == 0 || after_pair {
-            break;
         }
         full[i] = true;
-        after_pair = false;
         i += 1;
     }
     full
@@ -553,7 +549,8 @@ mod settings_flow_tests {
         for window in [1000.0_f32, 1400.0, 1600.0, 2010.0, 2500.0, 3400.0] {
             let rt = at(window - SIDEBAR_W);
             let col = rect(&rt, "set-col");
-            let cards: Vec<[f32; 4]> = (0..5).map(|i| rect(&rt, &format!("card-{i}"))).collect();
+            // The lone fifth takes a full row (a_lone_last_card_takes_a_full_row): the pairs are the first four.
+            let cards: Vec<[f32; 4]> = (0..4).map(|i| rect(&rt, &format!("card-{i}"))).collect();
             let cols = cards.iter().filter(|c| (c[1] - cards[0][1]).abs() < 0.5).count();
             let one = (col[2] - (cols - 1) as f32 * FLOW_GAP) / cols as f32;
             for (i, c) in cards.iter().enumerate() {
@@ -572,33 +569,17 @@ mod settings_flow_tests {
         }
     }
 
-    /// Five cards in two columns leave the fifth alone in the last row. It does not stretch over the empty column.
+    /// Five cards in two columns leave the fifth alone in the last row: it takes the full row (no half-width card with
+    /// empty space beside it).
     #[test]
-    fn a_lone_last_card_keeps_the_column_width() {
-        for (window, in_last_row) in [(1400.0_f32, 1), (1600.0, 1), (2500.0, 1), (3400.0, 1)] {
+    fn a_lone_last_card_takes_a_full_row() {
+        for window in [1400.0_f32, 1600.0, 2500.0, 3400.0] {
             let rt = at(window - SIDEBAR_W);
-            let first = rect(&rt, "card-0");
-            let last = rect(&rt, "card-4");
-            let lead = rect(&rt, &format!("card-{}", 5 - in_last_row));
+            let (col, first, last) = (rect(&rt, "set-col"), rect(&rt, "card-0"), rect(&rt, "card-4"));
             assert!(last[1] > first[1] + 0.5, "{window}: the last card is in a later row");
             assert!(
-                (last[1] - lead[1]).abs() < 0.5,
-                "{window}: {in_last_row} in the last row"
-            );
-            assert!(
-                (lead[0] - first[0]).abs() < 0.5,
-                "{window}: the last row starts at the column's left"
-            );
-            assert!(
-                (last[2] - first[2]).abs() < 0.5,
-                "{window}: last card {} wide, first {}",
-                last[2],
-                first[2]
-            );
-            let col = rect(&rt, "set-col");
-            assert!(
-                last[0] + last[2] < col[0] + col[2] - CARD_MIN_W,
-                "{window}: the last card leaves a column empty"
+                (last[0] - col[0]).abs() < 0.5 && (last[2] - col[2]).abs() < 0.5,
+                "{window}: last card {last:?}"
             );
         }
     }
@@ -621,9 +602,9 @@ mod settings_flow_tests {
         }
     }
 
-    /// A pane of one card follows the same rule: the card is one column wide, not the window.
+    /// A pane of one card: it has no neighbour, so it takes the full row.
     #[test]
-    fn a_single_card_is_one_column_wide() {
+    fn a_single_card_takes_the_full_row() {
         fn one(_: &(), _: &mut Cx<()>) -> El {
             let t = theme(false);
             let kids = vec![
@@ -650,11 +631,10 @@ mod settings_flow_tests {
         rt.settle_all();
         rt.frame(0.0);
         let col = rect(&rt, "set-col")[2];
-        let one = (col - FLOW_GAP) / 2.0;
         assert!((col - CONTENT_MAX_W).abs() < 0.5, "column {col}");
         assert!(
-            (rect(&rt, "card-0")[2] - one).abs() < 0.5,
-            "card {}, a column is {one}",
+            (rect(&rt, "card-0")[2] - col).abs() < 0.5,
+            "card {}, the column is {col}",
             rect(&rt, "card-0")[2]
         );
     }
@@ -789,8 +769,8 @@ mod settings_flow_tests {
                     }
                     let alone = cards.iter().filter(|c| (c[1] - a[1]).abs() < 0.5).count() == 1;
                     let tall_alone = alone && a[3] > 60.0;
-                    if tall_alone && i + 1 < cards.len() {
-                        // A card with a row to itself is a full row, or a lone card at the end.
+                    if tall_alone {
+                        // A card with a row to itself is a full row.
                         assert!(
                             (a[2] - col[2]).abs() < 0.5,
                             "{window} {heights:?}: card {i} alone, {} wide",
