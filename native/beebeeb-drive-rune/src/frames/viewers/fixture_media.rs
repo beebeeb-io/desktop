@@ -345,6 +345,35 @@ fn page(index: usize) -> Pixels {
     DECODED.get_or_init(|| PAGES.iter().map(|file| decode(file)).collect())[index].clone()
 }
 
+/// Snap evidence of the PDF page fit (dm-126): `BB_FIXTURE_PAGE_SHAPE` = portrait, landscape or rotate90 stands a
+/// bordered page of that shape in for the sample's page 2 (rotate90: a landscape page turned, as the renderer
+/// hands it over). Unset, the board's sample.
+fn shaped() -> Option<Pixels> {
+    let (w, h) = match std::env::var("BB_FIXTURE_PAGE_SHAPE").ok()?.as_str() {
+        "portrait" => (1_260u32, 1_782u32),
+        "landscape" => (1_782, 1_260),
+        "rotate90" => (1_260, 1_782),
+        _ => return None,
+    };
+    let rgba = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let edge = x < 12 || y < 12 || x >= w - 12 || y >= h - 12;
+            let corner = x < 160 && y < 160;
+            if edge {
+                [200, 40, 40, 255]
+            } else if corner {
+                [40, 40, 200, 255]
+            } else {
+                [250, 250, 250, 255]
+            }
+        })
+        .collect();
+    let pixels = Pixels::new();
+    pixels.set(w, h, rgba);
+    Some(pixels)
+}
+
 /// The board's picture for a sample file.
 pub fn picture(id: &str, which: Picture) -> Option<Pixels> {
     let id = base(id);
@@ -357,7 +386,7 @@ pub fn picture(id: &str, which: Picture) -> Option<Pixels> {
         }
         // The board draws artwork for the first recording; the others have none in their tags.
         Picture::Artwork => (id == board::AUDIO).then(|| sample(6, 2)),
-        Picture::Page(2) if id == board::PDF => Some(page(0)),
+        Picture::Page(2) if id == board::PDF => Some(shaped().unwrap_or_else(|| page(0))),
         Picture::Page(1) if id == board::PDF_FIND => Some(page(1)),
         Picture::Page(_) => None,
     }

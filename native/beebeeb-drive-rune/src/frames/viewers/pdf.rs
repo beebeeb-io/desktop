@@ -27,6 +27,8 @@ pub const PAGE_LACKS_TEXT: &str = "Some text on this page may be missing: the PD
 
 /// The page at 100 %: 420 points wide (the board's `MPage`).
 const PAGE_W: f32 = 420.0;
+/// The zoom at which a page is fitted to the view; above or below it the page is PAGE_W points wide times the zoom.
+const FIT_ZOOM: u32 = 100;
 /// The zoom's figure: mono 11px on 17px.
 const ZOOM: TextStyle = crate::theme::scale::text::MONO_SM;
 
@@ -354,7 +356,10 @@ fn thumb(s: &State, i: usize, t: &Theme) -> El {
     });
     let page = el().key(format!("thumb-{i}-page")).size(64.0, 84.0).radius(2.0);
     let page = match face {
-        ThumbFace::Picture(pixels) => page.fill(Color::WHITE).clip_rounded(2.0).pixels_fit(&pixels, SurfaceFit::Fill),
+        ThumbFace::Picture(pixels) => page
+            .fill(Color::WHITE)
+            .clip_rounded(2.0)
+            .pixels_fit(&pixels, SurfaceFit::Fill),
         ThumbFace::Plain => page.fill(Color::WHITE),
         ThumbFace::NotYet => page
             .border(kit::HAIR, t.separator)
@@ -397,6 +402,17 @@ pub fn show_page_from_its_top(tx: &mut rune::Tx) {
     tx.scroll_into_view(PAGE_TOP);
 }
 
+/// Whether the page on screen is fitted to the view. Find's marks are placed in the page's own points at
+/// PAGE_W wide, so a page with marks keeps that width.
+fn fits(ui: &Ui) -> bool {
+    ui.media.zoom == FIT_ZOOM
+        && ui
+            .media
+            .find
+            .as_ref()
+            .is_none_or(|find| find.matches.iter().all(|m| m.page != ui.media.page))
+}
+
 fn page(ui: &Ui) -> El {
     let scale = ui.media.zoom as f32 / 100.0;
     let width = PAGE_W * scale;
@@ -404,7 +420,6 @@ fn page(ui: &Ui) -> El {
         .key("page")
         .role("image")
         .label(format!("Page {}", ui.media.page))
-        .w(width)
         .radius(2.0)
         .fill(Color::WHITE)
         .box_shadow(kit::drop(4.0, 18.0, Color::BLACK.alpha(0.16)))
@@ -412,13 +427,19 @@ fn page(ui: &Ui) -> El {
     let mut sheet = match ui.source.picture(&ui.file.id, Picture::Page(ui.media.page)) {
         Some(pixels) => {
             let (w, h) = pixels.size();
-            let height = if w == 0 { 0.0 } else { width * h as f32 / w as f32 };
-            sheet.h(height).pixels_fit(&pixels, SurfaceFit::Fill)
+            let ratio = w.max(1) as f32 / h.max(1) as f32;
+            if fits(ui) {
+                // At 100 % the whole page is shown: the largest box at the page's own ratio (as rendered, so a
+                // /Rotate or a landscape box is already turned) that the area holds, width and height.
+                sheet.aspect_fit(ratio).pixels_fit(&pixels, SurfaceFit::Fill)
+            } else {
+                sheet.w(width).h(width / ratio).pixels_fit(&pixels, SurfaceFit::Fill)
+            }
         }
         // No picture of this page: a blank page of the board's shape. A source that renders pages says what
         // is the matter with this one: on its way, or not renderable.
         None => {
-            let sheet = sheet.h(560.0 * scale);
+            let sheet = sheet.w(width).h(560.0 * scale);
             let words = match ui.page_state(ui.media.page) {
                 super::source::PageState::Ready | super::source::PageState::LacksText => None,
                 super::source::PageState::Rendering => Some(PAGE_RENDERING),
@@ -482,6 +503,15 @@ pub fn body(ui: &Ui, doc: &PdfDoc, t: &Theme) -> El {
                 // The page is centred while it fits. Wider than the area, it starts at the area's left edge,
                 // where scrolling reaches all of it (centred there, its left part would lie where no scroll
                 // goes): the holder is as wide as the area, or as the page when that is wider.
-                .child(row().key("page-holder").w_full().justify_center().child(page(ui))),
+                .child({
+                    let holder = row().key("page-holder").w_full().justify_center();
+                    // Fitted, the holder is as tall as the area, so the page's box can use the height too.
+                    let holder = if fits(ui) {
+                        holder.h_full().items_center()
+                    } else {
+                        holder
+                    };
+                    holder.child(page(ui))
+                }),
         )
 }
