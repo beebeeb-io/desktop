@@ -787,10 +787,11 @@ fn the_section_says_loading_empty_and_failed_and_try_again_reads_again() {
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst), "Try again reads again");
 }
 
-/// The page is a grid of at most two cards a row: status and This Mac side by side, Other devices under the status
-/// and the OneDrive hint beside it; one column when the window is narrow. Equal widths, one gap, top-aligned.
+/// The page is rows of at most two cards (dm-134): two share a row only if the shorter is at least 60 % of the
+/// taller, else each takes a full row, in order. Status and This Mac are full rows (the status card is short, This Mac
+/// tall); no empty area beside a card taller than the row gap plus 40 % of the taller one; one column when narrow.
 #[test]
-fn the_page_is_a_grid_of_at_most_two_columns() {
+fn the_page_is_rows_with_no_empty_space_beside_a_short_card() {
     let at = |width: f32| {
         let mut state = init();
         scene("DW-0737")(&mut state);
@@ -799,29 +800,64 @@ fn the_page_is_a_grid_of_at_most_two_columns() {
             scale: 1.0,
         };
         let mut rt = Runtime::new(state, view, (width, 800.0), env);
-        for _ in 0..3 {
+        for _ in 0..4 {
             rt.frame(0.016);
         }
-        let r: Vec<[f32; 4]> = (0..4).map(|i| info(&rt, &format!("set-item-{i}")).rect).collect();
+        let r: Vec<[f32; 4]> = (0..8)
+            .filter(|i| {
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(&format!("set-item-{i}")))
+            })
+            .map(|i| info(&rt, &format!("set-item-{i}")).rect)
+            .collect();
         r
     };
     for width in [1280.0, 2560.0] {
         let r = at(width);
+        assert!(r.len() >= 3, "{width}: status, This Mac and Other devices");
+        let col = info(
+            &{
+                let mut state = init();
+                scene("DW-0737")(&mut state);
+                let mut rt = Runtime::new(
+                    state,
+                    view,
+                    (width, 800.0),
+                    Env {
+                        system_dark: false,
+                        scale: 1.0,
+                    },
+                );
+                for _ in 0..4 {
+                    rt.frame(0.016);
+                }
+                rt
+            },
+            "set-col",
+        )
+        .rect;
+        for (i, a) in r.iter().enumerate() {
+            assert!(
+                a[0] + a[2] <= col[0] + col[2] + 0.5,
+                "{width}: item {i} is inside the column"
+            );
+            for b in &r[i + 1..] {
+                if (a[1] - b[1]).abs() < 0.5 {
+                    let (lo, hi) = (a[3].min(b[3]), a[3].max(b[3]));
+                    assert!(lo >= 0.6 * hi - 0.5, "{width}: a {lo} high card beside a {hi} one");
+                    assert!(hi - lo <= 14.0 + 0.4 * hi, "{width}: empty area beside a card");
+                }
+            }
+        }
         assert!(
-            (r[0][1] - r[1][1]).abs() < 0.5,
-            "{width}: status and This Mac share a row"
-        );
-        assert!(r[1][0] > r[0][0] + 300.0, "{width}: This Mac is the second column");
-        assert!((r[0][2] - r[1][2]).abs() < 0.5, "{width}: equal column widths");
-        assert!(
-            r[2][1] > r[0][1] + 40.0 && (r[2][0] - r[0][0]).abs() < 0.5,
-            "{width}: devices start the next row"
+            r[1][1] > r[0][1] + 20.0,
+            "{width}: This Mac is under the status card, not beside it"
         );
         assert!(
-            r[3][0] > r[2][0] + 300.0 && (r[3][1] - r[2][1]).abs() < 0.5,
-            "{width}: the hint beside devices"
+            (r[0][2] - col[2]).abs() < 0.5 && (r[1][2] - col[2]).abs() < 0.5,
+            "{width}: both are full rows"
         );
-        assert!(r[3][0] + r[3][2] <= width, "{width}: never more than two columns");
     }
     let narrow = at(700.0);
     assert!(
