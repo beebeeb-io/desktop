@@ -157,7 +157,7 @@ pub struct SkippedRow {
 
 /// "Skipped: 3 folders" with each folder's path and rule, and a "Back this up anyway" on each. `allow` is what pressing
 /// it does with that folder's path (the engine's `skips::allow_folder`, then a pass).
-pub(super) fn skipped_card(rows: &[SkippedRow], allow: fn(&mut State, &str), t: &Theme) -> El {
+pub(super) fn skipped_card(rows: &[SkippedRow], list: usize, first_button: usize, allow: fn(&mut State, &str), t: &Theme) -> El {
     let n = rows.len() as u64;
     let title = format!("Skipped: {} {}", thousands(n), if n == 1 { "folder" } else { "folders" });
     let items: Vec<El> = rows
@@ -167,12 +167,12 @@ pub(super) fn skipped_card(rows: &[SkippedRow], allow: fn(&mut State, &str), t: 
             let item = Item::new(Some(&ic::FOLDER), r.path.clone()).sub(r.rule.clone());
             let item = if i > 0 { item.ruled() } else { item };
             let path = r.path.clone();
-            let button = bk::ghost_button(i, "Back this up anyway", &format!("Back up {} anyway", r.path), t)
+            let button = bk::ghost_button(first_button + i, "Back this up anyway", &format!("Back up {} anyway", r.path), t)
                 .on_press(move |s: &mut State| allow(s, &path));
-            lists::item_with(0, i, &item, vec![button], t)
+            lists::item_with(list, i, &item, vec![button], t)
         })
         .collect();
-    titled(0, &title, items, None, t)
+    titled(list, &title, items, None, t)
 }
 
 /// A folder's second line: "12,400 files · 3.1 GB · skips 41 build folders · chosen by you · Today, 09:30". The
@@ -436,9 +436,6 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         t,
     ));
     let mut mac_cell = vec![titled(0, concat!(beebeeb_engine::device_word_cap!()), rows, None, t)];
-    if !skipped.is_empty() {
-        mac_cell.push(skipped_card(&skipped, |s, path| s.backups.allow_skipped(path), t));
-    }
     // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
     if source.wired(Part::AddFolder) && source.onedrive_folder_backup_on() {
         mac_cell.push(controls::banner(
@@ -532,6 +529,11 @@ if source.mail_backup_offered() {
             ),
             t,
         ));
+    }
+    // Last, with its own list and button numbers, so no earlier card's keys or places move.
+    if !skipped.is_empty() {
+        children.push(skipped_card(&skipped, 3, buttons, |s, path| s.backups.allow_skipped(path), t));
+        buttons += skipped.len();
     }
     (children, buttons)
 }
@@ -1018,7 +1020,7 @@ mod skipped_tests {
 
     fn skipped_view(_: &State, _: &mut Cx<State>) -> El {
         let t = tokens::theme(false);
-        col().w_full().h_full().fill(t.surface).px(24.0).py(24.0).child(skipped_card(&rows(), |_, _| {}, &t))
+        col().w_full().h_full().fill(t.surface).px(24.0).py(24.0).child(skipped_card(&rows(), 3, 0, |_, _| {}, &t))
     }
 
     fn runtime() -> Runtime<State> {
