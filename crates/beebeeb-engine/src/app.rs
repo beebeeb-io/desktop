@@ -268,6 +268,9 @@ pub struct Engine<C: CredentialStores> {
     accounts: Accounts,
     acct: Arc<AccountRuntime>,
     runtime: tokio::runtime::Runtime,
+    /// dm-125: the runtime a person's open downloads on, built at the first open: its tasks never queue behind the
+    /// sync's and the backup's uploads on `runtime`.
+    open_runtime: std::sync::OnceLock<tokio::runtime::Runtime>,
     client: reqwest::Client,
     /// The session tokens this process still owes the server a logout for (LD-0028): sign-out records into it, the
     /// engine start and the network coming back pay from it.
@@ -393,6 +396,7 @@ impl<C: CredentialStores> Engine<C> {
             accounts,
             acct,
             runtime,
+            open_runtime: std::sync::OnceLock::new(),
             client,
             owed,
             transition: tokio::sync::Mutex::new(()),

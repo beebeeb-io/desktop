@@ -28,6 +28,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use zeroize::Zeroizing;
 use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
-use crate::api_client::ChunkUnreachable;
+use crate::api_client::{ApiClient, ChunkUnreachable};
 use crate::direct_download::DirectError;
 use crate::engine_bridge::{EngineBridge, EngineError, InMemoryOpen, error_http_status};
 use crate::state_db::FileStatus;
@@ -615,6 +616,18 @@ fn read_bounded(
 }
 
 impl<C: CredentialStores> Engine<C> {
+    /// The runtime a person's open downloads on (dm-125): two threads of its own, made at the first open.
+    fn open_runtime(&self) -> &tokio::runtime::Runtime {
+        self.open_runtime.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("beebeeb-open")
+                .build()
+                .expect("the open's runtime")
+        })
+    }
+
     /// The content of the file `file_id`, downloaded and decrypted in memory for the session in memory, by the
     /// download path every hydrate uses. See the module's doc for what is (not) written and the session rule.
     ///
@@ -641,7 +654,7 @@ impl<C: CredentialStores> Engine<C> {
         if self.acct.session.is_poisoned() {
             return Err(OpenFileError::NotSignedIn);
         }
-        let (token, key) = self
+        let (mut token, key) = self
             .acct
             .while_session_is(&self.writes, session, |current| {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
@@ -650,10 +663,11 @@ impl<C: CredentialStores> Engine<C> {
         let state = self.local_state_for_changes().map_err(refused)?;
         let fetched = state
             .with_shared(|db| {
-                // The session's one client, shared with the Photos grid (dm-96): its TLS link, discovery and 429 pause.
-                let api = self.session_api(session, token, &key);
+                // dm-125: a client and a runtime of the open's own, not the session's shared one (the Photos grid's and
+                // the thumbnails' 429 pause, connections and tasks): a person's open goes first, never behind them.
+                let api = Arc::new(ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), *key));
                 let bridge = EngineBridge::new(self.identity, db, api);
-                self.runtime.block_on(async {
+                self.open_runtime().block_on(async {
                     let mut fetch = std::pin::pin!(bridge.open_in_memory(file_id, max_bytes, Some(progress)));
                     loop {
                         match tokio::time::timeout(ASK_EVERY, fetch.as_mut()).await {
