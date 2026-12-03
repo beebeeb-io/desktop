@@ -147,6 +147,9 @@ pub(super) fn skips_words(n: u64, kinds: &[&str]) -> String {
     words
 }
 
+/// The first button number of the skipped list: far above the section's own, so the dialogs' numbers stay as they were.
+const SKIPPED_BUTTONS: usize = 100;
+
 /// One folder a backup skipped, as Settings > Backups lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedRow {
@@ -532,8 +535,7 @@ if source.mail_backup_offered() {
     }
     // Last, with its own list and button numbers, so no earlier card's keys or places move.
     if !skipped.is_empty() {
-        children.push(skipped_card(&skipped, 3, buttons, |s, path| s.backups.allow_skipped(path), t));
-        buttons += skipped.len();
+        children.push(skipped_card(&skipped, 3, SKIPPED_BUTTONS, |s, path| s.backups.allow_skipped(path), t));
     }
     (children, buttons)
 }
