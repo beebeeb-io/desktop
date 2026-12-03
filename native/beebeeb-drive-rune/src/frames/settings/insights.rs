@@ -28,22 +28,6 @@ const PATH: TextStyle = text::MONO;
 const SIZE: TextStyle = TextStyle::new(12.0, 600.0).family(Family::Mono).lh(15.5);
 
 /// The inner width of a card on the pane's column (540 less 16 each side).
-/// The share bars take the card's width, whatever it is (a fixed 508 ran past a narrow card's edge).
-fn fluid_bar(index: usize, share: f32, ink: Color, t: &Theme) -> El {
-    el().key(format!("insbar-{index}"))
-        .w_full()
-        .h(9.0)
-        .fill(t.text.alpha(0.08))
-        .clip_rounded(4.5)
-        .child(
-            el().key(format!("insbar-{index}-fill"))
-                .w_frac(share.clamp(0.0, 1.0))
-                .h(9.0)
-                .radius(4.5)
-                .fill(ink),
-        )
-}
-
 /// The account meter, a pill as wide as its card.
 fn fluid_meter(share: f32, t: &Theme) -> El {
     el().key("meter-0")
@@ -202,7 +186,7 @@ fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
                                 .child(cap(1, i + 1, &kind.says, t)),
                         ),
                 )
-                .child(fluid_bar(i, kind.share, inks[i.min(inks.len() - 1)], t)),
+                .child(meters::bar(i, kind.share, inks[i.min(inks.len() - 1)], t)),
         );
     }
 
