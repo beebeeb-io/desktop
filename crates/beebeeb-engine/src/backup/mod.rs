@@ -18,6 +18,7 @@ pub mod layout;
 pub mod scheduler;
 pub mod skips;
 pub mod sources;
+pub mod stats;
 pub mod stop;
 pub mod tree_cache;
 

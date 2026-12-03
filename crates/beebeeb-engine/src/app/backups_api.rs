@@ -67,6 +67,9 @@ pub struct BackupFolderRow {
     pub last_pass_at_ms: Option<i64>,
     /// Why the backup turned itself off, in core's words (`backup_stop_words`); `Some` only while it is stopped.
     pub stop_words: Option<String>,
+    /// Files, bytes and skipped folders from its last completed scan (LD-130); `None` before the first pass since
+    /// the app started.
+    pub scan: Option<crate::backup::stats::FolderScan>,
 }
 
 impl BackupFolderRow {
@@ -198,6 +201,7 @@ pub fn overview_from(
                 state: folder_state,
                 items: read_from.as_deref().filter(|_| reads_default).and_then(&count),
                 last_pass_at_ms: state.last_pass.get(folder.key).copied(),
+                scan: crate::backup::stats::last_scan(folder.key),
                 stop_words: (folder_state == FolderState::Stopped)
                     .then(|| crate::backup::stop::stop_view(&state.stops, folder.key, folder.display_name, false))
                     .and_then(|view| view.stop_words),
@@ -250,6 +254,7 @@ pub fn chosen_rows(
             BackupFolderRow {
                 items: on.then(|| count(&folder.path)).flatten(),
                 last_pass_at_ms: state.last_pass.get(&key).copied(),
+                scan: crate::backup::stats::last_scan(&key),
                 stop_words: (folder_state == FolderState::Stopped)
                     .then(|| crate::backup::stop::stop_view(&state.stops, &key, &folder.name, false))
                     .and_then(|view| view.stop_words),

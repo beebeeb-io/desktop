@@ -52,7 +52,7 @@ use beebeeb_engine::signin::gate::GateState;
 use super::backups_devices::{DeviceCalls, DevicesEngine};
 use super::log;
 use crate::frames::backups::source::{
-    BackupsRoot, BackupsSource, Device, FileKind, Folder, NotBackedUp, Part, Pumped, Status,
+    BackupsRoot, BackupsSource, Device, FileKind, Folder, NotBackedUp, Part, Pumped, ScanFacts, Status,
 };
 
 #[cfg(test)]
@@ -449,6 +449,7 @@ fn folder_of(row: &BackupFolderRow, today: chrono::NaiveDate) -> Folder {
         items: row.items.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         // The engine has no size of a backed-up folder (PR body): never a guess.
         size: String::new(),
+        scan: row.scan.map(|s| ScanFacts { files: s.files, bytes: s.bytes, skipped_folders: s.skipped_folders }),
         chosen_by_you: row.chosen_by_you(),
         on: row.on,
         last_backup: row

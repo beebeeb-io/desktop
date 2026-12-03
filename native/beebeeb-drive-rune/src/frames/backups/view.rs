@@ -24,8 +24,8 @@ use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
 use crate::ui::{caption, settings_shell as shell};
 
 /// `1820` as "1,820".
-pub(super) fn thousands(n: u32) -> String {
-    let digits = n.to_string();
+pub(super) fn thousands(n: impl Into<u64>) -> String {
+    let digits = n.into().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -136,23 +136,39 @@ fn status_card(status: &Status, t: &Theme) -> (El, usize) {
     }
 }
 
+/// A folder's second line: "12,400 files · 3.1 GB · skips 41 build folders · chosen by you · Today, 09:30". The
+/// engine's last scan (LD-130) gives the first three; without one, only what is known, one separator between the
+/// parts (0 is not a count).
+pub(super) fn folder_sub(folder: &Folder, last: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(scan) = folder.scan {
+        parts.push(format!("{} {}", thousands(scan.files), if scan.files == 1 { "file" } else { "files" }));
+        parts.push(crate::frames::viewers::source::size_words(scan.bytes));
+        if scan.skipped_folders > 0 {
+            let n = scan.skipped_folders;
+            parts.push(format!("skips {} build {}", thousands(n), if n == 1 { "folder" } else { "folders" }));
+        }
+    } else {
+        if folder.items > 0 || !folder.size.is_empty() {
+            parts.push(format!("{} items", thousands(folder.items)));
+        }
+        if !folder.size.is_empty() {
+            parts.push(folder.size.clone());
+        }
+    }
+    if folder.chosen_by_you {
+        parts.push("chosen by you".to_string());
+    }
+    parts.push(last.to_string());
+    parts.join(" \u{00B7} ")
+}
+
 fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
     let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
     let chosen = if folder.chosen_by_you { "chosen by you" } else { "" };
     // Only what is known, one separator between the parts: a folder still uploading has no count yet (0 is not
     // a count), and the engine has no size, so neither is said as a guess.
-    let mut parts: Vec<String> = Vec::new();
-    if folder.items > 0 || !folder.size.is_empty() {
-        parts.push(format!("{} items", thousands(folder.items)));
-    }
-    if !folder.size.is_empty() {
-        parts.push(folder.size.clone());
-    }
-    if !chosen.is_empty() {
-        parts.push("chosen by you".to_string());
-    }
-    parts.push(last);
-    let sub = parts.join(" \u{00B7} ");
+    let sub = folder_sub(folder, &last);
     let mut item = Item::new(Some(&ic::FOLDER), folder.name.clone()).sub(sub);
     if index > 0 {
         item = item.ruled();

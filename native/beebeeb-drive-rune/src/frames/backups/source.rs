@@ -51,6 +51,14 @@ pub enum Status {
     Plain { title: String, sub: String, can_run: bool },
 }
 
+/// A folder's last completed scan: files, bytes, and the folders 127's rules skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanFacts {
+    pub files: u64,
+    pub bytes: u64,
+    pub skipped_folders: u64,
+}
+
 /// One folder of this PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
@@ -58,6 +66,8 @@ pub struct Folder {
     pub name: String,
     pub items: u32,
     pub size: String,
+    /// What the engine's last completed scan of this folder found (LD-130); `None` before the first pass.
+    pub scan: Option<ScanFacts>,
     /// One of Windows' six known folders (a switch), or one the person chose (Remove).
     pub chosen_by_you: bool,
     pub on: bool,
@@ -337,6 +347,7 @@ impl FixtureSource {
             name: name.into(),
             items,
             size: size.into(),
+            scan: None,
             chosen_by_you: chosen,
             on,
             last_backup: last.map(str::to_string),

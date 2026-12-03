@@ -4,11 +4,11 @@
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::source::{BackupsSource, FixtureSource, RootAction, Status};
-use super::{BackupsUi, Dialog, FRAMES, Intent, Page};
-use crate::State;
+use super::{BackupsUi, Dialog, Intent, Page, FRAMES};
 use crate::shell::app::{Screen, SettingsPane};
 use crate::shell::registry::view;
 use crate::shell::state::init;
+use crate::State;
 
 fn scene(id: &str) -> fn(&mut State) {
     FRAMES
@@ -609,11 +609,9 @@ fn a_late_delete_keeps_the_dialog_until_the_answer_and_a_refusal_shows_under_the
         .delete_answered(Err("That password isn't right. Nothing was deleted."));
     settle(&mut rt);
     assert_eq!(rt.state.backups.dialog, Some(Dialog::DeleteDevice("pc".into())));
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|t| t == "That password isn't right. Nothing was deleted.")
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|t| t == "That password isn't right. Nothing was deleted."));
     assert_eq!(source(&rt).devices().len(), 1);
 
     // Done: the dialog closes and the section shows (the source reads its list again).
@@ -749,7 +747,10 @@ impl BackupsSource for Quiet {
     }
 }
 
-fn quiet_runtime(loading: bool, refusal: Option<&'static str>) -> (Runtime<State>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+fn quiet_runtime(
+    loading: bool,
+    refusal: Option<&'static str>,
+) -> (Runtime<State>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut state = init();
     crate::frames::settings::go(&mut state, "DW-0737");
@@ -774,7 +775,10 @@ fn the_section_says_loading_empty_and_failed_and_try_again_reads_again() {
     assert!(!has(&rt, "backups-empty"));
 
     let (rt, _) = quiet_runtime(false, None);
-    assert!(has(&rt, "backups-empty"), "no folders: an empty state, not a blank list");
+    assert!(
+        has(&rt, "backups-empty"),
+        "no folders: an empty state, not a blank list"
+    );
 
     let (mut rt, flag) = quiet_runtime(false, Some("Could not read."));
     assert!(has(&rt, "backups-failed"));
@@ -803,11 +807,20 @@ fn the_page_is_a_grid_of_at_most_two_columns() {
     };
     for width in [1280.0, 2560.0] {
         let r = at(width);
-        assert!((r[0][1] - r[1][1]).abs() < 0.5, "{width}: status and This Mac share a row");
+        assert!(
+            (r[0][1] - r[1][1]).abs() < 0.5,
+            "{width}: status and This Mac share a row"
+        );
         assert!(r[1][0] > r[0][0] + 300.0, "{width}: This Mac is the second column");
         assert!((r[0][2] - r[1][2]).abs() < 0.5, "{width}: equal column widths");
-        assert!(r[2][1] > r[0][1] + 40.0 && (r[2][0] - r[0][0]).abs() < 0.5, "{width}: devices start the next row");
-        assert!(r[3][0] > r[2][0] + 300.0 && (r[3][1] - r[2][1]).abs() < 0.5, "{width}: the hint beside devices");
+        assert!(
+            r[2][1] > r[0][1] + 40.0 && (r[2][0] - r[0][0]).abs() < 0.5,
+            "{width}: devices start the next row"
+        );
+        assert!(
+            r[3][0] > r[2][0] + 300.0 && (r[3][1] - r[2][1]).abs() < 0.5,
+            "{width}: the hint beside devices"
+        );
         assert!(r[3][0] + r[3][2] <= width, "{width}: never more than two columns");
     }
     let narrow = at(700.0);
@@ -815,4 +828,51 @@ fn the_page_is_a_grid_of_at_most_two_columns() {
         narrow.iter().all(|c| (c[0] - narrow[0][0]).abs() < 0.5) && narrow[1][1] > narrow[0][1],
         "a narrow window is one column"
     );
+}
+
+/// LD-130: the card's line for a folder the engine has scanned.
+#[test]
+fn a_scanned_folder_says_its_files_size_and_skipped_folders() {
+    use super::source::{Folder, ScanFacts};
+    use super::view::folder_sub;
+    let mut folder = Folder {
+        id: "custom:Projects".into(),
+        name: "Projects".into(),
+        items: 0,
+        size: String::new(),
+        scan: Some(ScanFacts {
+            files: 12_400,
+            bytes: 3_100_000_000,
+            skipped_folders: 41,
+        }),
+        chosen_by_you: false,
+        on: true,
+        last_backup: None,
+    };
+    assert_eq!(
+        folder_sub(&folder, "Today, 09:30"),
+        "12,400 files \u{00B7} 3.1 GB \u{00B7} skips 41 build folders \u{00B7} Today, 09:30"
+    );
+    folder.scan = Some(ScanFacts {
+        files: 1,
+        bytes: 220_000,
+        skipped_folders: 1,
+    });
+    folder.chosen_by_you = true;
+    assert_eq!(
+        folder_sub(&folder, "off"),
+        "1 file \u{00B7} 220 KB \u{00B7} skips 1 build folder \u{00B7} chosen by you \u{00B7} off"
+    );
+    folder.scan = Some(ScanFacts {
+        files: 0,
+        bytes: 0,
+        skipped_folders: 0,
+    });
+    assert_eq!(
+        folder_sub(&folder, "off"),
+        "0 files \u{00B7} 0 KB \u{00B7} chosen by you \u{00B7} off"
+    );
+    // no scan yet: the older words, never a guess
+    folder.scan = None;
+    assert_eq!(folder_sub(&folder, "off"), "chosen by you \u{00B7} off");
 }

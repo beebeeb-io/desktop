@@ -23,16 +23,32 @@ const MAX_DEPTH: usize = 64;
 /// The folders under `source` a backup skips by default, as absolute paths (`source` itself is never one).
 /// `home` locates `~/Library/Caches`.
 pub fn default_skips(source: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    scan_source(source, home, &[]).skips
+}
+
+/// What one pre-scan found (LD-130): the folders skipped by rule, and what is left to back up: its files and their
+/// bytes (links and other specials are not files here).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceScan {
+    pub skips: Vec<PathBuf>,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// [`default_skips`] and the counts of the same walk. `also_left_out`: folders the pass excludes anyway (the sync
+/// root): not entered, not counted, not a skip by rule. Nothing is followed; an unreadable folder counts what could
+/// be listed.
+pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]) -> SourceScan {
+    let mut out = SourceScan::default();
     let Ok(source) = std::path::absolute(source) else {
-        return Vec::new();
+        return out;
     };
     let caches = home.map(|h| h.join("Library").join("Caches"));
-    let mut out = Vec::new();
-    scan(&source, caches.as_deref(), 0, &mut out);
+    scan(&source, caches.as_deref(), also_left_out, 0, &mut out);
     out
 }
 
-fn scan(dir: &Path, caches: Option<&Path>, depth: usize, out: &mut Vec<PathBuf>) {
+fn scan(dir: &Path, caches: Option<&Path>, left_out: &[PathBuf], depth: usize, out: &mut SourceScan) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -41,14 +57,22 @@ fn scan(dir: &Path, caches: Option<&Path>, depth: usize, out: &mut Vec<PathBuf>)
     };
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_file() {
+            out.files += 1;
+            out.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            continue;
+        }
         if !ft.is_dir() {
-            continue; // files and links are never followed
+            continue; // links are never followed
         }
         let path = entry.path();
+        if left_out.contains(&path) {
+            continue;
+        }
         if is_skipped(&path, &entry.file_name().to_string_lossy(), caches) {
-            out.push(path);
+            out.skips.push(path);
         } else {
-            scan(&path, caches, depth + 1, out);
+            scan(&path, caches, left_out, depth + 1, out);
         }
     }
 }
@@ -103,6 +127,22 @@ mod tests {
     fn files(dir: &Path, skips: &[PathBuf]) -> usize {
         let walk = beebeeb_backup::walk_source(dir, skips).unwrap();
         walk.entries.len()
+    }
+
+    #[test]
+    fn scan_counts_files_bytes_and_skipped_folders_on_the_fixture() {
+        let t = fixture();
+        let root = t.path();
+        let home = root.join("home");
+        let scan = scan_source(root, Some(&home), &[]);
+        // kept: proj/Cargo.toml, proj/src/main.rs, web/package.json, web/src/app.ts, notes/target/keep.txt,
+        // notes/a.txt, py/m.py, home/Library/Preferences/z (one byte each)
+        assert_eq!((scan.files, scan.bytes), (8, 8));
+        assert_eq!(scan.skips.len(), 6);
+        assert_eq!(scan.skips, default_skips(root, Some(&home)));
+        // a folder the pass excludes anyway is neither counted nor a skip
+        let left = scan_source(root, Some(&home), &[root.join("notes")]);
+        assert_eq!((left.files, left.skips.len()), (6, 6));
     }
 
     #[test]

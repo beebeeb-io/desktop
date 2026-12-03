@@ -490,12 +490,17 @@ pub async fn run_passes_with_digests(
         // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
         let exclude = {
             let (root, mut all) = (source.path.clone(), exclude.clone());
-            let skips = tokio::task::spawn_blocking(move || {
+            let left_out = all.clone();
+            let scan = tokio::task::spawn_blocking(move || {
                 let home = std::env::var_os("HOME").map(PathBuf::from);
-                super::skips::default_skips(&root, home.as_deref())
+                super::skips::scan_source(&root, home.as_deref(), &left_out)
             })
             .await
-            .unwrap_or_default();
+            .ok();
+            let skips = scan.as_ref().map(|s| s.skips.clone()).unwrap_or_default();
+            if let Some(scan) = &scan {
+                super::stats::record(&category.key(), scan.into()); // LD-130: the card's numbers
+            }
             tracing::info!(category = %category.key(), skipped_folders = skips.len(), "backup: default skips");
             all.extend(skips);
             all
