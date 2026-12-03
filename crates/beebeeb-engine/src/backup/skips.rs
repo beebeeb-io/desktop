@@ -6,7 +6,11 @@
 //! the pass's `exclude`, so core's walk reports each as a skip and uploads nothing from it. Copies already
 //! uploaded stay: nothing here deletes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const SKIPPED_NAMES: &[&str] = &[
     "node_modules",
@@ -20,6 +24,93 @@ const SKIPPED_NAMES: &[&str] = &[
 ];
 const MAX_DEPTH: usize = 64;
 
+/// What kind of thing a rule leaves out, for the card ("skips 3 folders: build output, caches, .git").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipKind {
+    BuildOutput,
+    Cache,
+    Vcs,
+}
+
+impl SkipKind {
+    /// The words the card uses.
+    pub fn label(self) -> &'static str {
+        match self {
+            SkipKind::BuildOutput => "build output",
+            SkipKind::Cache => "caches",
+            SkipKind::Vcs => ".git",
+        }
+    }
+}
+
+/// One folder a rule left out: where, and which rule (LD-141: shown in Settings > Backups).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFolder {
+    pub path: PathBuf,
+    pub kind: SkipKind,
+    /// The rule in words: "node_modules", "target beside Cargo.toml", "holds CACHEDIR.TAG", "~/Library/Caches".
+    pub rule: String,
+}
+
+static ALLOWED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// "Back this up anyway": the folder is no longer skipped (the next pass uploads it). Held for this run.
+pub fn allow_folder(path: &Path) {
+    if let Ok(mut all) = ALLOWED.lock() {
+        all.insert(path.to_path_buf());
+    }
+}
+
+/// The folders the person chose to back up anyway.
+pub fn allowed_folders() -> Vec<PathBuf> {
+    ALLOWED.lock().map(|a| a.iter().cloned().collect()).unwrap_or_default()
+}
+
+/// One line for the card: "skips 3 folders: build output, caches, .git" (kinds in a fixed order, each once).
+pub fn kinds_of(skipped: &[SkippedFolder]) -> Vec<SkipKind> {
+    skipped.iter().map(|s| s.kind).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+static WALKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many source walks the pre-scan has made (a test counts them: one per pass at most).
+pub fn walks_made() -> u64 {
+    WALKS.load(Ordering::Relaxed)
+}
+
+struct Cached {
+    at: Instant,
+    scan: SourceScan,
+    skipped: Vec<SkippedFolder>,
+    allowed: Vec<PathBuf>,
+}
+
+static LAST: Mutex<BTreeMap<String, Cached>> = Mutex::new(BTreeMap::new());
+/// A scan younger than this is reused by the next pass: a pass then walks the source once (core's walk), not twice.
+const REUSE: Duration = Duration::from_secs(300);
+
+/// The skip set of a pass for the category `key`. `scan` is what the pre-scan returned now (`None`: it failed, e.g.
+/// its blocking task did not join). A failed scan keeps the last known set and never falls back to empty: with none
+/// known, `None` comes back and the pass must not run (it would upload `node_modules`).
+pub fn skips_for_pass(key: &str, scan: Option<(SourceScan, Vec<SkippedFolder>)>) -> Option<(SourceScan, Vec<SkippedFolder>)> {
+    let mut last = LAST.lock().ok()?;
+    match scan {
+        Some((scan, skipped)) => {
+            let allowed = allowed_folders();
+            last.insert(key.to_string(), Cached { at: Instant::now(), scan: scan.clone(), skipped: skipped.clone(), allowed });
+            Some((scan, skipped))
+        }
+        None => last.get(key).map(|c| (c.scan.clone(), c.skipped.clone())),
+    }
+}
+
+/// A scan of this category made within [`REUSE`] with the same overrides, if any: the pass reuses it and does not walk.
+pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
+    let last = LAST.lock().ok()?;
+    let c = last.get(key)?;
+    (c.at.elapsed() < REUSE && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
+}
+
 /// The folders under `source` a backup skips by default, as absolute paths (`source` itself is never one).
 /// `home` locates `~/Library/Caches`.
 pub fn default_skips(source: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -31,6 +122,8 @@ pub fn default_skips(source: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceScan {
     pub skips: Vec<PathBuf>,
+    /// The same folders with the rule that left each out.
+    pub skipped: Vec<SkippedFolder>,
     pub files: u64,
     pub bytes: u64,
 }
@@ -39,16 +132,18 @@ pub struct SourceScan {
 /// root): not entered, not counted, not a skip by rule. Nothing is followed; an unreadable folder counts what could
 /// be listed.
 pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]) -> SourceScan {
+    WALKS.fetch_add(1, Ordering::Relaxed);
+    let allowed = allowed_folders();
     let mut out = SourceScan::default();
     let Ok(source) = std::path::absolute(source) else {
         return out;
     };
     let caches = home.map(|h| h.join("Library").join("Caches"));
-    scan(&source, caches.as_deref(), also_left_out, 0, &mut out);
+    scan(&source, caches.as_deref(), also_left_out, &allowed, 0, &mut out);
     out
 }
 
-fn scan(dir: &Path, caches: Option<&Path>, left_out: &[PathBuf], depth: usize, out: &mut SourceScan) {
+fn scan(dir: &Path, caches: Option<&Path>, left_out: &[PathBuf], allowed: &[PathBuf], depth: usize, out: &mut SourceScan) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -69,25 +164,35 @@ fn scan(dir: &Path, caches: Option<&Path>, left_out: &[PathBuf], depth: usize, o
         if left_out.contains(&path) {
             continue;
         }
-        if is_skipped(&path, &entry.file_name().to_string_lossy(), caches) {
-            out.skips.push(path);
-        } else {
-            scan(&path, caches, left_out, depth + 1, out);
+        match skip_rule(&path, &entry.file_name().to_string_lossy(), caches) {
+            Some((kind, rule)) if !allowed.contains(&path) => {
+                out.skips.push(path.clone());
+                out.skipped.push(SkippedFolder { path, kind, rule });
+            }
+            _ => scan(&path, caches, left_out, allowed, depth + 1, out),
         }
     }
 }
 
-fn is_skipped(path: &Path, name: &str, caches: Option<&Path>) -> bool {
-    if SKIPPED_NAMES.contains(&name) || caches.is_some_and(|c| c == path) {
-        return true;
+fn skip_rule(path: &Path, name: &str, caches: Option<&Path>) -> Option<(SkipKind, String)> {
+    let by_name = |k| Some((k, name.to_string()));
+    match name {
+        ".git" => return by_name(SkipKind::Vcs),
+        "__pycache__" => return by_name(SkipKind::Cache),
+        _ if SKIPPED_NAMES.contains(&name) => return by_name(SkipKind::BuildOutput),
+        _ => {}
+    }
+    if caches.is_some_and(|c| c == path) {
+        return Some((SkipKind::Cache, "~/Library/Caches".into()));
     }
     if path.join("CACHEDIR.TAG").is_file() {
-        return true;
+        return Some((SkipKind::Cache, "holds CACHEDIR.TAG".into()));
     }
-    name == "target"
+    let cargo = name == "target"
         && path
             .parent()
-            .is_some_and(|p| p.join("CACHEDIR.TAG").is_file() || p.join("Cargo.toml").is_file())
+            .is_some_and(|p| p.join("CACHEDIR.TAG").is_file() || p.join("Cargo.toml").is_file());
+    cargo.then(|| (SkipKind::BuildOutput, "target beside Cargo.toml".into()))
 }
 
 #[cfg(test)]
@@ -179,5 +284,59 @@ mod tests {
             .iter()
             .all(|e| !e.key.contains("node_modules") && !e.key.contains("proj/target")));
         assert!(walk.entries.iter().any(|e| e.key == "notes/target/keep.txt"));
+    }
+
+    #[test]
+    fn every_skip_names_its_rule_and_the_card_kinds_are_in_order() {
+        let t = fixture();
+        let home = t.path().join("home");
+        let scan = scan_source(t.path(), Some(&home), &[]);
+        let rule = |rel: &str| {
+            scan.skipped.iter().find(|s| s.path == t.path().join(rel)).map(|s| (s.kind, s.rule.clone())).unwrap()
+        };
+        assert_eq!(rule("proj/target"), (SkipKind::BuildOutput, "target beside Cargo.toml".into()));
+        assert_eq!(rule("web/.git"), (SkipKind::Vcs, ".git".into()));
+        assert_eq!(rule("cache").0, SkipKind::Cache);
+        let words: Vec<_> = kinds_of(&scan.skipped).iter().map(|k| k.label()).collect();
+        assert_eq!(words, ["build output", "caches", ".git"]);
+    }
+
+    #[test]
+    fn a_failed_scan_keeps_the_last_known_skips_and_never_goes_empty() {
+        let t = fixture();
+        let scan = scan_source(t.path(), Some(&t.path().join("home")), &[]);
+        let known = (scan.clone(), scan.skipped.clone());
+        assert!(skips_for_pass("custom:fail-test", None).is_none(), "none known: the pass must not run");
+        assert_eq!(skips_for_pass("custom:fail-test", Some(known.clone())), Some(known.clone()));
+        let kept = skips_for_pass("custom:fail-test", None).unwrap();
+        assert_eq!(kept.1.len(), 6);
+        assert!(!kept.0.skips.is_empty());
+    }
+
+    #[test]
+    fn a_recent_scan_is_reused_so_a_pass_walks_once() {
+        let t = fixture();
+        let scan = scan_source(t.path(), None, &[]);
+        assert!(recent_scan("custom:reuse-test").is_none());
+        skips_for_pass("custom:reuse-test", Some((scan.clone(), scan.skipped.clone())));
+        let before = walks_made();
+        for _ in 0..3 {
+            assert!(recent_scan("custom:reuse-test").is_some());
+        }
+        assert_eq!(walks_made(), before, "reuse makes no walk");
+    }
+
+    #[test]
+    fn back_this_up_anyway_un_skips_exactly_one_folder() {
+        let t = fixture();
+        let root = t.path();
+        let home = root.join("home");
+        let before = scan_source(root, Some(&home), &[]);
+        allow_folder(&root.join("web/node_modules"));
+        let after = scan_source(root, Some(&home), &[]);
+        assert_eq!(after.skipped.len(), before.skipped.len() - 1);
+        assert!(!after.skips.contains(&root.join("web/node_modules")));
+        assert!(after.skips.contains(&root.join("web/.git")));
+        assert_eq!(after.files, before.files + 2, "its two files are counted now");
     }
 }

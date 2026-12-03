@@ -136,6 +136,45 @@ fn status_card(status: &Status, t: &Theme) -> (El, usize) {
     }
 }
 
+/// "skips 3 folders: build output, caches, .git": what a backup leaves out, named by kind (not "build folders": caches and
+/// .git are not build output). Without the kinds, only the count.
+pub(super) fn skips_words(n: u64, kinds: &[&str]) -> String {
+    let mut words = format!("skips {} {}", thousands(n), if n == 1 { "folder" } else { "folders" });
+    if !kinds.is_empty() {
+        words.push_str(": ");
+        words.push_str(&kinds.join(", "));
+    }
+    words
+}
+
+/// One folder a backup skipped, as Settings > Backups lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRow {
+    pub path: String,
+    /// The rule in words ("node_modules", "target beside Cargo.toml").
+    pub rule: String,
+}
+
+/// "Skipped: 3 folders" with each folder's path and rule, and a "Back this up anyway" on each. `allow` is what pressing
+/// it does with that folder's path (the engine's `skips::allow_folder`, then a pass).
+pub(super) fn skipped_card(rows: &[SkippedRow], allow: fn(&mut State, &str), t: &Theme) -> El {
+    let n = rows.len() as u64;
+    let title = format!("Skipped: {} {}", thousands(n), if n == 1 { "folder" } else { "folders" });
+    let items: Vec<El> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let item = Item::new(Some(&ic::FOLDER), r.path.clone()).sub(r.rule.clone());
+            let item = if i > 0 { item.ruled() } else { item };
+            let path = r.path.clone();
+            let button = bk::ghost_button(i, "Back this up anyway", &format!("Back up {} anyway", r.path), t)
+                .on_press(move |s: &mut State| allow(s, &path));
+            lists::item_with(0, i, &item, vec![button], t)
+        })
+        .collect();
+    titled(0, &title, items, None, t)
+}
+
 /// A folder's second line: "12,400 files · 3.1 GB · skips 41 build folders · chosen by you · Today, 09:30". The
 /// engine's last scan (LD-130) gives the first three; without one, only what is known, one separator between the
 /// parts (0 is not a count).
@@ -146,7 +185,7 @@ pub(super) fn folder_sub(folder: &Folder, last: &str) -> String {
         parts.push(crate::frames::viewers::source::size_words(scan.bytes));
         if scan.skipped_folders > 0 {
             let n = scan.skipped_folders;
-            parts.push(format!("skips {} build {}", thousands(n), if n == 1 { "folder" } else { "folders" }));
+            parts.push(skips_words(n, &[]));
         }
     } else {
         if folder.items > 0 || !folder.size.is_empty() {
@@ -954,6 +993,61 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(t.surface)
         .child(caption::caption_bar(s.identity.main_window_title(), &t, cx))
         .child(body)
+}
+
+#[cfg(test)]
+mod skipped_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn rows() -> Vec<SkippedRow> {
+        [
+            ("~/Code/app/node_modules", "node_modules"),
+            ("~/Code/app/ios/Pods", "Pods"),
+            ("~/Code/app/target", "target beside Cargo.toml"),
+            ("~/Code/app/.git", ".git"),
+        ]
+        .iter()
+        .map(|(p, r)| SkippedRow { path: p.to_string(), rule: r.to_string() })
+        .collect()
+    }
+
+    fn skipped_view(_: &State, _: &mut Cx<State>) -> El {
+        let t = tokens::theme(false);
+        col().w_full().h_full().fill(t.surface).pad(24.0).child(skipped_card(&rows(), |_, _| {}, &t))
+    }
+
+    fn runtime() -> Runtime<State> {
+        let mut rt = Runtime::new(crate::shell::state::init(), skipped_view, (640.0, 420.0), Env { system_dark: false, scale: 2.0 });
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.016);
+        }
+        rt
+    }
+
+    #[test]
+    fn the_skipped_list_says_how_many_and_offers_each_folder() {
+        let rt = runtime();
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.label.as_deref() == Some("Skipped: 4 folders")));
+        for r in rows() {
+            let name = format!("Back up {} anyway", r.path);
+            assert!(els.iter().any(|e| e.label.as_deref() == Some(name.as_str())), "no button: {name}");
+        }
+    }
+
+    /// The render of the list for the evidence folder (`SKIPS_EVIDENCE_DIR`); a temp folder when unset.
+    #[test]
+    fn render_skipped_list() {
+        let mut rt = runtime();
+        let out = std::env::var_os("SKIPS_EVIDENCE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("bb-skips-{}", std::process::id())));
+        std::fs::create_dir_all(&out).unwrap();
+        let img = crate::feedback::capture::render_headless(&mut rt, 2.0);
+        img.write_png(&out.join("skipped-list.png")).unwrap();
+    }
 }
 
 #[cfg(test)]

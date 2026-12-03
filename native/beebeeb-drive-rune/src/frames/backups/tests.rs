@@ -887,7 +887,7 @@ fn a_scanned_folder_says_its_files_size_and_skipped_folders() {
     };
     assert_eq!(
         folder_sub(&folder, "Today, 09:30"),
-        "12,400 files \u{00B7} 3.1 GB \u{00B7} skips 41 build folders \u{00B7} Today, 09:30"
+        "12,400 files \u{00B7} 3.1 GB \u{00B7} skips 41 folders \u{00B7} Today, 09:30"
     );
     folder.scan = Some(ScanFacts {
         files: 1,
@@ -897,7 +897,7 @@ fn a_scanned_folder_says_its_files_size_and_skipped_folders() {
     folder.chosen_by_you = true;
     assert_eq!(
         folder_sub(&folder, "off"),
-        "1 file \u{00B7} 220 KB \u{00B7} skips 1 build folder \u{00B7} chosen by you \u{00B7} off"
+        "1 file \u{00B7} 220 KB \u{00B7} skips 1 folder \u{00B7} chosen by you \u{00B7} off"
     );
     folder.scan = Some(ScanFacts {
         files: 0,
@@ -911,4 +911,13 @@ fn a_scanned_folder_says_its_files_size_and_skipped_folders() {
     // no scan yet: the older words, never a guess
     folder.scan = None;
     assert_eq!(folder_sub(&folder, "off"), "chosen by you \u{00B7} off");
+}
+
+/// LD-141: the card names what was skipped by kind, not "build folders".
+#[test]
+fn the_card_names_the_kinds_a_backup_skipped() {
+    use super::view::skips_words;
+    assert_eq!(skips_words(3, &["build output", "caches", ".git"]), "skips 3 folders: build output, caches, .git");
+    assert_eq!(skips_words(1, &[".git"]), "skips 1 folder: .git");
+    assert_eq!(skips_words(41, &[]), "skips 41 folders");
 }

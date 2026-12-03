@@ -491,18 +491,34 @@ pub async fn run_passes_with_digests(
         let exclude = {
             let (root, mut all) = (source.path.clone(), exclude.clone());
             let left_out = all.clone();
-            let scan = tokio::task::spawn_blocking(move || {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                super::skips::scan_source(&root, home.as_deref(), &left_out)
-            })
-            .await
-            .ok();
-            let skips = scan.as_ref().map(|s| s.skips.clone()).unwrap_or_default();
-            if let Some(scan) = &scan {
-                super::stats::record_and_persist(bridge.db(), &category.key(), scan.into()); // LD-130/133: the card's numbers
-            }
-            tracing::info!(category = %category.key(), skipped_folders = skips.len(), "backup: default skips");
-            all.extend(skips);
+            let key = category.key();
+            // One walk per pass: a scan made in the last minutes is reused; core's walk is the pass's own.
+            let known = match super::skips::recent_scan(&key) {
+                Some(known) => Some(known),
+                None => {
+                    let scan = tokio::task::spawn_blocking(move || {
+                        let home = std::env::var_os("HOME").map(PathBuf::from);
+                        let scan = super::skips::scan_source(&root, home.as_deref(), &left_out);
+                        let skipped = scan.skipped.clone();
+                        (scan, skipped)
+                    })
+                    .await
+                    .ok();
+                    if let Some((scan, skipped)) = &scan {
+                        super::stats::record_and_persist(bridge.db(), &key, scan.into()); // LD-130/133: the card's numbers
+                        super::stats::record_skipped(&key, skipped.clone());
+                    }
+                    // A failed scan keeps the last known skips; with none known the pass does not run.
+                    super::skips::skips_for_pass(&key, scan)
+                }
+            };
+            let Some((scan, _)) = known else {
+                tracing::warn!(category = %key, "backup: the scan failed and no skips are known; no pass");
+                report.passes.push((category, Err("folder scan failed".into())));
+                continue;
+            };
+            tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
+            all.extend(scan.skips);
             all
         };
         if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {

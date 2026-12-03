@@ -35,6 +35,19 @@ impl From<&SourceScan> for FolderScan {
 
 static SCANS: Mutex<BTreeMap<String, FolderScan>> = Mutex::new(BTreeMap::new());
 
+static SKIPPED: Mutex<BTreeMap<String, Vec<super::skips::SkippedFolder>>> = Mutex::new(BTreeMap::new());
+
+/// The folders the last scan of `key` skipped, with their rules (Settings > Backups lists them). Held for this run.
+pub fn record_skipped(key: &str, skipped: Vec<super::skips::SkippedFolder>) {
+    if let Ok(mut all) = SKIPPED.lock() {
+        all.insert(key.to_string(), skipped);
+    }
+}
+
+pub fn skipped_list(key: &str) -> Vec<super::skips::SkippedFolder> {
+    SKIPPED.lock().ok().and_then(|a| a.get(key).cloned()).unwrap_or_default()
+}
+
 /// Keep `scan` as the last completed scan of the category `key`.
 pub fn record(key: &str, scan: FolderScan) {
     if let Ok(mut all) = SCANS.lock() {
