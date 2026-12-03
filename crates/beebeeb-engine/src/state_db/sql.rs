@@ -53,6 +53,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 30] = [
     "backup_digest_cache",
     // LD-133: each backup's last scan (counts and a time): the account's.
     "backup_scan_stats",
+    // LD-142: "Back this up anyway" folders (source and relative path): the account's.
+    "backup_skip_overrides",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no

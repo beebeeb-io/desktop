@@ -68,7 +68,73 @@ pub fn allowed_folders() -> Vec<PathBuf> {
 
 /// One line for the card: "skips 3 folders: build output, caches, .git" (kinds in a fixed order, each once).
 pub fn kinds_of(skipped: &[SkippedFolder]) -> Vec<SkipKind> {
-    skipped.iter().map(|s| s.kind).collect::<BTreeSet<_>>().into_iter().collect()
+    skipped
+        .iter()
+        .map(|s| s.kind)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Whose overrides `ALLOWED` holds (`None`: not loaded yet this run).
+static LOADED_OWNER: Mutex<Option<String>> = Mutex::new(None);
+
+/// LD-142: make the overrides in memory and in `db` the same, for the backup source `source`. The first call for an
+/// account loads what it stored; an account switch drops the previous account's overrides first. Overrides made
+/// since (`allow_folder`) under `source` are stored. Call before a pass reads `allowed_folders`.
+pub fn sync_overrides(db: &crate::state_db::StateDb, source: &Path) {
+    let Ok(Some(owner)) = db.backup_owner_key() else { return };
+    let Ok(mut loaded) = LOADED_OWNER.lock() else { return };
+    if loaded.as_deref() != Some(owner.as_str()) {
+        if loaded.is_some() {
+            if let Ok(mut all) = ALLOWED.lock() {
+                all.clear(); // another account's choices are not this one's
+            }
+        }
+        *loaded = Some(owner);
+        match db.backup_skip_overrides() {
+            Ok(rows) => rows
+                .into_iter()
+                .for_each(|(s, rel)| allow_folder(&Path::new(&s).join(rel))),
+            Err(error) => tracing::warn!(%error, "backup: skip overrides not loaded"),
+        }
+    }
+    let src = source.to_string_lossy();
+    for path in allowed_folders() {
+        if let Ok(rel) = path.strip_prefix(source) {
+            if let Err(error) = db.put_backup_skip_override(&src, &rel.to_string_lossy()) {
+                tracing::warn!(%error, "backup: skip override not stored");
+            }
+        }
+    }
+}
+
+/// Forget the overrides held in memory and the loaded account (tests; the next `sync_overrides` loads again).
+#[cfg(test)]
+fn reset_overrides_for_test() {
+    ALLOWED.lock().unwrap().clear();
+    *LOADED_OWNER.lock().unwrap() = None;
+}
+
+/// Tests that touch the process-wide overrides take this, so they do not see each other's.
+#[cfg(test)]
+static OVERRIDES_TEST: Mutex<()> = Mutex::new(());
+
+/// The skip set for one pass: a scan made within [`REUSE`] (same overrides) is reused, else the source is walked once
+/// and kept. The bool says the walk was made now (the caller records the card's numbers). With one walk here and
+/// core's own, a pass walks the tree twice when the window has lapsed and once when it holds.
+pub fn scan_for_pass(
+    key: &str,
+    source: &Path,
+    home: Option<&Path>,
+    left_out: &[PathBuf],
+) -> (Option<(SourceScan, Vec<SkippedFolder>)>, bool) {
+    if let Some(known) = recent_scan(key) {
+        return (Some(known), false);
+    }
+    let scan = scan_source(source, home, left_out);
+    let skipped = scan.skipped.clone();
+    (skips_for_pass(key, Some((scan, skipped))), true)
 }
 
 static WALKS: AtomicU64 = AtomicU64::new(0);
@@ -92,12 +158,23 @@ const REUSE: Duration = Duration::from_secs(300);
 /// The skip set of a pass for the category `key`. `scan` is what the pre-scan returned now (`None`: it failed, e.g.
 /// its blocking task did not join). A failed scan keeps the last known set and never falls back to empty: with none
 /// known, `None` comes back and the pass must not run (it would upload `node_modules`).
-pub fn skips_for_pass(key: &str, scan: Option<(SourceScan, Vec<SkippedFolder>)>) -> Option<(SourceScan, Vec<SkippedFolder>)> {
+pub fn skips_for_pass(
+    key: &str,
+    scan: Option<(SourceScan, Vec<SkippedFolder>)>,
+) -> Option<(SourceScan, Vec<SkippedFolder>)> {
     let mut last = LAST.lock().ok()?;
     match scan {
         Some((scan, skipped)) => {
             let allowed = allowed_folders();
-            last.insert(key.to_string(), Cached { at: Instant::now(), scan: scan.clone(), skipped: skipped.clone(), allowed });
+            last.insert(
+                key.to_string(),
+                Cached {
+                    at: Instant::now(),
+                    scan: scan.clone(),
+                    skipped: skipped.clone(),
+                    allowed,
+                },
+            );
             Some((scan, skipped))
         }
         None => last.get(key).map(|c| (c.scan.clone(), c.skipped.clone())),
@@ -143,7 +220,14 @@ pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]
     out
 }
 
-fn scan(dir: &Path, caches: Option<&Path>, left_out: &[PathBuf], allowed: &[PathBuf], depth: usize, out: &mut SourceScan) {
+fn scan(
+    dir: &Path,
+    caches: Option<&Path>,
+    left_out: &[PathBuf],
+    allowed: &[PathBuf],
+    depth: usize,
+    out: &mut SourceScan,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -292,9 +376,16 @@ mod tests {
         let home = t.path().join("home");
         let scan = scan_source(t.path(), Some(&home), &[]);
         let rule = |rel: &str| {
-            scan.skipped.iter().find(|s| s.path == t.path().join(rel)).map(|s| (s.kind, s.rule.clone())).unwrap()
+            scan.skipped
+                .iter()
+                .find(|s| s.path == t.path().join(rel))
+                .map(|s| (s.kind, s.rule.clone()))
+                .unwrap()
         };
-        assert_eq!(rule("proj/target"), (SkipKind::BuildOutput, "target beside Cargo.toml".into()));
+        assert_eq!(
+            rule("proj/target"),
+            (SkipKind::BuildOutput, "target beside Cargo.toml".into())
+        );
         assert_eq!(rule("web/.git"), (SkipKind::Vcs, ".git".into()));
         assert_eq!(rule("cache").0, SkipKind::Cache);
         let words: Vec<_> = kinds_of(&scan.skipped).iter().map(|k| k.label()).collect();
@@ -306,8 +397,14 @@ mod tests {
         let t = fixture();
         let scan = scan_source(t.path(), Some(&t.path().join("home")), &[]);
         let known = (scan.clone(), scan.skipped.clone());
-        assert!(skips_for_pass("custom:fail-test", None).is_none(), "none known: the pass must not run");
-        assert_eq!(skips_for_pass("custom:fail-test", Some(known.clone())), Some(known.clone()));
+        assert!(
+            skips_for_pass("custom:fail-test", None).is_none(),
+            "none known: the pass must not run"
+        );
+        assert_eq!(
+            skips_for_pass("custom:fail-test", Some(known.clone())),
+            Some(known.clone())
+        );
         let kept = skips_for_pass("custom:fail-test", None).unwrap();
         assert_eq!(kept.1.len(), 6);
         assert!(!kept.0.skips.is_empty());
@@ -327,7 +424,60 @@ mod tests {
     }
 
     #[test]
+    fn one_pass_is_one_stats_walk_while_the_reuse_window_holds() {
+        let t = fixture();
+        let (key, home) = ("custom:walk-count", t.path().join("home"));
+        let before = walks_made();
+        let (first, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
+        assert!(first.is_some() && fresh);
+        assert_eq!(walks_made(), before + 1, "the pass's own stats walk");
+        let (second, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
+        assert_eq!(second, first);
+        assert!(!fresh);
+        assert_eq!(
+            walks_made(),
+            before + 1,
+            "the next pass inside the window walks nothing more here"
+        );
+    }
+
+    #[test]
+    fn an_override_survives_the_engine_reopening() {
+        use crate::account_binding::Identity;
+        let t = fixture();
+        let root = t.path().join("src");
+        touch(&root, "web/package.json");
+        touch(&root, "web/node_modules/a/index.js");
+        let dbfile = t.path().join("state.db");
+        let _g = OVERRIDES_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let ident = Identity::new(Some("u-142"), Some("a@beebeeb.io"));
+        let skipped = |db: &crate::state_db::StateDb| {
+            sync_overrides(db, &root);
+            scan_source(&root, None, &[])
+                .skips
+                .contains(&root.join("web/node_modules"))
+        };
+        reset_overrides_for_test();
+        {
+            let db = crate::state_db::StateDb::open(&dbfile).unwrap();
+            db.set_owner(&ident).unwrap();
+            assert!(skipped(&db), "skipped by default");
+            allow_folder(&root.join("web/node_modules"));
+            assert!(!skipped(&db), "backed up anyway");
+        }
+        reset_overrides_for_test(); // a new run: nothing in memory
+        let db = crate::state_db::StateDb::open(&dbfile).unwrap();
+        assert!(!skipped(&db), "still backed up after reopening");
+        // another account does not inherit it
+        let other = Identity::new(Some("u-other"), None);
+        db.set_owner(&other).unwrap();
+        assert!(skipped(&db), "the other account's pass skips it again");
+        reset_overrides_for_test();
+    }
+
+    #[test]
     fn back_this_up_anyway_un_skips_exactly_one_folder() {
+        let _g = OVERRIDES_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let t = fixture();
         let root = t.path();
         let home = root.join("home");
