@@ -131,7 +131,7 @@ fn sign_in_and_first_run_are_denied_with_their_reason_and_the_registry_is_defaul
     for (gate, word) in [
         (GateState::SignedOut, "password"),
         (GateState::FirstRun, "not opted in"),
-        (GateState::Locked, "password"),
+        (GateState::Locked, "locked"),
         (GateState::NeedsRecoveryPhrase, "recovery phrase"),
     ] {
         let app = machine([Event::Gate(gate)]);
