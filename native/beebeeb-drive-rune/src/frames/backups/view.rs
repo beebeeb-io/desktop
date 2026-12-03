@@ -165,7 +165,6 @@ pub(super) fn folder_sub(folder: &Folder, last: &str) -> String {
 
 fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
     let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
-    let chosen = if folder.chosen_by_you { "chosen by you" } else { "" };
     // Only what is known, one separator between the parts: a folder still uploading has no count yet (0 is not
     // a count), and the engine has no size, so neither is said as a guess.
     let sub = folder_sub(folder, &last);
