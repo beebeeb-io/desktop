@@ -468,7 +468,7 @@ mod settings_flow_tests {
         rt
     }
 
-    fn rect(rt: &Runtime<()>, key: &str) -> [f32; 4] {
+    fn rect<S>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
         rt.elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
