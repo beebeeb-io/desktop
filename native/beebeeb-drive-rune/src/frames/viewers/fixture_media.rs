@@ -349,15 +349,31 @@ fn page(index: usize) -> Pixels {
 /// bordered page of that shape in for the sample's page 2 (rotate90: a landscape page turned, as the renderer
 /// hands it over). Unset, the board's sample.
 fn shaped() -> Option<Pixels> {
-    let (w, h) = match std::env::var("BB_FIXTURE_PAGE_SHAPE").ok()?.as_str() {
-        "portrait" => (1_260u32, 1_782u32),
-        "landscape" => (1_782, 1_260),
-        "rotate90" => (1_260, 1_782),
+    shape(std::env::var("BB_FIXTURE_PAGE_SHAPE").ok()?.as_str())
+}
+
+/// The page of one shape. rotate90 is a landscape page (its marker at the top-left of the landscape box) with
+/// /Rotate 90 applied: shown portrait, the marker at the top-right. Told apart from portrait by that marker.
+fn shape(name: &str) -> Option<Pixels> {
+    let (w, h, rgba) = shape_rgba(name)?;
+    let pixels = Pixels::new();
+    pixels.set(w, h, rgba);
+    Some(pixels)
+}
+
+fn shape_rgba(name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, turned) = match name {
+        "portrait" => (1_260u32, 1_782u32, false),
+        "landscape" => (1_782, 1_260, false),
+        "rotate90" => (1_260, 1_782, true),
         _ => return None,
     };
     let rgba = (0..w * h)
         .flat_map(|i| {
             let (x, y) = (i % w, i / w);
+            // A clockwise quarter turn: the unturned page's (x, y) is the shown page's (h' - 1 - y, x).
+            let (x, y) = if turned { (y, w - 1 - x) } else { (x, y) };
+            let (w, h) = if turned { (h, w) } else { (w, h) };
             let edge = x < 12 || y < 12 || x >= w - 12 || y >= h - 12;
             let corner = x < 160 && y < 160;
             if edge {
@@ -369,9 +385,22 @@ fn shaped() -> Option<Pixels> {
             }
         })
         .collect();
-    let pixels = Pixels::new();
-    pixels.set(w, h, rgba);
-    Some(pixels)
+    Some((w, h, rgba))
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::shape_rgba;
+
+    #[test]
+    fn rotate90_is_a_turned_landscape_page_not_the_portrait() {
+        let (p, r) = (shape_rgba("portrait").unwrap(), shape_rgba("rotate90").unwrap());
+        assert_eq!((p.0, p.1), (r.0, r.1));
+        assert_ne!(p.2, r.2, "the turn must show");
+        let at = |x: u32, y: u32| (y * r.0 + x) as usize * 4;
+        assert_eq!(r.2[at(r.0 - 20, 20)], 40, "marker at the top-right");
+        assert_eq!(r.2[at(r.0 - 20, 20) + 2], 200);
+    }
 }
 
 /// The board's picture for a sample file.
