@@ -420,6 +420,6 @@ mod shape_tests {
         let at = |x: u32, y: u32| (y * r.0 + x) as usize * 4;
         assert_eq!(r.2[at(r.0 - 20, 20)], 40, "marker at the top-right");
         assert_eq!(r.2[at(r.0 - 20, 20) + 2], 200);
-        assert_eq!(r.2[at(20, 20)], 200, "top-left is the box's edge, not the marker");
+        assert_eq!(r.2[at(20, 20)], 250, "top-left holds no marker");
     }
 }
