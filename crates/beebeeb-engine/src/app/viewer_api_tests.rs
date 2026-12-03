@@ -1204,3 +1204,46 @@ fn dm72_on_a_mac_a_kept_file_opens_from_finders_copy() {
         assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::NotHere)));
     });
 }
+
+/// dm-125: a person's open is not queued behind background transfers. Every worker of the engine's runtime is held
+/// busy (what a bulk upload does to it: blocking SQLite, hashing and sealing inside tasks), and the open's first
+/// bytes still arrive within 2 s, because the open's download runs on a runtime and a client of its own.
+#[test]
+fn an_open_fetches_its_first_bytes_within_two_seconds_while_uploads_hold_the_engines_runtime() {
+    let fake = fake("open-first");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, _db) = local_state(&engine, &fake.first);
+
+    // N uploads in flight: more blocked tasks than the runtime has workers, each held for 8 s.
+    let in_flight = 4 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    let started = std::time::Instant::now();
+    for _ in 0..in_flight {
+        engine.runtime.spawn(async {
+            std::thread::sleep(Duration::from_secs(8));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let first_bytes = Arc::new(Mutex::new(None));
+    let first_in = first_bytes.clone();
+    let opened = engine
+        .open_file_in_memory(
+            NOTE,
+            NO_LIMIT,
+            &move |done, _| {
+                if done > 0 {
+                    first_in.lock().unwrap().get_or_insert(started.elapsed());
+                }
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("the file opens");
+    let first = first_bytes.lock().unwrap().expect("bytes arrived");
+    eprintln!("time to first byte with {in_flight} uploads in flight: {first:?}");
+    assert_eq!(&*opened.bytes, &note_text()[..]);
+    assert!(
+        first < Duration::from_secs(2) + Duration::from_millis(200),
+        "first bytes after {first:?}"
+    );
+}
