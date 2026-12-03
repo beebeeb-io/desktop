@@ -11,7 +11,7 @@ use crate::ui::settings_shell::{self as shell, SUB};
 use crate::ui::view_state::{try_again, view_state, ViewState};
 use crate::State;
 use rune::tok::Family;
-use rune::{col, el, row, Color, El, TextStyle};
+use rune::{col, el, row, El, TextStyle};
 
 use super::drive::{Insights, InsightsData};
 use super::{Intent, SettingsUi};
