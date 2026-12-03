@@ -487,6 +487,19 @@ pub async fn run_passes_with_digests(
                 tracing::warn!(category = %category.key(), %error, "backup: last_pass_at not recorded");
             }
         }
+        // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
+        let exclude = {
+            let (root, mut all) = (source.path.clone(), exclude.clone());
+            let skips = tokio::task::spawn_blocking(move || {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                super::skips::default_skips(&root, home.as_deref())
+            })
+            .await
+            .unwrap_or_default();
+            tracing::info!(category = %category.key(), skipped_folders = skips.len(), "backup: default skips");
+            all.extend(skips);
+            all
+        };
         if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {
             tracing::warn!(category = %category.key(), %error, "backup: records not rebuilt; the pass plans without them");
         }

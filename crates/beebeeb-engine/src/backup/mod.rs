@@ -16,6 +16,7 @@ pub mod host;
 pub mod kfm;
 pub mod layout;
 pub mod scheduler;
+pub mod skips;
 pub mod sources;
 pub mod stop;
 pub mod tree_cache;
