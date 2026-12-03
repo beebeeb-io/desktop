@@ -86,10 +86,10 @@ pub fn sync_overrides(db: &crate::state_db::StateDb, source: &Path) {
     let Ok(Some(owner)) = db.backup_owner_key() else { return };
     let Ok(mut loaded) = LOADED_OWNER.lock() else { return };
     if loaded.as_deref() != Some(owner.as_str()) {
-        if loaded.is_some() {
-            if let Ok(mut all) = ALLOWED.lock() {
-                all.clear(); // another account's choices are not this one's
-            }
+        if loaded.is_some()
+            && let Ok(mut all) = ALLOWED.lock()
+        {
+            all.clear(); // another account's choices are not this one's
         }
         *loaded = Some(owner);
         match db.backup_skip_overrides() {
@@ -101,10 +101,10 @@ pub fn sync_overrides(db: &crate::state_db::StateDb, source: &Path) {
     }
     let src = source.to_string_lossy();
     for path in allowed_folders() {
-        if let Ok(rel) = path.strip_prefix(source) {
-            if let Err(error) = db.put_backup_skip_override(&src, &rel.to_string_lossy()) {
-                tracing::warn!(%error, "backup: skip override not stored");
-            }
+        if let Ok(rel) = path.strip_prefix(source)
+            && let Err(error) = db.put_backup_skip_override(&src, &rel.to_string_lossy())
+        {
+            tracing::warn!(%error, "backup: skip override not stored");
         }
     }
 }
