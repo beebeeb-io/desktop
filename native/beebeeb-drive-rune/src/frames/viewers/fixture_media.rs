@@ -387,22 +387,6 @@ fn shape_rgba(name: &str) -> Option<(u32, u32, Vec<u8>)> {
         .collect();
     Some((w, h, rgba))
 }
-
-#[cfg(test)]
-mod shape_tests {
-    use super::shape_rgba;
-
-    #[test]
-    fn rotate90_is_a_turned_landscape_page_not_the_portrait() {
-        let (p, r) = (shape_rgba("portrait").unwrap(), shape_rgba("rotate90").unwrap());
-        assert_eq!((p.0, p.1), (r.0, r.1));
-        assert_ne!(p.2, r.2, "the turn must show");
-        let at = |x: u32, y: u32| (y * r.0 + x) as usize * 4;
-        assert_eq!(r.2[at(r.0 - 20, 20)], 40, "marker at the top-right");
-        assert_eq!(r.2[at(r.0 - 20, 20) + 2], 200);
-    }
-}
-
 /// The board's picture for a sample file.
 pub fn picture(id: &str, which: Picture) -> Option<Pixels> {
     let id = base(id);
@@ -418,5 +402,21 @@ pub fn picture(id: &str, which: Picture) -> Option<Pixels> {
         Picture::Page(2) if id == board::PDF => Some(shaped().unwrap_or_else(|| page(0))),
         Picture::Page(1) if id == board::PDF_FIND => Some(page(1)),
         Picture::Page(_) => None,
+    }
+}
+
+
+#[cfg(test)]
+mod shape_tests {
+    use super::shape_rgba;
+
+    #[test]
+    fn rotate90_is_a_turned_landscape_page_not_the_portrait() {
+        let (p, r) = (shape_rgba("portrait").unwrap(), shape_rgba("rotate90").unwrap());
+        assert_eq!((p.0, p.1), (r.0, r.1));
+        assert_ne!(p.2, r.2, "the turn must show");
+        let at = |x: u32, y: u32| (y * r.0 + x) as usize * 4;
+        assert_eq!(r.2[at(r.0 - 20, 20)], 40, "marker at the top-right");
+        assert_eq!(r.2[at(r.0 - 20, 20) + 2], 200);
     }
 }
