@@ -42,13 +42,13 @@ fn every_screen_reports_its_frame_and_only_files_allows_comment_mode() {
             machine([section(Section::SyncHistory)]),
             "DW-1301",
             "sync-history",
-            false,
+            true,
         ),
         (
             machine([section(Section::AvailableOffline)]),
             "no board frame (Available offline)",
             "available-offline",
-            false,
+            true,
         ),
         (
             machine([Event::Navigate(Route::folder(Section::Files, "f-1"))]),
@@ -114,8 +114,8 @@ fn every_screen_reports_its_frame_and_only_files_allows_comment_mode() {
     }
     assert_eq!(
         (rows.len(), allowed),
-        (16, 2),
-        "Files and a folder of Files, nothing else"
+        (16, 4),
+        "Files and a folder of Files, Sync history and Available offline: nothing else"
     );
     // No id or name of a folder or a file is in the route.
     assert!(rows.iter().all(|(app, ..)| {
@@ -130,7 +130,7 @@ fn every_screen_reports_its_frame_and_only_files_allows_comment_mode() {
 fn sign_in_and_first_run_are_denied_with_their_reason_and_the_registry_is_default_deny() {
     for (gate, word) in [
         (GateState::SignedOut, "password"),
-        (GateState::FirstRun, "recovery phrase"),
+        (GateState::FirstRun, "not opted in"),
         (GateState::Locked, "password"),
         (GateState::NeedsRecoveryPhrase, "recovery phrase"),
     ] {
@@ -152,7 +152,11 @@ fn sign_in_and_first_run_are_denied_with_their_reason_and_the_registry_is_defaul
         .collect();
     assert_eq!(
         allowed,
-        [FrameGroup::Section(Section::Files)],
+        [
+            FrameGroup::Section(Section::Files),
+            FrameGroup::Section(Section::SyncHistory),
+            FrameGroup::Section(Section::AvailableOffline),
+        ],
         "a group that opts in adds itself here, with its secret-redaction test"
     );
     assert_eq!(
