@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 30] = [
+pub(super) const ACCOUNT_TABLES: [&str; 31] = [
     "owned_key_records",
     "files",
     "operation_queue",
@@ -53,6 +53,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 30] = [
     "backup_digest_cache",
     // LD-133: each backup's last scan (counts and a time): the account's.
     "backup_scan_stats",
+    // LD-142: "Back this up anyway" folders (source and relative path): the account's.
+    "backup_skip_overrides",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
