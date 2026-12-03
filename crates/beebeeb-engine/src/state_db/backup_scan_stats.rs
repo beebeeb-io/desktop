@@ -34,10 +34,10 @@ pub struct BackupScanRow {
 impl StateDb {
     /// Keep `scan` as `category`'s last completed scan (nothing when no owner is recorded).
     pub fn put_backup_scan(&self, category: &str, scan: &BackupScanRow) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let Some(owner) = owner_key_conn(&conn)? else {
+        let Some(owner) = self.backup_owner_key()? else {
             return Ok(());
         };
+        let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             "INSERT INTO backup_scan_stats (account_owner, category, files, bytes, skipped_folders, scanned_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -57,10 +57,10 @@ impl StateDb {
 
     /// The current owner's stored scans, by category (empty when no owner is recorded).
     pub fn backup_scans(&self) -> Result<Vec<(String, BackupScanRow)>> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let Some(owner) = owner_key_conn(&conn)? else {
+        let Some(owner) = self.backup_owner_key()? else {
             return Ok(Vec::new());
         };
+        let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT category, files, bytes, skipped_folders, scanned_at_ms FROM backup_scan_stats
              WHERE account_owner = ?1 ORDER BY category",
