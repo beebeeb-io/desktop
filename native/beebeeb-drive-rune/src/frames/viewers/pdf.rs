@@ -347,6 +347,16 @@ pub(crate) fn thumb_face(state: super::source::PageState, picture: impl FnOnce()
     }
 }
 
+/// The thumbnail box for a page picture of `(w, h)` pixels: the largest of its ratio inside 64 x 84.
+pub(crate) fn thumb_size((w, h): (u32, u32)) -> (f32, f32) {
+    let ratio = w.max(1) as f32 / h.max(1) as f32;
+    if ratio >= 64.0 / 84.0 {
+        (64.0, (64.0 / ratio).round())
+    } else {
+        ((84.0 * ratio).round(), 84.0)
+    }
+}
+
 /// One thumbnail of the column: row `i` is page `i + 1`.
 fn thumb(s: &State, i: usize, t: &Theme) -> El {
     let n = u32::try_from(i).map_or(u32::MAX, |i| i.saturating_add(1));
@@ -354,7 +364,12 @@ fn thumb(s: &State, i: usize, t: &Theme) -> El {
     let face = s.viewer.ui.as_ref().map_or(ThumbFace::Plain, |ui| {
         thumb_face(ui.page_state(n), || ui.source.picture(&ui.file.id, Picture::Page(n)))
     });
-    let page = el().key(format!("thumb-{i}-page")).size(64.0, 84.0).radius(2.0);
+    // The thumbnail keeps its page's shape (a landscape or turned page is not squeezed into the portrait box).
+    let (tw, th) = match &face {
+        ThumbFace::Picture(pixels) => thumb_size(pixels.size()),
+        _ => (64.0, 84.0),
+    };
+    let page = el().key(format!("thumb-{i}-page")).size(tw, th).radius(2.0);
     let page = match face {
         ThumbFace::Picture(pixels) => page
             .fill(Color::WHITE)
@@ -514,4 +529,16 @@ pub fn body(ui: &Ui, doc: &PdfDoc, t: &Theme) -> El {
                     holder.child(page(ui))
                 }),
         )
+}
+
+#[cfg(test)]
+mod thumb_shape_tests {
+    use super::thumb_size;
+
+    #[test]
+    fn a_landscape_page_gets_a_landscape_thumbnail() {
+        let (w, h) = thumb_size((1_782, 1_260));
+        assert!(w > h, "{w}x{h}");
+        assert_eq!(thumb_size((1_260, 1_782)).1, 84.0);
+    }
 }
