@@ -66,6 +66,40 @@ pub fn mark_lead() {
     LEAD.with(|l| l.set((l.get() + 1).min(2)));
 }
 
+/// Two cards share a row only if the shorter is at least this share of the taller's height.
+pub const PAIR_MIN_RATIO: f32 = 0.6;
+
+/// Which flow children take a full row, from the heights each had in the last layout (`None`: not
+/// laid out yet, taken as a match). Greedy in order: i and i+1 share a row when the shorter is at
+/// least [`PAIR_MIN_RATIO`] of the taller, else i takes a full row. A last child with no neighbour
+/// (after a pair, or alone) keeps one column's width. With one column nothing needs a full row.
+fn full_rows(heights: &[Option<f32>], columns: usize) -> Vec<bool> {
+    let mut full = vec![false; heights.len()];
+    if columns < 2 {
+        return full;
+    }
+    let (mut i, mut after_pair) = (0, false);
+    while i < heights.len() {
+        if i + 1 < heights.len() {
+            let close = match (heights[i], heights[i + 1]) {
+                (Some(a), Some(b)) => a.min(b) >= PAIR_MIN_RATIO * a.max(b),
+                _ => true,
+            };
+            if close {
+                i += 2;
+                after_pair = true;
+                continue;
+            }
+        } else if i == 0 || after_pair {
+            break;
+        }
+        full[i] = true;
+        after_pair = false;
+        i += 1;
+    }
+    full
+}
+
 /// The least width of a flow item in a column `column_w` wide: [`CARD_MIN_W`], and in a column
 /// with room for more than [`MAX_COLUMNS`] of those, just over a share of one more (in 16 pt
 /// steps, so a resize does not rebuild the pane at every point), so no more than
@@ -88,7 +122,9 @@ fn item_min_w(column_w: f32) -> f32 {
 /// Order and whole children are kept. `min_w` is the column's floor (`COLUMN_W`).
 pub fn flow(children: Vec<El>, min_w: f32) -> El {
     let lead = LEAD.with(|l| l.replace(0)).min(children.len());
-    let item_w = rune::memo::layout_with("set-col", |r| item_min_w(r[2])).unwrap_or(CARD_MIN_W);
+    let column_w = rune::memo::layout_with("set-col", |r| r[2]);
+    let item_w = column_w.map_or(CARD_MIN_W, item_min_w);
+    let two = column_w.is_some_and(|w| w >= 2.0 * CARD_MIN_W + FLOW_GAP);
     let mut column = col()
         .key("set-col")
         .w_full()
@@ -105,15 +141,22 @@ pub fn flow(children: Vec<El>, min_w: f32) -> El {
         .gaps(0.0, FLOW_GAP)
         .mb(-FLOW_GAP);
     let item = |key: String| col().key(key).min_w(item_w).grow(1.0);
+    // Heights from the last layout decide who shares a row: a card much taller than its neighbour
+    // takes a full row, so no empty space is left beside a short card.
+    let heights: Vec<Option<f32>> = (0..children.len().saturating_sub(lead))
+        .map(|k| rune::memo::layout_with(&format!("set-item-{k}"), |r| (r[3] - FLOW_GAP).max(0.0)))
+        .collect();
+    let full = full_rows(&heights, if two { 2 } else { 1 });
     for (i, child) in children.into_iter().enumerate() {
         if i < lead {
             column = column.child(child);
         } else {
-            cards = cards.child(
-                item(format!("set-item-{}", i - lead))
-                    .pb(FLOW_GAP)
-                    .child(child.w_full()),
-            );
+            let k = i - lead;
+            let mut it = item(format!("set-item-{k}")).pb(FLOW_GAP).child(child.w_full());
+            if full[k] {
+                it = it.w_full();
+            }
+            cards = cards.child(it);
         }
     }
     for i in 0..MAX_COLUMNS - 1 {
@@ -684,6 +727,84 @@ mod settings_flow_tests {
                 );
             }
         }
+    }
+
+    /// A pane of cards with these content heights, in a window with `content` of room beside the sidebar.
+    fn tall(heights: Vec<f32>, content: f32) -> Runtime<Vec<f32>> {
+        fn v(h: &Vec<f32>, _: &mut Cx<Vec<f32>>) -> El {
+            let t = theme(false);
+            let mut kids = vec![heading("Title", None, &t)];
+            for (i, h) in h.iter().enumerate() {
+                kids.push(settings_card::card(i, &t).child(el().h(*h)));
+            }
+            row()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(el().w(SIDEBAR_W).h_full())
+                .child(pane(kids, &t))
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(heights, v, (SIDEBAR_W + content, 1400.0), env);
+        for _ in 0..3 {
+            rt.frame(0.0);
+            rt.settle_all();
+        }
+        rt
+    }
+
+    /// Two cards share a row only if the shorter is at least 60 % of the taller; a card much taller than its
+    /// neighbour takes a full row, in order. No row leaves an empty area beside a card taller than the row gap
+    /// plus 40 % of the taller card.
+    #[test]
+    fn short_and_tall_cards_do_not_share_a_row() {
+        let sets: [Vec<f32>; 3] = [
+            vec![40.0, 300.0, 100.0, 90.0, 120.0],
+            vec![60.0, 60.0, 400.0, 400.0, 30.0, 300.0],
+            vec![300.0, 40.0, 40.0, 300.0],
+        ];
+        for window in [1280.0_f32, 2560.0] {
+            for heights in &sets {
+                let rt = tall(heights.clone(), window - SIDEBAR_W);
+                let cards: Vec<[f32; 4]> = (0..heights.len()).map(|i| rect(&rt, &format!("card-{i}"))).collect();
+                let col = rect(&rt, "set-col");
+                for (i, a) in cards.iter().enumerate() {
+                    for b in &cards[i + 1..] {
+                        if (a[1] - b[1]).abs() < 0.5 {
+                            let (lo, hi) = (a[3].min(b[3]), a[3].max(b[3]));
+                            assert!(
+                                lo >= PAIR_MIN_RATIO * hi - 0.5,
+                                "{window} {heights:?}: {lo} beside {hi}"
+                            );
+                            assert!(
+                                hi - lo <= FLOW_GAP + 0.4 * hi,
+                                "{window} {heights:?}: empty area beside a card"
+                            );
+                        }
+                    }
+                    let alone = cards.iter().filter(|c| (c[1] - a[1]).abs() < 0.5).count() == 1;
+                    let tall_alone = alone && a[3] > 60.0;
+                    if tall_alone && i + 1 < cards.len() {
+                        // A card with a row to itself is a full row, or a lone card at the end.
+                        assert!(
+                            (a[2] - col[2]).abs() < 0.5,
+                            "{window} {heights:?}: card {i} alone, {} wide",
+                            a[2]
+                        );
+                    }
+                }
+                let tops: Vec<f32> = cards.iter().map(|c| c[1]).collect();
+                assert!(tops.windows(2).all(|w| w[1] >= w[0] - 0.5), "{window}: order kept");
+            }
+        }
+        // 40 / 300 / 100 / 90 / 120: 0 and 1 each take a row, 2 and 3 share one.
+        let rt = tall(sets[0].clone(), 1280.0 - SIDEBAR_W);
+        let top = |i: usize| rect(&rt, &format!("card-{i}"))[1];
+        assert!(top(1) > top(0) + 1.0 && top(2) > top(1) + 1.0);
+        assert!((top(2) - top(3)).abs() < 0.5, "100 and 90 share a row");
     }
 
     #[test]
