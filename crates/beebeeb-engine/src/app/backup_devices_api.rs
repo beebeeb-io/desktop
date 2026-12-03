@@ -544,7 +544,9 @@ impl<C: CredentialStores> Engine<C> {
                 };
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
                 let bridge = EngineBridge::new(self.identity, db, api);
-                self.runtime.block_on(async {
+                // dm-129: a person's read of a device's folders goes first, on the open's runtime (dm-125), never
+                // queued behind the sync's and the backup's uploads on `runtime`.
+                self.open_runtime().block_on(async {
                     let root = match cached {
                         Ok(Some(root)) => Some(root),
                         // Never claimed or created here: the server's flagged root, or none.

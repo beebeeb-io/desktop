@@ -617,7 +617,7 @@ fn read_bounded(
 
 impl<C: CredentialStores> Engine<C> {
     /// The runtime a person's open downloads on (dm-125): two threads of its own, made at the first open.
-    fn open_runtime(&self) -> &tokio::runtime::Runtime {
+    pub(super) fn open_runtime(&self) -> &tokio::runtime::Runtime {
         self.open_runtime.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
