@@ -34,14 +34,14 @@ fn fluid_meter(share: f32, t: &Theme) -> El {
         .role("meter")
         .w_full()
         .h(9.0)
-        .radius(4.5)
+        .radius(meters::BAR_R)
         .fill(t.separator)
-        .clip_rounded(4.5)
+        .clip_rounded(meters::BAR_R)
         .child(
             el().key("meter-0-part-0")
                 .w_frac(share.clamp(0.0, 1.0))
                 .h(9.0)
-                .radius(4.5)
+                .radius(meters::BAR_R)
                 .fill(t.text),
         )
 }

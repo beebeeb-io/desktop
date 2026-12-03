@@ -12,6 +12,8 @@
 //!
 //! Nothing here is Amber: a measure is ink on a tint of ink.
 
+/// Half the 9 px bar height.
+pub const BAR_R: f32 = 4.5;
 use crate::theme::tokens::Theme;
 use rune::{el, rich, row, Color, El, Icon, Span, TextStyle};
 
@@ -129,12 +131,12 @@ pub fn bar(index: usize, share: f32, ink: Color, t: &Theme) -> El {
         .w_full()
         .h(9.0)
         .fill(t.text.alpha(0.08))
-        .clip_rounded(4.5)
+        .clip_rounded(BAR_R)
         .child(
             el().key(fill_key)
                 .w_frac(share.clamp(0.0, 1.0))
                 .h(9.0)
-                .radius(4.5)
+                .radius(BAR_R)
                 .fill(ink),
         )
 }
