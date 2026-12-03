@@ -234,6 +234,11 @@ pub trait BackupsSource {
     fn mail_backup_offered(&self) -> bool {
         false
     }
+    /// OneDrive's folder backup is on for this PC's known folders. false (the default): the engine does not say, so
+    /// the OneDrive hint is not drawn.
+    fn onedrive_folder_backup_on(&self) -> bool {
+        false
+    }
     fn back_up_now(&mut self);
     /// Start or stop backing up one of the six known folders.
     fn set_folder(&mut self, id: &str, on: bool);
@@ -480,6 +485,10 @@ impl BackupsSource for FixtureSource {
     }
 
     fn mail_backup_offered(&self) -> bool {
+        true
+    }
+
+    fn onedrive_folder_backup_on(&self) -> bool {
         true
     }
 

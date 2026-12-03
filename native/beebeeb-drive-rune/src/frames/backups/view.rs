@@ -138,16 +138,21 @@ fn status_card(status: &Status, t: &Theme) -> (El, usize) {
 
 fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
     let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
-    let chosen = if folder.chosen_by_you {
-        " \u{00B7} chosen by you"
-    } else {
-        ""
-    };
-    let sub = format!(
-        "{} items \u{00B7} {}{chosen} \u{00B7} {last}",
-        thousands(folder.items),
-        folder.size
-    );
+    let chosen = if folder.chosen_by_you { "chosen by you" } else { "" };
+    // Only what is known, one separator between the parts: a folder still uploading has no count yet (0 is not
+    // a count), and the engine has no size, so neither is said as a guess.
+    let mut parts: Vec<String> = Vec::new();
+    if folder.items > 0 || !folder.size.is_empty() {
+        parts.push(format!("{} items", thousands(folder.items)));
+    }
+    if !folder.size.is_empty() {
+        parts.push(folder.size.clone());
+    }
+    if !chosen.is_empty() {
+        parts.push("chosen by you".to_string());
+    }
+    parts.push(last);
+    let sub = parts.join(" \u{00B7} ");
     let mut item = Item::new(Some(&ic::FOLDER), folder.name.clone()).sub(sub);
     if index > 0 {
         item = item.ruled();
@@ -165,6 +170,14 @@ fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
 
 /// What a device row and page say for a device whose status file this PC cannot read.
 pub(super) const CANT_READ: &str = "Can't read this device's backup.";
+/// Why, and what to do, in plain words.
+pub(super) const CANT_READ_WHY: &str = concat!(
+    "Its backup details haven't reached ",
+    beebeeb_engine::device_word!(),
+    ". Open Beebeeb on that device so it backs up again, or delete this backup if you no longer use it."
+);
+/// The device row's short form of the same.
+const CANT_READ_ROW: &str = "Can't read this device's backup. Open Beebeeb on it to fix.";
 /// Why a device that may be this PC's own backup has no "Delete this backup" (the engine refuses it too).
 pub(super) const MAY_BE_THIS_PC: &str = concat!("This may be ", beebeeb_engine::device_word!(), "'s own backup, so it can't be deleted from ", beebeeb_engine::device_word!(), ".");
 
@@ -205,7 +218,11 @@ fn device_row(index: usize, device: &Device, t: &Theme) -> El {
         (Some(last), _) => last.clone(),
         (None, _) => String::new(),
     };
-    let mut sub = backed_words(device.backed);
+    let mut sub = if device.backed == Backed::Unreadable {
+        CANT_READ_ROW.to_string()
+    } else {
+        backed_words(device.backed)
+    };
     if !when.is_empty() && device.backed != Backed::Unreadable {
         sub = format!("{sub} \u{00B7} {when}");
     }
@@ -330,7 +347,8 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         )),
         t,
     ));
-    if source.wired(Part::AddFolder) {
+    // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
+    if source.wired(Part::AddFolder) && source.onedrive_folder_backup_on() {
         children.push(controls::banner(
             0,
             &ic::CLOUD,
@@ -455,7 +473,15 @@ fn device_page(device: &Device, links: bool, t: &Theme) -> Vec<El> {
         shell::crumb("Backups", t, |s: &mut State| s.backups.show(Page::Section)),
         shell::heading(&device.name, unreadable.then_some(CANT_READ), t),
     ];
-    if !unreadable {
+    if unreadable {
+        page.push(lists::list(
+            0,
+            None,
+            vec![lists::item(0, 0, &Item::new(None, "What to do").sub(CANT_READ_WHY), t)],
+            None,
+            t,
+        ));
+    } else {
         page.push(lists::list(0, None, facts, None, t));
     }
     if links {
