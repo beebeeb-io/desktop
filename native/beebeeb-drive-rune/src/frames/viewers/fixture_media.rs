@@ -352,8 +352,8 @@ fn shaped() -> Option<Pixels> {
     shape(std::env::var("BB_FIXTURE_PAGE_SHAPE").ok()?.as_str())
 }
 
-/// The page of one shape. rotate90 is a landscape page (its marker at the top-left of the landscape box) with
-/// /Rotate 90 applied: shown portrait, the marker at the top-right. Told apart from portrait by that marker.
+/// The page of one shape. rotate90 is a portrait media box with /Rotate 90 applied: shown landscape (the page box
+/// turns with the content), the box's top-left marker at the top-right. Told apart from landscape by that marker.
 fn shape(name: &str) -> Option<Pixels> {
     let (w, h, rgba) = shape_rgba(name)?;
     let pixels = Pixels::new();
@@ -362,20 +362,23 @@ fn shape(name: &str) -> Option<Pixels> {
 }
 
 fn shape_rgba(name: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let (w, h, turned) = match name {
+    // The media box's own size, and whether /Rotate 90 turns it.
+    let (bw, bh, turned) = match name {
         "portrait" => (1_260u32, 1_782u32, false),
         "landscape" => (1_782, 1_260, false),
         "rotate90" => (1_260, 1_782, true),
         _ => return None,
     };
+    // A turned page is laid out with width and height swapped.
+    let (w, h) = if turned { (bh, bw) } else { (bw, bh) };
     let rgba = (0..w * h)
         .flat_map(|i| {
             let (x, y) = (i % w, i / w);
-            // A clockwise quarter turn: the unturned page's (x, y) is the shown page's (h' - 1 - y, x).
-            let (x, y) = if turned { (y, w - 1 - x) } else { (x, y) };
-            let (w, h) = if turned { (h, w) } else { (w, h) };
-            let edge = x < 12 || y < 12 || x >= w - 12 || y >= h - 12;
-            let corner = x < 160 && y < 160;
+            // A clockwise quarter turn: the box's (x, y) is shown at (bh - 1 - y, x), so shown (X, Y) is the box's
+            // (Y, bh - 1 - X).
+            let (bx, by) = if turned { (y, bh - 1 - x) } else { (x, y) };
+            let edge = bx < 12 || by < 12 || bx >= bw - 12 || by >= bh - 12;
+            let corner = bx < 160 && by < 160;
             if edge {
                 [200, 40, 40, 255]
             } else if corner {
@@ -405,18 +408,18 @@ pub fn picture(id: &str, which: Picture) -> Option<Pixels> {
     }
 }
 
-
 #[cfg(test)]
 mod shape_tests {
     use super::shape_rgba;
 
     #[test]
-    fn rotate90_is_a_turned_landscape_page_not_the_portrait() {
+    fn rotate90_of_a_portrait_box_is_laid_out_landscape_with_the_marker_top_right() {
         let (p, r) = (shape_rgba("portrait").unwrap(), shape_rgba("rotate90").unwrap());
-        assert_eq!((p.0, p.1), (r.0, r.1));
-        assert_ne!(p.2, r.2, "the turn must show");
+        assert!(r.0 > r.1, "width > height after /Rotate 90: {}x{}", r.0, r.1);
+        assert_eq!((r.0, r.1), (p.1, p.0), "the box's sides swap");
         let at = |x: u32, y: u32| (y * r.0 + x) as usize * 4;
         assert_eq!(r.2[at(r.0 - 20, 20)], 40, "marker at the top-right");
         assert_eq!(r.2[at(r.0 - 20, 20) + 2], 200);
+        assert_eq!(r.2[at(20, 20)], 200, "top-left is the box's edge, not the marker");
     }
 }
