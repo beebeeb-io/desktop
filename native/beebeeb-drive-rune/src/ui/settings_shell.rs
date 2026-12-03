@@ -34,6 +34,26 @@ pub const MAX_COLUMNS: usize = 2;
 pub const CARD_MIN_W: f32 = 420.0;
 /// The gap between a pane's children, in both directions.
 pub const FLOW_GAP: f32 = 14.0;
+/// A pane's content is never wider than this, however wide the window is (two cards of ~513 pt).
+pub const CONTENT_MAX_W: f32 = 1040.0;
+/// Inside a card: the side padding of a header or a footnote, and the vertical padding of each.
+pub const CARD_PAD_X: f32 = 14.0;
+pub const CARD_PAD_Y: f32 = 10.0;
+
+/// A card's header (its section title) inside the card, above the rows. Key: `list-<N>-title`.
+pub fn card_header(index: usize, title: &str, t: &Theme) -> El {
+    el().key(format!("list-{index}-title-box"))
+        .w_full()
+        .px(CARD_PAD_X)
+        .pt(CARD_PAD_Y)
+        .pb(4.0)
+        .child(kit::label(
+            format!("list-{index}-title"),
+            title,
+            super::settings_list::LIST_TITLE,
+            t.text_tertiary,
+        ))
+}
 
 thread_local! {
     /// How many full-width lead pieces (a crumb, a heading) were built since the last pane:
@@ -69,7 +89,12 @@ fn item_min_w(column_w: f32) -> f32 {
 pub fn flow(children: Vec<El>, min_w: f32) -> El {
     let lead = LEAD.with(|l| l.replace(0)).min(children.len());
     let item_w = rune::memo::layout_with("set-col", |r| item_min_w(r[2])).unwrap_or(CARD_MIN_W);
-    let mut column = col().key("set-col").w_full().min_w(min_w).gap(FLOW_GAP);
+    let mut column = col()
+        .key("set-col")
+        .w_full()
+        .min_w(min_w)
+        .max_w(CONTENT_MAX_W)
+        .gap(FLOW_GAP);
     // The gap between rows is each card item's bottom padding, taken back once under the last
     // row: a row of only empty items is then 0 pt high and adds nothing.
     let mut cards = row()
@@ -451,14 +476,14 @@ mod settings_flow_tests {
     fn column_fills_the_window_up_to_two_cards() {
         let need = |n: usize| n as f32 * CARD_MIN_W + (n - 1) as f32 * FLOW_GAP;
         // content area = window - sidebar; 30 pt either side
-        let room = |window: f32| window - SIDEBAR_W - 60.0;
+        let room = |window: f32| (window - SIDEBAR_W - 60.0).min(CONTENT_MAX_W);
         // Just under and at the room n cards need.
         for n in 2..=MAX_COLUMNS {
             assert_eq!(shape(need(n) + 60.0 - 2.0).1, n - 1);
             assert_eq!(shape(need(n) + 60.0).1, n);
         }
         // Two cards fit from 914 pt of room on; wider stays two, never three, and the column is as wide as the
-        // room at every width (Guus 12-03: at most 2 cards wide).
+        // room up to CONTENT_MAX_W (Guus 12-03: at most 2 cards wide).
         for (window, want) in [
             (1000.0, 1),
             (1400.0, 2),
@@ -582,7 +607,7 @@ mod settings_flow_tests {
         rt.frame(0.0);
         let col = rect(&rt, "set-col")[2];
         let one = (col - FLOW_GAP) / 2.0;
-        assert!((col - (2500.0 - SIDEBAR_W - 60.0)).abs() < 0.5, "column {col}");
+        assert!((col - CONTENT_MAX_W).abs() < 0.5, "column {col}");
         assert!(
             (rect(&rt, "card-0")[2] - one).abs() < 0.5,
             "card {}, a column is {one}",
@@ -624,6 +649,38 @@ mod settings_flow_tests {
                     "{round} {frame} switch={switch:.1?} next={:.1?} elements={} pane={title}",
                     start.elapsed(),
                     rt.elements().len()
+                );
+            }
+        }
+    }
+
+    /// No two cards overlap, and no row starts more than one row gap under the one above it.
+    #[test]
+    fn rows_do_not_overlap_or_leave_gaps() {
+        for window in [700.0_f32, 1000.0, 1280.0, 1400.0, 2560.0] {
+            let rt = at(window - SIDEBAR_W);
+            let cards: Vec<[f32; 4]> = (0..5).map(|i| rect(&rt, &format!("card-{i}"))).collect();
+            for (i, a) in cards.iter().enumerate() {
+                for b in &cards[i + 1..] {
+                    let apart = a[0] + a[2] <= b[0] + 0.5
+                        || b[0] + b[2] <= a[0] + 0.5
+                        || a[1] + a[3] <= b[1] + 0.5
+                        || b[1] + b[3] <= a[1] + 0.5;
+                    assert!(apart, "{window}: cards overlap {a:?} {b:?}");
+                }
+            }
+            // Each row's top is its predecessor row's bottom plus the gap, whatever the cards' heights.
+            let mut tops: Vec<f32> = cards.iter().map(|c| c[1]).collect();
+            tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+            for top in tops.iter().skip(1) {
+                let above = cards
+                    .iter()
+                    .filter(|c| c[1] + 0.5 < *top)
+                    .map(|c| c[1] + c[3])
+                    .fold(f32::MIN, f32::max);
+                assert!(
+                    (top - above - FLOW_GAP).abs() < 0.5,
+                    "{window}: row at {top}, the row above ends at {above}"
                 );
             }
         }

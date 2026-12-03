@@ -251,6 +251,12 @@ fn device_row(index: usize, device: &Device, t: &Theme) -> El {
     .on_press(move |s: &mut State| s.backups.show(Page::Device(id.clone())))
 }
 
+/// A list whose title is the card's header, inside it (not floating above it).
+fn titled(index: usize, title: &str, mut rows: Vec<El>, foot: Option<&str>, t: &Theme) -> El {
+    rows.insert(0, shell::card_header(index, title, t));
+    lists::list(index, None, rows, foot, t).label(title)
+}
+
 /// One grid cell: the cards that belong together, one gap apart.
 fn cell_of(cards: Vec<El>) -> El {
     let mut cell = col().gap(shell::FLOW_GAP);
@@ -268,9 +274,10 @@ fn card_note(key: &str, words: &str, t: &Theme) -> El {
         .child(el().w_full().h(1.0).fill(t.separator))
         .child(
             col()
-                .px(14.0)
-                .py(10.0)
-                .child(crate::ui::kit::label(key.to_string(), words, shell::SUB, t.text_tertiary)),
+                .px(shell::CARD_PAD_X)
+                .py(shell::CARD_PAD_Y)
+                .w_full()
+                .child(crate::ui::kit::label(key.to_string(), words, shell::SUB, t.text_tertiary).wrap().w_full()),
         )
 }
 
@@ -388,11 +395,10 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         ),
         t,
     ));
-    let mac_cell = vec![lists::list(0, Some(concat!(beebeeb_engine::device_word_cap!())), rows, None, t)];
-    let mut one_cell: Vec<El> = Vec::new();
+    let mut mac_cell = vec![titled(0, concat!(beebeeb_engine::device_word_cap!()), rows, None, t)];
     // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
     if source.wired(Part::AddFolder) && source.onedrive_folder_backup_on() {
-        one_cell.push(controls::banner(
+        mac_cell.push(controls::banner(
             0,
             &ic::CLOUD,
             "OneDrive may back up Desktop, Documents and Pictures too",
@@ -411,9 +417,9 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
     let devices_retry = || try_again("backups-devices-failed", t).on_press(|s: &mut State| s.backups.read_again());
     if failed && devices.is_empty() {
         // Could not be read and nothing older is held: the failed state with Try again, as the other views.
-        dev_cell.push(lists::list(
+        dev_cell.push(titled(
             1,
-            Some("Other devices"),
+            "Other devices",
             vec![view_state(
                 ViewState::Failed {
                     key: "backups-devices-failed",
@@ -428,9 +434,9 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         ));
         buttons += 1;
     } else if !devices.is_empty() {
-        dev_cell.push(lists::list(
+        dev_cell.push(titled(
             1,
-            Some("Other devices"),
+            "Other devices",
             {
                 let mut rows: Vec<El> = devices.iter().enumerate().map(|(i, d)| device_row(i, d, t)).collect();
                 if let Some(note) = note {
@@ -448,23 +454,23 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         }
     } else if let Some(note) = note {
         // Still reading, or why there is no list: said in the list's place, never an empty card.
-        dev_cell.push(lists::list(
+        dev_cell.push(titled(
             1,
-            Some("Other devices"),
+            "Other devices",
             vec![lists::item(1, 0, &Item::new(None, note), t)],
             None,
             t,
         ));
     }
-        for cell in [status_cell, mac_cell, dev_cell, one_cell] {
+        for cell in [status_cell, mac_cell, dev_cell] {
         if !cell.is_empty() {
             children.push(cell_of(cell));
         }
     }
 if source.mail_backup_offered() {
-        children.push(lists::list(
+        children.push(titled(
             2,
-            Some("Beebeeb services"),
+            "Beebeeb services",
             vec![
                 lists::item(
                     2,
