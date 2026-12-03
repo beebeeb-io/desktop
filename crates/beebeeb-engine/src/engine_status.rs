@@ -482,8 +482,13 @@ impl StatusTracker {
             Outcome::Down { down, error } => {
                 let (state, reason) = match down {
                     Down::Offline(reason) => (State::Offline, reason),
+                    // dm-125: one file's failed step ends a tick with an error while the other files still go up and
+                    // the next tick tries again: that is not "Sync stopped". Only an engine failure is read this way;
+                    // the server not answering and a refused session stay as they were.
+                    Down::Engine(reason) if activity.files_remaining > 0 => (State::Syncing, reason),
                     Down::NoAnswer(reason) | Down::Engine(reason) | Down::Auth(reason) => (State::Error, reason),
                 };
+                inner.showing_syncing = state == State::Syncing;
                 inner.state = state;
                 inner.error = error.clone();
                 inner.reason = Some(reason.clone());
