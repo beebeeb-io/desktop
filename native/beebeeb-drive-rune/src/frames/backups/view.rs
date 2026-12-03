@@ -1014,7 +1014,7 @@ mod skipped_tests {
 
     fn skipped_view(_: &State, _: &mut Cx<State>) -> El {
         let t = tokens::theme(false);
-        col().w_full().h_full().fill(t.surface).pad(24.0).child(skipped_card(&rows(), |_, _| {}, &t))
+        col().w_full().h_full().fill(t.surface).px(24.0).py(24.0).child(skipped_card(&rows(), |_, _| {}, &t))
     }
 
     fn runtime() -> Runtime<State> {
@@ -1038,6 +1038,7 @@ mod skipped_tests {
     }
 
     /// The render of the list for the evidence folder (`SKIPS_EVIDENCE_DIR`); a temp folder when unset.
+    #[cfg(feature = "feedback")]
     #[test]
     fn render_skipped_list() {
         let mut rt = runtime();
