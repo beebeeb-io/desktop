@@ -154,7 +154,8 @@ pub fn flow(children: Vec<El>, min_w: f32) -> El {
             let k = i - lead;
             let mut it = item(format!("set-item-{k}")).pb(FLOW_GAP).child(child.w_full());
             if full[k] {
-                it = it.w_full();
+                // A min width of the whole column puts the item alone on its line (a grown item's width is its minimum).
+                it = it.w_full().min_w(column_w.unwrap_or(item_w));
             }
             cards = cards.child(it);
         }
@@ -731,6 +732,7 @@ mod settings_flow_tests {
 
     /// A pane of cards with these content heights, in a window with `content` of room beside the sidebar.
     fn tall(heights: Vec<f32>, content: f32) -> Runtime<Vec<f32>> {
+        #[allow(clippy::ptr_arg)]
         fn v(h: &Vec<f32>, _: &mut Cx<Vec<f32>>) -> El {
             let t = theme(false);
             let mut kids = vec![heading("Title", None, &t)];
