@@ -237,6 +237,13 @@ impl BackupsUi {
         }
     }
 
+    /// "Back this up anyway" on one skipped folder.
+    pub fn allow_skipped(&mut self, path: &str) {
+        if let Some(source) = &mut self.source {
+            source.allow_skipped(path);
+        }
+    }
+
     pub fn add_folder(&mut self) {
         self.ask(Intent::PickFolder);
     }

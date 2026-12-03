@@ -424,6 +424,7 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
             t,
         ));
     }
+    let skipped = source.skipped();
     let root = source.root();
     // The one-line explanation sits inside the card, as its last row.
     rows.push(card_note(
@@ -435,6 +436,9 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         t,
     ));
     let mut mac_cell = vec![titled(0, concat!(beebeeb_engine::device_word_cap!()), rows, None, t)];
+    if !skipped.is_empty() {
+        mac_cell.push(skipped_card(&skipped, |s, path| s.backups.allow_skipped(path), t));
+    }
     // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
     if source.wired(Part::AddFolder) && source.onedrive_folder_backup_on() {
         mac_cell.push(controls::banner(

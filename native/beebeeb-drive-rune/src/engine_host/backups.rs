@@ -52,7 +52,7 @@ use beebeeb_engine::signin::gate::GateState;
 use super::backups_devices::{DeviceCalls, DevicesEngine};
 use super::log;
 use crate::frames::backups::source::{
-    BackupsRoot, BackupsSource, Device, FileKind, Folder, NotBackedUp, Part, Pumped, ScanFacts, Status,
+    BackupsRoot, BackupsSource, Device, FileKind, Folder, NotBackedUp, Part, Pumped, ScanFacts, SkippedRow, Status,
 };
 
 #[cfg(test)]
@@ -677,6 +677,24 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
             // The engine counts a folder's files up to a bound and has no size: never a guess.
             from_this_pc: String::new(),
         }
+    }
+
+    fn skipped(&self) -> Vec<SkippedRow> {
+        use beebeeb_engine::backup::stats::skipped_list;
+        let mut rows: Vec<_> = self
+            .rows()
+            .flat_map(|row| skipped_list(&row.key))
+            .map(|s| SkippedRow {
+                path: s.path.to_string_lossy().into_owned(),
+                rule: s.rule,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    }
+
+    fn allow_skipped(&mut self, path: &str) {
+        beebeeb_engine::backup::skips::allow_folder(std::path::Path::new(path));
     }
 
     fn folders(&self) -> Vec<Folder> {

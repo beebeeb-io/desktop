@@ -2,6 +2,7 @@
 //! (DW-0737, DW-1411, DW-0739, DW-0741: exactly the board's sample content).
 
 use super::mail::{self, Connection, Entry, Mail, MailState};
+pub use super::view::SkippedRow;
 
 /// What a person can try to do to a folder from the app.
 /// (Backups itself only opens the root; the lane that draws the root's row in Files reads the rest.)
@@ -249,6 +250,12 @@ pub trait BackupsSource {
     fn onedrive_folder_backup_on(&self) -> bool {
         false
     }
+    /// The folders a backup skips by rule, with the rule (LD-141). Empty: nothing is skipped, or the source does not say.
+    fn skipped(&self) -> Vec<SkippedRow> {
+        Vec::new()
+    }
+    /// "Back this up anyway": stop skipping this one folder (its path, as [`BackupsSource::skipped`] gave it).
+    fn allow_skipped(&mut self, _path: &str) {}
     fn back_up_now(&mut self);
     /// Start or stop backing up one of the six known folders.
     fn set_folder(&mut self, id: &str, on: bool);
@@ -326,6 +333,8 @@ pub struct FixtureSource {
     folders: Vec<Folder>,
     devices: Vec<Device>,
     failures: Vec<NotBackedUp>,
+    /// What the sample PC's backup skips by rule (DW-0737 shows the list).
+    skipped: Vec<SkippedRow>,
     /// Mail Backup's sample state; `None` in the frames that are not about it.
     mail: Option<Mail>,
     connection: Connection,
@@ -393,8 +402,15 @@ impl FixtureSource {
             ),
             device("old-iphone", "Old iPhone", DeviceKind::Phone, 8_204, None, None, false),
         ];
+        let skip = |path: &str, rule: &str| SkippedRow { path: path.into(), rule: rule.into() };
         FixtureSource {
             mail: None,
+            skipped: vec![
+                skip("~/Projects/app/node_modules", "node_modules"),
+                skip("~/Projects/app/ios/Pods", "Pods"),
+                skip("~/Projects/tool/target", "target beside Cargo.toml"),
+                skip("~/Projects/site/.git", ".git"),
+            ],
             connection: Connection::Idle,
             devices,
             status: Status::AllBackedUp {
@@ -459,6 +475,7 @@ impl FixtureSource {
                 first: true,
             },
             failures: Vec::new(),
+            skipped: Vec::new(),
             ..Self::board()
         };
         for folder in &mut source.folders {
@@ -608,6 +625,14 @@ impl BackupsSource for FixtureSource {
 
     fn remove_folder(&mut self, id: &str, _move_copy_to_trash: bool) {
         self.folders.retain(|f| !(f.id == id && f.chosen_by_you));
+    }
+
+    fn skipped(&self) -> Vec<SkippedRow> {
+        self.skipped.clone()
+    }
+
+    fn allow_skipped(&mut self, path: &str) {
+        self.skipped.retain(|r| r.path != path);
     }
 
     fn retry(&mut self, id: &str) {
