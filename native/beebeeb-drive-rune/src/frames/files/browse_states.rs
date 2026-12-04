@@ -180,6 +180,11 @@ pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
         s.show_detail_pane = false;
         s.global = Ui::new(Box::new(GlobalFixture::of(board::loading())));
     }),
+    // dm-163: the opening state of 149 as a grid (the render of the opening grid).
+    ("DM-163-GRID", |s| {
+        crate::frames::global::grid::set(s, true);
+        super::folder_opening_scene(s);
+    }),
     // DW-1102: Lisbon trip keeps its own view (a grid), the details panel on Alfama.heic.
     ("DW-1102", |s| {
         let grid = super::long_list::SCENES.iter().find(|(id, _)| *id == "DW-0421");
