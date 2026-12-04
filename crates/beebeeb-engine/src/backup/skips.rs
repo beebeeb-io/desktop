@@ -61,6 +61,24 @@ pub fn allow_folder(path: &Path) {
     }
 }
 
+/// Backup sources seen by `sync_overrides` this run: a click only knows the folder's path, and this says which source
+/// it sits under (the key the override is stored by).
+static SOURCES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// LD-144: "Back this up anyway", saved at the click: held in memory and written to `db` at once, so quitting before
+/// the next pass keeps it. A path under no known source is held for this run only (the next `sync_overrides` stores it).
+pub fn allow_and_store(db: &crate::state_db::StateDb, path: &Path) {
+    allow_folder(path);
+    let sources: Vec<PathBuf> = SOURCES.lock().map(|s| s.iter().cloned().collect()).unwrap_or_default();
+    for source in sources {
+        if let Ok(rel) = path.strip_prefix(&source)
+            && let Err(error) = db.put_backup_skip_override(&source.to_string_lossy(), &rel.to_string_lossy())
+        {
+            tracing::warn!(%error, "backup: skip override not stored");
+        }
+    }
+}
+
 /// The folders the person chose to back up anyway.
 pub fn allowed_folders() -> Vec<PathBuf> {
     ALLOWED.lock().map(|a| a.iter().cloned().collect()).unwrap_or_default()
@@ -83,6 +101,9 @@ static LOADED_OWNER: Mutex<Option<String>> = Mutex::new(None);
 /// account loads what it stored; an account switch drops the previous account's overrides first. Overrides made
 /// since (`allow_folder`) under `source` are stored. Call before a pass reads `allowed_folders`.
 pub fn sync_overrides(db: &crate::state_db::StateDb, source: &Path) {
+    if let Ok(mut s) = SOURCES.lock() {
+        s.insert(source.to_path_buf());
+    }
     let Ok(Some(owner)) = db.backup_owner_key() else { return };
     let Ok(mut loaded) = LOADED_OWNER.lock() else { return };
     if loaded.as_deref() != Some(owner.as_str()) {
@@ -472,6 +493,33 @@ mod tests {
         let other = Identity::new(Some("u-other"), None);
         db.set_owner(&other).unwrap();
         assert!(skipped(&db), "the other account's pass skips it again");
+        reset_overrides_for_test();
+    }
+
+    #[test]
+    fn an_override_clicked_is_stored_before_any_pass() {
+        use crate::account_binding::Identity;
+        let t = fixture();
+        let root = t.path().join("src");
+        touch(&root, "web/package.json");
+        touch(&root, "web/node_modules/a/index.js");
+        let dbfile = t.path().join("state.db");
+        let _g = OVERRIDES_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        reset_overrides_for_test();
+        let ident = Identity::new(Some("u-144"), Some("a@beebeeb.io"));
+        {
+            let db = crate::state_db::StateDb::open(&dbfile).unwrap();
+            db.set_owner(&ident).unwrap();
+            sync_overrides(&db, &root); // a pass has run: the source is known
+            allow_and_store(&db, &root.join("web/node_modules")); // the click; no pass follows, the app quits
+        }
+        reset_overrides_for_test(); // a new run
+        let db = crate::state_db::StateDb::open(&dbfile).unwrap();
+        assert_eq!(
+            db.backup_skip_overrides().unwrap(),
+            vec![(root.to_string_lossy().into_owned(), "web/node_modules".to_string())],
+            "stored by the click, with no pass between"
+        );
         reset_overrides_for_test();
     }
 
