@@ -27,10 +27,13 @@ const COL_GAP: f32 = 12.0;
 
 /// The rows, virtualised. Keys as `ui::file_list`: `rows`, `file-list`, `row-<i>` and its parts.
 pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
-    let count = s.listing.items.len();
-    let t = *t;
     // The columns this list has room for, by its own width (`ui::file_list::Fit`).
     let fit = Fit::of_list(cx);
+    if s.skeleton() {
+        return skeleton_rows(fit, t);
+    }
+    let count = s.listing.items.len();
+    let t = *t;
     let mut table = col()
         .key("rows")
         .role("table")
@@ -166,6 +169,67 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                     },
                 ),
         )
+}
+
+/// How many skeleton rows stand in the list while a folder is read (more than a window shows).
+const SKELETON_ROWS: usize = 24;
+
+/// The rows of a folder that is being read: the row's height (`ROW_H`), the list's own columns (as its headers), a
+/// tile and a name bar, then a bar per column, in the skeleton's bar colour (DW-0783b, the Storage insights
+/// skeleton), until the read lands.
+pub fn skeleton_rows(fit: Fit, t: &Theme) -> El {
+    let bar = crate::frames::office::states::bone_fill(t);
+    let columns = fit.columns();
+    let mut list = col()
+        .key("rows-skeleton")
+        .role("list")
+        .label("Opening the folder")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full();
+    for i in 0..SKELETON_ROWS {
+        let mut line = rune::row()
+            .key(format!("skel-{i}"))
+            .w_full()
+            .h(ROW_H)
+            .px(scale::space::S20)
+            .gap(COL_GAP)
+            .items_center();
+        for (c, column) in columns.iter().enumerate() {
+            // Names of different lengths, as a folder has.
+            let name_w = [180.0_f32, 140.0, 220.0, 120.0, 200.0][i % 5];
+            let key = format!("skel-{i}-{}", column.key);
+            let cell = if c == 0 {
+                rune::row()
+                    .key(format!("{key}-cell"))
+                    .items_center()
+                    .gap(scale::space::S12)
+                    .child(el().key(format!("{key}-tile")).size(20.0, 20.0).radius(scale::radius::FIELD).fill(bar))
+                    .child(el().key(key).w(name_w).h(10.0).radius(scale::radius::PILL).fill(bar))
+            } else {
+                let w = match column.width {
+                    file_row::Width::Fixed(w) => w,
+                    file_row::Width::Flex(_) => 60.0,
+                };
+                rune::row()
+                    .key(format!("{key}-cell"))
+                    .items_center()
+                    .w(w)
+                    .child(el().key(key).w(w * 0.7).h(10.0).radius(scale::radius::PILL).fill(bar))
+            };
+            let cell = match column.width {
+                file_row::Width::Fixed(w) => cell.w(w),
+                file_row::Width::Flex(g) => cell.grow(g).min_w(0.0),
+            };
+            line = line.child(match column.align {
+                Align::Start => cell,
+                Align::Center => cell.justify_center(),
+                Align::End => cell.justify_end(),
+            });
+        }
+        list = list.child(line);
+    }
+    list
 }
 
 /// What a screen reader says of a row: "Contract draft.pdf, changed 28 Oct 2026, 1.2 MB, shared

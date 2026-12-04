@@ -331,6 +331,10 @@ pub fn grid_body(s: &State, t: &Theme) -> Option<El> {
     if !on(s) || s.list_error.is_some() {
         return None;
     }
+    // A folder being read: skeleton rows until it lands (`frames::files::list::skeleton_rows`).
+    if s.skeleton() {
+        return Some(crate::frames::files::list::skeleton_rows(crate::ui::file_list::Fit::ALL, t));
+    }
     let g = &s.global.grid;
     let count = s.listing.items.len();
     let columns = g.columns.max(1);
