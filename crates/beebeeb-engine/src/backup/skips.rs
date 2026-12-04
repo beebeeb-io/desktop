@@ -171,6 +171,9 @@ pub fn walk_for_pass(
             _ => false,
         }
     })?;
+    // Core walks depth first from the end of each listing: sorted, the list reads the same on every pass.
+    out.skips.sort();
+    out.skipped.sort_by(|a, b| a.path.cmp(&b.path));
     for entry in walk.result().entries.iter().filter(|e| !e.is_dir) {
         out.files += 1;
         out.bytes += entry.size;
@@ -400,7 +403,8 @@ mod tests {
     fn every_pass_is_one_walk_with_no_reuse_window() {
         let t = fixture();
         let home = t.path().join("home");
-        let by_rules = scan_source(t.path(), Some(&home), &[]);
+        let mut by_rules = scan_source(t.path(), Some(&home), &[]);
+        by_rules.skipped.sort_by(|a, b| a.path.cmp(&b.path));
         let before = walks_made(t.path());
         for pass in 1..=2 {
             let (walk, scan) = walk_for_pass(t.path(), Some(&home), &[]).unwrap();
