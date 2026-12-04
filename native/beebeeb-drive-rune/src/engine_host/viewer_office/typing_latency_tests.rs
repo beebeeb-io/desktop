@@ -120,14 +120,14 @@ fn edited(revision: u64, dirty: Dirty) -> Edited {
     }
 }
 
-/// The line strip a key dirties: the top of page one, across its first 400 points (tiles of columns 0 and 1, row 0).
+/// The line strip a key dirties: the top of page one, across its first 270 points (tiles of columns 0 and 1, row 0).
 fn strip() -> Dirty {
     Dirty::Rects(vec![PageRect {
         page: 0,
         rect: RectPt {
             x: 20.0,
             y: 20.0,
-            w: 380.0,
+            w: 250.0,
             h: 18.0,
         },
     }])
@@ -151,12 +151,12 @@ fn fallback() -> OfficePicture {
     }
 }
 
-/// What the window's build asks for one page: every tile (A4 at 2x: 3 × 4) and the page held under them.
+/// What the window's build asks for one page: every tile (A4 at 2x DPI, 96 pt to the inch: 4 × 5) and the page held under them.
 /// How many came back with pixels.
 fn build(view: &OfficeView) -> usize {
     let mut shown = usize::from(view.picture(fallback()).is_some());
-    for row in 0..4 {
-        for col in 0..3 {
+    for row in 0..5 {
+        for col in 0..4 {
             shown += usize::from(view.picture(tile(col, row)).is_some());
         }
     }
@@ -184,11 +184,11 @@ fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
     let (helper, mut view) = open();
     assert!(kinds::uses_tiles(100, DPI));
     assert_eq!(build(&view), 0, "nothing is held before the first answers");
-    assert_eq!(helper.log().asked.len(), 13, "12 tiles and the page held under them");
+    assert_eq!(helper.log().asked.len(), 21, "20 tiles and the page held under them");
     answer_from(&helper, &mut view, 0);
-    assert_eq!(build(&view), 13);
+    assert_eq!(build(&view), 21);
 
-    // The strip's tiles: columns 0 and 1 of row 0 (x 20..400 pt is 40..800 px; y 20..38 pt is 40..76 px).
+    // The strip's tiles: columns 0 and 1 of row 0 (x 20..270 pt is 53..720 px at scale 2.667; y 20..38 pt is 53..101 px).
     let dirty_regions = |region: &Option<Rect>| match region {
         None => true,
         Some(r) => r.y == 0 && (r.x == 0 || r.x == 512),
@@ -204,7 +204,7 @@ fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
             .push(HostEdit::Edited(Box::new(edited(key, strip()))));
         assert!(view.poll().is_some(), "the Edited answer is drawn in its own turn");
         // The window builds again: no tile, and not the page, goes blank between the edit and its new pixels.
-        assert_eq!(build(&view), 13, "key {key}: the page stays on screen");
+        assert_eq!(build(&view), 21, "key {key}: the page stays on screen");
         let log = helper.log();
         let new = &log.asked[before..];
         assert_eq!(
@@ -218,7 +218,7 @@ fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
         );
         drop(log);
         answer_from(&helper, &mut view, before);
-        assert_eq!(build(&view), 13);
+        assert_eq!(build(&view), 21);
         assert_eq!(
             helper.log().asked.len(),
             before + 3,
@@ -269,6 +269,6 @@ fn a_redraw_of_everything_keeps_the_pixels_until_the_new_ones_land() {
         .answers
         .push(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
     assert!(view.poll().is_some());
-    assert_eq!(build(&view), 13, "nothing blank");
-    assert_eq!(helper.log().asked.len() - before, 13, "all of it is asked again");
+    assert_eq!(build(&view), 21, "nothing blank");
+    assert_eq!(helper.log().asked.len() - before, 21, "all of it is asked again");
 }
