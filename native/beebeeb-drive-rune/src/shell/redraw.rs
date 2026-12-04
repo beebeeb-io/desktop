@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use rune::Tx;
 
-use crate::State;
 use crate::frames::global::source::GlobalStatus;
+use crate::State;
 
 /// The window is asked at most this often while the engine keeps ringing: the rate a progress line moves at.
 pub(crate) const AT_MOST_EVERY: Duration = Duration::from_millis(100);
@@ -125,7 +125,10 @@ impl EngineWakes {
                 {
                     let mut guard = worker.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     while !worker.pending.load(Ordering::Acquire) && !worker.closed.load(Ordering::Acquire) {
-                        guard = worker.rang.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard = worker
+                            .rang
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
                 if worker.closed.load(Ordering::Acquire) {
@@ -156,7 +159,11 @@ impl EngineWakes {
         RANG.store(true, Ordering::Release);
         let was_pending = self.rings.pending.swap(true, Ordering::AcqRel);
         if !was_pending || URGENT.load(Ordering::Acquire) {
-            let _guard = self.rings.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = self
+                .rings
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.rings.rang.notify_one();
         }
     }
@@ -165,7 +172,11 @@ impl EngineWakes {
 impl Drop for EngineWakes {
     fn drop(&mut self) {
         self.rings.closed.store(true, Ordering::Release);
-        let _guard = self.rings.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .rings
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.rings.rang.notify_one();
     }
 }
@@ -286,10 +297,16 @@ mod tests {
         assert!(asks.recv_timeout(Duration::from_secs(2)).is_ok());
         // The gate now sleeps its 5 s; an ordinary ring waits, an urgent one does not.
         wakes.ring();
-        assert!(asks.recv_timeout(Duration::from_millis(300)).is_err(), "an ordinary ring waits");
+        assert!(
+            asks.recv_timeout(Duration::from_millis(300)).is_err(),
+            "an ordinary ring waits"
+        );
         urgent();
         wakes.ring();
-        assert!(asks.recv_timeout(Duration::from_secs(2)).is_ok(), "an urgent ring is asked at once");
+        assert!(
+            asks.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "an urgent ring is asked at once"
+        );
     }
 
     /// A gate nobody rings asks nothing, and its thread ends with it.

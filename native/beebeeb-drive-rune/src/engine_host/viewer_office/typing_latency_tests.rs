@@ -198,18 +198,32 @@ fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
         let before = helper.log().asked.len();
         assert!(view.edit(EditOp::InsertText("x".into())));
         assert!(helper.log().cancels.is_empty(), "a key cancels no ask by itself");
-        helper.log().answers.push(HostEdit::Edited(Box::new(edited(key, strip()))));
+        helper
+            .log()
+            .answers
+            .push(HostEdit::Edited(Box::new(edited(key, strip()))));
         assert!(view.poll().is_some(), "the Edited answer is drawn in its own turn");
         // The window builds again: no tile, and not the page, goes blank between the edit and its new pixels.
         assert_eq!(build(&view), 13, "key {key}: the page stays on screen");
         let log = helper.log();
         let new = &log.asked[before..];
-        assert_eq!(new.len(), 3, "key {key}: two dirty tiles and the page held, nothing else");
-        assert!(new.iter().all(|(_, _, region)| dirty_regions(region)), "a tile outside the strip was asked");
+        assert_eq!(
+            new.len(),
+            3,
+            "key {key}: two dirty tiles and the page held, nothing else"
+        );
+        assert!(
+            new.iter().all(|(_, _, region)| dirty_regions(region)),
+            "a tile outside the strip was asked"
+        );
         drop(log);
         answer_from(&helper, &mut view, before);
         assert_eq!(build(&view), 13);
-        assert_eq!(helper.log().asked.len(), before + 3, "an answered tile is not asked again");
+        assert_eq!(
+            helper.log().asked.len(),
+            before + 3,
+            "an answered tile is not asked again"
+        );
     }
     assert_eq!(view.samples.len(), 50, "one key-to-pixels time per key");
     assert_eq!(helper.log().stats, 0, "no stats per key");
@@ -225,17 +239,18 @@ fn an_edit_ends_the_asks_it_hits_and_leaves_the_others_running() {
     build(&view);
     // Everything is on its way: the key's strip hits two tiles and the page held.
     assert!(view.edit(EditOp::InsertText("x".into())));
-    let (hit, left): (Vec<_>, Vec<_>) = {
-        let log = helper.log();
-        log.asked
-            .iter()
-            .partition(|(_, _, region)| region.is_none_or(|r| r.y == 0 && (r.x == 0 || r.x == 512)))
-    };
-    let (hit, left): (Vec<u64>, Vec<u64>) = (
-        hit.iter().map(|(id, ..)| *id).collect(),
-        left.iter().map(|(id, ..)| *id).collect(),
-    );
-    helper.log().answers.push(HostEdit::Edited(Box::new(edited(1, strip()))));
+    let (mut hit, mut left) = (Vec::<u64>::new(), Vec::<u64>::new());
+    for (id, _, region) in helper.log().asked.iter() {
+        if region.is_none_or(|r| r.y == 0 && (r.x == 0 || r.x == 512)) {
+            hit.push(*id);
+        } else {
+            left.push(*id);
+        }
+    }
+    helper
+        .log()
+        .answers
+        .push(HostEdit::Edited(Box::new(edited(1, strip()))));
     view.poll();
     let cancels = helper.log().cancels.clone();
     assert!(hit.iter().all(|id| cancels.contains(id)), "the asks the strip hits end");
@@ -249,7 +264,10 @@ fn a_redraw_of_everything_keeps_the_pixels_until_the_new_ones_land() {
     answer_from(&helper, &mut view, 0);
     let before = helper.log().asked.len();
     assert!(view.edit(EditOp::InsertText("x".into())));
-    helper.log().answers.push(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    helper
+        .log()
+        .answers
+        .push(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
     assert!(view.poll().is_some());
     assert_eq!(build(&view), 13, "nothing blank");
     assert_eq!(helper.log().asked.len() - before, 13, "all of it is asked again");

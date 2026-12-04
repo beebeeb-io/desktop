@@ -29,5 +29,10 @@ pub fn typing_closed(samples: &mut [u64]) {
     }
     samples.sort_unstable();
     let at = |per_cent: usize| samples[((samples.len() - 1) * per_cent).div_ceil(100)];
-    tracing::info!(keys = samples.len(), p50_ms = at(50), p95_ms = at(95), "office typing: key to pixels");
+    tracing::info!(
+        keys = samples.len(),
+        p50_ms = at(50),
+        p95_ms = at(95),
+        "office typing: key to pixels"
+    );
 }
