@@ -43,6 +43,12 @@ fn loading(s: &State) -> Option<Loading> {
     status.loading
 }
 
+/// Is a folder's read still out with no rows to show (149's opening state, skeleton rows)? Then nothing is known about
+/// emptiness: the subtitle and the status line say nothing of it. A cached folder shows its last rows and count.
+pub fn opening_unanswered(s: &State) -> bool {
+    s.folder_reads.opening.is_some_and(|o| !o.cached) && s.listing.items.is_empty()
+}
+
 /// Is the account's first listing running, whether or not the card has given way to the strip? An empty folder
 /// then is not empty yet: its rows are not applied.
 pub fn first_listing(s: &State) -> bool {
