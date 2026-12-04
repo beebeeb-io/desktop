@@ -192,7 +192,7 @@ pub fn skeleton_rows(fit: Fit, t: &Theme) -> El {
             .key(format!("skel-{i}"))
             .w_full()
             .h(ROW_H)
-            .px(20.0)
+            .px(scale::space::S20)
             .gap(COL_GAP)
             .items_center();
         for (c, column) in columns.iter().enumerate() {
