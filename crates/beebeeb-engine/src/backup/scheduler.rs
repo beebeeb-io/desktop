@@ -503,7 +503,7 @@ pub async fn run_passes_with_digests(
             Ok(Ok((walk, scan))) => {
                 tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
                 super::stats::record_skipped(&key, scan.skipped.clone());
-                super::stats::record_and_persist(bridge.db(), &key, scan.into()); // LD-130/133: the card's numbers
+                super::stats::record_and_persist(bridge.db(), &key, (&scan).into()); // LD-130/133: the card's numbers
                 walk
             }
             Ok(Err(error)) => {
