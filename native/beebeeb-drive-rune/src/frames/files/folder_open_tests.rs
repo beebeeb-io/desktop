@@ -50,7 +50,13 @@ fn blocked_reader() -> (mpsc::Sender<()>, super::reread::FolderReader) {
         (
             Listing {
                 folder: here.clone(),
-                path: vec![Crumb { id: None, name: "Files".into() }, here],
+                path: vec![
+                    Crumb {
+                        id: None,
+                        name: "Files".into(),
+                    },
+                    here,
+                ],
                 items: vec![file("a-file", &id)],
             },
             None,
@@ -60,7 +66,11 @@ fn blocked_reader() -> (mpsc::Sender<()>, super::reread::FolderReader) {
 }
 
 fn first_folder_row(s: &State) -> usize {
-    s.listing.items.iter().position(|i| i.is_folder && !i.is_protected).expect("a folder row")
+    s.listing
+        .items
+        .iter()
+        .position(|i| i.is_folder && !i.is_protected)
+        .expect("a folder row")
 }
 
 #[test]
@@ -69,7 +79,10 @@ fn the_press_shows_the_new_route_and_skeleton_rows_while_the_read_is_out() {
     let (_go, reader) = blocked_reader();
     state.folder_reads.reader = Some(reader);
     let row = first_folder_row(&state);
-    let (id, name) = (state.listing.items[row].id.clone(), state.listing.items[row].name.clone());
+    let (id, name) = (
+        state.listing.items[row].id.clone(),
+        state.listing.items[row].name.clone(),
+    );
     let mut rt = runtime_of(state);
     rt.update(|s, tx| {
         s.open_row(row, tx);
@@ -77,14 +90,21 @@ fn the_press_shows_the_new_route_and_skeleton_rows_while_the_read_is_out() {
     settle(&mut rt);
     let s = &rt.state;
     assert!(s.folder_reads.pending.is_some(), "the read is still out");
-    assert_eq!(s.listing.folder.id.as_deref(), Some(id.as_str()), "the route is the new folder's");
+    assert_eq!(
+        s.listing.folder.id.as_deref(),
+        Some(id.as_str()),
+        "the route is the new folder's"
+    );
     assert_eq!(s.listing.folder.name, name, "its title");
     assert_eq!(s.listing.path.last().map(|c| c.name.clone()), Some(name), "its path");
-    assert!(s.listing.items.is_empty() && s.selected.is_none(), "the old rows and selection are gone");
+    assert!(
+        s.listing.items.is_empty() && s.selected.is_none(),
+        "the old rows and selection are gone"
+    );
     assert!(s.listing.path.len() >= 2 || s.listing.folder.id.is_some());
     assert!(find(&rt, "skel-0").is_some(), "skeleton rows stand where the rows will");
     assert!(find(&rt, "row-0").is_none(), "no row of the folder left");
-    assert!(rt.state.can_go_back_or_forward_state(), "Back is available");
+    assert_eq!(rt.state.files.back.len(), 1, "Back has the folder left");
 }
 
 #[test]
@@ -119,7 +139,13 @@ fn a_folder_read_before_shows_its_rows_at_once_and_the_read_merges() {
         None,
         Listing {
             folder: here.clone(),
-            path: vec![Crumb { id: None, name: "Files".into() }, here],
+            path: vec![
+                Crumb {
+                    id: None,
+                    name: "Files".into(),
+                },
+                here,
+            ],
             items: vec![file("old-file", &id)],
         },
     );
@@ -144,11 +170,21 @@ fn the_cache_keeps_32_folders_and_drops_with_the_session() {
     let mut reads = FolderReads::default();
     for n in 0..40 {
         let c = crumb(&format!("f-{n}"), "x");
-        reads.cache.put(None, Listing { folder: c.clone(), path: vec![c], items: Vec::new() });
+        reads.cache.put(
+            None,
+            Listing {
+                folder: c.clone(),
+                path: vec![c],
+                items: Vec::new(),
+            },
+        );
     }
     assert_eq!(reads.cache.len(), 32);
     assert!(reads.cache.get(None, Some("f-0")).is_none() && reads.cache.get(None, Some("f-39")).is_some());
-    assert!(reads.cache.get(Some("other"), Some("f-39")).is_none(), "another account sees none");
+    assert!(
+        reads.cache.get(Some("other"), Some("f-39")).is_none(),
+        "another account sees none"
+    );
     reads.drop_pending();
     assert_eq!(reads.cache.len(), 0);
 }
@@ -194,7 +230,13 @@ fn backups_rows_wait_as_skeleton_until_the_places_arrive_never_plain_first() {
     let root = crumb("f-b", "Backups");
     state.listing = Listing {
         folder: root.clone(),
-        path: vec![Crumb { id: None, name: "Files".into() }, root],
+        path: vec![
+            Crumb {
+                id: None,
+                name: "Files".into(),
+            },
+            root,
+        ],
         items: vec![file("dev-1", "f-b")],
     };
     state.show_detail_pane = false;
@@ -207,5 +249,8 @@ fn backups_rows_wait_as_skeleton_until_the_places_arrive_never_plain_first() {
     rt.update(|_, _| {});
     settle(&mut rt);
     assert!(find(&rt, "skel-0").is_none());
-    assert!(find(&rt, "row-0").is_some(), "the rows are drawn once, with their facts");
+    assert!(
+        find(&rt, "row-0").is_some(),
+        "the rows are drawn once, with their facts"
+    );
 }

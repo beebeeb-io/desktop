@@ -12,12 +12,12 @@
 //! ([`State::reread_waits`]) and runs once it closed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
-use crate::State;
 use crate::source::{Listing, SourceError};
 use crate::ui::file_list::ROW_H;
+use crate::State;
 
 /// The space above the list's first row inside its scroll viewport (`list::rows`: `.py(4.0)`).
 pub(super) const LIST_TOP: f32 = 4.0;
@@ -243,7 +243,10 @@ impl FolderReads {
             let answer = on_worker(asked.as_deref());
             // Milliseconds only: never a name or an id.
             if kind == ReadFor::Open {
-                eprintln!("beebeeb files: folder open read took {} ms", started.elapsed().as_millis());
+                eprintln!(
+                    "beebeeb files: folder open read took {} ms",
+                    started.elapsed().as_millis()
+                );
             }
             let _ = worker.send(answer);
             if let Some(wake) = waker {
