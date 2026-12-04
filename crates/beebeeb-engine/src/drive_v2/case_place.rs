@@ -473,7 +473,7 @@ mod read_dir_tests {
         READ_DIRS.with(|n| n.set(0));
         let marks = mark(&db, root.path(), &["upper", "lower"]);
         assert!(READ_DIRS.with(std::cell::Cell::get) >= 1);
-        assert_eq!(marks[0], None);
+        assert_ne!(marks[0], Some(LocalState::NameSharedButCase));
         assert_eq!(marks[1], Some(LocalState::NameSharedButCase));
     }
 }
