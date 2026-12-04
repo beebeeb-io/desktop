@@ -194,6 +194,8 @@ fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
         Some(r) => r.y == 0 && (r.x == 0 || r.x == 512),
     };
 
+    // The words the opening asked for are not the typing's.
+    let opened = helper.log().stats;
     for key in 1..=50u64 {
         let before = helper.log().asked.len();
         assert!(view.edit(EditOp::InsertText("x".into())));
@@ -226,11 +228,11 @@ fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
         );
     }
     assert_eq!(view.samples.len(), 50, "one key-to-pixels time per key");
-    assert_eq!(helper.log().stats, 0, "no stats per key");
+    assert_eq!(helper.log().stats, opened, "no stats per key");
     std::thread::sleep(STATS_PAUSE + Duration::from_millis(80));
     view.poll();
     view.poll();
-    assert_eq!(helper.log().stats, 1, "one stats request after the pause");
+    assert_eq!(helper.log().stats, opened + 1, "one stats request after the pause");
 }
 
 #[test]
