@@ -1,0 +1,216 @@
+//! The preview store's keys-at-stake proofs (dm-154). Every id and byte is invented.
+
+use super::*;
+
+const FILE_A: &str = "0190d8a6-1b2c-7d3e-8f40-0123456789ab";
+const FILE_B: &str = "0190d8a6-1b2c-7d3e-8f40-0123456789ac";
+const MARK: &[u8; 16] = b"PLAINPICTUREBYTE";
+
+fn key(n: u8) -> MasterKey {
+    MasterKey::from_bytes([n; 32])
+}
+
+fn picture(version: i64, slot: PictureSlot, len: usize) -> StoredPicture {
+    let mut bytes = vec![0xCDu8; len];
+    bytes[..16].copy_from_slice(MARK);
+    StoredPicture {
+        version,
+        slot,
+        format: PictureFormat::Webp,
+        px: 512,
+        server_bytes: Some(len as u64),
+        bytes: Zeroizing::new(bytes),
+    }
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out)
+            } else {
+                out.push(p)
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out
+}
+
+#[test]
+fn round_trip_and_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    store.put(FILE_A, &picture(3, PictureSlot::Medium, 400)).unwrap();
+    let got = store.get(FILE_A, PictureSlot::Medium).unwrap();
+    assert_eq!((got.version, got.px, got.server_bytes), (3, 512, Some(400)));
+    assert_eq!(got.format, PictureFormat::Webp);
+    assert_eq!(&got.bytes[..16], MARK);
+    assert!(
+        store.get(FILE_A, PictureSlot::Large).is_none(),
+        "another slot is another entry"
+    );
+    assert!(store.get_at(FILE_A, PictureSlot::Medium, 3).is_some());
+    assert!(
+        store.get_at(FILE_A, PictureSlot::Medium, 4).is_none(),
+        "another version answers nothing"
+    );
+    store.put(FILE_A, &picture(4, PictureSlot::Medium, 500)).unwrap();
+    assert!(store.get_at(FILE_A, PictureSlot::Medium, 3).is_none());
+    assert_eq!(store.get(FILE_A, PictureSlot::Medium).unwrap().bytes.len(), 500);
+    assert_eq!(
+        store.put(FILE_A, &picture(2, PictureSlot::Medium, 100)),
+        Err(StoreRefused::Stale)
+    );
+    assert_eq!(store.get(FILE_A, PictureSlot::Medium).unwrap().version, 4);
+    assert_eq!(
+        store.put(FILE_A, &picture(-1, PictureSlot::Medium, 100)),
+        Err(StoreRefused::Refused)
+    );
+    assert_eq!(
+        store.put(FILE_A, &picture(5, PictureSlot::Medium, 16).with_empty()),
+        Err(StoreRefused::Refused)
+    );
+}
+
+impl StoredPicture {
+    fn with_empty(mut self) -> Self {
+        self.bytes = Zeroizing::new(Vec::new());
+        self
+    }
+}
+
+#[test]
+fn another_account_or_another_file_name_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (k1, k2) = (key(1), key(2));
+    let mine = PreviewStore::new(dir.path(), "acct", &k1, GB);
+    mine.put(FILE_A, &picture(1, PictureSlot::Large, 300)).unwrap();
+    // Same folder, another key: nothing opens (and the entry that does not open is dropped).
+    assert!(PreviewStore::new(dir.path(), "acct", &k2, GB)
+        .get(FILE_A, PictureSlot::Large)
+        .is_none());
+    // Another account's folder: nothing there.
+    mine.put(FILE_A, &picture(1, PictureSlot::Large, 300)).unwrap();
+    assert!(PreviewStore::new(dir.path(), "other", &k1, GB)
+        .get(FILE_A, PictureSlot::Large)
+        .is_none());
+    // An entry moved to another file's name does not open.
+    mine.put(FILE_A, &picture(1, PictureSlot::Large, 300)).unwrap();
+    fs::copy(
+        mine.entry_path(FILE_A, PictureSlot::Large),
+        mine.entry_path(FILE_B, PictureSlot::Large),
+    )
+    .unwrap();
+    assert!(mine.get(FILE_B, PictureSlot::Large).is_none());
+    // An entry moved to another slot's name does not open either.
+    fs::copy(
+        mine.entry_path(FILE_A, PictureSlot::Large),
+        mine.entry_path(FILE_A, PictureSlot::Preview),
+    )
+    .unwrap();
+    assert!(mine.get(FILE_A, PictureSlot::Preview).is_none());
+    assert!(mine.get(FILE_A, PictureSlot::Large).is_some());
+}
+
+#[test]
+fn a_lowered_cap_evicts_least_recently_used_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let mut store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    let ids: Vec<String> = (0..4)
+        .map(|n| format!("0190d8a6-1b2c-7d3e-8f40-00000000000{n}"))
+        .collect();
+    for (n, id) in ids.iter().enumerate() {
+        store.put(id, &picture(1, PictureSlot::Medium, 100_000)).unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(100 - n as u64 * 10);
+        OpenOptions::new()
+            .write(true)
+            .open(store.entry_path(id, PictureSlot::Medium))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+    assert_eq!(store.usage().count, 4);
+    // Reading the oldest makes it the newest.
+    assert!(store.get(&ids[0], PictureSlot::Medium).is_some());
+    let one = store.usage().bytes / 4;
+    let usage = store.set_cap(one * 2 + one / 2);
+    assert!(usage.bytes <= usage.cap_bytes, "under the new cap at once");
+    assert_eq!(usage.count, 2);
+    assert!(
+        store.get(&ids[1], PictureSlot::Medium).is_none(),
+        "the least recently used goes first"
+    );
+    assert!(store.get(&ids[2], PictureSlot::Medium).is_none());
+    assert!(store.get(&ids[0], PictureSlot::Medium).is_some());
+    assert!(store.get(&ids[3], PictureSlot::Medium).is_some());
+}
+
+#[test]
+fn every_keep_evicts_to_the_cap_and_the_new_entry_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, 250_000);
+    for n in 0..5 {
+        let id = format!("0190d8a6-1b2c-7d3e-8f40-00000000001{n}");
+        store.put(&id, &picture(1, PictureSlot::Large, 100_000)).unwrap();
+        assert!(store.usage().bytes <= 250_000);
+        assert!(store.get(&id, PictureSlot::Large).is_some(), "the one just kept stays");
+    }
+    // One picture larger than the whole cap is refused, and nothing is lost for it.
+    assert_eq!(
+        store.put(FILE_A, &picture(1, PictureSlot::Large, 300_000)),
+        Err(StoreRefused::Refused)
+    );
+    assert_eq!(store.usage().count, 2);
+}
+
+#[test]
+fn nothing_plaintext_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    store.put(FILE_A, &picture(1, PictureSlot::Preview, 4096)).unwrap();
+    let all = files(dir.path());
+    assert_eq!(all.len(), 1);
+    for path in all {
+        let name = path.to_string_lossy().to_string();
+        assert!(!name.contains(FILE_A) && !name.contains("acct"));
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes.windows(16).any(|w| w == MARK));
+        assert!(!bytes.windows(16).any(|w| w.iter().all(|b| *b == 0xCD)));
+    }
+}
+
+#[test]
+fn a_damaged_entry_opens_to_nothing_and_a_wipe_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    store.put(FILE_A, &picture(1, PictureSlot::Medium, 200)).unwrap();
+    let path = store.entry_path(FILE_A, PictureSlot::Medium);
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(store.get(FILE_A, PictureSlot::Medium).is_none());
+    assert!(!path.exists());
+    store.put(FILE_A, &picture(1, PictureSlot::Medium, 200)).unwrap();
+    store.put(FILE_B, &picture(1, PictureSlot::Large, 200)).unwrap();
+    wipe_account(dir.path(), "acct").unwrap();
+    assert!(files(dir.path()).is_empty());
+    wipe_account(dir.path(), "acct").unwrap();
+}
+
+#[test]
+fn the_default_cap_and_its_range() {
+    assert_eq!(default_cap_bytes(100 * GB), 10 * GB);
+    assert_eq!(default_cap_bytes(2000 * GB), 20 * GB);
+    assert_eq!(cap_range(Some(100 * GB)), (GB, 50 * GB));
+    assert_eq!(cap_range(Some(GB)), (GB, GB), "never a range that is empty");
+    assert_eq!(cap_range(None).0, GB);
+}

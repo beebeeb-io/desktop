@@ -103,6 +103,7 @@ pub mod state_owner;
 pub mod transfer_limits_api;
 pub mod trash_api;
 mod thumb_cache_api;
+mod preview_store_api;
 // What uploads, Try again on one, and the cancel of a new file's upload, for the native Files window.
 pub mod downloads_api;
 pub mod uploads_api;
@@ -1140,6 +1141,7 @@ impl<C: CredentialStores> Engine<C> {
             self.wipe_office_recovery_at_session_end();
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
+            self.wipe_preview_store_at_session_end();
             let mut vault = self.vault();
             let token = vault
                 .session_token()
