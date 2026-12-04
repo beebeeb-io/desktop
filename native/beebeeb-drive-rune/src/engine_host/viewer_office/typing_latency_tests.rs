@@ -1,0 +1,256 @@
+//! Typing in a document on a Retina screen (dm-152): 50 keys through the view's host path on a fake helper at 2x DPI
+//! with tiles. A key keeps the page on screen, re-asks only the tiles (and the page held under them) that its dirty
+//! rect hits, and the window is asked to draw in the turn each answer arrives; the words are asked once typing
+//! pauses. Every byte invented.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use beebeeb_office_protocol::office::{
+    Dirty, EditKind, EditOp, Edited, ListKind, Marks, PageRect, ParaStyle, RectPt, TextAlign,
+};
+
+use super::*;
+use crate::engine_host::office_host::{OfficeState as HostState, Rect};
+
+const DPI: u16 = 192;
+const A4: PageSize = PageSize {
+    w_pt: 595.0,
+    h_pt: 842.0,
+};
+
+#[derive(Default)]
+struct Log {
+    events: Vec<HostEvent>,
+    answers: Vec<HostEdit>,
+    /// (id, page, region)
+    asked: Vec<(u64, u32, Option<Rect>)>,
+    cancels: Vec<u64>,
+    stats: usize,
+    next: u64,
+}
+
+#[derive(Clone, Default)]
+struct Helper(Arc<Mutex<Log>>);
+
+impl Helper {
+    fn log(&self) -> MutexGuard<'_, Log> {
+        self.0.lock().unwrap()
+    }
+
+    fn deliver(&self, id: u64, rect: Option<Rect>) {
+        let (w, h) = rect.map_or((8, 8), |r| (r.w.min(8), r.h.min(8)));
+        self.log().events.push(HostEvent::Picture {
+            id,
+            w,
+            h,
+            rgba: vec![7; (w * h * 4) as usize],
+            missing_content: false,
+        });
+    }
+}
+
+impl Host for Helper {
+    fn state(&self) -> HostState {
+        HostState::Pages {
+            pages: 1,
+            sizes: vec![A4],
+        }
+    }
+    fn poll(&mut self) -> Vec<HostEvent> {
+        std::mem::take(&mut self.log().events)
+    }
+    fn request_page(&mut self, page: u32, _scale: f32, region: Option<Rect>) -> Option<u64> {
+        let mut log = self.log();
+        let id = log.next;
+        log.next += 1;
+        log.asked.push((id, page, region));
+        Some(id)
+    }
+    fn request_anchor(&mut self, _: u32, _: u32, _: f32) -> Option<u64> {
+        None
+    }
+    fn cancel(&mut self, id: u64) {
+        self.log().cancels.push(id);
+    }
+    fn request_outline(&mut self) -> bool {
+        true
+    }
+    fn request_stats(&mut self) -> bool {
+        self.log().stats += 1;
+        true
+    }
+    fn request_cells(&mut self, _: u32, _: CellRange) -> bool {
+        false
+    }
+    fn retry(&mut self) -> bool {
+        false
+    }
+    fn close(&mut self, _: CloseWhy) {}
+    fn edit(&mut self, _op: EditOp) -> Option<u64> {
+        let mut log = self.log();
+        log.next += 1;
+        Some(log.next)
+    }
+    fn poll_edit(&mut self) -> Vec<HostEdit> {
+        std::mem::take(&mut self.log().answers)
+    }
+}
+
+fn edited(revision: u64, dirty: Dirty) -> Edited {
+    Edited {
+        revision,
+        caret: None,
+        selection: Vec::new(),
+        can_undo: true,
+        can_redo: false,
+        dirty,
+        pages: None,
+        cells: Vec::new(),
+        slides: None,
+        marks: Marks {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            style: ParaStyle::Normal,
+            align: TextAlign::Left,
+            list: ListKind::None,
+        },
+    }
+}
+
+/// The line strip a key dirties: the top of page one, across its first 400 points (tiles of columns 0 and 1, row 0).
+fn strip() -> Dirty {
+    Dirty::Rects(vec![PageRect {
+        page: 0,
+        rect: RectPt {
+            x: 20.0,
+            y: 20.0,
+            w: 380.0,
+            h: 18.0,
+        },
+    }])
+}
+
+fn tile(col: u32, row: u32) -> OfficePicture {
+    OfficePicture::Tile {
+        page: 0,
+        zoom_pct: 100,
+        dpi: DPI,
+        col,
+        row,
+    }
+}
+
+fn fallback() -> OfficePicture {
+    OfficePicture::Page {
+        page: 0,
+        zoom_pct: 100,
+        dpi: DPI,
+    }
+}
+
+/// What the window's build asks for one page: every tile (A4 at 2x: 3 × 4) and the page held under them.
+/// How many came back with pixels.
+fn build(view: &OfficeView) -> usize {
+    let mut shown = usize::from(view.picture(fallback()).is_some());
+    for row in 0..4 {
+        for col in 0..3 {
+            shown += usize::from(view.picture(tile(col, row)).is_some());
+        }
+    }
+    shown
+}
+
+fn open() -> (Helper, OfficeView) {
+    let helper = Helper::default();
+    let mut view = OfficeView::editing_on(Box::new(helper.clone()), EditKind::Docx);
+    view.poll();
+    (helper, view)
+}
+
+/// Answer every ask the helper has not answered since `from`, one poll each: the window is asked to draw at each.
+fn answer_from(helper: &Helper, view: &mut OfficeView, from: usize) {
+    let asked: Vec<_> = helper.log().asked[from..].to_vec();
+    for (id, _, region) in asked {
+        helper.deliver(id, region);
+        assert!(view.poll().is_some(), "a tile that arrives is drawn in its own turn");
+    }
+}
+
+#[test]
+fn fifty_keys_redraw_only_the_dirty_tiles_and_never_blank_the_page() {
+    let (helper, mut view) = open();
+    assert!(kinds::uses_tiles(100, DPI));
+    assert_eq!(build(&view), 0, "nothing is held before the first answers");
+    assert_eq!(helper.log().asked.len(), 13, "12 tiles and the page held under them");
+    answer_from(&helper, &mut view, 0);
+    assert_eq!(build(&view), 13);
+
+    // The strip's tiles: columns 0 and 1 of row 0 (x 20..400 pt is 40..800 px; y 20..38 pt is 40..76 px).
+    let dirty_regions = |region: &Option<Rect>| match region {
+        None => true,
+        Some(r) => r.y == 0 && (r.x == 0 || r.x == 512),
+    };
+
+    for key in 1..=50u64 {
+        let before = helper.log().asked.len();
+        assert!(view.edit(EditOp::InsertText("x".into())));
+        assert!(helper.log().cancels.is_empty(), "a key cancels no ask by itself");
+        helper.log().answers.push(HostEdit::Edited(Box::new(edited(key, strip()))));
+        assert!(view.poll().is_some(), "the Edited answer is drawn in its own turn");
+        // The window builds again: no tile, and not the page, goes blank between the edit and its new pixels.
+        assert_eq!(build(&view), 13, "key {key}: the page stays on screen");
+        let log = helper.log();
+        let new = &log.asked[before..];
+        assert_eq!(new.len(), 3, "key {key}: two dirty tiles and the page held, nothing else");
+        assert!(new.iter().all(|(_, _, region)| dirty_regions(region)), "a tile outside the strip was asked");
+        drop(log);
+        answer_from(&helper, &mut view, before);
+        assert_eq!(build(&view), 13);
+        assert_eq!(helper.log().asked.len(), before + 3, "an answered tile is not asked again");
+    }
+    assert_eq!(view.samples.len(), 50, "one key-to-pixels time per key");
+    assert_eq!(helper.log().stats, 0, "no stats per key");
+    std::thread::sleep(STATS_PAUSE + Duration::from_millis(80));
+    view.poll();
+    view.poll();
+    assert_eq!(helper.log().stats, 1, "one stats request after the pause");
+}
+
+#[test]
+fn an_edit_ends_the_asks_it_hits_and_leaves_the_others_running() {
+    let (helper, mut view) = open();
+    build(&view);
+    // Everything is on its way: the key's strip hits two tiles and the page held.
+    assert!(view.edit(EditOp::InsertText("x".into())));
+    let (hit, left): (Vec<_>, Vec<_>) = {
+        let log = helper.log();
+        log.asked
+            .iter()
+            .partition(|(_, _, region)| region.is_none_or(|r| r.y == 0 && (r.x == 0 || r.x == 512)))
+    };
+    let (hit, left): (Vec<u64>, Vec<u64>) = (
+        hit.iter().map(|(id, ..)| *id).collect(),
+        left.iter().map(|(id, ..)| *id).collect(),
+    );
+    helper.log().answers.push(HostEdit::Edited(Box::new(edited(1, strip()))));
+    view.poll();
+    let cancels = helper.log().cancels.clone();
+    assert!(hit.iter().all(|id| cancels.contains(id)), "the asks the strip hits end");
+    assert!(left.iter().all(|id| !cancels.contains(id)), "the others are left alone");
+}
+
+#[test]
+fn a_redraw_of_everything_keeps_the_pixels_until_the_new_ones_land() {
+    let (helper, mut view) = open();
+    build(&view);
+    answer_from(&helper, &mut view, 0);
+    let before = helper.log().asked.len();
+    assert!(view.edit(EditOp::InsertText("x".into())));
+    helper.log().answers.push(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    assert!(view.poll().is_some());
+    assert_eq!(build(&view), 13, "nothing blank");
+    assert_eq!(helper.log().asked.len() - before, 13, "all of it is asked again");
+}
