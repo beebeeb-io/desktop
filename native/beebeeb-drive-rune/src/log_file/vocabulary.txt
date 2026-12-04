@@ -1,6 +1,4 @@
 !
-# The words of every string literal and field name at the engine's and this crate's tracing calls, one per line,
-# sorted, lowercase. A test (vocabulary_sync.rs) fails, naming the words, when a log call's word is missing here.
 $home
 +
 0x
@@ -536,6 +534,7 @@ keeps
 kept
 kept-folder
 key
+keys
 kind
 known
 landed
@@ -739,6 +738,8 @@ own
 own-tree
 owner
 ownership
+p50_ms
+p95_ms
 pace
 paced
 page
@@ -777,6 +778,7 @@ phrase
 pin
 pinned
 pipes
+pixels
 place
 placed
 placeholder
@@ -1175,6 +1177,7 @@ turn-off
 turned
 turned_off
 type
+typing
 uid
 unaffected
 unavailable
