@@ -1,0 +1,132 @@
+//! dm-155: the grade table, and a stored preview served from the store the second time. Every name is invented.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::account::SessionTransition;
+use crate::host::ChannelHost;
+use crate::identity::TEST;
+use crate::photo_previews::{PreviewGrade, PreviewSetting};
+use crate::session::Session;
+use crate::signin::memory_store::MemoryCredentials;
+use crate::test_api::{FakeApi, Reply, Request};
+
+const FILE: &str = "d0000000-0000-4000-8000-000000000001";
+const OTHERS: &str = "e0000000-0000-4000-8000-000000000001";
+const KEY: [u8; 32] = [7; 32];
+
+fn setting(format: PreviewFormat, px: u32) -> PreviewSetting {
+    PreviewSetting {
+        enabled: true,
+        format,
+        px,
+    }
+}
+
+fn state(has: bool, format: Option<PreviewFormat>, px: Option<u32>) -> PreviewState {
+    PreviewState {
+        id: FILE.into(),
+        has_preview: has,
+        format,
+        px,
+        bytes: has.then_some(1234),
+        updated_at: Some(5),
+        size: Some(10),
+    }
+}
+
+#[test]
+fn the_grade_table() {
+    let heic4k = setting(PreviewFormat::Heic, 3840);
+    let jpeg4k = state(true, Some(PreviewFormat::Jpeg), Some(3840));
+    assert_eq!(jpeg4k.grade(heic4k), PreviewGrade::Current);
+    assert_eq!(
+        state(true, Some(PreviewFormat::Jpeg), Some(1920)).grade(heic4k),
+        PreviewGrade::Lower {
+            px: 1920,
+            format: PreviewFormat::Jpeg
+        }
+    );
+    assert_eq!(state(false, None, None).grade(heic4k), PreviewGrade::Missing);
+    assert_eq!(
+        state(true, Some(PreviewFormat::Heic), Some(3840)).grade(setting(PreviewFormat::Jpeg, 1920)),
+        PreviewGrade::Current
+    );
+}
+
+fn engine_at(base: &str, account: &str) -> Engine<MemoryCredentials> {
+    let (host, _messages) = ChannelHost::new(|| {});
+    let config = super::super::EngineConfig {
+        account_id: account.into(),
+        state_dir: crate::state_paths::init_for_test(),
+        api_base: base.to_string(),
+    };
+    let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the handle opens");
+    {
+        let _writes = engine.writes.write().unwrap();
+        engine
+            .acct
+            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+        *engine.acct.session.lock().unwrap() = Some(Session {
+            token: "an-invented-token".into(),
+            master_key: KEY,
+            email: None,
+        });
+    }
+    engine
+}
+
+#[test]
+fn a_second_call_is_served_from_the_store_and_a_changed_size_fetches_again() {
+    let jpeg = vec![0xFF, 0xD8, 1, 2, 3, 4, 5];
+    let sealed = Arc::new(Mutex::new(seal::seal_preview(&KEY, FILE, &jpeg).unwrap()));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let (body, count) = (sealed.clone(), gets.clone());
+    let api = FakeApi::start(Arc::new(move |req: &Request| {
+        if req.method == "GET" && req.path.starts_with(&format!("/api/v1/files/{FILE}/thumbnail/preview")) {
+            count.fetch_add(1, Ordering::SeqCst);
+            return Reply::bytes(200, body.lock().unwrap().clone());
+        }
+        Reply::error(404, "not_found")
+    }));
+    let engine = engine_at(&api.base, "an-invented-preview-grade-slot");
+    let session = engine.acct.session_generation();
+    let mut expected = state(true, Some(PreviewFormat::Jpeg), Some(3840));
+    expected.bytes = Some(sealed.lock().unwrap().len() as u64);
+
+    let first = engine.stored_preview_for(session, FILE, &expected).expect("fetched");
+    assert_eq!(&first.bytes[..], &jpeg[..]);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    let second = engine
+        .stored_preview_for(session, FILE, &expected)
+        .expect("from the store");
+    assert_eq!(&second.bytes[..], &jpeg[..]);
+    assert_eq!(gets.load(Ordering::SeqCst), 1, "no second request");
+
+    // The server lists another size (the preview was replaced): fetched again.
+    expected.bytes = expected.bytes.map(|bytes| bytes + 1);
+    engine
+        .stored_preview_for(session, FILE, &expected)
+        .expect("fetched again");
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_session_that_is_not_the_one_in_memory_gets_nothing() {
+    let api = FakeApi::start(Arc::new(|_: &Request| Reply::error(404, "not_found")));
+    let engine = engine_at(&api.base, "an-invented-preview-grade-moved");
+    let old = engine.acct.session_generation();
+    {
+        let _writes = engine.writes.write().unwrap();
+        engine
+            .acct
+            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+    }
+    let expected = state(true, Some(PreviewFormat::Jpeg), Some(3840));
+    assert_eq!(
+        engine.stored_preview_for(old, FILE, &expected).unwrap_err(),
+        ThumbRefused::NotSignedIn
+    );
+    assert_eq!(state(true, Some(PreviewFormat::Jpeg), Some(3840)).id, FILE, "{OTHERS}");
+}
