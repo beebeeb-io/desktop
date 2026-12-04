@@ -10,8 +10,8 @@ fn a_slow_plan_answer_holds_up_neither_the_unlock_nor_the_first_listing() {
     use beebeeb_engine::signin::gate::GateState;
     use std::time::{Duration, Instant};
 
-    // The proof is an ordering, not a stopwatch: the plan answer is held back for PLAN_DELAY (under the engine's 10 s PLAN_TIMEOUT), well past any
-    // loaded start takes, and the 7 rows must be listed while the gate has not yet heard the answer. A start that
+    // The proof is an ordering, not a stopwatch: the plan answer is held back for PLAN_DELAY
+    // (under the engine's 10 s PLAN_TIMEOUT, well past any loaded start), and the 7 rows must be listed while the gate has not yet heard the answer. A start that
     // waited on the plan could not list before the answer landed; a slow machine only moves both clocks.
     const PLAN_DELAY_MS: u64 = 8_000;
 
