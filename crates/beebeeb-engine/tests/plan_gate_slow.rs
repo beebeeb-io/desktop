@@ -22,11 +22,7 @@ fn a_slow_plan_answer_holds_up_neither_the_unlock_nor_the_first_listing() {
 
     let began = Instant::now();
     s.unlock();
-    assert_ne!(
-        s.engine.view().gate,
-        GateState::NoPlan,
-        "the unlock waited on the plan"
-    );
+    assert_ne!(s.engine.view().gate, GateState::NoPlan, "the unlock waited on the plan");
     let folder = s.home.join("Beebeeb Test");
     s.engine.start_sync(folder).expect("the start");
     let rows = common::wait_for_rows(&s.state_db(), 7);
