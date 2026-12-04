@@ -270,8 +270,21 @@ fn an_opening_folder_never_says_it_is_empty_until_the_read_answered_with_no_rows
     state.folder_reads.reader = Some(Arc::new(move |folder: Option<&str>| {
         let _ = wait.lock().unwrap().recv();
         let here = crumb(folder.unwrap_or("root"), "Empty one");
-        let path = vec![Crumb { id: None, name: "Files".into() }, here.clone()];
-        (Listing { folder: here, path, items: Vec::new() }, None)
+        let path = vec![
+            Crumb {
+                id: None,
+                name: "Files".into(),
+            },
+            here.clone(),
+        ];
+        (
+            Listing {
+                folder: here,
+                path,
+                items: Vec::new(),
+            },
+            None,
+        )
     }));
     let row = first_folder_row(&state);
     let mut rt = runtime_of(state);
@@ -288,14 +301,19 @@ fn an_opening_folder_never_says_it_is_empty_until_the_read_answered_with_no_rows
         );
     }
     go.send(()).unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while rt.state.folder_reads.opening.is_some() && Instant::now() < until {
+    let taken = loop {
+        if let Some(t) = rt.state.folder_reads.take() {
+            break t;
+        }
         std::thread::sleep(Duration::from_millis(5));
-        rt.update(|s, _| {
-            s.take_opened();
-        });
-        settle(&mut rt);
-    }
+    };
+    rt.update(|s, _| {
+        s.take_opened(taken.1, taken.2);
+    });
+    settle(&mut rt);
     let (count, status) = said(&rt);
-    assert_eq!((count.as_str(), status.as_str()), ("No items", "Nothing in this folder yet"));
+    assert_eq!(
+        (count.as_str(), status.as_str()),
+        ("No items", "Nothing in this folder yet")
+    );
 }

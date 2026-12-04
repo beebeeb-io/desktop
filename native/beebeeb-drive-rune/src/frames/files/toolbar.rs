@@ -31,7 +31,11 @@ pub fn toolbar(s: &State, t: &Theme, trailing_inset: f32) -> El {
     // While the list is still arriving in the root, the title says how far it is (DW-1107).
     let count = super::browse_states::title_words(s).unwrap_or(count);
     // A folder's read is out, no rows yet: no word of emptiness (dm-163).
-    let count = if super::browse_states::opening_unanswered(s) { String::new() } else { count };
+    let count = if super::browse_states::opening_unanswered(s) {
+        String::new()
+    } else {
+        count
+    };
     let mut title = col().key("folder-info").px(scale::space::S4).min_w(0.0);
     title = if s.listing.path.len() > 1 {
         // Inside a folder the title is the path (`.mk-crumbs`): each folder above is a way up.
