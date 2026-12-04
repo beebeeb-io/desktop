@@ -135,8 +135,9 @@ fn a_folder_read_before_shows_its_rows_at_once_and_the_read_merges() {
     state.folder_reads.reader = Some(reader);
     let id = "f-seen".to_string();
     let here = crumb(&id, "Seen");
+    let account = state.shell.app.account().map(str::to_owned);
     state.folder_reads.cache.put(
-        None,
+        account.as_deref(),
         Listing {
             folder: here.clone(),
             path: vec![
