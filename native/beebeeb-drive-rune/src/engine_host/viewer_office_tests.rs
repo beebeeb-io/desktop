@@ -1254,35 +1254,35 @@ fn hold(fake: &Fake, view: &mut OfficeView, which: OfficePicture) {
 }
 
 #[test]
-fn an_edited_drops_the_pictures_it_names_and_nothing_older_is_drawn() {
+fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
     let fake = Fake::default();
     let mut view = editing_view(&fake, EditKind::Docx, pages(3));
     for page in 0..3 {
         hold(&fake, &mut view, page_key(page));
     }
-    // Page one was redrawn: only its pictures go, at every scale.
     let other_scale = OfficePicture::Page {
         page: 0,
         zoom_pct: 150,
         dpi: 96,
     };
     hold(&fake, &mut view, other_scale);
+    let asked = fake.log().pages.len();
     fake.answer(HostEdit::Edited(Box::new(edited(7, Dirty::Rects(vec![page_rect(0)])))));
     view.poll();
-    assert!(
-        !view.holds(page_key(0)) && !view.holds(other_scale),
-        "the named page's pictures are gone"
-    );
-    assert!(view.holds(page_key(1)) && view.holds(page_key(2)));
-    // The picture is not found for the old revision either: the old scale is not drawn in its place.
-    assert!(view.picture(page_key(0)).is_none(), "no stale picture stands in");
+    // Page one's pictures stay (stale) and are asked again; the others are left alone.
+    assert!(view.holds(page_key(0)) && view.holds(other_scale) && view.holds(page_key(1)));
+    assert!(view.picture(page_key(0)).is_some(), "the old pixels stand in until the new ones land");
+    assert!(view.picture(page_key(1)).is_some());
+    assert_eq!(fake.log().pages.len(), asked + 1, "only the named page is asked again");
+    assert_eq!(view.held_at(page_key(0)), Some(0), "still the old picture");
     fake.deliver(fake.last_page(), 8, 8, false);
     view.poll();
     assert_eq!(view.held_at(page_key(0)), Some(7), "held under the revision it claims");
-    // Everything redrawn: every picture of the older revision goes.
+    // Everything redrawn: every picture is asked again, none dropped.
     fake.answer(HostEdit::Edited(Box::new(edited(8, Dirty::All))));
     view.poll();
-    assert_eq!(view.held_pictures().0, 0);
+    assert_eq!(view.held_pictures().0, 4);
+    assert!(view.picture(page_key(2)).is_some());
 }
 
 #[test]
@@ -1292,8 +1292,11 @@ fn what_was_asked_before_an_edit_is_not_drawn_after_it() {
     assert!(view.picture(page_key(1)).is_none());
     let asked = fake.last_page();
     assert!(view.edit(typed()));
+    assert!(!fake.log().cancels.contains(&asked), "the key alone ends nothing");
+    // The Edited names the page: the ask older than the edit ends, and its answer is never held.
+    fake.answer(HostEdit::Edited(Box::new(edited(3, Dirty::Rects(vec![page_rect(1)])))));
+    view.poll();
     assert!(fake.log().cancels.contains(&asked), "the ask older than the edit ends");
-    // Its answer still comes (the helper rendered it before the edit): never held.
     fake.deliver(asked, 8, 8, false);
     view.poll();
     assert_eq!(view.held_pictures().0, 0);

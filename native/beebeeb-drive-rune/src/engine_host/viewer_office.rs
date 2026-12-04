@@ -24,7 +24,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::office_scratch::ScratchStore;
@@ -56,6 +57,9 @@ mod edit;
 mod glue;
 #[path = "viewer_office/recovery.rs"]
 mod recovery;
+#[cfg(test)]
+#[path = "viewer_office/typing_latency_tests.rs"]
+mod typing_latency_tests;
 use cells::{Inflight, covers};
 #[cfg_attr(not(test), allow(unused_imports))] // the tests set it
 pub(crate) use glue::{EditShips, Office};
@@ -502,6 +506,9 @@ struct Held {
     /// view claims (an `Edited` drops what it names).
     #[cfg(test)]
     revision: u64,
+    /// An edit redrew what this shows: it stays on screen (its pixels are the nearest to the truth) until the picture
+    /// asked again replaces it.
+    stale: bool,
 }
 
 /// One ask on its way.
@@ -528,12 +535,53 @@ struct Pictures {
     revision: u64,
 }
 
+/// A key's typing latency being measured: the pictures its edit redrew that the window wants, and when it was typed.
+struct Measure {
+    start: Instant,
+    waiting: HashSet<OfficePicture>,
+}
+
+/// Stats are asked once typing pauses this long.
+const STATS_PAUSE: Duration = Duration::from_millis(300);
+
+/// When the words are next asked, and whether a timer thread waits for it.
+#[derive(Default)]
+struct StatsDue {
+    at: Option<Instant>,
+    armed: bool,
+}
+
 impl Pictures {
     /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: an edit sent after
     /// the ask cancelled it already (`OfficeView::sent`), so what comes back was drawn after the last edit sent.
     fn drop_where(&mut self, gone: impl Fn(&OfficePicture) -> bool) {
         self.held.retain(|key, _| !gone(key));
         self.refused.retain(|key| !gone(key));
+    }
+
+    /// An edit redrew the pictures `hit` names: what is held of them stays, marked stale, and what is on its way
+    /// for them (asked before the edit's answer) ends; returns those cancelled asks' ids and the keys that will be
+    /// asked again because the window wants them.
+    fn stale_where(&mut self, hit: impl Fn(&OfficePicture) -> bool) -> (Vec<u64>, HashSet<OfficePicture>) {
+        let turn = self.turn;
+        let mut waiting = HashSet::new();
+        for (key, held) in self.held.iter_mut() {
+            if hit(key) {
+                held.stale = true;
+                if held.wanted.saturating_add(1) >= turn {
+                    waiting.insert(*key);
+                }
+            }
+        }
+        self.refused.retain(|key| !hit(key));
+        let ended: Vec<u64> = self.out.iter().filter(|(_, out)| hit(&out.key)).map(|(id, _)| *id).collect();
+        for id in &ended {
+            if let Some(out) = self.out.remove(id) {
+                self.asking.remove(&out.key);
+                waiting.insert(out.key);
+            }
+        }
+        (ended, waiting)
     }
 
     fn forget(&mut self) {
@@ -638,6 +686,16 @@ pub(crate) struct OfficeView {
     copies: Vec<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
+    /// How the window is woken (the editor's own, unthrottled): the stats timer rings it when typing pauses.
+    wake: Option<Wake>,
+    /// When the words are next asked ([`STATS_PAUSE`] after the last edit).
+    stats: Arc<Mutex<StatsDue>>,
+    /// When each edit not yet answered was sent, oldest first.
+    keys: VecDeque<Instant>,
+    /// The keys whose redrawn pictures are not all on screen yet.
+    measures: Vec<Measure>,
+    /// Key-to-pixels times of this document, in ms (logged as p50/p95 when it closes).
+    samples: Vec<u64>,
 }
 
 /// The document as the helper serialised it, for request `id`.
@@ -735,6 +793,11 @@ impl OfficeView {
             failed: Vec::new(),
             copies: Vec::new(),
             tap: None,
+            wake: None,
+            stats: Arc::default(),
+            keys: VecDeque::new(),
+            measures: Vec::new(),
+            samples: Vec::new(),
         };
         let state = match view.host.get_mut() {
             Some(host) => host.state(),
@@ -751,6 +814,11 @@ impl OfficeView {
             host.set_flush_sink(recovery.sink(file_id, base));
         }
         self.tap = Some(recovery::Tap::new(recovery, file_id, base));
+    }
+
+    /// The window's wake for this session: rung when typing pauses and the words are due.
+    pub(crate) fn set_wake(&mut self, wake: Wake) {
+        self.wake = Some(wake);
     }
 
     /// Queue an answer for the editor (the source's restore).
@@ -805,6 +873,7 @@ impl OfficeView {
             }
         }
         self.pump_edit();
+        self.stats_if_due();
         self.end_turn();
         let model = self.model.get_mut();
         if let Some(closing) = model.closing.take() {
@@ -818,9 +887,13 @@ impl OfficeView {
         let mut pictures = self.pictures.borrow_mut();
         let turn = pictures.turn;
         pictures.wanted.insert(which);
-        if let Some(held) = pictures.held.get_mut(&which) {
+        // A stale picture stays up while its replacement is asked: never a blank between an edit and its pixels.
+        let kept = pictures.held.get_mut(&which).map(|held| {
             held.wanted = turn;
-            return Some(held.pixels.clone());
+            (held.pixels.clone(), held.stale)
+        });
+        if let Some((pixels, false)) = &kept {
+            return Some(pixels.clone());
         }
         if let Some(id) = pictures.asking.get(&which).copied() {
             if let Some(out) = pictures.out.get_mut(&id) {
@@ -845,7 +918,10 @@ impl OfficeView {
                 Asked::NotNow => {}
             }
         }
-        pictures.nearest(which)
+        match kept {
+            Some((pixels, _)) => Some(pixels),
+            None => pictures.nearest(which),
+        }
     }
 
     /// Ask the host for `which`.
@@ -939,6 +1015,11 @@ impl OfficeView {
 
     /// End the renderer and drop every picture and the text the body holds.
     pub(crate) fn close(&mut self, why: CloseWhy) {
+        crate::office_log::typing_closed(&mut self.samples);
+        self.samples.clear();
+        self.keys.clear();
+        self.measures.clear();
+        self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).at = None;
         if let Some(host) = self.host.get_mut() {
             host.close(why);
         }
@@ -1002,7 +1083,25 @@ impl OfficeView {
     }
 
     pub(crate) fn edit(&mut self, op: EditOp) -> bool {
-        self.send(|host| host.edit(op)).is_some()
+        if self.kind != OfficeKind::Docx {
+            return self.send(|host| host.edit(op)).is_some();
+        }
+        // A document's key ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and
+        // only those are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
+        if !self.can_edit() {
+            return false;
+        }
+        let Some(host) = self.host.get_mut().as_mut() else {
+            return false;
+        };
+        if host.edit(op).is_none() {
+            return false;
+        }
+        self.model.get_mut().stale_inflight();
+        if self.keys.len() < 256 {
+            self.keys.push_back(Instant::now());
+        }
+        true
     }
 
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
@@ -1126,6 +1225,7 @@ impl OfficeView {
                 }
                 self.model.get_mut().edited_cells(&edited.cells);
             }
+            OfficeKind::Docx => self.stale_pictures(edited, everything),
             _ if everything => pictures.drop_where(|_| true),
             _ => {
                 let pages: HashSet<u32> = match &edited.dirty {
@@ -1148,12 +1248,145 @@ impl OfficeView {
         // The words and the outline of a document are read again (what is drawn is of the revision it claims).
         if kind == OfficeKind::Docx {
             let regrown = edited.pages.is_some() || matches!(edited.dirty, Dirty::All);
-            if let Some(host) = self.host.get_mut() {
-                host.request_stats();
-                if regrown {
-                    host.request_outline();
-                }
+            self.stats_later();
+            if regrown && let Some(host) = self.host.get_mut() {
+                host.request_outline();
             }
+        }
+    }
+
+    /// A document's `Edited`: what its dirty rects hit stays on screen, marked stale, and is asked again when the window
+    /// wants it; an ask on its way for it ends; a tile no rect hits is left alone.
+    fn stale_pictures(&mut self, edited: &Edited, everything: bool) {
+        let scales = |key: &OfficePicture| match *key {
+            OfficePicture::Tile {
+                zoom_pct, dpi, col, row, page,
+            } => Some((page, scale_of(zoom_pct, dpi), col, row)),
+            _ => None,
+        };
+        let sizes = self.model.get_mut().sizes.clone();
+        let rects: Vec<_> = match &edited.dirty {
+            Dirty::Rects(rects) => rects.clone(),
+            Dirty::All => Vec::new(),
+        };
+        let hit = |key: &OfficePicture| match *key {
+            OfficePicture::Page { page, .. } | OfficePicture::Thumb { slide: page, .. } => {
+                everything || rects.iter().any(|rect| rect.page == page)
+            }
+            OfficePicture::Tile { .. } => {
+                let Some((page, scale, col, row)) = scales(key) else {
+                    return false;
+                };
+                if everything {
+                    return true;
+                }
+                let Some(region) = sizes.get(page as usize).and_then(|size| tile_region(size, scale, col, row)) else {
+                    return true;
+                };
+                rects.iter().filter(|rect| rect.page == page).any(|rect| {
+                    let (x0, y0) = ((rect.rect.x * scale).floor(), (rect.rect.y * scale).floor());
+                    let (x1, y1) = (
+                        ((rect.rect.x + rect.rect.w) * scale).ceil(),
+                        ((rect.rect.y + rect.rect.h) * scale).ceil(),
+                    );
+                    x0 < (region.x + region.w) as f32
+                        && x1 > region.x as f32
+                        && y0 < (region.y + region.h) as f32
+                        && y1 > region.y as f32
+                })
+            }
+            OfficePicture::Anchor { .. } => false,
+        };
+        let (ended, waiting) = self.pictures.get_mut().stale_where(hit);
+        if let Some(host) = self.host.get_mut() {
+            for id in ended {
+                host.cancel(id);
+            }
+        }
+        // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
+        let start = self.keys.pop_front().unwrap_or_else(Instant::now);
+        for older in &mut self.measures {
+            older.waiting.retain(|key| !waiting.contains(key));
+        }
+        self.measures.retain(|older| !older.waiting.is_empty());
+        if waiting.is_empty() {
+            self.record(start);
+        } else {
+            self.measures.push(Measure { start, waiting });
+        }
+    }
+
+    /// A picture of `key` is held: the keys waiting for it may be on screen now.
+    fn drawn(&mut self, key: OfficePicture) {
+        let mut done = Vec::new();
+        for measure in &mut self.measures {
+            measure.waiting.remove(&key);
+            if measure.waiting.is_empty() {
+                done.push(measure.start);
+            }
+        }
+        self.measures.retain(|measure| !measure.waiting.is_empty());
+        for start in done {
+            self.record(start);
+        }
+    }
+
+    fn record(&mut self, start: Instant) {
+        let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if self.samples.len() < 10_000 {
+            self.samples.push(ms);
+        }
+        crate::office_log::typing_key(ms);
+    }
+
+    /// The words are asked once typing pauses: this edit moves the due time, and a timer rings the window then.
+    fn stats_later(&mut self) {
+        let mut due = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        due.at = Some(Instant::now() + STATS_PAUSE);
+        let Some(wake) = self.wake.clone() else {
+            return;
+        };
+        if due.armed {
+            return;
+        }
+        due.armed = true;
+        let shared = self.stats.clone();
+        let spawned = std::thread::Builder::new().name("office-stats".into()).spawn(move || {
+            loop {
+                let wait = {
+                    let mut due = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match due.at {
+                        Some(at) if at > Instant::now() => at - Instant::now(),
+                        Some(_) => {
+                            due.armed = false;
+                            break;
+                        }
+                        None => {
+                            due.armed = false;
+                            return;
+                        }
+                    }
+                };
+                std::thread::sleep(wait);
+            }
+            wake();
+        });
+        if spawned.is_err() {
+            due.armed = false;
+        }
+    }
+
+    /// Typing paused: ask for the words once.
+    fn stats_if_due(&mut self) {
+        let due = {
+            let mut due = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match due.at {
+                Some(at) if at <= Instant::now() => due.at.take().is_some(),
+                _ => false,
+            }
+        };
+        if due && let Some(host) = self.host.get_mut() {
+            host.request_stats();
         }
     }
 
@@ -1405,8 +1638,10 @@ impl OfficeView {
                 wanted: out.wanted,
                 #[cfg(test)]
                 revision: pictures.revision,
+                stale: false,
             },
         );
+        self.drawn(out.key);
         if missing_content {
             let model = self.model.get_mut();
             match &mut model.body {

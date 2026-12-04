@@ -338,7 +338,15 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 Ok(Ok((session, bytes))) if session == shown.session => {
                     shown.inbox = None;
                     let waker = self.engine.clone();
-                    let wake: Wake = Arc::new(move || waker.wake());
+                    // The editor's own wakes (an `Edited`, a tile of the open document) are asked for at once.
+                    let editing = shown.edit.is_some();
+                    let wake: Wake = Arc::new(move || {
+                        if editing {
+                            crate::shell::redraw::urgent();
+                        }
+                        waker.wake();
+                    });
+                    let wake_again = wake.clone();
                     let mut view = match shown.edit {
                         Some(edit) => {
                             let scratch = engine.office_scratch(shown.session);
@@ -347,6 +355,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         None => (self.office.opener)(&shown.helper, shown.kind, bytes, wake),
                     };
                     if shown.edit.is_some() {
+                        view.set_wake(wake_again);
                         self.engine.office_install_session_end_hook();
                         let recovery = recovery::Recovery::new(
                             Arc::new(recovery::EngineBlobs(self.engine.clone())),

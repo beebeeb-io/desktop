@@ -16,3 +16,23 @@ pub fn helper_stopped(why: &str, mode: &str, exit: Option<u32>, at: &str, line: 
 pub fn helper_not_started(reason: &str, detail: &str) {
     tracing::warn!(reason, detail, "office helper not started");
 }
+
+/// One key of typing was on screen: `ms` from the key to the last tile it redrew (a number, nothing of the text).
+pub fn typing_key(ms: u64) {
+    tracing::debug!(ms, "office typing: key to pixels");
+}
+
+/// The document closed: the p50 and p95 of the keys it logged (ms). Nothing is written for a document nobody typed in.
+pub fn typing_closed(samples: &mut [u64]) {
+    if samples.is_empty() {
+        return;
+    }
+    samples.sort_unstable();
+    let at = |per_cent: usize| samples[((samples.len() - 1) * per_cent).div_ceil(100)];
+    tracing::info!(
+        keys = samples.len(),
+        p50_ms = at(50),
+        p95_ms = at(95),
+        "office typing: key to pixels"
+    );
+}
