@@ -569,6 +569,7 @@ listing_requests
 lists
 live
 load
+loaded
 local
 local_id
 local_prunable
@@ -730,6 +731,8 @@ over
 overlapped
 overlay
 overlays
+override
+overrides
 overwriting
 owed
 own
@@ -1035,6 +1038,7 @@ size
 size-resolve
 size_bytes
 sizes
+skip
 skipped
 skipped_folders
 skipped_gone
