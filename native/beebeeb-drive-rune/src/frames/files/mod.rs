@@ -1146,9 +1146,24 @@ impl State {
     }
 }
 
+/// The opening state: the route of the folder pressed and skeleton rows, the read never answering.
+fn folder_opening_scene(s: &mut State) {
+    s.clear_selection();
+    s.show_detail_pane = false;
+    s.folder_reads.reader = Some(std::sync::Arc::new(|_: Option<&str>| {
+        std::thread::sleep(Duration::from_secs(3600));
+        crate::load(&crate::source::BoardFixtureSource::new(), None)
+    }));
+    if let Some(id) = s.listing.items.iter().find(|i| i.is_folder && !i.is_protected).map(|i| i.id.clone()) {
+        s.open_folder(Some(id));
+    }
+}
+
 /// The board frames this group builds: frame id, and what it sets on a fresh `State`.
 /// The shell joins this table to its own (`shell::scenes`).
 pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
+    // dm-149 (not drawn: DW-0404's rows with DW-0783b's bars): Documents pressed, its read still out.
+    ("DM-149", folder_opening_scene),
     ("DW-1101", |s| {
         s.clear_selection();
         s.show_detail_pane = false;
