@@ -122,10 +122,31 @@ impl PreviewState {
         self.updated_at.is_some_and(|at| at <= remote_updated_at) && self.size == Some(bytes)
     }
 
+    /// How the stored preview stands against `setting` (dm-155): none is Missing; one under the setting's long edge is
+    /// Lower; anything else is Current (a format difference alone is Current, and a bigger one is Current).
+    pub fn grade(&self, setting: PreviewSetting) -> PreviewGrade {
+        if !self.has_preview {
+            return PreviewGrade::Missing;
+        }
+        match (self.px, self.format) {
+            (Some(px), Some(format)) if px < setting.px => PreviewGrade::Lower { px, format },
+            _ => PreviewGrade::Current,
+        }
+    }
+
     /// A preview at exactly this format and size is stored.
     pub fn matches(&self, format: PreviewFormat, px: u32) -> bool {
         self.has_preview && self.format == Some(format) && self.px == Some(px)
     }
+}
+
+/// How one photo's stored preview stands against the account's setting (dm-155).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewGrade {
+    Current,
+    /// Made under a lower setting: the stored long edge and format.
+    Lower { px: u32, format: PreviewFormat },
+    Missing,
 }
 
 /// What the account's previews take (`GET /api/v1/files/previews/summary`): how many and their bytes. The server's
