@@ -256,3 +256,64 @@ fn backups_rows_wait_as_skeleton_until_the_places_arrive_never_plain_first() {
         "the rows are drawn once, with their facts"
     );
 }
+
+/// dm-163: while the read is out nothing says the folder is empty; the empty answer says it.
+#[test]
+fn an_opening_folder_never_says_it_is_empty_until_the_read_answered_with_no_rows() {
+    let said = |rt: &rune::Runtime<State>| {
+        let text = |k: &str| find(rt, k).and_then(|e| e.text).unwrap_or_default();
+        (text("item-count"), text("status-details"))
+    };
+    let mut state = crate::init();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    state.folder_reads.reader = Some(Arc::new(move |folder: Option<&str>| {
+        let _ = wait.lock().unwrap().recv();
+        let here = crumb(folder.unwrap_or("root"), "Empty one");
+        let path = vec![
+            Crumb {
+                id: None,
+                name: "Files".into(),
+            },
+            here.clone(),
+        ];
+        (
+            Listing {
+                folder: here,
+                path,
+                items: Vec::new(),
+            },
+            None,
+        )
+    }));
+    let row = first_folder_row(&state);
+    let mut rt = runtime_of(state);
+    rt.update(|s, tx| {
+        s.open_row(row, tx);
+    });
+    settle(&mut rt);
+    assert!(rt.state.folder_reads.opening.is_some(), "the read is out");
+    let (count, status) = said(&rt);
+    for words in [&count, &status] {
+        assert!(
+            !words.contains("No items") && !words.contains("Nothing in this folder yet"),
+            "no word of emptiness while opening: {words:?}"
+        );
+    }
+    go.send(()).unwrap();
+    let taken = loop {
+        if let Some(t) = rt.state.folder_reads.take() {
+            break t;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    rt.update(|s, _| {
+        s.take_opened(taken.1, taken.2);
+    });
+    settle(&mut rt);
+    let (count, status) = said(&rt);
+    assert_eq!(
+        (count.as_str(), status.as_str()),
+        ("No items", "Nothing in this folder yet")
+    );
+}

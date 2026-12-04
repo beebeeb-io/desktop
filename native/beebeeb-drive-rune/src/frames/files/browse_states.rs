@@ -43,6 +43,12 @@ fn loading(s: &State) -> Option<Loading> {
     status.loading
 }
 
+/// Is a folder's read still out with no rows to show (149's opening state, skeleton rows)? Then nothing is known about
+/// emptiness: the subtitle and the status line say nothing of it. A cached folder shows its last rows and count.
+pub fn opening_unanswered(s: &State) -> bool {
+    s.folder_reads.opening.is_some_and(|o| !o.cached) && s.listing.items.is_empty()
+}
+
 /// Is the account's first listing running, whether or not the card has given way to the strip? An empty folder
 /// then is not empty yet: its rows are not applied.
 pub fn first_listing(s: &State) -> bool {
@@ -173,6 +179,11 @@ pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
         s.clear_selection();
         s.show_detail_pane = false;
         s.global = Ui::new(Box::new(GlobalFixture::of(board::loading())));
+    }),
+    // dm-163: the opening state of 149 as a grid (the render of the opening grid).
+    ("DM-163-GRID", |s| {
+        super::folder_opening_scene(s);
+        crate::frames::global::grid::set(s, true);
     }),
     // DW-1102: Lisbon trip keeps its own view (a grid), the details panel on Alfama.heic.
     ("DW-1102", |s| {
