@@ -111,6 +111,10 @@ pub trait BackupsEngine: DevicesEngine + Send + Sync + 'static {
     fn nested_words(&self, _key: &str) -> Option<String> {
         None
     }
+    /// "Back this up anyway" for a skipped folder, saved at the click (LD-144). The default holds it in memory only.
+    fn allow_skipped(&self, path: &str) {
+        beebeeb_engine::backup::skips::allow_folder(Path::new(path));
+    }
     /// Add a chosen folder for `session` (`Engine::add_backup_folder_for`). BLOCKS: a worker's. The default
     /// adds nothing.
     fn add_folder_for(
@@ -165,6 +169,16 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
     }
     fn nested_words(&self, key: &str) -> Option<String> {
         self.switch_on_refused(key).map(|refused| refused.words())
+    }
+    fn allow_skipped(&self, path: &str) {
+        let path = Path::new(path);
+        let stored = self
+            .local_state()
+            .ok()
+            .and_then(|h| h.with(|db| beebeeb_engine::backup::skips::allow_and_store(db, path)).ok());
+        if stored.is_none() {
+            beebeeb_engine::backup::skips::allow_folder(path);
+        }
     }
     fn add_folder_for(
         &self,
@@ -694,7 +708,7 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
     }
 
     fn allow_skipped(&mut self, path: &str) {
-        beebeeb_engine::backup::skips::allow_folder(std::path::Path::new(path));
+        self.engine.allow_skipped(path);
     }
 
     fn folders(&self) -> Vec<Folder> {
