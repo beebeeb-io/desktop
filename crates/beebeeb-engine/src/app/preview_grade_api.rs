@@ -21,7 +21,7 @@ use super::photos_api::ThumbRefused;
 use super::settings_api::{kind_of, AccountCallError};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
-use crate::engine_bridge::errors::error_http_status;
+use crate::engine_bridge::error_http_status;
 use crate::photo_previews::{seal, PreviewFormat, PreviewState};
 use crate::preview_store::{PictureFormat, PictureSlot, StoreRefused, StoredPicture};
 
@@ -68,7 +68,7 @@ impl<C: CredentialStores> Engine<C> {
         session: SessionGeneration,
     ) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
         let states = self
-            .account_call_for(session, |api| async move { api.preview_states().await })
+            .account_call_for(session, |api| async move { Ok(api.preview_states().await?) })
             .map_err(|error| match error {
                 AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
                 AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
