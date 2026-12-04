@@ -2,15 +2,13 @@
 //! `target` with a `CACHEDIR.TAG` or a `Cargo.toml` beside it, `node_modules`, `.git`, `.build`, `DerivedData`,
 //! `__pycache__`, `.venv`, `.gradle`, `Pods`, any folder holding a `CACHEDIR.TAG`, and `~/Library/Caches`.
 //!
-//! The pre-scan walks the source without following links and never lists a skipped folder. Its result is added to
-//! the pass's `exclude`, so core's walk reports each as a skip and uploads nothing from it. Copies already
+//! A pass walks the source once ([`walk_for_pass`], core's walk): a folder a rule skips is never listed, core
+//! reports it as excluded, and nothing in it is uploaded. Copies already
 //! uploaded stay: nothing here deletes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 const SKIPPED_NAMES: &[&str] = &[
     "node_modules",
@@ -141,72 +139,56 @@ fn reset_overrides_for_test() {
 #[cfg(test)]
 static OVERRIDES_TEST: Mutex<()> = Mutex::new(());
 
-/// The skip set for one pass: a scan made within [`REUSE`] (same overrides) is reused, else the source is walked once
-/// and kept. The bool says the walk was made now (the caller records the card's numbers). With one walk here and
-/// core's own, a pass walks the tree twice when the window has lapsed and once when it holds.
-pub fn scan_for_pass(
-    key: &str,
+/// The one walk of a pass (dm-145): core's walk of `source`, never entering `left_out` (the pass's own `exclude`: the
+/// sync root), leaving out each folder a rule skips (reported by core as excluded, never listed), and the card's
+/// numbers from the same walk. The walk goes to `beebeeb_backup::run_pass_walked` with the same `source` and
+/// `left_out`, which then does not walk again: a pass walks the tree once, with no reuse window. The numbers count
+/// what the pass would back up: files core lists (no junk, links or online-only files) and their bytes.
+pub fn walk_for_pass(
     source: &Path,
     home: Option<&Path>,
     left_out: &[PathBuf],
-) -> (Option<(SourceScan, Vec<SkippedFolder>)>, bool) {
-    if let Some(known) = recent_scan(key) {
-        return (Some(known), false);
-    }
-    let scan = scan_source(source, home, left_out);
-    let skipped = scan.skipped.clone();
-    (skips_for_pass(key, Some((scan, skipped))), true)
-}
-
-static WALKS: AtomicU64 = AtomicU64::new(0);
-
-/// How many source walks the pre-scan has made (a test counts them: one per pass at most).
-pub fn walks_made() -> u64 {
-    WALKS.load(Ordering::Relaxed)
-}
-
-struct Cached {
-    at: Instant,
-    scan: SourceScan,
-    skipped: Vec<SkippedFolder>,
-    allowed: Vec<PathBuf>,
-}
-
-static LAST: Mutex<BTreeMap<String, Cached>> = Mutex::new(BTreeMap::new());
-/// A scan younger than this is reused by the next pass: a pass then walks the source once (core's walk), not twice.
-const REUSE: Duration = Duration::from_secs(300);
-
-/// The skip set of a pass for the category `key`. `scan` is what the pre-scan returned now (`None`: it failed, e.g.
-/// its blocking task did not join). A failed scan keeps the last known set and never falls back to empty: with none
-/// known, `None` comes back and the pass must not run (it would upload `node_modules`).
-pub fn skips_for_pass(
-    key: &str,
-    scan: Option<(SourceScan, Vec<SkippedFolder>)>,
-) -> Option<(SourceScan, Vec<SkippedFolder>)> {
-    let mut last = LAST.lock().ok()?;
-    match scan {
-        Some((scan, skipped)) => {
-            let allowed = allowed_folders();
-            last.insert(
-                key.to_string(),
-                Cached {
-                    at: Instant::now(),
-                    scan: scan.clone(),
-                    skipped: skipped.clone(),
-                    allowed,
-                },
-            );
-            Some((scan, skipped))
+) -> std::io::Result<(beebeeb_backup::SourceWalk, SourceScan)> {
+    count_walk(source);
+    let allowed = allowed_folders();
+    let caches = home.map(|h| h.join("Library").join("Caches"));
+    let mut out = SourceScan::default();
+    let walk = beebeeb_backup::walk_source_leaving_out(source, left_out, &mut |path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match skip_rule(path, &name, caches.as_deref()) {
+            Some((kind, rule)) if !allowed.iter().any(|a| a == path) => {
+                out.skips.push(path.to_path_buf());
+                out.skipped.push(SkippedFolder {
+                    path: path.to_path_buf(),
+                    kind,
+                    rule,
+                });
+                true
+            }
+            _ => false,
         }
-        None => last.get(key).map(|c| (c.scan.clone(), c.skipped.clone())),
+    })?;
+    for entry in walk.result().entries.iter().filter(|e| !e.is_dir) {
+        out.files += 1;
+        out.bytes += entry.size;
+    }
+    Ok((walk, out))
+}
+
+static WALKS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+fn count_walk(source: &Path) {
+    if let Ok(mut all) = WALKS.lock() {
+        *all.entry(source.to_path_buf()).or_default() += 1;
     }
 }
 
-/// A scan of this category made within [`REUSE`] with the same overrides, if any: the pass reuses it and does not walk.
-pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
-    let last = LAST.lock().ok()?;
-    let c = last.get(key)?;
-    (c.at.elapsed() < REUSE && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
+/// How many walks of `source` the engine has made (a test counts them: one per pass).
+pub fn walks_made(source: &Path) -> u64 {
+    WALKS.lock().ok().and_then(|all| all.get(source).copied()).unwrap_or(0)
 }
 
 /// The folders under `source` a backup skips by default, as absolute paths (`source` itself is never one).
@@ -230,7 +212,7 @@ pub struct SourceScan {
 /// root): not entered, not counted, not a skip by rule. Nothing is followed; an unreadable folder counts what could
 /// be listed.
 pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]) -> SourceScan {
-    WALKS.fetch_add(1, Ordering::Relaxed);
+    count_walk(source);
     let allowed = allowed_folders();
     let mut out = SourceScan::default();
     let Ok(source) = std::path::absolute(source) else {
@@ -384,10 +366,11 @@ mod tests {
         // the skipped folders are counted by core's walk as skips, not listed
         let walk = beebeeb_backup::walk_source(root, &skips).unwrap();
         assert_eq!(walk.skipped.len(), want.len());
-        assert!(walk
-            .entries
-            .iter()
-            .all(|e| !e.key.contains("node_modules") && !e.key.contains("proj/target")));
+        assert!(
+            walk.entries
+                .iter()
+                .all(|e| !e.key.contains("node_modules") && !e.key.contains("proj/target"))
+        );
         assert!(walk.entries.iter().any(|e| e.key == "notes/target/keep.txt"));
     }
 
@@ -414,52 +397,43 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_scan_keeps_the_last_known_skips_and_never_goes_empty() {
+    fn every_pass_is_one_walk_with_no_reuse_window() {
         let t = fixture();
-        let scan = scan_source(t.path(), Some(&t.path().join("home")), &[]);
-        let known = (scan.clone(), scan.skipped.clone());
-        assert!(
-            skips_for_pass("custom:fail-test", None).is_none(),
-            "none known: the pass must not run"
-        );
-        assert_eq!(
-            skips_for_pass("custom:fail-test", Some(known.clone())),
-            Some(known.clone())
-        );
-        let kept = skips_for_pass("custom:fail-test", None).unwrap();
-        assert_eq!(kept.1.len(), 6);
-        assert!(!kept.0.skips.is_empty());
-    }
-
-    #[test]
-    fn a_recent_scan_is_reused_so_a_pass_walks_once() {
-        let t = fixture();
-        let scan = scan_source(t.path(), None, &[]);
-        assert!(recent_scan("custom:reuse-test").is_none());
-        skips_for_pass("custom:reuse-test", Some((scan.clone(), scan.skipped.clone())));
-        let before = walks_made();
-        for _ in 0..3 {
-            assert!(recent_scan("custom:reuse-test").is_some());
+        let home = t.path().join("home");
+        let by_rules = scan_source(t.path(), Some(&home), &[]);
+        let before = walks_made(t.path());
+        for pass in 1..=2 {
+            let (walk, scan) = walk_for_pass(t.path(), Some(&home), &[]).unwrap();
+            assert_eq!(
+                walks_made(t.path()),
+                before + pass,
+                "one walk per pass, the second one too"
+            );
+            assert_eq!(
+                scan.skipped, by_rules.skipped,
+                "the same folders skipped by the same rules"
+            );
+            let excluded: BTreeSet<PathBuf> = walk
+                .result()
+                .skipped
+                .iter()
+                .map(|(key, _)| t.path().join(key))
+                .collect();
+            assert_eq!(
+                excluded,
+                by_rules.skips.iter().cloned().collect::<BTreeSet<_>>(),
+                "core never lists them"
+            );
+            assert!(
+                walk.result()
+                    .skipped
+                    .iter()
+                    .all(|(_, why)| *why == beebeeb_core::backup::SkipReason::Excluded)
+            );
+            // what is left: proj/{Cargo.toml,src/main.rs}, web/{package.json,src/app.ts}, notes/{target/keep.txt,a.txt},
+            // py/m.py, home/Library/Preferences/z; one byte each
+            assert_eq!((scan.files, scan.bytes), (8, 8));
         }
-        assert_eq!(walks_made(), before, "reuse makes no walk");
-    }
-
-    #[test]
-    fn one_pass_is_one_stats_walk_while_the_reuse_window_holds() {
-        let t = fixture();
-        let (key, home) = ("custom:walk-count", t.path().join("home"));
-        let before = walks_made();
-        let (first, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
-        assert!(first.is_some() && fresh);
-        assert_eq!(walks_made(), before + 1, "the pass's own stats walk");
-        let (second, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
-        assert_eq!(second, first);
-        assert!(!fresh);
-        assert_eq!(
-            walks_made(),
-            before + 1,
-            "the next pass inside the window walks nothing more here"
-        );
     }
 
     #[test]

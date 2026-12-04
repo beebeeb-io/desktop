@@ -488,43 +488,43 @@ pub async fn run_passes_with_digests(
             }
         }
         // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
-        let exclude = {
-            let (root, mut all) = (source.path.clone(), exclude.clone());
-            let left_out = all.clone();
-            let key = category.key();
-            // One walk per pass: a scan made in the last minutes is reused; core's walk is the pass's own.
-            super::skips::sync_overrides(bridge.db(), &root); // LD-142: "back this up anyway" survives a restart
-            let scan_key = key.clone();
-            let scanned = tokio::task::spawn_blocking(move || {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                super::skips::scan_for_pass(&scan_key, &root, home.as_deref(), &left_out)
-            })
-            .await
-            .ok();
-            // A failed scan keeps the last known skips; with none known the pass does not run.
-            let known = match scanned {
-                Some((known, fresh)) => {
-                    if let (true, Some((scan, skipped))) = (fresh, &known) {
-                        super::stats::record_and_persist(bridge.db(), &key, scan.into()); // LD-130/133: the card's numbers
-                        super::stats::record_skipped(&key, skipped.clone());
-                    }
-                    known
-                }
-                None => super::skips::skips_for_pass(&key, None),
-            };
-            let Some((scan, _)) = known else {
-                tracing::warn!(category = %key, "backup: the scan failed and no skips are known; no pass");
+        // dm-145: one walk per pass. The engine's walk is core's own: it leaves out what a rule skips, gives the card's
+        // numbers, and is handed to the pass, which does not walk again.
+        let key = category.key();
+        super::skips::sync_overrides(bridge.db(), &source.path); // LD-142: "back this up anyway" survives a restart
+        let (root, left_out) = (source.path.clone(), exclude.clone());
+        let walked = tokio::task::spawn_blocking(move || {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            super::skips::walk_for_pass(&root, home.as_deref(), &left_out)
+        })
+        .await;
+        // A walk that failed or did not join: no pass (it would plan without the skips and upload `node_modules`).
+        let walk = match walked {
+            Ok(Ok((walk, scan))) => {
+                tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
+                super::stats::record_skipped(&key, scan.skipped.clone());
+                super::stats::record_and_persist(bridge.db(), &key, scan.into()); // LD-130/133: the card's numbers
+                walk
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(category = %key, kind = ?error.kind(), "backup: the folder walk failed; no pass");
+                report.passes.push((
+                    category,
+                    Err(format!("cannot read the backed-up folder ({:?})", error.kind())),
+                ));
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(category = %key, "backup: the folder walk stopped before it finished; no pass");
                 report.passes.push((category, Err("folder scan failed".into())));
                 continue;
-            };
-            tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
-            all.extend(scan.skips);
-            all
+            }
         };
-        if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {
+        if let Err(error) = rebuild_records_from_walk(&host, walk.result(), &category, &tree, clock).await {
             tracing::warn!(category = %category.key(), %error, "backup: records not rebuilt; the pass plans without them");
         }
-        let pass = beebeeb_backup::run_pass(&host, &source.path, &exclude, &category, PASS_BUDGET).await;
+        let pass =
+            beebeeb_backup::run_pass_walked(&host, &source.path, &exclude, &category, PASS_BUDGET, Some(walk)).await;
         match &pass {
             Ok(done) => tracing::info!(
                 category = %category.key(),
@@ -572,6 +572,22 @@ pub async fn rebuild_records_if_empty(
     tree: &beebeeb_backup::DeviceTree,
     clock: beebeeb_core::backup::RebuildClock,
 ) -> Result<usize, beebeeb_backup::HostError> {
+    let (root, exclude) = (source.to_path_buf(), exclude.to_vec());
+    let walk = tokio::task::spawn_blocking(move || beebeeb_backup::walk_source(&root, &exclude))
+        .await
+        .map_err(|_| beebeeb_backup::HostError("the rebuild walk stopped before it finished".into()))?
+        .map_err(|e| beebeeb_backup::HostError(format!("cannot read the backed-up folder ({:?})", e.kind())))?;
+    rebuild_records_from_walk(host, &walk, category, tree, clock).await
+}
+
+/// [`rebuild_records_if_empty`] from the pass's own walk (dm-145: a pass walks once).
+pub async fn rebuild_records_from_walk(
+    host: &super::host::DesktopBackupHost,
+    walk: &beebeeb_backup::WalkResult,
+    category: &Category,
+    tree: &beebeeb_backup::DeviceTree,
+    clock: beebeeb_core::backup::RebuildClock,
+) -> Result<usize, beebeeb_backup::HostError> {
     use beebeeb_backup::BackupHost;
     if !host.records(category).await?.is_empty() {
         return Ok(0);
@@ -588,11 +604,6 @@ pub async fn rebuild_records_if_empty(
         super::tree_cache::mark_rebuilt(&folder);
         return Ok(0);
     }
-    let (root, exclude) = (source.to_path_buf(), exclude.to_vec());
-    let walk = tokio::task::spawn_blocking(move || beebeeb_backup::walk_source(&root, &exclude))
-        .await
-        .map_err(|_| beebeeb_backup::HostError("the rebuild walk stopped before it finished".into()))?
-        .map_err(|e| beebeeb_backup::HostError(format!("cannot read the backed-up folder ({:?})", e.kind())))?;
     let records = beebeeb_core::backup::records_from_remote_with_clock(&tree.files, &walk.entries, clock);
     // One transaction for the whole set: a rebuild of tens of thousands of records is one commit, not an fsync each.
     let batch: Vec<(beebeeb_core::backup::RecordRef, beebeeb_core::backup::BackupRecord)> = records
@@ -657,7 +668,10 @@ mod pace_tests {
             now += tick;
         }
         assert_eq!((passes, left), (3, 0));
-        assert!(now.duration_since(t0) < FULL_PASS_EVERY, "no 10-minute wait between the passes");
+        assert!(
+            now.duration_since(t0) < FULL_PASS_EVERY,
+            "no 10-minute wait between the passes"
+        );
         assert!(!s.due(now), "nothing left: the idle pace returns");
     }
 
