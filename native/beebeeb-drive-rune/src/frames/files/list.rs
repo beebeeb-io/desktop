@@ -178,7 +178,7 @@ const SKELETON_ROWS: usize = 24;
 /// in the skeleton's bar colour (DW-0783b, the Storage insights skeleton), until the read lands.
 pub fn skeleton_rows(t: &Theme) -> El {
     let bar = crate::frames::office::states::bone_fill(t);
-    let bone = |key: String, w: f32, h: f32| el().key(key).w(w).h(h).radius(3.0).fill(bar);
+    let bone = |key: String, w: f32, h: f32| el().key(key).w(w).h(h).radius(scale::radius::PILL).fill(bar);
     let mut list = col()
         .key("rows-skeleton")
         .role("list")
