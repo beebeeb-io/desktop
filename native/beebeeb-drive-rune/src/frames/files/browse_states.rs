@@ -182,8 +182,8 @@ pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
     }),
     // dm-163: the opening state of 149 as a grid (the render of the opening grid).
     ("DM-163-GRID", |s| {
-        crate::frames::global::grid::set(s, true);
         super::folder_opening_scene(s);
+        crate::frames::global::grid::set(s, true);
     }),
     // DW-1102: Lisbon trip keeps its own view (a grid), the details panel on Alfama.heic.
     ("DW-1102", |s| {
