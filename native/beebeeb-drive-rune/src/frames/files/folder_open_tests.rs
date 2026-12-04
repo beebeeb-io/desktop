@@ -216,6 +216,7 @@ impl FilesSource for Places {
     fn move_to(&mut self, _: &[DriveItem], _: Option<&str>) -> R { Ok(()) }
     fn free_up_space(&mut self, _: &[DriveItem]) -> R { Ok(()) }
     fn open_in_file_explorer(&mut self, _: Option<&str>) -> R { Ok(()) }
+    fn changes(&mut self) -> Vec<super::source::Change> { Vec::new() }
     fn backups_root(&self) -> Option<String> { Some("f-b".into()) }
     fn protection(&self, _: Option<&str>, _: Option<&DriveItem>) -> Option<super::protected::Protection> {
         self.0.load(Ordering::SeqCst).then_some(super::protected::Protection::BackupsRoot)

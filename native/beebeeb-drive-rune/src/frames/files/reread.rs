@@ -199,6 +199,7 @@ impl ListingCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.folders.len()
     }
