@@ -205,6 +205,9 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
     // a worker: a large account's folder takes long to read, and the window never waits for it (task 050).
     let reads = crate::engine_host::EngineDriveSource::new(engine.clone());
     s.folder_reads.reader = Some(std::sync::Arc::new(move |folder: Option<&str>| load(&reads, folder)));
+    // A worker that sent its answer wakes the window, which takes it at once (no other event is needed).
+    let waking = engine.clone();
+    s.folder_reads.waker = Some(std::sync::Arc::new(move || waking.wake_host()));
     s.actions =
         crate::frames::files::Actions::new(Box::new(crate::engine_host::EngineFilesSource::new(engine.clone())));
     // The banner's two fields S1 feeds from the engine's view (the session ended, offline).

@@ -1,0 +1,211 @@
+//! dm-149: a folder opens on the press (the route, then skeleton rows), the worker wakes the window when its answer
+//! is in, a folder read earlier shows its last rows at once, and Backups rows are drawn once (never plain, then
+//! protected).
+
+use super::reread::{FolderReads, ReadFor};
+use super::source::{Account, Counts, Details, FilesSource, NoEngine, StorageSplit};
+use super::tests::{find, runtime_of, settle};
+use super::*;
+use crate::source::{Crumb, DriveItem, Listing};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type R = Result<(), ActionError>;
+
+fn crumb(id: &str, name: &str) -> Crumb {
+    Crumb {
+        id: Some(id.into()),
+        name: name.into(),
+    }
+}
+
+fn file(id: &str, parent: &str) -> DriveItem {
+    DriveItem {
+        id: id.into(),
+        parent_id: Some(parent.into()),
+        name: format!("{id}.txt"),
+        is_folder: false,
+        size: Some(10),
+        child_count: None,
+        modified_at: crate::ui::file_list::board_stamp("Today, 09:12"),
+        mime: None,
+        has_thumbnail: false,
+        shared_type: None,
+        shared_badges: Vec::new(),
+        pc_status: Some("online_only".into()),
+        is_protected: false,
+    }
+}
+
+/// A read that waits for the test to let it go, then answers `folder` with one file.
+fn blocked_reader() -> (mpsc::Sender<()>, super::reread::FolderReader) {
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let reader: super::reread::FolderReader = Arc::new(move |folder: Option<&str>| {
+        let _ = wait.lock().unwrap().recv();
+        let id = folder.unwrap_or("root").to_string();
+        let here = crumb(&id, "Opened folder");
+        (
+            Listing {
+                folder: here.clone(),
+                path: vec![Crumb { id: None, name: "Files".into() }, here],
+                items: vec![file("a-file", &id)],
+            },
+            None,
+        )
+    });
+    (go, reader)
+}
+
+fn first_folder_row(s: &State) -> usize {
+    s.listing.items.iter().position(|i| i.is_folder && !i.is_protected).expect("a folder row")
+}
+
+#[test]
+fn the_press_shows_the_new_route_and_skeleton_rows_while_the_read_is_out() {
+    let mut state = crate::init();
+    let (_go, reader) = blocked_reader();
+    state.folder_reads.reader = Some(reader);
+    let row = first_folder_row(&state);
+    let (id, name) = (state.listing.items[row].id.clone(), state.listing.items[row].name.clone());
+    let mut rt = runtime_of(state);
+    rt.update(|s, tx| {
+        s.open_row(row, tx);
+    });
+    settle(&mut rt);
+    let s = &rt.state;
+    assert!(s.folder_reads.pending.is_some(), "the read is still out");
+    assert_eq!(s.listing.folder.id.as_deref(), Some(id.as_str()), "the route is the new folder's");
+    assert_eq!(s.listing.folder.name, name, "its title");
+    assert_eq!(s.listing.path.last().map(|c| c.name.clone()), Some(name), "its path");
+    assert!(s.listing.items.is_empty() && s.selected.is_none(), "the old rows and selection are gone");
+    assert!(s.listing.path.len() >= 2 || s.listing.folder.id.is_some());
+    assert!(find(&rt, "skel-0").is_some(), "skeleton rows stand where the rows will");
+    assert!(find(&rt, "row-0").is_none(), "no row of the folder left");
+    assert!(rt.state.can_go_back_or_forward_state(), "Back is available");
+}
+
+#[test]
+fn a_finished_read_wakes_the_window_with_no_other_event() {
+    let woken = Arc::new(AtomicUsize::new(0));
+    let mut reads = FolderReads::default();
+    let (go, reader) = blocked_reader();
+    reads.reader = Some(reader);
+    let w = woken.clone();
+    reads.waker = Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert!(reads.ask(Some("f-1".into()), None, ReadFor::Open));
+    assert_eq!(woken.load(Ordering::SeqCst), 0, "nothing woke while the read blocks");
+    go.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while woken.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(woken.load(Ordering::SeqCst), 1, "the worker woke the window once");
+    assert!(reads.take().is_some(), "and its answer was already in when it did");
+}
+
+#[test]
+fn a_folder_read_before_shows_its_rows_at_once_and_the_read_merges() {
+    let mut state = crate::init();
+    let (go, reader) = blocked_reader();
+    state.folder_reads.reader = Some(reader);
+    let id = "f-seen".to_string();
+    let here = crumb(&id, "Seen");
+    state.folder_reads.cache.put(
+        None,
+        Listing {
+            folder: here.clone(),
+            path: vec![Crumb { id: None, name: "Files".into() }, here],
+            items: vec![file("old-file", &id)],
+        },
+    );
+    state.open_folder(Some(id));
+    assert_eq!(state.listing.items[0].id, "old-file", "its last rows show at once");
+    assert!(!state.skeleton(), "no skeleton for a folder with rows");
+    go.send(()).unwrap();
+    let taken = loop {
+        if let Some(t) = state.folder_reads.take() {
+            break t;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    state.take_opened(taken.1, taken.2);
+    let ids: Vec<&str> = state.listing.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["a-file"], "the read's rows now stand (old-file left)");
+    assert!(state.folder_reads.opening.is_none());
+}
+
+#[test]
+fn the_cache_keeps_32_folders_and_drops_with_the_session() {
+    let mut reads = FolderReads::default();
+    for n in 0..40 {
+        let c = crumb(&format!("f-{n}"), "x");
+        reads.cache.put(None, Listing { folder: c.clone(), path: vec![c], items: Vec::new() });
+    }
+    assert_eq!(reads.cache.len(), 32);
+    assert!(reads.cache.get(None, Some("f-0")).is_none() && reads.cache.get(None, Some("f-39")).is_some());
+    assert!(reads.cache.get(Some("other"), Some("f-39")).is_none(), "another account sees none");
+    reads.drop_pending();
+    assert_eq!(reads.cache.len(), 0);
+}
+
+/// A source of the Backups tree whose places arrive when the test says so.
+struct Places(Arc<AtomicBool>);
+
+#[rustfmt::skip]
+impl FilesSource for Places {
+    fn counts(&self) -> Option<Counts> { None }
+    fn account(&self) -> Option<Account> { None }
+    fn storage_split(&self) -> Option<StorageSplit> { None }
+    fn sync_state(&self) -> Option<String> { None }
+    fn details(&self, item: &DriveItem, folder: &str) -> Details { NoEngine.details(item, folder) }
+    fn changed_label(&self, _: &DriveItem) -> Option<String> { None }
+    fn can_add(&self, _: Option<&str>) -> bool { true }
+    fn sort_of(&self, _: Option<&str>) -> Option<super::Sort> { None }
+    fn set_sort(&mut self, _: Option<&str>, _: super::Sort) {}
+    fn trash(&mut self, _: &[DriveItem]) -> R { Ok(()) }
+    fn restore(&mut self, _: &[DriveItem]) -> R { Ok(()) }
+    fn duplicate(&mut self, _: &[DriveItem], _: &[&str]) -> R { Ok(()) }
+    fn keep_offline(&mut self, _: &[DriveItem], _: bool) -> R { Ok(()) }
+    fn copy_link(&mut self, _: &[DriveItem]) -> R { Ok(()) }
+    fn open(&mut self, _: &[DriveItem]) -> R { Ok(()) }
+    fn show_in_file_explorer(&mut self, _: &[DriveItem]) -> R { Ok(()) }
+    fn upload(&mut self, _: Option<&str>, _: &[PathBuf]) -> R { Ok(()) }
+    fn new_folder(&mut self, _: Option<&str>, _: &str) -> R { Ok(()) }
+    fn rename(&mut self, _: &DriveItem, _: &str) -> R { Ok(()) }
+    fn move_to(&mut self, _: &[DriveItem], _: Option<&str>) -> R { Ok(()) }
+    fn free_up_space(&mut self, _: &[DriveItem]) -> R { Ok(()) }
+    fn open_in_file_explorer(&mut self, _: Option<&str>) -> R { Ok(()) }
+    fn backups_root(&self) -> Option<String> { Some("f-b".into()) }
+    fn protection(&self, _: Option<&str>, _: Option<&DriveItem>) -> Option<super::protected::Protection> {
+        self.0.load(Ordering::SeqCst).then_some(super::protected::Protection::BackupsRoot)
+    }
+}
+
+#[test]
+fn backups_rows_wait_as_skeleton_until_the_places_arrive_never_plain_first() {
+    let arrived = Arc::new(AtomicBool::new(false));
+    let mut state = crate::init();
+    state.actions.source = Box::new(Places(arrived.clone()));
+    let root = crumb("f-b", "Backups");
+    state.listing = Listing {
+        folder: root.clone(),
+        path: vec![Crumb { id: None, name: "Files".into() }, root],
+        items: vec![file("dev-1", "f-b")],
+    };
+    state.show_detail_pane = false;
+    state.tell_folder_shown();
+    let mut rt = runtime_of(state);
+    settle(&mut rt);
+    assert!(find(&rt, "skel-0").is_some(), "skeleton while the places are out");
+    assert!(find(&rt, "row-0").is_none(), "no plain row is drawn first");
+    arrived.store(true, Ordering::SeqCst);
+    rt.update(|_, _| {});
+    settle(&mut rt);
+    assert!(find(&rt, "skel-0").is_none());
+    assert!(find(&rt, "row-0").is_some(), "the rows are drawn once, with their facts");
+}

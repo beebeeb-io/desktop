@@ -131,6 +131,7 @@ impl State {
         };
         self.listing = Listing { folder, path, items };
         self.list_error = None;
+        self.remember_listing();
         let row_of = |s: &State, id: &str| s.listing.items.iter().position(|item| item.id == id);
         self.selected = focus.and_then(|id| row_of(self, id.as_str()));
         self.actions.anchor = anchor.and_then(|id| row_of(self, id.as_str()));
@@ -167,6 +168,52 @@ pub struct PendingRead {
     answer: std::sync::mpsc::Receiver<(Listing, Option<SourceError>)>,
 }
 
+/// The folders read earlier in this session, last 32 (their last rows show at once when one opens again).
+pub const CACHE_FOLDERS: usize = 32;
+
+/// A per-session cache of folder listings, kept for one account; the oldest goes first.
+#[derive(Default)]
+pub struct ListingCache {
+    account: Option<String>,
+    /// Oldest first.
+    folders: Vec<Listing>,
+}
+
+impl ListingCache {
+    pub(crate) fn get(&self, account: Option<&str>, folder: Option<&str>) -> Option<Listing> {
+        if self.account.as_deref() != account {
+            return None;
+        }
+        self.folders.iter().find(|l| l.folder.id.as_deref() == folder).cloned()
+    }
+
+    pub(crate) fn put(&mut self, account: Option<&str>, listing: Listing) {
+        if self.account.as_deref() != account {
+            self.folders.clear();
+            self.account = account.map(str::to_owned);
+        }
+        self.folders.retain(|l| l.folder.id != listing.folder.id);
+        self.folders.push(listing);
+        if self.folders.len() > CACHE_FOLDERS {
+            self.folders.remove(0);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.folders.len()
+    }
+}
+
+/// An open that is out: the route shows from the press. `cached`: the folder's last rows are shown already, and the
+/// read merges into them; otherwise the list is skeleton rows until the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub cached: bool,
+}
+
+/// Wakes the window (the engine's `wake_host`): called by a worker after it sent its answer.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// The Files window's folder reads on a worker (task 050): while one is out the rows shown stay (no flash); ONE read
 /// is out at a time, and a newer open replaces the one before (its answer is dropped). `reader: None` (a scene, a
 /// test, a `--db` window): every read is made at once on the caller's thread, as before.
@@ -174,6 +221,12 @@ pub struct PendingRead {
 pub struct FolderReads {
     pub(crate) reader: Option<FolderReader>,
     pub(crate) pending: Option<PendingRead>,
+    /// Called by the worker once it sent its answer, so the window takes it without another event.
+    pub(crate) waker: Option<Waker>,
+    /// The open that is out, if any (`State::show_folder`).
+    pub(crate) opening: Option<Opening>,
+    /// The folders read in this session; dropped with the session (`drop_pending`).
+    pub(crate) cache: ListingCache,
 }
 
 impl FolderReads {
@@ -184,8 +237,18 @@ impl FolderReads {
         };
         let (send, answer) = std::sync::mpsc::channel();
         let (asked, worker, on_worker) = (folder.clone(), send.clone(), reader.clone());
+        let waker = self.waker.clone();
         let spawned = std::thread::Builder::new().name("files-read".into()).spawn(move || {
-            let _ = worker.send(on_worker(asked.as_deref()));
+            let started = std::time::Instant::now();
+            let answer = on_worker(asked.as_deref());
+            // Milliseconds only: never a name or an id.
+            if kind == ReadFor::Open {
+                eprintln!("beebeeb files: folder open read took {} ms", started.elapsed().as_millis());
+            }
+            let _ = worker.send(answer);
+            if let Some(wake) = waker {
+                wake();
+            }
         });
         if spawned.is_err() {
             // No thread: the read is made here, as without a reader (never a folder that is never read).
@@ -216,6 +279,13 @@ impl FolderReads {
     /// Forgets the read out: its answer, when it comes, is dropped.
     pub(crate) fn drop_pending(&mut self) {
         self.pending = None;
+        self.opening = None;
+        self.cache = ListingCache::default();
+    }
+
+    /// Skeleton rows are drawn: an open is out and nothing of the folder is shown yet.
+    pub(crate) fn skeleton(&self) -> bool {
+        self.opening.is_some_and(|o| !o.cached) && self.pending.as_ref().is_some_and(|p| p.kind == ReadFor::Open)
     }
 
     pub(crate) fn opening(&self) -> bool {

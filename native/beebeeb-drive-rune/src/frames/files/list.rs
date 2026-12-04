@@ -27,6 +27,9 @@ const COL_GAP: f32 = 12.0;
 
 /// The rows, virtualised. Keys as `ui::file_list`: `rows`, `file-list`, `row-<i>` and its parts.
 pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
+    if s.skeleton() {
+        return skeleton_rows(t);
+    }
     let count = s.listing.items.len();
     let t = *t;
     // The columns this list has room for, by its own width (`ui::file_list::Fit`).
@@ -166,6 +169,44 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                     },
                 ),
         )
+}
+
+/// How many skeleton rows stand in the list while a folder is read (more than a window shows).
+const SKELETON_ROWS: usize = 24;
+
+/// The rows of a folder that is being read: the row's height (`ROW_H`), a tile and a name bar, the date and size bars,
+/// in the skeleton's bar colour (DW-0783b, the Storage insights skeleton), until the read lands.
+pub fn skeleton_rows(t: &Theme) -> El {
+    let bar = crate::frames::office::states::bone_fill(t);
+    let bone = |key: String, w: f32, h: f32| el().key(key).w(w).h(h).radius(3.0).fill(bar);
+    let mut list = col()
+        .key("rows-skeleton")
+        .role("list")
+        .label("Opening the folder")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .py(scale::space::S4)
+        .px(scale::space::S6);
+    for i in 0..SKELETON_ROWS {
+        // Names of different lengths, as a folder has.
+        let name_w = [180.0_f32, 140.0, 220.0, 120.0, 200.0][i % 5];
+        list = list.child(
+            rune::row()
+                .key(format!("skel-{i}"))
+                .w_full()
+                .h(ROW_H)
+                .px(scale::space::S8)
+                .gap(scale::space::S12)
+                .items_center()
+                .child(bone(format!("skel-{i}-tile"), 20.0, 20.0))
+                .child(bone(format!("skel-{i}-name"), name_w, 10.0))
+                .child(el().key(format!("skel-{i}-fill")).grow(1.0))
+                .child(bone(format!("skel-{i}-date"), COL_DATE_W * 0.7, 10.0))
+                .child(bone(format!("skel-{i}-size"), COL_SIZE_W * 0.6, 10.0)),
+        );
+    }
+    list
 }
 
 /// What a screen reader says of a row: "Contract draft.pdf, changed 28 Oct 2026, 1.2 MB, shared

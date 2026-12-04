@@ -64,6 +64,8 @@ mod actions_tests;
 #[cfg(test)]
 mod browse_states_tests;
 #[cfg(test)]
+mod folder_open_tests;
+#[cfg(test)]
 mod long_list_tests;
 #[cfg(test)]
 mod open_in_app_tests;
@@ -599,6 +601,7 @@ impl State {
     pub fn can_add(&self) -> bool {
         // A protected folder takes nothing new, whatever the source would accept (`protected.rs`).
         self.list_error.is_none()
+            && !self.skeleton()
             && !self.in_protected_folder()
             && self.actions.source.can_add(self.listing.folder.id.as_deref())
     }
@@ -711,29 +714,89 @@ impl State {
         self.show_folder(id);
     }
 
-    /// Shows the folder with this id: read on the worker when the running app wired one (the rows shown stay until
-    /// the answer, [`State::take_opened`]), at once otherwise.
+    /// Shows the folder with this id: read on the worker when the running app wired one, at once otherwise. With a
+    /// worker the route changes on the press (title, path, selection): the folder's last rows from this session's
+    /// cache show at once and the read merges into them; without them the list is skeleton rows until the answer
+    /// ([`State::take_opened`]).
     fn show_folder(&mut self, id: Option<String>) {
         let account = self.shell.app.account().map(str::to_owned);
-        if self.folder_reads.ask(id.clone(), account, reread::ReadFor::Open) {
+        if self.folder_reads.ask(id.clone(), account.clone(), reread::ReadFor::Open) {
             // A reveal asked before this open is the folder left's.
             self.actions.reveal = None;
+            let cached = self.folder_reads.cache.get(account.as_deref(), id.as_deref());
+            self.folder_reads.opening = Some(reread::Opening { cached: cached.is_some() });
+            self.listing = cached.unwrap_or_else(|| self.route_of(&id));
+            self.list_error = None;
+            self.entered();
+            // The places of a Backups folder are read beside the folder (never plain rows, then protected).
+            self.tell_folder_shown();
             return;
         }
         (self.listing, self.list_error) = crate::load(self.source.as_ref(), id.as_deref());
         self.entered();
     }
 
-    /// The answer of a folder opened on the worker: it replaces the rows, as an open made at once does. An item to
-    /// reveal that was asked for while it was out is selected in it. Returns the scroll that puts it in view.
+    /// The route of a folder not read yet: its title and path, with no rows.
+    fn route_of(&self, id: &Option<String>) -> crate::source::Listing {
+        use crate::source::{Crumb, Listing};
+        let here = &self.listing;
+        let (folder, path) = if let Some(at) = here.path.iter().position(|c| &c.id == id) {
+            (here.path[at].clone(), here.path[..=at].to_vec())
+        } else if id.is_none() {
+            let root = here.path.first().cloned().unwrap_or(Crumb {
+                id: None,
+                name: "Files".into(),
+            });
+            (root.clone(), vec![root])
+        } else {
+            let name = here
+                .items
+                .iter()
+                .find(|i| Some(&i.id) == id.as_ref())
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| "\u{2026}".into());
+            let crumb = Crumb { id: id.clone(), name };
+            let mut path = here.path.clone();
+            path.push(crumb.clone());
+            (crumb, path)
+        };
+        Listing {
+            folder,
+            path,
+            items: Vec::new(),
+        }
+    }
+
+    /// Rows that wait: skeleton rows are drawn instead of them (an open that is out, or a Backups folder whose places
+    /// have not arrived).
+    pub(crate) fn skeleton(&self) -> bool {
+        self.folder_reads.skeleton() || self.places_wait()
+    }
+
+    /// Keeps the folder shown for the next open of it (the last 32 of this session).
+    pub(crate) fn remember_listing(&mut self) {
+        if self.list_error.is_none() {
+            let account = self.shell.app.account().map(str::to_owned);
+            self.folder_reads.cache.put(account.as_deref(), self.listing.clone());
+        }
+    }
+
+    /// The answer of a folder opened on the worker: it replaces the rows, as an open made at once does (or merges
+    /// into the cached rows shown from the press). An item to reveal that was asked for while it was out is selected
+    /// in it. Returns the scroll that puts it in view.
     pub(crate) fn take_opened(
         &mut self,
         listing: crate::source::Listing,
         error: Option<crate::source::SourceError>,
     ) -> Option<f32> {
+        let opening = self.folder_reads.opening.take();
+        if opening.is_some_and(|o| o.cached) && listing.folder.id == self.listing.folder.id {
+            return self.take_reread(listing, error);
+        }
         let reveal = self.actions.reveal.take();
         (self.listing, self.list_error) = (listing, error);
         self.entered();
+        self.remember_listing();
         self.actions.reveal = reveal;
         self.apply_reveal()
     }
@@ -862,7 +925,6 @@ impl State {
 
     /// A double-click: this row alone, opened.
     pub fn open_row(&mut self, row: usize, tx: &mut Tx) -> bool {
-        eprintln!("OPEN_ROW {row}");
         if row >= self.listing.items.len() {
             return false;
         }
