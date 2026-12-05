@@ -34,6 +34,12 @@ use crate::photo_previews::{
 #[path = "photo_previews_api_tests.rs"]
 mod tests;
 
+// dm-160: the remake's tests sit in the photo_previews folder (the engine's fields are private to this module's tree,
+// so they are mounted here).
+#[cfg(test)]
+#[path = "../photo_previews/remake_tests.rs"]
+mod remake_tests;
+
 /// The largest original that is read into memory to make a preview of.
 pub const MAX_ORIGINAL: u64 = 256 * 1024 * 1024;
 /// How many of the newest photos are tried for the sample before the bundled one is said.
@@ -927,6 +933,84 @@ impl<C: CredentialStores> Engine<C> {
                 Err(PreviewPutError::TooLarge | PreviewPutError::Status(_)) => return Made::No,
             }
         }
+    }
+
+    /// dm-160: a JPEG preview of `file_id` at `px` made from already decoded pixels (`upright`, the original at
+    /// `version`): encoded, sealed with [`seal::seal_preview`], sent as the preview runner sends (a 429 is waited out
+    /// by its rule), then kept in the preview store as the Preview slot. Refused (`Failed`, nothing sent) for an id
+    /// that is not the owner's, and for a file whose row is no longer at `version` (checked before the encode and
+    /// again right before every send). A HEIC setting is no business of this call: the JPEG at `px` is what it makes.
+    /// WORKER call: the network.
+    pub fn remake_preview_for(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        version: i64,
+        upright: &encode::Upright,
+        px: u32,
+    ) -> Result<crate::preview_store::StoredPicture, PreviewsRefused> {
+        use crate::preview_store::{PictureFormat, PictureSlot, StoredPicture};
+        use beebeeb_core::item_id::{ItemClass, item_class};
+        if !matches!(item_class(file_id), Ok(ItemClass::Owner)) || px == 0 {
+            return Err(PreviewsRefused::Failed);
+        }
+        self.previews_handed_over(session)?;
+        let at_version = || match self.local_state() {
+            Ok(state) if state.session() == session => state
+                .with(|db| db.get_file_contract_state(file_id).ok().flatten().map(|c| c.current_version))
+                .ok()
+                .flatten()
+                .is_some_and(|current| current == version),
+            _ => false,
+        };
+        if !at_version() {
+            return Err(PreviewsRefused::Failed);
+        }
+        let Ok(Some((token, key))) = self.person_session(|current, generation| {
+            (generation == session).then(|| (current.token.clone(), Zeroizing::new(current.master_key)))
+        }) else {
+            return Err(PreviewsRefused::NotSignedIn);
+        };
+        let api = ApiClient::new(self.config.api_base.clone(), token, [0; 32]);
+        let (jpeg, _) = encode::preview_jpeg(upright, px).map_err(|_| PreviewsRefused::Failed)?;
+        let sealed = seal::seal_preview(&key, file_id, &jpeg).map_err(|_| PreviewsRefused::Failed)?;
+        let (mut retries, mut waited) = (0, 0);
+        let never = AtomicBool::new(false);
+        loop {
+            if !self.session_is_still(session, &key) {
+                return Err(PreviewsRefused::NotSignedIn);
+            }
+            if !at_version() {
+                return Err(PreviewsRefused::Failed);
+            }
+            match self.runtime.block_on(api.upload_preview(file_id, px, &sealed)) {
+                Ok(()) => break,
+                Err(PreviewPutError::RateLimited { retry_after }) => {
+                    let Some(wait) = preview_retry_wait(retries, waited, retry_after) else {
+                        return Err(PreviewsRefused::Failed);
+                    };
+                    if !self.wait_while_running(session, &never, std::time::Duration::from_secs(wait)) {
+                        return Err(PreviewsRefused::NotSignedIn);
+                    }
+                    retries += 1;
+                    waited += wait;
+                }
+                Err(PreviewPutError::Offline) => return Err(PreviewsRefused::Offline),
+                Err(PreviewPutError::Status(401)) => return Err(PreviewsRefused::SessionEnded),
+                Err(_) => return Err(PreviewsRefused::Failed),
+            }
+        }
+        let picture = |bytes: Zeroizing<Vec<u8>>| StoredPicture {
+            version,
+            slot: PictureSlot::Preview,
+            format: PictureFormat::Jpeg,
+            px,
+            server_bytes: Some(sealed.len() as u64),
+            bytes,
+        };
+        self.keep_picture_for(session, file_id, picture(jpeg.clone()))
+            .map_err(|_| PreviewsRefused::Failed)?;
+        Ok(picture(jpeg))
     }
 
     /// The sample a window compares, for `session`: `picked` (a file the person chose on this PC), else the newest of

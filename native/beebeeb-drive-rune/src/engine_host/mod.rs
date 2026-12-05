@@ -101,6 +101,8 @@ mod launch_tests;
 pub(crate) mod open_with_apps;
 pub mod passkeys;
 pub mod photos;
+#[allow(dead_code)]
+mod preview_upgrade;
 pub mod search;
 pub mod settings;
 pub mod shared;
