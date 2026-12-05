@@ -59,21 +59,22 @@
 //! `<mach/mach_vm.h>` and `Security.framework`, the last one loaded at run time so a helper never links it.
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::{
-    Check, Facts, MUST_BE_ALLOWED, MUST_BE_DENIED, PROFILE_VERSION, REAP_BOUND, STATE_CONFINED, STATE_REFUSED, Status,
-    UNKNOWN_EXIT_CODE, denied, errno, lock, owned, pipe, read_facts, sys,
+    denied, errno, lock, owned, pipe, read_facts, sys, Check, Facts, Status, MUST_BE_ALLOWED, MUST_BE_DENIED,
+    PROFILE_VERSION, REAP_BOUND, STATE_CONFINED, STATE_REFUSED, UNKNOWN_EXIT_CODE,
 };
-use crate::{ExitStatus, KILLED_EXIT_CODE, Limits, Mode, Pipes, SandboxError};
+use crate::{ExitStatus, Limits, Mode, Pipes, SandboxError, KILLED_EXIT_CODE};
 
 /// The handshake's state of a service whose confinement is the App Sandbox the system gave it.
 pub(super) const STATE_APP_SANDBOX: u32 = 3;
@@ -680,19 +681,107 @@ fn signature(pid: c_int) -> Option<Signature> {
     }
 }
 
-/// The one service process of the app: taken by the helper that runs, free again when that helper is gone.
+/// How long an Office open waits for a spare service process that is still being started (dm-153): it would start
+/// the same process itself, so joining the start is never slower. Covers launchd's 10 s respawn delay and the
+/// handshake bound.
+pub(super) const SPARE_JOIN: Duration = Duration::from_secs(40);
+
+/// How long the spare's start waits for the slot before it gives up (an open or a picture took it first).
+const SPARE_SLOT_WAIT: Duration = Duration::from_secs(2);
+
+/// What waits ahead of the next open (dm-153): nothing, a spare being started, or a started and judged spare.
+enum SpareState {
+    Idle,
+    Starting,
+    Ready(Spared),
+}
+
+impl fmt::Debug for SpareState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SpareState::Idle => "Idle",
+            SpareState::Starting => "Starting",
+            SpareState::Ready(_) => "Ready",
+        })
+    }
+}
+
+/// A service process started and judged ahead of the next open, holding the slot and its two pipes.
+struct Spared {
+    child: ServiceChild,
+    pipes: Pipes,
+    memory_bytes: u64,
+    since: Instant,
+}
+
+/// How a service process is started again after a document's one ended: what the spare is made with.
+#[derive(Clone)]
+pub(super) struct Respawn {
+    pub(super) make: Arc<dyn Fn() -> Result<Box<dyn Link>, SandboxError> + Send + Sync>,
+    pub(super) limits: Limits,
+    pub(super) bounds: Bounds,
+}
+
+impl fmt::Debug for Respawn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Respawn")
+    }
+}
+
+/// What [`Slot::acquire`] hands out.
+pub(super) enum Got {
+    /// A process started and judged ahead of the open: no start to wait for.
+    Spare {
+        child: ServiceChild,
+        pipes: Pipes,
+        age: Duration,
+    },
+    /// The slot is free and the caller starts the process.
+    Slot(SlotGuard),
+}
+
+/// The one service process of the app: taken by the helper that runs, free again when that helper is gone. An Office
+/// open comes before a picture (dm-153): it stops a picture decode that holds the slot, and a picture waits while an
+/// open does.
 #[derive(Debug)]
 pub(super) struct Slot {
     taken: Mutex<bool>,
     freed: Condvar,
     /// The link of the document before, when its process was not seen to end within its close's wait: the next start
     /// waits for it first ([`Slot::wait_for_previous`]).
-    lingering: Mutex<Option<Box<dyn Link>>>,
+    lingering: Mutex<Option<Arc<dyn Link>>>,
+    /// The link of the picture decode that holds the slot, if one does: what an open stops.
+    holder: Mutex<Option<Weak<dyn Link>>>,
+    /// Office opens that wait for the slot or a spare.
+    office_waiting: AtomicUsize,
+    /// How many picture decodes an open has stopped.
+    preemptions: AtomicU64,
+    spare: Mutex<SpareState>,
+    spare_changed: Condvar,
+    /// False from a lock or sign-out until the next Office open: no spare is started then.
+    spares_allowed: AtomicBool,
 }
 
-/// Proof that the service is this helper's; dropping it lets the next start in.
+/// Proof that the service is this helper's; dropping it lets the next start in. `.1`: a picture decode holds it.
 #[derive(Debug)]
-pub(super) struct SlotGuard(&'static Slot);
+pub(super) struct SlotGuard(&'static Slot, bool);
+
+/// An Office open that waits: pictures stand back while one does.
+struct Wanting(&'static Slot);
+
+impl Wanting {
+    fn new(slot: &'static Slot) -> Self {
+        slot.office_waiting.fetch_add(1, Ordering::SeqCst);
+        Wanting(slot)
+    }
+}
+
+impl Drop for Wanting {
+    fn drop(&mut self) {
+        self.0.office_waiting.fetch_sub(1, Ordering::SeqCst);
+        self.0.freed.notify_all();
+    }
+}
 
 impl Slot {
     pub(super) const fn new() -> Self {
@@ -700,14 +789,25 @@ impl Slot {
             taken: Mutex::new(false),
             freed: Condvar::new(),
             lingering: Mutex::new(None),
+            holder: Mutex::new(None),
+            office_waiting: AtomicUsize::new(0),
+            preemptions: AtomicU64::new(0),
+            spare: Mutex::new(SpareState::Idle),
+            spare_changed: Condvar::new(),
+            spares_allowed: AtomicBool::new(false),
         }
     }
 
     /// Waits at most `bound` for the service to be free, and takes it.
     pub(super) fn take(&'static self, bound: Duration) -> Option<SlotGuard> {
+        self.take_as(false, bound)
+    }
+
+    /// [`Slot::take`] for a picture decode (`picture`: it also waits while an Office open does) or not.
+    pub(super) fn take_as(&'static self, picture: bool, bound: Duration) -> Option<SlotGuard> {
         let deadline = Instant::now() + bound;
         let mut taken = lock(&self.taken);
-        while *taken {
+        while *taken || (picture && self.office_waiting.load(Ordering::SeqCst) > 0) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
@@ -719,7 +819,153 @@ impl Slot {
                 .0;
         }
         *taken = true;
-        Some(SlotGuard(self))
+        Some(SlotGuard(self, picture))
+    }
+
+    /// Stops the picture decode that holds the slot, if one does (dm-153): its link is killed, its host sees the end
+    /// and gives the slot back.
+    fn preempt_picture(&self) {
+        let link = lock(&self.holder).as_ref().and_then(Weak::upgrade);
+        if let Some(link) = link {
+            link.kill();
+            self.preemptions.fetch_add(1, Ordering::SeqCst);
+            note("office open: stopped a picture decode that held the service");
+        }
+    }
+
+    /// The slot for an open or a picture: a started spare when one is ready (or being started: the open joins that
+    /// start), else the free slot, after stopping a picture decode that holds it (opens only).
+    pub(super) fn acquire(
+        &'static self,
+        picture: bool,
+        memory_bytes: u64,
+        bound: Duration,
+        join: Duration,
+    ) -> Option<Got> {
+        let _wanting = (!picture).then(|| Wanting::new(self));
+        if !picture {
+            self.spares_allowed.store(true, Ordering::SeqCst);
+            self.preempt_picture();
+        }
+        let deadline = Instant::now() + join;
+        let spared = {
+            let mut state = lock(&self.spare);
+            loop {
+                if matches!(*state, SpareState::Starting) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break None;
+                    }
+                    state = self
+                        .spare_changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                    continue;
+                }
+                break match std::mem::replace(&mut *state, SpareState::Idle) {
+                    SpareState::Ready(spared) => Some(spared),
+                    _ => None,
+                };
+            }
+        };
+        if let Some(Spared {
+            mut child,
+            pipes,
+            memory_bytes: made_with,
+            since,
+        }) = spared
+        {
+            if made_with == memory_bytes {
+                if picture {
+                    // An open can stop it from now on.
+                    child._slot.1 = true;
+                    *lock(&self.holder) = Some(Arc::downgrade(&child.link));
+                }
+                return Some(Got::Spare {
+                    child,
+                    pipes,
+                    age: since.elapsed(),
+                });
+            }
+            child.respawn = None;
+            drop(child);
+        }
+        self.take_as(picture, bound).map(Got::Slot)
+    }
+
+    /// Starts a spare service process after a document's one ended: taken, checked and held ready for the next open.
+    fn start_spare(&'static self, respawn: Respawn) {
+        if !self.spares_allowed.load(Ordering::SeqCst) || self.office_waiting.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        {
+            let mut state = lock(&self.spare);
+            if !matches!(*state, SpareState::Idle) {
+                return;
+            }
+            *state = SpareState::Starting;
+        }
+        let worker = respawn.clone();
+        let spawned = std::thread::Builder::new()
+            .name("office-spare-start".into())
+            .spawn(move || {
+                let made = (|| {
+                    let guard = self.take_as(false, SPARE_SLOT_WAIT)?;
+                    self.wait_for_previous(PREVIOUS_EXIT_BOUND);
+                    let link = (worker.make)().ok()?;
+                    start_service(link, guard, worker.limits, worker.bounds).ok()
+                })();
+                let mut leftover = None;
+                {
+                    let mut state = lock(&self.spare);
+                    match made {
+                        Some((mut child, pipes)) if self.spares_allowed.load(Ordering::SeqCst) => {
+                            child.respawn = Some(worker.clone());
+                            *state = SpareState::Ready(Spared {
+                                child,
+                                pipes,
+                                memory_bytes: worker.limits.memory_bytes,
+                                since: Instant::now(),
+                            });
+                        }
+                        Some((mut child, _)) => {
+                            child.respawn = None;
+                            leftover = Some(child);
+                            *state = SpareState::Idle;
+                        }
+                        None => *state = SpareState::Idle,
+                    }
+                    self.spare_changed.notify_all();
+                }
+                // Outside the lock: ending it frees the slot.
+                drop(leftover);
+            });
+        if spawned.is_err() {
+            *lock(&self.spare) = SpareState::Idle;
+            self.spare_changed.notify_all();
+        }
+    }
+
+    /// A lock, a sign-out: no spare is kept or started until the next Office open. One that is being started is
+    /// ended when it is done.
+    pub(super) fn drop_spare(&self) {
+        self.spares_allowed.store(false, Ordering::SeqCst);
+        let spared = {
+            let mut state = lock(&self.spare);
+            if matches!(*state, SpareState::Ready(_)) {
+                match std::mem::replace(&mut *state, SpareState::Idle) {
+                    SpareState::Ready(spared) => Some(spared),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(mut spared) = spared {
+            spared.child.respawn = None;
+            drop(spared);
+        }
     }
 
     /// Before a new connection: waits at most `bound` for the process of the document before to be gone, when its
@@ -747,8 +993,11 @@ impl Slot {
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
+        if self.1 {
+            *lock(&self.0.holder) = None;
+        }
         *lock(&self.0.taken) = false;
-        self.0.freed.notify_one();
+        self.0.freed.notify_all();
     }
 }
 
@@ -757,8 +1006,12 @@ static SLOT: Slot = Slot::new();
 /// A helper that runs as the app's XPC service. Dropping it ends the service's process.
 #[derive(Debug)]
 pub(crate) struct ServiceChild {
-    link: Box<dyn Link>,
+    link: Arc<dyn Link>,
     pid: c_int,
+    /// The start's phases (dm-153), for the open's log line.
+    phases: Phases,
+    /// Set for the app's own service: what the spare after this document is made with.
+    respawn: Option<Respawn>,
     /// How long dropping it waits for its process to be gone before the next start waits for that instead.
     reap: Duration,
     ended: Mutex<Option<ExitStatus>>,
@@ -830,9 +1083,42 @@ impl Drop for ServiceChild {
         // not seen to end in time is handed to the slot (before the guard below frees it), and the next start waits
         // for it before it connects.
         if matches!(self.wait(self.reap), Ok(None)) {
-            let link = std::mem::replace(&mut self.link, Box::new(Ended));
+            let link = std::mem::replace(&mut self.link, Arc::new(Ended));
             *lock(&self._slot.0.lingering) = Some(link);
         }
+        // A spare is started ahead of the next open (dm-153); the slot is still this one's, the spare's start takes it
+        // once this is dropped.
+        if let Some(respawn) = self.respawn.take() {
+            self._slot.0.start_spare(respawn);
+        }
+    }
+}
+
+/// How long the two phases of a service start took (dm-153).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Phases {
+    pub(super) start: Duration,
+    pub(super) judged: Duration,
+}
+
+/// The log line of one Office open's phases in ms (dm-153): the wait for the slot (and for a document's process before
+/// it), the service's start, the check of it. Numbers only; `spare` is the age of the spare the open found ready.
+/// The host adds its own (Open answered, first page).
+pub(super) fn open_phases_line(
+    slot_wait: Duration,
+    start: Duration,
+    judged: Duration,
+    spare: Option<Duration>,
+) -> String {
+    let base = format!(
+        "office open phases: slot_wait_ms={} service_start_ms={} judged_ms={}",
+        slot_wait.as_millis(),
+        start.as_millis(),
+        judged.as_millis()
+    );
+    match spare {
+        Some(age) => format!("{base} spare=true spare_age_ms={}", age.as_millis()),
+        None => format!("{base} spare=false"),
     }
 }
 
@@ -887,9 +1173,18 @@ pub(super) fn start_service(
             bounds.handshake.as_secs()
         ),
     });
+    let link: Arc<dyn Link> = Arc::from(link);
+    if slot.1 {
+        *lock(&slot.0.holder) = Some(Arc::downgrade(&link));
+    }
     let child = ServiceChild {
         link,
         pid: answer.map_or(0, |(_, pid)| pid),
+        phases: Phases {
+            start: waited,
+            judged: Duration::ZERO,
+        },
+        respawn: None,
         reap: bounds.reap,
         ended: Mutex::new(None),
         killed: AtomicBool::new(false),
@@ -900,6 +1195,7 @@ pub(super) fn start_service(
     // The service has been sent its two pipe ends and its memory limit, and nothing on them. What it says is checked
     // against what the kernel and its signature say; only then does the caller get the pipes.
     let status = answer.map(|(status, _)| status);
+    let judging = Instant::now();
     let mut facts = child.link.facts(child.pid, status);
     let mut judged = judge_service(&facts);
     // A service that says it is confined and is refused on what the kernel or its signature say is asked once more,
@@ -916,6 +1212,8 @@ pub(super) fn start_service(
     if judged.is_ok() {
         note(&confined_line(&facts));
     }
+    let mut child = child;
+    child.phases.judged = judging.elapsed();
     judged?;
     Ok((
         child,
@@ -1039,15 +1337,87 @@ pub(super) fn spawn_service(
             "a helper that is an XPC service takes no argument, so this mode has no confined start on macOS",
         ));
     }
-    let Some(slot) = SLOT.take(SERVICE_WAIT) else {
-        return Err(SandboxError::Os {
-            step: "service busy",
-            code: EBUSY,
-        });
+    let picture = PICTURE.with(Cell::get);
+    let began = Instant::now();
+    let slot = match SLOT.acquire(picture, limits.memory_bytes, SERVICE_WAIT, SPARE_JOIN) {
+        None => {
+            return Err(SandboxError::Os {
+                step: "service busy",
+                code: EBUSY,
+            });
+        }
+        Some(Got::Spare { child, pipes, age }) => {
+            if !picture {
+                note(&open_phases_line(
+                    began.elapsed(),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Some(age),
+                ));
+            }
+            return Ok((child, pipes));
+        }
+        Some(Got::Slot(slot)) => slot,
     };
     // The process of the document before is gone first, so this connection reaches a new one.
     SLOT.wait_for_previous(PREVIOUS_EXIT_BOUND);
-    start_service(Box::new(XpcLink::connect(name)?), slot, limits, Bounds::SERVICE)
+    let slot_wait = began.elapsed();
+    let (mut child, pipes) = start_service(Box::new(XpcLink::connect(name)?), slot, limits, Bounds::SERVICE)?;
+    let name = name.to_owned();
+    child.respawn = Some(Respawn {
+        make: Arc::new(move || XpcLink::connect(&name).map(|link| Box::new(link) as Box<dyn Link>)),
+        limits,
+        bounds: Bounds::SERVICE,
+    });
+    if !picture {
+        note(&open_phases_line(
+            slot_wait,
+            child.phases.start,
+            child.phases.judged,
+            None,
+        ));
+    }
+    Ok((child, pipes))
+}
+
+thread_local! {
+    /// Whether the start this thread makes next is for a picture decode (a thumbnail) and not an Office document.
+    static PICTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The host says, on the thread that starts the helper, whether it is for a picture decode (dm-153): an Office open
+/// comes before a picture at the one service slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_next_start_is_picture(picture: bool) {
+    PICTURE.with(|cell| cell.set(picture));
+}
+
+/// A line of the host's (fixed text and numbers) to the same logs as the service's own lines.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_log(line: *const c_char) {
+    if line.is_null() {
+        return;
+    }
+    // SAFETY: a terminated string that lives for this call.
+    note(&unsafe { CStr::from_ptr(line) }.to_string_lossy());
+}
+
+/// A lock, a sign-out: the spare service process is ended and none is started until the next Office open (dm-153).
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_end_spare() {
+    SLOT.drop_spare();
+}
+
+/// Whether an Office open waits for the service: a thumbnail asked now stands back (dm-153).
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_open_pending() -> bool {
+    SLOT.office_waiting.load(Ordering::SeqCst) > 0
+}
+
+/// How many picture decodes an open has stopped so far: a thumbnail whose decode ended while this grew asks again.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_picture_preemptions() -> u64 {
+    SLOT.preemptions.load(Ordering::SeqCst)
 }
 
 unsafe extern "C" fn ignore_event(_block: *const Block, _event: XpcObject) {}

@@ -109,6 +109,10 @@ struct Run<S: Starter> {
     /// When this helper had started (its start returned, after any wait for the launch lock): the open timer counts
     /// from here.
     started_at: Instant,
+    /// When the worker began to start this helper (the click, as far as the host knows it), and how many of the
+    /// open's phases are logged (dm-153: 1 = Open answered, 2 = first page).
+    begun: Instant,
+    phases_logged: u8,
     /// When the oldest request out became the oldest: the request timer counts from here.
     oldest_since: Instant,
     /// The requests out, oldest first: the helper answers them in this order.
@@ -313,6 +317,7 @@ impl<S: Starter> Worker<S> {
     }
 
     fn start_helper(&mut self) {
+        let begun = Instant::now();
         if !self.starter.installed() {
             crate::office_log::helper_not_started("not installed beside the app", "");
             return self.end_with(OfficeState::NoPreview(NoPreview::NotInstalled));
@@ -348,6 +353,8 @@ impl<S: Starter> Worker<S> {
         if !self.shared.park(Box::new(std::mem::replace(&mut self.doc, Doc::Gone))) {
             return;
         }
+        // Dm-153: an Office open comes before a picture at the one service slot.
+        mark_start_kind(matches!(self.kind, DocKind::Picture(_)));
         let started = match self.starter.start() {
             // Dm-84: on a Mac a start the sandbox refused is tried once more at once, with every check again: RC15's
             // first start was refused while the system was still starting the service. The refused one is ended
@@ -401,6 +408,8 @@ impl<S: Starter> Worker<S> {
             writer,
             ids: Ids::new(Side::App),
             started_at,
+            begun,
+            phases_logged: 0,
             oldest_since: started_at,
             sent: VecDeque::new(),
             waiting: VecDeque::new(),
@@ -418,6 +427,28 @@ impl<S: Starter> Worker<S> {
             return self.stopped(Stop::Failed);
         };
         self.ask(first, Asked::Open);
+    }
+
+    /// Dm-153: the open's phases in ms, no name: 1 = Open answered, 2 = first page (both counted from the start of the
+    /// helper, the sandbox logs the slot wait, the service start and the check). Pictures are not logged.
+    fn log_phase(&mut self, stage: u8) {
+        if matches!(self.kind, DocKind::Picture(_)) {
+            return;
+        }
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if run.phases_logged >= stage {
+            return;
+        }
+        run.phases_logged = stage;
+        let since_begun = run.begun.elapsed().as_millis() as u64;
+        let since_started = run.started_at.elapsed().as_millis() as u64;
+        let line = format!(
+            "office open phase: {} since_begun_ms={since_begun} since_started_ms={since_started}",
+            if stage == 1 { "open answered" } else { "first page" }
+        );
+        log_line(&line);
     }
 
     fn start_failed(&mut self, error: sandbox::SandboxError) {
@@ -827,6 +858,7 @@ impl<S: Starter> Worker<S> {
             return;
         }
         let office::Opened { pages, sizes } = opened;
+        self.log_phase(1);
         self.phase = Phase::Pages { sizes: sizes.clone() };
         self.shared.push(Out::State(OfficeState::Pages { pages, sizes }));
         self.opened_after_restart();
@@ -896,6 +928,7 @@ impl<S: Starter> Worker<S> {
             return self.stopped(Stop::Failed);
         }
         drop(section);
+        self.log_phase(2);
         self.shared.push(Out::Event(Event::Page {
             id: ask.id,
             page: ask.page,
@@ -1058,6 +1091,38 @@ impl<S: Starter> Worker<S> {
 
 /// Reads frames from the helper into the worker's channel until the pipe ends (the helper is gone) or the worker is.
 /// A frame the worker can no longer take is wiped here.
+/// A line of fixed text and numbers to the app's log, through the sandbox's note (macOS; the office page tool, which
+/// links no `tracing`, has none to write to elsewhere). Nothing of a document is in it.
+fn log_line(line: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn beebeeb_office_sandbox_log(line: *const std::ffi::c_char);
+        }
+        if let Ok(line) = std::ffi::CString::new(line) {
+            // SAFETY: a terminated string that lives for the call.
+            unsafe { beebeeb_office_sandbox_log(line.as_ptr()) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = line;
+}
+
+/// Tells the sandbox, on this thread, whether the start that follows is for a picture decode (macOS: the one XPC service
+/// slot is an open's before a picture's).
+fn mark_start_kind(picture: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn beebeeb_office_sandbox_next_start_is_picture(picture: bool);
+        }
+        // SAFETY: takes a plain bool and sets a thread-local flag of the sandbox crate.
+        unsafe { beebeeb_office_sandbox_next_start_is_picture(picture) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = picture;
+}
+
 fn spawn_reader(
     mut from_helper: Box<dyn Read + Send>,
     link: u64,

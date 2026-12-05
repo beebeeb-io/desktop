@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use beebeeb_office_protocol::office::PictureKind;
 
 use super::super::office_host::{self, DocKind, Event, OfficeHost, OfficeState, Wake};
-use super::{SOURCE_PX, Thumbs};
+use super::{Thumbs, SOURCE_PX};
 
 /// The picture kind the helper is told the bytes are, for the kinds decoded there; `None`: not decoded there.
 pub(super) fn kind_of(mime: &str) -> Option<PictureKind> {
@@ -58,8 +58,65 @@ pub(super) fn generate(bytes: &[u8], kind: PictureKind) -> Option<Thumbs> {
     let helper = office_host::helper_exe()?;
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let bytes = Zeroizing::new(bytes.to_vec());
-    let mut host = Waited::open(|wake| OfficeHost::open(&helper, DocKind::Picture(kind), bytes, wake));
-    decode_with(&mut host, BACKSTOP)
+    // Dm-153: an Office open comes before a picture. A decode an open stopped is asked again once the open has the
+    // service; a thumbnail never makes an open wait.
+    for attempt in 0..RETRIES {
+        if !wait_for_open_to_clear(attempt) {
+            return None;
+        }
+        let before = slot::preemptions();
+        let mut host = Waited::open(|wake| OfficeHost::open(&helper, DocKind::Picture(kind), bytes.clone(), wake));
+        let thumbs = decode_with(&mut host, BACKSTOP);
+        drop(host);
+        if thumbs.is_some() || slot::preemptions() == before {
+            return thumbs;
+        }
+    }
+    None
+}
+
+/// How many times one picture is asked when an Office open keeps stopping it.
+const RETRIES: usize = 3;
+
+/// The longest a picture stands back for an Office open.
+const STAND_BACK: Duration = Duration::from_secs(20);
+
+/// Stands back while an Office open waits for the service (not on the first try: nothing stopped it yet, and the
+/// slot's own rule makes it wait). `false` when the open still waits after [`STAND_BACK`].
+fn wait_for_open_to_clear(attempt: usize) -> bool {
+    if attempt == 0 && !slot::open_pending() {
+        return true;
+    }
+    let until = Instant::now() + STAND_BACK;
+    while slot::open_pending() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A moment for the open that just took the service to be the one that holds it.
+    std::thread::sleep(Duration::from_millis(250));
+    true
+}
+
+/// The sandbox crate's view of its one service slot (`macos_xpc.rs`), exported by name.
+mod slot {
+    unsafe extern "C" {
+        fn beebeeb_office_sandbox_open_pending() -> bool;
+        fn beebeeb_office_sandbox_picture_preemptions() -> u64;
+    }
+
+    /// An Office open waits for the service.
+    pub(super) fn open_pending() -> bool {
+        // SAFETY: takes nothing, reads an atomic.
+        unsafe { beebeeb_office_sandbox_open_pending() }
+    }
+
+    /// How many picture decodes an open has stopped.
+    pub(super) fn preemptions() -> u64 {
+        // SAFETY: takes nothing, reads an atomic.
+        unsafe { beebeeb_office_sandbox_picture_preemptions() }
+    }
 }
 
 /// What [`decode_with`] asks of a host: [`OfficeHost`], or a test's stand-in.

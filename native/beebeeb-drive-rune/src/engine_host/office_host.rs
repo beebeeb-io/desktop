@@ -746,6 +746,20 @@ pub(crate) fn kill_all_in(registry: &Registry, why: CloseWhy) {
     for shared in live {
         shared.close(why);
     }
+    // Dm-153: the spare service process (macOS) goes with them, and none is started until the next open.
+    end_spare();
+}
+
+/// Ends the spare service process the sandbox keeps ready for the next open. Only on a Mac; nothing elsewhere.
+fn end_spare() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn beebeeb_office_sandbox_end_spare();
+        }
+        // SAFETY: takes nothing; ends the sandbox crate's spare, if any.
+        unsafe { beebeeb_office_sandbox_end_spare() };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
