@@ -444,6 +444,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
     /// Starts no thread and reads nothing.
     pub fn new(engine: Arc<Engine<C>>, thumbs: Arc<EngineThumbStore<C>>) -> Self {
         let (answers, inbox) = mpsc::channel();
+        let upgrades = Arc::new(Upgrader::new(Arc::new(EngineUpgrades(engine.clone())), Arc::new(HostDecoder)));
         Self {
             trash: TrashCalls::new(engine.clone()),
             engine,
@@ -478,7 +479,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
             previews: std::sync::atomic::AtomicU64::new(0),
             states: Arc::new(Mutex::new(None)),
             // dm-162's job: one at a time, on its own thread, for the signed-in session.
-            upgrades: Arc::new(Upgrader::new(Arc::new(EngineUpgrades(engine.clone())), Arc::new(HostDecoder))),
+            upgrades,
             #[cfg(test)]
             look_says: Mutex::new(None),
             offered: HashMap::new(),
