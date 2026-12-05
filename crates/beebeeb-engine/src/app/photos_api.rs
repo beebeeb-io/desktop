@@ -41,6 +41,7 @@ use crate::drive_v2::photo_meta::{self, PhotoMeta};
 use crate::engine_bridge::{
     EngineBridge, ThumbnailNotYet, UnknownItem, error_http_status, local_file_path_under_sync_root,
 };
+use crate::preview_store::{PictureFormat, PictureSlot, StoredPicture};
 use crate::state_db::{FileStatus, StateDb};
 
 #[cfg(test)]
@@ -276,6 +277,16 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
 }
 
 /// The decrypted picture as pixels, cut as asked. `None`: too large, or it does not decode.
+/// How the encoded picture the server sent is stored: by its own signature. Anything else is not kept.
+fn picture_format_of(encoded: &[u8]) -> Option<PictureFormat> {
+    match image::guess_format(encoded).ok()? {
+        image::ImageFormat::WebP => Some(PictureFormat::Webp),
+        image::ImageFormat::Jpeg => Some(PictureFormat::Jpeg),
+        image::ImageFormat::Png => Some(PictureFormat::Png),
+        _ => None,
+    }
+}
+
 fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<u8>>)> {
     if encoded.len() > MAX_ENCODED {
         return None;
@@ -388,6 +399,35 @@ impl<C: CredentialStores> Engine<C> {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
             })
             .ok_or(ThumbRefused::NotSignedIn)?;
+        // The file's version and whether this PC is uploading a change of it, read once (dm-156): a picture kept for
+        // this version is the picture, whatever the network does.
+        let (version, uploading) = state
+            .with_shared(|db| match db.get_file(file_id) {
+                Ok(Some(row)) => (Some(row.remote_updated_at.max(0)), row.status == FileStatus::Uploading),
+                _ => (None, false),
+            })
+            .map_err(refused)?;
+        let slot = if cut == ThumbCut::Whole {
+            PictureSlot::Large
+        } else {
+            PictureSlot::Medium
+        };
+        if let (Some(version), false) = (version, uploading) {
+            if let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version) {
+                if let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut) {
+                    if !self.session_is_still(session, &key) {
+                        return Err(ThumbRefused::NotSignedIn);
+                    }
+                    return Ok(ThumbPixels {
+                        session,
+                        width,
+                        height,
+                        rgba,
+                    });
+                }
+                // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
+            }
+        }
         let fetched = state
             .with_shared(|db| {
                 // A file this PC is uploading a change of: the stored picture is the previous version's. Not yet.
@@ -412,6 +452,24 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(refused)??;
         let encoded = fetched.map_err(failure)?;
         let (width, height, rgba) = cut_pixels(&encoded, cut).ok_or(ThumbRefused::Unreadable)?;
+        // What the server sent is kept, sealed, for the next look (dm-156). Only a picture that decoded; a refusal
+        // of the store loses nothing here.
+        if let (Some(version), false) = (version, uploading) {
+            if let Some(format) = picture_format_of(&encoded) {
+                let _ = self.keep_picture_for(
+                    session,
+                    file_id,
+                    StoredPicture {
+                        version,
+                        slot,
+                        format,
+                        px: width.max(height),
+                        server_bytes: None,
+                        bytes: Zeroizing::new(encoded.to_vec()),
+                    },
+                );
+            }
+        }
         // The hand-over: only while the session in memory is the one the token and the key were copied from.
         if !self.session_is_still(session, &key) {
             return Err(ThumbRefused::NotSignedIn);

@@ -352,12 +352,40 @@ fn a_thumbnail_is_decrypted_in_memory_and_cut_as_asked() {
         .filter(|req| is_thumbnail(req))
         .map(|req| req.path.rsplit('/').next().unwrap().to_string())
         .collect();
-    assert_eq!(asked, ["medium", "medium", "large"]);
+    // The strip is cut from the medium picture the square kept (dm-156): one request each.
+    assert_eq!(asked, ["medium", "large"]);
 
     // Nothing about the file is recorded, and a `{:?}` prints no pixel.
     assert_eq!(db.get_file(HARBOUR).unwrap().unwrap().status, FileStatus::CloudOnly);
     assert_eq!(db.kept_rows().unwrap().len(), 1, "only the row the test kept");
     assert!(!format!("{square:?}").contains("200"));
+}
+
+#[test]
+fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
+    let fake = fake("kept");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+
+    let first = engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched");
+    assert_eq!(thumbnail_requests(&fake), 1);
+    let again = engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("from the store");
+    assert_eq!(thumbnail_requests(&fake), 1, "the second look makes no request");
+    assert_eq!((again.width, again.height), (first.width, first.height));
+    assert_eq!(pixel(&again, 0, 0), [200, 0, 0, 255]);
+
+    // A new version of the file: the kept picture is stale, so it is asked for again.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 301, FileStatus::CloudOnly, false);
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched again");
+    assert_eq!(thumbnail_requests(&fake), 2);
 }
 
 #[test]
