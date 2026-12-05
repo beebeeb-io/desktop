@@ -724,7 +724,15 @@ impl State {
             // A reveal asked before this open is the folder left's.
             self.actions.reveal = None;
             let cached = self.folder_reads.cache.get(account.as_deref(), id.as_deref());
-            self.folder_reads.opening = Some(reread::Opening { cached: cached.is_some() });
+            // The pressed folder's own row says how many items it holds: the skeleton draws that many (dm-173).
+            let known = self
+                .listing
+                .items
+                .iter()
+                .find(|i| Some(&i.id) == id.as_ref())
+                .and_then(|i| i.child_count)
+                .and_then(|n| usize::try_from(n).ok());
+            self.folder_reads.opening = Some(reread::Opening { cached: cached.is_some(), known });
             self.listing = cached.unwrap_or_else(|| self.route_of(&id));
             self.list_error = None;
             self.entered();
@@ -771,6 +779,15 @@ impl State {
     /// have not arrived).
     pub(crate) fn skeleton(&self) -> bool {
         self.folder_reads.skeleton() || self.places_wait()
+    }
+
+    /// How many rows the skeleton stands for, when that is known: the rows in hand while a Backups folder's places
+    /// wait, or the item count the pressed folder's row gave. `None`: not known (dm-173).
+    pub(crate) fn skeleton_known(&self) -> Option<usize> {
+        if !self.listing.items.is_empty() {
+            return Some(self.listing.items.len());
+        }
+        self.folder_reads.opening.and_then(|o| o.known)
     }
 
     /// Keeps the folder shown for the next open of it (the last 32 of this session).

@@ -497,10 +497,24 @@ pub fn status_words(s: &State) -> Option<String> {
 /// in it keep Files' words. The list stays in the order its owner gives it, so no header sorts.
 /// `None`: not a protected folder.
 pub fn column_headers(s: &State, t: &Theme) -> Option<El> {
-    if !s.in_protected_folder() {
+    let columns = columns_of(s)?;
+    Some(file_row::header(&columns, Some((0, true)), t))
+}
+
+/// The columns a protected folder draws, its headers and (while the rows wait) its skeleton: the protected
+/// headers show where the folder is in the tree, and a Backups folder whose places are out is in it already
+/// (dm-173: the skeleton has the shape of the result). `None`: a plain folder.
+pub fn columns_of(s: &State) -> Option<Vec<Column>> {
+    let waiting = s.places_wait();
+    if !waiting && !s.in_protected_folder() {
         return None;
     }
-    let (date, shared, shared_w) = if is_root(s) {
+    let root = if waiting {
+        s.actions.source.backups_root().is_some_and(|r| s.listing.folder.id.as_deref() == Some(r.as_str()))
+    } else {
+        is_root(s)
+    };
+    let (date, shared, shared_w) = if root {
         ("Last backup", "Status", COL_STATUS_W)
     } else {
         ("Date changed", "Shared", COL_SHARED_W)
@@ -518,7 +532,7 @@ pub fn column_headers(s: &State, t: &Theme) -> Option<El> {
             .align(Align::Center)
             .spoken(concat!("On ", beebeeb_engine::device_word!())),
     ];
-    Some(file_row::header(&columns, Some((0, true)), t))
+    Some(columns.to_vec())
 }
 
 /// One row of a protected folder (`.mk-row`): a device, a service's folder, or what is in one.

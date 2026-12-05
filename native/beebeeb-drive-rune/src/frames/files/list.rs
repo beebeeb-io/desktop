@@ -30,7 +30,8 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     // The columns this list has room for, by its own width (`ui::file_list::Fit`).
     let fit = Fit::of_list(cx);
     if s.skeleton() {
-        return skeleton_rows(fit, t);
+        let columns = super::protected::columns_of(s).unwrap_or_else(|| fit.columns());
+        return skeleton_rows(&columns, s.skeleton_known(), t);
     }
     let count = s.listing.items.len();
     let t = *t;
@@ -171,15 +172,15 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
         )
 }
 
-/// How many skeleton rows stand in the list while a folder is read (more than a window shows).
-const SKELETON_ROWS: usize = 24;
+/// The most skeleton rows the list draws (a window's worth), and how many when the count is not known.
+const SKELETON_MAX: usize = 24;
+const SKELETON_UNKNOWN: usize = 8;
 
 /// The rows of a folder that is being read: the row's height (`ROW_H`), the list's own columns (as its headers), a
 /// tile and a name bar, then a bar per column, in the skeleton's bar colour (DW-0783b, the Storage insights
 /// skeleton), until the read lands.
-pub fn skeleton_rows(fit: Fit, t: &Theme) -> El {
+pub fn skeleton_rows(columns: &[file_row::Column], known: Option<usize>, t: &Theme) -> El {
     let bar = crate::frames::office::states::bone_fill(t);
-    let columns = fit.columns();
     let mut list = col()
         .key("rows-skeleton")
         .role("list")
@@ -187,7 +188,8 @@ pub fn skeleton_rows(fit: Fit, t: &Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full();
-    for i in 0..SKELETON_ROWS {
+    let count = known.map_or(SKELETON_UNKNOWN, |n| n.clamp(1, SKELETON_MAX));
+    for i in 0..count {
         let mut line = rune::row()
             .key(format!("skel-{i}"))
             .w_full()

@@ -331,7 +331,7 @@ const SKELETON_LINES: usize = 8;
 /// The grid of a folder that is being read (dm-164): cells of the real tile's size (`CELL_W` x `CELL_H`), the grid's
 /// gaps and padding, as many to a line as the real grid fits; a picture-sized block and two name bars in the
 /// skeleton's bar colour (DW-0783b), until the read lands. It measures its width as the real grid does.
-pub fn skeleton_tiles(columns: usize, t: &Theme) -> El {
+pub fn skeleton_tiles(columns: usize, known: Option<usize>, t: &Theme) -> El {
     let bar = crate::frames::office::states::bone_fill(t);
     let columns = columns.max(1);
     let mut lines = col()
@@ -342,9 +342,11 @@ pub fn skeleton_tiles(columns: usize, t: &Theme) -> El {
         .on_layout(|s: &mut State, [_, _, w, _]| {
             s.global.grid.columns = grid_tiles::columns(w + 2.0 * grid_tiles::PAD_X);
         });
-    for l in 0..SKELETON_LINES {
+    // The known count, at most a window's worth; not known: one line of tiles (dm-173).
+    let count = known.map_or(columns, |n| n.clamp(1, SKELETON_LINES * columns));
+    for l in 0..count.div_ceil(columns) {
         let mut line = row().key(format!("skel-line-{l}")).w_full().items_start().gap(grid_tiles::COL_GAP).pb(grid_tiles::ROW_GAP);
-        for c in 0..columns {
+        for c in 0..columns.min(count - l * columns) {
             let k = format!("skel-tile-{}", l * columns + c);
             // Names of different lengths, as a folder has.
             let name_w = [88.0_f32, 64.0, 76.0, 52.0, 70.0][(l * columns + c) % 5];
@@ -373,7 +375,7 @@ pub fn grid_body(s: &State, t: &Theme) -> Option<El> {
     }
     // A folder being read: skeleton tiles in the grid's own layout until it lands (dm-164).
     if s.skeleton() {
-        return Some(skeleton_tiles(s.global.grid.columns, t));
+        return Some(skeleton_tiles(s.global.grid.columns, s.skeleton_known(), t));
     }
     let g = &s.global.grid;
     let count = s.listing.items.len();
