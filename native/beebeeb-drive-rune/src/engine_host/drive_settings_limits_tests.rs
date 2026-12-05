@@ -125,6 +125,7 @@ fn the_limit_on_downloaded_copies_goes_to_the_engine_and_previews_do_not_touch_i
         fake.limit_changes.lock().unwrap().is_empty(),
         "previews have their own store, not the transfer limits"
     );
+    assert_eq!(source.take_toast(), Some(LIMIT_FAILED), "this engine has no store: said");
     source.set_limit(Kept::Downloaded, 20);
     settle(&mut source);
     assert_eq!(
@@ -238,6 +239,7 @@ fn stored_source() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
 }
 
 fn settle_stored(source: &mut EngineDriveSettings<Stored>) {
+    source.pump(0.0);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !source.idle() {
         source.pump(0.0);
