@@ -389,6 +389,39 @@ fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
 }
 
 #[test]
+fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
+    let fake = fake("relaunch");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, _db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched once");
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // A relaunch: a new handle over the same state directory and account, the disk as it was left.
+    let (host, _messages) = ChannelHost::new(|| {});
+    let config = EngineConfig {
+        account_id: engine.config.account_id.clone(),
+        state_dir: engine.config.state_dir.clone(),
+        api_base: fake.api.base.clone(),
+    };
+    let again: Arc<TestEngine> =
+        Arc::new(Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the handle opens"));
+    signed_in(&again, &fake.first);
+    let path = _dir.path().join("state.db");
+    again.use_local_state_for_test(path);
+    let session = again.session_turn();
+    for _ in 0..100 {
+        again
+            .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+            .expect("from the disk");
+    }
+    assert_eq!(thumbnail_requests(&fake), 1, "100 tiles, no new request");
+}
+
+#[test]
 fn a_file_with_no_stored_picture_and_another_accounts_file_hand_over_nothing() {
     let fake = fake("none");
     let engine = engine_at(&fake.api.base);
