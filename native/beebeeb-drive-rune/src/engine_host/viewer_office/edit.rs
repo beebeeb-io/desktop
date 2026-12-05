@@ -33,7 +33,7 @@ use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
 
 use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, this_pc};
 use super::*;
-use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, Settled};
+use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, SavedAt, Settled};
 
 /// What a save is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,7 +95,7 @@ pub(super) struct Work {
     creating: Option<Creating>,
     /// The revision of the document the save on its way was made from (the helper's, with its bytes): said to the
     /// window as `Settled::SavedRevision` just before the save's own answer.
-    revision: Option<u64>,
+    revision: Option<SavedAt>,
     /// The save's own answer, held back for one `settled` while its revision is said first.
     after_revision: Option<Settled>,
     made_tx: mpsc::Sender<Made>,
@@ -392,8 +392,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         match wait {
             SaveWait::Waiting => {}
             SaveWait::Failed => self.office_fail_save(),
-            SaveWait::Done(bytes, revision) => {
-                self.office.work.revision = Some(revision);
+            SaveWait::Done(bytes, revision, content) => {
+                self.office.work.revision = Some(SavedAt { revision, content });
                 self.office_start_save(bytes);
             }
         }
@@ -562,7 +562,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             Some(request) => match creating.view.save_wait(request) {
                 SaveWait::Waiting => Step::Wait,
                 SaveWait::Failed => Step::Fail,
-                SaveWait::Done(bytes, _) => Step::Go(bytes),
+                SaveWait::Done(bytes, ..) => Step::Go(bytes),
             },
         };
         match step {

@@ -28,6 +28,7 @@ fn marks() -> office::Marks {
 
 fn edited(revision: u64) -> Message {
     Message::Edited(office::Edited {
+        content: revision,
         revision,
         caret: None,
         selection: Vec::new(),
@@ -67,6 +68,7 @@ fn mortal_slow(delay_ms: u64) -> Fake {
                 Message::SaveSize(_) => {
                     std::thread::sleep(Duration::from_millis(delay_ms));
                     Message::SaveReady(office::SaveReady {
+                    content: 0,
                     token: 7,
                     len: SNAPSHOT_LEN,
                     revision,
@@ -457,6 +459,7 @@ fn dies_once_at(exit_at: usize) -> Fake {
                     edited(revision)
                 }
                 Message::SaveSize(_) => Message::SaveReady(office::SaveReady {
+                    content: 0,
                     token: 7,
                     len: SNAPSHOT_LEN,
                     revision,

@@ -1112,6 +1112,7 @@ mod edit_tests {
 
     fn edited() -> Edited {
         Edited {
+            content: u64::MAX - 2,
             revision: u64::MAX - 1,
             caret: Some(pr(0, 72.0)),
             selection: vec![pr(0, 1.0), pr(1, 2.0)],
@@ -1168,6 +1169,7 @@ mod edit_tests {
             }),
             Message::Edited(edited()),
             Message::Edited(Edited {
+                content: 0,
                 revision: 0,
                 caret: None,
                 selection: Vec::new(),
@@ -1180,6 +1182,7 @@ mod edit_tests {
                 marks: marks(),
             }),
             Message::SaveReady(SaveReady {
+                content: 7,
                 token: 9,
                 len: u64::MAX,
                 revision: 12,
@@ -1347,6 +1350,7 @@ mod edit_tests {
         // Edited: caret option, dirty tag, pages option, slides option, marks.
         let good = edited().encode().unwrap();
         let none = Edited {
+            content: 0,
             caret: None,
             selection: Vec::new(),
             dirty: Dirty::All,
@@ -1357,11 +1361,11 @@ mod edit_tests {
         }
         .encode()
         .unwrap();
-        // Layout of `none`: revision 8, caret 1, selection count 4, undo, redo, dirty 1, pages 1, cells 4, slides 1,
+        // Layout of `none`: revision 8, content 8, caret 1, selection count 4, undo, redo, dirty 1, pages 1, cells 4, slides 1,
         // bold italic underline strike, style, align, list.
-        assert_eq!(none.len(), 8 + 1 + 4 + 1 + 1 + 1 + 1 + 4 + 1 + 4 + 3);
+        assert_eq!(none.len(), 8 + 8 + 1 + 4 + 1 + 1 + 1 + 1 + 4 + 1 + 4 + 3);
         // caret tag, undo, redo, dirty tag, pages tag, slides tag, four marks bools, style, align, list.
-        for at in [8usize, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28] {
+        for at in [16usize, 21, 22, 23, 24, 29, 30, 31, 32, 33, 34, 35, 36] {
             bad_tag(KIND_EDITED, none.clone(), at);
         }
         let _ = good;
@@ -1414,8 +1418,8 @@ mod edit_tests {
             p.push(1);
             assert_eq!(Message::decode(KIND_HIT, &p), Err(DecodeError::NotFinite));
             let mut e = edited().encode().unwrap();
-            // The caret's x: revision 8, tag 1, page 4.
-            e[13..17].copy_from_slice(&bad.to_le_bytes());
+            // The caret's x: revision 8, content 8, tag 1, page 4.
+            e[21..25].copy_from_slice(&bad.to_le_bytes());
             assert_eq!(Message::decode(KIND_EDITED, &e), Err(DecodeError::NotFinite));
         }
         // Op text over the cap.
@@ -1428,12 +1432,12 @@ mod edit_tests {
     #[test]
     fn edit_vectors_are_bounded_before_allocating() {
         // Edited selection of u32::MAX rects, none present.
-        let mut p = 0u64.to_le_bytes().to_vec();
+        let mut p = vec![0u8; 16];
         p.push(0);
         p.extend_from_slice(&le32(u32::MAX));
         assert_eq!(Message::decode(KIND_EDITED, &p), Err(DecodeError::LengthPastEnd));
         // One more rect than the bytes hold.
-        let mut p = 0u64.to_le_bytes().to_vec();
+        let mut p = vec![0u8; 16];
         p.push(0);
         p.extend_from_slice(&le32(2));
         p.extend(std::iter::repeat_n(0u8, PageRect::BYTES));
@@ -1445,6 +1449,7 @@ mod edit_tests {
         );
         // Dirty rects and cells, through a full message with the count raised.
         let none = Edited {
+            content: 0,
             caret: None,
             selection: Vec::new(),
             dirty: Dirty::Rects(Vec::new()),
@@ -1455,9 +1460,9 @@ mod edit_tests {
         }
         .encode()
         .unwrap();
-        // revision 8, caret 1, selection 4, undo, redo, dirty tag, then the dirty count at 16.
+        // revision 8, content 8, caret 1, selection 4, undo, redo, dirty tag, then the dirty count at 24.
         let mut p = none.clone();
-        p[16..20].copy_from_slice(&le32(u32::MAX));
+        p[24..28].copy_from_slice(&le32(u32::MAX));
         assert_eq!(Message::decode(KIND_EDITED, &p), Err(DecodeError::LengthPastEnd));
     }
 

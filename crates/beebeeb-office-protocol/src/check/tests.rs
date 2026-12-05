@@ -1060,6 +1060,7 @@ mod edit_checks {
 
     fn edited() -> Edited {
         Edited {
+            content: 0,
             revision: 3,
             caret: Some(inside()),
             selection: vec![inside(), rect(1, 0.0, 0.0, 3200.0, 100.0)],
@@ -1210,6 +1211,7 @@ mod edit_checks {
     #[test]
     fn save_ready_is_held_to_the_save_cap() {
         let ready = |len| SaveReady {
+            content: 0,
             token: 1,
             len,
             revision: 5,

@@ -99,6 +99,7 @@ impl Host for Helper {
 
 fn edited(revision: u64, dirty: Dirty) -> Edited {
     Edited {
+        content: revision,
         revision,
         caret: None,
         selection: Vec::new(),

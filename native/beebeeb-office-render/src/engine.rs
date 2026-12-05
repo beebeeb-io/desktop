@@ -56,8 +56,8 @@ pub trait EditingDoc: OpenDoc {
     fn insert_image(&mut self, bytes: Vec<u8>, png: bool) -> Result<Edited, ErrorCode>;
     /// A click or drag at a point on a page (slide), in points.
     fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> Result<Edited, ErrorCode>;
-    /// Serialises the document: its bytes, and the revision they are of.
-    fn save(&mut self) -> Result<(Vec<u8>, u64), ErrorCode>;
+    /// Serialises the document: its bytes, the revision they are of and the content state.
+    fn save(&mut self) -> Result<(Vec<u8>, u64, u64), ErrorCode>;
     /// The selection as text and, where there is one, html.
     fn copy(&self) -> Clip;
     /// The slide layouts' names (empty for anything else).
@@ -391,6 +391,8 @@ struct Editing {
     doc: eng::edit::EditDoc,
     /// What the file is, as the first answer says it: kept current when an edit changes the pages.
     opening: Opening,
+    /// The content-state id the last edit answer carried (0: as opened): what a save is of.
+    content: u64,
 }
 
 impl Editing {
@@ -429,12 +431,13 @@ impl Editing {
                 )
             }
         };
-        Ok(Editing { doc, opening })
+        Ok(Editing { doc, opening, content: 0 })
     }
 
     /// An edit's change as the protocol's `Edited`, with the page list kept current.
     fn edited(&mut self, change: eng::edit::Change) -> Edited {
         let edited = edit_map::change(change);
+        self.content = edited.content;
         if let (Some(pages), Opening::Pages(held)) = (&edited.pages, &mut self.opening) {
             *held = pages.clone();
         }
@@ -523,10 +526,10 @@ impl EditingDoc for Editing {
         Ok(self.edited(change))
     }
 
-    fn save(&mut self) -> Result<(Vec<u8>, u64), ErrorCode> {
+    fn save(&mut self) -> Result<(Vec<u8>, u64, u64), ErrorCode> {
         let revision = self.doc.revision();
         let bytes = self.doc.save().map_err(edit_map::save_code)?;
-        Ok((bytes, revision))
+        Ok((bytes, revision, self.content))
     }
 
     fn copy(&self) -> Clip {

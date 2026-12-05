@@ -134,6 +134,7 @@ fn rig(body: Body, kind: EditKind) -> (Runtime<State>, Rc<Shared>) {
 fn caret_answer(revision: u64, y: f32) -> EditAnswer {
     let strip = PageRect { page: 30, rect: RectPt { x: 0.0, y, w: 595.0, h: 16.0 } };
     EditAnswer::Edited(Edited {
+        content: revision,
         revision,
         caret: Some(PageRect { page: 30, rect: RectPt { x: 200.0, y, w: 1.0, h: 14.0 } }),
         selection: Vec::new(),

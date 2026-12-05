@@ -386,6 +386,13 @@ pub enum SaveOutcome {
     Working,
 }
 
+/// The document a save was made from: its revision and its content state (what "unsaved" compares).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedAt {
+    pub revision: u64,
+    pub content: u64,
+}
+
 /// What a change that left the window's thread became, read by [`ViewerSource::settled`].
 pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
@@ -415,9 +422,9 @@ pub enum Settled {
     /// Not saved, and why (the words): nothing changed, the edit stays as it is (delta 3 of desktop#432: an earlier
     /// change to the file on this PC has not been sent yet).
     Refused(String),
-    /// The revision of the editor's document that the save just reported (`Saved`, `Queued`) was made from: the
+    /// The revision and content state of the editor's document that the save just reported (`Saved`, `Queued`) was made from: the
     /// editor is saved up to it, no further (typing during the upload stays unsaved). Comes just before its `Saved`/`Queued`.
-    SavedRevision(u64),
+    SavedRevision(SavedAt),
     /// A change begun before the file was opened again (Show it, Try again): what it came to, said. Nothing on
     /// screen changes.
     Said(String),
@@ -436,7 +443,7 @@ impl fmt::Debug for Settled {
             Settled::Newer(_) => f.write_str("Newer"),
             Settled::Failed => f.write_str("Failed"),
             Settled::Refused(_) => f.write_str("Refused"),
-            Settled::SavedRevision(revision) => write!(f, "SavedRevision({revision})"),
+            Settled::SavedRevision(revision) => write!(f, "SavedRevision({}, {})", revision.revision, revision.content),
             Settled::Said(_) => f.write_str("Said"),
         }
     }
@@ -915,6 +922,13 @@ pub struct FixtureViewerSource {
     /// The editor's answers not yet polled, and the revision they reached.
     pub edit_answers: Vec<EditAnswer>,
     pub edit_revision: u64,
+    /// The content state the fixture's document is in, and the states Undo and Redo go back to (as the helper's
+    /// ids: Undo gives back the id of the state it returns to).
+    pub edit_content: u64,
+    pub content_undo: Vec<u64>,
+    pub content_redo: Vec<u64>,
+    /// The last content id made.
+    pub content_made: u64,
     /// The revision of the last save that landed (a save becomes the next version).
     pub saved_revision: u64,
     /// A kept editing the board's recovery offer shows.
@@ -935,9 +949,10 @@ impl FixtureViewerSource {
     }
 
     /// An `Edited` with a caret on page one at `revision`.
-    fn edited(revision: u64, can_redo: bool) -> Edited {
+    fn edited(revision: u64, content: u64, can_redo: bool) -> Edited {
         use beebeeb_office_protocol::office::{Dirty, ListKind, Marks, PageRect, ParaStyle, RectPt, TextAlign};
         Edited {
+            content,
             revision,
             caret: Some(PageRect {
                 page: 0,
@@ -1146,8 +1161,28 @@ impl ViewerSource for FixtureViewerSource {
             return false;
         }
         self.edit_revision += 1;
-        let can_redo = matches!(op, EditOp::Undo);
-        let answer = Self::edited(self.edit_revision, can_redo);
+        match op {
+            EditOp::Undo => {
+                if let Some(back) = self.content_undo.pop() {
+                    self.content_redo.push(self.edit_content);
+                    self.edit_content = back;
+                }
+            }
+            EditOp::Redo => {
+                if let Some(forward) = self.content_redo.pop() {
+                    self.content_undo.push(self.edit_content);
+                    self.edit_content = forward;
+                }
+            }
+            _ => {
+                self.content_undo.push(self.edit_content);
+                self.content_redo.clear();
+                self.content_made += 1;
+                self.edit_content = self.content_made;
+            }
+        }
+        let can_redo = !self.content_redo.is_empty();
+        let answer = Self::edited(self.edit_revision, self.edit_content, can_redo);
         self.edit_answers.push(EditAnswer::Edited(answer));
         true
     }
@@ -1155,7 +1190,7 @@ impl ViewerSource for FixtureViewerSource {
     fn hit(&mut self, file_id: &str, _page: u32, _x_pt: f32, _y_pt: f32, _mode: HitMode) -> bool {
         self.calls.push(format!("hit {file_id}"));
         file_id == board::DOCX && {
-            self.edit_answers.push(EditAnswer::Edited(Self::edited(self.edit_revision, false)));
+            self.edit_answers.push(EditAnswer::Edited(Self::edited(self.edit_revision, self.edit_content, !self.content_redo.is_empty())));
             true
         }
     }

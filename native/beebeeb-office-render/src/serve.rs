@@ -438,13 +438,13 @@ fn answer_edit(id: u32, ask: Ask, session: &mut Session, answers: &mut Answers<'
             send_edited(id, done, pages, answers)
         }
         Ask::SaveSize => match doc.save() {
-            Ok((bytes, revision)) => {
+            Ok((bytes, revision, content)) => {
                 let len = bytes.len() as u64;
                 if len > MAX_SAVE_BYTES {
                     return answers.error(id, ErrorCode::TooLarge);
                 }
                 let token = saves.hold(bytes);
-                answers.send(id, &Message::SaveReady(SaveReady { token, len, revision }))
+                answers.send(id, &Message::SaveReady(SaveReady { token, len, revision, content }))
             }
             Err(code) => answers.error(id, code),
         },

@@ -1,6 +1,8 @@
 //! What a change that left the window's thread became, applied to the open file.
 
 use super::source::{OpenFile, SaveOutcome, Settled};
+#[cfg(test)]
+use super::source::SavedAt;
 use super::office_over::Over;
 use super::{Dialog, Ui};
 use crate::frames::office::edit::save::Seen;
@@ -90,9 +92,10 @@ impl Ui {
             }
             Settled::Conflict(other) => self.outcome(SaveOutcome::Conflict(other)),
             // The save on its way was made from this revision: that is what it lands as.
-            Settled::SavedRevision(revision) => {
+            Settled::SavedRevision(at) => {
                 if let Some(sent) = self.office.save.as_mut() {
-                    sent.revision = revision;
+                    sent.revision = at.revision;
+                    sent.content = at.content;
                 }
             }
             // The version on screen stays until Show it; a second one replaces the first banner's time.
@@ -169,6 +172,7 @@ mod tests {
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
         edit.revision = 1;
+        edit.content = 1;
         ui.office.edit = Some(edit);
         (ui, settled)
     }
@@ -179,7 +183,8 @@ mod tests {
         ui.office_save();
         // Typed during the save, and the helper had serialised revision 1.
         ui.office.edit.as_mut().expect("edit").revision = 3;
-        settled.borrow_mut().push_back(Settled::SavedRevision(1));
+        ui.office.edit.as_mut().expect("edit").content = 3;
+        settled.borrow_mut().push_back(Settled::SavedRevision(SavedAt { revision: 1, content: 1 }));
         settled.borrow_mut().push_back(Settled::Saved {
             id: ui.file.id.clone(),
             name: ui.file.name.clone(),
@@ -192,6 +197,7 @@ mod tests {
         assert!(ui.office_settle_save());
         let edit = ui.office.edit.as_ref().expect("edit");
         assert_eq!(edit.saved_revision, 1);
+        assert_eq!(edit.saved_content, 1);
         assert!(edit.unsaved(), "revision 3 is still unsaved");
     }
 

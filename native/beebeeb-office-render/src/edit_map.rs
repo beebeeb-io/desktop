@@ -222,6 +222,7 @@ pub fn page_sizes(sizes_pt: &[(f32, f32)]) -> Vec<PageSize> {
 pub fn change(c: e::Change) -> Edited {
     Edited {
         revision: c.revision,
+        content: c.content,
         caret: c.caret.map(page_rect),
         selection: c.selection.into_iter().map(page_rect).collect(),
         can_undo: c.can_undo,
