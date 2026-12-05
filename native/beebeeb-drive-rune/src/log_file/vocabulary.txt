@@ -56,6 +56,7 @@ another
 answer
 answer_ms
 answered
+answered_ms
 anyway
 api
 app
@@ -113,6 +114,7 @@ beebeeb
 beebeeb-sync
 before
 began
+begun_ms
 being
 belong
 belongs
@@ -456,6 +458,7 @@ guarded
 h264
 had
 half-made
+hand
 handed-over
 handle
 has
@@ -529,6 +532,7 @@ itself
 joined
 joined_ms
 journal
+kb
 keep
 keep-mine
 keeping
@@ -536,7 +540,6 @@ keeps
 kept
 kept-folder
 key
-keys
 kind
 known
 landed
@@ -604,6 +607,7 @@ materialized
 max
 max_attempts
 max_bytes
+max_ms
 max_new_uploads
 may
 mb
@@ -746,6 +750,7 @@ pace
 paced
 page
 pages
+pages_changed
 panic
 panicked
 parallel
@@ -807,6 +812,7 @@ presentation_read_failed
 presented
 preserved
 preserving
+presses
 preview
 previews
 previous
@@ -998,6 +1004,7 @@ seen_ms
 self-minted
 sender
 sent
+sent_ms
 seq_id
 served
 server
@@ -1243,6 +1250,7 @@ vp9
 w2
 w3
 wait
+wait_ms
 wait_secs
 waiting
 waits
