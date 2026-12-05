@@ -634,6 +634,48 @@ impl<C: CredentialStores> EnginePhotos<C> {
         view.pixels.clone()
     }
 
+    /// dm-172: the open photo's picture and what the chip says of it. The stored preview once it is decoded, else
+    /// the large thumbnail, else the medium one uncropped (asked at once, so a refused or late large never leaves
+    /// the stage empty); each replaces the last when it arrives. The chip: "Loading preview" while the stored preview
+    /// or the large one is on its way, "Thumbnail" when only the medium one could be had, the stored preview's size
+    /// and format once it shows; empty (the chip's "Preview") over the large thumbnail alone.
+    fn preview_picture(&self, id: PhotoId) -> (Option<Pixels>, String) {
+        let Some(photo) = self.file_of(id) else { return (None, String::new()) };
+        let (picture, shown) = if let Some(stored) = self.stored_preview(id) {
+            (Some(stored), Some(Shown::Stored))
+        } else if let Some(large) = self.thumbs.picture(&photo.id, ThumbCut::Whole) {
+            (Some(large), Some(Shown::Large))
+        } else if let Some(medium) = self.thumbs.picture(&photo.id, ThumbCut::WholeMedium) {
+            (Some(medium), Some(Shown::Medium))
+        } else {
+            (None, None)
+        };
+        let on_its_way = self.thumbs.busy();
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(view) = hold
+            .as_mut()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp(&self.engine) && self.engine.has_session())
+        else {
+            return (picture, String::new());
+        };
+        if shown.is_some() {
+            view.first = view.first.or(shown);
+            view.last = shown;
+        }
+        let looking = view.loading.is_some() || !view.asked;
+        let words = match shown {
+            Some(Shown::Stored) => view.words.clone(),
+            _ if looking || on_its_way => "Loading preview".to_string(),
+            Some(Shown::Medium) => "Thumbnail".to_string(),
+            Some(Shown::Large) => String::new(),
+            None => "Loading preview".to_string(),
+        };
+        if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
+            view.log_open();
+        }
+        (picture, words)
+    }
+
     /// The preview view of the open photo `id`, if it is the one held for this session.
     fn view_of<R>(&self, id: PhotoId, read: impl FnOnce(&StoredView) -> R) -> Option<R> {
         let photo = self.file_of(id)?;
@@ -1536,48 +1578,6 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             Shape::Preview => return self.preview_picture(id).0,
         };
         self.thumbs.picture(&photo.id, cut)
-    }
-
-    /// dm-172: the open photo's picture and what the chip says of it. The stored preview once it is decoded, else
-    /// the large thumbnail, else the medium one uncropped (asked at once, so a refused or late large never leaves
-    /// the stage empty); each replaces the last when it arrives. The chip: "Loading preview" while the stored preview
-    /// or the large one is on its way, "Thumbnail" when only the medium one could be had, the stored preview's size
-    /// and format once it shows; empty (the chip's "Preview") over the large thumbnail alone.
-    fn preview_picture(&self, id: PhotoId) -> (Option<Pixels>, String) {
-        let Some(photo) = self.file_of(id) else { return (None, String::new()) };
-        let (picture, shown) = if let Some(stored) = self.stored_preview(id) {
-            (Some(stored), Some(Shown::Stored))
-        } else if let Some(large) = self.thumbs.picture(&photo.id, ThumbCut::Whole) {
-            (Some(large), Some(Shown::Large))
-        } else if let Some(medium) = self.thumbs.picture(&photo.id, ThumbCut::WholeMedium) {
-            (Some(medium), Some(Shown::Medium))
-        } else {
-            (None, None)
-        };
-        let on_its_way = self.thumbs.busy();
-        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(view) = hold
-            .as_mut()
-            .filter(|view| view.file_id == photo.id && view.stamp == stamp(&self.engine) && self.engine.has_session())
-        else {
-            return (picture, String::new());
-        };
-        if shown.is_some() {
-            view.first = view.first.or(shown);
-            view.last = shown;
-        }
-        let looking = view.loading.is_some() || !view.asked;
-        let words = match shown {
-            Some(Shown::Stored) => view.words.clone(),
-            _ if looking || on_its_way => "Loading preview".to_string(),
-            Some(Shown::Medium) => "Thumbnail".to_string(),
-            Some(Shown::Large) => String::new(),
-            None => "Loading preview".to_string(),
-        };
-        if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
-            view.log_open();
-        }
-        (picture, words)
     }
 
     fn older_preview(&self, id: PhotoId) -> Option<OlderPreview> {
