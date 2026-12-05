@@ -477,7 +477,7 @@ impl<S: Starter> Worker<S> {
     }
 
     /// Dm-176: an edit's answer came: its op's time in the helper, and whether pages changed.
-    fn note_edit(&mut self, at: Instant, message: &Message) {
+    fn note_edit_answer(&mut self, at: Instant, message: &Message) {
         let (Some(run), Message::Edited(got)) = (self.run.as_mut(), message) else {
             return;
         };
@@ -866,7 +866,7 @@ impl<S: Starter> Worker<S> {
             // The editor's guard: the file opens in the viewer instead, and the window says why.
             (Asked::Open, Message::EditGuarded(guarded)) => self.edit_guarded(guarded),
             (Asked::Edit(asked), message) => {
-                self.note_edit(at, &message);
+                self.note_edit_answer(at, &message);
                 self.edit_answer(asked, message)
             }
             // Cancelled: its answer is checked for id, order and kind (above), then discarded with its section.
