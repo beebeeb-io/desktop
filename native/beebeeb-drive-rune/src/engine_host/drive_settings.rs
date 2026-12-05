@@ -1237,6 +1237,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         if pane == Pane::Storage {
             self.ask_usage();
             self.send(Ask::Trash);
+            self.send(Ask::Previews);
         }
         if matches!(pane, Pane::Insights | Pane::Storage) {
             let fresh = self.insights_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
