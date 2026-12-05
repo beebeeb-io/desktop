@@ -1045,3 +1045,156 @@ fn w31_an_original_no_decoder_here_opens_is_refused_by_name_before_any_download(
         assert_eq!(original_refused_for(name), None, "{name}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// dm-159: the viewer's stored preview, and the upgrade of a lower one
+// ---------------------------------------------------------------------------
+
+use crate::engine_host::preview_upgrade::{PreviewUpgrades, UpgradeFrom, UpgradeState};
+use beebeeb_engine::photo_previews::{PreviewFormat, PreviewSetting};
+
+/// Upgrades that record what they were asked and answer the state a test sets.
+#[derive(Default)]
+struct Upgrades {
+    starts: Mutex<Vec<(String, UpgradeFrom, u32)>>,
+    state: Mutex<Option<UpgradeState>>,
+}
+
+impl PreviewUpgrades for Upgrades {
+    fn start(&self, file_id: &str, setting: PreviewSetting, from: UpgradeFrom) -> bool {
+        self.starts.lock().unwrap().push((file_id.to_string(), from, setting.px));
+        true
+    }
+    fn state(&self, _file_id: &str) -> UpgradeState {
+        (*self.state.lock().unwrap()).unwrap_or(UpgradeState::Running { done: 1, total: 2 })
+    }
+}
+
+fn pixels_of(width: u32, height: u32) -> Pixels {
+    let pixels = Pixels::new();
+    pixels.set(width, height, vec![200; (width * height * 4) as usize]);
+    pixels
+}
+
+fn setting(px: u32) -> PreviewSetting {
+    PreviewSetting { enabled: true, format: PreviewFormat::Heic, px }
+}
+
+fn looked(verdict: Verdict, stored: Option<(u32, &str)>, px: u32) -> Looked {
+    Looked {
+        verdict,
+        stored: stored.map(|(side, words)| (pixels_of(side, side), words.to_string())),
+        setting: Some(setting(px)),
+    }
+}
+
+/// Opens the first photo as the viewer does (it draws the preview) and pumps until its look is answered.
+fn view_with(source: &mut Source, says: Looked, id: PhotoId) {
+    *source.look_says.lock().unwrap() = Some(says);
+    // The large thumbnail first: the draw only asks.
+    let _ = source.thumbnail(id, Shape::Preview);
+    let deadline = Instant::now() + WAIT;
+    while source.preview.lock().unwrap().as_ref().is_none_or(|view| view.loading.is_some()) {
+        source.pump();
+        assert!(Instant::now() < deadline, "the look never answered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.pump();
+}
+
+#[test]
+fn dm_159_the_chip_says_the_stored_previews_real_size_and_format_and_the_picture_is_its() {
+    let fake = fake("preview-chip");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "", "nothing looked at yet: the thumbnail's \"Preview\"");
+    view_with(&mut source, looked(Verdict::Fine, Some((6, "4K HEIC")), 3840), harbour);
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
+    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((6, 6)), "the stored preview is the picture");
+    assert_eq!(source.older_preview(harbour), None, "current: nothing is said");
+}
+
+#[test]
+fn dm_159_a_lower_preview_of_an_own_photo_here_is_upgraded_once_by_itself_and_done_swaps_the_picture() {
+    let fake = fake("preview-local");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let upgrades = Arc::new(Upgrades::default());
+    source.upgrades = upgrades.clone();
+    view_with(&mut source, looked(Verdict::Lower { local: true }, Some((4, "2K JPEG")), 3840), harbour);
+    assert_eq!(upgrades.starts.lock().unwrap().as_slice(), [(HARBOUR.to_string(), UpgradeFrom::LocalCopy, 3840)]);
+    assert_eq!(source.older_preview(harbour), Some(OlderPreview::Making));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "2K JPEG");
+    for _ in 0..5 {
+        source.pump();
+    }
+    assert_eq!(upgrades.starts.lock().unwrap().len(), 1, "one upgrade, not one per pump");
+    assert!(!source.make_preview(harbour), "no second one by a press");
+
+    // Done: the old picture stays until the new one is decoded, then it is replaced.
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, Some((8, "4K JPEG")), 3840));
+    *upgrades.state.lock().unwrap() = Some(UpgradeState::Done);
+    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((4, 4)));
+    let deadline = Instant::now() + WAIT;
+    while source.viewing(harbour).unwrap().preview_format != "4K JPEG" {
+        source.pump();
+        assert!(Instant::now() < deadline, "the new preview never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((8, 8)));
+    assert_eq!(source.older_preview(harbour), None);
+    assert_eq!(upgrades.starts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn dm_159_a_lower_preview_of_an_online_only_photo_offers_make_in_the_settings_size_and_starts_with_a_download() {
+    for (px, size) in [(2560, "2K"), (3840, "4K")] {
+        let fake = fake("preview-online");
+        let (_engine, mut source, _store, _dir) = signed_in(&fake);
+        open(&mut source);
+        let harbour = shown(&source)[0][0];
+        let upgrades = Arc::new(Upgrades::default());
+        source.upgrades = upgrades.clone();
+        view_with(&mut source, looked(Verdict::Lower { local: false }, Some((4, "2K JPEG")), px), harbour);
+        assert_eq!(source.older_preview(harbour), Some(OlderPreview::Make { size }));
+        assert!(upgrades.starts.lock().unwrap().is_empty(), "nothing starts before the press");
+        assert!(source.make_preview(harbour));
+        assert_eq!(upgrades.starts.lock().unwrap().as_slice(), [(HARBOUR.to_string(), UpgradeFrom::Download, px)]);
+        assert_eq!(source.older_preview(harbour), Some(OlderPreview::Making));
+    }
+}
+
+#[test]
+fn dm_159_another_persons_photo_shows_the_notice_only() {
+    let fake = fake("preview-other");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let upgrades = Arc::new(Upgrades::default());
+    source.upgrades = upgrades.clone();
+    view_with(&mut source, looked(Verdict::Another, None, 3840), harbour);
+    assert_eq!(source.older_preview(harbour), Some(OlderPreview::Notice));
+    assert!(!source.make_preview(harbour));
+    assert!(upgrades.starts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dm_159_sizes_and_verdicts() {
+    assert_eq!([3840, 2560, 1920, 1280].map(px_label), ["4K", "2K", "1080p", "720p"]);
+    let state = |has_preview, px| PreviewState {
+        id: "x".into(),
+        has_preview,
+        format: has_preview.then_some(PreviewFormat::Jpeg),
+        px,
+        bytes: None,
+        updated_at: None,
+        size: None,
+    };
+    let at4k = setting(3840);
+    assert_eq!(verdict_of(None, at4k, true), Verdict::Another);
+    assert_eq!(verdict_of(Some(&state(true, Some(3840))), at4k, true), Verdict::Fine);
+    assert_eq!(verdict_of(Some(&state(true, Some(2560))), at4k, false), Verdict::Lower { local: false });
+    assert_eq!(verdict_of(Some(&state(false, None)), at4k, true), Verdict::Lower { local: true });
+}

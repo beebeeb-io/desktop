@@ -6,7 +6,7 @@ use rune::{Color, El, SurfaceFit, col, el, row};
 
 use super::chrome::{self, Bar, rgb, style};
 use super::grid::{length, megabytes, thousands};
-use super::source::{Kind, Shape, Viewing};
+use super::source::{Kind, OlderPreview, Shape, Viewing, chip_words};
 use super::{Intent, Menu, Original, Ui, icons, overlay};
 use crate::State;
 use crate::theme::tokens::Theme;
@@ -64,7 +64,7 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
                 .child(
                     tab(
                         0,
-                        format!("Preview \u{00B7} {}", viewing.preview_format),
+                        chip_words(&viewing.preview_format),
                         original == Original::Preview,
                         t,
                     )
@@ -198,6 +198,10 @@ pub fn live_for(
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "viewer_preview_tests.rs"]
+mod viewer_preview_tests;
 
 /// The stage's picture of a video the player plays: the player's frame, scaled to fit, and the player's bar on it
 /// (the drawing of `viewers::video::bar`, shared with a video opened from Files).
@@ -425,6 +429,32 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
 
     if let Some(toast) = &ui.toast {
         stage = stage.child(overlay::toast_layer(toast, 118.0, false, t));
+    } else if viewing.kind == Kind::Photo
+        && let Some(older) = ui.source.older_preview(viewer.id)
+    {
+        stage = stage.child(older_notice(viewer.id, &older, t));
     }
     stage
+}
+
+/// The older-preview notice (undrawn: the DW-0608 pill over the strip, the chip of DW-0605 above showing the stored
+/// size): what is wrong, and what happens, with the Make button where the photo is online only.
+pub fn older_notice(id: super::source::PhotoId, older: &OlderPreview, t: &Theme) -> El {
+    let action = older.button().map(|words| {
+        row()
+            .key("ph-make-preview")
+            .role("button")
+            .label(words.clone())
+            .center_y()
+            .focusable(true)
+            .on_press(move |s: &mut State| {
+                s.photos.source.make_preview(id);
+            })
+            .child(kit::label("ph-make-preview-label", words, crate::ui::toast::ACTION, t.text))
+    });
+    row()
+        .key("ph-older-layer")
+        .pin(Some(0.0), None, Some(0.0), Some(118.0))
+        .center()
+        .child(crate::ui::toast::toast_with("ph-older", older.words(), crate::ui::toast::Lead::None, action, t))
 }

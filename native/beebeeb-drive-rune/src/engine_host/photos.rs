@@ -40,7 +40,7 @@
 //! Must not: log a name, an id or a path.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -56,8 +56,11 @@ use super::media::HelperPicture;
 use super::stamp::{Stamp, stamp};
 use super::thumbs::EngineThumbStore;
 use crate::frames::files::source::{Action, ActionError, Change};
+use super::preview_upgrade::{NoUpgrades, PreviewUpgrades, UpgradeFrom, UpgradeState};
+use beebeeb_engine::photo_previews::{PreviewGrade, PreviewSetting, PreviewState};
+use beebeeb_engine::preview_store::{PictureFormat, StoredPicture};
 use crate::frames::photos::source::{
-    Answered, BackupStatus, Day, Detail, Device, DeviceKind, Folder, Kind, Left, Loaded, Photo, PhotoId, PhotosSource,
+    OlderPreview, Answered, BackupStatus, Day, Detail, Device, DeviceKind, Folder, Kind, Left, Loaded, Photo, PhotoId, PhotosSource,
     OriginalAnswer, Pumped, Shape, SourceRef, StripItem, Totals, Viewing,
 };
 use crate::engine_host::viewer::viewer_picture;
@@ -130,7 +133,147 @@ enum Answer {
     OriginalProgress(u64, u64, u64),
     /// The original with this job number: decoded, or not.
     OriginalDone(u64, Result<Pixels, ()>),
+    /// dm-159: the look at the stored preview of this file, with this number, is done.
+    Preview(u64, String, Box<Looked>),
 }
+
+/// dm-159: how the stored preview of the open photo stands against the account's setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Not known (nothing asked yet, or the answer failed): nothing is said.
+    Unknown,
+    /// At the setting's size or larger.
+    Fine,
+    /// Not the account's own file: only its owner can make a better preview.
+    Another,
+    /// Lower or missing: `local`: the original is on this PC.
+    Lower { local: bool },
+}
+
+/// What one look at a photo's stored preview found. Pixels are memory only.
+struct Looked {
+    verdict: Verdict,
+    /// The stored preview, decoded, with its real size and format ("4K HEIC").
+    stored: Option<(Pixels, String)>,
+    /// The account's setting, when it was read.
+    setting: Option<PreviewSetting>,
+}
+
+/// The stored preview of the photo that is open, as far as this source has looked (dm-159). Memory only.
+struct StoredView {
+    file_id: String,
+    stamp: Stamp,
+    /// The look on its way, by number.
+    loading: Option<u64>,
+    /// A look was asked for this photo (a failed one is not asked again by a draw).
+    asked: bool,
+    pixels: Option<Pixels>,
+    /// "4K HEIC"; empty while only the thumbnail shows.
+    words: String,
+    verdict: Verdict,
+    setting: Option<PreviewSetting>,
+    /// An upgrade of this photo's preview is running.
+    making: bool,
+    /// The upgrade was started by itself once for this photo: not again.
+    tried: bool,
+}
+
+/// How a long edge is said: "4K", "2K", "1080p", "720p".
+pub(crate) fn px_label(px: u32) -> &'static str {
+    match px {
+        3000.. => "4K",
+        2200..=2999 => "2K",
+        1600..=2199 => "1080p",
+        _ => "720p",
+    }
+}
+
+fn format_label(format: PictureFormat) -> &'static str {
+    match format {
+        PictureFormat::Heic => "HEIC",
+        PictureFormat::Jpeg => "JPEG",
+        PictureFormat::Png => "PNG",
+        PictureFormat::Webp => "WebP",
+    }
+}
+
+/// The verdict for a photo: `state` is what the server lists for it (`None`: not the account's own), `local` whether
+/// its original is on this PC.
+fn verdict_of(state: Option<&PreviewState>, setting: PreviewSetting, local: bool) -> Verdict {
+    match state.map(|state| state.grade(setting)) {
+        None => Verdict::Another,
+        Some(PreviewGrade::Current) => Verdict::Fine,
+        Some(PreviewGrade::Lower { .. } | PreviewGrade::Missing) => Verdict::Lower { local },
+    }
+}
+
+/// The look at one photo's stored preview, on a worker: the account's setting, the server's facts of the photo, the
+/// stored preview (from the store, else fetched) decoded, and whether the original is on this PC. Any failure is
+/// `Unknown` (nothing is said); a preview that does not decode leaves the thumbnail.
+fn look_at<C: CredentialStores>(
+    engine: &Engine<C>,
+    session: SessionGeneration,
+    file_id: &str,
+    states: &Mutex<StatesHeld>,
+) -> Looked {
+    let unknown = Looked { verdict: Verdict::Unknown, stored: None, setting: None };
+    let Ok(setting) = engine.photo_previews_setting_for(session) else {
+        return unknown;
+    };
+    let held = states
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(at, when, _)| *at == session && when.elapsed() < STATES_FRESH_FOR)
+        .map(|(_, _, map)| map.clone());
+    let map = match held {
+        Some(map) => map,
+        None => {
+            let Ok(read) = engine.preview_states_for(session) else {
+                return unknown;
+            };
+            let map = Arc::new(read);
+            *states.lock().unwrap_or_else(PoisonError::into_inner) = Some((session, Instant::now(), map.clone()));
+            map
+        }
+    };
+    let state = map.get(file_id);
+    let local = matches!(engine.local_picture_copy_for(session, file_id, ORIGINAL_MAX), Ok(Some(_)));
+    let stored = state.filter(|state| state.has_preview).and_then(|state| {
+        let picture = engine.stored_preview_for(session, file_id, state).ok()?;
+        let words = format!("{} {}", px_label(picture.px), format_label(picture.format));
+        Some((decode_stored(&picture)?, words))
+    });
+    Looked { verdict: verdict_of(state, setting, local), stored, setting: Some(setting) }
+}
+
+/// A stored preview as pixels, on this (a worker's) thread: JPEG, PNG and WebP in this process as every picture
+/// here; a HEIC through the confined decoder (the Office service on a Mac, the media helper on Windows).
+fn decode_stored(picture: &StoredPicture) -> Option<Pixels> {
+    match picture.format {
+        PictureFormat::Heic => decode_heic(&picture.bytes, picture.px),
+        _ => decode(&picture.bytes),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_heic(bytes: &[u8], px: u32) -> Option<Pixels> {
+    use beebeeb_office_protocol::office::PictureKind;
+    let thumbs = super::thumbs::mac::decode_at(bytes, PictureKind::Heic, px.clamp(1, 3840))?;
+    let pixels = Pixels::new();
+    pixels.set(thumbs.width, thumbs.height, thumbs.rgba.to_vec());
+    Some(pixels)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_heic(bytes: &[u8], _px: u32) -> Option<Pixels> {
+    super::media::helper_pixels(bytes).ok()
+}
+
+/// How long the server's list of the account's previews is kept for the next photo opened.
+const STATES_FRESH_FOR: Duration = Duration::from_secs(60);
+
+type StatesHeld = Option<(SessionGeneration, Instant, Arc<HashMap<String, PreviewState>>)>;
 
 /// The original that is downloading for the open photo (one at a time), or is held decoded: memory only.
 struct OriginalJob {
@@ -270,6 +413,15 @@ pub struct EnginePhotos<C: CredentialStores> {
     /// Tests only: what the next original's download answers.
     #[cfg(test)]
     fetch_says: Option<FakeFetch>,
+    /// dm-159: the stored preview of the open photo, and the upgrades of lower ones (dm-160 declares, dm-162 fills).
+    preview: Mutex<Option<StoredView>>,
+    previews: std::sync::atomic::AtomicU64,
+    /// The server's preview facts of the account's media, kept for a minute.
+    states: Arc<Mutex<StatesHeld>>,
+    upgrades: Arc<dyn PreviewUpgrades + Send + Sync>,
+    /// Tests only: what the next look answers in the engine's place.
+    #[cfg(test)]
+    look_says: Mutex<Option<Looked>>,
     /// What the changes did and the window has not taken yet.
     answered: Vec<Answered>,
     /// Something changed outside an answer: the next pump says so.
@@ -315,6 +467,12 @@ impl<C: CredentialStores> EnginePhotos<C> {
             originals: 0,
             #[cfg(test)]
             fetch_says: None,
+            preview: Mutex::new(None),
+            previews: std::sync::atomic::AtomicU64::new(0),
+            states: Arc::new(Mutex::new(None)),
+            upgrades: Arc::new(NoUpgrades),
+            #[cfg(test)]
+            look_says: Mutex::new(None),
             offered: HashMap::new(),
             answered: Vec::new(),
             dirty: false,
@@ -322,6 +480,81 @@ impl<C: CredentialStores> EnginePhotos<C> {
             keep_says: None,
             photos_folders: Default::default(),
         }
+    }
+
+    /// The upgrades of lower previews (dm-162's; until then none starts).
+    pub fn with_upgrades(mut self, upgrades: Arc<dyn PreviewUpgrades + Send + Sync>) -> Self {
+        self.upgrades = upgrades;
+        self
+    }
+
+    /// Starts the look at the stored preview of `view`'s photo on a worker of its own; the answer arrives through
+    /// `pump`. Never waits.
+    fn start_look(&self, view: &mut StoredView) {
+        let number = self.previews.fetch_add(1, Ordering::SeqCst) + 1;
+        view.loading = Some(number);
+        view.asked = true;
+        let (engine, answers, states) = (self.engine.clone(), self.answers.clone(), self.states.clone());
+        let (file_id, session) = (view.file_id.clone(), view.stamp.0);
+        #[cfg(test)]
+        let fake = self.look_says.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let started = std::thread::Builder::new().name("photos-preview".into()).spawn(move || {
+            let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if let Some(fake) = fake {
+                    return fake;
+                }
+                look_at(&engine, session, &file_id, &states)
+            }))
+            .unwrap_or(Looked { verdict: Verdict::Unknown, stored: None, setting: None });
+            let _ = answers.send(Answer::Preview(number, file_id, Box::new(looked)));
+            engine.wake_host();
+        });
+        if started.is_err() {
+            log("photos: could not start the worker");
+            view.loading = None;
+        }
+    }
+
+    /// The decoded stored preview of the open photo `id`, once it is here; asks for it the first time the photo is
+    /// drawn open (a worker; nothing waits).
+    fn stored_preview(&self, id: PhotoId) -> Option<Pixels> {
+        let photo = self.file_of(id)?;
+        if photo.video || !self.engine.has_session() {
+            return None;
+        }
+        let stamp = stamp(&self.engine);
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        if !hold.as_ref().is_some_and(|view| view.file_id == photo.id && view.stamp == stamp) {
+            *hold = Some(StoredView {
+                file_id: photo.id.clone(),
+                stamp,
+                loading: None,
+                asked: false,
+                pixels: None,
+                words: String::new(),
+                verdict: Verdict::Unknown,
+                setting: None,
+                making: false,
+                tried: false,
+            });
+        }
+        let view = hold.as_mut()?;
+        if !view.asked {
+            self.start_look(view);
+        }
+        view.pixels.clone()
+    }
+
+    /// The preview view of the open photo `id`, if it is the one held for this session.
+    fn view_of<R>(&self, id: PhotoId, read: impl FnOnce(&StoredView) -> R) -> Option<R> {
+        let photo = self.file_of(id)?;
+        if !self.engine.has_session() {
+            return None;
+        }
+        let stamp = stamp(&self.engine);
+        let hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        hold.as_ref().filter(|view| view.file_id == photo.id && view.stamp == stamp).map(read)
     }
 
     /// The session or the account is not the one the last look saw: nothing of the earlier one is kept.
@@ -352,6 +585,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
         self.hidden.clear();
         self.back.clear();
         self.keeping.clear();
+        *self.preview.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.states.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.end_original();
         self.original_answers.clear();
         self.offered.clear();
@@ -496,6 +731,63 @@ impl<C: CredentialStores> EnginePhotos<C> {
             ));
             self.dirty = true;
         }
+    }
+
+    /// dm-159: what the looks at the stored preview found goes onto the open photo's view; a lower preview of an own
+    /// photo whose original is on this PC is upgraded by itself, once; an upgrade that is Done is looked at again (the
+    /// new preview replaces the picture when it is decoded, never before: no flash).
+    fn take_preview_answers(&mut self, arrived: Vec<(u64, String, Box<Looked>)>) {
+        let now = stamp(&self.engine);
+        let mut changed = false;
+        {
+            let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(view) = hold.as_mut() else { return };
+            if !self.engine.has_session() || view.stamp != now {
+                *hold = None;
+                return;
+            }
+            let mut started_now = false;
+            for (number, file_id, looked) in arrived {
+                if view.loading != Some(number) || view.file_id != file_id {
+                    continue;
+                }
+                view.loading = None;
+                changed = true;
+                let Looked { verdict, stored, setting } = *looked;
+                if let Some((pixels, words)) = stored {
+                    view.pixels = Some(pixels);
+                    view.words = words;
+                }
+                view.verdict = verdict;
+                if setting.is_some() {
+                    view.setting = setting;
+                }
+                if let (Verdict::Lower { local: true }, false, false, Some(setting)) =
+                    (verdict, view.tried, view.making, view.setting)
+                {
+                    view.tried = true;
+                    view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::LocalCopy);
+                    started_now = view.making;
+                    changed = true;
+                }
+            }
+            if view.making && view.loading.is_none() && !started_now {
+                match self.upgrades.state(&view.file_id) {
+                    UpgradeState::Running { .. } => {}
+                    UpgradeState::Done => {
+                        view.making = false;
+                        *self.states.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        self.start_look(view);
+                        changed = true;
+                    }
+                    UpgradeState::Idle | UpgradeState::Failed(_) => {
+                        view.making = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.dirty |= changed;
     }
 
     /// What the moves to and from Trash answered: the photos Beebeeb moved leave the library, the ones it put back
@@ -865,6 +1157,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.look(&now);
         let here = self.engine.has_session();
         let mut progress: Option<(u64, u64, u64)> = None;
+        let mut preview_arrived = Vec::new();
         while let Ok(answer) = self.inbox.try_recv() {
             match answer {
                 Answer::OriginalProgress(number, done, total) => {
@@ -872,6 +1165,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                         progress = Some((number, done, total));
                     }
                 }
+                Answer::Preview(number, file_id, looked) => preview_arrived.push((number, file_id, looked)),
                 Answer::OriginalDone(number, decoded) => {
                     let Some(job) = self.original.as_mut().filter(|job| job.number == number) else {
                         continue;
@@ -954,6 +1248,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         {
             self.original_answers.push(OriginalAnswer::Progress { id, done, total });
         }
+        self.take_preview_answers(preview_arrived);
         self.take_trash_answers();
         if self.again && self.reading.is_none() {
             self.again = false;
@@ -963,6 +1258,12 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         Pumped {
             changed: std::mem::take(&mut self.dirty) || arrived,
             busy: self.reading.is_some()
+                || self
+                    .preview
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|view| view.loading.is_some() || view.making)
                 || !self.keeping.is_empty()
                 || self.thumbs.busy()
                 || self.original.as_ref().is_some_and(|job| job.pixels.is_none()),
@@ -1145,7 +1446,47 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             Shape::Strip => ThumbCut::Strip,
             Shape::Preview => ThumbCut::Whole,
         };
+        // The open photo's picture: the stored preview once it is decoded, until then the large thumbnail.
+        if shape == Shape::Preview
+            && let Some(stored) = self.stored_preview(id)
+        {
+            return Some(stored);
+        }
         self.thumbs.picture(&photo.id, cut)
+    }
+
+    fn older_preview(&self, id: PhotoId) -> Option<OlderPreview> {
+        self.view_of(id, |view| match view.verdict {
+            Verdict::Another => Some(OlderPreview::Notice),
+            Verdict::Lower { .. } if view.making => Some(OlderPreview::Making),
+            Verdict::Lower { local: false } => {
+                Some(OlderPreview::Make { size: px_label(view.setting?.px) })
+            }
+            _ => None,
+        })
+        .flatten()
+    }
+
+    fn make_preview(&mut self, id: PhotoId) -> bool {
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(photo) = self.file_of(id) else { return false };
+        let Some(view) = hold
+            .as_mut()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp(&self.engine) && self.engine.has_session())
+        else {
+            return false;
+        };
+        let (Verdict::Lower { local: false }, false, Some(setting)) = (view.verdict, view.making, view.setting) else {
+            return false;
+        };
+        view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::Download);
+        let started = view.making;
+        drop(hold);
+        if started {
+            // The poll watches it from here.
+            self.engine.wake_host();
+        }
+        started
     }
 
     fn viewing(&self, id: PhotoId) -> Option<Viewing> {
@@ -1181,8 +1522,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             // A photo outside Backups: it is in the account's own folders.
             device: photo.device.clone().unwrap_or_else(|| "Files".into()),
             name: photo.name.clone(),
-            // The stored picture's format is not known here; it is shown as it was stored.
-            preview_format: "as stored".into(),
+            // The stored preview's real size and format, once it is here; until then the chip says "Preview".
+            preview_format: self.view_of(id, |view| view.words.clone()).unwrap_or_default(),
             original_bytes: photo.bytes,
             position: (
                 at.map_or(1, |at| at as u64 + 1),

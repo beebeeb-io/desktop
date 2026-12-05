@@ -162,6 +162,7 @@ const SCENES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0604", |s| crate::frames::photos::set_scene(s, "DW-0604")),
     ("DW-0605", |s| crate::frames::photos::set_scene(s, "DW-0605")),
     ("DW-0605b", |s| crate::frames::photos::set_scene(s, "DW-0605b")),
+    ("DW-0605c", |s| crate::frames::photos::set_scene(s, "DW-0605c")),
     ("DW-0606", |s| crate::frames::photos::set_scene(s, "DW-0606")),
     ("DW-0607", |s| crate::frames::photos::set_scene(s, "DW-0607")),
     ("DW-0608", |s| crate::frames::photos::set_scene(s, "DW-0608")),
