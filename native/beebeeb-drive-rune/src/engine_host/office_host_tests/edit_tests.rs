@@ -17,7 +17,7 @@ fn page_rect(page: u32, x: f32, y: f32, w: f32, h: f32) -> office::PageRect {
 
 fn edited(revision: u64, caret: Option<office::PageRect>) -> office::Edited {
     office::Edited {
-        content: 0,
+        content: revision,
         revision,
         caret,
         selection: Vec::new(),

@@ -685,7 +685,7 @@ fn first_body(source: &mut EngineViewerSource<TestEngine>, id: &str) -> Body {
 /// An `Edited` at `revision` (a caret on page one, nothing selected).
 pub(super) fn edited(revision: u64, dirty: Dirty) -> Edited {
     Edited {
-        content: 0,
+        content: revision,
         revision,
         caret: Some(PageRect {
             page: 0,

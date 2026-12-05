@@ -28,7 +28,7 @@ fn marks() -> office::Marks {
 
 fn edited(revision: u64) -> Message {
     Message::Edited(office::Edited {
-        content: 0,
+        content: revision,
         revision,
         caret: None,
         selection: Vec::new(),
