@@ -158,10 +158,13 @@ fn fake(tag: &str) -> Fake {
     }
 }
 
+static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn engine_at(base: &str) -> Arc<Engine<MemoryCredentials>> {
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "photos-test-slot".into(),
+        // Its own account directory: the preview store of one test is never another's (dm-156).
+        account_id: format!("photos-test-slot-{}", NEXT_SLOT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
         state_dir: crate::engine_host::tests::process_state_dir(),
         api_base: base.to_string(),
     };
@@ -612,14 +615,14 @@ fn a_picture_does_not_stay_for_the_session_of_a_file_that_changes() {
     assert!(source.thumbnail(harbour, Shape::Square).is_some());
     assert_eq!(thumbnail_requests(&fake), 1);
 
-    // Held for long: it is still shown, and fetched again.
+    // Held for long: it is still shown, and read again; the preview store answers (dm-156), so no request.
     store.age_pictures(crate::engine_host::thumbs::REFRESH_AFTER);
     fetch(&store, HARBOUR, || {
         assert!(source.thumbnail(harbour, Shape::Square).is_some(), "shown meanwhile")
     });
-    assert_eq!(thumbnail_requests(&fake), 2);
+    assert_eq!(thumbnail_requests(&fake), 1, "the store answered the refresh");
     assert!(source.thumbnail(harbour, Shape::Square).is_some());
-    assert_eq!(thumbnail_requests(&fake), 2, "fresh again: not asked a third time");
+    assert_eq!(thumbnail_requests(&fake), 1, "fresh again: not asked");
 
     // The file changed (a sync check found a new version): its picture goes at the next read of the library.
     let dir = tempfile::tempdir().unwrap();
@@ -641,7 +644,7 @@ fn a_picture_does_not_stay_for_the_session_of_a_file_that_changes() {
     );
     release.send(()).unwrap();
     ended.recv_timeout(WAIT).expect("it is fetched again");
-    assert_eq!(thumbnail_requests(&fake), 3);
+    assert_eq!(thumbnail_requests(&fake), 2, "a new version is not in the store: asked");
 }
 
 #[test]
