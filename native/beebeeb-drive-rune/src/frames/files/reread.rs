@@ -210,6 +210,8 @@ impl ListingCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opening {
     pub cached: bool,
+    /// How many items the folder pressed holds, when its row said (the skeleton draws that many, dm-173).
+    pub known: Option<usize>,
 }
 
 /// Wakes the window (the engine's `wake_host`): called by a worker after it sent its answer.

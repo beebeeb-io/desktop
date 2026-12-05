@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use rune::Runtime;
 
 type R = Result<(), ActionError>;
 
@@ -316,4 +317,110 @@ fn an_opening_folder_never_says_it_is_empty_until_the_read_answered_with_no_rows
         (count.as_str(), status.as_str()),
         ("No items", "Nothing in this folder yet")
     );
+}
+
+/// dm-173: the number of skeleton rows (`skel-N`) and tiles (`skel-tile-N`) drawn.
+fn skeleton_counts(rt: &Runtime<State>) -> (usize, usize) {
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    let numbered = |prefix: &str| {
+        keys.iter()
+            .filter(|k| k.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
+            .count()
+    };
+    (numbered("skel-"), numbered("skel-tile-"))
+}
+
+fn backups_waiting(items: usize, grid: bool) -> (Runtime<State>, Arc<AtomicBool>) {
+    let arrived = Arc::new(AtomicBool::new(false));
+    let mut state = crate::init();
+    state.actions.source = Box::new(Places(arrived.clone()));
+    let root = crumb("f-b", "Backups");
+    state.listing = Listing {
+        folder: root.clone(),
+        path: vec![Crumb { id: None, name: "Files".into() }, root],
+        items: (0..items).map(|i| file(&format!("dev-{i}"), "f-b")).collect(),
+    };
+    state.show_detail_pane = false;
+    if grid {
+        crate::frames::global::grid::set(&mut state, true);
+    }
+    state.tell_folder_shown();
+    let mut rt = runtime_of(state);
+    settle(&mut rt);
+    (rt, arrived)
+}
+
+fn places_arrive(rt: &mut Runtime<State>, arrived: &AtomicBool) {
+    arrived.store(true, Ordering::SeqCst);
+    rt.update(|_, _| {});
+    settle(rt);
+}
+
+/// A folder pressed in Files, its read out, its row saying `count` items (`None`: the row says nothing).
+fn pressed(count: Option<i64>, grid: bool) -> Runtime<State> {
+    let mut state = crate::init();
+    let (_go, reader) = blocked_reader();
+    state.folder_reads.reader = Some(reader);
+    let row = first_folder_row(&state);
+    state.listing.items[row].child_count = count;
+    let mut rt = runtime_of(state);
+    rt.update(|s, tx| {
+        s.open_row(row, tx);
+        if grid {
+            crate::frames::global::grid::set(s, true);
+        }
+    });
+    settle(&mut rt);
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn backups_waiting_for_places_draws_its_six_known_rows_in_the_protected_columns() {
+    let (mut rt, arrived) = backups_waiting(6, false);
+    assert_eq!(skeleton_counts(&rt).0, 6, "as many skeleton rows as rows in hand");
+    assert!(find(&rt, "skel-5-shared").is_some() && find(&rt, "skel-6").is_none());
+    let columns = super::protected::columns_of(&rt.state).expect("the protected columns while the places wait");
+    assert_eq!(columns[1].title, "Last backup", "the Backups root's own columns");
+    assert_eq!(columns[3].title, "Status");
+    places_arrive(&mut rt, &arrived);
+    assert!(find(&rt, "rows-skeleton").is_none() && find(&rt, "rows").is_some(), "list after, as the skeleton was");
+    assert_eq!(super::protected::columns_of(&rt.state).unwrap()[1].title, "Last backup", "the columns did not change");
+}
+
+#[test]
+fn a_grid_in_backups_draws_tiles_while_the_places_wait_and_after_the_read() {
+    // The view switch in Backups: the device list can be a grid (DW-0119 has no Backups exception and
+    // `grid_body` never refuses a protected folder), so a grid chosen there is tiles before and after.
+    let (mut rt, arrived) = backups_waiting(6, true);
+    assert!(find(&rt, "skel-tile-0").is_some() && find(&rt, "rows-skeleton").is_none());
+    assert_eq!(skeleton_counts(&rt).1, 6, "six tiles for six devices");
+    places_arrive(&mut rt, &arrived);
+    assert!(find(&rt, "skel-tile-0").is_none() && find(&rt, "row-0").is_none(), "no list after a grid");
+    assert!(find(&rt, "grid-line-dev-0").is_some(), "the tiles are drawn after the read");
+}
+
+#[test]
+fn a_grid_folder_with_a_known_count_of_five_draws_five_tiles() {
+    let rt = pressed(Some(5), true);
+    assert!(find(&rt, "skel-tile-0").is_some() && find(&rt, "rows-skeleton").is_none());
+    assert_eq!(skeleton_counts(&rt).1, 5);
+}
+
+#[test]
+fn a_list_folder_with_three_items_draws_three_skeleton_rows() {
+    assert_eq!(skeleton_counts(&pressed(Some(3), false)).0, 3);
+}
+
+#[test]
+fn an_unknown_count_draws_eight_rows_and_one_line_of_tiles() {
+    assert_eq!(skeleton_counts(&pressed(None, false)).0, 8);
+    let rt = pressed(None, true);
+    let columns = rt.state.global.grid.columns.max(1);
+    assert_eq!(skeleton_counts(&rt).1, columns, "one line of tiles");
+}
+
+#[test]
+fn a_big_folder_is_capped_at_a_windows_worth() {
+    assert_eq!(skeleton_counts(&pressed(Some(5000), false)).0, 24);
 }
