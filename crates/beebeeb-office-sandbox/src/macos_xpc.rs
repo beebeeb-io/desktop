@@ -799,6 +799,7 @@ impl Slot {
     }
 
     /// Waits at most `bound` for the service to be free, and takes it.
+    #[cfg(test)]
     pub(super) fn take(&'static self, bound: Duration) -> Option<SlotGuard> {
         self.take_as(false, bound)
     }
