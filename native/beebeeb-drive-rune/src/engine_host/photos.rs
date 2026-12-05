@@ -228,7 +228,7 @@ impl StoredView {
         if std::mem::replace(&mut self.logged, true) {
             return;
         }
-        log(&format!(
+        log(format!(
             "photos: viewer opened: first={} last={} verdict={} look={}",
             Shown::word(self.first),
             Shown::word(self.last),

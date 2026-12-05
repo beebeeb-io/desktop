@@ -447,10 +447,10 @@ impl<S: Starter> Worker<S> {
             if let Some(run) = self.run.as_mut() {
                 run.open_sent = Some(Instant::now());
             }
-            if !matches!(self.kind, DocKind::Picture(_)) {
-                if let Some(run) = self.run.as_ref() {
-                    crate::office_log::open_service(ms(run.started_at.saturating_duration_since(run.begun)));
-                }
+            if !matches!(self.kind, DocKind::Picture(_))
+                && let Some(run) = self.run.as_ref()
+            {
+                crate::office_log::open_service(ms(run.started_at.saturating_duration_since(run.begun)));
             }
         }
     }
@@ -1141,7 +1141,6 @@ impl<S: Starter> Worker<S> {
 
 /// Reads frames from the helper into the worker's channel until the pipe ends (the helper is gone) or the worker is.
 /// A frame the worker can no longer take is wiped here.
-
 /// Tells the sandbox, on this thread, whether the start that follows is for a picture decode (macOS: the one XPC service
 /// slot is an open's before a picture's).
 fn mark_start_kind(picture: bool) {

@@ -99,10 +99,10 @@ impl<C: CredentialStores> Engine<C> {
         let (Some(px), Some(format), true) = (expected.px, expected.format, expected.has_preview) else {
             return Err(ThumbRefused::NoThumbnail);
         };
-        if let Some(kept) = self.stored_picture_for(session, file_id, PictureSlot::Preview) {
-            if kept_matches(&kept, expected) {
-                return Ok(kept);
-            }
+        if let Some(kept) = self.stored_picture_for(session, file_id, PictureSlot::Preview)
+            && kept_matches(&kept, expected)
+        {
+            return Ok(kept);
         }
         // The key of the session asked for, copied only while it is the session in memory.
         let ((), key) = self
@@ -138,7 +138,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(ThumbRefused::NotSignedIn);
         }
         // Kept for the next look. A refusal (the store holds a newer one, the disk) does not lose this picture.
-        match self.keep_picture_for(
+        if let Err(StoreRefused::NotSignedIn) = self.keep_picture_for(
             session,
             file_id,
             StoredPicture {
@@ -150,8 +150,7 @@ impl<C: CredentialStores> Engine<C> {
                 bytes: Zeroizing::new(picture.bytes.to_vec()),
             },
         ) {
-            Err(StoreRefused::NotSignedIn) => return Err(ThumbRefused::NotSignedIn),
-            Ok(()) | Err(_) => {}
+            return Err(ThumbRefused::NotSignedIn);
         }
         Ok(picture)
     }

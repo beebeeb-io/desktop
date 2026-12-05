@@ -416,21 +416,20 @@ impl<C: CredentialStores> Engine<C> {
         } else {
             PictureSlot::Medium
         };
-        if let (Some(version), false) = (version, uploading) {
-            if let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version) {
-                if let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut) {
-                    if !self.session_is_still(session, &key) {
-                        return Err(ThumbRefused::NotSignedIn);
-                    }
-                    return Ok(ThumbPixels {
-                        session,
-                        width,
-                        height,
-                        rgba,
-                    });
-                }
-                // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
+        // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
+        if let (Some(version), false) = (version, uploading)
+            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version)
+            && let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut)
+        {
+            if !self.session_is_still(session, &key) {
+                return Err(ThumbRefused::NotSignedIn);
             }
+            return Ok(ThumbPixels {
+                session,
+                width,
+                height,
+                rgba,
+            });
         }
         let fetched = state
             .with_shared(|db| {
@@ -458,21 +457,21 @@ impl<C: CredentialStores> Engine<C> {
         let (width, height, rgba) = cut_pixels(&encoded, cut).ok_or(ThumbRefused::Unreadable)?;
         // What the server sent is kept, sealed, for the next look (dm-156). Only a picture that decoded; a refusal
         // of the store loses nothing here.
-        if let (Some(version), false) = (version, uploading) {
-            if let Some(format) = picture_format_of(&encoded) {
-                let _ = self.keep_picture_for(
-                    session,
-                    file_id,
-                    StoredPicture {
-                        version,
-                        slot,
-                        format,
-                        px: width.max(height),
-                        server_bytes: None,
-                        bytes: Zeroizing::new(encoded.to_vec()),
-                    },
-                );
-            }
+        if let (Some(version), false) = (version, uploading)
+            && let Some(format) = picture_format_of(&encoded)
+        {
+            let _ = self.keep_picture_for(
+                session,
+                file_id,
+                StoredPicture {
+                    version,
+                    slot,
+                    format,
+                    px: width.max(height),
+                    server_bytes: None,
+                    bytes: Zeroizing::new(encoded.to_vec()),
+                },
+            );
         }
         // The hand-over: only while the session in memory is the one the token and the key were copied from.
         if !self.session_is_still(session, &key) {

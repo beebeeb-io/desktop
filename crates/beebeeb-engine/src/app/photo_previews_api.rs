@@ -123,10 +123,12 @@ impl<C: CredentialStores> Engine<C> {
     ) -> anyhow::Result<std::sync::Arc<Vec<PreviewState>>> {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
         let mut slot = MEDIA_READ.lock().await;
-        if let Some((at, read, states)) = slot.as_ref() {
-            if !fresh && *at == key && read.elapsed() < MEDIA_LIFETIME {
-                return Ok(states.clone());
-            }
+        if let Some((at, read, states)) = slot.as_ref()
+            && !fresh
+            && *at == key
+            && read.elapsed() < MEDIA_LIFETIME
+        {
+            return Ok(states.clone());
         }
         // A read for another session drops the old answer first.
         slot.take();
