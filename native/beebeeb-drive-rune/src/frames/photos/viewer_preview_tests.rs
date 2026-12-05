@@ -20,7 +20,7 @@ fn runtime_of(ui: Ui) -> Runtime<State> {
 
 fn open_with(stored: &str, older: OlderPreview) -> Runtime<State> {
     let mut ui = Ui::new(Box::new(FixturePhotos::new().with_older(stored, older)));
-    ui.open_tile(0, 0);
+    ui.open_tile(super::super::source::board::HARBOUR.0, super::super::source::board::HARBOUR.1);
     ui.take_intents();
     runtime_of(ui)
 }
