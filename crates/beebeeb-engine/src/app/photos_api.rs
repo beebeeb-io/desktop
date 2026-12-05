@@ -177,6 +177,9 @@ pub enum ThumbCut {
     Strip,
     /// The whole stored large picture, at its own proportions, at most `MAX_WHOLE` a side.
     Whole,
+    /// dm-172: the whole stored medium picture, at its own proportions (never cropped): what the viewer shows while
+    /// the large one is out or refused.
+    WholeMedium,
 }
 
 /// A square is handed over no larger than this a side.
@@ -192,6 +195,7 @@ impl ThumbCut {
             ThumbCut::Square => "medium",
             ThumbCut::Strip => "medium",
             ThumbCut::Whole => "large",
+            ThumbCut::WholeMedium => "medium",
         }
     }
 }
@@ -306,7 +310,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     }
     // The part that is kept: the middle, at the proportions of the cut.
     let (keep_w, keep_h) = match cut {
-        ThumbCut::Whole => (w, h),
+        ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
         ThumbCut::Square => (w.min(h), w.min(h)),
         // 36 by 52: as high as the picture where it is wide enough, else as wide as it is.
         ThumbCut::Strip => {
@@ -322,7 +326,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // Scaled down to the cut's cap, keeping its proportions.
     let cap = match cut {
         ThumbCut::Square => MAX_SQUARE,
-        ThumbCut::Strip | ThumbCut::Whole => MAX_WHOLE,
+        ThumbCut::Strip | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
     };
     let out = if keep_w > cap || keep_h > cap {
         let small = image::imageops::thumbnail(
