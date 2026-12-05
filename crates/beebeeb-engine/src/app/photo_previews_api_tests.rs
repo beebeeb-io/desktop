@@ -521,6 +521,8 @@ fn the_sample_is_the_newest_own_photo_measured_here() {
         .unwrap();
     assert_eq!(sample.photo.unwrap().original_bytes, jpeg(800, 600).len() as u64);
     // No photo of the account on this PC: no photo, said as that.
+    // The kept media answer (60 s) is dropped: the server's list changed.
+    super::forget_media_read();
     world.previews.list_media(&[]);
     let none = world.run(|| world.engine.measure_sample_for(session, None)).unwrap();
     assert!(none.photo.is_none());

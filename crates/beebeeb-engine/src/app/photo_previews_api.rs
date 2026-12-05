@@ -111,6 +111,12 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
     tracing::warn!(call, kind, status, "photo previews: a read failed");
 }
 
+/// Drops the kept media answer, so a test that changes the server's list sees it at once (the keep is 60 s).
+#[cfg(test)]
+pub(super) fn forget_media_read() {
+    MEDIA_READ.try_lock().expect("no media read in flight").take();
+}
+
 impl<C: CredentialStores> Engine<C> {
     /// The media list for `session`: the answer of the last 60 s for this session and account, else one read that
     /// every other asker waits for. `fresh` (a run that makes previews must see the server as it is now) skips the
