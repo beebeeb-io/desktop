@@ -1071,7 +1071,7 @@ pub fn scene(frame: &str) -> Option<Ui> {
         // dm-159, undrawn: the stored preview is 2K JPEG under a 4K setting, the original online only: the notice and
         // its Make button, the chip saying the stored size.
         "DW-0605c" => {
-            ui = Ui::new(Box::new(FixturePhotos::new().with_older("2K JPEG", source::OlderPreview::Make { size: "4K" })));
+            ui = Ui::new(Box::new(FixturePhotos::new().with_older("Loading preview", source::OlderPreview::Make { size: "4K" })));
             open_harbour(&mut ui);
         }
         "DW-0606" => {
