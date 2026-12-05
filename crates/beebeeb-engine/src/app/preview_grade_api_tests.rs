@@ -130,3 +130,83 @@ fn a_session_that_is_not_the_one_in_memory_gets_nothing() {
     );
     assert_eq!(state(true, Some(PreviewFormat::Jpeg), Some(3840)).id, FILE, "{OTHERS}");
 }
+
+fn owner_id(n: u32) -> String {
+    format!("{}{n:03}", &FILE[..FILE.len() - 3])
+}
+
+fn media_file(id: &str, has: bool, px: Option<i64>, format: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "is_folder": false,
+        "has_preview": has,
+        "preview_format": format,
+        "preview_px": px,
+        "preview_bytes": has.then_some(1234),
+        "updated_at": 5,
+        "size_bytes": 10,
+    })
+}
+
+#[test]
+fn preview_states_for_lists_own_files_and_grades_each() {
+    let files = vec![
+        media_file(&owner_id(1), false, None, None),
+        media_file(&owner_id(2), true, Some(1920), Some("jpeg")),
+        media_file(&owner_id(3), true, Some(3840), Some("heic")),
+        // The server says it has a preview but gives no record of it (no size, no format).
+        media_file(&owner_id(4), true, None, None),
+        // Not an owner's id, and a folder: neither is listed.
+        media_file("not-an-id", true, Some(3840), Some("jpeg")),
+        media_file(OTHERS, true, Some(3840), Some("jpeg")),
+        serde_json::json!({ "id": owner_id(5), "is_folder": true }),
+    ];
+    let api = FakeApi::start(Arc::new(move |req: &Request| {
+        if req.method == "GET" && req.path.starts_with("/api/v1/files/media") {
+            return Reply::ok(serde_json::json!({ "files": files }));
+        }
+        Reply::error(404, "not_found")
+    }));
+    let engine = engine_at(&api.base, "an-invented-preview-states-mix");
+    let session = engine.acct.session_generation();
+    let states = engine.preview_states_for(session).expect("listed");
+    let want = setting(PreviewFormat::Heic, 3840);
+
+    assert_eq!(states[&owner_id(1)].grade(want), PreviewGrade::Missing);
+    assert_eq!(
+        states[&owner_id(2)].grade(want),
+        PreviewGrade::Lower {
+            px: 1920,
+            format: PreviewFormat::Jpeg
+        }
+    );
+    assert_eq!(states[&owner_id(3)].grade(want), PreviewGrade::Current);
+    assert_eq!(
+        states[&owner_id(4)].grade(want),
+        PreviewGrade::Current,
+        "a preview with no record of its size is not called Lower"
+    );
+    assert!(states[&owner_id(4)].px.is_none() && states[&owner_id(4)].format.is_none());
+    assert!(!states.contains_key("not-an-id"));
+    assert!(!states.contains_key(&owner_id(5)), "a folder is not listed");
+    if !matches!(item_class(OTHERS), Ok(ItemClass::Owner)) {
+        assert!(!states.contains_key(OTHERS), "another's file is unknown");
+    }
+}
+
+#[test]
+fn preview_states_for_a_session_that_is_not_the_one_in_memory_gets_nothing() {
+    let api = FakeApi::start(Arc::new(|_: &Request| Reply::ok(serde_json::json!({ "files": [] }))));
+    let engine = engine_at(&api.base, "an-invented-preview-states-moved");
+    let old = engine.acct.session_generation();
+    {
+        let _writes = engine.writes.write().unwrap();
+        engine
+            .acct
+            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+    }
+    assert_eq!(
+        engine.preview_states_for(old).unwrap_err(),
+        PreviewsRefused::NotSignedIn
+    );
+}

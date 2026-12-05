@@ -163,7 +163,20 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     Some((stat.f_blocks as u64 * unit, stat.f_bavail as u64 * unit))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // Free bytes are the ones available to this user (quotas counted), as statvfs's f_bavail on Unix.
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; both out-pointers point at live u64s.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some((total, free))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
