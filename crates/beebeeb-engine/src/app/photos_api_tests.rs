@@ -186,11 +186,14 @@ fn fake(tag: &str) -> Fake {
     }
 }
 
+static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn engine_at(base: &str) -> Arc<TestEngine> {
     let state_dir = crate::state_paths::init_for_test();
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "an-invented-photos-slot".into(),
+        // Its own account directory: the preview store of one test is never another's.
+        account_id: format!("an-invented-photos-slot-{}", NEXT_SLOT.fetch_add(1, Ordering::SeqCst)),
         state_dir,
         api_base: base.to_string(),
     };
