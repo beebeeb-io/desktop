@@ -18,6 +18,9 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c92e462e" }
 # are not `pub`, so this crate reaches the local state through `Engine::local_state` (the account-bound handle) or
 # it does not compile. Tests build fixtures with the engine's writers (`test-support`, dev-dependencies only).
 beebeeb-engine = { path = "../../crates/beebeeb-engine", default-features = false }
+# Whose a file is (`item_id::item_class`: Owner or Foreign), for the Photos viewer's notice (`engine_host/photos.rs`); the
+# engine's own pin, no new crate in the build.
+beebeeb-core = { git = "https://github.com/beebeeb-io/core", rev = "9b3219cf415c553d50cfb8a93f886c2bd0d06332" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 # The sign-in source hands secrets to the engine as Zeroizing<String> (wiped on drop).
 zeroize = "1"

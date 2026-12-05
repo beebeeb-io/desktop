@@ -58,7 +58,6 @@ pub(super) fn generate(bytes: &[u8], kind: PictureKind) -> Option<Thumbs> {
 /// [`generate`] at most `max_px` a side (dm-158; 1 to 3,840: a 4K stored preview, or an original made into one). Same
 /// helper, same confinement and checks: the picture is never decoded in the app's process. `None` for a size the
 /// protocol's check refuses. BLOCKS: the helper; a worker's.
-#[allow(dead_code)] // the photo viewer's 4K path (dm-159) calls it
 pub(crate) fn decode_at(bytes: &[u8], kind: PictureKind, max_px: u32) -> Option<Thumbs> {
     if bytes.is_empty() || !(1..=beebeeb_office_protocol::check::MAX_PICTURE_PX).contains(&max_px) {
         return None;

@@ -1068,6 +1068,12 @@ pub fn scene(frame: &str) -> Option<Ui> {
             // 40 % of 30.9 MB, as the board's bar is; it reads "12.4 of 30.9 MB".
             ui.original_progress(id(board::HARBOUR), 12_360_000, 30_900_000);
         }
+        // dm-159, undrawn: the stored preview is 2K JPEG under a 4K setting, the original online only: the notice and
+        // its Make button, the chip saying the stored size.
+        "DW-0605c" => {
+            ui = Ui::new(Box::new(FixturePhotos::new().with_older("2K JPEG", source::OlderPreview::Make { size: "4K" })));
+            open_harbour(&mut ui);
+        }
         "DW-0606" => {
             open_harbour(&mut ui);
             ui.toggle_menu(Menu::More);
