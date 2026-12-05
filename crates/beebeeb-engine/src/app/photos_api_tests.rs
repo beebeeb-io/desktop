@@ -413,6 +413,12 @@ fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
     let path = _dir.path().join("state.db");
     again.use_local_state_for_test(path);
     let session = again.session_turn();
+    eprintln!(
+        "DBG old={} new={} usage={:?}",
+        engine.stored_picture_at_for(engine.session_turn(), HARBOUR, crate::preview_store::PictureSlot::Medium, 300).is_some(),
+        again.stored_picture_at_for(session, HARBOUR, crate::preview_store::PictureSlot::Medium, 300).is_some(),
+        again.preview_store_usage_for(session)
+    );
     for _ in 0..100 {
         again
             .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
