@@ -254,7 +254,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         .map(|(session, bytes, origin)| {
                             // Dm-176: bytes in hand, from the press: a number and a yes/no, nothing of the file.
                             let ms = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            let here = !matches!(origin, Origin::Beebeeb);
+                            let here = matches!(
+                                origin,
+                                crate::frames::viewers::source::Origin::ThisPc { .. }
+                                    | crate::frames::viewers::source::Origin::ThisPcSyncOff
+                            );
                             crate::office_log::open_bytes(here, ms, bytes.len() as u64 / 1024);
                             (session, bytes)
                         })
