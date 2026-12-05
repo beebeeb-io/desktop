@@ -393,17 +393,17 @@ fn a_grid_in_backups_draws_tiles_while_the_places_wait_and_after_the_read() {
     // The view switch in Backups: the device list can be a grid (DW-0119 has no Backups exception and
     // `grid_body` never refuses a protected folder), so a grid chosen there is tiles before and after.
     let (mut rt, arrived) = backups_waiting(6, true);
-    assert!(find(&rt, "grid-skeleton").is_some() && find(&rt, "rows-skeleton").is_none());
+    assert!(find(&rt, "skel-tile-0").is_some() && find(&rt, "rows-skeleton").is_none());
     assert_eq!(skeleton_counts(&rt).1, 6, "six tiles for six devices");
     places_arrive(&mut rt, &arrived);
-    assert!(find(&rt, "grid-skeleton").is_none() && find(&rt, "rows").is_none(), "no list after a grid");
+    assert!(find(&rt, "skel-tile-0").is_none() && find(&rt, "rows").is_none(), "no list after a grid");
     assert!(find(&rt, "grid-line-dev-0").is_some(), "the tiles are drawn after the read");
 }
 
 #[test]
 fn a_grid_folder_with_a_known_count_of_five_draws_five_tiles() {
     let rt = pressed(Some(5), true);
-    assert!(find(&rt, "grid-skeleton").is_some() && find(&rt, "rows-skeleton").is_none());
+    assert!(find(&rt, "skel-tile-0").is_some() && find(&rt, "rows-skeleton").is_none());
     assert_eq!(skeleton_counts(&rt).1, 5);
 }
 
