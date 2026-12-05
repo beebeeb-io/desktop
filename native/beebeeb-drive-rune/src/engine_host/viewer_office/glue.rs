@@ -241,6 +241,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 .name("viewer-office-open".into())
                 .spawn(move || {
                     let cancel = worker_cancel;
+                    let pressed = std::time::Instant::now();
                     let answer: Read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         read(
                             &*engine,
@@ -250,7 +251,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                             &|_: u64, _: u64| {},
                             &cancel,
                         )
-                        .map(|(session, bytes, _)| (session, bytes))
+                        .map(|(session, bytes, origin)| {
+                            // Dm-176: bytes in hand, from the press: a number and a yes/no, nothing of the file.
+                            let ms = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let here = !matches!(origin, Origin::Beebeeb);
+                            crate::office_log::open_bytes(here, ms, bytes.len() as u64 / 1024);
+                            (session, bytes)
+                        })
                     }))
                     .unwrap_or(Err(OpenFileError::Failed));
                     // Nobody waits any more: the bytes are dropped here (wiped), never queued.

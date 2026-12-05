@@ -100,6 +100,11 @@ enum Phase {
 
 type Outgoing = (u16, u32, Vec<u8>);
 
+/// A span in whole ms, for the log's numbers (dm-176).
+fn ms(span: std::time::Duration) -> u64 {
+    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// One started helper.
 struct Run<S: Starter> {
     link: u64,
@@ -113,6 +118,12 @@ struct Run<S: Starter> {
     /// open's phases are logged (dm-153: 1 = Open answered, 2 = first page).
     begun: Instant,
     phases_logged: u8,
+    /// Dm-176: when Open was sent and when it was answered (the open's phases), `None` before.
+    open_sent: Option<Instant>,
+    open_answered: Option<Instant>,
+    /// Dm-176: the edit answers since the last stats line: op sent -> Edited in ms, and how many came with pages changed.
+    edit_ms: Vec<u64>,
+    edit_pages: u64,
     /// When the oldest request out became the oldest: the request timer counts from here.
     oldest_since: Instant,
     /// The requests out, oldest first: the helper answers them in this order.
@@ -168,6 +179,8 @@ struct Sent<T> {
     wire: u32,
     asked: Asked<T>,
     cancelled: bool,
+    /// When it was sent (dm-176).
+    at: Instant,
 }
 
 enum Asked<T> {
@@ -410,6 +423,10 @@ impl<S: Starter> Worker<S> {
             started_at,
             begun,
             phases_logged: 0,
+            open_sent: None,
+            open_answered: None,
+            edit_ms: Vec::new(),
+            edit_pages: 0,
             oldest_since: started_at,
             sent: VecDeque::new(),
             waiting: VecDeque::new(),
@@ -426,11 +443,19 @@ impl<S: Starter> Worker<S> {
         let Some(first) = self.first_message() else {
             return self.stopped(Stop::Failed);
         };
-        self.ask(first, Asked::Open);
+        if self.ask(first, Asked::Open) {
+            if let Some(run) = self.run.as_mut() {
+                run.open_sent = Some(Instant::now());
+            }
+            if !matches!(self.kind, DocKind::Picture(_)) {
+                if let Some(run) = self.run.as_ref() {
+                    crate::office_log::open_service(ms(run.started_at.saturating_duration_since(run.begun)));
+                }
+            }
+        }
     }
 
-    /// Dm-153: the open's phases in ms, no name: 1 = Open answered, 2 = first page (both counted from the start of the
-    /// helper, the sandbox logs the slot wait, the service start and the check). Pictures are not logged.
+    /// Dm-153/176: the open's phases as numbers, no name: 1 = Open answered, 2 = first page. Pictures are not logged.
     fn log_phase(&mut self, stage: u8) {
         if matches!(self.kind, DocKind::Picture(_)) {
             return;
@@ -442,13 +467,33 @@ impl<S: Starter> Worker<S> {
             return;
         }
         run.phases_logged = stage;
-        let since_begun = run.begun.elapsed().as_millis() as u64;
-        let since_started = run.started_at.elapsed().as_millis() as u64;
-        let line = format!(
-            "office open phase: {} since_begun_ms={since_begun} since_started_ms={since_started}",
-            if stage == 1 { "open answered" } else { "first page" }
-        );
-        log_line(&line);
+        let begun = ms(run.begun.elapsed());
+        if stage == 1 {
+            run.open_answered = Some(Instant::now());
+            crate::office_log::open_answered(run.open_sent.map_or(0, |at| ms(at.elapsed())), begun);
+        } else {
+            crate::office_log::open_first_page(run.open_answered.map_or(0, |at| ms(at.elapsed())), begun);
+        }
+    }
+
+    /// Dm-176: an edit's answer came: its op's time in the helper, and whether pages changed.
+    fn note_edit(&mut self, at: Instant, message: &Message) {
+        let (Some(run), Message::Edited(got)) = (self.run.as_mut(), message) else {
+            return;
+        };
+        if run.edit_ms.len() < 10_000 {
+            run.edit_ms.push(ms(at.elapsed()));
+        }
+        run.edit_pages += u64::from(got.pages.is_some());
+    }
+
+    /// Dm-176: the typing pause (the stats ask): the helper's share of the keys since the last one.
+    fn log_typing(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            crate::office_log::typing_helper(&mut run.edit_ms, run.edit_pages);
+            run.edit_ms.clear();
+            run.edit_pages = 0;
+        }
     }
 
     fn start_failed(&mut self, error: sandbox::SandboxError) {
@@ -596,6 +641,7 @@ impl<S: Starter> Worker<S> {
             wire: id,
             asked,
             cancelled: false,
+            at: Instant::now(),
         });
         true
     }
@@ -811,7 +857,7 @@ impl<S: Starter> Worker<S> {
 
     /// The answer to the oldest request: it must be the kind that request takes, then pass its check.
     fn answer(&mut self, sent: Sent<S::Section>, message: Message) {
-        let Sent { asked, cancelled, .. } = sent;
+        let Sent { asked, cancelled, at, .. } = sent;
         let pages = self.kind_has_pages();
         match (asked, message) {
             (Asked::Open, Message::Opened(opened)) if pages => self.opened(opened),
@@ -819,7 +865,10 @@ impl<S: Starter> Worker<S> {
             (Asked::Open, Message::Error(error)) => self.open_refused(error.code),
             // The editor's guard: the file opens in the viewer instead, and the window says why.
             (Asked::Open, Message::EditGuarded(guarded)) => self.edit_guarded(guarded),
-            (Asked::Edit(asked), message) => self.edit_answer(asked, message),
+            (Asked::Edit(asked), message) => {
+                self.note_edit(at, &message);
+                self.edit_answer(asked, message)
+            }
             // Cancelled: its answer is checked for id, order and kind (above), then discarded with its section.
             (Asked::Render { .. } | Asked::Anchor { .. }, Message::Rendered(_) | Message::Error(_)) if cancelled => {
                 let _ = self.handles_ok();
@@ -832,6 +881,7 @@ impl<S: Starter> Worker<S> {
             }
             (Asked::Outline(asked), Message::OutlineData(got)) => self.outline_page(asked, got),
             (Asked::Stats, Message::StatsData(got)) => {
+                self.log_typing();
                 if self.handles_ok() {
                     self.shared.push(Out::Event(Event::Stats { words: got.words }));
                 }
@@ -1091,22 +1141,6 @@ impl<S: Starter> Worker<S> {
 
 /// Reads frames from the helper into the worker's channel until the pipe ends (the helper is gone) or the worker is.
 /// A frame the worker can no longer take is wiped here.
-/// A line of fixed text and numbers to the app's log, through the sandbox's note (macOS; the office page tool, which
-/// links no `tracing`, has none to write to elsewhere). Nothing of a document is in it.
-fn log_line(line: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn beebeeb_office_sandbox_log(line: *const std::ffi::c_char);
-        }
-        if let Ok(line) = std::ffi::CString::new(line) {
-            // SAFETY: a terminated string that lives for the call.
-            unsafe { beebeeb_office_sandbox_log(line.as_ptr()) };
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = line;
-}
 
 /// Tells the sandbox, on this thread, whether the start that follows is for a picture decode (macOS: the one XPC service
 /// slot is an open's before a picture's).
