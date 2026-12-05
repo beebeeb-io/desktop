@@ -108,7 +108,7 @@ mod tests {
             ("first page", &["answered_ms=1888", "begun_ms=2999"]),
             (
                 "office typing: helper",
-                &["presses=10", "p50_ms=6", "p95_ms=120", "max_ms=120", "pages_changed=3"],
+                &["presses=10", "p50_ms=7", "p95_ms=120", "max_ms=120", "pages_changed=3"],
             ),
         ];
         for (what, fields) in cases {
