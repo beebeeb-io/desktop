@@ -102,7 +102,7 @@ pub fn start<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneratio
             *running = None;
         }
         if let Ok(done) = done {
-            log(&format!(
+            log(format!(
                 "preview fill: {} thumbnails, {} previews, {:?}",
                 done.thumbnails, done.previews, done.end
             ));
