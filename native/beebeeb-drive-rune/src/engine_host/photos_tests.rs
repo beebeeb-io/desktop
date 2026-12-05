@@ -1193,8 +1193,12 @@ fn dm_159_sizes_and_verdicts() {
         size: None,
     };
     let at4k = setting(3840);
-    assert_eq!(verdict_of(None, at4k, true), Verdict::Another);
-    assert_eq!(verdict_of(Some(&state(true, Some(3840))), at4k, true), Verdict::Fine);
-    assert_eq!(verdict_of(Some(&state(true, Some(2560))), at4k, false), Verdict::Lower { local: false });
-    assert_eq!(verdict_of(Some(&state(false, None)), at4k, true), Verdict::Lower { local: true });
+    // 0…8 as v8 (foreign: shared by another), an owner id otherwise.
+    let foreign = "c0000000-0000-8000-8000-000000000801";
+    assert!(!is_own(foreign) && is_own(HARBOUR));
+    assert_eq!(verdict_of(None, at4k, true, false), Verdict::Another);
+    assert_eq!(verdict_of(None, at4k, true, true), Verdict::Unknown, "an own file the list lacks says nothing");
+    assert_eq!(verdict_of(Some(&state(true, Some(3840))), at4k, true, true), Verdict::Fine);
+    assert_eq!(verdict_of(Some(&state(true, Some(2560))), at4k, false, true), Verdict::Lower { local: false });
+    assert_eq!(verdict_of(Some(&state(false, None)), at4k, true, true), Verdict::Lower { local: true });
 }

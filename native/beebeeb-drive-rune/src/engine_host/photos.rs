@@ -56,7 +56,7 @@ use super::media::HelperPicture;
 use super::stamp::{Stamp, stamp};
 use super::thumbs::EngineThumbStore;
 use crate::frames::files::source::{Action, ActionError, Change};
-use super::preview_upgrade::{NoUpgrades, PreviewUpgrades, UpgradeFrom, UpgradeState};
+use super::preview_upgrade::{EngineUpgrades, HostDecoder, PreviewUpgrades, Upgrader, UpgradeFrom, UpgradeState};
 use beebeeb_engine::photo_previews::{PreviewGrade, PreviewSetting, PreviewState};
 use beebeeb_engine::preview_store::{PictureFormat, StoredPicture};
 use crate::frames::photos::source::{
@@ -199,8 +199,10 @@ fn format_label(format: PictureFormat) -> &'static str {
 
 /// The verdict for a photo: `state` is what the server lists for it (`None`: not the account's own), `local` whether
 /// its original is on this PC.
-fn verdict_of(state: Option<&PreviewState>, setting: PreviewSetting, local: bool) -> Verdict {
+fn verdict_of(state: Option<&PreviewState>, setting: PreviewSetting, local: bool, own: bool) -> Verdict {
     match state.map(|state| state.grade(setting)) {
+        // Not in the server's list: another person's file says so; an own file the list lacks (new, unread) says nothing.
+        None if own => Verdict::Unknown,
         None => Verdict::Another,
         Some(PreviewGrade::Current) => Verdict::Fine,
         Some(PreviewGrade::Lower { .. } | PreviewGrade::Missing) => Verdict::Lower { local },
@@ -244,7 +246,12 @@ fn look_at<C: CredentialStores>(
         let words = format!("{} {}", px_label(picture.px), format_label(picture.format));
         Some((decode_stored(&picture)?, words))
     });
-    Looked { verdict: verdict_of(state, setting, local), stored, setting: Some(setting) }
+    Looked { verdict: verdict_of(state, setting, local, is_own(file_id)), stored, setting: Some(setting) }
+}
+
+/// Whether `file_id` is the account's own file (an owner id), not one another person shared.
+fn is_own(file_id: &str) -> bool {
+    matches!(beebeeb_core::item_id::item_class(file_id), Ok(beebeeb_core::item_id::ItemClass::Owner))
 }
 
 /// A stored preview as pixels, on this (a worker's) thread: JPEG, PNG and WebP in this process as every picture
@@ -470,7 +477,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
             preview: Mutex::new(None),
             previews: std::sync::atomic::AtomicU64::new(0),
             states: Arc::new(Mutex::new(None)),
-            upgrades: Arc::new(NoUpgrades),
+            // dm-162's job: one at a time, on its own thread, for the signed-in session.
+            upgrades: Arc::new(Upgrader::new(Arc::new(EngineUpgrades(engine.clone())), Arc::new(HostDecoder))),
             #[cfg(test)]
             look_says: Mutex::new(None),
             offered: HashMap::new(),
@@ -483,7 +491,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
     }
 
     /// The upgrades of lower previews (dm-162's; until then none starts).
-    #[allow(dead_code)] // dm-162 wires the real upgrades
+    #[allow(dead_code)] // tests and other hosts hand their own
     pub fn with_upgrades(mut self, upgrades: Arc<dyn PreviewUpgrades + Send + Sync>) -> Self {
         self.upgrades = upgrades;
         self

@@ -623,6 +623,7 @@ dependencies = [
 name = "beebeeb-drive-rune"
 version = "0.0.1"
 dependencies = [
+ "beebeeb-core",
  "beebeeb-engine",
  "beebeeb-media-protocol",
  "beebeeb-office-protocol",
