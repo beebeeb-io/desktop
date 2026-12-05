@@ -10,15 +10,16 @@
 //!
 //! Included from `thumbs.rs` (`#[path]`, as `thumbs_mac.rs` is). Must not: log an id, a name or a byte (counts only).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::photo_previews_api::PreviewsRefused;
 use beebeeb_engine::app::photos_api::{ThumbCut, ThumbRefused};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::photo_previews::PreviewState;
+use beebeeb_engine::preview_store::PictureSlot;
 
 use super::super::log;
 
@@ -29,12 +30,62 @@ const HELD_POLL: Duration = Duration::from_secs(5);
 /// How often the store's size is read in the medium phase.
 const USAGE_EVERY: usize = 16;
 
+/// Fetches the fill may make per minute: a quarter of the server's per-user budget. The server's global backstop
+/// is 6000 requests per 60 s per user (`repos/server/beebeeb-api/src/router.rs`, "GLOBAL backstop", decision 0794,
+/// `rate_limit_by_user`); 6000 / 4 = 1500, which leaves the rest to the viewer and the Settings pane.
+pub const FETCHES_PER_MINUTE: usize = 1500;
+/// The length of the budget's window.
+const WINDOW: Duration = Duration::from_secs(60);
+/// How long the phase stops after a 429. The seam carries no Retry-After, so this is the server's window: the budget
+/// of a sliding minute is whole again after it.
+const RATE_WAIT: Duration = Duration::from_secs(60);
+/// Refusals by 429 in a row that end the fill for this session.
+const RATE_RUN: usize = 3;
+/// A log line per this many photos.
+const LOG_EVERY: usize = 1000;
+
+/// The clock of the fill: a seam so the pacing is tested with no sleep.
+pub trait Clock {
+    /// Time since some fixed start.
+    fn now(&self) -> Duration;
+    fn sleep(&self, d: Duration);
+}
+
+/// The real clock.
+pub struct SystemClock(Instant);
+
+impl SystemClock {
+    pub fn new() -> Self {
+        SystemClock(Instant::now())
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Whether a refusal stands for a 429. The engine has no arm of its own for it yet (dm-172 adds one in
+/// `thumbs.rs`): until then a server or transport failure that is not offline counts as one, which only makes the
+/// fill slower, never louder.
+fn rate_limited(refused: ThumbRefused) -> bool {
+    matches!(refused, ThumbRefused::Failed)
+}
+
 /// What the fill needs of the engine: a seam so the stop conditions can be tested with no network.
 pub trait FillSource: Send + Sync + 'static {
     /// `session` is still the session in memory.
     fn session_is(&self, session: SessionGeneration) -> bool;
     /// Sync is paused, or the connection is metered.
     fn held(&self) -> bool;
+    /// The medium thumbnail of `id` is in the store already: asking for it costs no request.
+    fn medium_stored(&self, session: SessionGeneration, id: &str) -> bool;
+    /// The stored preview of `id` is in the store already.
+    fn preview_stored(&self, session: SessionGeneration, id: &str) -> bool;
     /// Make sure the medium thumbnail of `id` is in the store (fetched and kept if it is not).
     fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), ThumbRefused>;
     /// The server's preview facts of the account's media, by id.
@@ -55,6 +106,12 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
             .and_then(|config| config.metered);
         self.is_paused() || beebeeb_engine::power::hold_now(metered, &beebeeb_engine::power::SystemPower).is_some()
     }
+    fn medium_stored(&self, session: SessionGeneration, id: &str) -> bool {
+        self.stored_picture_for(session, id, PictureSlot::Medium).is_some()
+    }
+    fn preview_stored(&self, session: SessionGeneration, id: &str) -> bool {
+        self.stored_picture_for(session, id, PictureSlot::Preview).is_some()
+    }
     fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), ThumbRefused> {
         self.thumbnail_pixels_for(session, id, ThumbCut::Square).map(|_| ())
     }
@@ -65,7 +122,8 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
         self.stored_preview_for(session, id, expected).map(|_| ())
     }
     fn usage(&self, session: SessionGeneration) -> Option<(u64, u64)> {
-        self.preview_store_usage_for(session).map(|usage| (usage.bytes, usage.cap_bytes))
+        self.preview_store_usage_for(session)
+            .map(|usage| (usage.bytes, usage.cap_bytes))
     }
 }
 
@@ -95,7 +153,14 @@ pub fn start<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneratio
     }
     let started = std::thread::Builder::new().name("preview-fill".into()).spawn(move || {
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fill(&*source, session, &photos, HELD_POLL)
+            fill(
+                &*source,
+                session,
+                &photos,
+                HELD_POLL,
+                &SystemClock::new(),
+                FETCHES_PER_MINUTE,
+            )
         }));
         let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         if *running == Some(session) {
@@ -103,8 +168,12 @@ pub fn start<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneratio
         }
         if let Ok(done) = done {
             log(format!(
-                "preview fill: {} thumbnails, {} previews, {:?}",
-                done.thumbnails, done.previews, done.end
+                "preview fill: {} thumbnails, {} previews, {} already kept, refused [{}], {:?}",
+                done.thumbnails,
+                done.previews,
+                done.kept,
+                refused_line(&done.refused),
+                done.end
             ));
         }
     });
@@ -123,16 +192,57 @@ pub enum End {
     Cap,
     /// The session moved on (lock, sign-out, another sign-in).
     SessionEnded,
-    /// The connection or the account refused in a way that will not change by asking again.
+    /// The connection or the account refused in a way that will not change by asking again, or the server's 429
+    /// came three times in a row.
     Gave,
 }
 
 /// What a fill did.
 #[derive(Debug)]
 pub struct Filled {
+    /// Fetched and kept.
     pub thumbnails: usize,
     pub previews: usize,
+    /// Already in the store: no request, no budget.
+    pub kept: usize,
+    /// Refusals by kind (a fixed word each).
+    pub refused: BTreeMap<&'static str, usize>,
     pub end: End,
+}
+
+fn refused_line(refused: &BTreeMap<&'static str, usize>) -> String {
+    refused
+        .iter()
+        .map(|(kind, n)| format!("{kind} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The request budget: at most `per_minute` fetches in any `WINDOW`.
+struct Budget<'a> {
+    clock: &'a dyn Clock,
+    per_minute: usize,
+    at: VecDeque<Duration>,
+}
+
+impl Budget<'_> {
+    /// Waits (on the clock) until one more fetch fits, then books it.
+    fn spend(&mut self) {
+        let limit = self.per_minute.max(1);
+        loop {
+            let now = self.clock.now();
+            while self.at.front().is_some_and(|t| now.saturating_sub(*t) >= WINDOW) {
+                self.at.pop_front();
+            }
+            if self.at.len() < limit {
+                self.at.push_back(now);
+                return;
+            }
+            let oldest = *self.at.front().expect("a full window has an oldest");
+            self.clock
+                .sleep((oldest + WINDOW).saturating_sub(now).max(Duration::from_millis(1)));
+        }
+    }
 }
 
 /// Waits while held. `false`: the session ended meanwhile.
@@ -148,13 +258,88 @@ fn wait_while_held<S: FillSource>(source: &S, session: SessionGeneration, poll: 
     }
 }
 
-/// The fill itself, on the calling thread. `photos` newest first.
-pub fn fill<S: FillSource>(source: &S, session: SessionGeneration, photos: &[FillPhoto], poll: Duration) -> Filled {
+/// How one fetch went, for the phase loops.
+enum Step {
+    Next,
+    End(End),
+}
+
+/// Runs one fetch with the budget and the 429 rule. `stored`: it is in the store already (no budget, no request).
+fn step(
+    out: &mut Filled,
+    budget: &mut Budget<'_>,
+    rate_run: &mut usize,
+    stored: bool,
+    fetch: impl FnOnce() -> Result<(), ThumbRefused>,
+    count: fn(&mut Filled),
+) -> Step {
+    if !stored {
+        budget.spend();
+    }
+    match fetch() {
+        Ok(()) => {
+            *rate_run = 0;
+            if stored {
+                out.kept += 1;
+            } else {
+                count(out);
+            }
+            Step::Next
+        }
+        Err(ThumbRefused::NotSignedIn | ThumbRefused::SessionEnded | ThumbRefused::NotYours) => {
+            Step::End(End::SessionEnded)
+        }
+        // Offline: nothing more to fetch now; a later library read starts it again.
+        Err(ThumbRefused::Offline) => Step::End(End::Gave),
+        Err(refused) => {
+            *out.refused.entry(refused.kind()).or_insert(0) += 1;
+            if rate_limited(refused) {
+                *rate_run += 1;
+                if *rate_run >= RATE_RUN {
+                    return Step::End(End::Gave);
+                }
+                budget.clock.sleep(RATE_WAIT);
+            } else {
+                // One picture that is not there or not readable does not stop the rest.
+                *rate_run = 0;
+            }
+            Step::Next
+        }
+    }
+}
+
+fn progress_line(out: &Filled, n: usize) {
+    log(format!(
+        "preview fill: {n} photos, {} thumbnails, {} previews, {} already kept, refused [{}]",
+        out.thumbnails,
+        out.previews,
+        out.kept,
+        refused_line(&out.refused)
+    ));
+}
+
+/// The fill itself, on the calling thread. `photos` newest first; at most `per_minute` fetches a minute on `clock`.
+pub fn fill<S: FillSource>(
+    source: &S,
+    session: SessionGeneration,
+    photos: &[FillPhoto],
+    poll: Duration,
+    clock: &dyn Clock,
+    per_minute: usize,
+) -> Filled {
     let mut out = Filled {
         thumbnails: 0,
         previews: 0,
+        kept: 0,
+        refused: BTreeMap::new(),
         end: End::Done,
     };
+    let mut budget = Budget {
+        clock,
+        per_minute,
+        at: VecDeque::new(),
+    };
+    let mut rate_run = 0;
     let at_cap = |source: &S| source.usage(session).is_some_and(|(bytes, cap)| bytes >= cap);
     // Phase 1: the medium thumbnail of every photo and video.
     for (n, photo) in photos.iter().enumerate() {
@@ -166,19 +351,20 @@ pub fn fill<S: FillSource>(source: &S, session: SessionGeneration, photos: &[Fil
             out.end = End::Cap;
             return out;
         }
-        match source.medium(session, &photo.id) {
-            Ok(()) => out.thumbnails += 1,
-            Err(ThumbRefused::NotSignedIn | ThumbRefused::SessionEnded | ThumbRefused::NotYours) => {
-                out.end = End::SessionEnded;
-                return out;
-            }
-            // Offline: nothing more to fetch now; a later library read starts it again.
-            Err(ThumbRefused::Offline) => {
-                out.end = End::Gave;
-                return out;
-            }
-            // One picture that is not there or not readable does not stop the rest.
-            Err(_) => {}
+        if n > 0 && n % LOG_EVERY == 0 {
+            progress_line(&out, n);
+        }
+        let stored = source.medium_stored(session, &photo.id);
+        if let Step::End(end) = step(
+            &mut out,
+            &mut budget,
+            &mut rate_run,
+            stored,
+            || source.medium(session, &photo.id),
+            |out| out.thumbnails += 1,
+        ) {
+            out.end = end;
+            return out;
         }
     }
     // Phase 2: the stored previews of the newest photos.
@@ -209,18 +395,169 @@ pub fn fill<S: FillSource>(source: &S, session: SessionGeneration, photos: &[Fil
             }
             _ => {}
         }
-        match source.preview(session, &photo.id, state) {
-            Ok(()) => out.previews += 1,
-            Err(ThumbRefused::NotSignedIn | ThumbRefused::SessionEnded | ThumbRefused::NotYours) => {
-                out.end = End::SessionEnded;
-                return out;
-            }
-            Err(ThumbRefused::Offline) => {
-                out.end = End::Gave;
-                return out;
-            }
-            Err(_) => {}
+        let stored = source.preview_stored(session, &photo.id);
+        if let Step::End(end) = step(
+            &mut out,
+            &mut budget,
+            &mut rate_run,
+            stored,
+            || source.preview(session, &photo.id, state),
+            |out| out.previews += 1,
+        ) {
+            out.end = end;
+            return out;
         }
     }
+    progress_line(&out, photos.len());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct FakeClock(AtomicU64);
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.0.load(Ordering::SeqCst))
+        }
+        fn sleep(&self, d: Duration) {
+            self.0.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// Records the fake time of each fetch.
+    struct Fake<'c> {
+        clock: &'c FakeClock,
+        stored: HashSet<String>,
+        /// Fetches from this one on answer with the refusal.
+        refuse_from: usize,
+        refuse_with: ThumbRefused,
+        calls: AtomicUsize,
+        times: Mutex<Vec<Duration>>,
+    }
+
+    impl Fake<'_> {
+        fn new(clock: &FakeClock) -> Fake<'_> {
+            Fake {
+                clock,
+                stored: HashSet::new(),
+                refuse_from: usize::MAX,
+                refuse_with: ThumbRefused::Failed,
+                calls: AtomicUsize::new(0),
+                times: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    // FillSource is 'static: the clock is leaked (see `clock`).
+    impl FillSource for Fake<'static> {
+        fn session_is(&self, _: SessionGeneration) -> bool {
+            true
+        }
+        fn held(&self) -> bool {
+            false
+        }
+        fn medium_stored(&self, _: SessionGeneration, id: &str) -> bool {
+            self.stored.contains(id)
+        }
+        fn preview_stored(&self, _: SessionGeneration, _: &str) -> bool {
+            false
+        }
+        fn medium(&self, _: SessionGeneration, id: &str) -> Result<(), ThumbRefused> {
+            if self.stored.contains(id) {
+                return Ok(());
+            }
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.times.lock().unwrap().push(self.clock.now());
+            if n >= self.refuse_from {
+                Err(self.refuse_with)
+            } else {
+                Ok(())
+            }
+        }
+        fn preview_states(&self, _: SessionGeneration) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
+            Ok(HashMap::new())
+        }
+        fn preview(&self, _: SessionGeneration, _: &str, _: &PreviewState) -> Result<(), ThumbRefused> {
+            Ok(())
+        }
+        fn usage(&self, _: SessionGeneration) -> Option<(u64, u64)> {
+            None
+        }
+    }
+
+    fn photos(n: usize) -> Vec<FillPhoto> {
+        (0..n)
+            .map(|i| FillPhoto {
+                id: format!("p{i}"),
+                video: false,
+            })
+            .collect()
+    }
+
+    /// A leaked clock, so the fake is 'static as the trait asks.
+    fn clock() -> &'static FakeClock {
+        Box::leak(Box::new(FakeClock(AtomicU64::new(0))))
+    }
+
+    fn session() -> SessionGeneration {
+        SessionGeneration::for_test(1)
+    }
+
+    #[test]
+    fn six_hundred_photos_at_sixty_a_minute_ask_at_most_sixty_in_the_first_minute() {
+        let clock = clock();
+        let fake = Fake::new(clock);
+        let out = fill(&fake, session(), &photos(600), Duration::ZERO, clock, 60);
+        assert_eq!(out.end, End::Done);
+        assert_eq!(out.thumbnails, 600);
+        let times = fake.times.lock().unwrap();
+        assert_eq!(times.iter().filter(|t| **t < WINDOW).count(), 60);
+        // Any sliding minute holds at most 60.
+        for (i, t) in times.iter().enumerate() {
+            assert!(times.iter().skip(i).take_while(|u| **u - *t < WINDOW).count() <= 60);
+        }
+    }
+
+    #[test]
+    fn a_429_stops_the_phase_for_the_wait_and_it_goes_on() {
+        let clock = clock();
+        // Fetches from the second on are refused: two in a row, under three, so the fill waits twice and ends Done.
+        let fake = Fake {
+            refuse_from: 1,
+            ..Fake::new(clock)
+        };
+        let out = fill(&fake, session(), &photos(3), Duration::ZERO, clock, 1000);
+        assert_eq!(out.end, End::Done);
+        assert_eq!(out.refused.get("failed"), Some(&2));
+        assert_eq!(clock.now(), RATE_WAIT * 2);
+    }
+
+    #[test]
+    fn three_429_in_a_row_end_the_fill_as_gave() {
+        let clock = clock();
+        let fake = Fake {
+            refuse_from: 1,
+            ..Fake::new(clock)
+        };
+        let out = fill(&fake, session(), &photos(50), Duration::ZERO, clock, 1000);
+        assert_eq!(out.end, End::Gave);
+        assert_eq!(out.refused.get("failed"), Some(&3));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn stored_pictures_cost_no_budget() {
+        let clock = clock();
+        let mut fake = Fake::new(clock);
+        fake.stored = (0..600).map(|i| format!("p{i}")).collect();
+        let out = fill(&fake, session(), &photos(600), Duration::ZERO, clock, 1);
+        assert_eq!(out.end, End::Done);
+        assert_eq!(out.kept, 600);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(clock.now(), Duration::ZERO);
+    }
 }
