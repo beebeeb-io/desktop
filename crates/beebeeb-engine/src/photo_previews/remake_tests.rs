@@ -8,7 +8,7 @@ use super::super::{Engine, EngineConfig};
 use super::*;
 use crate::account::SessionTransition;
 use crate::account_binding::Identity;
-use crate::config::{CONFIG_DIR_OVERRIDE, DesktopConfig};
+use crate::config::{DesktopConfig, CONFIG_DIR_OVERRIDE};
 use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::photo_previews::encode;
@@ -16,7 +16,7 @@ use crate::preview_store::{PictureFormat, PictureSlot};
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
 use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
-use crate::test_api::fake_account::{FakeAccount, TEST_PHRASE, account_handler};
+use crate::test_api::fake_account::{account_handler, FakeAccount, TEST_PHRASE};
 use crate::test_api::fake_previews::PreviewRoutes;
 use crate::test_api::{FakeApi, Request};
 
