@@ -116,15 +116,16 @@ fn a_limit_pressed_under_an_earlier_session_changes_nothing_and_says_so() {
 }
 
 #[test]
-fn the_limit_on_downloaded_copies_goes_to_the_engine_and_previews_have_none() {
+fn the_limit_on_downloaded_copies_goes_to_the_engine_and_previews_do_not_touch_it() {
     let fake = Fake::new();
     let mut source = source(&fake, Arc::new(FakePlatform::default()));
     source.set_limit(Kept::Previews, 5);
     settle(&mut source);
     assert!(
         fake.limit_changes.lock().unwrap().is_empty(),
-        "no engine call for previews"
+        "previews have their own store, not the transfer limits"
     );
+    assert_eq!(source.take_toast(), Some(LIMIT_FAILED), "this engine has no store: said");
     source.set_limit(Kept::Downloaded, 20);
     settle(&mut source);
     assert_eq!(
@@ -135,6 +136,147 @@ fn the_limit_on_downloaded_copies_goes_to_the_engine_and_previews_have_none() {
         }]
     );
     assert_eq!(source.take_toast(), None);
+}
+
+/// The fake engine with a preview store: a cap, what it holds, and the calls made on it.
+struct Stored {
+    fake: Arc<Fake>,
+    cap: Mutex<u64>,
+    held: Mutex<u64>,
+    caps: Mutex<Vec<u64>>,
+    clears: AtomicUsize,
+}
+
+impl DriveEngine for Stored {
+    fn view(&self) -> SyncView {
+        self.fake.view()
+    }
+    fn account(&self) -> Option<String> {
+        self.fake.account()
+    }
+    fn local_state<T>(&self, read: impl FnOnce(&StateDb) -> T) -> Result<T, LocalStateRefused> {
+        self.fake.local_state(read)
+    }
+    fn storage_info(&self) -> Result<(i64, i64), String> {
+        self.fake.storage_info()
+    }
+    fn trash_count(&self, s: SessionGeneration) -> Result<u64, String> {
+        self.fake.trash_count(s)
+    }
+    fn set_paused(&self, p: bool) -> Result<(), String> {
+        self.fake.set_paused(p)
+    }
+    fn syncing(&self) -> bool {
+        self.fake.syncing()
+    }
+    fn set_kept(&self, id: &str, kept: bool) -> Result<(), String> {
+        self.fake.set_kept(id, kept)
+    }
+    fn free_up_space(&self) -> Result<u64, String> {
+        self.fake.free_up_space()
+    }
+    fn local_settings(&self) -> Result<(i64, bool), String> {
+        self.fake.local_settings()
+    }
+    fn session(&self) -> SessionGeneration {
+        DriveEngine::session(&*self.fake)
+    }
+    fn limits(&self) -> Result<TransferLimits, String> {
+        self.fake.limits()
+    }
+    fn set_limits(&self, s: SessionGeneration, c: TransferLimitsChange) -> Result<TransferLimits, String> {
+        self.fake.set_limits(s, c)
+    }
+    fn repair_explorer(&self, s: SessionGeneration) -> Result<(), ExplorerChangeRefused> {
+        self.fake.repair_explorer(s)
+    }
+    fn turn_off_explorer(&self, s: SessionGeneration) -> Result<(), ExplorerChangeRefused> {
+        self.fake.turn_off_explorer(s)
+    }
+    fn speed_step(
+        &self,
+        s: SessionGeneration,
+        step: SpeedStep,
+        progress: &(dyn Fn(u32, u32) + Sync),
+    ) -> Result<SpeedFigure, AccountCallError> {
+        self.fake.speed_step(s, step, progress)
+    }
+    fn export_bundle(&self, s: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
+        self.fake.export_bundle(s)
+    }
+    fn preview_store_usage(&self, _s: SessionGeneration) -> Option<(u64, u64)> {
+        Some((*self.held.lock().unwrap(), *self.cap.lock().unwrap()))
+    }
+    fn preview_cap_range(&self) -> (u64, u64) {
+        (1_000_000_000, 40_000_000_000)
+    }
+    fn set_preview_cap(&self, _s: SessionGeneration, cap: u64) -> Result<(), String> {
+        self.caps.lock().unwrap().push(cap);
+        *self.cap.lock().unwrap() = cap;
+        let mut held = self.held.lock().unwrap();
+        *held = (*held).min(cap);
+        Ok(())
+    }
+    fn clear_previews(&self, _s: SessionGeneration) -> Result<(), String> {
+        self.clears.fetch_add(1, Ordering::SeqCst);
+        *self.held.lock().unwrap() = 0;
+        Ok(())
+    }
+}
+
+fn stored_source() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
+    let engine = Arc::new(Stored {
+        fake: Fake::new(),
+        cap: Mutex::new(20_000_000_000),
+        held: Mutex::new(8_000_000_000),
+        caps: Mutex::new(Vec::new()),
+        clears: AtomicUsize::new(0),
+    });
+    let mut source = EngineDriveSettings::new(engine.clone(), Arc::new(FakePlatform::default()));
+    source.opened(Pane::Storage);
+    settle_stored(&mut source);
+    (engine, source)
+}
+
+fn settle_stored(source: &mut EngineDriveSettings<Stored>) {
+    source.pump(0.0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !source.idle() {
+        source.pump(0.0);
+        assert!(Instant::now() < deadline, "the worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.pump(0.0);
+}
+
+#[test]
+fn the_previews_row_shows_the_store_and_save_sets_its_cap_and_clear_empties_it() {
+    let (engine, mut source) = stored_source();
+    assert!(source.shows(Control::PreviewsRow), "the store answers: the row shows");
+    let row = source.storage().previews;
+    assert_eq!(row.used, "8 GB");
+    assert_eq!((row.limit.gb, row.limit.min_gb, row.limit.max_gb), (20, 1, 40));
+
+    source.set_limit(Kept::Previews, 5);
+    settle_stored(&mut source);
+    assert_eq!(*engine.caps.lock().unwrap(), [5_000_000_000]);
+    assert!(engine.fake.limit_changes.lock().unwrap().is_empty());
+    let row = source.storage().previews;
+    assert_eq!((row.used.as_str(), row.limit.gb), ("5 GB", 5), "the figure drops under the new cap");
+    assert_eq!(source.take_toast(), None);
+
+    source.clear(Kept::Previews);
+    settle_stored(&mut source);
+    assert_eq!(engine.clears.load(Ordering::SeqCst), 1);
+    assert_eq!(source.storage().previews.used, "0 bytes");
+    assert_eq!(source.take_toast(), None);
+}
+
+#[test]
+fn the_previews_row_stays_out_while_the_store_does_not_answer() {
+    let fake = Fake::new();
+    let source = source(&fake, Arc::new(FakePlatform::default()));
+    assert!(!source.shows(Control::PreviewsRow));
 }
 
 #[test]
