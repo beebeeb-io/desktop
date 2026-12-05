@@ -1053,7 +1053,10 @@ impl World {
 
 #[test]
 fn made_thumbnail_is_sent_once_sealed_with_the_thumbnail_recipe() {
-    let world = world("thumb1", &[(ONE, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))]);
+    let world = world(
+        "thumb1",
+        &[(ONE, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))],
+    );
     world.previews.set_setting(JPEG_1920);
     world.keep_made(ONE, 0);
     assert_eq!(world.upload_made(ONE, 0, true), MadeUpload::Sent);
@@ -1073,7 +1076,10 @@ fn made_thumbnail_is_sent_once_sealed_with_the_thumbnail_recipe() {
 const M1: &str = "d0000000-0000-4000-8000-000000000101";
 #[test]
 fn made_thumbnail_is_not_sent_unless_the_server_had_none() {
-    let world = world("thumb2", &[(M1, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))]);
+    let world = world(
+        "thumb2",
+        &[(M1, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))],
+    );
     world.previews.set_setting(JPEG_1920);
     world.keep_made(M1, 0);
     assert_eq!(world.upload_made(M1, 0, false), MadeUpload::NothingToSend);
@@ -1083,7 +1089,10 @@ fn made_thumbnail_is_not_sent_unless_the_server_had_none() {
 const M2: &str = "d0000000-0000-4000-8000-000000000102";
 #[test]
 fn made_thumbnail_waits_while_the_setting_is_off_and_goes_when_it_is_on() {
-    let world = world("thumb3", &[(M2, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))]);
+    let world = world(
+        "thumb3",
+        &[(M2, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))],
+    );
     world.keep_made(M2, 0);
     assert_eq!(world.upload_made(M2, 0, true), MadeUpload::NotNow(NotNow::SettingOff));
     assert!(world.thumb_puts().is_empty());
@@ -1098,7 +1107,10 @@ const M9: &str = "d0000000-0000-4000-8000-000000000199";
 
 #[test]
 fn a_hundred_looks_read_the_setting_once_and_a_local_change_reads_it_again() {
-    let world = world("thumb9", &[(M9, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))]);
+    let world = world(
+        "thumb9",
+        &[(M9, "Invented harbour.jpg", FileStatus::Local, jpeg(800, 600))],
+    );
     world.keep_made(M9, 0);
     let gets = |world: &World| {
         world
@@ -1154,17 +1166,26 @@ impl World {
     fn upload_generated(&self, id: &str, server_404: bool) -> MadeUpload {
         let session = self.engine.session_turn();
         let pixels = self.opened_pixels();
-        self.run(|| self.engine.upload_generated_thumbnails_for(session, id, &pixels, server_404))
+        self.run(|| {
+            self.engine
+                .upload_generated_thumbnails_for(session, id, &pixels, server_404)
+        })
     }
 
     fn medium_puts(&self) -> Vec<Request> {
-        self.thumb_puts().into_iter().filter(|req| !req.path.contains("/thumbnail/")).collect()
+        self.thumb_puts()
+            .into_iter()
+            .filter(|req| !req.path.contains("/thumbnail/"))
+            .collect()
     }
 }
 
 #[test]
 fn thumbnail_of_an_opened_file_with_none_is_sent_medium_and_has_thumbnail_becomes_true() {
-    let world = world("gen1", &[(G1, "Invented forest.jpg", FileStatus::CloudOnly, jpeg(800, 600))]);
+    let world = world(
+        "gen1",
+        &[(G1, "Invented forest.jpg", FileStatus::CloudOnly, jpeg(800, 600))],
+    );
     world.previews.set_setting(JPEG_1920);
     world.set_flag(G1, false);
     assert_eq!(world.flag(G1), Some(false));
@@ -1208,7 +1229,10 @@ fn thumbnail_is_not_generated_for_a_file_the_server_has_one_of_or_not_known_with
 fn thumbnail_is_not_generated_while_the_setting_is_off_or_paused() {
     let world = world("gen3", &[(G1, "Invented a.jpg", FileStatus::CloudOnly, jpeg(80, 60))]);
     world.set_flag(G1, false);
-    assert_eq!(world.upload_generated(G1, false), MadeUpload::NotNow(NotNow::SettingOff));
+    assert_eq!(
+        world.upload_generated(G1, false),
+        MadeUpload::NotNow(NotNow::SettingOff)
+    );
     let session = world.engine.session_turn();
     assert_eq!(
         world.run(|| world.engine.thumbnail_send_hold_for(session)),
@@ -1232,6 +1256,9 @@ fn thumbnail_repair_lists_pictures_with_none_or_not_known_and_leaves_the_rest() 
     world.set_flag(G2, true);
     let session = world.engine.session_turn();
     let missing = world.engine.files_missing_thumbnails_for(session).unwrap();
-    let ids: Vec<(&str, bool)> = missing.iter().map(|m| (m.file_id.as_str(), m.server_said_none)).collect();
+    let ids: Vec<(&str, bool)> = missing
+        .iter()
+        .map(|m| (m.file_id.as_str(), m.server_said_none))
+        .collect();
     assert_eq!(ids, vec![(G1, true), (G3, false)]);
 }

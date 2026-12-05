@@ -210,3 +210,79 @@ fn preview_states_for_a_session_that_is_not_the_one_in_memory_gets_nothing() {
         PreviewsRefused::NotSignedIn
     );
 }
+
+fn counting_media(files: Vec<serde_json::Value>, hits: Arc<AtomicUsize>) -> FakeApi {
+    FakeApi::start(Arc::new(move |req: &Request| {
+        if req.method == "GET" && req.path.starts_with("/api/v1/files/media") {
+            hits.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Reply::ok(serde_json::json!({ "files": files }));
+        }
+        Reply::error(404, "not_found")
+    }))
+}
+
+#[test]
+fn two_asks_at_once_make_one_media_request_and_a_later_one_none() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let api = counting_media(vec![media_file(&owner_id(1), false, None, None)], hits.clone());
+    let engine = engine_at(&api.base, "an-invented-media-single-flight");
+    let session = engine.acct.session_generation();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| engine.preview_states_for(session));
+        let b = scope.spawn(|| engine.preview_states_for(session));
+        assert_eq!(a.join().unwrap().expect("a").len(), 1);
+        assert_eq!(b.join().unwrap().expect("b").len(), 1);
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "one read for two askers");
+    engine.preview_states_for(session).expect("kept");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "none within 60 s");
+}
+
+#[test]
+fn another_session_makes_its_own_media_request() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let api = counting_media(vec![], hits.clone());
+    let engine = engine_at(&api.base, "an-invented-media-other-session");
+    let first = engine.acct.session_generation();
+    engine.preview_states_for(first).expect("first");
+    {
+        let _writes = engine.writes.write().unwrap();
+        engine
+            .acct
+            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+        *engine.acct.session.lock().unwrap() = Some(Session {
+            token: "an-invented-token".into(),
+            master_key: KEY,
+            email: None,
+        });
+    }
+    let second = engine.acct.session_generation();
+    engine.preview_states_for(second).expect("second");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_pane_answers_without_averages_when_the_media_read_is_429_and_fails_without_the_setting() {
+    let setting_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = setting_ok.clone();
+    let api = FakeApi::start(Arc::new(move |req: &Request| {
+        if req.path.starts_with("/api/v1/files/media") {
+            return Reply::error(429, "server_busy");
+        }
+        if req.path.starts_with("/api/v1/files/previews/summary") {
+            return Reply::ok(serde_json::json!({ "count": 3, "total_bytes": 300 }));
+        }
+        if req.path.contains("preview") && flag.load(Ordering::SeqCst) {
+            return Reply::ok(serde_json::json!({ "enabled": true, "format": "jpeg", "px": 1920 }));
+        }
+        Reply::error(500, "boom")
+    }));
+    let engine = engine_at(&api.base, "an-invented-pane-429");
+    let session = engine.acct.session_generation();
+    let facts = engine.photo_previews_for(session).expect("answers");
+    assert_eq!(facts.summary.count, 3);
+    assert!(facts.averages.is_empty());
+    setting_ok.store(false, Ordering::SeqCst);
+    assert_eq!(engine.photo_previews_for(session).unwrap_err(), PreviewsRefused::Failed);
+}

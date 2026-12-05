@@ -13,16 +13,16 @@
 
 use std::collections::HashMap;
 
-use beebeeb_core::item_id::{item_class, ItemClass};
+use beebeeb_core::item_id::{ItemClass, item_class};
 use zeroize::Zeroizing;
 
 use super::photo_previews_api::PreviewsRefused;
 use super::photos_api::ThumbRefused;
-use super::settings_api::{kind_of, AccountCallError};
+use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
 use crate::engine_bridge::error_http_status;
-use crate::photo_previews::{seal, PreviewFormat, PreviewState};
+use crate::photo_previews::{PreviewFormat, PreviewState, seal};
 use crate::preview_store::{PictureFormat, PictureSlot, StoreRefused, StoredPicture};
 
 #[cfg(test)]
@@ -68,7 +68,10 @@ impl<C: CredentialStores> Engine<C> {
         session: SessionGeneration,
     ) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
         let states = self
-            .account_call_for(session, |api| async move { Ok(api.preview_states().await?) })
+            .account_call_for(
+                session,
+                |api| async move { self.shared_media_read(session, &api).await },
+            )
             .map_err(|error| match error {
                 AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
                 AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
@@ -79,9 +82,9 @@ impl<C: CredentialStores> Engine<C> {
             return Err(PreviewsRefused::NotSignedIn);
         }
         Ok(states
-            .into_iter()
+            .iter()
             .filter(|state| matches!(item_class(&state.id), Ok(ItemClass::Owner)))
-            .map(|state| (state.id.clone(), state))
+            .map(|state| (state.id.clone(), state.clone()))
             .collect())
     }
 
