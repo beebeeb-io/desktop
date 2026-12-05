@@ -1104,23 +1104,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "filmcraft-apv"
-version = "0.9.0"
-source = "git+https://github.com/beebeeb-io/desktop-office?rev=c41ead752cc42266fbf022deaa2cc6fde87bfab4#c41ead752cc42266fbf022deaa2cc6fde87bfab4"
-
-[[patch.unused]]
-name = "filmcraft-dng"
-version = "0.9.0"
-source = "git+https://github.com/beebeeb-io/desktop-office?rev=c41ead752cc42266fbf022deaa2cc6fde87bfab4#c41ead752cc42266fbf022deaa2cc6fde87bfab4"
-
-[[patch.unused]]
-name = "filmcraft-hevc"
-version = "0.9.0"
-source = "git+https://github.com/beebeeb-io/desktop-office?rev=c41ead752cc42266fbf022deaa2cc6fde87bfab4#c41ead752cc42266fbf022deaa2cc6fde87bfab4"
-
-[[patch.unused]]
-name = "filmcraft-mxf"
-version = "0.9.0"
-source = "git+https://github.com/beebeeb-io/desktop-office?rev=c41ead752cc42266fbf022deaa2cc6fde87bfab4#c41ead752cc42266fbf022deaa2cc6fde87bfab4"
