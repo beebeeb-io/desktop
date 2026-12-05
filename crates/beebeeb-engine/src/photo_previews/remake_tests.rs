@@ -164,3 +164,31 @@ fn a_version_that_changed_is_refused_with_nothing_sent() {
     assert!(world.puts().is_empty());
     assert!(world.kept(OWN).is_none());
 }
+
+#[test]
+fn a_429_with_retry_after_is_waited_out_then_the_remake_succeeds() {
+    let world = world("remake4");
+    world.previews.rate_limit_next(1, 1);
+    let began = std::time::Instant::now();
+    let made = world.remake(OWN, 0, 1280).expect("remade after the wait");
+    assert!(
+        began.elapsed() >= std::time::Duration::from_secs(1),
+        "waited the Retry-After"
+    );
+    assert_eq!((made.px, made.slot), (1280, PictureSlot::Preview));
+    // The refused send and the one that went through.
+    assert_eq!(world.puts().len(), 2);
+    assert_eq!(world.previews.stored(OWN).expect("on the server").px, 1280);
+    assert!(world.kept(OWN).is_some());
+}
+
+#[test]
+fn a_429_past_the_bounded_retries_is_failed_and_nothing_is_kept() {
+    let world = world("remake5");
+    // More refusals than the bound allows: the first send plus MAX_429_RETRIES (3) more, then it gives up.
+    world.previews.rate_limit_next(10, 1);
+    assert_eq!(world.remake(OWN, 0, 1280).unwrap_err(), PreviewsRefused::Failed);
+    assert_eq!(world.puts().len(), 4, "one send and three retries, no more");
+    assert!(world.previews.stored(OWN).is_none());
+    assert!(world.kept(OWN).is_none());
+}
