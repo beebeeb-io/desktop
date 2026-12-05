@@ -462,7 +462,7 @@ mod fill {
 
     fn fake(cap: usize, lock_after: usize) -> Fake {
         Fake {
-            session: SessionGeneration::default(),
+            session: SessionGeneration::for_test(1),
             mediums: AtomicUsize::new(0),
             previews: AtomicUsize::new(0),
             stored: AtomicUsize::new(0),
