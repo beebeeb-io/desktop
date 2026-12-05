@@ -22,7 +22,9 @@ use zeroize::Zeroizing;
 
 use beebeeb_office_protocol::office::PictureKind;
 
-use super::super::office_host::{self, DocKind, Event, OfficeHost, OfficeState, Wake};
+#[cfg(test)]
+use super::super::office_host::DocKind;
+use super::super::office_host::{self, Event, OfficeHost, OfficeState, Wake};
 use super::{Thumbs, SOURCE_PX};
 
 /// The picture kind the helper is told the bytes are, for the kinds decoded there; `None`: not decoded there.
@@ -200,6 +202,7 @@ impl PictureHost for Waited {
 
 /// Opens, asks page 0 at scale 1 once the picture is open, and takes that page. Ends with `None` on any state but
 /// "opening" or "open", and after `backstop`. The caller drops the host, which ends the helper.
+#[cfg(test)]
 pub(super) fn decode_with(host: &mut impl PictureHost, backstop: Duration) -> Option<Thumbs> {
     decode_with_px(host, backstop, SOURCE_PX)
 }
