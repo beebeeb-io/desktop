@@ -83,9 +83,13 @@ pub trait FillSource: Send + Sync + 'static {
     /// Sync is paused, or the connection is metered.
     fn held(&self) -> bool;
     /// The medium thumbnail of `id` is in the store already: asking for it costs no request.
-    fn medium_stored(&self, session: SessionGeneration, id: &str) -> bool;
+    fn medium_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
+        false
+    }
     /// The stored preview of `id` is in the store already.
-    fn preview_stored(&self, session: SessionGeneration, id: &str) -> bool;
+    fn preview_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
+        false
+    }
     /// Make sure the medium thumbnail of `id` is in the store (fetched and kept if it is not).
     fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), ThumbRefused>;
     /// The server's preview facts of the account's media, by id.
@@ -153,14 +157,7 @@ pub fn start<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneratio
     }
     let started = std::thread::Builder::new().name("preview-fill".into()).spawn(move || {
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fill(
-                &*source,
-                session,
-                &photos,
-                HELD_POLL,
-                &SystemClock::new(),
-                FETCHES_PER_MINUTE,
-            )
+            fill(&*source, session, &photos, HELD_POLL)
         }));
         let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         if *running == Some(session) {
@@ -319,7 +316,13 @@ fn progress_line(out: &Filled, n: usize) {
 }
 
 /// The fill itself, on the calling thread. `photos` newest first; at most `per_minute` fetches a minute on `clock`.
-pub fn fill<S: FillSource>(
+/// [`fill_paced`] on the real clock at [`FETCHES_PER_MINUTE`].
+pub fn fill<S: FillSource>(source: &S, session: SessionGeneration, photos: &[FillPhoto], poll: Duration) -> Filled {
+    fill_paced(source, session, photos, poll, &SystemClock::new(), FETCHES_PER_MINUTE)
+}
+
+/// The fill itself.
+pub fn fill_paced<S: FillSource>(
     source: &S,
     session: SessionGeneration,
     photos: &[FillPhoto],
@@ -511,7 +514,7 @@ mod tests {
     fn six_hundred_photos_at_sixty_a_minute_ask_at_most_sixty_in_the_first_minute() {
         let clock = clock();
         let fake = Fake::new(clock);
-        let out = fill(&fake, session(), &photos(600), Duration::ZERO, clock, 60);
+        let out = fill_paced(&fake, session(), &photos(600), Duration::ZERO, clock, 60);
         assert_eq!(out.end, End::Done);
         assert_eq!(out.thumbnails, 600);
         let times = fake.times.lock().unwrap();
@@ -530,7 +533,7 @@ mod tests {
             refuse_from: 1,
             ..Fake::new(clock)
         };
-        let out = fill(&fake, session(), &photos(3), Duration::ZERO, clock, 1000);
+        let out = fill_paced(&fake, session(), &photos(3), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::Done);
         assert_eq!(out.refused.get("failed"), Some(&2));
         assert_eq!(clock.now(), RATE_WAIT * 2);
@@ -543,7 +546,7 @@ mod tests {
             refuse_from: 1,
             ..Fake::new(clock)
         };
-        let out = fill(&fake, session(), &photos(50), Duration::ZERO, clock, 1000);
+        let out = fill_paced(&fake, session(), &photos(50), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::Gave);
         assert_eq!(out.refused.get("failed"), Some(&3));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
@@ -554,7 +557,7 @@ mod tests {
         let clock = clock();
         let mut fake = Fake::new(clock);
         fake.stored = (0..600).map(|i| format!("p{i}")).collect();
-        let out = fill(&fake, session(), &photos(600), Duration::ZERO, clock, 1);
+        let out = fill_paced(&fake, session(), &photos(600), Duration::ZERO, clock, 1);
         assert_eq!(out.end, End::Done);
         assert_eq!(out.kept, 600);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
