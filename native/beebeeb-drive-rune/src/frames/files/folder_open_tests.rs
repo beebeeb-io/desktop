@@ -396,7 +396,7 @@ fn a_grid_in_backups_draws_tiles_while_the_places_wait_and_after_the_read() {
     assert!(find(&rt, "skel-tile-0").is_some() && find(&rt, "rows-skeleton").is_none());
     assert_eq!(skeleton_counts(&rt).1, 6, "six tiles for six devices");
     places_arrive(&mut rt, &arrived);
-    assert!(find(&rt, "skel-tile-0").is_none() && find(&rt, "rows").is_none(), "no list after a grid");
+    assert!(find(&rt, "skel-tile-0").is_none() && find(&rt, "row-0").is_none(), "no list after a grid");
     assert!(find(&rt, "grid-line-dev-0").is_some(), "the tiles are drawn after the read");
 }
 
