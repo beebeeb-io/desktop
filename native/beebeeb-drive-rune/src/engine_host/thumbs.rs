@@ -713,7 +713,11 @@ impl<C: CredentialStores> ThumbSource for EngineThumbs<C> {
 /// macOS: HEIC/HEIF and camera RAW, decoded by the confined Office helper's service (drive-macos-92), never here.
 #[cfg(target_os = "macos")]
 #[path = "thumbs_mac.rs"]
-mod mac;
+pub(crate) mod mac;
+
+/// The background fill of the preview store (dm-156).
+#[path = "preview_prefetch.rs"]
+pub(super) mod prefetch;
 
 /// The longest side the thumbnails' source is decoded at: room for the large thumbnail and a photo preview.
 pub const SOURCE_PX: u32 = 2048;
