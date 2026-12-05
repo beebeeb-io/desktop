@@ -29,6 +29,15 @@ fn text(rt: &Runtime<State>, key: &str) -> Option<String> {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).map(|e| e.text.unwrap_or_default())
 }
 
+/// The Make button's words (whichever element of the shared button carries them).
+fn make_words(rt: &Runtime<State>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("ph-make-preview")))
+        .filter_map(|e| e.text)
+        .find(|words| words.starts_with("Make"))
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     rt.settle_all();
     rt.frame(0.0);
@@ -57,14 +66,14 @@ fn the_notice_names_the_settings_size_on_the_make_button_and_another_persons_pho
     for size in ["2K", "4K"] {
         let rt = open_with("1080p JPEG", OlderPreview::Make { size });
         assert_eq!(text(&rt, "ph-older-text").as_deref(), Some("Older preview"));
-        assert_eq!(text(&rt, "ph-make-preview-label"), Some(format!("Make {size} preview")));
+        assert_eq!(make_words(&rt), Some(format!("Make {size} preview")));
     }
     let rt = open_with("2K JPEG", OlderPreview::Notice);
     assert!(text(&rt, "ph-older-text").is_some_and(|words| words.starts_with("Older preview")));
-    assert_eq!(text(&rt, "ph-make-preview-label"), None, "the notice only");
+    assert_eq!(make_words(&rt), None, "the notice only");
     let rt = open_with("2K JPEG", OlderPreview::Making);
     assert!(text(&rt, "ph-older-text").is_some_and(|words| words.contains("being made")));
-    assert_eq!(text(&rt, "ph-make-preview-label"), None);
+    assert_eq!(make_words(&rt), None);
 }
 
 #[test]
@@ -72,5 +81,5 @@ fn pressing_make_starts_the_upgrade_and_the_notice_says_it_is_being_made() {
     let mut rt = open_with("2K JPEG", OlderPreview::Make { size: "4K" });
     click(&mut rt, "ph-make-preview");
     assert!(text(&rt, "ph-older-text").is_some_and(|words| words.contains("being made")));
-    assert_eq!(text(&rt, "ph-make-preview-label"), None);
+    assert_eq!(make_words(&rt), None);
 }

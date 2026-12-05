@@ -441,16 +441,10 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
 /// size): what is wrong, and what happens, with the Make button where the photo is online only.
 pub fn older_notice(id: super::source::PhotoId, older: &OlderPreview, t: &Theme) -> El {
     let action = older.button().map(|words| {
-        row()
-            .key("ph-make-preview")
-            .role("button")
-            .label(words.clone())
-            .center_y()
-            .focusable(true)
+        chrome::button("ph-make-preview", &words, None, chrome::Tone::Plain, 24.0, crate::theme::tokens::type_::BUTTON_SM, t)
             .on_press(move |s: &mut State| {
                 s.photos.source.make_preview(id);
             })
-            .child(kit::label("ph-make-preview-label", words, crate::ui::toast::ACTION, t.text))
     });
     row()
         .key("ph-older-layer")
