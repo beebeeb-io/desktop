@@ -367,6 +367,8 @@ fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
     let engine = engine_at(&fake.api.base);
     signed_in(&engine, &fake.first);
     let (_dir, db) = local_state(&engine, &fake.first);
+    // A version of its own (see the relaunch test): the store keeps the newest.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 600, FileStatus::CloudOnly, false);
     let session = engine.session_turn();
 
     let first = engine
@@ -381,7 +383,7 @@ fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
     assert_eq!(pixel(&again, 0, 0), [200, 0, 0, 255]);
 
     // A new version of the file: the kept picture is stale, so it is asked for again.
-    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 301, FileStatus::CloudOnly, false);
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 601, FileStatus::CloudOnly, false);
     engine
         .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
         .expect("fetched again");
@@ -393,7 +395,9 @@ fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
     let fake = fake("relaunch");
     let engine = engine_at(&fake.api.base);
     signed_in(&engine, &fake.first);
-    let (_dir, _db) = local_state(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    // A version of its own: the tests share one state directory and one account key, and the store keeps the newest.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 700, FileStatus::CloudOnly, false);
     let session = engine.session_turn();
     engine
         .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
@@ -413,12 +417,6 @@ fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
     let path = _dir.path().join("state.db");
     again.use_local_state_for_test(path);
     let session = again.session_turn();
-    eprintln!(
-        "DBG old={} new={} usage={:?}",
-        engine.stored_picture_at_for(engine.session_turn(), HARBOUR, crate::preview_store::PictureSlot::Medium, 300).is_some(),
-        again.stored_picture_at_for(session, HARBOUR, crate::preview_store::PictureSlot::Medium, 300).is_some(),
-        again.preview_store_usage_for(session)
-    );
     for _ in 0..100 {
         again
             .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
