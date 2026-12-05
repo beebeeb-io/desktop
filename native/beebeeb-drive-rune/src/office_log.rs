@@ -35,7 +35,7 @@ pub fn typing_closed(samples: &mut [u64]) {
         return;
     }
     let (p50_ms, p95_ms, _) = spread(samples);
-    tracing::info!(keys = samples.len(), p50_ms, p95_ms, "office typing: key to pixels");
+    tracing::info!(presses = samples.len(), p50_ms, p95_ms, "office typing: key to pixels");
 }
 
 /// Dm-176: the bytes of an Office file are in hand, from the press: `ms` to read them (the copy on this Mac, or download
@@ -68,7 +68,7 @@ pub fn typing_helper(samples: &mut [u64], pages_changed: u64) {
     }
     let (p50_ms, p95_ms, max_ms) = spread(samples);
     tracing::info!(
-        keys = samples.len(),
+        presses = samples.len(),
         p50_ms,
         p95_ms,
         max_ms,
@@ -108,7 +108,7 @@ mod tests {
             ("first page", &["answered_ms=1888", "begun_ms=2999"]),
             (
                 "office typing: helper",
-                &["keys=10", "p50_ms=6", "p95_ms=120", "max_ms=120", "pages_changed=3"],
+                &["presses=10", "p50_ms=6", "p95_ms=120", "max_ms=120", "pages_changed=3"],
             ),
         ];
         for (what, fields) in cases {
