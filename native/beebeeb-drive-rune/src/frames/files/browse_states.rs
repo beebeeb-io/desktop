@@ -184,6 +184,9 @@ pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
     ("DM-163-GRID", |s| {
         super::folder_opening_scene(s);
         crate::frames::global::grid::set(s, true);
+        // A headless render lays out once: the columns a window this wide measured before (the app has them from
+        // the grid it left).
+        s.global.grid.columns = 7;
     }),
     // DW-1102: Lisbon trip keeps its own view (a grid), the details panel on Alfama.heic.
     ("DW-1102", |s| {
