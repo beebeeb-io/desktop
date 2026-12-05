@@ -47,7 +47,7 @@ fn world(tag: &str) -> World {
     let state_dir = crate::state_paths::init_for_test();
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "an-invented-remake-slot".into(),
+        account_id: format!("an-invented-{tag}-slot"),
         state_dir,
         api_base: api.base.clone(),
     };
