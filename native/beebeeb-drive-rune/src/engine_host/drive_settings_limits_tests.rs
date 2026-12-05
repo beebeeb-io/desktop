@@ -207,7 +207,7 @@ impl DriveEngine for Stored {
         Some((*self.held.lock().unwrap(), *self.cap.lock().unwrap()))
     }
     fn preview_cap_range(&self) -> (u64, u64) {
-        (GB, 40 * GB)
+        (1_000_000_000, 40_000_000_000)
     }
     fn set_preview_cap(&self, _s: SessionGeneration, cap: u64) -> Result<(), String> {
         self.caps.lock().unwrap().push(cap);
@@ -226,8 +226,8 @@ impl DriveEngine for Stored {
 fn stored_source() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
     let engine = Arc::new(Stored {
         fake: Fake::new(),
-        cap: Mutex::new(20 * GB),
-        held: Mutex::new(8 * GB),
+        cap: Mutex::new(20_000_000_000),
+        held: Mutex::new(8_000_000_000),
         caps: Mutex::new(Vec::new()),
         clears: AtomicUsize::new(0),
     });
