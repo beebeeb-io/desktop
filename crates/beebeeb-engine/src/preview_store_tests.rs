@@ -214,3 +214,22 @@ fn the_default_cap_and_its_range() {
     assert_eq!(cap_range(Some(GB)), (GB, GB), "never a range that is empty");
     assert_eq!(cap_range(None).0, GB);
 }
+
+/// The disk reading works where the store runs (Unix statvfs, Windows GetDiskFreeSpaceExW): the cap and the
+/// low-disk stop read it, and without it they would not hold.
+#[cfg(any(unix, windows))]
+#[test]
+fn the_disk_is_read_for_the_folder_it_lives_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (total, free) = disk_space(dir.path()).expect("the disk of an existing folder is read");
+    assert!(total > 0, "a disk has a size");
+    assert!(free <= total, "free is part of the total");
+    assert!(default_cap_bytes(total) <= DEFAULT_CAP_CEILING_BYTES);
+    assert_eq!(default_cap_bytes(total), DEFAULT_CAP_CEILING_BYTES.min(total / 10));
+    let (low, top) = cap_range(Some(free));
+    assert!(low <= top);
+    assert!(
+        disk_space(&dir.path().join("no-such-folder").join("deeper")).is_none(),
+        "a path that is not there reads as unknown, not as zero"
+    );
+}
