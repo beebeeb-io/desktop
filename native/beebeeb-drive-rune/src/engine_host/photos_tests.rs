@@ -585,10 +585,8 @@ fn a_thumbnail_arrives_in_memory_once_and_a_file_without_one_is_not_asked_again(
     fetch(&store, HARBOUR, || {
         assert!(source.thumbnail(harbour, Shape::Preview).is_none())
     });
-    assert_eq!(
-        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
-        Some((80, 40))
-    );
+    // dm-172: the viewer asks for the medium picture too, whole, and shows it until the large one is in.
+    draw_until(&mut source, harbour, |_, picture| picture.is_some_and(|p| p.size() == (80, 40)));
 
     // A file with no stored picture stays a plain tile and is not asked again.
     fetch(&store, OLD, || assert!(source.thumbnail(old, Shape::Square).is_none()));
