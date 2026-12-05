@@ -113,16 +113,18 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
 
 impl<C: CredentialStores> Engine<C> {
     /// The media list for `session`: the answer of the last 60 s for this session and account, else one read that
-    /// every other asker waits for.
+    /// every other asker waits for. `fresh` (a run that makes previews must see the server as it is now) skips the
+    /// kept answer, still waits for a read in flight, and keeps what it read.
     pub(super) async fn shared_media_read(
         &self,
         session: SessionGeneration,
         api: &ApiClient,
+        fresh: bool,
     ) -> anyhow::Result<std::sync::Arc<Vec<PreviewState>>> {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
         let mut slot = MEDIA_READ.lock().await;
         if let Some((at, read, states)) = slot.as_ref() {
-            if *at == key && read.elapsed() < MEDIA_LIFETIME {
+            if !fresh && *at == key && read.elapsed() < MEDIA_LIFETIME {
                 return Ok(states.clone());
             }
         }
@@ -247,7 +249,7 @@ impl<C: CredentialStores> Engine<C> {
                     error
                 })?;
                 // The averages come from the media read when it answers; the pane draws without them when it fails.
-                let states = self.shared_media_read(session, &api).await.ok();
+                let states = self.shared_media_read(session, &api, false).await.ok();
                 Ok((setting, summary, states))
             })
             .map_err(from_call)?;
@@ -354,7 +356,7 @@ impl<C: CredentialStores> Engine<C> {
             if !setting.enabled || setting.format != PreviewFormat::Jpeg {
                 return Ok::<_, anyhow::Error>((setting, std::sync::Arc::new(Vec::new())));
             }
-            Ok((setting, self.shared_media_read(session, &api).await?))
+            Ok((setting, self.shared_media_read(session, &api, true).await?))
         });
         let (setting, states) = match read_server {
             Ok(read) => read,
@@ -1138,7 +1140,7 @@ impl<C: CredentialStores> Engine<C> {
         let states = self
             .account_call_for(
                 session,
-                |api| async move { self.shared_media_read(session, &api).await },
+                |api| async move { self.shared_media_read(session, &api, false).await },
             )
             .map_err(from_call)?;
         let owned: HashMap<String, PreviewState> =

@@ -70,7 +70,7 @@ impl<C: CredentialStores> Engine<C> {
         let states = self
             .account_call_for(
                 session,
-                |api| async move { self.shared_media_read(session, &api).await },
+                |api| async move { self.shared_media_read(session, &api, false).await },
             )
             .map_err(|error| match error {
                 AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
