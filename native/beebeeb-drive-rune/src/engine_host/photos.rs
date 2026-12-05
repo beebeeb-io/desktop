@@ -483,6 +483,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
     }
 
     /// The upgrades of lower previews (dm-162's; until then none starts).
+    #[allow(dead_code)] // dm-162 wires the real upgrades
     pub fn with_upgrades(mut self, upgrades: Arc<dyn PreviewUpgrades + Send + Sync>) -> Self {
         self.upgrades = upgrades;
         self
