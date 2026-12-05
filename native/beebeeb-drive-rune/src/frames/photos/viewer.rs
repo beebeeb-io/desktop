@@ -13,6 +13,15 @@ use crate::theme::tokens::Theme;
 use crate::ui::toolbar::tool;
 use crate::ui::kit;
 
+/// dm-172: the chip's words. The source says what is happening ("Loading preview", "Thumbnail") or the stored
+/// preview's size and format ("4K HEIC", empty when it is the large thumbnail alone).
+fn chip_of(said: &str) -> String {
+    match said {
+        "Loading preview" | "Thumbnail" => said.to_string(),
+        format => chip_words(format),
+    }
+}
+
 fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
     let mut tab = el()
         .key(format!("ph-seg-{i}"))
@@ -64,7 +73,7 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
                 .child(
                     tab(
                         0,
-                        chip_words(&viewing.preview_format),
+                        chip_of(&viewing.preview_format),
                         original == Original::Preview,
                         t,
                     )

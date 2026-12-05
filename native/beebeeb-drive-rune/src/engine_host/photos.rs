@@ -157,7 +157,43 @@ struct Looked {
     stored: Option<(Pixels, String)>,
     /// The account's setting, when it was read.
     setting: Option<PreviewSetting>,
+    /// dm-172: the look itself was refused (the account's setting, the media read or the stored preview): it is
+    /// asked again at the next open of the photo.
+    failed: bool,
 }
+
+/// dm-172: which picture the viewer's stage shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Stored,
+    Large,
+    Medium,
+}
+
+impl Shown {
+    fn word(shown: Option<Shown>) -> &'static str {
+        match shown {
+            Some(Shown::Stored) => "stored",
+            Some(Shown::Large) => "large",
+            Some(Shown::Medium) => "medium",
+            None => "none",
+        }
+    }
+}
+
+impl Verdict {
+    fn kind(self) -> &'static str {
+        match self {
+            Verdict::Unknown => "unknown",
+            Verdict::Fine => "fine",
+            Verdict::Another => "another",
+            Verdict::Lower { .. } => "lower",
+        }
+    }
+}
+
+/// A draw after a gap this long is the photo opened again (a viewer that is open draws more often).
+const REOPEN_GAP: Duration = Duration::from_secs(1);
 
 /// The stored preview of the photo that is open, as far as this source has looked (dm-159). Memory only.
 struct StoredView {
@@ -176,6 +212,30 @@ struct StoredView {
     making: bool,
     /// The upgrade was started by itself once for this photo: not again.
     tried: bool,
+    /// dm-172: the last look was refused.
+    failed: bool,
+    /// The last draw of this photo.
+    last_seen: Instant,
+    /// The first and the last picture shown, for the one log line of this open.
+    first: Option<Shown>,
+    last: Option<Shown>,
+    logged: bool,
+}
+
+impl StoredView {
+    /// The one log line of an open: counts and kinds only, never an id or a name.
+    fn log_open(&mut self) {
+        if std::mem::replace(&mut self.logged, true) {
+            return;
+        }
+        log(&format!(
+            "photos: viewer opened: first={} last={} verdict={} look={}",
+            Shown::word(self.first),
+            Shown::word(self.last),
+            self.verdict.kind(),
+            if self.failed { "refused" } else { "answered" },
+        ));
+    }
 }
 
 /// How a long edge is said: "4K", "2K", "1080p", "720p".
@@ -218,7 +278,7 @@ fn look_at<C: CredentialStores>(
     file_id: &str,
     states: &Mutex<StatesHeld>,
 ) -> Looked {
-    let unknown = Looked { verdict: Verdict::Unknown, stored: None, setting: None };
+    let unknown = Looked { verdict: Verdict::Unknown, stored: None, setting: None, failed: true };
     let Ok(setting) = engine.photo_previews_setting_for(session) else {
         return unknown;
     };
@@ -241,12 +301,14 @@ fn look_at<C: CredentialStores>(
     };
     let state = map.get(file_id);
     let local = matches!(engine.local_picture_copy_for(session, file_id, ORIGINAL_MAX), Ok(Some(_)));
-    let stored = state.filter(|state| state.has_preview).and_then(|state| {
+    let wanted = state.filter(|state| state.has_preview);
+    let stored = wanted.and_then(|state| {
         let picture = engine.stored_preview_for(session, file_id, state).ok()?;
         let words = format!("{} {}", px_label(picture.px), format_label(picture.format));
         Some((decode_stored(&picture)?, words))
     });
-    Looked { verdict: verdict_of(state, setting, local, is_own(file_id)), stored, setting: Some(setting) }
+    let failed = wanted.is_some() && stored.is_none();
+    Looked { verdict: verdict_of(state, setting, local, is_own(file_id)), stored, setting: Some(setting), failed }
 }
 
 /// Whether `file_id` is the account's own file (an owner id), not one another person shared.
@@ -516,7 +578,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 }
                 look_at(&engine, session, &file_id, &states)
             }))
-            .unwrap_or(Looked { verdict: Verdict::Unknown, stored: None, setting: None });
+            .unwrap_or(Looked { verdict: Verdict::Unknown, stored: None, setting: None, failed: true });
             let _ = answers.send(Answer::Preview(number, file_id, Box::new(looked)));
             engine.wake_host();
         });
@@ -536,6 +598,9 @@ impl<C: CredentialStores> EnginePhotos<C> {
         let stamp = stamp(&self.engine);
         let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
         if !hold.as_ref().is_some_and(|view| view.file_id == photo.id && view.stamp == stamp) {
+            if let Some(old) = hold.as_mut().filter(|old| old.first.is_some()) {
+                old.log_open();
+            }
             *hold = Some(StoredView {
                 file_id: photo.id.clone(),
                 stamp,
@@ -547,9 +612,22 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 setting: None,
                 making: false,
                 tried: false,
+                failed: false,
+                last_seen: Instant::now(),
+                first: None,
+                last: None,
+                logged: false,
             });
         }
         let view = hold.as_mut()?;
+        // dm-172: a look that was refused is asked again when the photo is opened again, not never.
+        if view.failed && view.loading.is_none() && view.last_seen.elapsed() > REOPEN_GAP {
+            view.failed = false;
+            view.asked = false;
+            view.logged = false;
+            view.first = None;
+        }
+        view.last_seen = Instant::now();
         if !view.asked {
             self.start_look(view);
         }
@@ -763,7 +841,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 }
                 view.loading = None;
                 changed = true;
-                let Looked { verdict, stored, setting } = *looked;
+                let Looked { verdict, stored, setting, failed } = *looked;
+                view.failed = failed;
                 if let Some((pixels, words)) = stored {
                     view.pixels = Some(pixels);
                     view.words = words;
@@ -1454,15 +1533,51 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let cut = match shape {
             Shape::Square => ThumbCut::Square,
             Shape::Strip => ThumbCut::Strip,
-            Shape::Preview => ThumbCut::Whole,
+            Shape::Preview => return self.preview_picture(id).0,
         };
-        // The open photo's picture: the stored preview once it is decoded, until then the large thumbnail.
-        if shape == Shape::Preview
-            && let Some(stored) = self.stored_preview(id)
-        {
-            return Some(stored);
-        }
         self.thumbs.picture(&photo.id, cut)
+    }
+
+    /// dm-172: the open photo's picture and what the chip says of it. The stored preview once it is decoded, else
+    /// the large thumbnail, else the medium one uncropped (asked at once, so a refused or late large never leaves
+    /// the stage empty); each replaces the last when it arrives. The chip: "Loading preview" while the stored preview
+    /// or the large one is on its way, "Thumbnail" when only the medium one could be had, the stored preview's size
+    /// and format once it shows; empty (the chip's "Preview") over the large thumbnail alone.
+    fn preview_picture(&self, id: PhotoId) -> (Option<Pixels>, String) {
+        let Some(photo) = self.file_of(id) else { return (None, String::new()) };
+        let (picture, shown) = if let Some(stored) = self.stored_preview(id) {
+            (Some(stored), Some(Shown::Stored))
+        } else if let Some(large) = self.thumbs.picture(&photo.id, ThumbCut::Whole) {
+            (Some(large), Some(Shown::Large))
+        } else if let Some(medium) = self.thumbs.picture(&photo.id, ThumbCut::WholeMedium) {
+            (Some(medium), Some(Shown::Medium))
+        } else {
+            (None, None)
+        };
+        let on_its_way = self.thumbs.busy();
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(view) = hold
+            .as_mut()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp(&self.engine) && self.engine.has_session())
+        else {
+            return (picture, String::new());
+        };
+        if shown.is_some() {
+            view.first = view.first.or(shown);
+            view.last = shown;
+        }
+        let looking = view.loading.is_some() || !view.asked;
+        let words = match shown {
+            Some(Shown::Stored) => view.words.clone(),
+            _ if looking || on_its_way => "Loading preview".to_string(),
+            Some(Shown::Medium) => "Thumbnail".to_string(),
+            Some(Shown::Large) => String::new(),
+            None => "Loading preview".to_string(),
+        };
+        if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
+            view.log_open();
+        }
+        (picture, words)
     }
 
     fn older_preview(&self, id: PhotoId) -> Option<OlderPreview> {
@@ -1532,8 +1647,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             // A photo outside Backups: it is in the account's own folders.
             device: photo.device.clone().unwrap_or_else(|| "Files".into()),
             name: photo.name.clone(),
-            // The stored preview's real size and format, once it is here; until then the chip says "Preview".
-            preview_format: self.view_of(id, |view| view.words.clone()).unwrap_or_default(),
+            // What the chip says (see `preview_picture`): the stored preview's size and format, or what is happening.
+            preview_format: if photo.video { String::new() } else { self.preview_picture(id).1 },
             original_bytes: photo.bytes,
             position: (
                 at.map_or(1, |at| at as u64 + 1),

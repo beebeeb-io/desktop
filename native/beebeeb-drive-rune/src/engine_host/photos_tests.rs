@@ -51,6 +51,8 @@ struct Fake {
     trash_mode: Arc<AtomicU8>,
     /// The next move to Trash or restore says on the first that it reached the fake, then waits on the second.
     hold: Hold,
+    /// dm-172: the Large thumbnails are answered 404 while this is set.
+    no_large: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn moves(req: &Request) -> bool {
@@ -101,7 +103,7 @@ fn fake(tag: &str) -> Fake {
         (
             first.session_token.clone(),
             format!("{HARBOUR}/thumbnail/large"),
-            first.seal_thumbnail(HARBOUR, &picture(40, 20)),
+            first.seal_thumbnail(HARBOUR, &picture(80, 40)),
         ),
         (
             second.session_token.clone(),
@@ -114,9 +116,14 @@ fn fake(tag: &str) -> Fake {
     let trash_mode = Arc::new(AtomicU8::new(ANSWER));
     let hold = Hold::default();
     let (mode_in, hold_in) = (trash_mode.clone(), hold.clone());
+    let no_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let no_large_in = no_large.clone();
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
         let route = req.route();
         if is_thumbnail(req) {
+            if req.path.ends_with("/thumbnail/large") && no_large_in.load(Ordering::SeqCst) {
+                return Reply::json(404, json!({ "error": "a server body" }));
+            }
             let found = stored
                 .iter()
                 .find(|(token, path, _)| req.bearer() == Some(token.as_str()) && req.path.ends_with(path.as_str()));
@@ -155,6 +162,7 @@ fn fake(tag: &str) -> Fake {
         second_phrase,
         trash_mode,
         hold,
+        no_large,
     }
 }
 
@@ -579,7 +587,7 @@ fn a_thumbnail_arrives_in_memory_once_and_a_file_without_one_is_not_asked_again(
     });
     assert_eq!(
         source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
-        Some((40, 20))
+        Some((80, 40))
     );
 
     // A file with no stored picture stays a plain tile and is not asked again.
@@ -1085,6 +1093,7 @@ fn looked(verdict: Verdict, stored: Option<(u32, &str)>, px: u32) -> Looked {
         verdict,
         stored: stored.map(|(side, words)| (pixels_of(side, side), words.to_string())),
         setting: Some(setting(px)),
+        failed: false,
     }
 }
 
@@ -1108,7 +1117,6 @@ fn dm_159_the_chip_says_the_stored_previews_real_size_and_format_and_the_picture
     let (_engine, mut source, _store, _dir) = signed_in(&fake);
     open(&mut source);
     let harbour = shown(&source)[0][0];
-    assert_eq!(source.viewing(harbour).unwrap().preview_format, "", "nothing looked at yet: the thumbnail's \"Preview\"");
     view_with(&mut source, looked(Verdict::Fine, Some((6, "4K HEIC")), 3840), harbour);
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
     assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((6, 6)), "the stored preview is the picture");
@@ -1201,4 +1209,79 @@ fn dm_159_sizes_and_verdicts() {
     assert_eq!(verdict_of(Some(&state(true, Some(3840))), at4k, true, true), Verdict::Fine);
     assert_eq!(verdict_of(Some(&state(true, Some(2560))), at4k, false, true), Verdict::Lower { local: false });
     assert_eq!(verdict_of(Some(&state(false, None)), at4k, true, true), Verdict::Lower { local: true });
+}
+
+/// Draws the viewer's picture until `done` says so (pumping, as the window does).
+fn draw_until(source: &mut Source, id: PhotoId, mut done: impl FnMut(&Source, Option<Pixels>) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        source.pump();
+        let picture = source.thumbnail(id, Shape::Preview);
+        if done(source, picture) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "it never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn dm_172_no_large_and_no_stored_preview_shows_the_medium_picture_whole_and_says_thumbnail() {
+    let fake = fake("viewer-never-blank");
+    fake.no_large.store(true, Ordering::SeqCst);
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview", "nothing is in yet");
+    // The first draw after the medium picture is in shows it, at its own proportions (40 by 20, not a square).
+    let mut size = None;
+    draw_until(&mut source, harbour, |source, picture| {
+        size = picture.map(|p| p.size());
+        size.is_some() && !source.thumbs.busy() && source.preview.lock().unwrap().as_ref().is_some_and(|v| v.loading.is_none())
+    });
+    assert_eq!(size, Some((40, 20)));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Thumbnail");
+    {
+        let hold = source.preview.lock().unwrap();
+        let view = hold.as_ref().unwrap();
+        assert_eq!((view.first, view.last, view.logged), (Some(Shown::Medium), Some(Shown::Medium), true));
+    }
+
+    // The large one is refused until it is asked again: a reopen is not blank, and still says "Thumbnail".
+    source.preview.lock().unwrap().as_mut().unwrap().last_seen -= Duration::from_secs(5);
+    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((40, 20)));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Thumbnail");
+
+    // The large one comes later and replaces it.
+    fake.no_large.store(false, Ordering::SeqCst);
+    store.drop_file(HARBOUR);
+    let mut size = None;
+    draw_until(&mut source, harbour, |_, picture| {
+        size = picture.map(|p| p.size());
+        size == Some((80, 40))
+    });
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "", "the large thumbnail alone: the chip's \"Preview\"");
+}
+
+#[test]
+fn dm_172_a_refused_look_is_asked_again_at_the_next_open_not_never() {
+    let fake = fake("viewer-look-again");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let mut refused = looked(Verdict::Unknown, None, 3840);
+    refused.failed = true;
+    view_with(&mut source, refused, harbour);
+    assert!(source.preview.lock().unwrap().as_ref().unwrap().failed);
+    // Drawn again at once (the answer's own redraw): not asked again.
+    let _ = source.thumbnail(harbour, Shape::Preview);
+    assert!(source.preview.lock().unwrap().as_ref().unwrap().loading.is_none());
+    // Opened again after a while: asked again, and the stored preview is shown when it comes.
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, Some((6, "4K HEIC")), 3840));
+    source.preview.lock().unwrap().as_mut().unwrap().last_seen -= Duration::from_secs(5);
+    let _ = source.thumbnail(harbour, Shape::Preview);
+    assert!(source.preview.lock().unwrap().as_ref().unwrap().loading.is_some(), "asked again");
+    draw_until(&mut source, harbour, |_, picture| picture.is_some_and(|p| p.size() == (6, 6)));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
 }
