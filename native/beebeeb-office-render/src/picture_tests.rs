@@ -5,13 +5,13 @@ use std::ptr::{self, addr_of};
 
 use beebeeb_office_protocol::office::{DocKind, ErrorCode, PictureKind};
 
-use super::MAX_PICTURE_PX;
 use super::mac::{
-    CFIndex, CFNumberCreate, CFStringCreateWithBytes, CFTypeRef, CGBitmapContextCreate, CGColorSpaceCreateWithName, Cf,
-    NUMBER_SINT64, RGBA_PREMULTIPLIED, STRING_UTF8, dictionary, kCGColorSpaceSRGB, unpremultiply,
+    dictionary, kCGColorSpaceSRGB, unpremultiply, CFIndex, CFNumberCreate, CFStringCreateWithBytes, CFTypeRef,
+    CGBitmapContextCreate, CGColorSpaceCreateWithName, Cf, NUMBER_SINT64, RGBA_PREMULTIPLIED, STRING_UTF8,
 };
-use crate::Office;
+use super::MAX_PICTURE_PX;
 use crate::engine::{Engine, Opening};
+use crate::Office;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -61,6 +61,24 @@ fn open(bytes: &[u8], kind: PictureKind) -> Result<Pic, ErrorCode> {
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     assert!(!doc.render(0, 1.0, None, &mut rgba)?, "nothing is missing");
     Ok(Pic { width, height, rgba })
+}
+
+/// Dm-158: a 4032 x 3024 HEIC (a phone's) decoded at 3840 is 3840 on its long side and upright; at the old 2048 it is
+/// 2048; a size over the protocol's limit is clamped, never exceeded.
+#[test]
+fn decodes_at_the_size_asked() {
+    let bytes = heic(4032, 3024, 6);
+    let at = |px| super::open_at(PictureKind::Heic, &bytes, px).map(|d| (d.width, d.height));
+    let (w, h) = at(3840).expect("a 4K decode");
+    assert_eq!(h, 3840, "the long side is the size asked");
+    assert!(w < h, "EXIF orientation 6 stands it upright: {w} x {h}");
+    assert_eq!(w, (3024.0_f64 * 3840.0 / 4032.0).round() as u32);
+    assert_eq!(at(2048).map(|(w, h)| w.max(h)), Ok(2048));
+    assert_eq!(
+        at(10_000).map(|(w, h)| w.max(h)),
+        Ok(3840),
+        "held to the protocol's limit"
+    );
 }
 
 const RED: [u8; 3] = [200, 40, 40];
@@ -336,8 +354,8 @@ fn only_page_0_whole_at_scale_1_is_drawn() {
         Err(ErrorCode::Internal),
         "a buffer of another size"
     );
-    assert!(
-        doc.cells(
+    assert!(doc
+        .cells(
             0,
             beebeeb_office_protocol::office::CellRange {
                 row: 0,
@@ -346,8 +364,7 @@ fn only_page_0_whole_at_scale_1_is_drawn() {
                 cols: 1
             }
         )
-        .is_err()
-    );
+        .is_err());
     assert_eq!(doc.render(0, 1.0, None, &mut out), Ok(false));
 }
 

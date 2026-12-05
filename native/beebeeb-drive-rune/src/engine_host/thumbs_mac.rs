@@ -52,7 +52,15 @@ const BACKSTOP: Duration = Duration::from_secs(90);
 /// `bytes` (a `kind` photo) as an upright picture of at most [`SOURCE_PX`] a side, decoded by the confined helper.
 /// `None`: no helper, or it did not decode. BLOCKS: the helper; a worker's.
 pub(super) fn generate(bytes: &[u8], kind: PictureKind) -> Option<Thumbs> {
-    if bytes.is_empty() {
+    decode_at(bytes, kind, SOURCE_PX)
+}
+
+/// [`generate`] at most `max_px` a side (dm-158; 1 to 3,840: a 4K stored preview, or an original made into one). Same
+/// helper, same confinement and checks: the picture is never decoded in the app's process. `None` for a size the
+/// protocol's check refuses. BLOCKS: the helper; a worker's.
+#[allow(dead_code)] // the photo viewer's 4K path (dm-159) calls it
+pub(super) fn decode_at(bytes: &[u8], kind: PictureKind, max_px: u32) -> Option<Thumbs> {
+    if bytes.is_empty() || !(1..=beebeeb_office_protocol::check::MAX_PICTURE_PX).contains(&max_px) {
         return None;
     }
     let helper = office_host::helper_exe()?;
@@ -65,8 +73,8 @@ pub(super) fn generate(bytes: &[u8], kind: PictureKind) -> Option<Thumbs> {
             return None;
         }
         let before = slot::preemptions();
-        let mut host = Waited::open(|wake| OfficeHost::open(&helper, DocKind::Picture(kind), bytes.clone(), wake));
-        let thumbs = decode_with(&mut host, BACKSTOP);
+        let mut host = Waited::open(|wake| OfficeHost::open_picture(&helper, kind, max_px, bytes.clone(), wake));
+        let thumbs = decode_with_px(&mut host, BACKSTOP, max_px);
         drop(host);
         if thumbs.is_some() || slot::preemptions() == before {
             return thumbs;
@@ -194,11 +202,16 @@ impl PictureHost for Waited {
 /// Opens, asks page 0 at scale 1 once the picture is open, and takes that page. Ends with `None` on any state but
 /// "opening" or "open", and after `backstop`. The caller drops the host, which ends the helper.
 pub(super) fn decode_with(host: &mut impl PictureHost, backstop: Duration) -> Option<Thumbs> {
+    decode_with_px(host, backstop, SOURCE_PX)
+}
+
+/// [`decode_with`] for a picture of at most `max_px` a side.
+pub(super) fn decode_with_px(host: &mut impl PictureHost, backstop: Duration, max_px: u32) -> Option<Thumbs> {
     let until = Instant::now() + backstop;
     let mut asked = false;
     loop {
         if let Some((w, h, rgba)) = host.take_page() {
-            let fits = w > 0 && h > 0 && w.max(h) <= SOURCE_PX;
+            let fits = w > 0 && h > 0 && w.max(h) <= max_px;
             let whole = rgba.len() as u64 == u64::from(w) * u64::from(h) * 4;
             return (asked && fits && whole).then_some(Thumbs {
                 width: w,
@@ -210,7 +223,7 @@ pub(super) fn decode_with(host: &mut impl PictureHost, backstop: Duration) -> Op
             OfficeState::Opening => {}
             OfficeState::Pages { pages: 1, sizes } if !asked => {
                 let fits = sizes.first().is_some_and(|size| {
-                    size.w_pt >= 1.0 && size.h_pt >= 1.0 && size.w_pt.max(size.h_pt) <= SOURCE_PX as f32
+                    size.w_pt >= 1.0 && size.h_pt >= 1.0 && size.w_pt.max(size.h_pt) <= max_px as f32
                 });
                 if !fits || !host.ask() {
                     return None;

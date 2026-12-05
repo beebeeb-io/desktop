@@ -14,26 +14,32 @@ fn every_message() -> Vec<Message> {
         Message::Open(Open {
             kind: DocKind::Docx,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Doc,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Xlsx,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Xls,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Pptx,
             doc: GrantRef { wire: u64::MAX, len: 0 },
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Pdf,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Opened(Opened {
             pages: 2,
@@ -275,6 +281,7 @@ fn office_messages_round_trip() {
     let open = Open {
         kind: DocKind::Pptx,
         doc: GRANT,
+        max_px: None,
     };
     assert_eq!(Open::decode(&open.encode().expect("under one frame")), Ok(open));
     let got = Rendered {
@@ -1029,8 +1036,14 @@ mod edit_tests {
             EditOp::InsertText("héllo\nwörld".to_owned()),
             EditOp::InsertParagraph,
             EditOp::InsertLineBreak,
-            EditOp::Delete { back: true, word: false },
-            EditOp::Delete { back: false, word: true },
+            EditOp::Delete {
+                back: true,
+                word: false,
+            },
+            EditOp::Delete {
+                back: false,
+                word: true,
+            },
             EditOp::Move {
                 to: Motion::PageDown,
                 extend: true,
@@ -1145,8 +1158,14 @@ mod edit_tests {
             Message::SaveInto(SaveInto { token: 9, out: RW }),
             Message::Copy(Copy),
             Message::Layouts(Layouts),
-            Message::InsertImage(InsertImage { bytes: GRANT, png: true }),
-            Message::InsertImage(InsertImage { bytes: GRANT, png: false }),
+            Message::InsertImage(InsertImage {
+                bytes: GRANT,
+                png: true,
+            }),
+            Message::InsertImage(InsertImage {
+                bytes: GRANT,
+                png: false,
+            }),
             Message::Edited(edited()),
             Message::Edited(Edited {
                 revision: 0,
@@ -1251,7 +1270,10 @@ mod edit_tests {
         for m in every_edit_message() {
             let payload = m.encode().unwrap();
             for cut in 0..payload.len() {
-                assert!(Message::decode(m.kind(), &payload[..cut]).is_err(), "{m:?} cut at {cut}");
+                assert!(
+                    Message::decode(m.kind(), &payload[..cut]).is_err(),
+                    "{m:?} cut at {cut}"
+                );
             }
             let mut long = payload.clone();
             long.push(0);
@@ -1265,7 +1287,11 @@ mod edit_tests {
 
     fn bad_tag(kind: u16, mut payload: Vec<u8>, at: usize) {
         payload[at] = 0xEE;
-        assert_eq!(Message::decode(kind, &payload), Err(DecodeError::BadTag), "{kind:#06x} byte {at}");
+        assert_eq!(
+            Message::decode(kind, &payload),
+            Err(DecodeError::BadTag),
+            "{kind:#06x} byte {at}"
+        );
     }
 
     #[test]
@@ -1438,9 +1464,7 @@ mod edit_tests {
     #[test]
     fn a_paste_over_the_cap_does_not_encode() {
         let at = |n: usize| Edit {
-            op: EditOp::Paste {
-                text: "x".repeat(n),
-            },
+            op: EditOp::Paste { text: "x".repeat(n) },
         };
         assert!(at(MAX_OP_TEXT_BYTES).encode().is_ok());
         assert_eq!(at(MAX_OP_TEXT_BYTES + 1).encode(), Err(EncodeError::TextTooLong));
@@ -1468,7 +1492,11 @@ mod edit_tests {
                 name: big.clone(),
             },
         ] {
-            assert_eq!(Edit { op: op.clone() }.encode(), Err(EncodeError::TextTooLong), "{op:?}");
+            assert_eq!(
+                Edit { op: op.clone() }.encode(),
+                Err(EncodeError::TextTooLong),
+                "{op:?}"
+            );
         }
     }
 
@@ -1560,6 +1588,7 @@ fn pdf_kind_is_tag_six_and_round_trips() {
     let open = Open {
         kind: DocKind::Pdf,
         doc: GRANT,
+        max_px: None,
     };
     let payload = open.encode().expect("one frame");
     assert_eq!(payload[0], 6);
@@ -1574,6 +1603,7 @@ fn every_picture_kind_round_trips() {
         let open = Open {
             kind: DocKind::Picture(kind),
             doc: GRANT,
+            max_px: Some(2048),
         };
         let payload = open.encode().unwrap();
         assert!((0x20..0x2A).contains(&payload[0]), "{kind:?}");

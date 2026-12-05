@@ -449,7 +449,11 @@ impl<S: Starter> Worker<S> {
         };
         Some(match self.mode {
             Mode::Edit(kind) => Message::OpenEdit(office::OpenEdit { doc, kind }),
-            _ => Message::Open(office::Open { kind: self.kind, doc }),
+            _ => Message::Open(office::Open {
+                kind: self.kind,
+                doc,
+                max_px: matches!(self.kind, DocKind::Picture(_)).then_some(self.shared.picture_px),
+            }),
         })
     }
 

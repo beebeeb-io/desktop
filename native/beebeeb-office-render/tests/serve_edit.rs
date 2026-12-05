@@ -631,6 +631,7 @@ fn serve_edit_an_edit_ask_before_the_open_or_a_second_open_ends_the_helper() {
         &Message::Open(Open {
             kind: DocKind::Docx,
             doc,
+            max_px: None,
         }),
     );
     assert_eq!(helper.exit_code(), EXIT_PROTOCOL);

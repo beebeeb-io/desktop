@@ -512,6 +512,7 @@ impl Running {
             &Message::Open(Open {
                 kind: DocKind::Docx,
                 doc,
+                max_px: None,
             }),
         );
         match self.answer() {

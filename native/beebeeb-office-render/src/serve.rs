@@ -20,18 +20,18 @@ use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use beebeeb_office_protocol::check::{Limits, MAX_INPUT_BYTES, MAX_SAVE_BYTES, check_edited};
-use beebeeb_office_protocol::frame::{Frame, FrameError, Side, read_frame, write_frame};
+use beebeeb_office_protocol::check::{check_edited, check_open, Limits, MAX_INPUT_BYTES, MAX_SAVE_BYTES};
+use beebeeb_office_protocol::frame::{read_frame, write_frame, Frame, FrameError, Side};
 use beebeeb_office_protocol::office::{
-    self, CellData, Cells, Clip, Edit, Edited, ErrorCode, GrantRef, Hit, InsertImage, KIND_CELL_DATA, KIND_CLIP,
-    KIND_ERROR, Message, NewDoc, Open, OpenEdit, Outline, OutlineEntry, PageSize, Render, RenderAnchor, Rendered,
-    SaveInto, SaveReady, SavedInto, StatsData,
+    self, CellData, Cells, Clip, DocKind, Edit, Edited, ErrorCode, GrantRef, Hit, InsertImage, Message, NewDoc, Open,
+    OpenEdit, Outline, OutlineEntry, PageSize, Render, RenderAnchor, Rendered, SaveInto, SaveReady, SavedInto,
+    StatsData, KIND_CELL_DATA, KIND_CLIP, KIND_ERROR,
 };
 
 use crate::engine::{EditingDoc, Engine, OpenDoc, Opening};
 use crate::memory::Memory;
 use crate::save::{Refused, Saves};
-use crate::{EXIT_IO, EXIT_OK, EXIT_PROTOCOL, fit};
+use crate::{fit, EXIT_IO, EXIT_OK, EXIT_PROTOCOL};
 
 /// Serves one document: reads frames from `input`, answers on `output`, maps grants through `memory`, opens and
 /// renders through `engine`. Returns the exit code ([`crate::EXIT_OK`], [`crate::EXIT_PROTOCOL`],
@@ -304,7 +304,16 @@ fn opened(ask: Ask, memory: &dyn Memory, engine: &dyn Engine) -> Result<(Doc, Me
                 return Err(ErrorCode::TooLarge.into());
             }
             let mapped = memory.read(open.doc)?;
-            let doc = engine.open(open.kind, mapped.as_slice());
+            // A picture is decoded at the size the app asked (dm-158); the app's check refuses a size off the list,
+            // and so does the helper's, since a request the app's code never sent is no request.
+            let doc = match open.kind {
+                DocKind::Picture(kind) => match (check_open(&open), open.max_px) {
+                    (Ok(()), Some(px)) => crate::picture::open_at(kind, mapped.as_slice(), px)
+                        .map(|doc| Box::new(doc) as Box<dyn crate::engine::OpenDoc>),
+                    _ => Err(ErrorCode::Unsupported),
+                },
+                _ => engine.open(open.kind, mapped.as_slice()),
+            };
             // The open document keeps what it needs; the document's section is unmapped, and its grant closed, right
             // away.
             drop(mapped);
