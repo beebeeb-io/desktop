@@ -1112,6 +1112,7 @@ mod edit_tests {
 
     fn edited() -> Edited {
         Edited {
+            content: u64::MAX - 2,
             revision: u64::MAX - 1,
             caret: Some(pr(0, 72.0)),
             selection: vec![pr(0, 1.0), pr(1, 2.0)],
@@ -1168,6 +1169,7 @@ mod edit_tests {
             }),
             Message::Edited(edited()),
             Message::Edited(Edited {
+                content: 0,
                 revision: 0,
                 caret: None,
                 selection: Vec::new(),
@@ -1180,6 +1182,7 @@ mod edit_tests {
                 marks: marks(),
             }),
             Message::SaveReady(SaveReady {
+                content: 7,
                 token: 9,
                 len: u64::MAX,
                 revision: 12,
@@ -1347,6 +1350,7 @@ mod edit_tests {
         // Edited: caret option, dirty tag, pages option, slides option, marks.
         let good = edited().encode().unwrap();
         let none = Edited {
+            content: 0,
             caret: None,
             selection: Vec::new(),
             dirty: Dirty::All,
@@ -1445,6 +1449,7 @@ mod edit_tests {
         );
         // Dirty rects and cells, through a full message with the count raised.
         let none = Edited {
+            content: 0,
             caret: None,
             selection: Vec::new(),
             dirty: Dirty::Rects(Vec::new()),

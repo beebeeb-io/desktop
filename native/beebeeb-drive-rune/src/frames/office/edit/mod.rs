@@ -33,8 +33,13 @@ pub struct EditUi {
     pub kind: EditKind,
     /// The revision the helper last answered.
     pub revision: u64,
-    /// The revision of the last save that landed. `revision != saved_revision`: unsaved.
+    /// The revision of the last save that landed.
     pub saved_revision: u64,
+    /// The content state the helper last answered (`Edited.content`): Undo back to a state gives back its id.
+    pub content: u64,
+    /// The content state of the last save that landed (`SaveReady.content`; `u64::MAX`: no save holds this
+    /// document). `content != saved_content`: unsaved.
+    pub saved_content: u64,
     pub caret: Option<PageRect>,
     pub selection: Vec<PageRect>,
     pub marks: Option<Marks>,
@@ -68,6 +73,8 @@ impl EditUi {
             kind,
             revision: 0,
             saved_revision: 0,
+            content: 0,
+            saved_content: 0,
             caret: None,
             selection: Vec::new(),
             marks: None,
@@ -87,12 +94,13 @@ impl EditUi {
     }
 
     pub fn unsaved(&self) -> bool {
-        self.revision != self.saved_revision
+        self.content != self.saved_content
     }
 
     /// Take what an `Edited` says. Pictures and cells are the viewer's (`viewer_office`), not kept here.
     pub fn apply(&mut self, e: &Edited) {
         self.revision = e.revision;
+        self.content = e.content;
         self.caret = e.caret;
         self.selection = e.selection.clone();
         self.marks = Some(e.marks);
@@ -126,6 +134,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 edit.restored_by_you = std::mem::take(&mut edit.restore_asked);
                 edit.revision = 0;
                 edit.saved_revision = u64::MAX;
+                edit.content = 0;
+                edit.saved_content = u64::MAX;
                 edit.caret = None;
                 edit.selection.clear();
                 edit.can_undo = false;

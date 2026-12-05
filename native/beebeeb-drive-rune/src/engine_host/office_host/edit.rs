@@ -102,6 +102,7 @@ pub enum EditEvent {
         id: RequestId,
         purpose: Purpose,
         revision: u64,
+        content: u64,
         bytes: Zeroizing<Vec<u8>>,
     },
     /// A request the helper refused and the session goes on.
@@ -134,12 +135,14 @@ impl fmt::Debug for EditEvent {
                 id,
                 purpose,
                 revision,
+                content,
                 bytes,
             } => f
                 .debug_struct("Saved")
                 .field("id", id)
                 .field("purpose", purpose)
                 .field("revision", revision)
+                .field("content", content)
                 .field("len", &bytes.len())
                 .finish(),
             EditEvent::Failed { id, why } => f.debug_struct("Failed").field("id", id).field("why", why).finish(),
@@ -215,6 +218,7 @@ pub(crate) enum EditAsked<T> {
         id: RequestId,
         purpose: Purpose,
         revision: u64,
+        content: u64,
         len: u64,
         section: T,
     },
@@ -600,11 +604,12 @@ impl<S: Starter> Worker<S> {
                     id,
                     purpose,
                     revision,
+                    content,
                     len,
                     section,
                 },
                 Message::SavedInto(got),
-            ) => self.saved_into(id, purpose, revision, len, section, got),
+            ) => self.saved_into(id, purpose, revision, content, len, section, got),
             // A refused save size: nothing was made, the session goes on.
             (EditAsked::SaveSize { id, .. }, Message::Error(error)) => self.refused(id, error.code, true),
             // The helper broke its own handshake (a stale token is `Internal`): the helper is ended.
@@ -717,6 +722,7 @@ impl<S: Starter> Worker<S> {
                 id,
                 purpose,
                 revision: got.revision,
+                content: got.content,
                 len: got.len,
                 section,
             }),
@@ -730,6 +736,7 @@ impl<S: Starter> Worker<S> {
         id: RequestId,
         purpose: Purpose,
         revision: u64,
+        content: u64,
         len: u64,
         section: S::Section,
         got: office::SavedInto,
@@ -762,6 +769,7 @@ impl<S: Starter> Worker<S> {
             id,
             purpose,
             revision,
+            content,
             bytes,
         });
         self.save_done();

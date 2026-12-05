@@ -132,6 +132,7 @@ impl Fake {
             id,
             purpose: Purpose::Save,
             revision,
+            content: revision,
             bytes: Zeroizing::new(bytes.to_vec()),
         });
     }
@@ -684,6 +685,7 @@ fn first_body(source: &mut EngineViewerSource<TestEngine>, id: &str) -> Body {
 /// An `Edited` at `revision` (a caret on page one, nothing selected).
 pub(super) fn edited(revision: u64, dirty: Dirty) -> Edited {
     Edited {
+        content: 0,
         revision,
         caret: Some(PageRect {
             page: 0,
@@ -809,7 +811,7 @@ fn a_landed_save_says_its_revision_first_and_a_copy_too_large_is_said() {
         assert!(Instant::now() < end, "nothing settled");
         std::thread::sleep(Duration::from_millis(2));
     };
-    assert!(matches!(first, Settled::SavedRevision(4)), "the revision comes first");
+    assert!(matches!(first, Settled::SavedRevision(at) if at.revision == 4 && at.content == 4), "the revision comes first");
     assert!(
         matches!(e.source.settled("f1"), Some(Settled::Saved { version: 4, .. })),
         "then the save"
@@ -2226,6 +2228,7 @@ fn snapshot(fake: &Fake, bytes: &[u8], revision: u64) {
         id: 900 + revision,
         purpose: Purpose::Snapshot,
         revision,
+        content: revision,
         bytes: Zeroizing::new(bytes.to_vec()),
     });
 }

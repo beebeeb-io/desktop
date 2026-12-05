@@ -92,6 +92,7 @@ fn at(page: u32, x: f32, y: f32) -> PageRect {
 
 fn edited(revision: u64, caret: Option<PageRect>, selection: Vec<PageRect>, marks: Marks) -> Edited {
     Edited {
+        content: 0,
         revision,
         caret,
         selection,

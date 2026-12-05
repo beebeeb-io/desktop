@@ -21,6 +21,8 @@ pub const QUEUED_STATUS: &str = QUEUED_TOAST;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
     pub revision: u64,
+    /// The content state the save holds: what "unsaved" is compared with after it lands.
+    pub content: u64,
     pub id: String,
     pub version: u32,
     /// How the engine answered, once it has (`viewers::settle`). Never read from a toast: any other part of the
@@ -46,6 +48,7 @@ pub fn can_begin(edit: &EditUi) -> bool {
 /// The save of `sent` landed: the editor is saved up to the revision it held, no further.
 pub fn landed(edit: &mut EditUi, sent: &Sent) {
     edit.saved_revision = sent.revision;
+    edit.saved_content = sent.content;
     edit.saving = false;
     edit.queued = None;
 }
@@ -70,6 +73,7 @@ pub fn kept_words(edit: &EditUi, version: u32) -> String {
 /// The edit was dropped (Discard my changes and reopen): nothing is unsaved any more.
 pub fn dropped(edit: &mut EditUi) {
     edit.saved_revision = edit.revision;
+    edit.saved_content = edit.content;
     edit.saving = false;
 }
 
@@ -102,9 +106,11 @@ pub fn keeping(ui: &Ui) -> Keeping {
 mod tests {
     use super::*;
     use crate::frames::office::edit::EditKind;
+    use crate::frames::viewers::source::{board, EditAnswer, FixtureViewerSource, ViewerSource};
+    use beebeeb_office_protocol::office::EditOp;
 
     fn sent() -> Sent {
-        Sent { revision: 3, id: "f1".into(), version: 7, answer: None }
+        Sent { revision: 3, content: 3, id: "f1".into(), version: 7, answer: None }
     }
 
     #[test]
@@ -119,13 +125,81 @@ mod tests {
     fn offline_the_status_says_where_the_save_is_not_a_version() {
         let mut edit = EditUi::new(EditKind::Docx);
         edit.revision = 3;
+        edit.content = 3;
         queued(&mut edit, &sent());
         assert!(!edit.unsaved());
         assert_eq!(kept_words(&edit, 7), concat!("Saved on ", beebeeb_engine::device_word!(), ", uploads when online"));
         // Typing on after it is unsaved again, and a later landing is a version again.
         edit.revision = 4;
+        edit.content = 4;
         assert_eq!(kept_words(&edit, 7), "unsaved changes");
-        landed(&mut edit, &Sent { revision: 4, ..sent() });
+        landed(&mut edit, &Sent { revision: 4, content: 4, ..sent() });
         assert_eq!(kept_words(&edit, 8), "saved as version 8");
+    }
+
+    /// The fixture's helper answering `op`: what the window's `EditUi` takes from it.
+    fn run(fixture: &mut FixtureViewerSource, edit: &mut EditUi, op: EditOp) {
+        assert!(fixture.edit(board::DOCX, op));
+        while let Some(answer) = fixture.poll_edit(board::DOCX) {
+            if let EditAnswer::Edited(e) = answer {
+                edit.apply(&e);
+            }
+        }
+    }
+
+    /// A save that lands now: what the window holds is what was sent.
+    fn save_now(edit: &mut EditUi) {
+        assert!(can_begin(edit));
+        let sent = Sent { revision: edit.revision, content: edit.content, ..sent() };
+        landed(edit, &sent);
+    }
+
+    #[test]
+    fn undo_back_to_the_opened_state_is_not_unsaved() {
+        let mut fixture = FixtureViewerSource::new();
+        let mut edit = EditUi::new(EditKind::Docx);
+        assert!(!edit.unsaved());
+        run(&mut fixture, &mut edit, EditOp::InsertText("a".into()));
+        run(&mut fixture, &mut edit, EditOp::InsertText("b".into()));
+        assert!(edit.unsaved() && can_begin(&edit));
+        run(&mut fixture, &mut edit, EditOp::Undo);
+        assert!(edit.unsaved(), "one step back is still not the opened text");
+        run(&mut fixture, &mut edit, EditOp::Undo);
+        assert!(edit.revision > 0, "the revision only rises");
+        assert!(!edit.unsaved(), "the opened text again: Save off, nothing to ask");
+        assert!(!can_begin(&edit));
+        assert_eq!(keeping_words(&edit), "saved as version 7");
+        run(&mut fixture, &mut edit, EditOp::InsertText("c".into()));
+        assert!(edit.unsaved(), "typing again: Save on");
+    }
+
+    #[test]
+    fn undo_back_to_what_was_saved_is_not_unsaved() {
+        let mut fixture = FixtureViewerSource::new();
+        let mut edit = EditUi::new(EditKind::Docx);
+        run(&mut fixture, &mut edit, EditOp::InsertText("a".into()));
+        save_now(&mut edit);
+        assert!(!edit.unsaved());
+        run(&mut fixture, &mut edit, EditOp::InsertText("b".into()));
+        assert!(edit.unsaved());
+        run(&mut fixture, &mut edit, EditOp::Undo);
+        assert!(!edit.unsaved(), "the saved text again: Save off");
+        run(&mut fixture, &mut edit, EditOp::Undo);
+        assert!(edit.unsaved(), "before the save is not what is kept");
+        run(&mut fixture, &mut edit, EditOp::Redo);
+        assert!(!edit.unsaved());
+    }
+
+    #[test]
+    fn a_restored_document_is_unsaved_whatever_ids_come_after() {
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.content = 5;
+        edit.saved_content = u64::MAX;
+        edit.content = 0;
+        assert!(edit.unsaved());
+    }
+
+    fn keeping_words(edit: &EditUi) -> String {
+        kept_words(edit, 7)
     }
 }

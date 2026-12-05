@@ -117,6 +117,7 @@ impl FakeEdit {
         let selection = std::mem::take(&mut *self.fake.selection.lock().expect("lock"));
         let dirty = self.fake.dirty.lock().expect("lock").take();
         Edited {
+            content: self.revision,
             revision: self.revision,
             caret: Some(rect(0, 72.0, 72.0, 1.0, 14.0)),
             selection,
@@ -190,8 +191,8 @@ impl EditingDoc for FakeEdit {
         Ok(self.edited())
     }
 
-    fn save(&mut self) -> Result<(Vec<u8>, u64), ErrorCode> {
-        Ok((self.fake.saved.lock().expect("lock").clone(), self.revision))
+    fn save(&mut self) -> Result<(Vec<u8>, u64, u64), ErrorCode> {
+        Ok((self.fake.saved.lock().expect("lock").clone(), self.revision, self.revision))
     }
 
     fn copy(&self) -> Clip {
@@ -271,6 +272,7 @@ fn serve_edit_the_save_handshake_copies_into_the_granted_section_and_drops() {
     let first = ready(helper.answer(), 4);
     let saved = fake.saved.lock().expect("lock").clone();
     assert_eq!((first.len, first.revision), (saved.len() as u64, 1));
+    assert_eq!(first.content, done.content, "the save is of the content state the last edit answered");
     beebeeb_office_protocol::check::check_save_ready(&first).expect("the app's check accepts SaveReady");
 
     // The app makes a section of exactly `len` and grants it.

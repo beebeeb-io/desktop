@@ -162,6 +162,7 @@ impl Ui {
         }
         let sent = Sent {
             revision: edit.revision,
+            content: edit.content,
             id: self.file.id.clone(),
             version: self.file.version,
             answer: None,
@@ -1340,6 +1341,7 @@ mod tests {
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
         edit.revision = 1;
+        edit.content = 1;
         ui.office.edit = Some(edit);
         (ui, saves, settled)
     }
@@ -1374,12 +1376,14 @@ mod tests {
         let (mut ui, _, settled) = live();
         ui.office_save();
         ui.office.edit.as_mut().expect("edit").revision = 2;
+        ui.office.edit.as_mut().expect("edit").content = 2;
         settled.borrow_mut().push_back(saved_as(&ui, 8));
         assert!(ui.pump());
         assert!(ui.office_settle_save());
         let edit = ui.office.edit.as_ref().expect("edit");
         assert!(!edit.saving);
         assert_eq!(edit.saved_revision, 1, "saved up to the revision that was sent");
+        assert_eq!(edit.saved_content, 1, "and the content state that was sent");
         assert!(edit.unsaved());
         assert_eq!(ui.file.version, 8);
         assert_eq!(ui.toast.as_deref(), Some("Saved \u{00B7} encrypted \u{00B7} version 8"));
@@ -1457,7 +1461,7 @@ mod tests {
         assert!(matches!(ui.office.over, Some(Over::Leave)));
         ui.office_close_over();
         assert!(unsaved(&ui), "Keep editing keeps the edit");
-        ui.office.edit.as_mut().expect("edit").saved_revision = 1;
+        ui.office.edit.as_mut().expect("edit").saved_content = 1;
         assert!(!ui.office_hold_for_changes(), "nothing unsaved: Back leaves");
     }
 }

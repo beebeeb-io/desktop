@@ -146,6 +146,7 @@ pub(crate) enum HostEdit {
         #[cfg_attr(not(test), allow(dead_code))] // a snapshot's (w04) is told apart by it
         purpose: Purpose,
         revision: u64,
+        content: u64,
         bytes: Zeroizing<Vec<u8>>,
     },
     /// The helper refused request `id` and the session goes on. `too_large`: it said the answer is too large (a copy
@@ -384,11 +385,13 @@ impl Host for Live {
                     id,
                     purpose,
                     revision,
+                    content,
                     bytes,
                 } => HostEdit::Saved {
                     id: self.answered(id),
                     purpose,
                     revision,
+                    content,
                     bytes,
                 },
                 EditEvent::Failed { id, why } => HostEdit::Failed {
@@ -702,14 +705,15 @@ pub(crate) struct OfficeView {
 pub(crate) struct SavedBytes {
     pub(crate) id: u64,
     pub(crate) revision: u64,
+    pub(crate) content: u64,
     pub(crate) bytes: Zeroizing<Vec<u8>>,
 }
 
 /// Where a save the view asked for stands.
 pub(crate) enum SaveWait {
     Waiting,
-    /// The document's bytes and the revision they are.
-    Done(Zeroizing<Vec<u8>>, u64),
+    /// The document's bytes, the revision they are and the content state.
+    Done(Zeroizing<Vec<u8>>, u64, u64),
     /// The helper refused it, or stopped: nothing will come.
     Failed,
 }
@@ -1140,7 +1144,7 @@ impl OfficeView {
         self.pump_edit();
         if let Some(at) = self.saved.iter().position(|saved| saved.id == request) {
             let saved = self.saved.remove(at);
-            return SaveWait::Done(saved.bytes, saved.revision);
+            return SaveWait::Done(saved.bytes, saved.revision, saved.content);
         }
         if let Some(at) = self.failed.iter().position(|id| *id == request) {
             self.failed.remove(at);
@@ -1189,7 +1193,9 @@ impl OfficeView {
                         tap.keep(&bytes);
                     }
                 }
-                HostEdit::Saved { id, revision, bytes, .. } => self.saved.push(SavedBytes { id, revision, bytes }),
+                HostEdit::Saved { id, revision, content, bytes, .. } => {
+                    self.saved.push(SavedBytes { id, revision, content, bytes })
+                }
                 // A copy the helper could not answer at all is said; any other refusal waits for who asked it.
                 HostEdit::Failed { id, too_large } => match self.copies.iter().position(|copy| *copy == id) {
                     Some(at) => {

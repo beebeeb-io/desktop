@@ -795,6 +795,7 @@ fn an_editing_this_pc_kept_is_said_after_unlock_and_restored_from_the_offer() {
         id: 9_999,
         purpose: Purpose::Snapshot,
         revision: 1,
+        content: 1,
         bytes: Zeroizing::new(edited_version()),
     });
     w.until("the snapshot is kept", |w| {
