@@ -352,10 +352,10 @@ pub fn skeleton_tiles(columns: usize, t: &Theme) -> El {
                 col()
                     .key(k.clone())
                     .size(grid_tiles::CELL_W, grid_tiles::CELL_H)
-                    .padding(6.0)
-                    .gap(6.0)
+                    .padding(crate::theme::scale::space::S6)
+                    .gap(crate::theme::scale::space::S6)
                     .items_center()
-                    .child(rune::el().key(format!("{k}-thumb")).size(104.0, 96.0).radius(9.0).fill(bar))
+                    .child(rune::el().key(format!("{k}-thumb")).size(104.0, 96.0).radius(crate::theme::scale::radius::TILE).fill(bar))
                     .child(rune::el().key(format!("{k}-name")).w(name_w).h(10.0).radius(crate::theme::scale::radius::PILL).fill(bar))
                     .child(rune::el().key(format!("{k}-sub")).w(name_w * 0.6).h(8.0).radius(crate::theme::scale::radius::PILL).fill(bar)),
             );
