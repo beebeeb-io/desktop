@@ -267,7 +267,8 @@ mod tests {
                         redraws += 1;
                     }
                 }
-                Err(_) if engine.is_finished() => break,
+                // Under load the gate's trailing ask can come late: wait for the last count, bounded by the 20 s below.
+                Err(_) if engine.is_finished() && listed(&rt) == Some(ROWS) => break,
                 Err(_) => {}
             }
             if engine.is_finished() && wakes.is_none() {
