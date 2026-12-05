@@ -3,7 +3,7 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use super::super::{ChildInner, SectionInner, service};
+use super::super::{service, ChildInner, SectionInner};
 use super::*;
 use crate::Access;
 
@@ -753,4 +753,147 @@ fn the_log_names_the_failed_check_and_the_confinement() {
         failed_check(&full, SandboxError::NotConfined("no handshake")),
         "handshake (no answer)"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dm-153: an open before a picture, and a spare service process ahead of the next open.
+// ---------------------------------------------------------------------------------------------------------------
+
+const LIMITS: Limits = Limits { memory_bytes: 3 << 20 };
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn respawn_with(script: &Arc<Script>) -> Respawn {
+    let script = Arc::clone(script);
+    Respawn {
+        make: Arc::new(move || Ok(Box::new(Fake(Arc::clone(&script))) as Box<dyn Link>)),
+        limits: LIMITS,
+        bounds: QUICK,
+    }
+}
+
+#[test]
+fn an_open_asked_while_a_picture_holds_the_slot_gets_it_within_100_ms() {
+    let slot = slot();
+    let picture = script(vouched());
+    let guard = slot.take_as(true, Duration::ZERO).expect("the service is free");
+    let (child, pipes) =
+        start_service(Box::new(Fake(Arc::clone(&picture))), guard, LIMITS, QUICK).expect("the picture's start");
+    // The picture's host drops its helper when it sees the end.
+    let seen = Arc::clone(&picture);
+    let host = std::thread::spawn(move || {
+        while seen.kills.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(child);
+        drop(pipes);
+    });
+    let asked = Instant::now();
+    let got = slot.acquire(false, LIMITS.memory_bytes, SERVICE_WAIT, Duration::ZERO);
+    let waited = asked.elapsed();
+    assert!(matches!(got, Some(Got::Slot(_))), "the open gets the free slot");
+    assert!(waited < Duration::from_millis(100), "took {waited:?}");
+    assert!(
+        picture.kills.load(Ordering::SeqCst) >= 1,
+        "the picture's service was ended"
+    );
+    assert_eq!(slot.preemptions.load(Ordering::SeqCst), 1);
+    host.join().unwrap();
+}
+
+#[test]
+fn a_picture_never_makes_an_open_wait() {
+    let slot = slot();
+    let open = Wanting::new(slot);
+    // The slot is free, an open waits: the picture stands back, the open's own take is not held up.
+    assert!(slot.take_as(true, Duration::from_millis(30)).is_none());
+    assert!(slot.take_as(false, Duration::from_millis(30)).is_some());
+    drop(open);
+    assert!(slot.take_as(true, Duration::from_millis(30)).is_some());
+}
+
+#[test]
+fn a_spare_is_started_after_an_end_and_the_next_open_finds_it() {
+    let slot = slot();
+    slot.spares_allowed.store(true, Ordering::SeqCst);
+    let first = script(vouched());
+    let spare = script(vouched());
+    let (mut child, _pipes) = started(&first, slot).expect("start");
+    child.respawn = Some(respawn_with(&spare));
+    drop(child);
+    wait_until("the spare is started and ready", || {
+        matches!(*lock(&slot.spare), SpareState::Ready(_))
+    });
+    assert_eq!(
+        spare.memory_bytes.load(Ordering::SeqCst),
+        LIMITS.memory_bytes,
+        "it was started"
+    );
+    assert!(spare.looks.load(Ordering::SeqCst) >= 1, "and judged");
+    assert_eq!(spare.kills.load(Ordering::SeqCst), 0);
+    let asked = Instant::now();
+    let got = slot.acquire(false, LIMITS.memory_bytes, SERVICE_WAIT, Duration::ZERO);
+    assert!(
+        matches!(got, Some(Got::Spare { .. })),
+        "the open takes the started, judged process"
+    );
+    assert!(asked.elapsed() < Duration::from_millis(100));
+    assert!(matches!(*lock(&slot.spare), SpareState::Idle));
+}
+
+#[test]
+fn the_spare_is_dropped_on_lock_and_none_starts_after() {
+    let slot = slot();
+    slot.spares_allowed.store(true, Ordering::SeqCst);
+    let first = script(vouched());
+    let spare = script(vouched());
+    let (mut child, _pipes) = started(&first, slot).expect("start");
+    child.respawn = Some(respawn_with(&spare));
+    drop(child);
+    wait_until("the spare is ready", || {
+        matches!(*lock(&slot.spare), SpareState::Ready(_))
+    });
+    slot.drop_spare();
+    assert!(matches!(*lock(&slot.spare), SpareState::Idle));
+    assert_eq!(spare.kills.load(Ordering::SeqCst), 1, "its process was ended");
+    // The slot is free again, and a document that ends now starts no spare.
+    let again = script(vouched());
+    let other = script(vouched());
+    let (mut child, _pipes) = started(&again, slot).expect("start");
+    child.respawn = Some(respawn_with(&other));
+    drop(child);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(*lock(&slot.spare), SpareState::Idle));
+    assert_eq!(other.memory_bytes.load(Ordering::SeqCst), 0, "no process was started");
+}
+
+#[test]
+fn the_open_phase_line_names_every_phase_in_ms_and_nothing_else() {
+    let cold = open_phases_line(
+        Duration::from_millis(12),
+        Duration::from_millis(1400),
+        Duration::from_millis(30),
+        None,
+    );
+    assert_eq!(
+        cold,
+        "office open phases: slot_wait_ms=12 service_start_ms=1400 judged_ms=30 spare=false"
+    );
+    let warm = open_phases_line(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Duration::ZERO,
+        Some(Duration::from_millis(5000)),
+    );
+    assert!(warm.ends_with("spare=true spare_age_ms=5000"));
+    // A real start measures both phases.
+    let script = script(vouched());
+    let (child, _pipes) = started(&script, slot()).expect("start");
+    assert!(child.phases.start <= Duration::from_secs(1));
 }
