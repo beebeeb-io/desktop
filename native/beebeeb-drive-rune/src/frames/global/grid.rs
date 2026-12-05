@@ -325,15 +325,55 @@ fn line(s: &State, i: usize, t: &Theme) -> El {
         .children(tiles)
 }
 
+/// How many lines of skeleton tiles stand in the grid while a folder is read (more than a window shows).
+const SKELETON_LINES: usize = 8;
+
+/// The grid of a folder that is being read (dm-164): cells of the real tile's size (`CELL_W` x `CELL_H`), the grid's
+/// gaps and padding, as many to a line as the real grid fits; a picture-sized block and two name bars in the
+/// skeleton's bar colour (DW-0783b), until the read lands. It measures its width as the real grid does.
+pub fn skeleton_tiles(columns: usize, t: &Theme) -> El {
+    let bar = crate::frames::office::states::bone_fill(t);
+    let columns = columns.max(1);
+    let mut lines = col()
+        .key("grid-skeleton")
+        .role("list")
+        .label("Opening the folder")
+        .w_full()
+        .on_layout(|s: &mut State, [_, _, w, _]| {
+            s.global.grid.columns = grid_tiles::columns(w + 2.0 * grid_tiles::PAD_X);
+        });
+    for l in 0..SKELETON_LINES {
+        let mut line = row().key(format!("skel-line-{l}")).w_full().items_start().gap(grid_tiles::COL_GAP).pb(grid_tiles::ROW_GAP);
+        for c in 0..columns {
+            let k = format!("skel-tile-{}", l * columns + c);
+            // Names of different lengths, as a folder has.
+            let name_w = [88.0_f32, 64.0, 76.0, 52.0, 70.0][(l * columns + c) % 5];
+            line = line.child(
+                col()
+                    .key(k.clone())
+                    .size(grid_tiles::CELL_W, grid_tiles::CELL_H)
+                    .padding(6.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(rune::el().key(format!("{k}-thumb")).size(104.0, 96.0).radius(9.0).fill(bar))
+                    .child(rune::el().key(format!("{k}-name")).w(name_w).h(10.0).radius(crate::theme::scale::radius::PILL).fill(bar))
+                    .child(rune::el().key(format!("{k}-sub")).w(name_w * 0.6).h(8.0).radius(crate::theme::scale::radius::PILL).fill(bar)),
+            );
+        }
+        lines = lines.child(line);
+    }
+    grid_tiles::grid(lines)
+}
+
 /// The folder as a grid, in the list's place. `None`: this folder is a list, or could not be read.
 /// Only the lines in view (and what the window mounts around them) are realised, keyed by their first item's id.
 pub fn grid_body(s: &State, t: &Theme) -> Option<El> {
     if !on(s) || s.list_error.is_some() {
         return None;
     }
-    // A folder being read: skeleton rows until it lands (`frames::files::list::skeleton_rows`).
+    // A folder being read: skeleton tiles in the grid's own layout until it lands (dm-164).
     if s.skeleton() {
-        return Some(crate::frames::files::list::skeleton_rows(crate::ui::file_list::Fit::ALL, t));
+        return Some(skeleton_tiles(s.global.grid.columns, t));
     }
     let g = &s.global.grid;
     let count = s.listing.items.len();
@@ -459,6 +499,31 @@ mod tests {
             pc_status: None,
             is_protected: false,
         }
+    }
+
+    #[test]
+    fn grid_opening_draws_skeleton_tiles_at_the_grids_columns_and_no_list_rows() {
+        let scene = crate::frames::files::browse_states::SCENES
+            .iter()
+            .find(|(id, _)| *id == "DM-163-GRID")
+            .unwrap()
+            .1;
+        let mut state = crate::shell::state::init();
+        scene(&mut state);
+        assert!(on(&state) && state.skeleton(), "a grid, its read out");
+        let env = Env { system_dark: false, scale: 2.0 };
+        let mut rt = Runtime::new(state, view, (1278.0, 798.0), env);
+        settle(&mut rt);
+        settle(&mut rt);
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        let has = |k: &str| keys.iter().any(|x| x == k);
+        let columns = rt.state.global.grid.columns;
+        assert!(columns > 1, "the skeleton measured the grid's columns: {columns}");
+        let line0 = (0..columns + 3).filter(|n| has(&format!("skel-tile-{n}"))).count();
+        assert_eq!(line0, columns + 3, "tiles fill whole lines of {columns}");
+        assert!(has(&format!("skel-tile-{}-thumb", columns - 1)) && has("skel-line-1"));
+        assert!(!keys.iter().any(|k| k.starts_with("skel-") && !k.starts_with("skel-t") && !k.starts_with("skel-l")), "no list skeleton rows");
+        assert!(!has("skel-0") && !has("rows-skeleton") && !has("row-0"), "no list rows");
     }
 
     #[test]
