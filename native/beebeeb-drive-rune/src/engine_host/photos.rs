@@ -450,7 +450,18 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 }
             }
         }
+        // Newest first: the order the background fill (dm-156) keeps pictures in.
+        let mut order: Vec<_> = photos.iter().map(|p| (p.modified_at, p.id.clone(), p.video)).collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         self.take_in(session, photos);
+        super::thumbs::prefetch::start(
+            self.engine.clone(),
+            session,
+            order
+                .into_iter()
+                .map(|(_, id, video)| super::thumbs::prefetch::FillPhoto { id, video })
+                .collect(),
+        );
     }
 
     /// Takes `photos` in as the library of `session`, and cuts the days once.
