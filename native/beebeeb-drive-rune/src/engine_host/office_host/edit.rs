@@ -731,6 +731,7 @@ impl<S: Starter> Worker<S> {
 
     /// `SavedInto`: its length is the granted section's; the bytes are copied out (raw copy) into a wiped-on-drop
     /// buffer and the section is dropped.
+    #[allow(clippy::too_many_arguments)] // one arm of the host's message dispatch; the fields are the message's
     fn saved_into(
         &mut self,
         id: RequestId,
