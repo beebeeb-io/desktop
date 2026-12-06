@@ -226,10 +226,11 @@ fn search_field_box(input: El, t: &Theme) -> El {
     row()
         .key("search-box")
         .role("search")
-        // 210 wide when there is room; the field flexes down to 96 before the row overflows.
+        // 210 wide when there is room; it flexes down to its icon (34) before the row overflows.
         .w(210.0)
         .shrink()
-        .min_w(96.0)
+        .min_w(34.0)
+        .clip_rounded(8.0)
         .h(28.0)
         .gap(6.0)
         .pl(9.0)
@@ -250,9 +251,10 @@ pub fn title_block(title: &str, info: Option<&str>, t: &Theme) -> El {
         .key("folder-info")
         .px(4.0)
         .min_w(0.0)
+        .shrink()
         .child(kit::label("folder-title", title.to_string(), type_::TITLE, t.text).truncate());
     if let Some(info) = info {
-        block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary));
+        block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary).truncate());
     }
     block
 }
