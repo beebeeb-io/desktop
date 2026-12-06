@@ -7,6 +7,9 @@ use super::super::{service, ChildInner, SectionInner};
 use super::*;
 use crate::Access;
 
+/// One grant given to a fake service.
+type Grant = (u64, u64, bool, usize, usize);
+
 /// What a fake service does and what was done to it.
 #[derive(Debug)]
 struct Script {
@@ -19,7 +22,7 @@ struct Script {
     killed_at: Mutex<Option<Instant>>,
     /// Gone without the app's kill (its own memory watch, a crash).
     ended_itself: AtomicBool,
-    grants: Mutex<Vec<(u64, u64, bool, usize, usize)>>,
+    grants: Mutex<Vec<Grant>>,
     /// How long the system takes to start the service and the service to answer (dm-84): past the app's bound, no
     /// answer comes in time.
     answer_after: Duration,
