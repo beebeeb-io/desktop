@@ -222,12 +222,32 @@ pub fn search_box(input_key: &'static str, placeholder: &'static str, input: El,
     search_field_box(input, t)
 }
 
+/// The search field gives way in steps as the toolbar tightens (dm-203): at full width the Ctrl+F keycap shows;
+/// under [`KEYCAP_FITS`] the keycap is gone (never a clipped fragment); under [`INPUT_FITS`] the field is its icon.
+pub const KEYCAP_FITS: f32 = 150.0;
+pub const INPUT_FITS: f32 = 96.0;
+/// The field's room as laid out last frame; none before the first (the field is drawn whole).
+fn search_room() -> Option<f32> {
+    rune::memo::layout_with("search-box", |r| r[2])
+}
+
+/// What the search field shows at `room` points wide: (input, keycap).
+pub fn search_parts(room: Option<f32>) -> (bool, bool) {
+    match room {
+        None => (true, true),
+        Some(w) => (w >= INPUT_FITS, w >= KEYCAP_FITS),
+    }
+}
+
 fn search_field_box(input: El, t: &Theme) -> El {
-    row()
+    let (show_input, show_keycap) = search_parts(search_room());
+    let mut field = row()
         .key("search-box")
         .role("search")
-        // 210 wide when there is room; it flexes down to its icon (34) before the row overflows.
-        .w(210.0)
+        // 210 wide when there is room; it flexes down to its icon (34) before anything else gives way: its
+        // flex basis is far larger than the title's, so it takes the squeeze first and the title only once it is at 34.
+        .w(4000.0)
+        .max_w(210.0)
         .shrink()
         .min_w(34.0)
         .clip_rounded(8.0)
@@ -239,9 +259,14 @@ fn search_field_box(input: El, t: &Theme) -> El {
         .fill(t.field)
         .box_shadow(kit::ring_inset(t.separator))
         .center_y()
-        .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary))
-        .child(input.shrink())
-        .child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t).shrink().min_w(0.0).clip_rounded(6.0))
+        .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary));
+    if show_input {
+        field = field.child(input.shrink());
+    }
+    if show_keycap {
+        field = field.child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t).shrink().min_w(0.0).clip_rounded(6.0));
+    }
+    field
 }
 
 /// The title block (`.mk-title`, key `folder-info`): the title, and under it the info line
@@ -604,4 +629,110 @@ pub fn toolbar_in(s: &State, t: &Theme, trailing_inset: f32, closed: Option<&Clo
         },
         t,
     )
+}
+
+#[cfg(test)]
+mod give_way_tests {
+    use std::sync::Arc;
+
+    use rune::{Env, Runtime};
+
+    use super::{INPUT_FITS, KEYCAP_FITS, search_parts};
+    use crate::frames::shared::tests::settle;
+    use crate::shell::actions::FixtureEngine;
+    use crate::shell::host::Shell;
+    use crate::shell::platform::fake::FakePlatform;
+    use crate::{State, view};
+
+    fn viewer_at(width: f32) -> Runtime<State> {
+        let engine = Arc::new(FixtureEngine::ready());
+        let shell = Shell::fixture_on(engine, Arc::new(FakePlatform::default()));
+        let mut state = crate::shell::state::init_with(shell);
+        crate::frames::photos::set_scene(&mut state, "DW-0605");
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (width, 798.0),
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        settle(&mut rt);
+        rt
+    }
+
+    /// (search box width, keycap drawn, input drawn, title width, chip label widths, New's right edge, toolbar right edge)
+    fn read(rt: &Runtime<State>) -> (f32, bool, bool, f32, [f32; 2], f32, f32) {
+        let els = rt.elements();
+        let get = |k: &str| els.iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting);
+        let rect = |k: &str| get(k).unwrap_or_else(|| panic!("{k}")).rect;
+        let new = els
+            .iter()
+            .filter(|e| !e.exiting && e.label.as_deref() == Some("New"))
+            .map(|e| e.rect)
+            .next();
+        let bar = rect("toolbar");
+        (
+            rect("search-box")[2],
+            get("kbd-hint-box").is_some(),
+            get("search-input").is_some(),
+            rect("folder-info")[2],
+            [rect("ph-seg-0-label")[2], rect("ph-seg-1-label")[2]],
+            new.map_or(f32::NAN, |r| r[0] + r[2]),
+            bar[0] + bar[2],
+        )
+    }
+
+    #[test]
+    fn parts_go_keycap_first_then_input() {
+        assert_eq!(search_parts(None), (true, true));
+        assert_eq!(search_parts(Some(KEYCAP_FITS)), (true, true));
+        assert_eq!(search_parts(Some(KEYCAP_FITS - 1.0)), (true, false));
+        assert_eq!(search_parts(Some(INPUT_FITS)), (true, false));
+        assert_eq!(search_parts(Some(INPUT_FITS - 1.0)), (false, false));
+    }
+
+    #[test]
+    fn the_viewer_bar_gives_way_keycap_then_search_then_title_and_chips_keep_their_words() {
+        let wide = viewer_at(1278.0);
+        let (search, keycap, input, title_full, chips_full, ..) = read(&wide);
+        assert!(
+            keycap && input && (search - 210.0).abs() < 1.0,
+            "1278: the field is whole ({search})"
+        );
+        let mut stage = 0;
+        for width in (900..=1278).rev().step_by(6) {
+            let rt = viewer_at(width as f32);
+            let (search, keycap, input, title, chips, new_right, bar_right) = read(&rt);
+            assert!(
+                chips[0] >= chips_full[0] - 0.5 && chips[1] >= chips_full[1] - 0.5,
+                "{width}: chips keep their words {chips:?}"
+            );
+            assert!(
+                new_right <= bar_right,
+                "{width}: New inside ({new_right} > {bar_right})"
+            );
+            let s = if title < title_full - 0.5 {
+                3
+            } else if !input {
+                2
+            } else if !keycap {
+                1
+            } else {
+                0
+            };
+            assert!(s >= stage, "{width}: the order never goes back ({s} < {stage})");
+            stage = s;
+            if s == 3 {
+                assert!(
+                    search <= 34.5 && !input && !keycap,
+                    "{width}: title truncates only once the field is its icon ({search})"
+                );
+            }
+            if width == 960 {
+                assert!(!keycap || search >= KEYCAP_FITS, "960: no partial keycap");
+            }
+        }
+    }
 }

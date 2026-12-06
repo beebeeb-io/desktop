@@ -33,15 +33,13 @@ fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
         .radius(8.0)
         .center()
         .focusable(true)
-        .shrink()
         .child(
             kit::label(
                 format!("ph-seg-{i}-label"),
                 words,
                 style::SEG,
                 if on { t.text } else { t.text_secondary },
-            )
-            .truncate(),
+            ),
         );
     if on {
         tab = tab
@@ -56,7 +54,7 @@ fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
 
 pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
     let original = ui.viewer.as_ref().map_or(Original::Preview, |v| v.original);
-    let mut middle = row().key("ph-tools").gap(space::S6).center_y().shrink().min_w(236.0);
+    let mut middle = row().key("ph-tools").gap(space::S6).center_y();
     // A video has one rendition: it streams (DW-0611).
     if viewing.kind == Kind::Photo {
         let whole = megabytes(viewing.original_bytes, true);
@@ -67,7 +65,6 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
         middle = middle.child(
             row()
                 .key("ph-seg")
-                .shrink()
                 .role("tablist")
                 .focus_group()
                 .label("Rendition")
