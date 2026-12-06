@@ -221,6 +221,8 @@ impl std::fmt::Debug for ThumbPixels {
 /// Why no thumbnail was handed over. Never the server's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThumbRefused {
+    /// The server answered 429: ask again after `retry_after` (its Retry-After; a minute when it named none).
+    RateLimited { retry_after: Duration },
     /// No session in memory, or not the one it was asked for.
     NotSignedIn,
     /// The server ended the session.
@@ -239,6 +241,7 @@ impl ThumbRefused {
     /// A fixed word for a log line.
     pub fn kind(self) -> &'static str {
         match self {
+            ThumbRefused::RateLimited { .. } => "rate limited",
             ThumbRefused::NotSignedIn => "not signed in",
             ThumbRefused::SessionEnded => "session ended",
             ThumbRefused::NotYours => "another account's state",
@@ -272,11 +275,67 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
     if matches!(error_http_status(&error), Some(403 | 404)) {
         return ThumbRefused::NoThumbnail;
     }
+    if let Some(retry_after) = rate_limit_of(&error) {
+        return ThumbRefused::RateLimited { retry_after };
+    }
     match kind_of(&error) {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
         AccountCallError::NotSignedIn => ThumbRefused::NotSignedIn,
         AccountCallError::ServerError | AccountCallError::Unreadable => ThumbRefused::Failed,
+    }
+}
+
+/// The wait a 429 asks for (its Retry-After seconds, a minute when it has none); `None` for any other error.
+pub(super) fn rate_limit_of(error: &anyhow::Error) -> Option<Duration> {
+    error.chain().find_map(|cause| {
+        match cause.downcast_ref::<crate::api_client::DesktopApiError>() {
+            Some(crate::api_client::DesktopApiError::HttpStatus {
+                status,
+                retry_after_secs,
+                ..
+            }) if status.as_u16() == 429 => Some(Duration::from_secs(retry_after_secs.unwrap_or(60))),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use crate::api_client::DesktopApiError;
+
+    fn status(code: u16, retry_after_secs: Option<u64>) -> anyhow::Error {
+        anyhow::Error::from(DesktopApiError::HttpStatus {
+            status: reqwest::StatusCode::from_u16(code).unwrap(),
+            snippet: String::new(),
+            retry_after_secs,
+        })
+    }
+
+    #[test]
+    fn a_429_with_retry_after_5_is_rate_limited_for_5_seconds() {
+        assert_eq!(
+            failure(status(429, Some(5))),
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(5)
+            }
+        );
+    }
+
+    #[test]
+    fn a_429_without_retry_after_waits_a_minute() {
+        assert_eq!(
+            failure(status(429, None)),
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(60)
+            }
+        );
+    }
+
+    #[test]
+    fn a_500_is_failed_not_rate_limited() {
+        assert_eq!(failure(status(500, Some(5))), ThumbRefused::Failed);
     }
 }
 

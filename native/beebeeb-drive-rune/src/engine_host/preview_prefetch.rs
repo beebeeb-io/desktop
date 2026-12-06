@@ -36,9 +36,8 @@ const USAGE_EVERY: usize = 16;
 pub const FETCHES_PER_MINUTE: usize = 1500;
 /// The length of the budget's window.
 const WINDOW: Duration = Duration::from_secs(60);
-/// How long the phase stops after a 429. The seam carries no Retry-After, so this is the server's window: the budget
-/// of a sliding minute is whole again after it.
-const RATE_WAIT: Duration = Duration::from_secs(60);
+/// The longest the phase stops after a 429, whatever its Retry-After says.
+const RATE_WAIT_MAX: Duration = Duration::from_secs(600);
 /// Refusals by 429 in a row that end the fill for this session.
 const RATE_RUN: usize = 3;
 /// A log line per this many photos.
@@ -82,12 +81,6 @@ pub trait FillSource: Send + Sync + 'static {
     }
     /// The stored preview of `id` is in the store already.
     fn preview_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
-        false
-    }
-    /// Whether `refused` is the server's 429: the only refusal that backs the fill off; every other one skips that
-    /// photo. `ThumbRefused` has no 429 arm yet (it is the engine's, `photos_api.rs`), so the engine says no to all of
-    /// them until it has: a 500 or a transport error (`Failed`) is skipped.
-    fn is_rate_limited(&self, _refused: ThumbRefused) -> bool {
         false
     }
     /// Make sure the medium thumbnail of `id` is in the store (fetched and kept if it is not).
@@ -263,10 +256,10 @@ enum Step {
     End(End),
 }
 
-/// Sleeps `RATE_WAIT` on the clock in short slices, so a session that ends cuts it short. `false`: it ended.
-fn back_off<S: FillSource>(source: &S, session: SessionGeneration, clock: &dyn Clock) -> bool {
+/// Sleeps `wait` (a 429's Retry-After, at least a second, at most `RATE_WAIT_MAX`) on the clock in short slices, so a session that ends cuts it short. `false`: it ended.
+fn back_off<S: FillSource>(source: &S, session: SessionGeneration, clock: &dyn Clock, wait: Duration) -> bool {
     const SLICE: Duration = Duration::from_secs(1);
-    let until = clock.now() + RATE_WAIT;
+    let until = clock.now() + wait.clamp(SLICE, RATE_WAIT_MAX);
     loop {
         if !source.session_is(session) {
             return false;
@@ -309,12 +302,12 @@ fn step<S: FillSource>(
         Err(ThumbRefused::Offline) => Step::End(End::Gave),
         Err(refused) => {
             *out.refused.entry(refused.kind()).or_insert(0) += 1;
-            if source.is_rate_limited(refused) {
+            if let ThumbRefused::RateLimited { retry_after } = refused {
                 budget.rate_run += 1;
                 if budget.rate_run >= RATE_RUN {
                     return Step::End(End::Gave);
                 }
-                if !back_off(source, session, budget.clock) {
+                if !back_off(source, session, budget.clock, retry_after) {
                     return Step::End(End::SessionEnded);
                 }
             } else {
@@ -461,8 +454,6 @@ mod tests {
         /// Fetches from this one on answer with the refusal.
         refuse_from: usize,
         refuse_with: ThumbRefused,
-        /// Whether the refusal is a 429.
-        rate: bool,
         /// The session ends after this many `session_is` calls.
         session_calls: AtomicUsize,
         session_ends_at: usize,
@@ -478,8 +469,7 @@ mod tests {
                 clock,
                 stored: HashSet::new(),
                 refuse_from: usize::MAX,
-                refuse_with: ThumbRefused::Failed,
-                rate: true,
+                refuse_with: ThumbRefused::RateLimited { retry_after: RATE_WAIT },
                 session_calls: AtomicUsize::new(0),
                 session_ends_at: usize::MAX,
                 opened: AtomicUsize::new(0),
@@ -496,9 +486,6 @@ mod tests {
         }
         fn held(&self) -> bool {
             false
-        }
-        fn is_rate_limited(&self, refused: ThumbRefused) -> bool {
-            self.rate && refused == ThumbRefused::Failed
         }
         fn medium_stored(&self, _: SessionGeneration, id: &str) -> bool {
             self.stored.contains(id)
@@ -548,6 +535,9 @@ mod tests {
         SessionGeneration::for_test(1)
     }
 
+    /// The test's wait: what a 429 with Retry-After 5 asks.
+    const RATE_WAIT: Duration = Duration::from_secs(5);
+
     #[test]
     fn six_hundred_photos_at_sixty_a_minute_ask_at_most_sixty_in_the_first_minute() {
         let clock = clock();
@@ -573,7 +563,7 @@ mod tests {
         };
         let out = fill_paced(&fake, session(), &photos(3), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::Done);
-        assert_eq!(out.refused.get("failed"), Some(&2));
+        assert_eq!(out.refused.get("rate limited"), Some(&2));
         assert_eq!(clock.now(), RATE_WAIT * 2);
     }
 
@@ -586,7 +576,7 @@ mod tests {
         };
         let out = fill_paced(&fake, session(), &photos(50), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::Gave);
-        assert_eq!(out.refused.get("failed"), Some(&3));
+        assert_eq!(out.refused.get("rate limited"), Some(&3));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     }
 
@@ -617,7 +607,7 @@ mod tests {
         let clock = clock();
         let fake = Fake {
             refuse_from: 0,
-            rate: false,
+            refuse_with: ThumbRefused::Failed,
             ..Fake::new(clock)
         };
         let out = fill_paced(&fake, session(), &photos(10), Duration::ZERO, clock, 1000);
@@ -633,11 +623,14 @@ mod tests {
         // The session is gone a few checks in, during the first 60 s wait.
         let fake = Fake {
             refuse_from: 0,
+            refuse_with: ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(60),
+            },
             session_ends_at: 10,
             ..Fake::new(clock)
         };
         let out = fill_paced(&fake, session(), &photos(10), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::SessionEnded);
-        assert!(clock.now() < RATE_WAIT);
+        assert!(clock.now() < Duration::from_secs(60));
     }
 }
