@@ -33,6 +33,7 @@ pub mod keys;
 pub mod link;
 pub mod list;
 pub mod local;
+pub mod look_scenes;
 pub mod long_list;
 pub mod menus;
 pub mod names;
@@ -1181,6 +1182,14 @@ fn folder_opening_scene(s: &mut State) {
 pub const SCENES: &[crate::ui::gate::Scene<State>] = &[
     // dm-149 (not drawn: DW-0404's rows with DW-0783b's bars): Documents pressed, its read still out.
     ("DM-149", folder_opening_scene),
+    // dm-193: the RC32 states the look review could not render (fixture data only; `look_scenes`).
+    ("DM-193-BACKUPS-LIST", |s| look_scenes::backups_skeleton(s, false)),
+    ("DM-193-BACKUPS-GRID", |s| look_scenes::backups_skeleton(s, true)),
+    ("DM-193-VIEWER-STORED", look_scenes::viewer_stored),
+    ("DM-193-VIEWER-NO-PREVIEW", look_scenes::viewer_no_preview),
+    ("DM-193-VIEWER-MAKE-2K", look_scenes::viewer_older_2k),
+    ("DM-193-PREVIEWS-FAILED", look_scenes::previews_failed),
+    ("DM-193-OFFICE-UNSAVED", |s| crate::frames::viewers::set_scene(s, "DW-1552")),
     ("DW-1101", |s| {
         s.clear_selection();
         s.show_detail_pane = false;
