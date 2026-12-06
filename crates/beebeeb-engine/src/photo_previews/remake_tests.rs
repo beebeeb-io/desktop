@@ -192,3 +192,44 @@ fn a_429_past_the_bounded_retries_is_failed_and_nothing_is_kept() {
     assert!(world.previews.stored(OWN).is_none());
     assert!(world.kept(OWN).is_none());
 }
+
+#[test]
+fn an_older_viewer_preview_is_replaced_the_next_look_shows_the_new_facts_and_no_second_make_is_needed() {
+    let world = world("remake6");
+    let session = world.engine.session_turn();
+    let look = || {
+        CONFIG_DIR_OVERRIDE.sync_scope(world.config_dir.path().to_path_buf(), || {
+            world.engine.preview_states_for(session).unwrap()[OWN].clone()
+        })
+    };
+    // An older HEIC preview on the server, listed at a unix-seconds version; the viewer kept it at that version.
+    world.previews.set_version(OWN, 1_700_000_000, 10);
+    world.previews.store(OWN, "heic", 640, vec![9; 300]);
+    let old = look();
+    assert_eq!((old.px, old.format.is_some()), (Some(640), true));
+    let kept_old = crate::preview_store::StoredPicture {
+        version: 1_700_000_000,
+        slot: PictureSlot::Preview,
+        format: PictureFormat::Heic,
+        px: 640,
+        server_bytes: Some(300),
+        bytes: zeroize::Zeroizing::new(vec![1; 50]),
+    };
+    CONFIG_DIR_OVERRIDE.sync_scope(world.config_dir.path().to_path_buf(), || {
+        world.engine.keep_picture_for(session, OWN, kept_old).unwrap();
+    });
+    // The remake (current_version 0) succeeds although the store held a newer-numbered entry.
+    let made = world.remake(OWN, 0, 1920).expect("remade");
+    assert_eq!(world.puts().len(), 1);
+    let kept = world.kept(OWN).expect("kept");
+    assert_eq!((kept.px, kept.format), (1920, PictureFormat::Jpeg));
+    assert_eq!(kept.bytes.as_slice(), made.bytes.as_slice());
+    // The next look: the new size and format, not the 60 s old answer; the stored preview is the kept one.
+    let new = look();
+    assert_eq!((new.px, new.bytes), (Some(1920), Some(kept.server_bytes.unwrap())));
+    let again = CONFIG_DIR_OVERRIDE.sync_scope(world.config_dir.path().to_path_buf(), || {
+        world.engine.stored_preview_for(session, OWN, &new).unwrap()
+    });
+    assert_eq!((again.format, again.px), (PictureFormat::Jpeg, 1920));
+    assert_eq!(world.puts().len(), 1, "nothing more is uploaded");
+}
