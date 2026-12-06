@@ -240,8 +240,8 @@ fn search_field_box(input: El, t: &Theme) -> El {
         .box_shadow(kit::ring_inset(t.separator))
         .center_y()
         .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary))
-        .child(input)
-        .child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t))
+        .child(input.min_w(0.0))
+        .child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t).shrink().min_w(0.0).clip_rounded(6.0))
 }
 
 /// The title block (`.mk-title`, key `folder-info`): the title, and under it the info line
@@ -250,8 +250,9 @@ pub fn title_block(title: &str, info: Option<&str>, t: &Theme) -> El {
     let mut block = col()
         .key("folder-info")
         .px(4.0)
-        .min_w(0.0)
+        // Shrinks (truncating) when the toolbar is tight, but keeps a readable stub: the search field gives way first.
         .shrink()
+        .min_w(88.0)
         .child(kit::label("folder-title", title.to_string(), type_::TITLE, t.text).truncate());
     if let Some(info) = info {
         block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary).truncate());
