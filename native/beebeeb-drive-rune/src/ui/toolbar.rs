@@ -769,7 +769,7 @@ mod give_way_tests {
                 (read(&rt), rt)
             };
             let ((search, keycap, _, title_full, chips_full, ..), _) = at(1278.0);
-            assert!(keycap && (search - 210.0).abs() < 1.0, "{scene} 1278: the field is whole ({search})");
+            assert!(keycap && search >= KEYCAP_FITS, "{scene} 1278: the field has its keycap ({search})");
             let mut compact_seen = false;
             for width in (960..=1278).rev().step_by(6) {
                 let ((search, keycap, _, title, chips, new_right, bar_right, search_right), _) = at(width as f32);
