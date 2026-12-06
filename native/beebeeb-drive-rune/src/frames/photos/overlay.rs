@@ -101,9 +101,10 @@ pub fn menu(ui: &Ui, open: OpenMenu, t: &Theme) -> El {
         },
         |s: &mut State, _| s.photos.menu = None,
     );
-    // The "…" button moves with the chip's width and the window's: the menu opens under it, right edges together.
+    // The "…" button moves with the chip's width and the window's: the menu opens under it.
     if more {
-        menu.anchored("ph-more", rune::Side::Bottom, rune::Align::End, 4.0)
+        // DW-0606: left edge 25 pt left of the button, spreading right, top on the toolbar's bottom edge.
+        menu.anchored("ph-more", rune::Side::Bottom, rune::Align::Start, 9.0).offset(-25.0, 0.0)
     } else {
         menu.pin(None, Some(top), Some(right), None)
     }

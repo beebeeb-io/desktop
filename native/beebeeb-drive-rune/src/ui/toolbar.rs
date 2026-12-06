@@ -226,7 +226,10 @@ fn search_field_box(input: El, t: &Theme) -> El {
     row()
         .key("search-box")
         .role("search")
+        // 210 wide when there is room; the field flexes down to 96 before the row overflows.
         .w(210.0)
+        .shrink()
+        .min_w(96.0)
         .h(28.0)
         .gap(6.0)
         .pl(9.0)
