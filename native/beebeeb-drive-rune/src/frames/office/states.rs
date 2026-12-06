@@ -239,17 +239,10 @@ static ZOOM_MORE: Icon = Icon {
 const PAGE_W: f32 = 520.0;
 const OUTLINE_W: f32 = 210.0;
 
-/// A bar of the skeleton: the board's `color-mix(in oklch, ink 9%, ground)`, taken from THIS theme's ink and ground (the
-/// board's `--kit-ground` is `surface`: paper-2 in light, paper in dark; on `bg` the bars were nearly white in light).
+/// A bar of the skeleton: the board's grey (look 12-06: #DFDDD8 light, #1F1C18 dark), the same two values the board's
+/// `color-mix(in oklch, ink 9%, ground)` lands on over this theme's ground.
 pub fn bone_fill(t: &Theme) -> Color {
-    let (ink, ground) = (t.text, t.surface);
-    let mix = |a: f32, b: f32| a * 0.09 + b * 0.91;
-    Color {
-        r: mix(ink.r, ground.r),
-        g: mix(ink.g, ground.g),
-        b: mix(ink.b, ground.b),
-        a: 1.0,
-    }
+    rune::color::hex(if t.dark { "#1F1C18" } else { "#DFDDD8" }).unwrap_or(Color::BLACK)
 }
 
 /// The ground behind the pages: the board's `color-mix(in oklch, ink 6%, ground)` (light [231,228,224], dark [26,23,19]).
@@ -852,6 +845,13 @@ mod tests {
             stage_fill(&tokens::theme(true)).hex(),
             rune::color::hex("#1A1713").unwrap().hex()
         );
+        for (dark, hex) in [(false, "#DFDDD8"), (true, "#1F1C18")] {
+            assert_eq!(
+                bone_fill(&tokens::theme(dark)).hex(),
+                rune::color::hex(hex).unwrap().hex(),
+                "the skeleton bar is the board's grey"
+            );
+        }
         let bar = bone_fill(&tokens::theme(false));
         assert!(
             bar.r < 0.95 && bar.g < 0.95,
