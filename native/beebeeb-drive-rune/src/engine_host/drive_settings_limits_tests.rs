@@ -264,7 +264,7 @@ fn the_previews_row_shows_the_store_and_save_sets_its_cap_and_clear_empties_it()
     assert_eq!(*engine.caps.lock().unwrap(), [5 * GIB]);
     assert!(engine.fake.limit_changes.lock().unwrap().is_empty());
     let row = source.storage().previews;
-    assert_eq!((row.used.as_str(), row.limit.gb), ("5.4 GB", 5), "the figure drops under the new cap");
+    assert_eq!((row.used.as_str(), row.limit.gb), ("5 GB", 5), "the figure drops under the new cap");
     assert_eq!(source.take_toast(), None);
 
     source.clear(Kept::Previews);
