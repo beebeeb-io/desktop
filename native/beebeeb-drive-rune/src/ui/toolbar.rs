@@ -240,15 +240,16 @@ pub fn search_parts(room: Option<f32>) -> (bool, bool) {
 }
 
 fn search_field_box(input: El, t: &Theme) -> El {
-    let (show_input, show_keycap) = search_parts(search_room());
+    let squeezed = squeezed();
+    let (show_input, show_keycap) = if squeezed { (false, false) } else { search_parts(search_room()) };
     let mut field = row()
         .key("search-box")
         .role("search")
         // 210 wide when there is room; it flexes down to its icon (34) before anything else gives way (the
         // title holds its words until the field is at 34: see `title_block`).
-        .w(210.0)
+        .w(if squeezed { ICON_ONLY } else { 210.0 })
         .shrink()
-        .min_w(34.0)
+        .min_w(ICON_ONLY)
         .clip_rounded(8.0)
         .h(28.0)
         .gap(6.0)
@@ -268,17 +269,35 @@ fn search_field_box(input: El, t: &Theme) -> El {
     field
 }
 
-/// The title's floor width: its whole words while the search field still has room to give, else a 40 stub.
-fn title_floor(title: &str, info: Option<&str>) -> f32 {
-    if !search_room().is_some_and(|w| w > ICON_ONLY + 0.5) {
-        return 40.0;
-    }
-    let sub = info.map_or(0.0, |i| rune::text::advance(i, type_::TITLE_SUB));
-    rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0
+thread_local! {
+    /// The title block's whole-words width as last built (the search field reads it to tell a truncated title).
+    static TITLE_NATURAL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 
 /// The search field's width as just its icon.
 const ICON_ONLY: f32 = 34.0;
+
+/// Whether the toolbar is past the search field's reach: the field is at its icon and the row still overflows (or the
+/// title is already cut). Then the field stays an icon, rigid, and the title takes the squeeze; before that the title
+/// is rigid and the field takes it. Read from last frame's layout, so the one state is stable (no flip-flop).
+fn squeezed() -> bool {
+    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
+    let (Some(search), Some(bar), Some(title)) = (rect("search-box"), rect("toolbar"), rect("folder-info")) else {
+        return false;
+    };
+    let natural = TITLE_NATURAL.with(|n| n.get());
+    let cut = natural > 0.0 && title[2] < natural - 0.05;
+    let overflow = search[2] <= ICON_ONLY + 0.5 && search[0] + search[2] > bar[0] + bar[2] - 12.0 + 0.5;
+    cut || overflow
+}
+
+/// The title's floor width: its whole words while the search field still has room to give, else a 40 stub.
+fn title_floor(title: &str, info: Option<&str>) -> f32 {
+    let sub = info.map_or(0.0, |i| rune::text::advance(i, type_::TITLE_SUB));
+    let natural = rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0;
+    TITLE_NATURAL.with(|n| n.set(natural));
+    if squeezed() { 40.0 } else { natural }
+}
 
 /// The title block (`.mk-title`, key `folder-info`): the title, and under it the info line
 /// (item count, "No plan yet") where there is one.
