@@ -239,10 +239,15 @@ static ZOOM_MORE: Icon = Icon {
 const PAGE_W: f32 = 520.0;
 const OUTLINE_W: f32 = 210.0;
 
-pub use crate::theme::tokens::{bone_fill, stage_fill};
+pub use crate::theme::tokens::{bone_fill, page_bone_fill, stage_fill};
 
 fn bone(key: String, w: f32, h: f32, t: &Theme) -> El {
     el().key(key).w(w).h(h).radius(3.0).fill(bone_fill(t))
+}
+
+/// A bar on the white page: the light bone in both themes.
+fn page_bone(key: String, w: f32, h: f32, t: &Theme) -> El {
+    el().key(key).w(w).h(h).radius(3.0).fill(page_bone_fill(t))
 }
 
 use crate::theme::tokens::warn_dot;
@@ -274,8 +279,6 @@ fn viewer_bar(t: &Theme) -> El {
                 .child(kit::label("zoom", "100%", BAR_MONO, t.text_secondary))
                 .child(kit::glyph("zoom-more-icon", &ZOOM_MORE, 13.0, t.text_secondary)),
         )
-        .child(el().key("vbar-sep").w(kit::HAIR).h(18.0).fill(t.separator))
-        .child(kit::label("vbar-page", "Page 1 of 4", BAR_LABEL, t.text_secondary))
         .child(el().key("vbar-gap").grow(1.0))
         .child(
             ui_button("elsewhere", OPEN_ELSEWHERE, true, t).on_press(|s: &mut State| {
@@ -371,8 +374,8 @@ pub fn skeleton(t: &Theme) -> El {
         .gap(space::S12)
         .fill(Color::WHITE)
         .box_shadow(kit::drop(2.0, 12.0, t.shadow_page))
-        .child(bone("pg-bone-title".into(), inner * 0.46, 22.0, t))
-        .child(bone("pg-bone-sub".into(), inner * 0.70, 10.0, t));
+        .child(page_bone("pg-bone-title".into(), inner * 0.46, 22.0, t))
+        .child(page_bone("pg-bone-sub".into(), inner * 0.70, 10.0, t));
     for (i, pct) in [96.0_f32, 90.0, 94.0, 60.0, 0.0, 92.0, 97.0, 84.0, 40.0]
         .iter()
         .enumerate()
@@ -380,7 +383,7 @@ pub fn skeleton(t: &Theme) -> El {
         page = page.child(if *pct == 0.0 {
             el().key(format!("pg-gap-{i}")).h(8.0)
         } else {
-            bone(format!("pg-bone-{i}"), inner * pct / 100.0, 10.0, t)
+            page_bone(format!("pg-bone-{i}"), inner * pct / 100.0, 10.0, t)
         });
     }
     row()
@@ -762,7 +765,7 @@ mod tests {
             words.iter().any(|w| w == "open in another app\u{2026}"),
             "the bar's button"
         );
-        assert!(words.iter().any(|w| w == "page 1 of 4"), "the bar's page words");
+        assert!(!words.iter().any(|w| w.contains("page 1 of")), "no page count before the document says it");
         assert!(words.iter().any(|w| w == "outline"), "the outline header");
         let header = rt
             .elements()
@@ -775,8 +778,8 @@ mod tests {
     #[test]
     fn office_states_skeleton_is_visible_in_dark() {
         let away = |c: Color| (1.0 - c.r).abs() + (1.0 - c.g).abs() + (1.0 - c.b).abs();
-        let light = away(bone_fill(&tokens::theme(false)));
-        let dark = away(bone_fill(&tokens::theme(true)));
+        let light = away(page_bone_fill(&tokens::theme(false)));
+        let dark = away(page_bone_fill(&tokens::theme(true)));
         assert!(
             dark >= light,
             "dark bar ({dark}) is at least as far from the white page as light ({light})"
@@ -791,8 +794,8 @@ mod tests {
             .expect("a page bone is drawn");
         assert_eq!(
             bar.fill.hex(),
-            bone_fill(&tokens::theme(true)).hex(),
-            "the drawn bone uses the dark theme's mix"
+            page_bone_fill(&tokens::theme(true)).hex(),
+            "the page bone is the light bone in dark too"
         );
     }
 

@@ -10,7 +10,7 @@
 
 #![allow(dead_code)] // The whole scale is here; a frame uses the part it draws.
 
-use rune::{Color, oklch};
+use rune::{oklch, Color};
 
 // ---------------------------------------------------------------------------
 // Accent
@@ -90,8 +90,8 @@ pub mod radius {
 // ---------------------------------------------------------------------------
 
 pub mod type_ {
-    use rune::TextStyle;
     use rune::tok::Family;
+    use rune::TextStyle;
 
     /// 9px/500 mono, tracked 0.18em: the product name under the wordmark ("DRIVE")
     pub const CAPTION_MONO_SM: TextStyle = TextStyle::new(9.0, 500.0).family(Family::Mono).lh(12.0).tracking(1.62);
@@ -243,7 +243,11 @@ impl Theme {
 
     /// Initials on an avatar: ink in light, paper in dark (`.kit-screen.dark .kit-avatar`).
     pub fn avatar_ink(&self) -> Color {
-        if self.dark { oklch(0.16, 0.01, 70.0) } else { self.text }
+        if self.dark {
+            oklch(0.16, 0.01, 70.0)
+        } else {
+            self.text
+        }
     }
 }
 
@@ -377,7 +381,12 @@ pub fn base(dark: bool) -> Theme {
 /// A bar of the skeleton: the board's grey (look 12-06: #DFDDD8 light, #1F1C18 dark), the same two values the board's
 /// `color-mix(in oklch, ink 9%, ground)` lands on over this theme's ground.
 pub fn bone_fill(t: &Theme) -> Color {
-    rune::color::hex(if t.dark { "#1F1C18" } else { "#DFDDD8" }).unwrap_or(Color::BLACK)
+    rune::color::hex(if t.dark { "#292520" } else { "#DFDDD8" }).unwrap_or(Color::BLACK)
+}
+
+/// A bar drawn ON the paper-white page: DW-0783b's light bone (236,234,233) in both themes, the page is white in both.
+pub fn page_bone_fill(_t: &Theme) -> Color {
+    rune::color::hex("#ECEAE9").unwrap_or(Color::BLACK)
 }
 
 /// The ground behind the pages: the board's `color-mix(in oklch, ink 6%, ground)` (light [231,228,224], dark [26,23,19]).
@@ -400,7 +409,9 @@ mod bone_tests {
         assert_eq!(stage_fill(&theme(false)).hex(), hex("#E7E4E0"));
         assert_eq!(stage_fill(&theme(true)).hex(), hex("#1A1713"));
         assert_eq!(bone_fill(&theme(false)).hex(), hex("#DFDDD8"));
-        assert_eq!(bone_fill(&theme(true)).hex(), hex("#1F1C18"));
+        assert_eq!(bone_fill(&theme(true)).hex(), hex("#292520"));
+        assert_eq!(page_bone_fill(&theme(true)).hex(), hex("#ECEAE9"));
+        assert_eq!(page_bone_fill(&theme(false)).hex(), hex("#ECEAE9"));
         assert_eq!(warn_dot(&theme(false)).hex(), hex("#C94B00"));
         assert_eq!(warn_dot(&theme(true)).hex(), hex("#F67222"));
     }
