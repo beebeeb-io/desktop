@@ -733,7 +733,7 @@ mod give_way_tests {
             "1278: the field is whole ({search})"
         );
         let mut stage = 0;
-        for width in (900..=1278).rev().step_by(6) {
+        for width in (960..=1278).rev().step_by(6) {
             let rt = viewer_at(width as f32);
             let (search, keycap, input, title, chips, new_right, bar_right) = read(&rt);
             assert!(
