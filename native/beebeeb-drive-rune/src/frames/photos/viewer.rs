@@ -22,21 +22,28 @@ fn chip_of(said: &str) -> String {
     }
 }
 
+/// The chip's value alone: the words after "Preview · " / "Original · " (a chip with no prefix is unchanged).
+fn value_of(words: &str) -> &str {
+    words.split_once(" \u{00B7} ").map_or(words, |(_, value)| value)
+}
+
 fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
+    // dm-205: under pressure the chip shows its value; the full words stay as its label.
+    let shown = if crate::ui::toolbar::chips_compact() { value_of(&words).to_string() } else { words.clone() };
     let mut tab = el()
         .key(format!("ph-seg-{i}"))
         .role("tab")
         .label(words.clone())
         .checked(on)
         .h(24.0)
-        .px(space::S8)
+        .px(space::S10)
         .radius(8.0)
         .center()
         .focusable(true)
         .child(
             kit::label(
                 format!("ph-seg-{i}-label"),
-                words,
+                shown,
                 style::SEG,
                 if on { t.text } else { t.text_secondary },
             ),
