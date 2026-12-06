@@ -1,6 +1,6 @@
 # Recorded counts for tests/component_ratchet.rs. Counts may only go down; lower a line when a count drops.
 button_builders_role_button_outside_ui 59
-colour_literals_outside_theme 69
+colour_literals_outside_theme 61
 dialog_cards_role_dialog_outside_ui 4
 empty_states 6
 family_button_builders 1
