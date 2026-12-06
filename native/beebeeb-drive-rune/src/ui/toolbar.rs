@@ -722,10 +722,6 @@ mod give_way_tests {
     use crate::shell::platform::fake::FakePlatform;
     use crate::{State, view};
 
-    fn viewer_at(width: f32) -> Runtime<State> {
-        viewer_scene_at("DW-0605", width)
-    }
-
     fn viewer_scene_at(scene: &str, width: f32) -> Runtime<State> {
         let engine = Arc::new(FixtureEngine::ready());
         let shell = Shell::fixture_on(engine, Arc::new(FakePlatform::default()));
