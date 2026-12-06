@@ -27,7 +27,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-beebeeb-office = { git = "https://github.com/beebeeb-io/desktop-office", rev = "e8183faa10e5361a28a15f169c3330550eaf5075", features = ["edit-slides"] }
+beebeeb-office = { git = "https://github.com/beebeeb-io/desktop-office", rev = "bfba5a9bce108b11ad75ff599eaf578f6edcc4b0", features = ["edit-slides"] }
 beebeeb-office-protocol = { path = "../../crates/beebeeb-office-protocol" }
 beebeeb-office-sandbox = { path = "../../crates/beebeeb-office-sandbox" }
 # The edit-open guard reads the package's entries and content types (same zip as the engines, already in the lock).
