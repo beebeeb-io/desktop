@@ -254,6 +254,17 @@ async fn a_thumbnail_429_keeps_its_retry_after_seconds() {
 }
 
 #[tokio::test]
+async fn a_thumbnail_429_without_retry_after_waits_preview_retry_wait() {
+    // No header: the error carries no hint, so the wait the preview loop takes is the default, once.
+    let retry_after = thumbnail_429_retry_after(String::new()).await;
+    assert_eq!(retry_after, None);
+    assert_eq!(
+        crate::api_client::preview_retry_wait(0, 0, retry_after),
+        Some(RETRY_DEFAULT_WAIT_SECS)
+    );
+}
+
+#[tokio::test]
 async fn a_thumbnail_429_keeps_its_retry_after_http_date() {
     let date = (chrono::Utc::now() + chrono::Duration::seconds(30)).format("%a, %d %b %Y %H:%M:%S GMT");
     let secs = thumbnail_429_retry_after(format!("Retry-After: {date}\r\n"))
