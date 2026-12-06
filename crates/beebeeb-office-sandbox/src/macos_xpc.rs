@@ -176,6 +176,13 @@ unsafe extern "C" {
     fn xpc_connection_get_pid(connection: XpcObject) -> c_int;
     pub(super) fn xpc_connection_send_message(connection: XpcObject, message: XpcObject);
     fn xpc_connection_send_message_with_reply_sync(connection: XpcObject, message: XpcObject) -> XpcObject;
+    /// `<xpc/connection.h>`: the reply handler is a block; a null queue is the connection's own.
+    fn xpc_connection_send_message_with_reply(
+        connection: XpcObject,
+        message: XpcObject,
+        replyq: *mut c_void,
+        handler: *const Block,
+    );
     /// No public header. Ends the service's process with the signal (measured: within 100 ms).
     fn xpc_connection_kill(connection: XpcObject, signal: c_int);
     fn xpc_dictionary_create(keys: *const *const c_char, values: *const XpcObject, count: usize) -> XpcObject;
@@ -238,6 +245,9 @@ pub(super) const KEY_PROFILE: &CStr = c"profile";
 pub(super) const KEY_GRANT: &CStr = c"grant";
 pub(super) const KEY_WRITE: &CStr = c"write";
 pub(super) const KEY_REGION: &CStr = c"region";
+/// The app's one message that the service keeps and never answers (dm-206): it keeps the app's priority on the
+/// service and the service out of the idle exit, until its process ends.
+pub(super) const KEY_HOLD: &CStr = c"hold";
 
 /// The service a helper path names: `<name>.xpc/Contents/MacOS/<file>` is the executable of the XPC service
 /// `<name>` (the bundle carries its identifier as its name; the bundle test holds that). `None` for any other path.
@@ -1453,6 +1463,9 @@ struct XpcLink {
     exit: Mutex<Option<OwnedFd>>,
     pid: AtomicI32,
     gone: AtomicBool,
+    /// Set when the app itself ended the service (killed it or closed its connection): what tells that from the
+    /// system ending it (idle exit, memory pressure) in the `helper_stopped` line.
+    asked: Arc<AtomicBool>,
 }
 
 // SAFETY: a connection may be used from any thread; the rest is locked or atomic.
@@ -1489,7 +1502,70 @@ impl XpcLink {
             exit: Mutex::new(None),
             pid: AtomicI32::new(0),
             gone: AtomicBool::new(false),
+            asked: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Sends the `hold` message: with a reply the service never sends, so the system keeps the app's importance on
+    /// the service until its process ends (a reply handler left unanswered is what boosts it), and the service keeps
+    /// a transaction open. The reply handler fires once with an error when the process ends, and ignores it.
+    fn hold(&self) {
+        // SAFETY: a new dictionary with one key, a terminated constant; the connection is alive; the handler is a
+        // constant global block; the message is released here, the system holds its own reference.
+        unsafe {
+            let message = xpc_dictionary_create(null(), null(), 0);
+            if message.is_null() {
+                return;
+            }
+            xpc_dictionary_set_uint64(message, KEY_HOLD.as_ptr(), 1);
+            xpc_connection_send_message_with_reply(self.connection, message, null_mut(), &raw const IGNORE);
+            xpc_release(message);
+        }
+    }
+
+    /// Writes the `helper_stopped` line (reason, pid, exit kind) when the process of `pid` ends, on a thread that ends
+    /// with it. The exit status is the kernel's, when it gives one for a process that is no child of the app.
+    fn log_stop(&self, pid: c_int) {
+        let asked = Arc::clone(&self.asked);
+        let _ = std::thread::Builder::new()
+            .name("office-service-stop".into())
+            .spawn(move || {
+                // SAFETY: takes no pointer.
+                let queue = unsafe { sys::kqueue() };
+                if queue == -1 {
+                    return;
+                }
+                let queue = owned(queue);
+                let change = sys::kevent {
+                    ident: pid as usize,
+                    filter: sys::EVFILT_PROC,
+                    flags: sys::EV_ADD,
+                    fflags: sys::NOTE_EXIT | sys::NOTE_EXITSTATUS,
+                    data: 0,
+                    udata: null_mut(),
+                };
+                let mut event = sys::kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: null_mut(),
+                };
+                // SAFETY: one valid change and room for one event, the counts passed; no time limit (the process's end).
+                let got = unsafe { sys::kevent(queue.as_raw_fd(), &raw const change, 1, &raw mut event, 1, null()) };
+                let exit = if got == 1 {
+                    exit_kind(event.data as c_int)
+                } else {
+                    "gone before it was watched".into()
+                };
+                let reason = if asked.load(Ordering::SeqCst) {
+                    "app_closed"
+                } else {
+                    "unrequested"
+                };
+                lifecycle_log(&stop_line(reason, pid, &exit, std::time::SystemTime::now()));
+            });
     }
 
     /// Registers the kernel's notice of the exit of `pid`. A process that is already gone is noted as such.
@@ -1584,11 +1660,15 @@ impl Link for XpcLink {
         if pid > 0 {
             self.pid.store(pid, Ordering::SeqCst);
             self.watch_exit(pid);
+            self.log_stop(pid);
         }
         let Some(status) = status else {
             self.kill();
             return None;
         };
+        if pid > 0 {
+            self.hold();
+        }
         (pid > 0).then_some((status, pid))
     }
 
@@ -1621,6 +1701,7 @@ impl Link for XpcLink {
     }
 
     fn kill(&self) {
+        self.asked.store(true, Ordering::SeqCst);
         // SAFETY: the connection is alive until `drop`. The signal goes to the service's process through the system
         // (the app itself may not signal it, measured); cancelling afterwards is what a service that still runs as
         // written ends itself on.
@@ -1671,12 +1752,82 @@ impl Link for XpcLink {
 
 impl Drop for XpcLink {
     fn drop(&mut self) {
+        self.asked.store(true, Ordering::SeqCst);
         // SAFETY: the connection made in `connect`, cancelled (fine a second time) and released once.
         unsafe {
             xpc_connection_cancel(self.connection);
             xpc_release(self.connection);
         }
     }
+}
+
+/// What a wait status says: "exit code N", "signal N", or "unknown" (no status for a process that is no child).
+fn exit_kind(status: c_int) -> String {
+    let signal = status & 0x7f;
+    match signal {
+        0 if status == 0 => "unknown".into(),
+        0 => format!("exit code {}", (status >> 8) & 0xff),
+        0x7f => "unknown".into(),
+        signal => format!("signal {signal}"),
+    }
+}
+
+/// `<utc time> helper_stopped reason=… pid=… exit=…`: one line of the lifecycle log. Fixed words and numbers only.
+fn stop_line(reason: &str, pid: c_int, exit: &str, at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days since 1970-01-01 to a calendar date (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z helper_stopped reason={reason} pid={pid} exit={}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60,
+        exit.replace(' ', "_")
+    )
+}
+
+/// Appends `line` to `~/Library/Logs/Beebeeb/lifecycle.log` (`Beebeeb Test` for the test identity, whose service name
+/// has `.test.` in it), and to the app's own log. Not in tests, and never an error.
+fn lifecycle_log(line: &str) {
+    note(line);
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let test = own_identity_is_test();
+        let dir = std::path::Path::new(&home)
+            .join("Library/Logs")
+            .join(if test { "Beebeeb Test" } else { "Beebeeb" });
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("lifecycle.log"))
+        {
+            let _ = writeln!(log, "{line}");
+        }
+    }
+}
+
+/// Whether the app is the test identity: its executable's bundle is `Beebeeb Test.app`.
+#[cfg(not(test))]
+fn own_identity_is_test() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains("Beebeeb Test.app"))
 }
 
 /// `struct timespec`.

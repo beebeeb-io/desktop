@@ -900,3 +900,20 @@ fn the_open_phase_line_names_every_phase_in_ms_and_nothing_else() {
     let (child, _pipes) = started(&script, slot()).expect("start");
     assert!(child.phases.start <= Duration::from_secs(1));
 }
+
+#[test]
+fn the_stop_line_names_the_time_reason_pid_and_exit_in_fixed_words() {
+    // 2026-12-06T10:20:30Z
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_796_552_430);
+    assert_eq!(
+        stop_line("unrequested", 44052, "signal 9", at),
+        "2026-12-06T10:20:30Z helper_stopped reason=unrequested pid=44052 exit=signal_9"
+    );
+    assert_eq!(
+        stop_line("app_closed", 7, "exit code 0", std::time::UNIX_EPOCH),
+        "1970-01-01T00:00:00Z helper_stopped reason=app_closed pid=7 exit=exit_code_0"
+    );
+    assert_eq!(exit_kind(9), "signal 9");
+    assert_eq!(exit_kind(3 << 8), "exit code 3");
+    assert_eq!(exit_kind(0), "unknown");
+}
