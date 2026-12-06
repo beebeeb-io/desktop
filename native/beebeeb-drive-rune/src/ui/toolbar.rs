@@ -271,6 +271,8 @@ thread_local! {
 
 /// The search field's width as just its icon.
 const ICON_ONLY: f32 = 34.0;
+/// What is left of the title once the row is squeezed past the field (its 8 pt of side padding and "T…").
+const TITLE_STUB: f32 = 24.0;
 
 /// Whether the toolbar is past the search field's reach. Before that the title holds its words (rigid) and the field
 /// takes the squeeze, from 210 down to its icon; once the field is at its icon and the row still overflows, the field
@@ -292,7 +294,7 @@ fn squeezed() -> bool {
 /// The title's floor width: its whole words until the row is squeezed past the search field, then a 40 stub.
 fn title_floor(title: &str, info: Option<&str>) -> f32 {
     if squeezed() {
-        return 40.0;
+        return TITLE_STUB;
     }
     let sub = info.map_or(0.0, |i| rune::text::advance(i, type_::TITLE_SUB));
     rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0
@@ -693,7 +695,7 @@ mod give_way_tests {
     }
 
     /// (search box width, keycap drawn, input drawn, title width, chip label widths, New's right edge, toolbar right edge)
-    fn read(rt: &Runtime<State>) -> (f32, bool, bool, f32, [f32; 2], f32, f32) {
+    fn read(rt: &Runtime<State>) -> (f32, bool, bool, f32, [f32; 2], f32, f32, f32) {
         let els = rt.elements();
         let get = |k: &str| els.iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting);
         let rect = |k: &str| get(k).unwrap_or_else(|| panic!("{k}")).rect;
@@ -711,6 +713,7 @@ mod give_way_tests {
             [rect("ph-seg-0-label")[2], rect("ph-seg-1-label")[2]],
             new.map_or(f32::NAN, |r| r[0] + r[2]),
             bar[0] + bar[2],
+            rect("search-box")[0] + rect("search-box")[2],
         )
     }
 
@@ -730,12 +733,13 @@ mod give_way_tests {
         let mut seen = [false; 4];
         for width in (960..=1278).rev().step_by(6) {
             let rt = viewer_at(width as f32);
-            let (search, keycap, _, title, chips, new_right, bar_right) = read(&rt);
+            let (search, keycap, _, title, chips, new_right, bar_right, search_right) = read(&rt);
             assert!(
                 chips[0] >= chips_full[0] - 0.5 && chips[1] >= chips_full[1] - 0.5,
                 "{width}: chips keep their words {chips:?}"
             );
             assert!(new_right <= bar_right, "{width}: New inside ({new_right} > {bar_right})");
+            assert!(search_right <= bar_right - 12.0 + 0.5, "{width}: the field inside the bar ({search_right} > {bar_right})");
             let s = if title < title_full - 0.5 {
                 3
             } else if search <= 34.5 {

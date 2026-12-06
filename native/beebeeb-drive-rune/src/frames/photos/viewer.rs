@@ -29,7 +29,7 @@ fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
         .label(words.clone())
         .checked(on)
         .h(24.0)
-        .px(space::S10)
+        .px(space::S8)
         .radius(8.0)
         .center()
         .focusable(true)
