@@ -23,6 +23,9 @@ use crate::theme::tokens::{self, Theme};
 use crate::ui::button::{self, ButtonState, Size, Variant};
 use crate::ui::kit;
 
+/// After a restart with no edits to bring back.
+pub const RESTORED_SAVED: &str = "Restored from the last saved copy";
+
 pub const KEEP_BOTH: &str = "Save the restored copy";
 pub const RESTORE: &str = "Restore";
 pub const DISCARD: &str = "Discard";
@@ -32,6 +35,8 @@ pub const DISCARD: &str = "Discard";
 pub enum Banner {
     /// The helper restarted; the document is the snapshot from `at`.
     Restored { at: String },
+    /// The helper restarted with nothing typed since the last save: the saved copy is back, nothing was lost.
+    RestoredSaved,
     /// The person's own Restore of kept changes: no editor stopped.
     Brought { at: String },
     /// A second crash: read-only; the last snapshot (from `at`, when there is one) can be saved as a copy.
@@ -80,7 +85,13 @@ pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Ba
         }
         if let Some(at) = &edit.restored {
             let at = at.clone();
-            return Some(if edit.restored_by_you { Banner::Brought { at } } else { Banner::Restored { at } });
+            return Some(if edit.restored_by_you {
+                Banner::Brought { at }
+            } else if edit.restored_clean {
+                Banner::RestoredSaved
+            } else {
+                Banner::Restored { at }
+            });
         }
     }
     offer.map(|offer| Banner::Offer { at: offer.at.clone() })
@@ -90,6 +101,7 @@ pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Ba
 pub fn words(banner: &Banner, name: &str) -> String {
     match banner {
         Banner::Restored { at } => restored_words(at),
+        Banner::RestoredSaved => RESTORED_SAVED.to_string(),
         Banner::Brought { at } => brought_words(at),
         Banner::ReadOnly { at: Some(at) } => format!("{} Your changes up to {at} can be kept as a copy.", read_only_words()),
         Banner::ReadOnly { at: None } => read_only_words().to_string(),
@@ -121,7 +133,7 @@ pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
                 .min_w(0.0),
         );
     match banner {
-        Banner::Restored { .. } | Banner::Brought { .. } => {}
+        Banner::Restored { .. } | Banner::RestoredSaved | Banner::Brought { .. } => {}
         Banner::ReadOnly { at: Some(_) } => b = b.child(button("recovery-keep", KEEP_BOTH, keep_both)),
         Banner::ReadOnly { at: None } => {}
         Banner::Offer { .. } => {

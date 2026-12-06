@@ -547,3 +547,37 @@ fn the_sign_out_question_counts_an_editor_from_its_first_edit_until_its_save_lan
     );
     assert_eq!(unsaved_count_in(&registry), 0, "saved");
 }
+
+/// dm-207: the first helper opens and is killed; the replacement dies before its handshake; the third lives. The
+/// replacement's death is no second crash: the document stays editable.
+#[test]
+fn a_replacement_that_dies_before_its_handshake_does_not_make_it_read_only() {
+    let registry = Registry::new();
+    let links = Arc::new(AtomicUsize::new(0));
+    let fake = Fake::new(move |link| {
+        let nth = links.fetch_add(1, SeqCst);
+        let mut revision = 0;
+        while let Some((id, message)) = link.next() {
+            if nth == 1 {
+                return;
+            }
+            let reply = match message {
+                Message::Open(_) | Message::OpenEdit(_) | Message::NewDoc(_) => opened(&[LETTER]),
+                Message::Edit(office::Edit { op: EditOp::InsertText(text) }) if text == "die" => return,
+                Message::Edit(_) => {
+                    revision += 1;
+                    edited(revision)
+                }
+                _ => Message::Error(office::Error { code: office::ErrorCode::Internal }),
+            };
+            link.answer(id, reply);
+        }
+    });
+    let mut host = start(fake, cadence(30_000, 30_000, 60_000), &registry);
+    let mut got = Vec::new();
+    host.edit(die()).expect("sent");
+    assert!(wait_events(&mut host, &mut got, |got| restored(got) == 1), "{got:?}");
+    assert!(!host.read_only(), "{got:?}");
+    assert!(!got.iter().any(|event| matches!(event, EditEvent::ReadOnly { .. })), "{got:?}");
+    host.edit(EditOp::InsertText("a".to_owned())).expect("still editing");
+}

@@ -8,9 +8,11 @@
 //!   are answered `Failed`, a new helper is started and told `OpenEdit` with the snapshot (the opened bytes when there is
 //!   none; `NewDoc` again for a new document with no snapshot), and once it has opened the window gets
 //!   [`EditEvent::Restored`]. The undo history is gone ([`RESTORED_WORDS`]).
-//! - A helper that exits while the document is still opening (not yet `Pages`) is replaced the same way, from the opened
-//!   bytes and without `Restored`.
-//! - **Second crash within [`Cadence::crash_window`]**: the document is opened read-only (the viewer's `Open`), the window
+//! - A helper that exits while the document is still opening (not yet `Pages`), also a replacement that dies before its
+//!   handshake, is replaced the same way, from the opened bytes and without `Restored`, after a short backoff. It is no
+//!   crash: it does not count toward the read-only rule, and only [`MAX_OPEN_RETRIES`] such deaths in a row end the
+//!   session.
+//! - **Second crash (of a helper that had opened) within [`Cadence::crash_window`]**: the document is opened read-only (the viewer's `Open`), the window
 //!   gets [`EditEvent::ReadOnly`] with the snapshot as a copy, and `edit` calls are refused.
 
 use std::time::{Duration, Instant, SystemTime};
@@ -44,6 +46,14 @@ impl Cadence {
     };
 }
 
+/// A helper that dies before its handshake this many times in a row (the document never opened) ends the session.
+const MAX_OPEN_RETRIES: u32 = 2;
+
+/// Wait before the n'th replacement of a helper that died before its handshake.
+fn open_backoff(n: u32) -> Duration {
+    Duration::from_millis(100 * u64::from(n))
+}
+
 /// Request ids the worker makes itself (snapshots) count down from here, far from the window's (which count up from 0).
 const OWN_BASE: u32 = 0xF000_0000;
 
@@ -54,7 +64,10 @@ fn is_own(id: RequestId) -> bool {
 /// The worker's snapshot and crash bookkeeping.
 pub(super) struct State {
     cadence: Cadence,
+    /// When helpers that had opened died (only those count toward read-only).
     crashes: Vec<Instant>,
+    /// Helpers that died before their handshake since one last opened.
+    open_fails: u32,
     /// A helper started by a restart that has not opened yet.
     restarting: bool,
     /// Said once the restarted helper has opened: (when the state it opened is from, whether that is a snapshot).
@@ -79,6 +92,7 @@ impl State {
         State {
             cadence,
             crashes: Vec::new(),
+            open_fails: 0,
             restarting: false,
             restored: None,
             dirty: false,
@@ -243,14 +257,32 @@ impl<S: Starter> Worker<S> {
         let Some(held) = self.held.as_ref() else {
             return false;
         };
+        // Only a helper that had opened the document is a crash. One that died before its handshake (the first, or a
+        // replacement) retries with a backoff, up to `MAX_OPEN_RETRIES` in a row.
+        let after_open = !self.rs.restarting && !before_open;
+        if !after_open && self.rs.open_fails >= MAX_OPEN_RETRIES {
+            tracing::warn!(after_open, open_fails = self.rs.open_fails, "office restart refused: no handshake");
+            return false;
+        }
         let now = Instant::now();
         let window = self.rs.cadence.crash_window;
         self.rs.crashes.retain(|at| now.duration_since(*at) < window);
-        let read_only = !self.rs.crashes.is_empty();
-        self.rs.crashes.push(now);
+        let read_only = after_open && !self.rs.crashes.is_empty();
+        let open_fails = self.rs.open_fails + u32::from(!after_open);
+        tracing::warn!(
+            reason = if after_open { "died after open" } else { "died before handshake" },
+            crashes = self.rs.crashes.len() + usize::from(after_open),
+            open_fails,
+            phase = ?self.phase,
+            read_only,
+            "office restart"
+        );
         let bytes = held.restart_bytes();
         if read_only && bytes.is_none() {
             return false;
+        }
+        if after_open {
+            self.rs.crashes.push(now);
         }
         let from_snapshot = held.has_snapshot();
         let at = held.at();
@@ -266,7 +298,10 @@ impl<S: Starter> Worker<S> {
         }
         let fresh = State::new(self.rs.cadence);
         let crashes = std::mem::take(&mut self.rs.crashes);
-        self.rs = State { crashes, ..fresh };
+        self.rs = State { crashes, open_fails, ..fresh };
+        if !after_open {
+            std::thread::sleep(open_backoff(open_fails));
+        }
 
         if let (Mode::New(kind, _), true) = (self.mode, bytes.is_some()) {
             self.mode = Mode::Edit(kind);
@@ -291,6 +326,7 @@ impl<S: Starter> Worker<S> {
     /// The restarted helper has opened: said once.
     pub(super) fn opened_after_restart(&mut self) {
         self.rs.restarting = false;
+        self.rs.open_fails = 0;
         if let Some((at, from_snapshot)) = self.rs.restored.take() {
             self.shared.push(Out::Edit(EditEvent::Restored { at, from_snapshot }));
         }
