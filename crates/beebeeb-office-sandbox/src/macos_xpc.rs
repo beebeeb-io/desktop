@@ -602,24 +602,30 @@ impl Signing {
             // SAFETY: the symbol is a pointer-sized constant of the library, readable for the whole process.
             symbol(name).map(|address| unsafe { *address.cast::<*const c_void>() })
         };
+        // SAFETY (for `function_at`): the pointer is read as a function pointer of the field's type.
+        unsafe fn function_at<F: Copy>(address: *mut c_void) -> F {
+            debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut c_void>());
+            // SAFETY: as above; the size is checked.
+            unsafe { std::mem::transmute_copy(&address) }
+        }
         // SAFETY: each address is that of the named function of the system's SDK, whose C signature is the type it
         // is given here (`CFNumber.h`, `CFDictionary.h`, `CFString.h`, `CFBase.h`, `SecCode.h`).
         unsafe {
             Some(Self {
-                number_create: std::mem::transmute::<*mut c_void, _>(symbol(c"CFNumberCreate")?),
-                dictionary_create: std::mem::transmute::<*mut c_void, _>(symbol(c"CFDictionaryCreate")?),
-                dictionary_count: std::mem::transmute::<*mut c_void, _>(symbol(c"CFDictionaryGetCount")?),
-                dictionary_value: std::mem::transmute::<*mut c_void, _>(symbol(c"CFDictionaryGetValue")?),
-                string_create: std::mem::transmute::<*mut c_void, _>(symbol(c"CFStringCreateWithCString")?),
-                release: std::mem::transmute::<*mut c_void, _>(symbol(c"CFRelease")?),
+                number_create: function_at(symbol(c"CFNumberCreate")?),
+                dictionary_create: function_at(symbol(c"CFDictionaryCreate")?),
+                dictionary_count: function_at(symbol(c"CFDictionaryGetCount")?),
+                dictionary_value: function_at(symbol(c"CFDictionaryGetValue")?),
+                string_create: function_at(symbol(c"CFStringCreateWithCString")?),
+                release: function_at(symbol(c"CFRelease")?),
                 key_callbacks: symbol(c"kCFTypeDictionaryKeyCallBacks")?,
                 value_callbacks: symbol(c"kCFTypeDictionaryValueCallBacks")?,
                 boolean_true: constant(c"kCFBooleanTrue")?,
                 guest_pid: constant(c"kSecGuestAttributePid")?,
                 info_entitlements: constant(c"kSecCodeInfoEntitlementsDict")?,
-                copy_guest: std::mem::transmute::<*mut c_void, _>(symbol(c"SecCodeCopyGuestWithAttributes")?),
-                check_validity: std::mem::transmute::<*mut c_void, _>(symbol(c"SecCodeCheckValidity")?),
-                copy_information: std::mem::transmute::<*mut c_void, _>(symbol(c"SecCodeCopySigningInformation")?),
+                copy_guest: function_at(symbol(c"SecCodeCopyGuestWithAttributes")?),
+                check_validity: function_at(symbol(c"SecCodeCheckValidity")?),
+                copy_information: function_at(symbol(c"SecCodeCopySigningInformation")?),
             })
         }
     }
@@ -693,7 +699,7 @@ const SPARE_SLOT_WAIT: Duration = Duration::from_secs(2);
 enum SpareState {
     Idle,
     Starting,
-    Ready(Spared),
+    Ready(Box<Spared>),
 }
 
 impl fmt::Debug for SpareState {
@@ -732,7 +738,7 @@ impl fmt::Debug for Respawn {
 pub(super) enum Got {
     /// A process started and judged ahead of the open: no start to wait for.
     Spare {
-        child: ServiceChild,
+        child: Box<ServiceChild>,
         pipes: Pipes,
         age: Duration,
     },
@@ -865,7 +871,7 @@ impl Slot {
                     continue;
                 }
                 break match std::mem::replace(&mut *state, SpareState::Idle) {
-                    SpareState::Ready(spared) => Some(spared),
+                    SpareState::Ready(spared) => Some(*spared),
                     _ => None,
                 };
             }
@@ -884,7 +890,7 @@ impl Slot {
                     *lock(&self.holder) = Some(Arc::downgrade(&child.link));
                 }
                 return Some(Got::Spare {
-                    child,
+                    child: Box::new(child),
                     pipes,
                     age: since.elapsed(),
                 });
@@ -923,12 +929,12 @@ impl Slot {
                     match made {
                         Some((mut child, pipes)) if self.spares_allowed.load(Ordering::SeqCst) => {
                             child.respawn = Some(worker.clone());
-                            *state = SpareState::Ready(Spared {
+                            *state = SpareState::Ready(Box::new(Spared {
                                 child,
                                 pipes,
                                 memory_bytes: worker.limits.memory_bytes,
                                 since: Instant::now(),
-                            });
+                            }));
                         }
                         Some((mut child, _)) => {
                             child.respawn = None;
@@ -956,7 +962,7 @@ impl Slot {
             let mut state = lock(&self.spare);
             if matches!(*state, SpareState::Ready(_)) {
                 match std::mem::replace(&mut *state, SpareState::Idle) {
-                    SpareState::Ready(spared) => Some(spared),
+                    SpareState::Ready(spared) => Some(*spared),
                     _ => None,
                 }
             } else {
@@ -1356,7 +1362,7 @@ pub(super) fn spawn_service(
                     Some(age),
                 ));
             }
-            return Ok((child, pipes));
+            return Ok((*child, pipes));
         }
         Some(Got::Slot(slot)) => slot,
     };
