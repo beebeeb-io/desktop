@@ -1328,7 +1328,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 .filter(|_| mine)
                 .map_or_else(String::new, |n| count_words(n as usize, "item", "items")),
             downloaded: KeptOnPc {
-                used: on_pc.map(|p| size_words(p.downloaded)).unwrap_or_default(),
+                used: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
                 limit: Limit {
                     gb: limit_gb,
                     min_gb: 1,
@@ -1344,7 +1344,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 },
                 |p| {
                     KeptOnPc {
-                        used: size_words(i64::try_from(p.used).unwrap_or(i64::MAX)),
+                        used: binary_words(i64::try_from(p.used).unwrap_or(i64::MAX)),
                         limit: preview_limit(p.low, p.cap, p.high),
                     }
                 },
