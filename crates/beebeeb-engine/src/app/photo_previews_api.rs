@@ -97,23 +97,23 @@ type MediaSlot = std::sync::Arc<tokio::sync::Mutex<MediaKept>>;
 /// for the first one's answer), its slot keeps the answer for [`MEDIA_LIFETIME`]. Keys are independent, so one
 /// session's read never evicts another's (parallel tests rely on it). Slots nobody holds and that have expired are
 /// dropped whenever a new key comes in.
-static MEDIA_READ: std::sync::Mutex<Option<std::collections::HashMap<MediaKey, MediaSlot>>> =
-    std::sync::Mutex::new(None);
+// A list, not a map: `SessionGeneration` is not `Hash`, and there are few keys.
+static MEDIA_READ: std::sync::Mutex<Vec<(MediaKey, MediaSlot)>> = std::sync::Mutex::new(Vec::new());
 
 fn media_slot(key: &MediaKey) -> MediaSlot {
     let mut guard = MEDIA_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let slots = guard.get_or_insert_with(Default::default);
-    if let Some(slot) = slots.get(key) {
+    let slots = &mut *guard;
+    if let Some((_, slot)) = slots.iter().find(|(kept, _)| kept == key) {
         return slot.clone();
     }
-    slots.retain(|_, slot| {
+    slots.retain(|(_, slot)| {
         std::sync::Arc::strong_count(slot) > 1
             || slot.try_lock().map_or(true, |kept| {
                 kept.as_ref().is_some_and(|(at, _)| at.elapsed() < MEDIA_LIFETIME)
             })
     });
     let slot = MediaSlot::default();
-    slots.insert(key.clone(), slot.clone());
+    slots.push((key.clone(), slot.clone()));
     slot
 }
 
