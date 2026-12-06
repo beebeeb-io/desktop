@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -158,11 +157,13 @@ pub fn scan_for_pass(
     (skips_for_pass(key, Some((scan, skipped))), true)
 }
 
-static WALKS: AtomicU64 = AtomicU64::new(0);
+/// Walks made, keyed by source folder, so a test counts only its own source (tests run in parallel).
+static WALKS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
-/// How many source walks the pre-scan has made (a test counts them: one per pass at most).
-pub fn walks_made() -> u64 {
-    WALKS.load(Ordering::Relaxed)
+/// How many walks the pre-scan has made of `source` (a test counts them: one per pass at most).
+pub fn walks_made(source: &Path) -> u64 {
+    let source = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf());
+    WALKS.lock().map(|w| w.get(&source).copied().unwrap_or(0)).unwrap_or(0)
 }
 
 struct Cached {
@@ -230,7 +231,9 @@ pub struct SourceScan {
 /// root): not entered, not counted, not a skip by rule. Nothing is followed; an unreadable folder counts what could
 /// be listed.
 pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]) -> SourceScan {
-    WALKS.fetch_add(1, Ordering::Relaxed);
+    if let (Ok(abs), Ok(mut w)) = (std::path::absolute(source), WALKS.lock()) {
+        *w.entry(abs).or_insert(0) += 1;
+    }
     let allowed = allowed_folders();
     let mut out = SourceScan::default();
     let Ok(source) = std::path::absolute(source) else {
@@ -384,10 +387,11 @@ mod tests {
         // the skipped folders are counted by core's walk as skips, not listed
         let walk = beebeeb_backup::walk_source(root, &skips).unwrap();
         assert_eq!(walk.skipped.len(), want.len());
-        assert!(walk
-            .entries
-            .iter()
-            .all(|e| !e.key.contains("node_modules") && !e.key.contains("proj/target")));
+        assert!(
+            walk.entries
+                .iter()
+                .all(|e| !e.key.contains("node_modules") && !e.key.contains("proj/target"))
+        );
         assert!(walk.entries.iter().any(|e| e.key == "notes/target/keep.txt"));
     }
 
@@ -437,26 +441,26 @@ mod tests {
         let scan = scan_source(t.path(), None, &[]);
         assert!(recent_scan("custom:reuse-test").is_none());
         skips_for_pass("custom:reuse-test", Some((scan.clone(), scan.skipped.clone())));
-        let before = walks_made();
+        let before = walks_made(t.path());
         for _ in 0..3 {
             assert!(recent_scan("custom:reuse-test").is_some());
         }
-        assert_eq!(walks_made(), before, "reuse makes no walk");
+        assert_eq!(walks_made(t.path()), before, "reuse makes no walk");
     }
 
     #[test]
     fn one_pass_is_one_stats_walk_while_the_reuse_window_holds() {
         let t = fixture();
         let (key, home) = ("custom:walk-count", t.path().join("home"));
-        let before = walks_made();
+        let before = walks_made(t.path());
         let (first, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
         assert!(first.is_some() && fresh);
-        assert_eq!(walks_made(), before + 1, "the pass's own stats walk");
+        assert_eq!(walks_made(t.path()), before + 1, "the pass's own stats walk");
         let (second, fresh) = scan_for_pass(key, t.path(), Some(&home), &[]);
         assert_eq!(second, first);
         assert!(!fresh);
         assert_eq!(
-            walks_made(),
+            walks_made(t.path()),
             before + 1,
             "the next pass inside the window walks nothing more here"
         );
