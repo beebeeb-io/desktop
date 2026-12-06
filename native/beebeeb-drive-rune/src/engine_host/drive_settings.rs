@@ -98,6 +98,51 @@ pub use tools::SPEED_TEST_ON;
 #[path = "drive_settings_tests.rs"]
 mod tests;
 
+/// The preview store counts in GiB (its `MIN_CAP_BYTES`); the pane counts and sends in the same unit and labels it GB
+/// as macOS does for storage, so the store's minimum and default round-trip.
+const PREVIEW_GB: u64 = 1024 * 1024 * 1024;
+
+/// The slider for the preview cap, in the store's unit.
+fn preview_limit(low: u64, cap: u64, high: u64) -> Limit {
+    let gb = |b: u64| u32::try_from(b / PREVIEW_GB).unwrap_or(u32::MAX);
+    let (min_gb, cap_gb) = (gb(low).max(1), gb(cap).max(1));
+    // No known free space: the slider still gets a bounded range.
+    let max_gb = gb(high).min(10_000).max(cap_gb).max(min_gb);
+    let at = if max_gb > min_gb {
+        (cap_gb.saturating_sub(min_gb) as f32 / (max_gb - min_gb) as f32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Limit { gb: cap_gb, min_gb, max_gb, at, says: String::new() }
+}
+
+#[cfg(test)]
+mod preview_unit_tests {
+    use super::*;
+    use beebeeb_engine::preview_store::{cap_range, default_cap_bytes, MIN_CAP_BYTES};
+
+    #[test]
+    fn default_shows_20_and_minimum_is_accepted_by_the_store() {
+        let disk = 1000 * PREVIEW_GB;
+        let (low, high) = cap_range(Some(disk / 4));
+        let l = preview_limit(low, default_cap_bytes(disk), high);
+        assert_eq!(l.gb, 20);
+        assert_eq!(u64::from(l.min_gb) * PREVIEW_GB, MIN_CAP_BYTES);
+        assert!(u64::from(l.min_gb) * PREVIEW_GB >= MIN_CAP_BYTES);
+        assert_eq!(u64::from(l.max_gb) * PREVIEW_GB, high);
+    }
+
+    #[test]
+    fn small_disk_default_is_a_tenth() {
+        let disk = 100 * PREVIEW_GB;
+        let (low, high) = cap_range(Some(disk / 2));
+        let l = preview_limit(low, default_cap_bytes(disk), high);
+        assert_eq!(l.gb, 10);
+        assert_eq!(l.max_gb, 50);
+    }
+}
+
+
 #[cfg(test)]
 mod use_rows_tests {
     use super::*;
@@ -1298,18 +1343,9 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     limit: Limit { gb: 0, min_gb: 0, max_gb: 0, at: 0.0, says: String::new() },
                 },
                 |p| {
-                    let gb = |b: u64| u32::try_from(b / 1_000_000_000).unwrap_or(u32::MAX);
-                    let (min_gb, cap_gb) = (gb(p.low).max(1), gb(p.cap).max(1));
-                    // No known free space: the slider still gets a bounded range.
-                    let max_gb = gb(p.high).min(10_000).max(cap_gb).max(min_gb);
-                    let at = if max_gb > min_gb {
-                        (cap_gb.saturating_sub(min_gb) as f32 / (max_gb - min_gb) as f32).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
                     KeptOnPc {
                         used: size_words(i64::try_from(p.used).unwrap_or(i64::MAX)),
-                        limit: Limit { gb: cap_gb, min_gb, max_gb, at, says: String::new() },
+                        limit: preview_limit(p.low, p.cap, p.high),
                     }
                 },
             ),
@@ -1325,7 +1361,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 downloaded_copies_bytes: Some(i64::from(gb) * 1_000_000_000),
                 ..TransferLimitsChange::default()
             })),
-            Kept::Previews => self.change(Ask::PreviewCap(u64::from(gb) * 1_000_000_000)),
+            Kept::Previews => self.change(Ask::PreviewCap(u64::from(gb) * PREVIEW_GB)),
         }
     }
 
