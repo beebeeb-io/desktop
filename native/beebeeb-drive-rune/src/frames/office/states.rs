@@ -241,13 +241,17 @@ const OUTLINE_W: f32 = 210.0;
 
 pub use crate::theme::tokens::{bone_fill, page_bone_fill, stage_fill};
 
+fn bone_of(key: String, w: f32, h: f32, fill: Color) -> El {
+    el().key(key).w(w).h(h).radius(3.0).fill(fill)
+}
+
 fn bone(key: String, w: f32, h: f32, t: &Theme) -> El {
-    el().key(key).w(w).h(h).radius(3.0).fill(bone_fill(t))
+    bone_of(key, w, h, bone_fill(t))
 }
 
 /// A bar on the white page: the light bone in both themes.
 fn page_bone(key: String, w: f32, h: f32, t: &Theme) -> El {
-    el().key(key).w(w).h(h).radius(3.0).fill(page_bone_fill(t))
+    bone_of(key, w, h, page_bone_fill(t))
 }
 
 use crate::theme::tokens::warn_dot;
