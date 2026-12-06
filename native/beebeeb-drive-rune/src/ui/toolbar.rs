@@ -240,7 +240,7 @@ fn search_field_box(input: El, t: &Theme) -> El {
         .box_shadow(kit::ring_inset(t.separator))
         .center_y()
         .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary))
-        .child(input.min_w(0.0))
+        .child(input.shrink())
         .child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t).shrink().min_w(0.0).clip_rounded(6.0))
 }
 
