@@ -69,25 +69,25 @@ impl Clock for SystemClock {
     }
 }
 
-/// Whether a refusal stands for a 429. The engine has no arm of its own for it yet (dm-172 adds one in
-/// `thumbs.rs`): until then a server or transport failure that is not offline counts as one, which only makes the
-/// fill slower, never louder.
-fn rate_limited(refused: ThumbRefused) -> bool {
-    matches!(refused, ThumbRefused::Failed)
-}
-
 /// What the fill needs of the engine: a seam so the stop conditions can be tested with no network.
 pub trait FillSource: Send + Sync + 'static {
     /// `session` is still the session in memory.
     fn session_is(&self, session: SessionGeneration) -> bool;
     /// Sync is paused, or the connection is metered.
     fn held(&self) -> bool;
-    /// The medium thumbnail of `id` is in the store already: asking for it costs no request.
+    /// The medium thumbnail of `id` is in the store already: asking for it costs no request. Must NOT open, decrypt or
+    /// touch the entry: only a user's view touches (it is the store's LRU order).
     fn medium_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
         false
     }
     /// The stored preview of `id` is in the store already.
     fn preview_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
+        false
+    }
+    /// Whether `refused` is the server's 429: the only refusal that backs the fill off; every other one skips that
+    /// photo. `ThumbRefused` has no 429 arm yet (it is the engine's, `photos_api.rs`), so the engine says no to all of
+    /// them until it has: a 500 or a transport error (`Failed`) is skipped.
+    fn is_rate_limited(&self, _refused: ThumbRefused) -> bool {
         false
     }
     /// Make sure the medium thumbnail of `id` is in the store (fetched and kept if it is not).
@@ -261,8 +261,27 @@ enum Step {
     End(End),
 }
 
-/// Runs one fetch with the budget and the 429 rule. `stored`: it is in the store already (no budget, no request).
-fn step(
+/// Sleeps `RATE_WAIT` on the clock in short slices, so a session that ends cuts it short. `false`: it ended.
+fn back_off<S: FillSource>(source: &S, session: SessionGeneration, clock: &dyn Clock) -> bool {
+    const SLICE: Duration = Duration::from_secs(1);
+    let until = clock.now() + RATE_WAIT;
+    loop {
+        if !source.session_is(session) {
+            return false;
+        }
+        let now = clock.now();
+        if now >= until {
+            return true;
+        }
+        clock.sleep(SLICE.min(until - now));
+    }
+}
+
+/// Runs one fetch with the budget and the 429 rule. `stored`: it is in the store already: no budget, no request, and
+/// `fetch` is not called (it would open and touch the entry).
+fn step<S: FillSource>(
+    source: &S,
+    session: SessionGeneration,
     out: &mut Filled,
     budget: &mut Budget<'_>,
     rate_run: &mut usize,
@@ -270,17 +289,16 @@ fn step(
     fetch: impl FnOnce() -> Result<(), ThumbRefused>,
     count: fn(&mut Filled),
 ) -> Step {
-    if !stored {
-        budget.spend();
+    if stored {
+        *rate_run = 0;
+        out.kept += 1;
+        return Step::Next;
     }
+    budget.spend();
     match fetch() {
         Ok(()) => {
             *rate_run = 0;
-            if stored {
-                out.kept += 1;
-            } else {
-                count(out);
-            }
+            count(out);
             Step::Next
         }
         Err(ThumbRefused::NotSignedIn | ThumbRefused::SessionEnded | ThumbRefused::NotYours) => {
@@ -290,12 +308,14 @@ fn step(
         Err(ThumbRefused::Offline) => Step::End(End::Gave),
         Err(refused) => {
             *out.refused.entry(refused.kind()).or_insert(0) += 1;
-            if rate_limited(refused) {
+            if source.is_rate_limited(refused) {
                 *rate_run += 1;
                 if *rate_run >= RATE_RUN {
                     return Step::End(End::Gave);
                 }
-                budget.clock.sleep(RATE_WAIT);
+                if !back_off(source, session, budget.clock) {
+                    return Step::End(End::SessionEnded);
+                }
             } else {
                 // One picture that is not there or not readable does not stop the rest.
                 *rate_run = 0;
@@ -359,6 +379,8 @@ pub fn fill_paced<S: FillSource>(
         }
         let stored = source.medium_stored(session, &photo.id);
         if let Step::End(end) = step(
+            source,
+            session,
             &mut out,
             &mut budget,
             &mut rate_run,
@@ -400,6 +422,8 @@ pub fn fill_paced<S: FillSource>(
         }
         let stored = source.preview_stored(session, &photo.id);
         if let Step::End(end) = step(
+            source,
+            session,
             &mut out,
             &mut budget,
             &mut rate_run,
@@ -438,6 +462,13 @@ mod tests {
         /// Fetches from this one on answer with the refusal.
         refuse_from: usize,
         refuse_with: ThumbRefused,
+        /// Whether the refusal is a 429.
+        rate: bool,
+        /// The session ends after this many `session_is` calls.
+        session_calls: AtomicUsize,
+        session_ends_at: usize,
+        /// Entries a fetch opened (and so would have touched).
+        opened: AtomicUsize,
         calls: AtomicUsize,
         times: Mutex<Vec<Duration>>,
     }
@@ -449,6 +480,10 @@ mod tests {
                 stored: HashSet::new(),
                 refuse_from: usize::MAX,
                 refuse_with: ThumbRefused::Failed,
+                rate: true,
+                session_calls: AtomicUsize::new(0),
+                session_ends_at: usize::MAX,
+                opened: AtomicUsize::new(0),
                 calls: AtomicUsize::new(0),
                 times: Mutex::new(Vec::new()),
             }
@@ -458,10 +493,13 @@ mod tests {
     // FillSource is 'static: the clock is leaked (see `clock`).
     impl FillSource for Fake<'static> {
         fn session_is(&self, _: SessionGeneration) -> bool {
-            true
+            self.session_calls.fetch_add(1, Ordering::SeqCst) < self.session_ends_at
         }
         fn held(&self) -> bool {
             false
+        }
+        fn is_rate_limited(&self, refused: ThumbRefused) -> bool {
+            self.rate && refused == ThumbRefused::Failed
         }
         fn medium_stored(&self, _: SessionGeneration, id: &str) -> bool {
             self.stored.contains(id)
@@ -471,6 +509,7 @@ mod tests {
         }
         fn medium(&self, _: SessionGeneration, id: &str) -> Result<(), ThumbRefused> {
             if self.stored.contains(id) {
+                self.opened.fetch_add(1, Ordering::SeqCst);
                 return Ok(());
             }
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -562,5 +601,44 @@ mod tests {
         assert_eq!(out.kept, 600);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
         assert_eq!(clock.now(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_fill_over_stored_entries_never_calls_the_fetch_that_opens_them() {
+        let clock = clock();
+        let mut fake = Fake::new(clock);
+        fake.stored = (0..100).map(|i| format!("p{i}")).collect();
+        let out = fill_paced(&fake, session(), &photos(100), Duration::ZERO, clock, 1000);
+        assert_eq!(out.kept, 100);
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn three_transport_failures_do_not_end_the_fill_and_no_one_backs_off() {
+        let clock = clock();
+        let fake = Fake {
+            refuse_from: 0,
+            rate: false,
+            ..Fake::new(clock)
+        };
+        let out = fill_paced(&fake, session(), &photos(10), Duration::ZERO, clock, 1000);
+        assert_eq!(out.end, End::Done);
+        assert_eq!(out.refused.get("failed"), Some(&10));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 10);
+        assert_eq!(clock.now(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_back_off_ends_with_the_session() {
+        let clock = clock();
+        // The session is gone a few checks in, during the first 60 s wait.
+        let fake = Fake {
+            refuse_from: 0,
+            session_ends_at: 10,
+            ..Fake::new(clock)
+        };
+        let out = fill_paced(&fake, session(), &photos(10), Duration::ZERO, clock, 1000);
+        assert_eq!(out.end, End::SessionEnded);
+        assert!(clock.now() < RATE_WAIT);
     }
 }
