@@ -69,31 +69,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Why one fetch of the fill failed. Only `RateLimited` (a 429) backs the fill off; every other failure skips that
-/// photo. The engine's `ThumbRefused` has no 429 arm yet, so the engine impl below never yields `RateLimited` until
-/// it does (a transport error or a 500 is `Refused(Failed)` and is skipped).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FillRefused {
-    /// The server answered 429.
-    RateLimited,
-    Refused(ThumbRefused),
-}
-
-impl From<ThumbRefused> for FillRefused {
-    fn from(refused: ThumbRefused) -> Self {
-        FillRefused::Refused(refused)
-    }
-}
-
-impl FillRefused {
-    fn kind(self) -> &'static str {
-        match self {
-            FillRefused::RateLimited => "rate limited",
-            FillRefused::Refused(refused) => refused.kind(),
-        }
-    }
-}
-
 /// What the fill needs of the engine: a seam so the stop conditions can be tested with no network.
 pub trait FillSource: Send + Sync + 'static {
     /// `session` is still the session in memory.
@@ -109,12 +84,18 @@ pub trait FillSource: Send + Sync + 'static {
     fn preview_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
         false
     }
+    /// Whether `refused` is the server's 429: the only refusal that backs the fill off; every other one skips that
+    /// photo. `ThumbRefused` has no 429 arm yet (it is the engine's, `photos_api.rs`), so the engine says no to all of
+    /// them until it has: a 500 or a transport error (`Failed`) is skipped.
+    fn is_rate_limited(&self, _refused: ThumbRefused) -> bool {
+        false
+    }
     /// Make sure the medium thumbnail of `id` is in the store (fetched and kept if it is not).
-    fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), FillRefused>;
+    fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), ThumbRefused>;
     /// The server's preview facts of the account's media, by id.
     fn preview_states(&self, session: SessionGeneration) -> Result<HashMap<String, PreviewState>, PreviewsRefused>;
     /// Make sure the stored preview of `id` is in the store.
-    fn preview(&self, session: SessionGeneration, id: &str, expected: &PreviewState) -> Result<(), FillRefused>;
+    fn preview(&self, session: SessionGeneration, id: &str, expected: &PreviewState) -> Result<(), ThumbRefused>;
     /// The store's size and cap now.
     fn usage(&self, session: SessionGeneration) -> Option<(u64, u64)>;
 }
@@ -135,18 +116,14 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
     fn preview_stored(&self, session: SessionGeneration, id: &str) -> bool {
         self.stored_picture_for(session, id, PictureSlot::Preview).is_some()
     }
-    fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), FillRefused> {
-        self.thumbnail_pixels_for(session, id, ThumbCut::Square)
-            .map(|_| ())
-            .map_err(FillRefused::from)
+    fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), ThumbRefused> {
+        self.thumbnail_pixels_for(session, id, ThumbCut::Square).map(|_| ())
     }
     fn preview_states(&self, session: SessionGeneration) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
         Engine::preview_states_for(self, session)
     }
-    fn preview(&self, session: SessionGeneration, id: &str, expected: &PreviewState) -> Result<(), FillRefused> {
-        self.stored_preview_for(session, id, expected)
-            .map(|_| ())
-            .map_err(FillRefused::from)
+    fn preview(&self, session: SessionGeneration, id: &str, expected: &PreviewState) -> Result<(), ThumbRefused> {
+        self.stored_preview_for(session, id, expected).map(|_| ())
     }
     fn usage(&self, session: SessionGeneration) -> Option<(u64, u64)> {
         self.preview_store_usage_for(session)
@@ -309,7 +286,7 @@ fn step<S: FillSource>(
     budget: &mut Budget<'_>,
     rate_run: &mut usize,
     stored: bool,
-    fetch: impl FnOnce() -> Result<(), FillRefused>,
+    fetch: impl FnOnce() -> Result<(), ThumbRefused>,
     count: fn(&mut Filled),
 ) -> Step {
     if stored {
@@ -324,14 +301,14 @@ fn step<S: FillSource>(
             count(out);
             Step::Next
         }
-        Err(FillRefused::Refused(ThumbRefused::NotSignedIn | ThumbRefused::SessionEnded | ThumbRefused::NotYours)) => {
+        Err(ThumbRefused::NotSignedIn | ThumbRefused::SessionEnded | ThumbRefused::NotYours) => {
             Step::End(End::SessionEnded)
         }
         // Offline: nothing more to fetch now; a later library read starts it again.
-        Err(FillRefused::Refused(ThumbRefused::Offline)) => Step::End(End::Gave),
+        Err(ThumbRefused::Offline) => Step::End(End::Gave),
         Err(refused) => {
             *out.refused.entry(refused.kind()).or_insert(0) += 1;
-            if refused == FillRefused::RateLimited {
+            if source.is_rate_limited(refused) {
                 *rate_run += 1;
                 if *rate_run >= RATE_RUN {
                     return Step::End(End::Gave);
@@ -484,7 +461,9 @@ mod tests {
         stored: HashSet<String>,
         /// Fetches from this one on answer with the refusal.
         refuse_from: usize,
-        refuse_with: FillRefused,
+        refuse_with: ThumbRefused,
+        /// Whether the refusal is a 429.
+        rate: bool,
         /// The session ends after this many `session_is` calls.
         session_calls: AtomicUsize,
         session_ends_at: usize,
@@ -500,7 +479,8 @@ mod tests {
                 clock,
                 stored: HashSet::new(),
                 refuse_from: usize::MAX,
-                refuse_with: FillRefused::RateLimited,
+                refuse_with: ThumbRefused::Failed,
+                rate: true,
                 session_calls: AtomicUsize::new(0),
                 session_ends_at: usize::MAX,
                 opened: AtomicUsize::new(0),
@@ -518,13 +498,16 @@ mod tests {
         fn held(&self) -> bool {
             false
         }
+        fn is_rate_limited(&self, refused: ThumbRefused) -> bool {
+            self.rate && refused == ThumbRefused::Failed
+        }
         fn medium_stored(&self, _: SessionGeneration, id: &str) -> bool {
             self.stored.contains(id)
         }
         fn preview_stored(&self, _: SessionGeneration, _: &str) -> bool {
             false
         }
-        fn medium(&self, _: SessionGeneration, id: &str) -> Result<(), FillRefused> {
+        fn medium(&self, _: SessionGeneration, id: &str) -> Result<(), ThumbRefused> {
             if self.stored.contains(id) {
                 self.opened.fetch_add(1, Ordering::SeqCst);
                 return Ok(());
@@ -540,7 +523,7 @@ mod tests {
         fn preview_states(&self, _: SessionGeneration) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
             Ok(HashMap::new())
         }
-        fn preview(&self, _: SessionGeneration, _: &str, _: &PreviewState) -> Result<(), FillRefused> {
+        fn preview(&self, _: SessionGeneration, _: &str, _: &PreviewState) -> Result<(), ThumbRefused> {
             Ok(())
         }
         fn usage(&self, _: SessionGeneration) -> Option<(u64, u64)> {
@@ -591,7 +574,7 @@ mod tests {
         };
         let out = fill_paced(&fake, session(), &photos(3), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::Done);
-        assert_eq!(out.refused.get("rate limited"), Some(&2));
+        assert_eq!(out.refused.get("failed"), Some(&2));
         assert_eq!(clock.now(), RATE_WAIT * 2);
     }
 
@@ -604,7 +587,7 @@ mod tests {
         };
         let out = fill_paced(&fake, session(), &photos(50), Duration::ZERO, clock, 1000);
         assert_eq!(out.end, End::Gave);
-        assert_eq!(out.refused.get("rate limited"), Some(&3));
+        assert_eq!(out.refused.get("failed"), Some(&3));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     }
 
@@ -635,7 +618,7 @@ mod tests {
         let clock = clock();
         let fake = Fake {
             refuse_from: 0,
-            refuse_with: FillRefused::Refused(ThumbRefused::Failed),
+            rate: false,
             ..Fake::new(clock)
         };
         let out = fill_paced(&fake, session(), &photos(10), Duration::ZERO, clock, 1000);
