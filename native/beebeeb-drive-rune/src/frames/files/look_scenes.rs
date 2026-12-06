@@ -131,7 +131,7 @@ struct PreviewsFailed(BoardDrive);
 
 #[rustfmt::skip]
 impl DriveSettings for PreviewsFailed {
-    fn shows(&self, control: crate::frames::settings::Control) -> bool { self.0.shows(control) }
+    fn shows(&self, control: crate::frames::settings::drive::Control) -> bool { self.0.shows(control) }
     fn wired(&self, pane: crate::frames::settings::Pane) -> bool { self.0.wired(pane) }
     fn storage(&self) -> Storage { self.0.storage() }
     fn set_limit(&mut self, which: Kept, gb: u32) { self.0.set_limit(which, gb) }
