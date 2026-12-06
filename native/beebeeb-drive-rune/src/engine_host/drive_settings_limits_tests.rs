@@ -230,7 +230,7 @@ fn stored_source() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
     let engine = Arc::new(Stored {
         fake: Fake::new(),
         cap: Mutex::new(20 * GIB),
-        held: Mutex::new(8_000_000_000),
+        held: Mutex::new(8 * GIB),
         caps: Mutex::new(Vec::new()),
         clears: AtomicUsize::new(0),
     });
