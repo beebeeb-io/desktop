@@ -222,26 +222,23 @@ pub fn search_box(input_key: &'static str, placeholder: &'static str, input: El,
     search_field_box(input, t)
 }
 
-/// The search field gives way in steps as the toolbar tightens (dm-203): at full width the Ctrl+F keycap shows;
-/// under [`KEYCAP_FITS`] the keycap is gone (never a clipped fragment); under [`INPUT_FITS`] the field is its icon.
+/// The search field gives way as the toolbar tightens (dm-203): at full width the Ctrl+F keycap shows; under
+/// [`KEYCAP_FITS`] the keycap is gone (never a clipped fragment) and the field shrinks to its icon; the input stays in
+/// the tree (focus must not drop), clipped to nothing.
 pub const KEYCAP_FITS: f32 = 150.0;
-pub const INPUT_FITS: f32 = 96.0;
 /// The field's room as laid out last frame; none before the first (the field is drawn whole).
 fn search_room() -> Option<f32> {
     rune::memo::layout_with("search-box", |r| r[2])
 }
 
-/// What the search field shows at `room` points wide: (input, keycap).
-pub fn search_parts(room: Option<f32>) -> (bool, bool) {
-    match room {
-        None => (true, true),
-        Some(w) => (w >= INPUT_FITS, w >= KEYCAP_FITS),
-    }
+/// Whether the keycap shows at `room` points wide.
+pub fn keycap_shows(room: Option<f32>) -> bool {
+    room.is_none_or(|w| w >= KEYCAP_FITS)
 }
 
 fn search_field_box(input: El, t: &Theme) -> El {
     let squeezed = squeezed();
-    let (show_input, show_keycap) = if squeezed { (false, false) } else { search_parts(search_room()) };
+    let show_keycap = !squeezed && keycap_shows(search_room());
     let mut field = row()
         .key("search-box")
         .role("search")
@@ -260,9 +257,7 @@ fn search_field_box(input: El, t: &Theme) -> El {
         .box_shadow(kit::ring_inset(t.separator))
         .center_y()
         .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary));
-    if show_input {
-        field = field.child(input.shrink());
-    }
+    field = field.child(input.shrink());
     if show_keycap {
         field = field.child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t).shrink().min_w(0.0).clip_rounded(6.0));
     }
@@ -668,7 +663,7 @@ mod give_way_tests {
 
     use rune::{Env, Runtime};
 
-    use super::{INPUT_FITS, KEYCAP_FITS, search_parts};
+    use super::{KEYCAP_FITS, keycap_shows};
     use crate::frames::shared::tests::settle;
     use crate::shell::actions::FixtureEngine;
     use crate::shell::host::Shell;
@@ -716,37 +711,30 @@ mod give_way_tests {
     }
 
     #[test]
-    fn parts_go_keycap_first_then_input() {
-        assert_eq!(search_parts(None), (true, true));
-        assert_eq!(search_parts(Some(KEYCAP_FITS)), (true, true));
-        assert_eq!(search_parts(Some(KEYCAP_FITS - 1.0)), (true, false));
-        assert_eq!(search_parts(Some(INPUT_FITS)), (true, false));
-        assert_eq!(search_parts(Some(INPUT_FITS - 1.0)), (false, false));
+    fn the_keycap_goes_below_its_room() {
+        assert!(keycap_shows(None));
+        assert!(keycap_shows(Some(KEYCAP_FITS)));
+        assert!(!keycap_shows(Some(KEYCAP_FITS - 1.0)));
     }
 
     #[test]
     fn the_viewer_bar_gives_way_keycap_then_search_then_title_and_chips_keep_their_words() {
         let wide = viewer_at(1278.0);
-        let (search, keycap, input, title_full, chips_full, ..) = read(&wide);
-        assert!(
-            keycap && input && (search - 210.0).abs() < 1.0,
-            "1278: the field is whole ({search})"
-        );
+        let (search, keycap, _, title_full, chips_full, ..) = read(&wide);
+        assert!(keycap && (search - 210.0).abs() < 1.0, "1278: the field is whole ({search})");
         let mut stage = 0;
+        let mut seen = [false; 4];
         for width in (960..=1278).rev().step_by(6) {
             let rt = viewer_at(width as f32);
-            let (search, keycap, input, title, chips, new_right, bar_right) = read(&rt);
+            let (search, keycap, _, title, chips, new_right, bar_right) = read(&rt);
             assert!(
                 chips[0] >= chips_full[0] - 0.5 && chips[1] >= chips_full[1] - 0.5,
                 "{width}: chips keep their words {chips:?}"
             );
-            assert!(
-                new_right <= bar_right,
-                "{width}: New inside ({new_right} > {bar_right})"
-            );
+            assert!(new_right <= bar_right, "{width}: New inside ({new_right} > {bar_right})");
             let s = if title < title_full - 0.5 {
                 3
-            } else if !input {
+            } else if search <= 34.5 {
                 2
             } else if !keycap {
                 1
@@ -755,15 +743,17 @@ mod give_way_tests {
             };
             assert!(s >= stage, "{width}: the order never goes back ({s} < {stage})");
             stage = s;
-            if s == 3 {
-                assert!(
-                    search <= 34.5 && !input && !keycap,
-                    "{width}: title truncates only once the field is its icon ({search})"
-                );
+            seen[s] = true;
+            if s >= 2 {
+                assert!(!keycap, "{width}: no keycap at the icon");
             }
-            if width == 960 {
-                assert!(!keycap || search >= KEYCAP_FITS, "960: no partial keycap");
+            if s == 3 {
+                assert!(search <= 34.5, "{width}: the title truncates only once the field is its icon ({search})");
+            }
+            if keycap {
+                assert!(search >= KEYCAP_FITS - 0.5, "{width}: a keycap is drawn only with its room ({search})");
             }
         }
+        assert!(seen[1] && seen[2], "the keycap and the collapse both happen on the way down: {seen:?}");
     }
 }
