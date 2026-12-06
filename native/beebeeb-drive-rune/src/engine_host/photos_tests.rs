@@ -53,6 +53,8 @@ struct Fake {
     hold: Hold,
     /// dm-172: the Large thumbnails are answered 404 while this is set.
     no_large: Arc<std::sync::atomic::AtomicBool>,
+    /// dm-186: the Medium thumbnails are answered 404 while this is set.
+    no_medium: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn moves(req: &Request) -> bool {
@@ -118,10 +120,15 @@ fn fake(tag: &str) -> Fake {
     let (mode_in, hold_in) = (trash_mode.clone(), hold.clone());
     let no_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let no_large_in = no_large.clone();
+    let no_medium = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let no_medium_in = no_medium.clone();
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
         let route = req.route();
         if is_thumbnail(req) {
             if req.path.ends_with("/thumbnail/large") && no_large_in.load(Ordering::SeqCst) {
+                return Reply::json(404, json!({ "error": "a server body" }));
+            }
+            if req.path.contains("/thumbnail/medium") && no_medium_in.load(Ordering::SeqCst) {
                 return Reply::json(404, json!({ "error": "a server body" }));
             }
             let found = stored
@@ -163,6 +170,7 @@ fn fake(tag: &str) -> Fake {
         trash_mode,
         hold,
         no_large,
+        no_medium,
     }
 }
 
@@ -1282,4 +1290,56 @@ fn dm_172_a_refused_look_is_asked_again_at_the_next_open_not_never() {
     assert!(source.preview.lock().unwrap().as_ref().unwrap().loading.is_some(), "asked again");
     draw_until(&mut source, harbour, |_, picture| picture.is_some_and(|p| p.size() == (6, 6)));
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
+}
+
+#[test]
+fn dm_186_previews_off_judges_nothing() {
+    let off = PreviewSetting { enabled: false, ..setting(3840) };
+    let state = PreviewState {
+        id: "x".into(),
+        has_preview: false,
+        format: None,
+        px: None,
+        bytes: None,
+        updated_at: None,
+        size: None,
+    };
+    assert_eq!(verdict_of(Some(&state), off, true, true), Verdict::Unknown);
+    assert_eq!(verdict_of(None, off, true, false), Verdict::Unknown, "no notice either");
+}
+
+#[test]
+fn dm_186_previews_off_starts_no_remake_and_offers_no_make() {
+    let off = PreviewSetting { enabled: false, ..setting(3840) };
+    let fake = fake("previews-off");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let upgrades = Arc::new(Upgrades::default());
+    source.upgrades = upgrades.clone();
+    // Even a look that (wrongly) calls the photo lower with a local original starts nothing while the setting is off.
+    let mut says = looked(Verdict::Lower { local: true }, Some((4, "2K JPEG")), 3840);
+    says.setting = Some(off);
+    view_with(&mut source, says, harbour);
+    assert!(upgrades.starts.lock().unwrap().is_empty(), "no remake by itself");
+    // An online-only lower verdict: a press is refused.
+    source.preview.lock().unwrap().as_mut().unwrap().verdict = Verdict::Lower { local: false };
+    assert!(!source.make_preview(harbour));
+    assert!(upgrades.starts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dm_186_no_source_at_all_says_no_preview_once_the_lookups_end() {
+    let fake = fake("no-preview");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview", "nothing is in yet");
+    draw_until(&mut source, harbour, |source, _| {
+        !source.thumbs.busy() && source.preview.lock().unwrap().as_ref().is_some_and(|v| v.loading.is_none())
+    });
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
 }

@@ -260,6 +260,10 @@ fn format_label(format: PictureFormat) -> &'static str {
 /// The verdict for a photo: `state` is what the server lists for it (`None`: not the account's own), `local` whether
 /// its original is on this PC.
 fn verdict_of(state: Option<&PreviewState>, setting: PreviewSetting, local: bool, own: bool) -> Verdict {
+    // Previews off: nothing is judged, so nothing is offered or started.
+    if !setting.enabled {
+        return Verdict::Unknown;
+    }
     match state.map(|state| state.grade(setting)) {
         // Not in the server's list: another person's file says so; an own file the list lacks (new, unread) says nothing.
         None if own => Verdict::Unknown,
@@ -668,7 +672,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
             _ if looking || on_its_way => "Loading preview".to_string(),
             Some(Shown::Medium) => "Thumbnail".to_string(),
             Some(Shown::Large) => String::new(),
-            None => "Loading preview".to_string(),
+            // Nothing is being looked up and nothing is on its way: there is no picture to wait for.
+            None => "No preview".to_string(),
         };
         if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
             view.log_open();
@@ -894,7 +899,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
                     view.setting = setting;
                 }
                 if let (Verdict::Lower { local: true }, false, false, Some(setting)) =
-                    (verdict, view.tried, view.making, view.setting)
+                    (verdict, view.tried, view.making, view.setting.filter(|setting| setting.enabled))
                 {
                     view.tried = true;
                     view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::LocalCopy);
@@ -1601,7 +1606,9 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         else {
             return false;
         };
-        let (Verdict::Lower { local: false }, false, Some(setting)) = (view.verdict, view.making, view.setting) else {
+        let (Verdict::Lower { local: false }, false, Some(setting)) =
+            (view.verdict, view.making, view.setting.filter(|setting| setting.enabled))
+        else {
             return false;
         };
         view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::Download);
