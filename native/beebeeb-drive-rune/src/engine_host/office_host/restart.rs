@@ -273,7 +273,11 @@ impl<S: Starter> Worker<S> {
             reason = if after_open { "died after open" } else { "died before handshake" },
             crashes = self.rs.crashes.len() + usize::from(after_open),
             open_fails,
-            phase = ?self.phase,
+            phase = match self.phase {
+                Phase::Opening => "opening",
+                Phase::Pages { .. } | Phase::Sheets => "open",
+                _ => "other",
+            },
             read_only,
             "office restart"
         );
