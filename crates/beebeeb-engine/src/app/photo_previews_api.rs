@@ -112,9 +112,10 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
 }
 
 /// Drops the kept media answer, so a test that changes the server's list sees it at once (the keep is 60 s).
+/// Waits for a read in flight (parallel tests share the slot) instead of failing: call it from a plain thread.
 #[cfg(test)]
 pub(super) fn forget_media_read() {
-    MEDIA_READ.try_lock().expect("no media read in flight").take();
+    MEDIA_READ.blocking_lock().take();
 }
 
 impl<C: CredentialStores> Engine<C> {
