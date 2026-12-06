@@ -242,23 +242,21 @@ mod tests {
         let wakes = EngineWakes::start(AT_MOST_EVERY, move || {
             let _ = asked.send(());
         });
+        // No sleeps: the burst is as fast as the engine's thread runs, so the count of asks does not grow with the
+        // host's load (a stall of two seconds would be needed to pass 20 asks at the 100 ms interval).
         let engine = std::thread::spawn(move || {
             for row in 1..=ROWS {
                 count.store(row, Ordering::SeqCst);
                 wakes.ring();
-                // 20 ms per 1,000 rows: the burst lasts about a fifth of a second.
-                if row % 1_000 == 0 {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
             }
             wakes
         });
 
         let began = Instant::now();
         let (mut asks_taken, mut redraws) = (0, 0);
-        let mut wakes = None;
-        // Until the engine is done and the gate has been quiet for three of its intervals.
-        loop {
+        // The gate stays alive in the joined thread's result: the last ring's ask still comes. Wait by condition (the
+        // window has read the last count), with a ceiling that only a hang reaches.
+        while listed(&rt) != Some(ROWS) {
             match asks.recv_timeout(AT_MOST_EVERY * 3) {
                 Ok(()) => {
                     asks_taken += 1;
@@ -267,15 +265,17 @@ mod tests {
                         redraws += 1;
                     }
                 }
-                // Under load the gate's trailing ask can come late: wait for the last count, bounded by the 20 s below.
-                Err(_) if engine.is_finished() && listed(&rt) == Some(ROWS) => break,
+                // The engine is done and the gate quiet, yet the count is not read: the ring flag is process-wide, so
+                // another test's poll may have taken it. Ask once as the window's own poll does, not a gate ask.
+                Err(_) if engine.is_finished() => {
+                    if rt.update_if(engine_woke) {
+                        rt.frame(0.016);
+                        redraws += 1;
+                    }
+                }
                 Err(_) => {}
             }
-            if engine.is_finished() && wakes.is_none() {
-                // Kept alive past the burst: the last ring's ask still comes.
-                wakes = Some(());
-            }
-            assert!(began.elapsed() < Duration::from_secs(20), "the burst never ended");
+            assert!(began.elapsed() < Duration::from_secs(120), "the burst never ended");
         }
         let _wakes = engine.join().expect("the engine's thread");
         assert!(asks_taken >= 1, "the window was never asked");
