@@ -85,13 +85,6 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
                 ),
         );
     }
-    let open = viewing.id;
-    let show_label = crate::frames::show_in_folder::label();
-    middle = middle.child(
-        tool("ph-show-in-folder", show_label, &crate::theme::icons_settings::FOLDER, t)
-            .help(show_label)
-            .on_press(move |s: &mut State| s.photos.ask(Intent::ShowInFolder(open))),
-    );
     middle = middle.child(
         tool("ph-more", "More", &icons::MORE, t)
             .expanded(ui.menu.is_some_and(|m| m.which == Menu::More))
@@ -270,6 +263,12 @@ fn live_stage(photo: El, handle: &crate::media::player::PlayerHandle, own: Optio
     )
 }
 
+/// The stage's margin around the picture (DW-0605: it is centred, the strip below).
+const STAGE_PAD_X: f32 = 40.0;
+const STAGE_PAD_Y: f32 = 24.0;
+/// The older-preview notice's band above the strip: the 34 pt pill and 4 pt either side.
+const NOTICE_BAND: f32 = 42.0;
+
 pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
     let white = Color::WHITE;
     let Some(viewer) = &ui.viewer else {
@@ -365,15 +364,25 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
         // player the stored picture of a video shows, and the status line says why.
         photo = photo.child(player(ui, shown, seconds, t));
     }
+    // The older-preview notice (DW-0608's pill) has a band of its own above the strip, so the picture ends above it.
+    let older = if ui.toast.is_none() && viewing.kind == Kind::Photo {
+        ui.source.older_preview(viewer.id)
+    } else {
+        None
+    };
     stage = stage.child(
         el().key("ph-photo-area")
             .grow(1.0)
             .min_h(0.0)
             .w_full()
-            .px(40.0)
+            .px(STAGE_PAD_X)
+            .py(STAGE_PAD_Y)
             .center()
             .child(photo),
     );
+    if older.is_some() {
+        stage = stage.child(el().key("ph-older-band").w_full().h(NOTICE_BAND));
+    }
 
     let mut strip = row()
         .key("ph-strip")
@@ -438,9 +447,7 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
 
     if let Some(toast) = &ui.toast {
         stage = stage.child(overlay::toast_layer(toast, 118.0, false, t));
-    } else if viewing.kind == Kind::Photo
-        && let Some(older) = ui.source.older_preview(viewer.id)
-    {
+    } else if let Some(older) = older {
         stage = stage.child(older_notice(viewer.id, &older, t));
     }
     stage
@@ -457,7 +464,7 @@ pub fn older_notice(id: super::source::PhotoId, older: &OlderPreview, t: &Theme)
     });
     row()
         .key("ph-older-layer")
-        .pin(Some(0.0), None, Some(0.0), Some(118.0))
+        .pin(Some(0.0), None, Some(0.0), Some(118.0 + 4.0))
         .center()
-        .child(crate::ui::toast::toast_with("ph-older", older.words(), crate::ui::toast::Lead::None, action, t))
+        .child(crate::ui::toast::toast_with("ph-older", older.words(), crate::ui::toast::Lead::Lock, action, t))
 }

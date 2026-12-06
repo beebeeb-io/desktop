@@ -70,6 +70,7 @@ fn entries(ui: &Ui, which: Menu) -> Vec<Entry> {
             Entry::item("move", "Move\u{2026}"),
             Entry::keyed("rename", "Rename", "F2"),
             Entry::item("duplicate", "Duplicate"),
+            Entry::item("show", crate::frames::show_in_folder::label()),
         ],
     }
 }
