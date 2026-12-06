@@ -252,7 +252,7 @@ pub fn title_block(title: &str, info: Option<&str>, t: &Theme) -> El {
         .px(4.0)
         // Shrinks (truncating) when the toolbar is tight, but keeps a readable stub: the search field gives way first.
         .shrink()
-        .min_w(88.0)
+        .min_w(56.0)
         .child(kit::label("folder-title", title.to_string(), type_::TITLE, t.text).truncate());
     if let Some(info) = info {
         block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary).truncate());
