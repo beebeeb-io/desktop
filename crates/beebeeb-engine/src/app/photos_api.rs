@@ -333,6 +333,39 @@ mod rate_limit_tests {
         );
     }
 
+    /// The real `download_thumbnail` against a local mock: the header reaches the fill (seconds and HTTP date).
+    #[tokio::test]
+    async fn a_downloaded_thumbnail_429_reaches_the_fill_with_its_retry_after() {
+        use std::io::{Read, Write};
+        async fn refused_with(header: String) -> ThumbRefused {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    let reply = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            let client = crate::api_client::ApiClient::new(base, "tok".into(), [0u8; 32]);
+            failure(client.download_thumbnail("f", "small").await.unwrap_err())
+        }
+        assert_eq!(
+            refused_with("Retry-After: 7\r\n".into()).await,
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(7)
+            }
+        );
+        let date = (chrono::Utc::now() + chrono::Duration::seconds(40)).format("%a, %d %b %Y %H:%M:%S GMT");
+        let ThumbRefused::RateLimited { retry_after } = refused_with(format!("Retry-After: {date}\r\n")).await else {
+            panic!("not rate limited")
+        };
+        assert!((38..=40).contains(&retry_after.as_secs()), "{retry_after:?}");
+    }
+
     #[test]
     fn a_500_is_failed_not_rate_limited() {
         assert_eq!(failure(status(500, Some(5))), ThumbRefused::Failed);

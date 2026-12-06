@@ -213,3 +213,65 @@ async fn retry_after_reaches_the_snapshot_back_off() {
         None
     );
 }
+
+/// One-shot server answering with `status` and `headers`; returns its base URL.
+fn one_shot(status: &'static str, headers: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {status}\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n").as_bytes(),
+            );
+        }
+    });
+    base
+}
+
+async fn thumbnail_429_retry_after(header: String) -> Option<u64> {
+    let base = one_shot("429 Too Many Requests", header);
+    let client = ApiClient::new(base, "tok".into(), [0u8; 32]);
+    let error = client.download_thumbnail("f", "small").await.unwrap_err();
+    match error.downcast_ref::<DesktopApiError>() {
+        Some(DesktopApiError::HttpStatus {
+            status,
+            retry_after_secs,
+            ..
+        }) => {
+            assert_eq!(status.as_u16(), 429);
+            *retry_after_secs
+        }
+        other => panic!("not an HttpStatus: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_thumbnail_429_keeps_its_retry_after_seconds() {
+    assert_eq!(thumbnail_429_retry_after("Retry-After: 7\r\n".into()).await, Some(7));
+}
+
+#[tokio::test]
+async fn a_thumbnail_429_keeps_its_retry_after_http_date() {
+    let date = (chrono::Utc::now() + chrono::Duration::seconds(30)).format("%a, %d %b %Y %H:%M:%S GMT");
+    let secs = thumbnail_429_retry_after(format!("Retry-After: {date}\r\n"))
+        .await
+        .unwrap();
+    assert!((28..=30).contains(&secs), "{secs}");
+}
+
+#[tokio::test]
+async fn a_thumbnail_404_has_no_retry_after() {
+    let base = one_shot("404 Not Found", String::new());
+    let client = ApiClient::new(base, "tok".into(), [0u8; 32]);
+    let error = client.download_thumbnail("f", "small").await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<DesktopApiError>(),
+        Some(DesktopApiError::HttpStatus {
+            retry_after_secs: None,
+            ..
+        })
+    ));
+}

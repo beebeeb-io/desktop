@@ -53,8 +53,7 @@ fn fetch_failure(error: &anyhow::Error) -> ThumbRefused {
     if matches!(error_http_status(error), Some(403 | 404)) {
         return ThumbRefused::NoThumbnail;
     }
-    // A 429 backs off as the fill does: its Retry-After, a minute when it named none (or the plain-reqwest error
-    // of `download_thumbnail` dropped the header).
+    // A 429 backs off as the fill does: its Retry-After, a minute when it named none.
     if let Some(retry_after) = rate_limit_of(error) {
         return ThumbRefused::RateLimited { retry_after };
     }
