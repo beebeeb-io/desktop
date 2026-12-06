@@ -282,16 +282,20 @@ thread_local! {
 
 /// The viewer's rendition chips drop their "Preview · " / "Original · " prefix (the value alone; the full words stay
 /// as the chip's label) once the keycap is gone and the row is still tight: the second thing to give way, before the
-/// search field shrinks to its icon. It is kept until the spacer has the room the prefixes took (about 110 pt), so
-/// the chips do not flip with each frame. Read from last frame's layout.
+/// search field shrinks to its icon. The toolbar's gaps go from 8 to 4 with them (the 960 window has no room else). It
+/// is kept until the spacer has the room that took back (prefixes about 110 pt, gaps 40), so the chips do not flip with
+/// each frame. Read from last frame's layout.
+const COMPACT_BACK: f32 = 160.0;
+
 pub fn chips_compact() -> bool {
     let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
-    let (Some(search), Some(spacer)) = (rect("search-box"), rect("toolbar-spacer")) else {
+    // Only the viewer has the chips.
+    let (Some(search), Some(spacer), Some(_)) = (rect("search-box"), rect("toolbar-spacer"), rect("ph-seg")) else {
         COMPACT.with(|c| c.set(false));
         return false;
     };
     let was = COMPACT.with(|c| c.get());
-    let now = if was { spacer[2] < 110.0 } else { !keycap_shows(Some(search[2])) };
+    let now = if was { spacer[2] < COMPACT_BACK } else { !keycap_shows(Some(search[2])) };
     COMPACT.with(|c| c.set(now));
     now
 }
@@ -546,7 +550,7 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
         .pl(10.0)
         .pr(bar.trailing_inset.max(12.0))
         .center_y()
-        .gap(8.0)
+        .gap(if chips_compact() { 4.0 } else { 8.0 })
         .child(nav)
         .child(bar.title)
         .child(el().key("toolbar-spacer").grow(1.0))
@@ -781,14 +785,6 @@ mod give_way_tests {
                     assert!(search >= KEYCAP_FITS - 0.5, "{scene} {width}: a keycap is drawn only with its room ({search})");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn zz_dump() {
-        let rt = viewer_scene_at("DM-193-VIEWER-MAKE-2K", 960.0);
-        for e in rt.elements().iter().filter(|e| !e.exiting && e.rect[1] < 46.0) {
-            eprintln!("DUMP {:?} {:?} {:?}", e.key, e.label, e.rect);
         }
     }
 
