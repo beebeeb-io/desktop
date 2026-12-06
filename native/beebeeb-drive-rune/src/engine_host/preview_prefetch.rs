@@ -220,6 +220,8 @@ struct Budget<'a> {
     clock: &'a dyn Clock,
     per_minute: usize,
     at: VecDeque<Duration>,
+    /// Refusals by 429 in a row (any other outcome resets it).
+    rate_run: usize,
 }
 
 impl Budget<'_> {
@@ -284,20 +286,19 @@ fn step<S: FillSource>(
     session: SessionGeneration,
     out: &mut Filled,
     budget: &mut Budget<'_>,
-    rate_run: &mut usize,
     stored: bool,
     fetch: impl FnOnce() -> Result<(), ThumbRefused>,
     count: fn(&mut Filled),
 ) -> Step {
     if stored {
-        *rate_run = 0;
+        budget.rate_run = 0;
         out.kept += 1;
         return Step::Next;
     }
     budget.spend();
     match fetch() {
         Ok(()) => {
-            *rate_run = 0;
+            budget.rate_run = 0;
             count(out);
             Step::Next
         }
@@ -309,8 +310,8 @@ fn step<S: FillSource>(
         Err(refused) => {
             *out.refused.entry(refused.kind()).or_insert(0) += 1;
             if source.is_rate_limited(refused) {
-                *rate_run += 1;
-                if *rate_run >= RATE_RUN {
+                budget.rate_run += 1;
+                if budget.rate_run >= RATE_RUN {
                     return Step::End(End::Gave);
                 }
                 if !back_off(source, session, budget.clock) {
@@ -318,7 +319,7 @@ fn step<S: FillSource>(
                 }
             } else {
                 // One picture that is not there or not readable does not stop the rest.
-                *rate_run = 0;
+                budget.rate_run = 0;
             }
             Step::Next
         }
@@ -361,8 +362,8 @@ pub fn fill_paced<S: FillSource>(
         clock,
         per_minute,
         at: VecDeque::new(),
+        rate_run: 0,
     };
-    let mut rate_run = 0;
     let at_cap = |source: &S| source.usage(session).is_some_and(|(bytes, cap)| bytes >= cap);
     // Phase 1: the medium thumbnail of every photo and video.
     for (n, photo) in photos.iter().enumerate() {
@@ -383,7 +384,6 @@ pub fn fill_paced<S: FillSource>(
             session,
             &mut out,
             &mut budget,
-            &mut rate_run,
             stored,
             || source.medium(session, &photo.id),
             |out| out.thumbnails += 1,
@@ -426,7 +426,6 @@ pub fn fill_paced<S: FillSource>(
             session,
             &mut out,
             &mut budget,
-            &mut rate_run,
             stored,
             || source.preview(session, &photo.id, state),
             |out| out.previews += 1,
