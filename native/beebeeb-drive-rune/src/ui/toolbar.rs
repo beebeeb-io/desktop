@@ -244,10 +244,9 @@ fn search_field_box(input: El, t: &Theme) -> El {
     let mut field = row()
         .key("search-box")
         .role("search")
-        // 210 wide when there is room; it flexes down to its icon (34) before anything else gives way: its
-        // flex basis is far larger than the title's, so it takes the squeeze first and the title only once it is at 34.
-        .w(4000.0)
-        .max_w(210.0)
+        // 210 wide when there is room; it flexes down to its icon (34) before anything else gives way (the
+        // title holds its words until the field is at 34: see `title_block`).
+        .w(210.0)
         .shrink()
         .min_w(34.0)
         .clip_rounded(8.0)
@@ -269,15 +268,28 @@ fn search_field_box(input: El, t: &Theme) -> El {
     field
 }
 
+/// The title's floor width: its whole words while the search field still has room to give, else a 40 stub.
+fn title_floor(title: &str, info: Option<&str>) -> f32 {
+    if !search_room().is_some_and(|w| w > ICON_ONLY + 0.5) {
+        return 40.0;
+    }
+    let sub = info.map_or(0.0, |i| rune::text::advance(i, type_::TITLE_SUB));
+    rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0
+}
+
+/// The search field's width as just its icon.
+const ICON_ONLY: f32 = 34.0;
+
 /// The title block (`.mk-title`, key `folder-info`): the title, and under it the info line
 /// (item count, "No plan yet") where there is one.
 pub fn title_block(title: &str, info: Option<&str>, t: &Theme) -> El {
     let mut block = col()
         .key("folder-info")
         .px(4.0)
-        // Shrinks (truncating) when the toolbar is tight, but keeps a readable stub: the search field gives way first.
+        // Shrinks (truncating) when the toolbar is tight, but only once the search field is down to its icon: until
+        // then it holds its whole words (dm-203). A stub of 40 is kept at the end.
         .shrink()
-        .min_w(40.0)
+        .min_w(title_floor(title, info))
         .child(kit::label("folder-title", title.to_string(), type_::TITLE, t.text).truncate());
     if let Some(info) = info {
         block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary).truncate());
