@@ -286,3 +286,32 @@ fn the_pane_answers_without_averages_when_the_media_read_is_429_and_fails_withou
     setting_ok.store(false, Ordering::SeqCst);
     assert_eq!(engine.photo_previews_for(session).unwrap_err(), PreviewsRefused::Failed);
 }
+
+fn http_status(code: u16, retry_after_secs: Option<u64>) -> anyhow::Error {
+    anyhow::Error::from(crate::api_client::DesktopApiError::HttpStatus {
+        status: reqwest::StatusCode::from_u16(code).unwrap(),
+        snippet: String::new(),
+        retry_after_secs,
+    })
+}
+
+#[test]
+fn a_429_with_retry_after_7_on_the_grade_fetch_is_rate_limited_for_7_seconds() {
+    assert_eq!(
+        fetch_failure(&http_status(429, Some(7))),
+        ThumbRefused::RateLimited {
+            retry_after: Duration::from_secs(7)
+        }
+    );
+    assert_eq!(
+        fetch_failure(&http_status(429, None)),
+        ThumbRefused::RateLimited {
+            retry_after: Duration::from_secs(60)
+        }
+    );
+}
+
+#[test]
+fn a_500_on_the_grade_fetch_still_fails() {
+    assert_eq!(fetch_failure(&http_status(500, None)), ThumbRefused::Failed);
+}

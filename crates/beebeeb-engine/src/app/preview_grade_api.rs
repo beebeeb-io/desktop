@@ -12,12 +12,13 @@
 //! (the store seals what it keeps).
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use beebeeb_core::item_id::{ItemClass, item_class};
 use zeroize::Zeroizing;
 
 use super::photo_previews_api::PreviewsRefused;
-use super::photos_api::ThumbRefused;
+use super::photos_api::{ThumbRefused, rate_limit_of};
 use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
@@ -52,6 +53,16 @@ fn fetch_failure(error: &anyhow::Error) -> ThumbRefused {
     if matches!(error_http_status(error), Some(403 | 404)) {
         return ThumbRefused::NoThumbnail;
     }
+    // A 429 backs off as the fill does: its Retry-After, a minute when it named none (or the plain-reqwest error
+    // of `download_thumbnail` dropped the header).
+    if let Some(retry_after) = rate_limit_of(error) {
+        return ThumbRefused::RateLimited { retry_after };
+    }
+    if error_http_status(error) == Some(429) {
+        return ThumbRefused::RateLimited {
+            retry_after: Duration::from_secs(60),
+        };
+    }
     match kind_of(error) {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
@@ -68,10 +79,9 @@ impl<C: CredentialStores> Engine<C> {
         session: SessionGeneration,
     ) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
         let states = self
-            .account_call_for(
-                session,
-                |api| async move { self.shared_media_read(session, &api, false).await },
-            )
+            .account_call_for(session, |api| async move {
+                self.shared_media_read(session, &api, false).await
+            })
             .map_err(|error| match error {
                 AccountCallError::NotSignedIn => PreviewsRefused::NotSignedIn,
                 AccountCallError::SessionEnded => PreviewsRefused::SessionEnded,
