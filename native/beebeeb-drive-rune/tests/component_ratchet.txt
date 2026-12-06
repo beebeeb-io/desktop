@@ -19,6 +19,6 @@ family_toolbars_key_outside_ui 0
 local_textstyle_new_outside_theme 167
 radius_number_literals 163
 sidebar_assemblies 5
-spacing_literals_in_frames 43
+spacing_literals_in_frames 42
 status_bars_key_outside_ui 0
 toasts 5

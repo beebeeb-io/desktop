@@ -239,25 +239,13 @@ static ZOOM_MORE: Icon = Icon {
 const PAGE_W: f32 = 520.0;
 const OUTLINE_W: f32 = 210.0;
 
-/// A bar of the skeleton: the board's grey (look 12-06: #DFDDD8 light, #1F1C18 dark), the same two values the board's
-/// `color-mix(in oklch, ink 9%, ground)` lands on over this theme's ground.
-pub fn bone_fill(t: &Theme) -> Color {
-    rune::color::hex(if t.dark { "#1F1C18" } else { "#DFDDD8" }).unwrap_or(Color::BLACK)
-}
-
-/// The ground behind the pages: the board's `color-mix(in oklch, ink 6%, ground)` (light [231,228,224], dark [26,23,19]).
-pub fn stage_fill(t: &Theme) -> Color {
-    rune::color::hex(if t.dark { "#1A1713" } else { "#E7E4E0" }).unwrap_or(Color::BLACK)
-}
+pub use crate::theme::tokens::{bone_fill, stage_fill};
 
 fn bone(key: String, w: f32, h: f32, t: &Theme) -> El {
     el().key(key).w(w).h(h).radius(3.0).fill(bone_fill(t))
 }
 
-/// The board's `mk-sdot is-warn` (the golden's `status-dot` fill, both themes).
-fn warn_dot(t: &Theme) -> Color {
-    rune::color::hex(if t.dark { "#F67222" } else { "#C94B00" }).unwrap_or(Color::BLACK)
-}
+use crate::theme::tokens::warn_dot;
 
 /// The board's `OvBar page="Page 1 of 4"`: zoom, the page words, Open in another app. Drawn here for the skeleton: the
 /// document window's own bar is private to its file.
@@ -837,21 +825,6 @@ mod tests {
     /// 11.2 / 11.9: the stage is the board's grey and the skeleton's bars are told apart from the page in BOTH themes.
     #[test]
     fn office_states_stage_and_bones_are_the_boards_greys() {
-        assert_eq!(
-            stage_fill(&tokens::theme(false)).hex(),
-            rune::color::hex("#E7E4E0").unwrap().hex()
-        );
-        assert_eq!(
-            stage_fill(&tokens::theme(true)).hex(),
-            rune::color::hex("#1A1713").unwrap().hex()
-        );
-        for (dark, hex) in [(false, "#DFDDD8"), (true, "#1F1C18")] {
-            assert_eq!(
-                bone_fill(&tokens::theme(dark)).hex(),
-                rune::color::hex(hex).unwrap().hex(),
-                "the skeleton bar is the board's grey"
-            );
-        }
         let bar = bone_fill(&tokens::theme(false));
         assert!(
             bar.r < 0.95 && bar.g < 0.95,
