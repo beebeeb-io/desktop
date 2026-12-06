@@ -17,7 +17,7 @@ use crate::ui::kit;
 /// preview's size and format ("4K HEIC", empty when it is the large thumbnail alone).
 fn chip_of(said: &str) -> String {
     match said {
-        "Loading preview" | "Thumbnail" => said.to_string(),
+        "Loading preview" | "Thumbnail" | "No preview" => said.to_string(),
         format => chip_words(format),
     }
 }

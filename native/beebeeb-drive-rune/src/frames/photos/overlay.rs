@@ -79,9 +79,10 @@ pub fn menu(ui: &Ui, open: OpenMenu, t: &Theme) -> El {
     // Where the board puts each: from the window's right edge, under the toolbar's buttons.
     let (name, top, right) = match open.which {
         Menu::Across => ("Photos across", CAPTION + 80.0, 58.0),
-        Menu::More => ("More", CAPTION + 44.0, 398.0),
+        Menu::More => ("More", CAPTION + 44.0, 0.0),
     };
-    ui_menu::menu(
+    let more = open.which == Menu::More;
+    let menu = ui_menu::menu(
         "ph-menu",
         name,
         180.0,
@@ -99,8 +100,13 @@ pub fn menu(ui: &Ui, open: OpenMenu, t: &Theme) -> El {
             }
         },
         |s: &mut State, _| s.photos.menu = None,
-    )
-    .pin(None, Some(top), Some(right), None)
+    );
+    // The "…" button moves with the chip's width and the window's: the menu opens under it, right edges together.
+    if more {
+        menu.anchored("ph-more", rune::Side::Bottom, rune::Align::End, 4.0)
+    } else {
+        menu.pin(None, Some(top), Some(right), None)
+    }
 }
 
 // ---------------------------------------------------------------------------
