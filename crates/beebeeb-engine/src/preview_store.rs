@@ -305,9 +305,13 @@ impl<'a> PreviewStore<'a> {
             return Err(StoreRefused::Refused);
         }
         let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
-        if self
-            .open(file_id, picture.slot)
-            .is_some_and(|held| held.version > picture.version)
+        // The Preview slot has one version basis for no one: the viewer keeps it at `updated_at`, a remake at the
+        // contract's `current_version`. Its entry is judged by size and format against the server's list, so a new
+        // preview always replaces the old one. The other slots keep newest-version-wins.
+        if picture.slot != PictureSlot::Preview
+            && self
+                .open(file_id, picture.slot)
+                .is_some_and(|held| held.version > picture.version)
         {
             return Err(StoreRefused::Stale);
         }

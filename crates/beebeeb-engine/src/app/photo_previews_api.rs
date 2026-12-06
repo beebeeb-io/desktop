@@ -143,6 +143,16 @@ impl<C: CredentialStores> Engine<C> {
         media_slot(&key).blocking_lock().take();
     }
 
+    /// Drops this engine's kept media answer for `session` (a remake changed the server's facts for one file).
+    /// Waits for a read in flight. WORKER call.
+    fn drop_media_read(&self, session: SessionGeneration) {
+        let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
+        let slot = media_slot(&key);
+        self.runtime.block_on(async move {
+            slot.lock().await.take();
+        });
+    }
+
     /// The media list for `session`: the answer of the last 60 s for this session and account, else one read that
     /// every other asker waits for. `fresh` (a run that makes previews must see the server as it is now) skips the
     /// kept answer, still waits for a read in flight, and keeps what it read.
@@ -1134,8 +1144,15 @@ impl<C: CredentialStores> Engine<C> {
             server_bytes: Some(sealed.len() as u64),
             bytes,
         };
-        self.keep_picture_for(session, file_id, picture(jpeg.clone()))
-            .map_err(|_| PreviewsRefused::Failed)?;
+        // The upload landed: the server's facts for this file changed, so the kept 60 s media answer is dropped
+        // (the next look must not see the old size and format).
+        self.drop_media_read(session);
+        // A store refusal (disk) after a successful upload is no failure of the remake: the next look fetches it.
+        if let Err(crate::preview_store::StoreRefused::NotSignedIn) =
+            self.keep_picture_for(session, file_id, picture(jpeg.clone()))
+        {
+            return Err(PreviewsRefused::NotSignedIn);
+        }
         Ok(picture(jpeg))
     }
 
