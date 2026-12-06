@@ -476,7 +476,7 @@ impl Ui {
     fn menu_rows(which: Menu) -> std::ops::Range<usize> {
         match which {
             Menu::Across => 1..ACROSS.len() + 1,
-            Menu::More => 0..4,
+            Menu::More => 0..5,
         }
     }
 
@@ -497,6 +497,7 @@ impl Ui {
                     1 => self.ask(Intent::Move(vec![id])),
                     2 => self.ask(Intent::Rename(id)),
                     3 => self.ask(Intent::Duplicate(id)),
+                    4 => self.ask(Intent::ShowInFolder(id)),
                     _ => {}
                 }
             }
