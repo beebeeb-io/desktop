@@ -261,7 +261,13 @@ impl<S: Starter> Worker<S> {
         // replacement) retries with a backoff, up to `MAX_OPEN_RETRIES` in a row.
         let after_open = !self.rs.restarting && !before_open;
         if !after_open && self.rs.open_fails >= MAX_OPEN_RETRIES {
-            tracing::warn!(after_open, open_fails = self.rs.open_fails, "office restart refused: no handshake");
+            crate::office_log::helper_stopped(
+                &format!("restart refused: no handshake, {} in a row", self.rs.open_fails),
+                "edit",
+                None,
+                file!(),
+                line!(),
+            );
             return false;
         }
         let now = Instant::now();
@@ -269,17 +275,19 @@ impl<S: Starter> Worker<S> {
         self.rs.crashes.retain(|at| now.duration_since(*at) < window);
         let read_only = after_open && !self.rs.crashes.is_empty();
         let open_fails = self.rs.open_fails + u32::from(!after_open);
-        tracing::warn!(
-            reason = if after_open { "died after open" } else { "died before handshake" },
-            crashes = self.rs.crashes.len() + usize::from(after_open),
-            open_fails,
-            phase = match self.phase {
-                Phase::Opening => "opening",
-                Phase::Pages { .. } | Phase::Sheets => "open",
-                _ => "other",
-            },
-            read_only,
-            "office restart"
+        let phase = match self.phase {
+            Phase::Opening => "opening",
+            Phase::Pages { .. } | Phase::Sheets => "open",
+            _ => "other",
+        };
+        let reason = if after_open { "after open" } else { "before handshake" };
+        let crashes = self.rs.crashes.len() + usize::from(after_open);
+        crate::office_log::helper_stopped(
+            &format!("restart: died {reason}, crashes {crashes}, no handshake {open_fails}, phase {phase}, read_only {read_only}"),
+            "edit",
+            None,
+            file!(),
+            line!(),
         );
         let bytes = held.restart_bytes();
         if read_only && bytes.is_none() {
