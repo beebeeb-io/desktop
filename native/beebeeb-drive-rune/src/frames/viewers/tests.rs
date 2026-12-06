@@ -1289,10 +1289,23 @@ fn the_text_edit_bar_has_no_files_view_buttons() {
     );
 }
 
+/// dm-197: the document viewer's bar is the board's (DW-1563): Forward, the dimmed list/grid switch and Sort, the
+/// panel, the folder button, New and Search.
 #[test]
-fn the_office_edit_bar_has_no_files_view_buttons() {
+fn the_office_bar_has_the_boards_controls() {
     let rt = runtime("DW-1507e");
-    assert_file_bar(&rt, "office edit", &["back", "panel-toggle-btn", "show-in-folder"]);
+    for key in [
+        "back",
+        "forward",
+        "view-toggle",
+        "sort-btn",
+        "panel-toggle-btn",
+        "open-explorer",
+        "new-btn",
+        "search-input",
+    ] {
+        assert!(has(&rt, key), "office bar lacks {key}");
+    }
 }
 
 /// w36: a quit with unsaved changes asks first (the one shared question); Cancel keeps the edit, Save saves, and the
@@ -1404,17 +1417,30 @@ fn focus_after_the_unsaved_question_goes_to_the_editor_or_else_the_toolbar() {
 #[test]
 fn the_more_button_opens_the_action_menu_for_every_viewer_kind() {
     let words = |rt: &Runtime<State>, i: usize| info(rt, &format!("more-menu-item-{i}")).label.unwrap_or_default();
-    for frame in ["DW-1513", "DW-1512", "DW-1501", "DW-1503", "DW-1505", "DW-1514", "DW-1515"] {
+    for frame in [
+        "DW-1513", "DW-1512", "DW-1501", "DW-1503", "DW-1505", "DW-1514", "DW-1515",
+    ] {
         let mut rt = runtime(frame);
         assert!(!has(&rt, "more-menu"), "{frame}: closed at first");
         click(&mut rt, "more-btn");
         assert!(has(&rt, "more-menu"), "{frame}: the \u{22EF} opens a menu");
-        for (i, want) in ["Open with\u{2026}", "Show in Finder", "Share\u{2026}", "Version history\u{2026}"].iter().enumerate() {
+        for (i, want) in [
+            "Open with\u{2026}",
+            "Show in Finder",
+            "Share\u{2026}",
+            "Version history\u{2026}",
+        ]
+        .iter()
+        .enumerate()
+        {
             if cfg!(target_os = "macos") {
                 assert_eq!(words(&rt, i), *want, "{frame}: line {i}");
             }
         }
-        assert!(has(&rt, "more-menu-item-5-label") || has(&rt, "more-menu-item-6-label"), "{frame}: Rename and Trash");
+        assert!(
+            has(&rt, "more-menu-item-5-label") || has(&rt, "more-menu-item-6-label"),
+            "{frame}: Rename and Trash"
+        );
         click(&mut rt, "more-btn");
         assert!(!has(&rt, "more-menu"), "{frame}: pressing it again closes it");
     }
@@ -1427,7 +1453,11 @@ fn the_viewer_more_menu_is_keyboard_reachable() {
     click(&mut rt, "more-btn");
     press(&mut rt, Key::Down);
     press(&mut rt, Key::Down);
-    assert_eq!(viewer(&rt).more.and_then(|m| m.hot), Some(1), "Down walks along the lines");
+    assert_eq!(
+        viewer(&rt).more.and_then(|m| m.hot),
+        Some(1),
+        "Down walks along the lines"
+    );
     press(&mut rt, Key::Enter);
     assert!(!has(&rt, "more-menu"), "Enter picks and closes");
 }

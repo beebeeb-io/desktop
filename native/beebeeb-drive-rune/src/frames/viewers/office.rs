@@ -1092,7 +1092,7 @@ pub(crate) fn toolbar(s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
             .grow(1.0),
         t,
     );
-    let bar = tb::file_bar(
+    let bar = tb::bar(
         Bar {
             name: file.name.clone(),
             back: (true, press(|s, _| super::close(s))),
@@ -1117,7 +1117,7 @@ pub(crate) fn toolbar(s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
             }),
             inert: false,
             gate_closed: false,
-            // The file's folder, this file selected (file_bar draws it as Show in File Explorer).
+            // The file's folder, this file selected (the board's folder button, DW-1563).
             on_explorer: Box::new(|s, _| {
                 let Some((id, name)) = super::ui(s).map(|ui| (ui.file.id.clone(), ui.file.name.clone())) else {
                     return;
