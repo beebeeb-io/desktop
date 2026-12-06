@@ -65,6 +65,9 @@ pub struct EditUi {
     pub restore_asked: bool,
     /// `restored` is the person's own Restore of kept changes, not a helper restart: no editor stopped.
     pub restored_by_you: bool,
+    /// The helper restarted with nothing typed since the last save: the document is the saved copy, so there is
+    /// nothing unsaved and Save stays off until an edit changes it.
+    pub restored_clean: bool,
 }
 
 impl EditUi {
@@ -90,11 +93,35 @@ impl EditUi {
             restored: None,
             restore_asked: false,
             restored_by_you: false,
+            restored_clean: false,
         }
     }
 
     pub fn unsaved(&self) -> bool {
         self.content != self.saved_content
+    }
+
+    /// The document is another one now (a snapshot, or the kept editing): its revisions start again, nothing of the
+    /// old one's caret or undo holds. A helper restart with nothing unsaved before it opens the saved copy again:
+    /// nothing is unsaved until the content differs from it. Otherwise no version holds it until it is saved.
+    pub fn on_restored(&mut self, at: String) {
+        let was_clean = !self.unsaved();
+        self.restored = Some(at);
+        self.restored_by_you = std::mem::take(&mut self.restore_asked);
+        self.restored_clean = was_clean && !self.restored_by_you;
+        self.revision = 0;
+        self.content = 0;
+        if self.restored_clean {
+            self.saved_revision = 0;
+            self.saved_content = 0;
+        } else {
+            self.saved_revision = u64::MAX;
+            self.saved_content = u64::MAX;
+        }
+        self.caret = None;
+        self.selection.clear();
+        self.can_undo = false;
+        self.can_redo = false;
     }
 
     /// Take what an `Edited` says. Pictures and cells are the viewer's (`viewer_office`), not kept here.
@@ -127,20 +154,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             EditAnswer::Clip { text, html } => edit.clip = Some((text, html)),
             EditAnswer::Layouts(names) => edit.layouts = names,
             EditAnswer::Stopped => edit.stopped = true,
-            // The document is another one now (a snapshot, or the kept editing): its revisions start again, nothing
-            // of the old one's caret or undo holds, and no version holds it until it is saved.
-            EditAnswer::Restored { at } => {
-                edit.restored = Some(at);
-                edit.restored_by_you = std::mem::take(&mut edit.restore_asked);
-                edit.revision = 0;
-                edit.saved_revision = u64::MAX;
-                edit.content = 0;
-                edit.saved_content = u64::MAX;
-                edit.caret = None;
-                edit.selection.clear();
-                edit.can_undo = false;
-                edit.can_redo = false;
-            }
+            EditAnswer::Restored { at } => edit.on_restored(at),
             EditAnswer::CopyTooLarge => {
                 clipboard::cancel_cut();
                 ui.toast = Some(crate::frames::viewers::source::COPY_TOO_LARGE.to_string());
@@ -171,4 +185,38 @@ pub fn chrome(_s: &State, cx: &mut Cx<State>, ui: &Ui, kind: EditKind, body: El)
         .child(super::band(ribbon, super::PANE_RIBBON))
         .child(body)
         .child(super::band(viewers::office::status_live(ui, keeping, &t), super::PANE_STATUS))
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_with_no_edits_leaves_nothing_unsaved() {
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.on_restored("14:32".into());
+        assert!(!edit.unsaved(), "Save stays off");
+        assert!(edit.restored_clean);
+        // An edit that changes the content turns Save on.
+        edit.content = 3;
+        assert!(edit.unsaved());
+    }
+
+    #[test]
+    fn a_restart_with_unsaved_edits_stays_unsaved() {
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.content = 5;
+        edit.on_restored("14:32".into());
+        assert!(edit.unsaved());
+        assert!(!edit.restored_clean);
+    }
+
+    #[test]
+    fn the_persons_own_restore_is_unsaved() {
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.restore_asked = true;
+        edit.on_restored("14:32".into());
+        assert!(edit.unsaved());
+        assert!(!edit.restored_clean);
+    }
 }
