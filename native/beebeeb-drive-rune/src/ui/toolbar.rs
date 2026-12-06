@@ -237,7 +237,7 @@ pub fn keycap_shows(room: Option<f32>) -> bool {
 }
 
 fn search_field_box(input: El, t: &Theme) -> El {
-    let squeezed = squeezed();
+    let squeezed = squeezed() | icon_only();
     let show_keycap = !squeezed && keycap_shows(search_room());
     let mut field = row()
         .key("search-box")
@@ -274,6 +274,25 @@ const ICON_ONLY: f32 = 34.0;
 /// The least the title keeps once the row is squeezed past the field (dm-205): it truncates no further, and the
 /// viewer's chips drop their prefix first (see [`chips_compact`]).
 const TITLE_MIN: f32 = 140.0;
+
+thread_local! {
+    /// Whether the search field is its icon alone (see [`icon_only`]).
+    static ICON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The search field is its icon alone (no clipped fragment of its placeholder) once its room is under 100 pt, and
+/// keeps that until the spacer has 80 pt (so the field is back at 100 or more). Read from last frame's layout.
+fn icon_only() -> bool {
+    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
+    let (Some(search), Some(spacer)) = (rect("search-box"), rect("toolbar-spacer")) else {
+        ICON.with(|c| c.set(false));
+        return false;
+    };
+    let was = ICON.with(|c| c.get());
+    let now = if was { spacer[2] < 80.0 } else { search[2] < 100.0 };
+    ICON.with(|c| c.set(now));
+    now
+}
 
 thread_local! {
     /// Whether the viewer's rendition chips show their value alone, as of the last layout (see [`chips_compact`]).
