@@ -215,7 +215,6 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[("DW-1563", scene_opening
 const SUB: TextStyle = sc::text::SUB;
 const STATUS_STATE: TextStyle = crate::theme::tokens::type_::STATUS_STRONG;
 const STATUS_ENC: TextStyle = sc::text::STATUS_SEMI;
-const BAR_LABEL: TextStyle = sc::text::SUB;
 const BAR_MONO: TextStyle = sc::text::META_MONO_TIGHT;
 
 static ZOOM_LESS: Icon = Icon {
