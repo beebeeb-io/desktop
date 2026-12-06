@@ -36,7 +36,6 @@ added
 adopted
 adoption
 after
-after_open
 again
 against
 age-bound
@@ -243,7 +242,6 @@ count
 counter
 crash
 crashed
-crashes
 create
 create_calls
 create_errors
@@ -292,7 +290,6 @@ device
 device_folder_id
 device_id
 did
-died
 differ
 different
 differing
@@ -465,7 +462,6 @@ half-made
 hand
 handed-over
 handle
-handshake
 has
 hash
 head
@@ -718,7 +714,6 @@ op_type
 open
 open-time
 open_conflict_window
-open_fails
 opened
 opened_ms
 opening
@@ -879,7 +874,6 @@ reactivation
 read
 read-only
 read_ms
-read_only
 readable
 reader
 reading
