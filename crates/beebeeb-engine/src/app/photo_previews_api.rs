@@ -89,11 +89,33 @@ static SETTING_READ: std::sync::Mutex<Option<SettingRead>> = std::sync::Mutex::n
 const MEDIA_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
 
 type MediaKey = (SessionGeneration, String, String);
-type MediaRead = (MediaKey, std::time::Instant, std::sync::Arc<Vec<PreviewState>>);
+/// What one key kept: when it was read and the answer.
+type MediaKept = Option<(std::time::Instant, std::sync::Arc<Vec<PreviewState>>)>;
+type MediaSlot = std::sync::Arc<tokio::sync::Mutex<MediaKept>>;
 
-/// The one media read per session (dm-170): the async lock IS the single flight (a second asker waits for the first
-/// one's answer), the slot keeps the answer for [`MEDIA_LIFETIME`]. Another session's ask replaces it.
-static MEDIA_READ: tokio::sync::Mutex<Option<MediaRead>> = tokio::sync::Mutex::const_new(None);
+/// One media read per session and account (dm-170): each key's async lock IS the single flight (a second asker waits
+/// for the first one's answer), its slot keeps the answer for [`MEDIA_LIFETIME`]. Keys are independent, so one
+/// session's read never evicts another's (parallel tests rely on it). Slots nobody holds and that have expired are
+/// dropped whenever a new key comes in.
+// A list, not a map: `SessionGeneration` is not `Hash`, and there are few keys.
+static MEDIA_READ: std::sync::Mutex<Vec<(MediaKey, MediaSlot)>> = std::sync::Mutex::new(Vec::new());
+
+fn media_slot(key: &MediaKey) -> MediaSlot {
+    let mut guard = MEDIA_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slots = &mut *guard;
+    if let Some((_, slot)) = slots.iter().find(|(kept, _)| kept == key) {
+        return slot.clone();
+    }
+    slots.retain(|(_, slot)| {
+        std::sync::Arc::strong_count(slot) > 1
+            || slot.try_lock().map_or(true, |kept| {
+                kept.as_ref().is_some_and(|(at, _)| at.elapsed() < MEDIA_LIFETIME)
+            })
+    });
+    let slot = MediaSlot::default();
+    slots.push((key.clone(), slot.clone()));
+    slot
+}
 
 /// One log line for a failed read: which call, the kind and the HTTP status. Never an id or a body.
 pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
@@ -112,13 +134,15 @@ pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
 }
 
 /// Drops the kept media answer, so a test that changes the server's list sees it at once (the keep is 60 s).
-/// Waits for a read in flight (parallel tests share the slot) instead of failing: call it from a plain thread.
-#[cfg(test)]
-pub(super) fn forget_media_read() {
-    MEDIA_READ.blocking_lock().take();
-}
-
 impl<C: CredentialStores> Engine<C> {
+    /// Drops this engine's kept media answer for `session`, so a test that changes the server's list sees it at once.
+    /// Waits for a read in flight; call it from a plain thread.
+    #[cfg(test)]
+    pub(super) fn forget_media_read(&self, session: SessionGeneration) {
+        let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
+        media_slot(&key).blocking_lock().take();
+    }
+
     /// The media list for `session`: the answer of the last 60 s for this session and account, else one read that
     /// every other asker waits for. `fresh` (a run that makes previews must see the server as it is now) skips the
     /// kept answer, still waits for a read in flight, and keeps what it read.
@@ -129,20 +153,19 @@ impl<C: CredentialStores> Engine<C> {
         fresh: bool,
     ) -> anyhow::Result<std::sync::Arc<Vec<PreviewState>>> {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
-        let mut slot = MEDIA_READ.lock().await;
-        if let Some((at, read, states)) = slot.as_ref()
+        let slot = media_slot(&key);
+        let mut slot = slot.lock().await;
+        if let Some((read, states)) = slot.as_ref()
             && !fresh
-            && *at == key
             && read.elapsed() < MEDIA_LIFETIME
         {
             return Ok(states.clone());
         }
-        // A read for another session drops the old answer first.
         slot.take();
         match api.preview_states().await {
             Ok(states) => {
                 let states = std::sync::Arc::new(states);
-                *slot = Some((key, std::time::Instant::now(), states.clone()));
+                *slot = Some((std::time::Instant::now(), states.clone()));
                 Ok(states)
             }
             Err(error) => {
@@ -1147,10 +1170,9 @@ impl<C: CredentialStores> Engine<C> {
     /// The newest of the account's own photos on this PC that decodes, as its size and its upright picture.
     fn newest_sample(&self, session: SessionGeneration) -> Result<Option<(u64, encode::Upright)>, PreviewsRefused> {
         let states = self
-            .account_call_for(
-                session,
-                |api| async move { self.shared_media_read(session, &api, false).await },
-            )
+            .account_call_for(session, |api| async move {
+                self.shared_media_read(session, &api, false).await
+            })
             .map_err(from_call)?;
         let owned: HashMap<String, PreviewState> =
             states.iter().map(|state| (state.id.clone(), state.clone())).collect();
