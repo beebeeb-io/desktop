@@ -138,7 +138,7 @@ mod preview_unit_tests {
         let (low, high) = cap_range(Some(disk / 2));
         let l = preview_limit(low, default_cap_bytes(disk), high);
         assert_eq!(l.gb, 10);
-        assert_eq!(l.max_gb, 50);
+        assert_eq!(l.max_gb, 25);
     }
 }
 

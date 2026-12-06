@@ -208,7 +208,7 @@ impl DriveEngine for Stored {
         Some((*self.held.lock().unwrap(), *self.cap.lock().unwrap()))
     }
     fn preview_cap_range(&self) -> (u64, u64) {
-        (1_000_000_000, 40_000_000_000)
+        (GIB, 40 * GIB)
     }
     fn set_preview_cap(&self, _s: SessionGeneration, cap: u64) -> Result<(), String> {
         self.caps.lock().unwrap().push(cap);
@@ -224,10 +224,12 @@ impl DriveEngine for Stored {
     }
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
 fn stored_source() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
     let engine = Arc::new(Stored {
         fake: Fake::new(),
-        cap: Mutex::new(20_000_000_000),
+        cap: Mutex::new(20 * GIB),
         held: Mutex::new(8_000_000_000),
         caps: Mutex::new(Vec::new()),
         clears: AtomicUsize::new(0),
@@ -259,7 +261,7 @@ fn the_previews_row_shows_the_store_and_save_sets_its_cap_and_clear_empties_it()
 
     source.set_limit(Kept::Previews, 5);
     settle_stored(&mut source);
-    assert_eq!(*engine.caps.lock().unwrap(), [5_000_000_000]);
+    assert_eq!(*engine.caps.lock().unwrap(), [5 * GIB]);
     assert!(engine.fake.limit_changes.lock().unwrap().is_empty());
     let row = source.storage().previews;
     assert_eq!((row.used.as_str(), row.limit.gb), ("5 GB", 5), "the figure drops under the new cap");
