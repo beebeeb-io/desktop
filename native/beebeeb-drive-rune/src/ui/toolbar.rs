@@ -265,33 +265,37 @@ fn search_field_box(input: El, t: &Theme) -> El {
 }
 
 thread_local! {
-    /// The title block's whole-words width as last built (the search field reads it to tell a truncated title).
-    static TITLE_NATURAL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// Whether the row was past the search field's reach as of the last layout (see [`squeezed`]).
+    static SQUEEZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The search field's width as just its icon.
 const ICON_ONLY: f32 = 34.0;
 
-/// Whether the toolbar is past the search field's reach: the field is at its icon and the row still overflows (or the
-/// title is already cut). Then the field stays an icon, rigid, and the title takes the squeeze; before that the title
-/// is rigid and the field takes it. Read from last frame's layout, so the one state is stable (no flip-flop).
+/// Whether the toolbar is past the search field's reach. Before that the title holds its words (rigid) and the field
+/// takes the squeeze, from 210 down to its icon; once the field is at its icon and the row still overflows, the field
+/// stays an icon (rigid) and the title takes the squeeze. It leaves that state only when the spacer has room again
+/// (the row fits with the title whole). Read from last frame's layout and kept, so there is no flip-flop.
 fn squeezed() -> bool {
     let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
-    let (Some(search), Some(bar), Some(title)) = (rect("search-box"), rect("toolbar"), rect("folder-info")) else {
+    let (Some(search), Some(bar), Some(spacer)) = (rect("search-box"), rect("toolbar"), rect("toolbar-spacer")) else {
+        SQUEEZED.with(|s| s.set(false));
         return false;
     };
-    let natural = TITLE_NATURAL.with(|n| n.get());
-    let cut = natural > 0.0 && title[2] < natural - 0.05;
+    let was = SQUEEZED.with(|s| s.get());
     let overflow = search[2] <= ICON_ONLY + 0.5 && search[0] + search[2] > bar[0] + bar[2] - 12.0 + 0.5;
-    cut || overflow
+    let now = if was { spacer[2] < 0.5 } else { overflow };
+    SQUEEZED.with(|s| s.set(now));
+    now
 }
 
-/// The title's floor width: its whole words while the search field still has room to give, else a 40 stub.
+/// The title's floor width: its whole words until the row is squeezed past the search field, then a 40 stub.
 fn title_floor(title: &str, info: Option<&str>) -> f32 {
+    if squeezed() {
+        return 40.0;
+    }
     let sub = info.map_or(0.0, |i| rune::text::advance(i, type_::TITLE_SUB));
-    let natural = rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0;
-    TITLE_NATURAL.with(|n| n.set(natural));
-    if squeezed() { 40.0 } else { natural }
+    rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0
 }
 
 /// The title block (`.mk-title`, key `folder-info`): the title, and under it the info line
@@ -754,6 +758,6 @@ mod give_way_tests {
                 assert!(search >= KEYCAP_FITS - 0.5, "{width}: a keycap is drawn only with its room ({search})");
             }
         }
-        assert!(seen[1] && seen[2], "the keycap and the collapse both happen on the way down: {seen:?}");
+        assert!(seen[1] && seen[3], "the keycap goes, then the title cuts, on the way down: {seen:?}");
     }
 }
