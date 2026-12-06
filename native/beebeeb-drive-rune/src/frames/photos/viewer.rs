@@ -33,12 +33,16 @@ fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
         .radius(8.0)
         .center()
         .focusable(true)
-        .child(kit::label(
-            format!("ph-seg-{i}-label"),
-            words,
-            style::SEG,
-            if on { t.text } else { t.text_secondary },
-        ));
+        .shrink()
+        .child(
+            kit::label(
+                format!("ph-seg-{i}-label"),
+                words,
+                style::SEG,
+                if on { t.text } else { t.text_secondary },
+            )
+            .truncate(),
+        );
     if on {
         tab = tab
             .fill(t.card)
@@ -63,6 +67,7 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
         middle = middle.child(
             row()
                 .key("ph-seg")
+                .shrink()
                 .role("tablist")
                 .focus_group()
                 .label("Rendition")
