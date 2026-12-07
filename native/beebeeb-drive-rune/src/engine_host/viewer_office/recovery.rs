@@ -258,6 +258,7 @@ impl Recovery {
 
     /// Keep a snapshot of `file_id` (edited from version `base`) as its one blob. `false`: not kept (the disk or the
     /// session refused); the document goes on, only the safety net is missing.
+    #[cfg(test)]
     pub(crate) fn keep(&self, file_id: &str, base: i64, bytes: &Zeroizing<Vec<u8>>) -> bool {
         self.keep_at(file_id, base, None, bytes)
     }
