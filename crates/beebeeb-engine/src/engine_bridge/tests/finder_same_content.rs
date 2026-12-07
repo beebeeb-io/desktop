@@ -62,18 +62,16 @@ async fn one_changed_byte_uploads_and_records_the_new_agreed_hash() {
     assert!(bridge.db.has_finder_write(ID).unwrap(), "the write is queued");
     drain_upload_queue(&bridge, dir.path()).await;
     assert_eq!(versions(&server), before + 1);
-    let contract = bridge.db.get_file_contract_state(ID).unwrap().unwrap();
-    assert_eq!(
-        contract.local_hash,
-        Some(sha(b"kept bytez")),
-        "the landing stored the hash"
-    );
-    assert_eq!(contract.local_base_version, contract.current_version);
-    // The same bytes again now change nothing; the old ones are an edit.
-    modify(&bridge, dir.path(), b"kept bytez");
-    assert!(!bridge.db.has_finder_write(ID).unwrap());
-    modify(&bridge, dir.path(), b"kept bytes");
-    assert!(bridge.db.has_finder_write(ID).unwrap());
+    // macOS: the landing records the sent hash (a Linux/Windows write-keyed save leaves the place's agreed content alone).
+    if cfg!(target_os = "macos") {
+        let contract = bridge.db.get_file_contract_state(ID).unwrap().unwrap();
+        assert_eq!(contract.local_hash, Some(sha(b"kept bytez")), "the landing stored the hash");
+        assert_eq!(contract.local_base_version, contract.current_version);
+        modify(&bridge, dir.path(), b"kept bytez");
+        assert!(!bridge.db.has_finder_write(ID).unwrap());
+        modify(&bridge, dir.path(), b"kept bytes");
+        assert!(bridge.db.has_finder_write(ID).unwrap());
+    }
 }
 
 #[tokio::test]

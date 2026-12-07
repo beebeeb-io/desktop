@@ -376,6 +376,7 @@ impl EngineBridge {
     /// A Finder content modify, staged and described: the daemon's own copy of the new
     /// bytes, its size and time, and the upload's metadata. It reads and writes no row:
     /// each entry point decides the base itself. Shared by both modify entry points.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_finder_modify(
         &self,
         target: &FinderWriteTarget,
