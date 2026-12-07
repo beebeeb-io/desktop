@@ -291,11 +291,12 @@ impl Recovery {
     pub(crate) fn offer_against(&self, file_id: &str, opened: Option<(i64, u64)>) -> Option<RecoveryOffer> {
         let entries = self.blobs.list(self.session).ok()?;
         let entry = entries.iter().find(|entry| entry.file_id == file_id)?;
-        if let Some((base, content)) = opened {
-            if entry.base == base && self.content_of(file_id) == Some(content) {
-                self.discard(file_id);
-                return None;
-            }
+        if let Some((base, content)) = opened
+            && entry.base == base
+            && self.content_of(file_id) == Some(content)
+        {
+            self.discard(file_id);
+            return None;
         }
         Some(RecoveryOffer { at: clock(entry.saved_at) })
     }
