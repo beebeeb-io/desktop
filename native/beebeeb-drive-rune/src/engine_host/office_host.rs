@@ -611,6 +611,8 @@ impl Starter for Confined {
                 code: 0,
             });
         };
+        #[cfg(target_os = "macos")]
+        tracing::info!("office helper: priority={}", helper_priority(child.id()));
         Ok(Link {
             helper: child,
             to_helper: Box::new(pipes.to_helper),
@@ -748,6 +750,46 @@ pub(crate) fn kill_all_in(registry: &Registry, why: CloseWhy) {
     }
     // Dm-153: the spare service process (macOS) goes with them, and none is started until the next open.
     end_spare();
+}
+
+/// The session is Ready (signed in, unlocked) or a lock ended: starts a spare service process now, so the first Office
+/// open after it finds one (dm-210). Never blocks. Only on a Mac; nothing elsewhere.
+pub fn prepare() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn beebeeb_office_sandbox_prepare(helper_exe: *const std::ffi::c_char);
+        }
+        let Some(helper) = helper_exe() else { return };
+        let Ok(path) = std::ffi::CString::new(helper.as_os_str().as_encoded_bytes()) else {
+            return;
+        };
+        // SAFETY: a terminated string that lives for this call; the sandbox starts the spare on a thread of its own.
+        unsafe { beebeeb_office_sandbox_prepare(path.as_ptr()) };
+    }
+}
+
+/// The helper's scheduling priority (Mach, 0-127: a normal process 31, the app 46), one number in the log per start,
+/// so a helper that runs at background priority again (4) shows in the RC log (dm-210). -1 when it cannot be read.
+#[cfg(target_os = "macos")]
+fn helper_priority(pid: u32) -> i32 {
+    /// `struct proc_taskinfo` of <sys/proc_info.h>: 6 u64, then 12 i32 of which the last is the priority.
+    #[repr(C)]
+    #[derive(Default)]
+    struct TaskInfo {
+        sizes_and_times: [u64; 6],
+        counters: [i32; 11],
+        priority: i32,
+    }
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
+    }
+    const PROC_PIDTASKINFO: i32 = 4;
+    let mut info = TaskInfo::default();
+    let size = std::mem::size_of::<TaskInfo>() as i32;
+    // SAFETY: `info` is a valid place of `size` bytes, the layout of `proc_taskinfo`.
+    let got = unsafe { proc_pidinfo(pid as i32, PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size) };
+    if got == size { info.priority } else { -1 }
 }
 
 /// Ends the spare service process the sandbox keeps ready for the next open. Only on a Mac; nothing elsewhere.

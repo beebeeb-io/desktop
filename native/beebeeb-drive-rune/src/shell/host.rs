@@ -737,7 +737,13 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // Compared with what this poll saw last, not with this poll's own refresh: the engine's
     // status events refresh the session between polls too.
     let now = (s.shell.app.gate(), s.shell.app.account().map(str::to_owned));
-    if let Some((gate, account)) = s.shell.session_seen.replace(now.clone()) {
+    let seen = s.shell.session_seen.replace(now.clone());
+    // A spare Office helper is made as soon as the session is Ready (the first poll, or the gate becoming Ready: a
+    // sign-in, an unlock), so the first open finds one (dm-210). Never blocks.
+    if now.0 == super::app::GateState::Ready && seen.as_ref().is_none_or(|(gate, _)| *gate != now.0) {
+        crate::engine_host::office_host::prepare();
+    }
+    if let Some((gate, account)) = seen {
         let left_ready = gate == super::app::GateState::Ready && now.0 != gate;
         let other_account = account.is_some() && now.1 != account;
         // The lock path's fade (review of #463; privacy): the content of a session that closed or changed leaves in

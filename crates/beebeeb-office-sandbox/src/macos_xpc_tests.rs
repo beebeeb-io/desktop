@@ -850,6 +850,55 @@ fn a_spare_is_started_after_an_end_and_the_next_open_finds_it() {
     assert!(matches!(*lock(&slot.spare), SpareState::Idle));
 }
 
+/// Dm-210: a spare is made when the session becomes Ready, before any open: the first open finds it at once.
+#[test]
+fn prepare_starts_a_spare_before_any_open_and_the_first_open_takes_it_within_50_ms() {
+    let slot = slot();
+    assert!(!slot.spares_allowed.load(Ordering::SeqCst), "no open yet");
+    let spare = script(vouched());
+    slot.prepare(respawn_with(&spare));
+    wait_until("the spare is ready", || {
+        matches!(*lock(&slot.spare), SpareState::Ready(_))
+    });
+    assert!(spare.looks.load(Ordering::SeqCst) >= 1, "judged");
+    let asked = Instant::now();
+    let got = slot.acquire(false, LIMITS.memory_bytes, SERVICE_WAIT, Duration::ZERO);
+    let waited = asked.elapsed();
+    assert!(matches!(got, Some(Got::Spare { .. })), "the first open takes the spare");
+    assert!(waited < Duration::from_millis(50), "took {waited:?}");
+    assert_eq!(spare.kills.load(Ordering::SeqCst), 0);
+}
+
+/// Dm-210: a spare that ended before the open is dropped; the open gets the free slot and starts exactly one process
+/// of its own, and does not fail.
+#[test]
+fn an_open_after_the_spare_was_killed_starts_exactly_one_process_and_does_not_fail() {
+    let slot = slot();
+    let spare = script(vouched());
+    slot.prepare(respawn_with(&spare));
+    wait_until("the spare is ready", || {
+        matches!(*lock(&slot.spare), SpareState::Ready(_))
+    });
+    // The process ends by itself (not by the app's kill).
+    spare.ended_itself.store(true, Ordering::SeqCst);
+    let got = slot.acquire(false, LIMITS.memory_bytes, SERVICE_WAIT, Duration::ZERO);
+    let Some(Got::Slot(guard)) = got else {
+        panic!("the dead spare must not be handed out");
+    };
+    assert!(matches!(*lock(&slot.spare), SpareState::Idle));
+    // The open's own start: one.
+    let own = script(vouched());
+    let (child, _pipes) =
+        start_service(Box::new(Fake(Arc::clone(&own))), guard, LIMITS, QUICK).expect("the open starts");
+    assert_eq!(own.looks.load(Ordering::SeqCst), 1, "exactly one start by the open");
+    assert_eq!(
+        spare.looks.load(Ordering::SeqCst),
+        1,
+        "the dead spare was not started again"
+    );
+    drop(child);
+}
+
 #[test]
 fn the_spare_is_dropped_on_lock_and_none_starts_after() {
     let slot = slot();

@@ -893,7 +893,13 @@ impl Slot {
             since,
         }) = spared
         {
-            if made_with == memory_bytes {
+            // A spare whose process ended meanwhile (the system reaped it, it crashed) is dropped and the open starts its
+            // own: never handed out to fail the open (dm-210).
+            let alive = made_with == memory_bytes && !child.link.ended_within(Duration::ZERO);
+            if made_with == memory_bytes && !alive {
+                note("office open: the spare service process had ended; starting a new one");
+            }
+            if alive {
                 if picture {
                     // An open can stop it from now on.
                     child._slot.1 = true;
@@ -909,6 +915,13 @@ impl Slot {
             drop(child);
         }
         self.take_as(picture, bound).map(Got::Slot)
+    }
+
+    /// Starts a spare at once, when no document holds the service (dm-210): the session became Ready, or a lock ended.
+    /// Spares are allowed again from here on.
+    pub(super) fn prepare(&'static self, respawn: Respawn) {
+        self.spares_allowed.store(true, Ordering::SeqCst);
+        self.start_spare(respawn);
     }
 
     /// Starts a spare service process after a document's one ended: taken, checked and held ready for the next open.
@@ -1417,6 +1430,25 @@ pub extern "C" fn beebeeb_office_sandbox_log(line: *const c_char) {
     }
     // SAFETY: a terminated string that lives for this call.
     note(&unsafe { CStr::from_ptr(line) }.to_string_lossy());
+}
+
+/// The session is Ready (signed in, unlocked): a spare service process is started now, so the first Office open
+/// finds it (dm-210). `helper_exe` is the service's executable, as the host found it; anything else does nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_prepare(helper_exe: *const c_char) {
+    if helper_exe.is_null() {
+        return;
+    }
+    // SAFETY: a terminated string that lives for this call.
+    let path = unsafe { CStr::from_ptr(helper_exe) }.to_bytes();
+    let Some(name) = service_name(Path::new(std::ffi::OsStr::from_bytes(path))) else {
+        return;
+    };
+    SLOT.prepare(Respawn {
+        make: Arc::new(move || XpcLink::connect(&name).map(|link| Box::new(link) as Box<dyn Link>)),
+        limits: Limits::default(),
+        bounds: Bounds::SERVICE,
+    });
 }
 
 /// A lock, a sign-out: the spare service process is ended and none is started until the next Office open (dm-153).
