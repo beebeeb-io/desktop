@@ -40,10 +40,10 @@ pub(super) fn read<E: ViewerEngine>(
         local_ms = ms_since(began);
         match local? {
             LocalCopy::Opened(copy) => {
-                // Dm-211: where the time of "bytes in hand" goes: `local_ms` is the engine's whole local read (state
+                // Dm-211: where the time of "bytes in hand" goes: `ms` is the engine's whole local read (state
                 // lookup, session key, the file read). Numbers only, nothing of the file.
                 tracing::info!(
-                    local_ms,
+                    ms = local_ms,
                     kb = copy.bytes.len() as u64 / 1024,
                     "office open: bytes in hand, local read"
                 );
@@ -63,7 +63,7 @@ pub(super) fn read<E: ViewerEngine>(
     let fetching = std::time::Instant::now();
     let opened = engine.fetch(file_id, max_bytes, progress, cancel)?;
     tracing::info!(
-        local_ms,
+        ms = local_ms,
         fetch_ms = ms_since(fetching),
         "office open: bytes in hand, download"
     );
