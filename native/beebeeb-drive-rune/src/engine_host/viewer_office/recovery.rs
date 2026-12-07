@@ -98,14 +98,15 @@ pub(crate) struct Tap {
     clean: Option<u64>,
     /// The content id the editor last answered.
     last: Option<u64>,
-    /// This session wrote a blob (so only this session's own draft is ever dropped).
+    /// A draft of the file may be on disk: this session wrote one, or the file had one when it opened (an older
+    /// session's, a crash's). Back at the saved content, any such draft is dropped. Not set for a restored session.
     kept: bool,
 }
 
 impl Tap {
     pub(crate) fn new(recovery: Recovery, file_id: &str, base: i64) -> Tap {
         // A fresh session starts on the saved document, content id 0.
-        Tap { recovery, file_id: file_id.to_string(), base, clean: Some(0), last: None, kept: false }
+        Tap { recovery, file_id: file_id.to_string(), base, clean: Some(0), last: None, kept: true }
     }
 
     /// The flush door for this session (see [`Recovery::sink`]).
@@ -277,6 +278,18 @@ impl Recovery {
         .is_ok()
     }
 
+    /// A draft without a content id (written before the id existed) whose package bytes equal `opened`, the bytes
+    /// of the version just opened, is the opened document: it is dropped. `true`: dropped.
+    pub(crate) fn drop_if_same(&self, file_id: &str, opened: &[u8]) -> bool {
+        let Ok(plain) = self.blobs.take(self.session, file_id) else { return false };
+        let (content, package) = split_content_id(&plain);
+        if content.is_none() && package == opened {
+            self.discard(file_id);
+            return true;
+        }
+        false
+    }
+
     /// The door a lock seals through: `file_id`'s blob, for this session (a refusal only means no safety net).
     /// With `stamped`, the draft carries the content id it was taken at (as [`Tap::keep`]'s does; not for a restored
     /// draft, whose ids mean nothing against a saved version).
@@ -435,6 +448,21 @@ mod content_id_tests {
         r.sink("h", 4, false)(&bytes("restored"), Some(0));
         assert!(r.offer_against("h", Some((4, 0))).is_some());
         assert_eq!(r.restore("h").unwrap().as_slice(), b"restored");
+    }
+
+    #[test]
+    fn an_idless_draft_equal_to_the_opened_bytes_is_dropped_and_a_differing_one_stays() {
+        let (fake, r) = store();
+        assert!(r.keep("f", 4, &bytes("same")));
+        assert!(r.keep("g", 4, &bytes("typed")));
+        assert!(r.drop_if_same("f", b"same"));
+        assert!(r.offer_against("f", Some((4, 0))).is_none());
+        assert!(!fake.0.lock().unwrap().contains_key("f"));
+        assert!(!r.drop_if_same("g", b"same"));
+        assert!(r.offer_against("g", Some((4, 0))).is_some());
+        // A stamped draft is judged by its content id, not by bytes.
+        assert!(r.keep_at("h", 4, Some(7), &bytes("same")));
+        assert!(!r.drop_if_same("h", b"same"));
     }
 
     #[test]
