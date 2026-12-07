@@ -284,7 +284,7 @@ impl Recovery {
         let recovery = Recovery { blobs: self.blobs.clone(), session: self.session };
         let file_id = file_id.to_string();
         Arc::new(move |bytes, content| {
-            recovery.keep_at(&file_id, base, stamped.then_some(content), bytes);
+            recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes);
         })
     }
 
@@ -424,15 +424,15 @@ mod content_id_tests {
     fn a_draft_flushed_at_quit_carries_the_content_id_and_shows_no_band_when_it_equals_the_saved_content() {
         let (fake, r) = store();
         // Typed (content 3): the flushed draft is stamped, differs from the opened content, so the band shows.
-        r.sink("f", 4, true)(&bytes("typed"), 3);
-        assert_eq!(split_content_id(&fake.0.lock().unwrap().get("f").unwrap().1.clone().into()).0, Some(3));
+        r.sink("f", 4, true)(&bytes("typed"), Some(3));
+        assert_eq!(split_content_id(&Zeroizing::new(fake.0.lock().unwrap().get("f").unwrap().1.clone())).0, Some(3));
         assert!(r.offer_against("f", Some((4, 0))).is_some());
         // Undo all (content 0): the flushed draft equals the saved content, so reopening shows no band.
-        r.sink("g", 4, true)(&bytes("same"), 0);
+        r.sink("g", 4, true)(&bytes("same"), Some(0));
         assert!(r.offer_against("g", Some((4, 0))).is_none());
         assert!(!fake.0.lock().unwrap().contains_key("g"));
         // A restored session's flush is not stamped.
-        r.sink("h", 4, false)(&bytes("restored"), 0);
+        r.sink("h", 4, false)(&bytes("restored"), Some(0));
         assert!(r.offer_against("h", Some((4, 0))).is_some());
         assert_eq!(r.restore("h").unwrap().as_slice(), b"restored");
     }

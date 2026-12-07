@@ -167,7 +167,7 @@ impl<S: Starter> Worker<S> {
             return;
         }
         if let (Some(sink), Some(copy)) = (self.shared.flush_sink(), self.held.as_ref().and_then(Held::snapshot_copy)) {
-            sink(&copy);
+            sink(&copy, None);
         }
         self.flush_complete();
     }

@@ -665,7 +665,7 @@ fn text_typed_before_the_snapshot_timer_is_offered_after_a_lock_and_an_unlock() 
     let last_text = Zeroizing::new(edited_version());
     w.engine.set_office_session_end_hook(Arc::new(move |ending| {
         if ending == SessionEnding::Lock {
-            sink(&last_text, 1);
+            sink(&last_text, Some(1));
         }
     }));
     w.engine.lock();
@@ -708,7 +708,7 @@ fn text_typed_before_the_snapshot_timer_is_offered_after_a_screen_lock_and_an_un
         let (sink, text, done) = (sink.clone(), last_text.clone(), done.clone());
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            sink(&text, 1);
+            sink(&text, Some(1));
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }));
@@ -752,7 +752,7 @@ fn after_a_screen_lock_with_unsaved_edits_files_and_the_settings_gear_answer_at_
         let (sink, text, done) = (sink.clone(), last_text.clone(), done.clone());
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
-            sink(&text, 1);
+            sink(&text, Some(1));
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }));
