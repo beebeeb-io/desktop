@@ -811,6 +811,14 @@ impl OfficeView {
         view
     }
 
+    /// As `set_recovery`, for a session opened on the restored draft (no saved content id holds it).
+    pub(crate) fn set_recovery_restored(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
+        self.set_recovery(recovery, file_id, base);
+        if let Some(tap) = &mut self.tap {
+            tap.not_clean();
+        }
+    }
+
     /// Keep the snapshots this editing session hands over as `file_id`'s recovery blob (edited from version `base`).
     pub(crate) fn set_recovery(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         // A lock seals the unsaved work through the same door, on the host's thread, before the session ends.
@@ -1020,6 +1028,9 @@ impl OfficeView {
     /// End the renderer and drop every picture and the text the body holds.
     pub(crate) fn close(&mut self, why: CloseWhy) {
         crate::office_log::typing_closed(&mut self.samples);
+        if let Some(tap) = &mut self.tap {
+            tap.closing();
+        }
         self.samples.clear();
         self.keys.clear();
         self.measures.clear();
@@ -1144,6 +1155,9 @@ impl OfficeView {
         self.pump_edit();
         if let Some(at) = self.saved.iter().position(|saved| saved.id == request) {
             let saved = self.saved.remove(at);
+            if let Some(tap) = &mut self.tap {
+                tap.saved(saved.content);
+            }
             return SaveWait::Done(saved.bytes, saved.revision, saved.content);
         }
         if let Some(at) = self.failed.iter().position(|id| *id == request) {
@@ -1172,6 +1186,9 @@ impl OfficeView {
         for event in events {
             match event {
                 HostEdit::Edited(edited) => {
+                    if let Some(tap) = &mut self.tap {
+                        tap.edited(edited.content);
+                    }
                     self.apply_edited(&edited);
                     self.edit_out.push_back(EditAnswer::Edited(*edited));
                 }
@@ -1189,7 +1206,7 @@ impl OfficeView {
                     bytes,
                     ..
                 } => {
-                    if let Some(tap) = &self.tap {
+                    if let Some(tap) = &mut self.tap {
                         tap.keep(&bytes);
                     }
                 }

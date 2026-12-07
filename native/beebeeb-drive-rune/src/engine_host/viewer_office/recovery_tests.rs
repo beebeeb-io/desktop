@@ -170,3 +170,39 @@ fn restore_by_the_person_does_not_say_the_editor_stopped() {
 
 /// The blobs by file id: `(saved_at, session, bytes)`.
 type BlobMap = BTreeMap<String, (i64, i64, Vec<u8>)>;
+
+#[test]
+fn tap_type_undo_to_saved_drops_the_draft() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE));
+    tap.edited(0);
+    assert!(fake.blobs.lock().unwrap().is_empty(), "back at the saved content: no draft");
+    tap.keep(&bytes("late snapshot of an earlier state"));
+    assert!(fake.blobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tap_close_clean_drops_and_close_unsaved_keeps() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    tap.closing();
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE), "unsaved: the draft stays");
+    // A save of content 5 is handed over: the draft is the saved document.
+    tap.saved(5);
+    assert!(fake.blobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tap_never_drops_a_draft_it_did_not_write() {
+    let (fake, recovery) = store();
+    recovery.keep(FILE, 1, &bytes("older crash"));
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(0);
+    tap.closing();
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE));
+}
