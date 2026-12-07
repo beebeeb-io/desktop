@@ -345,6 +345,7 @@ impl<C: CredentialStores> Engine<C> {
         cancel: &AtomicBool,
         finders: bool,
     ) -> Result<LocalCopy, OpenFileError> {
+        let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
         // The row and whether its copy is behind, in one visit to the local state.
         let (entry, behind) = self
@@ -358,6 +359,7 @@ impl<C: CredentialStores> Engine<C> {
             })
             .map_err(refused)?
             .map_err(|_| OpenFileError::Failed)?;
+        let state_ms = ms_of(began.elapsed());
         let entry = entry.ok_or(OpenFileError::NotFound)?;
         if entry.is_dir() {
             return Err(OpenFileError::NotFound);
@@ -389,6 +391,7 @@ impl<C: CredentialStores> Engine<C> {
             OnThisPc::InSync => Ok(LocalCopy::NotHere),
             OnThisPc::NotSentYet => Err(OpenFileError::CopyNotReadable),
         };
+        let finding = std::time::Instant::now();
         // This process's own fetch of the file is refused until the read is over: a file that stops being
         // wholly on disk between the check and the open is not downloaded by the open.
         let _no_fetch = crate::no_fetch_scope::enter(&[file_id]);
@@ -430,6 +433,8 @@ impl<C: CredentialStores> Engine<C> {
             });
             finders_copy = answer?.filter(|bytes| Some(bytes.len() as u64) == synced_size);
         }
+        let finder_ms = ms_of(finding.elapsed());
+        let reading = std::time::Instant::now();
         let bytes = match finders_copy {
             Some(bytes) => bytes,
             None => {
@@ -442,6 +447,14 @@ impl<C: CredentialStores> Engine<C> {
                 }
             }
         };
+        // Dm-211: where the time of a local read goes (numbers only): the local state, Finder's copy (the File
+        // Provider's lookup and the read of it), and the read of the engine's own folder's copy.
+        tracing::info!(
+            state_ms,
+            finder_ms,
+            read_ms = ms_of(reading.elapsed()),
+            "viewer: local copy read"
+        );
         if !self.session_is_still(turn, &key) {
             return Err(OpenFileError::NotSignedIn);
         }
@@ -512,6 +525,10 @@ pub(super) fn copy_is_behind(db: &crate::state_db::StateDb, file_id: &str) -> ru
             .and_then(|(version, hash)| hash.map(|_| version)),
     };
     Ok(copy.is_none_or(|version| version < contract.current_version))
+}
+
+fn ms_of(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Whether `metadata` describes a plain file whose every byte is on this computer: core's reading of it, the
