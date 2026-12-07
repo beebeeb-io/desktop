@@ -167,6 +167,11 @@ impl StateDb {
         )?;
         Ok(n == 1)
     }
+    /// A File Provider write (an upload with a write id) of this file is queued or parked.
+    pub fn has_finder_write(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        super::conn::has_finder_write_conn(&conn, file_id)
+    }
     /// Task 1640: a sync-folder upload of this file's content (no write id: Windows) is
     /// queued, in any state, parked included. Its bytes are not sent until it lands.
     pub fn sync_folder_upload_queued(&self, file_id: &str) -> Result<bool> {
