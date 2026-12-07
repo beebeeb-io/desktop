@@ -816,6 +816,10 @@ impl OfficeView {
         self.set_recovery(recovery, file_id, base);
         if let Some(tap) = &mut self.tap {
             tap.not_clean();
+            // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
+            if let Some(host) = self.host.get_mut() {
+                host.set_flush_sink(tap.sink(false));
+            }
         }
     }
 
@@ -823,7 +827,7 @@ impl OfficeView {
     pub(crate) fn set_recovery(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         // A lock seals the unsaved work through the same door, on the host's thread, before the session ends.
         if let Some(host) = self.host.get_mut() {
-            host.set_flush_sink(recovery.sink(file_id, base));
+            host.set_flush_sink(recovery.sink(file_id, base, true));
         }
         self.tap = Some(recovery::Tap::new(recovery, file_id, base));
     }

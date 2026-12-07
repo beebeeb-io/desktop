@@ -762,7 +762,7 @@ impl<S: Starter> Worker<S> {
         if self.rs.flush_id == Some(id) {
             // The snapshot a lock asked for: sealed here, on this thread, before the window could poll it.
             if let Some(sink) = self.shared.flush_sink() {
-                sink(&bytes);
+                sink(&bytes, content);
             }
             self.flush_complete();
         }

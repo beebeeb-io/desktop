@@ -108,6 +108,11 @@ impl Tap {
         Tap { recovery, file_id: file_id.to_string(), base, clean: Some(0), last: None, kept: false }
     }
 
+    /// The flush door for this session (see [`Recovery::sink`]).
+    pub(crate) fn sink(&self, stamped: bool) -> crate::engine_host::office_host::FlushSink {
+        self.recovery.sink(&self.file_id, self.base, stamped)
+    }
+
     /// The session's document is the restored draft: no content id of it is a saved one.
     pub(crate) fn not_clean(&mut self) {
         self.clean = None;
@@ -273,10 +278,13 @@ impl Recovery {
     }
 
     /// The door a lock seals through: `file_id`'s blob, for this session (a refusal only means no safety net).
-    pub(crate) fn sink(&self, file_id: &str, base: i64) -> crate::engine_host::office_host::FlushSink {
-        let (blobs, session, file_id) = (self.blobs.clone(), self.session, file_id.to_string());
-        Arc::new(move |bytes| {
-            let _ = blobs.put(session, &file_id, base, bytes);
+    /// With `stamped`, the draft carries the content id it was taken at (as [`Tap::keep`]'s does; not for a restored
+    /// draft, whose ids mean nothing against a saved version).
+    pub(crate) fn sink(&self, file_id: &str, base: i64, stamped: bool) -> crate::engine_host::office_host::FlushSink {
+        let recovery = Recovery { blobs: self.blobs.clone(), session: self.session };
+        let file_id = file_id.to_string();
+        Arc::new(move |bytes, content| {
+            recovery.keep_at(&file_id, base, stamped.then_some(content), bytes);
         })
     }
 
@@ -410,6 +418,23 @@ mod content_id_tests {
         assert!(r.keep_at("g", 3, Some(0), &bytes("older")));
         assert!(r.offer_against("g", Some((4, 0))).is_some());
         assert_eq!(fake.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_draft_flushed_at_quit_carries_the_content_id_and_shows_no_band_when_it_equals_the_saved_content() {
+        let (fake, r) = store();
+        // Typed (content 3): the flushed draft is stamped, differs from the opened content, so the band shows.
+        r.sink("f", 4, true)(&bytes("typed"), 3);
+        assert_eq!(split_content_id(&fake.0.lock().unwrap().get("f").unwrap().1.clone().into()).0, Some(3));
+        assert!(r.offer_against("f", Some((4, 0))).is_some());
+        // Undo all (content 0): the flushed draft equals the saved content, so reopening shows no band.
+        r.sink("g", 4, true)(&bytes("same"), 0);
+        assert!(r.offer_against("g", Some((4, 0))).is_none());
+        assert!(!fake.0.lock().unwrap().contains_key("g"));
+        // A restored session's flush is not stamped.
+        r.sink("h", 4, false)(&bytes("restored"), 0);
+        assert!(r.offer_against("h", Some((4, 0))).is_some());
+        assert_eq!(r.restore("h").unwrap().as_slice(), b"restored");
     }
 
     #[test]

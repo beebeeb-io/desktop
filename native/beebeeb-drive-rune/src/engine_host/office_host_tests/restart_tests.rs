@@ -301,7 +301,7 @@ fn steady_typing_still_snapshots_every_so_often() {
 fn collecting(host: &mut OfficeHost) -> Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
     let kept: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
     let sink = kept.clone();
-    host.set_flush_sink(Arc::new(move |bytes| sink.lock().unwrap().push(bytes.to_vec())));
+    host.set_flush_sink(Arc::new(move |bytes, _content| sink.lock().unwrap().push(bytes.to_vec())));
     kept
 }
 

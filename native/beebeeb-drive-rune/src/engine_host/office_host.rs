@@ -831,8 +831,9 @@ struct Shared {
 /// What a picture is decoded at unless the caller names a size: the thumbnails' source size.
 pub const PICTURE_DEFAULT_PX: u32 = 2048;
 
-/// Where a snapshot the worker takes for a lock is sealed: the file's recovery blob (called on the worker's thread).
-pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>) + Send + Sync>;
+/// Where a snapshot the worker takes for a lock is sealed: the file's recovery blob (called on the worker's thread)
+/// with the snapshot's bytes and the editor content id they were taken at.
+pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>, u64) + Send + Sync>;
 
 #[derive(Default)]
 struct Flush {
