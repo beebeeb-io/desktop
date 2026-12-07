@@ -147,7 +147,7 @@ impl EngineBridge {
                 size_bytes,
                 modified_at,
                 payload,
-            } = self.prepare_finder_modify(&target, contents_path, contents, &file_id, item_contract.as_ref(), None)?;
+            } = self.prepare_finder_modify(&target, contents_path, contents, &file_id, item_contract.as_ref(), None, false)?;
             // Decided from the row BEFORE this write changes it.
             let current_row = self.db.get_file(&file_id)?;
             let current_contract = self.db.get_file_contract_state(&file_id)?;
@@ -384,6 +384,7 @@ impl EngineBridge {
         file_id: &str,
         item_contract: Option<&FileContractState>,
         sealed: Option<&SealedOffice<'_>>,
+        record_hash: bool,
     ) -> Result<PreparedFinderModify, EngineError> {
         // A sealed Office save: the staging folder gets the account-bound recovery-snapshot seal of the package, never
         // the package. The seal is bound to the file id the op acts on, so the upload can open it after a restart.
@@ -446,7 +447,7 @@ impl EngineBridge {
         });
         if sealed.is_some() {
             payload[STAGED_SEAL_KEY] = serde_json::json!(STAGED_SEAL_OFFICE);
-        } else if let Ok(hash) = sha256_file_hex(Path::new(&staged_path)) {
+        } else if record_hash && let Ok(hash) = sha256_file_hex(Path::new(&staged_path)) {
             // The landing records it as the content this device agrees with the server on.
             payload[CONTENT_SHA256_KEY] = serde_json::json!(hash);
         }
@@ -553,7 +554,7 @@ impl EngineBridge {
             });
         }
         let prepared =
-            self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed)?;
+            self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed, skip_same_content)?;
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&target.filename);

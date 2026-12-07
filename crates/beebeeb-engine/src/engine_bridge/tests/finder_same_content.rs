@@ -12,7 +12,7 @@ fn modify(bridge: &EngineBridge, dir: &Path, bytes: &[u8]) -> FpWrite {
     let contents = dir.join(format!("save-{}.txt", uuid::Uuid::new_v4()));
     std::fs::write(&contents, bytes).unwrap();
     bridge
-        .queue_file_provider_modify(finder_file_target(Some(ID), "notes.txt", &contents, Some("1".into())))
+        .queue_file_provider_modify(finder_file_target(Some(ID), "notes.txt", &contents, Some(held_content_version(bridge, ID))))
         .unwrap()
 }
 
