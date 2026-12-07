@@ -1584,13 +1584,29 @@ impl XpcLink {
                     data: 0,
                     udata: null_mut(),
                 };
-                // SAFETY: one valid change and room for one event, the counts passed; no time limit (the process's end).
-                let got = unsafe { sys::kevent(queue.as_raw_fd(), &raw const change, 1, &raw mut event, 1, null()) };
-                let exit = if got == 1 {
-                    exit_kind(event.data as c_int)
-                } else {
-                    "gone before it was watched".into()
-                };
+                let mut first = true;
+                let exit = await_stop(
+                    pid,
+                    || {
+                        let register = if first { 1 } else { 0 };
+                        first = false;
+                        // SAFETY: one valid change (on the first call only) and room for one event, the counts
+                        // passed; no time limit (the process's end).
+                        let got = unsafe {
+                            sys::kevent(
+                                queue.as_raw_fd(),
+                                &raw const change,
+                                register,
+                                &raw mut event,
+                                1,
+                                null(),
+                            )
+                        };
+                        (got == 1).then_some(event.data as c_int)
+                    },
+                    process_is_gone,
+                    || std::thread::sleep(Duration::from_millis(100)),
+                );
                 let reason = if asked.load(Ordering::SeqCst) {
                     "app_closed"
                 } else {
@@ -1793,6 +1809,33 @@ impl Drop for XpcLink {
     }
 }
 
+/// Whether no process of `pid` exists any more (`kill(pid, 0)` says ESRCH).
+fn process_is_gone(pid: c_int) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { sys::kill(pid, 0) == -1 && errno() == sys::ESRCH }
+}
+
+/// Waits for the end of `pid` and says how it ended. `wait` blocks until the kernel reports an event (`None`: the
+/// watch failed, `Some(status)`: a NOTE_EXIT). An event is believed only when the process is really gone: the RC38
+/// spares logged `helper_stopped` at birth for a helper that went on serving, so a report for a live pid is ignored
+/// and the wait goes on (after `pause`, so a repeating report cannot spin).
+fn await_stop(
+    pid: c_int,
+    mut wait: impl FnMut() -> Option<c_int>,
+    mut gone: impl FnMut(c_int) -> bool,
+    mut pause: impl FnMut(),
+) -> String {
+    loop {
+        let Some(status) = wait() else {
+            return "gone before it was watched".into();
+        };
+        if gone(pid) {
+            return exit_kind(status);
+        }
+        pause();
+    }
+}
+
 /// What a wait status says: "exit code N", "signal N", or "unknown" (no status for a process that is no child).
 fn exit_kind(status: c_int) -> String {
     let signal = status & 0x7f;
@@ -1883,3 +1926,44 @@ pub(super) fn shared_object(region: *mut u8, span: usize) -> XpcObject {
 #[cfg(test)]
 #[path = "macos_xpc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_event_for_a_live_pid_logs_nothing_and_the_wait_goes_on() {
+        let mut events = vec![Some(0x0d), Some(9)].into_iter();
+        let mut checks = 0;
+        let mut pauses = 0;
+        let exit = await_stop(
+            42,
+            || events.next().flatten(),
+            |_| {
+                checks += 1;
+                checks > 1
+            },
+            || pauses += 1,
+        );
+        assert_eq!(
+            exit, "signal 9",
+            "the first event (pid alive) was skipped, the real exit reported once"
+        );
+        assert_eq!((checks, pauses), (2, 1));
+    }
+
+    #[test]
+    fn a_real_exit_is_reported_once() {
+        let exit = await_stop(42, || Some(3 << 8), |_| true, || panic!("no wait after a real exit"));
+        assert_eq!(exit, "exit code 3");
+    }
+
+    #[test]
+    fn our_own_pid_is_alive_and_a_reaped_child_is_gone() {
+        assert!(!process_is_gone(std::process::id() as c_int));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as c_int;
+        child.wait().unwrap();
+        assert!(process_is_gone(pid));
+    }
+}
