@@ -106,7 +106,14 @@ pub(crate) struct Tap {
 impl Tap {
     pub(crate) fn new(recovery: Recovery, file_id: &str, base: i64) -> Tap {
         // A fresh session starts on the saved document, content id 0.
-        Tap { recovery, file_id: file_id.to_string(), base, clean: Some(0), last: None, kept: true }
+        Tap {
+            recovery,
+            file_id: file_id.to_string(),
+            base,
+            clean: Some(0),
+            last: None,
+            kept: true,
+        }
     }
 
     /// The flush door for this session (see [`Recovery::sink`]).
@@ -190,7 +197,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     /// The account's kept editings, newest first, for the notice after unlock (the shell's hook calls this).
     pub(in crate::engine_host::viewer) fn office_recovery_pending(&self) -> Vec<Pending> {
-        self.office_recovery_store().map(|store| store.pending()).unwrap_or_default()
+        self.office_recovery_store()
+            .map(|store| store.pending())
+            .unwrap_or_default()
     }
 
     /// Drop the kept editing of `file_id`.
@@ -272,7 +281,9 @@ impl Recovery {
     /// As [`Recovery::keep`], with the editor content id the snapshot was taken at (`None`: not known).
     pub(crate) fn keep_at(&self, file_id: &str, base: i64, content: Option<u64>, bytes: &Zeroizing<Vec<u8>>) -> bool {
         match content {
-            Some(content) => self.blobs.put(self.session, file_id, base, &stamp_content_id(content, bytes)),
+            Some(content) => self
+                .blobs
+                .put(self.session, file_id, base, &stamp_content_id(content, bytes)),
             None => self.blobs.put(self.session, file_id, base, bytes),
         }
         .is_ok()
@@ -281,7 +292,9 @@ impl Recovery {
     /// A draft without a content id (written before the id existed) whose package bytes equal `opened`, the bytes
     /// of the version just opened, is the opened document: it is dropped. `true`: dropped.
     pub(crate) fn drop_if_same(&self, file_id: &str, opened: &[u8]) -> bool {
-        let Ok(plain) = self.blobs.take(self.session, file_id) else { return false };
+        let Ok(plain) = self.blobs.take(self.session, file_id) else {
+            return false;
+        };
         let (content, package) = split_content_id(&plain);
         if content.is_none() && package == opened {
             self.discard(file_id);
@@ -294,7 +307,10 @@ impl Recovery {
     /// With `stamped`, the draft carries the content id it was taken at (as [`Tap::keep`]'s does; not for a restored
     /// draft, whose ids mean nothing against a saved version).
     pub(crate) fn sink(&self, file_id: &str, base: i64, stamped: bool) -> crate::engine_host::office_host::FlushSink {
-        let recovery = Recovery { blobs: self.blobs.clone(), session: self.session };
+        let recovery = Recovery {
+            blobs: self.blobs.clone(),
+            session: self.session,
+        };
         let file_id = file_id.to_string();
         Arc::new(move |bytes, content| {
             recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes);
@@ -319,7 +335,9 @@ impl Recovery {
             self.discard(file_id);
             return None;
         }
-        Some(RecoveryOffer { at: clock(entry.saved_at) })
+        Some(RecoveryOffer {
+            at: clock(entry.saved_at),
+        })
     }
 
     /// The editor content id the file's blob was taken at (`None`: an old blob, or none).
@@ -331,7 +349,10 @@ impl Recovery {
     /// The version the file's blob was edited from.
     pub(crate) fn base_of(&self, file_id: &str) -> Option<i64> {
         let entries = self.blobs.list(self.session).ok()?;
-        entries.iter().find(|entry| entry.file_id == file_id).map(|entry| entry.base)
+        entries
+            .iter()
+            .find(|entry| entry.file_id == file_id)
+            .map(|entry| entry.base)
     }
 
     /// The bytes of the file's blob. The blob stays until [`Recovery::saved`] or [`Recovery::discard`].
@@ -386,16 +407,34 @@ mod content_id_tests {
     struct Fake(Mutex<BTreeMap<String, (i64, Vec<u8>)>>);
 
     impl Blobs for Fake {
-        fn put(&self, _: SessionGeneration, id: &str, base: i64, bytes: &Zeroizing<Vec<u8>>) -> Result<(), RecoveryRefused> {
+        fn put(
+            &self,
+            _: SessionGeneration,
+            id: &str,
+            base: i64,
+            bytes: &Zeroizing<Vec<u8>>,
+        ) -> Result<(), RecoveryRefused> {
             self.0.lock().unwrap().insert(id.to_string(), (base, bytes.to_vec()));
             Ok(())
         }
         fn list(&self, _: SessionGeneration) -> Result<Vec<RecoveryEntry>, RecoveryRefused> {
             let map = self.0.lock().unwrap();
-            Ok(map.iter().map(|(id, (base, _))| RecoveryEntry { file_id: id.clone(), saved_at: 0, base: *base }).collect())
+            Ok(map
+                .iter()
+                .map(|(id, (base, _))| RecoveryEntry {
+                    file_id: id.clone(),
+                    saved_at: 0,
+                    base: *base,
+                })
+                .collect())
         }
         fn take(&self, _: SessionGeneration, id: &str) -> Result<Zeroizing<Vec<u8>>, RecoveryRefused> {
-            self.0.lock().unwrap().get(id).map(|(_, b)| Zeroizing::new(b.clone())).ok_or(RecoveryRefused::NotFound)
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|(_, b)| Zeroizing::new(b.clone()))
+                .ok_or(RecoveryRefused::NotFound)
         }
         fn discard(&self, _: SessionGeneration, id: &str) -> Result<(), RecoveryRefused> {
             self.0.lock().unwrap().remove(id);
@@ -438,7 +477,10 @@ mod content_id_tests {
         let (fake, r) = store();
         // Typed (content 3): the flushed draft is stamped, differs from the opened content, so the band shows.
         r.sink("f", 4, true)(&bytes("typed"), Some(3));
-        assert_eq!(split_content_id(&Zeroizing::new(fake.0.lock().unwrap().get("f").unwrap().1.clone())).0, Some(3));
+        assert_eq!(
+            split_content_id(&Zeroizing::new(fake.0.lock().unwrap().get("f").unwrap().1.clone())).0,
+            Some(3)
+        );
         assert!(r.offer_against("f", Some((4, 0))).is_some());
         // Undo all (content 0): the flushed draft equals the saved content, so reopening shows no band.
         r.sink("g", 4, true)(&bytes("same"), Some(0));
