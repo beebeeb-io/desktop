@@ -65,11 +65,13 @@ impl EngineBridge {
     fn modify_changes_nothing(
         &self,
         file_id: &str,
-        contract: Option<&FileContractState>,
         contents_path: &str,
         opened: Option<&std::fs::File>,
     ) -> bool {
-        let Some(contract) = contract else { return false };
+        // The item's own contract: `start_finder_modify` hands one back for a shared item only.
+        let Ok(Some(contract)) = self.db.get_file_contract_state(file_id) else {
+            return false;
+        };
         if contract.item_kind != ItemKind::File {
             return false;
         }
@@ -534,7 +536,7 @@ impl EngineBridge {
         };
         if skip_same_content
             && sealed.is_none()
-            && self.modify_changes_nothing(&file_id, item_contract.as_ref(), &contents_path, contents)
+            && self.modify_changes_nothing(&file_id, &contents_path, contents)
         {
             // Answered as done: the reply reads the item back from its row, which is the version the system holds.
             tracing::info!(file_id = %file_id, "modify carries the file's own bytes; nothing queued");

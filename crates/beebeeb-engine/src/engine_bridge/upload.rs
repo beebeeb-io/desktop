@@ -570,7 +570,7 @@ impl EngineBridge {
                     None
                 }
             },
-            (Some(_), Some(_)) if !sealed_office => staged_hash,
+            (Some(_), Some(_)) if !sealed_office => None,
             _ => None,
         };
         let master_key = self.api.master_key();
@@ -627,6 +627,19 @@ impl EngineBridge {
                 return Err(e.into());
             }
         };
+        // dm-214: a Finder write's landing leaves the place's agreed content alone (`place_written` is false), so the
+        // hash of what it sent is recorded here, for the version it produced: while no later write of the file is
+        // held and no newer version has come, the next modify of these same bytes uploads nothing.
+        if let Some(hash) = staged_hash.as_deref()
+            && !sealed_office
+            && !self.db.has_finder_write(server_file_id.as_str()).unwrap_or(true)
+            && let Ok(Some(contract)) = self.db.get_file_contract_state(server_file_id.as_str())
+            && contract.current_version == produced.version_number
+        {
+            if let Err(e) = self.db.record_local_baseline(server_file_id.as_str(), produced.version_number, hash) {
+                tracing::warn!(file_id = %server_file_id, error = %e, "landing: could not record the sent content's hash");
+            }
+        }
         for (successor, reason) in &landed.parked_successors {
             log_parked(successor, Some(server_file_id.as_str()), *reason);
         }

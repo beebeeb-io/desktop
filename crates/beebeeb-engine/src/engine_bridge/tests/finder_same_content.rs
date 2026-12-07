@@ -35,7 +35,14 @@ async fn identical_bytes_with_a_new_mtime_queue_no_upload() {
     agreed(&bridge, b"kept bytes");
     let before = versions(&server);
     let out = modify(&bridge, dir.path(), b"kept bytes");
-    assert!(matches!(out.outcome, FinderWriteOutcome::Queued { ignored: false, file_id: Some(_), .. }));
+    assert!(matches!(
+        out.outcome,
+        FinderWriteOutcome::Queued {
+            ignored: false,
+            file_id: Some(_),
+            ..
+        }
+    ));
     assert!(!bridge.db.has_finder_write(ID).unwrap(), "no write queued");
     assert_eq!(bridge.db.get_file(ID).unwrap().unwrap().status, FileStatus::Local);
     drain_upload_queue(&bridge, dir.path()).await;
@@ -56,7 +63,11 @@ async fn one_changed_byte_uploads_and_records_the_new_agreed_hash() {
     drain_upload_queue(&bridge, dir.path()).await;
     assert_eq!(versions(&server), before + 1);
     let contract = bridge.db.get_file_contract_state(ID).unwrap().unwrap();
-    assert_eq!(contract.local_hash, Some(sha(b"kept bytez")), "the landing stored the hash");
+    assert_eq!(
+        contract.local_hash,
+        Some(sha(b"kept bytez")),
+        "the landing stored the hash"
+    );
     assert_eq!(contract.local_base_version, contract.current_version);
     // The same bytes again now change nothing; the old ones are an edit.
     modify(&bridge, dir.path(), b"kept bytez");
@@ -123,7 +134,10 @@ impl std::io::Read for Zeros {
 #[test]
 fn a_400_mb_file_is_hashed_streamed() {
     let total = 400u64 * 1024 * 1024;
-    let mut reader = Zeros { left: total, biggest: 0 };
+    let mut reader = Zeros {
+        left: total,
+        biggest: 0,
+    };
     let streamed = super::super::finder_edit::sha256_streamed(&mut reader).unwrap();
     assert_eq!(reader.left, 0, "all of it was read");
     assert!(
@@ -134,6 +148,9 @@ fn a_400_mb_file_is_hashed_streamed() {
     // Same digest as hashing the file the one-shot way, on a small zero file.
     let small = vec![0u8; 3 * 1024 * 1024 + 7];
     let mut cursor = std::io::Cursor::new(small.clone());
-    assert_eq!(super::super::finder_edit::sha256_streamed(&mut cursor).unwrap(), sha(&small));
+    assert_eq!(
+        super::super::finder_edit::sha256_streamed(&mut cursor).unwrap(),
+        sha(&small)
+    );
     assert_eq!(streamed.len(), 64);
 }
