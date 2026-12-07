@@ -94,16 +94,68 @@ pub(crate) struct Tap {
     recovery: Recovery,
     file_id: String,
     base: i64,
+    /// The content id the saved document has (`None`: no save holds the session's document, e.g. a restored draft).
+    clean: Option<u64>,
+    /// The content id the editor last answered.
+    last: Option<u64>,
+    /// This session wrote a blob (so only this session's own draft is ever dropped).
+    kept: bool,
 }
 
 impl Tap {
     pub(crate) fn new(recovery: Recovery, file_id: &str, base: i64) -> Tap {
-        Tap { recovery, file_id: file_id.to_string(), base }
+        // A fresh session starts on the saved document, content id 0.
+        Tap { recovery, file_id: file_id.to_string(), base, clean: Some(0), last: None, kept: false }
     }
 
-    /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on.
-    pub(crate) fn keep(&self, bytes: &Zeroizing<Vec<u8>>) {
-        let _ = self.recovery.keep(&self.file_id, self.base, bytes);
+    /// The session's document is the restored draft: no content id of it is a saved one.
+    pub(crate) fn not_clean(&mut self) {
+        self.clean = None;
+    }
+
+    fn is_clean(&self) -> bool {
+        self.clean.is_some() && self.last == self.clean
+    }
+
+    fn drop_draft(&mut self) {
+        if self.kept {
+            self.recovery.discard(&self.file_id);
+            self.kept = false;
+        }
+    }
+
+    /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on. Nothing is
+    /// kept while the editor's content is the saved one (a late snapshot of an earlier state is not a draft).
+    pub(crate) fn keep(&mut self, bytes: &Zeroizing<Vec<u8>>) {
+        if self.is_clean() {
+            return;
+        }
+        if self.recovery.keep(&self.file_id, self.base, bytes) {
+            self.kept = true;
+        }
+    }
+
+    /// The editor answered content id `content`: back at the saved one, the draft is dropped.
+    pub(crate) fn edited(&mut self, content: u64) {
+        self.last = Some(content);
+        if self.is_clean() {
+            self.drop_draft();
+        }
+    }
+
+    /// A save of content id `content` was handed over: that is the saved document now.
+    pub(crate) fn saved(&mut self, content: u64) {
+        self.clean = Some(content);
+        if self.is_clean() {
+            self.drop_draft();
+        }
+    }
+
+    /// The editor closes: a draft equal to the saved document goes.
+    pub(crate) fn closing(&mut self) {
+        if self.is_clean() {
+            self.drop_draft();
+        }
     }
 }
 
@@ -166,7 +218,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let scratch = self.engine.office_scratch(session);
         let mut view = (self.office.edit_opener)(&shown.helper, kind, bytes, wake, scratch);
         view.set_kept(shown.kept);
-        view.set_recovery(store, file_id, blob_base);
+        view.set_recovery_restored(store, file_id, blob_base);
         view.push_answer(EditAnswer::Restored { at: offer.at });
         if let Some(mut old) = shown.view.replace(view) {
             old.close(CloseWhy::Closed);
