@@ -544,11 +544,19 @@ impl EngineBridge {
         // Task 1640: a sync-folder upload (no write id) records what it sent as the content this
         // device now agrees with the server on. A Finder write's copy is not read again.
         // A sealed Office save is not hashed from its staged blob (that is not the content that was sent).
-        let sealed_office = op
+        let op_metadata = op
             .metadata_json
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .is_some_and(|metadata| super::finder_edit::is_sealed_office(&metadata));
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let sealed_office = op_metadata
+            .as_ref()
+            .is_some_and(super::finder_edit::is_sealed_office);
+        // A Finder write: the hash of its staged copy, taken when it was queued (dm-214), so the next modify of the
+        // same bytes is recognised without reading the copy again.
+        let staged_hash = op_metadata
+            .as_ref()
+            .and_then(|metadata| metadata[super::finder_edit::CONTENT_SHA256_KEY].as_str())
+            .map(str::to_string);
         let completed_payload_hash = match (claim.and_then(|c| c.write.as_ref()), payload_path.as_deref()) {
             (None, Some(_)) if sealed_office => None,
             (None, Some(path)) => match sha256_file_hex(Path::new(path)) {
@@ -562,6 +570,7 @@ impl EngineBridge {
                     None
                 }
             },
+            (Some(_), Some(_)) if !sealed_office => staged_hash,
             _ => None,
         };
         let master_key = self.api.master_key();

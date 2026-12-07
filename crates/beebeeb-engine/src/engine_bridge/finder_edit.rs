@@ -19,7 +19,89 @@ pub(crate) fn is_sealed_office(metadata: &serde_json::Value) -> bool {
     metadata[STAGED_SEAL_KEY].as_str() == Some(STAGED_SEAL_OFFICE)
 }
 
+/// The most one read of a content hash asks for: a file of any size is hashed in steps of this, never read whole.
+pub(crate) const STREAM_HASH_CHUNK: usize = 1024 * 1024;
+
+/// The metadata key of the SHA-256 of the staged copy a modify uploads; the landing records it as the agreed content.
+pub(crate) const CONTENT_SHA256_KEY: &str = "content_sha256";
+
+/// SHA-256 (hex) of everything `reader` yields, read in steps of [`STREAM_HASH_CHUNK`].
+pub(crate) fn sha256_streamed<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_HASH_CHUNK];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The hash of the modify's new bytes: the open file the system handed over (from its start, and left at its start),
+/// else the file at `path`.
+fn hash_modify_contents(path: &str, opened: Option<&std::fs::File>) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    match opened {
+        Some(file) => {
+            let mut file = file;
+            file.seek(SeekFrom::Start(0))?;
+            let hash = sha256_streamed(&mut file);
+            file.seek(SeekFrom::Start(0))?;
+            hash
+        }
+        None => sha256_streamed(&mut std::fs::File::open(path)?),
+    }
+}
+
 impl EngineBridge {
+    /// Whether a File Provider content modify carries the bytes the file already has: nothing to send (dm-214; RC38: a
+    /// reimport rewrote kept files, the system called modify, and each got a new server version with no edit).
+    /// The file's agreed content is its recorded hash at the current version, else (none recorded) the engine's own cached
+    /// copy. Any doubt (a queued write of the file, a row that is not plainly `local`, a read that fails) is `false`: upload.
+    fn modify_changes_nothing(
+        &self,
+        file_id: &str,
+        contract: Option<&FileContractState>,
+        contents_path: &str,
+        opened: Option<&std::fs::File>,
+    ) -> bool {
+        let Some(contract) = contract else { return false };
+        if contract.item_kind != ItemKind::File {
+            return false;
+        }
+        if self.db.has_finder_write(file_id).unwrap_or(true) || self.db.sync_folder_upload_queued(file_id).unwrap_or(true)
+        {
+            return false;
+        }
+        if !matches!(self.db.get_file(file_id), Ok(Some(row)) if row.status == FileStatus::Local) {
+            return false;
+        }
+        let disk_len = match opened {
+            Some(file) => file.metadata().map(|m| m.len()),
+            None => std::fs::metadata(contents_path).map(|m| m.len()),
+        };
+        let Ok(disk_len) = disk_len else { return false };
+        let agreed = match (&contract.local_hash, contract.cache_path.as_deref()) {
+            (Some(hash), _) => (contract.local_base_version == contract.current_version).then(|| hash.clone()),
+            (None, Some(cache)) if !cache.is_empty() && cache != contents_path => {
+                match std::fs::metadata(cache) {
+                    Ok(meta) if meta.is_file() && meta.len() == disk_len => sha256_file_hex(Path::new(cache)).ok(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(agreed) = agreed else { return false };
+        match hash_modify_contents(contents_path, opened) {
+            Ok(hash) => hash == agreed,
+            Err(_) => false,
+        }
+    }
+
     /// [`Self::queue_file_provider_create_from`] reading the contents by path.
     #[cfg(any(test, feature = "test-support"))]
     pub fn queue_file_provider_create(&self, target: FinderWriteTarget) -> anyhow::Result<FpWrite> {
@@ -362,6 +444,9 @@ impl EngineBridge {
         });
         if sealed.is_some() {
             payload[STAGED_SEAL_KEY] = serde_json::json!(STAGED_SEAL_OFFICE);
+        } else if let Ok(hash) = sha256_file_hex(Path::new(&staged_path)) {
+            // The landing records it as the content this device agrees with the server on.
+            payload[CONTENT_SHA256_KEY] = serde_json::json!(hash);
         }
         apply_shared_context(&mut payload, item_contract);
         Ok(PreparedFinderModify {
@@ -389,7 +474,7 @@ impl EngineBridge {
         target: FinderWriteTarget,
         contents: Option<&std::fs::File>,
     ) -> anyhow::Result<FpWrite> {
-        self.queue_modify_staging(target, contents, None)
+        self.queue_modify_staging(target, contents, None, true)
     }
 
     /// [`Self::queue_file_provider_modify_from`] for an Office save: the staged copy is sealed (core's account-bound
@@ -400,7 +485,7 @@ impl EngineBridge {
         office: &SealedOffice<'_>,
     ) -> anyhow::Result<FpWrite> {
         anyhow::ensure!(target.contents_path.is_some(), "a sealed save carries contents");
-        self.queue_modify_staging(target, None, Some(office))
+        self.queue_modify_staging(target, None, Some(office), false)
     }
 
     /// The viewer-edit save's queueing: `held` is the bytes in a file; `seal_kind` `Some` stages `bytes` sealed instead.
@@ -413,7 +498,7 @@ impl EngineBridge {
     ) -> anyhow::Result<FpWrite> {
         match seal_kind {
             Some(kind) => self.queue_office_modify_sealed(target, &SealedOffice { bytes, kind }),
-            None => self.queue_file_provider_modify_from(target, held),
+            None => self.queue_modify_staging(target, held, None, false),
         }
     }
 
@@ -422,6 +507,7 @@ impl EngineBridge {
         mut target: FinderWriteTarget,
         contents: Option<&std::fs::File>,
         sealed: Option<&SealedOffice<'_>>,
+        skip_same_content: bool,
     ) -> anyhow::Result<FpWrite> {
         let mut present_as = None;
         if let Some(requested_id) = target.file_id.clone()
@@ -446,6 +532,24 @@ impl EngineBridge {
         else {
             return Ok(FpWrite::plain(ignored_finder_item(&target.filename)));
         };
+        if skip_same_content
+            && sealed.is_none()
+            && self.modify_changes_nothing(&file_id, item_contract.as_ref(), &contents_path, contents)
+        {
+            // Answered as done: the reply reads the item back from its row, which is the version the system holds.
+            tracing::info!(file_id = %file_id, "modify carries the file's own bytes; nothing queued");
+            return Ok(FpWrite {
+                outcome: FinderWriteOutcome::Queued {
+                    op_id: "unchanged".to_string(),
+                    file_id: Some(file_id),
+                    kind: OperationKind::UploadVersion,
+                    ignored: false,
+                    message: "unchanged content; nothing to upload".to_string(),
+                },
+                token: None,
+                present_as,
+            });
+        }
         let prepared =
             self.prepare_finder_modify(&target, &contents_path, contents, &file_id, item_contract.as_ref(), sealed)?;
         let op_id = uuid::Uuid::new_v4().to_string();
