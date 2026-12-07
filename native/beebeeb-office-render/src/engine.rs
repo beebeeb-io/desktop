@@ -613,15 +613,15 @@ mod tests {
     /// An xlsx edit open parses the workbook once (the editor), and its sheet list is the viewer reader's own.
     #[test]
     fn xlsx_edit_open_parses_once() {
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sheets-3.xlsx")).unwrap();
+        let bytes: &[u8] = include_bytes!("../tests/fixtures/sheets-3.xlsx");
         let before = BOOK_PARSES.with(|n| n.get());
-        let doc = Office.open_edit(EditKind::Xlsx, &bytes).unwrap();
+        let doc = Office.open_edit(EditKind::Xlsx, bytes).unwrap();
         assert_eq!(
             BOOK_PARSES.with(|n| n.get()),
             before,
             "the viewer's reader must not parse it again"
         );
-        let viewed = Office.open(DocKind::Xlsx, &bytes).unwrap();
+        let viewed = Office.open(DocKind::Xlsx, bytes).unwrap();
         assert_eq!(BOOK_PARSES.with(|n| n.get()), before + 1);
         assert_eq!(doc.opened(), viewed.opened(), "same sheet list from the edit document");
     }
