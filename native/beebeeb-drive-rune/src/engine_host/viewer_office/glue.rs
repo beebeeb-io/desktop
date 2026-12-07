@@ -260,6 +260,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                                     | crate::frames::viewers::source::Origin::ThisPcSyncOff
                             );
                             crate::office_log::open_bytes(here, ms, bytes.len() as u64 / 1024);
+                            super::note_open_read(here, pressed, ms);
                             (session, bytes)
                         })
                     }))

@@ -699,6 +699,8 @@ pub(crate) struct OfficeView {
     measures: Vec<Measure>,
     /// Key-to-pixels times of this document, in ms (logged as p50/p95 when it closes).
     samples: Vec<u64>,
+    /// The open's clock until its first page is drawn (then None).
+    open_times: Option<OpenTimes>,
 }
 
 /// The document as the helper serialised it, for request `id`.
@@ -724,6 +726,56 @@ fn view_kind(kind: EditKind) -> OfficeKind {
         EditKind::Docx => OfficeKind::Docx,
         EditKind::Xlsx => OfficeKind::Xlsx,
         EditKind::Pptx => OfficeKind::Pptx,
+    }
+}
+
+/// What the read of the bytes took, noted by the reading worker for the view opened on them next (one open at a time).
+static LAST_READ: Mutex<Option<ReadNote>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ReadNote {
+    here: bool,
+    pressed: Instant,
+    read_ms: u64,
+}
+
+/// The reading worker: the bytes are in hand `read_ms` after the press at `pressed`; `here`: the copy on this Mac.
+pub(crate) fn note_open_read(here: bool, pressed: Instant, read_ms: u64) {
+    if let Ok(mut last) = LAST_READ.lock() {
+        *last = Some(ReadNote { here, pressed, read_ms });
+    }
+}
+
+/// One open's clock, from the press to the first page drawn. Logs once, as numbers: no name, no path.
+struct OpenTimes {
+    note: ReadNote,
+    opened: Instant,
+    loaded: Option<Instant>,
+}
+
+impl OpenTimes {
+    /// The note the reader left (none: a new document, or a test's view, is not timed).
+    fn take() -> Option<OpenTimes> {
+        let note = LAST_READ.lock().ok()?.take()?;
+        Some(OpenTimes { note, opened: Instant::now(), loaded: None })
+    }
+
+    fn mark_loaded(&mut self) {
+        self.loaded.get_or_insert_with(Instant::now);
+    }
+
+    /// The first page is drawn: the one line of this open.
+    fn finish(self) {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let loaded = self.loaded.unwrap_or(self.opened);
+        tracing::info!(
+            total_ms = ms(self.note.pressed.elapsed()),
+            read_ms = self.note.read_ms,
+            here = self.note.here,
+            load_ms = ms(loaded.saturating_duration_since(self.opened)),
+            first_page_ms = ms(loaded.elapsed()),
+            "office open: total"
+        );
     }
 }
 
@@ -773,6 +825,7 @@ impl OfficeView {
     /// state now.
     pub(crate) fn on(host: Option<Box<dyn Host>>, kind: OfficeKind) -> OfficeView {
         let host = if doc_kind(kind).is_some() { host } else { None };
+        let host_live = host.is_some();
         let mut view = OfficeView {
             host: RefCell::new(host),
             kind,
@@ -802,6 +855,7 @@ impl OfficeView {
             keys: VecDeque::new(),
             measures: Vec::new(),
             samples: Vec::new(),
+            open_times: if host_live { OpenTimes::take() } else { None },
         };
         let state = match view.host.get_mut() {
             Some(host) => host.state(),
@@ -1554,6 +1608,15 @@ impl OfficeView {
             wipe_state(state);
             return;
         }
+        match phase {
+            Phase::Pages(_) | Phase::Sheets(_) => {
+                if let Some(times) = self.open_times.as_mut() {
+                    times.mark_loaded();
+                }
+            }
+            Phase::State(ViewState::Opening) => {}
+            _ => self.open_times = None,
+        }
         // Whatever was open before goes, whatever this one is.
         self.forget();
         // An editing session that ends is told once: the document on screen is no longer live.
@@ -1669,6 +1732,9 @@ impl OfficeView {
             },
         );
         self.drawn(out.key);
+        if let Some(times) = self.open_times.take() {
+            times.finish();
+        }
         if missing_content {
             let model = self.model.get_mut();
             match &mut model.body {
@@ -1814,4 +1880,47 @@ fn set_deck_count(deck: &mut DeckBody, count: u32) {
     deck.view.slides = (1..=count).map(|n| SlideThumb { n }).collect();
     deck.view.count = count;
     deck.view.current = deck.view.current.clamp(1, count.max(1));
+}
+
+#[cfg(test)]
+mod open_total_tests {
+    use super::*;
+    use crate::log_file::{AppLog, FILE_NAME, MAX_FILE_BYTES};
+
+    /// One line per open, the numbers in order, nothing of the file; a second finish (a second picture) writes nothing.
+    #[test]
+    fn open_total_line_once_in_order_without_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AppLog::open(dir.path(), MAX_FILE_BYTES).expect("the log opens");
+        tracing::subscriber::with_default(log, || {
+            let note = ReadNote {
+                here: true,
+                pressed: Instant::now(),
+                read_ms: 42,
+            };
+            let mut times = OpenTimes {
+                note,
+                opened: Instant::now(),
+                loaded: None,
+            };
+            times.mark_loaded();
+            let mut slot = Some(times);
+            for _ in 0..2 {
+                if let Some(times) = slot.take() {
+                    times.finish();
+                }
+            }
+        });
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("office open: total")).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let at = |key: &str| lines[0].find(key).unwrap_or_else(|| panic!("{key} in {}", lines[0]));
+        let order = ["total_ms=", "read_ms=42", "here=true", "load_ms=", "first_page_ms="].map(at);
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "fields in order: {}", lines[0]);
+        assert!(
+            !lines[0].contains('/') && !lines[0].contains('\\'),
+            "no path: {}",
+            lines[0]
+        );
+    }
 }
