@@ -198,11 +198,10 @@ fn tap_close_clean_drops_and_close_unsaved_keeps() {
 }
 
 #[test]
-fn tap_never_drops_a_draft_it_did_not_write() {
+fn tap_back_at_saved_drops_a_draft_it_did_not_write() {
     let (fake, recovery) = store();
     recovery.keep(FILE, 1, &bytes("older crash"));
     let mut tap = Tap::new(recovery, FILE, 1);
     tap.edited(0);
-    tap.closing();
-    assert!(fake.blobs.lock().unwrap().contains_key(FILE));
+    assert!(fake.blobs.lock().unwrap().is_empty(), "back at the saved content: the older draft goes too");
 }

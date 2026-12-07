@@ -358,6 +358,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         waker.wake();
                     });
                     let wake_again = wake.clone();
+                    let recovery = (shown.edit.is_some()).then(|| {
+                        recovery::Recovery::new(Arc::new(recovery::EngineBlobs(self.engine.clone())), shown.session)
+                    });
+                    // An old draft (no content id) equal to the opened bytes is the opened document: dropped.
+                    if let Some(recovery) = &recovery {
+                        recovery.drop_if_same(&shown.file_id, &bytes);
+                    }
                     let mut view = match shown.edit {
                         Some(edit) => {
                             let scratch = engine.office_scratch(shown.session);
@@ -368,11 +375,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     if shown.edit.is_some() {
                         view.set_wake(wake_again);
                         self.engine.office_install_session_end_hook();
-                        let recovery = recovery::Recovery::new(
-                            Arc::new(recovery::EngineBlobs(self.engine.clone())),
-                            shown.session,
-                        );
-                        view.set_recovery(recovery, &shown.file_id, shown.base);
+                        if let Some(recovery) = recovery {
+                            view.set_recovery(recovery, &shown.file_id, shown.base);
+                        }
                     }
                     view.set_kept(shown.kept);
                     shown.view = Some(view);
