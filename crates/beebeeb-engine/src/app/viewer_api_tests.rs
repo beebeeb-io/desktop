@@ -1247,3 +1247,34 @@ fn an_open_fetches_its_first_bytes_within_two_seconds_while_uploads_hold_the_eng
         "first bytes after {first:?}"
     );
 }
+
+/// Dm-211: the local read of a 6 KB file, cold then warm (prints where the time goes; the bound is loose).
+#[test]
+fn a_small_local_copy_is_read_fast() {
+    let fake = fake("small-local");
+    let engine = engine_at("http://127.0.0.1:9");
+    signed_in(&engine, &fake.first);
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, Some(&vec![b'x'; 6 * 1024]));
+    db.record_local_baseline(NOTE, 1, "invented-agreed-hash").unwrap();
+    for round in 0..3 {
+        let at = std::time::Instant::now();
+        let copy = opened(local(&engine, NOTE, NO_LIMIT));
+        eprintln!("DM211 round {round}: {:?} for {} bytes", at.elapsed(), copy.bytes.len());
+        assert!(at.elapsed() < std::time::Duration::from_millis(250), "{:?}", at.elapsed());
+    }
+    // As on a Mac: Finder's copy (a test port: no File Provider call, so only the engine's part is timed).
+    use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    let finder = tempfile::tempdir().unwrap();
+    let finders_copy = finder.path().join("Invented note.txt");
+    std::fs::write(&finders_copy, vec![b'x'; 6 * 1024]).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(NOTE, &finders_copy);
+    with_finder_copies(port, || {
+        db.set_status(NOTE, FileStatus::Local).unwrap();
+        for round in 0..3 {
+            let at = std::time::Instant::now();
+            let copy = opened(local(&engine, NOTE, NO_LIMIT));
+            eprintln!("DM211 finder round {round}: {:?} for {} bytes", at.elapsed(), copy.bytes.len());
+        }
+    });
+}
