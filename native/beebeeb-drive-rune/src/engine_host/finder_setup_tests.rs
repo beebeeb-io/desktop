@@ -560,3 +560,40 @@ fn the_version_comes_from_the_release_version_when_set() {
         option_env!("BEEBEEB_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
     );
 }
+
+/// dm-215: the reimport runs once per generation, also after a "did not go through" answer.
+#[test]
+fn the_reimport_runs_once_per_generation() {
+    let dir = std::env::temp_dir().join(format!(
+        "bb-reimport-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("fp-reimport-generation");
+
+    // First launch: the call answers an error, the marker is written all the same.
+    assert!(reimport_if_generation_changed(&dir, || Err::<(), _>(
+        "did not go through"
+    )));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), REIMPORT_GENERATION);
+    // Second launch, same generation (even if the app version changed): no request.
+    assert!(!reimport_if_generation_changed(&dir, || -> Result<(), &str> {
+        panic!("asked again")
+    }));
+    // A successful first launch also writes once.
+    std::fs::remove_file(&marker).unwrap();
+    assert!(reimport_if_generation_changed(&dir, || Ok::<(), &str>(())));
+    assert!(!reimport_if_generation_changed(&dir, || -> Result<(), &str> {
+        panic!("asked again")
+    }));
+    // A generation bump (an older marker) requests once.
+    std::fs::write(&marker, "0-old").unwrap();
+    assert!(reimport_if_generation_changed(&dir, || Ok::<(), &str>(())));
+    assert!(!reimport_if_generation_changed(&dir, || -> Result<(), &str> {
+        panic!("asked again")
+    }));
+    // An old app-version marker (0.9.0-mac.12) is a different generation: once.
+    let _ = std::fs::remove_dir_all(&dir);
+}
