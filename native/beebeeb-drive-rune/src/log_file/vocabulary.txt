@@ -155,6 +155,7 @@ candidates
 cannot
 cap
 capped
+carries
 category
 cf
 cf_callback_info
@@ -632,6 +633,7 @@ missing
 mixed
 mode
 modifier
+modify
 more
 move
 moved
