@@ -40,8 +40,8 @@
 //! Must not: log a name, an id or a path.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
@@ -53,20 +53,20 @@ use rune::Pixels;
 use super::files_trash::TrashCalls;
 use super::log;
 use super::media::HelperPicture;
+use super::preview_upgrade::{EngineUpgrades, HostDecoder, PreviewUpgrades, UpgradeFrom, UpgradeState, Upgrader};
 use super::stamp::{Stamp, stamp};
 use super::thumbs::EngineThumbStore;
-use crate::frames::files::source::{Action, ActionError, Change};
-use super::preview_upgrade::{EngineUpgrades, HostDecoder, PreviewUpgrades, Upgrader, UpgradeFrom, UpgradeState};
-use beebeeb_engine::photo_previews::{PreviewGrade, PreviewSetting, PreviewState};
-use beebeeb_engine::preview_store::{PictureFormat, StoredPicture};
-use crate::frames::photos::source::{
-    OlderPreview, Answered, BackupStatus, Day, Detail, Device, DeviceKind, Folder, Kind, Left, Loaded, Photo, PhotoId, PhotosSource,
-    OriginalAnswer, Pumped, Shape, SourceRef, StripItem, Totals, Viewing,
-};
 use crate::engine_host::viewer::viewer_picture;
+use crate::frames::files::source::{Action, ActionError, Change};
+use crate::frames::photos::source::{
+    Answered, BackupStatus, Day, Detail, Device, DeviceKind, Folder, Kind, Left, Loaded, OlderPreview, OriginalAnswer,
+    Photo, PhotoId, PhotosSource, Pumped, Shape, SourceRef, StripItem, Totals, Viewing,
+};
 use crate::media::StopReason;
 use crate::media::player::{MediaItem, PlayerHandle, Press, Refusal};
 use crate::source::DriveItem;
+use beebeeb_engine::photo_previews::{PreviewGrade, PreviewSetting, PreviewState};
+use beebeeb_engine::preview_store::{PictureFormat, StoredPicture};
 use beebeeb_media_protocol::KindHint;
 
 #[cfg(test)]
@@ -282,7 +282,12 @@ fn look_at<C: CredentialStores>(
     file_id: &str,
     states: &Mutex<StatesHeld>,
 ) -> Looked {
-    let unknown = Looked { verdict: Verdict::Unknown, stored: None, setting: None, failed: true };
+    let unknown = Looked {
+        verdict: Verdict::Unknown,
+        stored: None,
+        setting: None,
+        failed: true,
+    };
     let Ok(setting) = engine.photo_previews_setting_for(session) else {
         return unknown;
     };
@@ -304,7 +309,10 @@ fn look_at<C: CredentialStores>(
         }
     };
     let state = map.get(file_id);
-    let local = matches!(engine.local_picture_copy_for(session, file_id, ORIGINAL_MAX), Ok(Some(_)));
+    let local = matches!(
+        engine.local_picture_copy_for(session, file_id, ORIGINAL_MAX),
+        Ok(Some(_))
+    );
     let wanted = state.filter(|state| state.has_preview);
     let stored = wanted.and_then(|state| {
         let picture = engine.stored_preview_for(session, file_id, state).ok()?;
@@ -312,12 +320,20 @@ fn look_at<C: CredentialStores>(
         Some((decode_stored(&picture)?, words))
     });
     let failed = wanted.is_some() && stored.is_none();
-    Looked { verdict: verdict_of(state, setting, local, is_own(file_id)), stored, setting: Some(setting), failed }
+    Looked {
+        verdict: verdict_of(state, setting, local, is_own(file_id)),
+        stored,
+        setting: Some(setting),
+        failed,
+    }
 }
 
 /// Whether `file_id` is the account's own file (an owner id), not one another person shared.
 fn is_own(file_id: &str) -> bool {
-    matches!(beebeeb_core::item_id::item_class(file_id), Ok(beebeeb_core::item_id::ItemClass::Owner))
+    matches!(
+        beebeeb_core::item_id::item_class(file_id),
+        Ok(beebeeb_core::item_id::ItemClass::Owner)
+    )
 }
 
 /// A stored preview as pixels, on this (a worker's) thread: JPEG, PNG and WebP in this process as every picture
@@ -371,11 +387,20 @@ pub(crate) fn original_refused_for(name: &str) -> Option<&'static str> {
     if HelperPicture::of_name(name).is_some_and(|kind| !kind.decoder_missing()) {
         return None;
     }
-    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
     Some(match ext.as_str() {
         "heic" | "heif" => crate::frames::viewers::refusal_text::HEIC_WORDS,
-        "dng" | "cr2" | "cr3" | "arw" | "nef" | "raf" | "orf" | "rw2" => crate::frames::viewers::refusal_text::RAW_WORDS,
-        _ => concat!("This format can\u{2019}t be shown at full size on ", beebeeb_engine::device_word!(), " yet. This is the preview."),
+        "dng" | "cr2" | "cr3" | "arw" | "nef" | "raf" | "orf" | "rw2" => {
+            crate::frames::viewers::refusal_text::RAW_WORDS
+        }
+        _ => concat!(
+            "This format can\u{2019}t be shown at full size on ",
+            beebeeb_engine::device_word!(),
+            " yet. This is the preview."
+        ),
     })
 }
 
@@ -384,7 +409,8 @@ const ORIGINAL_MAX: u64 = 256 * 1024 * 1024;
 
 /// What a test's download answers in the engine's place: calls `progress` as it goes, then hands back the bytes.
 #[cfg(test)]
-type FakeFetch = Box<dyn FnOnce(&(dyn Fn(u64, u64) + Send + Sync), &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, ()> + Send>;
+type FakeFetch =
+    Box<dyn FnOnce(&(dyn Fn(u64, u64) + Send + Sync), &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, ()> + Send>;
 
 /// The picture decoders of this source, started with the first original.
 fn decoders() -> &'static rune::ImageCache {
@@ -510,7 +536,10 @@ impl<C: CredentialStores> EnginePhotos<C> {
     /// Starts no thread and reads nothing.
     pub fn new(engine: Arc<Engine<C>>, thumbs: Arc<EngineThumbStore<C>>) -> Self {
         let (answers, inbox) = mpsc::channel();
-        let upgrades = Arc::new(Upgrader::new(Arc::new(EngineUpgrades(engine.clone())), Arc::new(HostDecoder)));
+        let upgrades = Arc::new(Upgrader::new(
+            Arc::new(EngineUpgrades(engine.clone())),
+            Arc::new(HostDecoder),
+        ));
         Self {
             trash: TrashCalls::new(engine.clone()),
             engine,
@@ -574,18 +603,25 @@ impl<C: CredentialStores> EnginePhotos<C> {
         let (file_id, session) = (view.file_id.clone(), view.stamp.0);
         #[cfg(test)]
         let fake = self.look_says.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let started = std::thread::Builder::new().name("photos-preview".into()).spawn(move || {
-            let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                #[cfg(test)]
-                if let Some(fake) = fake {
-                    return fake;
-                }
-                look_at(&engine, session, &file_id, &states)
-            }))
-            .unwrap_or(Looked { verdict: Verdict::Unknown, stored: None, setting: None, failed: true });
-            let _ = answers.send(Answer::Preview(number, file_id, Box::new(looked)));
-            engine.wake_host();
-        });
+        let started = std::thread::Builder::new()
+            .name("photos-preview".into())
+            .spawn(move || {
+                let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if let Some(fake) = fake {
+                        return fake;
+                    }
+                    look_at(&engine, session, &file_id, &states)
+                }))
+                .unwrap_or(Looked {
+                    verdict: Verdict::Unknown,
+                    stored: None,
+                    setting: None,
+                    failed: true,
+                });
+                let _ = answers.send(Answer::Preview(number, file_id, Box::new(looked)));
+                engine.wake_host();
+            });
         if started.is_err() {
             log("photos: could not start the worker");
             view.loading = None;
@@ -601,7 +637,10 @@ impl<C: CredentialStores> EnginePhotos<C> {
         }
         let stamp = stamp(&self.engine);
         let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
-        if !hold.as_ref().is_some_and(|view| view.file_id == photo.id && view.stamp == stamp) {
+        if !hold
+            .as_ref()
+            .is_some_and(|view| view.file_id == photo.id && view.stamp == stamp)
+        {
             if let Some(old) = hold.as_mut().filter(|old| old.first.is_some()) {
                 old.log_open();
             }
@@ -644,7 +683,9 @@ impl<C: CredentialStores> EnginePhotos<C> {
     /// or the large one is on its way, "Thumbnail" when only the medium one could be had, the stored preview's size
     /// and format once it shows; empty (the chip's "Preview") over the large thumbnail alone.
     fn preview_picture(&self, id: PhotoId) -> (Option<Pixels>, String) {
-        let Some(photo) = self.file_of(id) else { return (None, String::new()) };
+        let Some(photo) = self.file_of(id) else {
+            return (None, String::new());
+        };
         let (picture, shown) = if let Some(stored) = self.stored_preview(id) {
             (Some(stored), Some(Shown::Stored))
         } else if let Some(large) = self.thumbs.picture(&photo.id, ThumbCut::Whole) {
@@ -667,8 +708,11 @@ impl<C: CredentialStores> EnginePhotos<C> {
             view.last = shown;
         }
         let looking = view.loading.is_some() || !view.asked;
+        let original_held = self.original(id).is_some();
         let words = match shown {
             Some(Shown::Stored) => view.words.clone(),
+            // dm-220: the original is on the stage and nothing else is: say so, not "Loading preview" for ever.
+            None if original_held && !looking => "Original".to_string(),
             _ if looking || on_its_way => "Loading preview".to_string(),
             Some(Shown::Medium) => "Thumbnail".to_string(),
             Some(Shown::Large) => String::new(),
@@ -689,7 +733,9 @@ impl<C: CredentialStores> EnginePhotos<C> {
         }
         let stamp = stamp(&self.engine);
         let hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
-        hold.as_ref().filter(|view| view.file_id == photo.id && view.stamp == stamp).map(read)
+        hold.as_ref()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp)
+            .map(read)
     }
 
     /// The session or the account is not the one the last look saw: nothing of the earlier one is kept.
@@ -888,7 +934,12 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 }
                 view.loading = None;
                 changed = true;
-                let Looked { verdict, stored, setting, failed } = *looked;
+                let Looked {
+                    verdict,
+                    stored,
+                    setting,
+                    failed,
+                } = *looked;
                 view.failed = failed;
                 if let Some((pixels, words)) = stored {
                     view.pixels = Some(pixels);
@@ -898,9 +949,12 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 if setting.is_some() {
                     view.setting = setting;
                 }
-                if let (Verdict::Lower { local: true }, false, false, Some(setting)) =
-                    (verdict, view.tried, view.making, view.setting.filter(|setting| setting.enabled))
-                {
+                if let (Verdict::Lower { local: true }, false, false, Some(setting)) = (
+                    verdict,
+                    view.tried,
+                    view.making,
+                    view.setting.filter(|setting| setting.enabled),
+                ) {
                     view.tried = true;
                     view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::LocalCopy);
                     started_now = view.making;
@@ -1297,7 +1351,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         while let Ok(answer) = self.inbox.try_recv() {
             match answer {
                 Answer::OriginalProgress(number, done, total) => {
-                    if self.original.as_ref().is_some_and(|job| job.number == number && job.pixels.is_none()) {
+                    if self
+                        .original
+                        .as_ref()
+                        .is_some_and(|job| job.number == number && job.pixels.is_none())
+                    {
                         progress = Some((number, done, total));
                     }
                 }
@@ -1589,9 +1647,9 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.view_of(id, |view| match view.verdict {
             Verdict::Another => Some(OlderPreview::Notice),
             Verdict::Lower { .. } if view.making => Some(OlderPreview::Making),
-            Verdict::Lower { local: false } => {
-                Some(OlderPreview::Make { size: px_label(view.setting?.px) })
-            }
+            Verdict::Lower { local: false } => Some(OlderPreview::Make {
+                size: px_label(view.setting?.px),
+            }),
             _ => None,
         })
         .flatten()
@@ -1606,9 +1664,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         else {
             return false;
         };
-        let (Verdict::Lower { local: false }, false, Some(setting)) =
-            (view.verdict, view.making, view.setting.filter(|setting| setting.enabled))
-        else {
+        let (Verdict::Lower { local: false }, false, Some(setting)) = (
+            view.verdict,
+            view.making,
+            view.setting.filter(|setting| setting.enabled),
+        ) else {
             return false;
         };
         view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::Download);
@@ -1655,7 +1715,11 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             device: photo.device.clone().unwrap_or_else(|| "Files".into()),
             name: photo.name.clone(),
             // What the chip says (see `preview_picture`): the stored preview's size and format, or what is happening.
-            preview_format: if photo.video { String::new() } else { self.preview_picture(id).1 },
+            preview_format: if photo.video {
+                String::new()
+            } else {
+                self.preview_picture(id).1
+            },
             original_bytes: photo.bytes,
             position: (
                 at.map_or(1, |at| at as u64 + 1),
@@ -1782,42 +1846,55 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(test)]
         let fake = self.fetch_says.take();
-        let (engine, answers, flag, wanted) = (self.engine.clone(), self.answers.clone(), cancel.clone(), file_id.clone());
-        let started = std::thread::Builder::new().name("photos-original".into()).spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let reply = answers.clone();
-                let progress = move |done: u64, total: u64| {
-                    let _ = reply.send(Answer::OriginalProgress(number, done, total));
-                    // Not the window's wake on every chunk: the poll takes the latest.
-                };
-                #[cfg(test)]
-                if let Some(fake) = fake {
-                    return fake(&progress, &flag).ok().and_then(|bytes| decode(&bytes)).ok_or(());
-                }
-                // A HEIC or a RAW whose copy is on this PC is read from there: nothing is downloaded for it.
-                if HelperPicture::of_name(&name).is_some()
-                    && let Ok(Some(copy)) = engine.local_picture_copy_for(session, &wanted, ORIGINAL_MAX)
-                    && let Some(bytes) = copy.read()
-                {
-                    return decode(&bytes).ok_or(());
-                }
-                let opened = engine
-                    .open_file_in_memory(&wanted, ORIGINAL_MAX, &progress, &flag)
-                    .map_err(|_| ())?;
-                if flag.load(Ordering::SeqCst) {
-                    return Err(());
-                }
-                decode(&opened.bytes).ok_or(())
-            }))
-            .unwrap_or(Err(()));
-            let _ = answers.send(Answer::OriginalDone(number, outcome));
-            engine.wake_host();
-        });
+        let (engine, answers, flag, wanted) = (
+            self.engine.clone(),
+            self.answers.clone(),
+            cancel.clone(),
+            file_id.clone(),
+        );
+        let started = std::thread::Builder::new()
+            .name("photos-original".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let reply = answers.clone();
+                    let progress = move |done: u64, total: u64| {
+                        let _ = reply.send(Answer::OriginalProgress(number, done, total));
+                        // Not the window's wake on every chunk: the poll takes the latest.
+                    };
+                    #[cfg(test)]
+                    if let Some(fake) = fake {
+                        return fake(&progress, &flag).ok().and_then(|bytes| decode(&bytes)).ok_or(());
+                    }
+                    // A HEIC or a RAW whose copy is on this PC is read from there: nothing is downloaded for it.
+                    if HelperPicture::of_name(&name).is_some()
+                        && let Ok(Some(copy)) = engine.local_picture_copy_for(session, &wanted, ORIGINAL_MAX)
+                        && let Some(bytes) = copy.read()
+                    {
+                        return decode(&bytes).ok_or(());
+                    }
+                    let opened = engine
+                        .open_file_in_memory(&wanted, ORIGINAL_MAX, &progress, &flag)
+                        .map_err(|_| ())?;
+                    if flag.load(Ordering::SeqCst) {
+                        return Err(());
+                    }
+                    decode(&opened.bytes).ok_or(())
+                }))
+                .unwrap_or(Err(()));
+                let _ = answers.send(Answer::OriginalDone(number, outcome));
+                engine.wake_host();
+            });
         if started.is_err() {
             log("photos: could not start the worker");
             return false;
         }
-        self.original = Some(OriginalJob { number, file_id, pressed, cancel, pixels: None });
+        self.original = Some(OriginalJob {
+            number,
+            file_id,
+            pressed,
+            cancel,
+            pixels: None,
+        });
         true
     }
 
@@ -1828,7 +1905,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
 
     fn holds_unshowable(&self) -> bool {
         self.current().is_some_and(|library| {
-            library.photos.iter().any(|photo| !photo.video && original_refused_for(&photo.name).is_some())
+            library
+                .photos
+                .iter()
+                .any(|photo| !photo.video && original_refused_for(&photo.name).is_some())
         })
     }
 

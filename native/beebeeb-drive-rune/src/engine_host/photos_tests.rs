@@ -180,7 +180,10 @@ fn engine_at(base: &str) -> Arc<Engine<MemoryCredentials>> {
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
         // Its own account directory: the preview store of one test is never another's (dm-156).
-        account_id: format!("photos-test-slot-{}", NEXT_SLOT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
+        account_id: format!(
+            "photos-test-slot-{}",
+            NEXT_SLOT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ),
         state_dir: crate::engine_host::tests::process_state_dir(),
         api_base: base.to_string(),
     };
@@ -594,7 +597,9 @@ fn a_thumbnail_arrives_in_memory_once_and_a_file_without_one_is_not_asked_again(
         assert!(source.thumbnail(harbour, Shape::Preview).is_none())
     });
     // dm-172: the viewer asks for the medium picture too, whole, and shows it until the large one is in.
-    draw_until(&mut source, harbour, |_, picture| picture.is_some_and(|p| p.size() == (80, 40)));
+    draw_until(&mut source, harbour, |_, picture| {
+        picture.is_some_and(|p| p.size() == (80, 40))
+    });
 
     // A file with no stored picture stays a plain tile and is not asked again.
     fetch(&store, OLD, || assert!(source.thumbnail(old, Shape::Square).is_none()));
@@ -1006,12 +1011,23 @@ fn the_original_reports_its_progress_then_swaps_the_picture_in_and_stop_keeps_no
     }));
     assert!(source.download_original(harbour));
     let answered = originals_until(&mut source, |answered| {
-        answered.iter().any(|a| matches!(a, OriginalAnswer::Progress { done: 1_000, total: 4_000, .. }))
+        answered.iter().any(|a| {
+            matches!(
+                a,
+                OriginalAnswer::Progress {
+                    done: 1_000,
+                    total: 4_000,
+                    ..
+                }
+            )
+        })
     });
     assert!(answered.iter().all(|a| !matches!(a, OriginalAnswer::Done(_))));
     assert!(source.original(harbour).is_none(), "nothing before the end");
     go_on_tx.send(()).unwrap();
-    let answered = originals_until(&mut source, |answered| answered.contains(&OriginalAnswer::Done(harbour)));
+    let answered = originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
     assert!(answered.contains(&OriginalAnswer::Done(harbour)));
     assert!(source.original(harbour).is_some());
 
@@ -1076,7 +1092,10 @@ struct Upgrades {
 
 impl PreviewUpgrades for Upgrades {
     fn start(&self, file_id: &str, setting: PreviewSetting, from: UpgradeFrom) -> bool {
-        self.starts.lock().unwrap().push((file_id.to_string(), from, setting.px));
+        self.starts
+            .lock()
+            .unwrap()
+            .push((file_id.to_string(), from, setting.px));
         true
     }
     fn state(&self, _file_id: &str) -> UpgradeState {
@@ -1091,7 +1110,11 @@ fn pixels_of(width: u32, height: u32) -> Pixels {
 }
 
 fn setting(px: u32) -> PreviewSetting {
-    PreviewSetting { enabled: true, format: PreviewFormat::Heic, px }
+    PreviewSetting {
+        enabled: true,
+        format: PreviewFormat::Heic,
+        px,
+    }
 }
 
 fn looked(verdict: Verdict, stored: Option<(u32, &str)>, px: u32) -> Looked {
@@ -1109,7 +1132,13 @@ fn view_with(source: &mut Source, says: Looked, id: PhotoId) {
     // The large thumbnail first: the draw only asks.
     let _ = source.thumbnail(id, Shape::Preview);
     let deadline = Instant::now() + WAIT;
-    while source.preview.lock().unwrap().as_ref().is_none_or(|view| view.loading.is_some()) {
+    while source
+        .preview
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_none_or(|view| view.loading.is_some())
+    {
         source.pump();
         assert!(Instant::now() < deadline, "the look never answered");
         std::thread::sleep(Duration::from_millis(5));
@@ -1125,7 +1154,11 @@ fn dm_159_the_chip_says_the_stored_previews_real_size_and_format_and_the_picture
     let harbour = shown(&source)[0][0];
     view_with(&mut source, looked(Verdict::Fine, Some((6, "4K HEIC")), 3840), harbour);
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
-    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((6, 6)), "the stored preview is the picture");
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((6, 6)),
+        "the stored preview is the picture"
+    );
     assert_eq!(source.older_preview(harbour), None, "current: nothing is said");
 }
 
@@ -1137,27 +1170,44 @@ fn dm_159_a_lower_preview_of_an_own_photo_here_is_upgraded_once_by_itself_and_do
     let harbour = shown(&source)[0][0];
     let upgrades = Arc::new(Upgrades::default());
     source.upgrades = upgrades.clone();
-    view_with(&mut source, looked(Verdict::Lower { local: true }, Some((4, "2K JPEG")), 3840), harbour);
-    assert_eq!(upgrades.starts.lock().unwrap().as_slice(), [(HARBOUR.to_string(), UpgradeFrom::LocalCopy, 3840)]);
+    view_with(
+        &mut source,
+        looked(Verdict::Lower { local: true }, Some((4, "2K JPEG")), 3840),
+        harbour,
+    );
+    assert_eq!(
+        upgrades.starts.lock().unwrap().as_slice(),
+        [(HARBOUR.to_string(), UpgradeFrom::LocalCopy, 3840)]
+    );
     assert_eq!(source.older_preview(harbour), Some(OlderPreview::Making));
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "2K JPEG");
     for _ in 0..5 {
         source.pump();
     }
-    assert_eq!(upgrades.starts.lock().unwrap().len(), 1, "one upgrade, not one per pump");
+    assert_eq!(
+        upgrades.starts.lock().unwrap().len(),
+        1,
+        "one upgrade, not one per pump"
+    );
     assert!(!source.make_preview(harbour), "no second one by a press");
 
     // Done: the old picture stays until the new one is decoded, then it is replaced.
     *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, Some((8, "4K JPEG")), 3840));
     *upgrades.state.lock().unwrap() = Some(UpgradeState::Done);
-    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((4, 4)));
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((4, 4))
+    );
     let deadline = Instant::now() + WAIT;
     while source.viewing(harbour).unwrap().preview_format != "4K JPEG" {
         source.pump();
         assert!(Instant::now() < deadline, "the new preview never came");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((8, 8)));
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((8, 8))
+    );
     assert_eq!(source.older_preview(harbour), None);
     assert_eq!(upgrades.starts.lock().unwrap().len(), 1);
 }
@@ -1171,11 +1221,21 @@ fn dm_159_a_lower_preview_of_an_online_only_photo_offers_make_in_the_settings_si
         let harbour = shown(&source)[0][0];
         let upgrades = Arc::new(Upgrades::default());
         source.upgrades = upgrades.clone();
-        view_with(&mut source, looked(Verdict::Lower { local: false }, Some((4, "2K JPEG")), px), harbour);
+        view_with(
+            &mut source,
+            looked(Verdict::Lower { local: false }, Some((4, "2K JPEG")), px),
+            harbour,
+        );
         assert_eq!(source.older_preview(harbour), Some(OlderPreview::Make { size }));
-        assert!(upgrades.starts.lock().unwrap().is_empty(), "nothing starts before the press");
+        assert!(
+            upgrades.starts.lock().unwrap().is_empty(),
+            "nothing starts before the press"
+        );
         assert!(source.make_preview(harbour));
-        assert_eq!(upgrades.starts.lock().unwrap().as_slice(), [(HARBOUR.to_string(), UpgradeFrom::Download, px)]);
+        assert_eq!(
+            upgrades.starts.lock().unwrap().as_slice(),
+            [(HARBOUR.to_string(), UpgradeFrom::Download, px)]
+        );
         assert_eq!(source.older_preview(harbour), Some(OlderPreview::Making));
     }
 }
@@ -1211,10 +1271,23 @@ fn dm_159_sizes_and_verdicts() {
     let foreign = "c0000000-0000-8000-8000-000000000801";
     assert!(!is_own(foreign) && is_own(HARBOUR));
     assert_eq!(verdict_of(None, at4k, true, false), Verdict::Another);
-    assert_eq!(verdict_of(None, at4k, true, true), Verdict::Unknown, "an own file the list lacks says nothing");
-    assert_eq!(verdict_of(Some(&state(true, Some(3840))), at4k, true, true), Verdict::Fine);
-    assert_eq!(verdict_of(Some(&state(true, Some(2560))), at4k, false, true), Verdict::Lower { local: false });
-    assert_eq!(verdict_of(Some(&state(false, None)), at4k, true, true), Verdict::Lower { local: true });
+    assert_eq!(
+        verdict_of(None, at4k, true, true),
+        Verdict::Unknown,
+        "an own file the list lacks says nothing"
+    );
+    assert_eq!(
+        verdict_of(Some(&state(true, Some(3840))), at4k, true, true),
+        Verdict::Fine
+    );
+    assert_eq!(
+        verdict_of(Some(&state(true, Some(2560))), at4k, false, true),
+        Verdict::Lower { local: false }
+    );
+    assert_eq!(
+        verdict_of(Some(&state(false, None)), at4k, true, true),
+        Verdict::Lower { local: true }
+    );
 }
 
 /// Draws the viewer's picture until `done` says so (pumping, as the window does).
@@ -1239,24 +1312,41 @@ fn dm_172_no_large_and_no_stored_preview_shows_the_medium_picture_whole_and_says
     open(&mut source);
     let harbour = shown(&source)[0][0];
     *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
-    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview", "nothing is in yet");
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "Loading preview",
+        "nothing is in yet"
+    );
     // The first draw after the medium picture is in shows it, at its own proportions (40 by 20, not a square).
     let mut size = None;
     draw_until(&mut source, harbour, |source, picture| {
         size = picture.map(|p| p.size());
-        size.is_some() && !source.thumbs.busy() && source.preview.lock().unwrap().as_ref().is_some_and(|v| v.loading.is_none())
+        size.is_some()
+            && !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
     });
     assert_eq!(size, Some((40, 20)));
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "Thumbnail");
     {
         let hold = source.preview.lock().unwrap();
         let view = hold.as_ref().unwrap();
-        assert_eq!((view.first, view.last, view.logged), (Some(Shown::Medium), Some(Shown::Medium), true));
+        assert_eq!(
+            (view.first, view.last, view.logged),
+            (Some(Shown::Medium), Some(Shown::Medium), true)
+        );
     }
 
     // The large one is refused until it is asked again: a reopen is not blank, and still says "Thumbnail".
     source.preview.lock().unwrap().as_mut().unwrap().last_seen -= Duration::from_secs(5);
-    assert_eq!(source.thumbnail(harbour, Shape::Preview).map(|p| p.size()), Some((40, 20)));
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((40, 20))
+    );
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "Thumbnail");
 
     // The large one comes later and replaces it.
@@ -1267,7 +1357,11 @@ fn dm_172_no_large_and_no_stored_preview_shows_the_medium_picture_whole_and_says
         size = picture.map(|p| p.size());
         size == Some((80, 40))
     });
-    assert_eq!(source.viewing(harbour).unwrap().preview_format, "", "the large thumbnail alone: the chip's \"Preview\"");
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "",
+        "the large thumbnail alone: the chip's \"Preview\""
+    );
 }
 
 #[test]
@@ -1287,14 +1381,22 @@ fn dm_172_a_refused_look_is_asked_again_at_the_next_open_not_never() {
     *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, Some((6, "4K HEIC")), 3840));
     source.preview.lock().unwrap().as_mut().unwrap().last_seen -= Duration::from_secs(5);
     let _ = source.thumbnail(harbour, Shape::Preview);
-    assert!(source.preview.lock().unwrap().as_ref().unwrap().loading.is_some(), "asked again");
-    draw_until(&mut source, harbour, |_, picture| picture.is_some_and(|p| p.size() == (6, 6)));
+    assert!(
+        source.preview.lock().unwrap().as_ref().unwrap().loading.is_some(),
+        "asked again"
+    );
+    draw_until(&mut source, harbour, |_, picture| {
+        picture.is_some_and(|p| p.size() == (6, 6))
+    });
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
 }
 
 #[test]
 fn dm_186_previews_off_judges_nothing() {
-    let off = PreviewSetting { enabled: false, ..setting(3840) };
+    let off = PreviewSetting {
+        enabled: false,
+        ..setting(3840)
+    };
     let state = PreviewState {
         id: "x".into(),
         has_preview: false,
@@ -1310,7 +1412,10 @@ fn dm_186_previews_off_judges_nothing() {
 
 #[test]
 fn dm_186_previews_off_starts_no_remake_and_offers_no_make() {
-    let off = PreviewSetting { enabled: false, ..setting(3840) };
+    let off = PreviewSetting {
+        enabled: false,
+        ..setting(3840)
+    };
     let fake = fake("previews-off");
     let (_engine, mut source, _store, _dir) = signed_in(&fake);
     open(&mut source);
@@ -1337,9 +1442,55 @@ fn dm_186_no_source_at_all_says_no_preview_once_the_lookups_end() {
     open(&mut source);
     let harbour = shown(&source)[0][0];
     *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
-    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview", "nothing is in yet");
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "Loading preview",
+        "nothing is in yet"
+    );
     draw_until(&mut source, harbour, |source, _| {
-        !source.thumbs.busy() && source.preview.lock().unwrap().as_ref().is_some_and(|v| v.loading.is_none())
+        !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
     });
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
+}
+
+#[test]
+fn dm_220_a_held_original_with_no_preview_and_no_thumbnail_says_original_not_loading() {
+    let fake = fake("no-preview-original");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "Loading preview",
+        "the look is still out"
+    );
+    // One answer: the look ends. Other tiles may still be on their way; the chip does not wait for them.
+    let (go_on_tx, go_on_rx) = mpsc::channel::<()>();
+    source.fetch_says = Some(Box::new(move |_progress, _cancel| {
+        let _ = go_on_rx.recv();
+        Ok(png())
+    }));
+    assert!(source.download_original(harbour));
+    go_on_tx.send(()).unwrap();
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    draw_until(&mut source, harbour, |source, _| {
+        source
+            .preview
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| v.loading.is_none())
+    });
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Original");
 }
