@@ -280,6 +280,16 @@ fn system_decoder_plays_hevc_frames_at_the_asked_size() {
             other => panic!("expected Frame, got {other:?}"),
         }
     }
+    let mut n = times.len();
+    let mut last = *times.last().unwrap();
+    app.send(&ToHelper::Seek { at_ms: 0 });
+    loop {
+        match app.ask(ToHelper::WantVideo { w, h }) {
+            FromHelper::Frame { pts_ms, .. } => { n += 1; last = pts_ms; }
+            _ => break,
+        }
+    }
+    eprintln!("PROBE total {n} last {last}");
     assert_eq!(times[..3], vec![0, 40, 80], "25 frames a second, in order");
 
     app.send(&ToHelper::Seek { at_ms: 1_000 });
