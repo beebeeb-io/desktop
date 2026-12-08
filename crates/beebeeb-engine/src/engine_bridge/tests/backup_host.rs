@@ -827,6 +827,9 @@ async fn new_source_file_queued_within_one_debounce() {
     assert_eq!(count_backup_ops(&fx.bridge), 0, "the folder was empty");
 
     std::fs::write(source.path().join("new.jpg"), b"just taken").unwrap();
+    // The watcher's report of that write, injected: FSEvents delivers late under load, or not at all when
+    // fseventsd is stuck (dm-229), and this test is about the debounce, not the OS.
+    scheduler.note_change_for_test();
     let written = std::time::Instant::now();
     let mut early = false;
     // The watcher reports the write; a tick before the folder is quiet for a debounce does not pass.

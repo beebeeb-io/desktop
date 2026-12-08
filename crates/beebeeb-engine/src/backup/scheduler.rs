@@ -219,6 +219,14 @@ impl BackupScheduler {
         self.watcher = Some(watcher);
     }
 
+    /// Test stand-in for the watcher's event: a source changed just now. The OS watcher is not a fixed latency
+    /// (FSEvents under load, or not at all on a Mac whose fseventsd is stuck), so tests that check the debounce
+    /// inject the event instead of waiting on wall time.
+    #[cfg(test)]
+    pub(crate) fn note_change_for_test(&self) {
+        *self.changed.lock().unwrap() = Some(Instant::now());
+    }
+
     /// Whether a pass is due at `now`: the first one, the 10-minute one, or a change that has settled.
     pub fn due(&self, now: Instant) -> bool {
         let full = pass_requested()

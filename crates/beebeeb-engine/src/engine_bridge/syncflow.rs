@@ -1951,7 +1951,9 @@ mod first_pull_batch_tests {
         assert_eq!(check, "ok");
         let landed = rows(&db, "SELECT COUNT(*) FROM files");
         assert!(
-            landed > 0 && landed < (ITEMS / 2) as i64,
+            // The row at the crash point is reached after `row_done`, which may just have committed every row
+            // before it (a time-capped batch under load): at most half, never the whole tree.
+            landed > 0 && landed <= (ITEMS / 2) as i64,
             "{landed} rows after a crash at half"
         );
         // dc-170: a batch also commits by time (BATCH_MAX_TIME), so the count need not be a multiple of
