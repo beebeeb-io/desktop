@@ -1278,3 +1278,49 @@ fn a_small_local_copy_is_read_fast() {
         }
     });
 }
+
+/// Dm-231: a copy with no record of the version it was materialised from (it predates the record) is proved once,
+/// by the download an open makes anyway: equal bytes at the version the row holds are recorded as agreed, so the
+/// next open reads it here. Other bytes, or a version the row has moved past, prove nothing.
+#[test]
+fn a_copy_with_no_record_is_proved_once_by_the_download_and_then_read_here() {
+    let fake = fake("proved-once");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, Some(&note_text()));
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "no proof yet");
+    // A proof for a version the row is not at records nothing.
+    engine.prove_local_copy(NOTE, 3, NO_LIMIT, &AtomicBool::new(false), &note_text());
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "other version");
+    // Other bytes than the copy's: nothing.
+    let mut other = note_text();
+    other[0] ^= 1;
+    engine.prove_local_copy(NOTE, 4, NO_LIMIT, &AtomicBool::new(false), &other);
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "other bytes");
+    // The download an open makes proves it.
+    engine
+        .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+        .expect("the download");
+    assert_eq!(opened(local(&engine, NOTE, NO_LIMIT)).copy, OnThisPc::InSync, "proved");
+    let contract = db.get_file_contract_state(NOTE).unwrap().unwrap();
+    assert_eq!((contract.local_base_version, contract.local_hash.is_some()), (4, true));
+}
+
+/// Dm-231: a copy whose bytes differ from the server's is never recorded as the version, whatever the download says.
+#[test]
+fn a_copy_that_differs_from_the_download_stays_behind_after_it() {
+    let fake = fake("proved-differs");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let mut edited = note_text();
+    edited[0] ^= 1;
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, Some(&edited));
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    engine
+        .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+        .expect("the download");
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)));
+}

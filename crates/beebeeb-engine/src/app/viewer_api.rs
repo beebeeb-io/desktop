@@ -324,7 +324,7 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<LocalCopy, OpenFileError> {
-        self.open_local_copy(file_id, max_bytes, cancel, true)
+        self.open_local_copy(file_id, max_bytes, cancel, true, false)
     }
 
     /// [`Self::open_local_copy_in_memory`] of the copy in the engine's own folder only, never Finder's: for a
@@ -335,7 +335,39 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<LocalCopy, OpenFileError> {
-        self.open_local_copy(file_id, max_bytes, cancel, false)
+        self.open_local_copy(file_id, max_bytes, cancel, false, false)
+    }
+
+    /// Dm-231: proves, once, that the copy on this computer is the version `version` whose bytes `server` are
+    /// (just downloaded for it). A copy that predates the record of what a hydrate or a landing materialised, or
+    /// one whose record was lost, is read here (the engine's own folder's or Finder's) without the "behind"
+    /// rule and compared byte for byte: equal, and the row still at `version` and synced, the version and hash
+    /// are recorded as the agreed content, so the next open reads it here. Anything else (no copy, other bytes,
+    /// the row moved on) records nothing and the server's bytes stay the answer. Never errors: a proof that
+    /// could not be made is no proof.
+    pub(super) fn prove_local_copy(&self, file_id: &str, version: i64, max_bytes: u64, cancel: &AtomicBool, server: &[u8]) {
+        let Ok(LocalCopy::Opened(copy)) = self.open_local_copy(file_id, max_bytes, cancel, true, true) else {
+            return;
+        };
+        if copy.bytes.as_slice() != server || version <= 0 {
+            return;
+        }
+        let hash = crate::engine_bridge::sha256_hex(server);
+        // A write: the handle for changes (the read one refuses it).
+        let Ok(state) = self.local_state_for_changes() else {
+            return;
+        };
+        let _ = state.with(|db| {
+            // Only while the row still holds that very version and nothing of the file is mid-transfer.
+            let still = db
+                .get_file(file_id)?
+                .is_some_and(|row| row.status == crate::state_db::FileStatus::Local);
+            let at = db.get_file_contract_state(file_id)?.map(|c| c.current_version);
+            if still && at == Some(version) {
+                db.record_local_baseline(file_id, version, &hash)?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        });
     }
 
     fn open_local_copy(
@@ -344,6 +376,7 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
         finders: bool,
+        proving: bool,
     ) -> Result<LocalCopy, OpenFileError> {
         let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
@@ -372,7 +405,7 @@ impl<C: CredentialStores> Engine<C> {
         // would replace the newer version without the two-versions question. Before the size check below: the
         // pull has already moved the row's size to the newer version's. Its own answer, never `not_read()`: a
         // copy with a change that is not sent is not "unreadable", and Beebeeb's newer version is what is shown.
-        if behind {
+        if behind && !proving {
             tracing::info!(status = ?entry.status, "viewer: local copy not the current version, or none is known (no recorded version or hash of its bytes)");
             return Ok(LocalCopy::Behind);
         }
@@ -682,6 +715,13 @@ impl<C: CredentialStores> Engine<C> {
             })
             .ok_or(OpenFileError::NotSignedIn)?;
         let state = self.local_state_for_changes().map_err(refused)?;
+        // Dm-231: the version the row holds BEFORE the download: the bytes are at least that version's, so a
+        // proof recorded under it can say less than the bytes are, never more.
+        let version_before = self
+            .local_state()
+            .ok()
+            .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok().and_then(Result::ok).flatten())
+            .map_or(0, |contract| contract.current_version);
         let fetched = state
             .with_shared(|db| {
                 // dm-125: a client and a runtime of the open's own, not the session's shared one (the Photos grid's and
@@ -718,6 +758,7 @@ impl<C: CredentialStores> Engine<C> {
         if !self.session_is_still(session, &key) {
             return Err(OpenFileError::NotSignedIn);
         }
+        self.prove_local_copy(file_id, version_before, max_bytes, cancel, &bytes);
         Ok(OpenedFile { session, bytes })
     }
 }
