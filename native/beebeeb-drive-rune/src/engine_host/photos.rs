@@ -708,7 +708,8 @@ impl<C: CredentialStores> EnginePhotos<C> {
         } else {
             (None, None)
         };
-        let on_its_way = self.thumbs.busy();
+        // dm-225: this photo's own asks, not the whole queue (the grid and prefetch fill it for minutes).
+        let on_its_way = self.thumbs.busy_for(&photo.id);
         let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(view) = hold
             .as_mut()

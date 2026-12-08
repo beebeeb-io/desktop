@@ -1460,6 +1460,50 @@ fn dm_186_no_source_at_all_says_no_preview_once_the_lookups_end() {
 }
 
 #[test]
+fn dm_225_other_photos_in_the_queue_do_not_keep_the_chip_on_loading() {
+    let fake = fake("chip-per-photo");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let ids = shown(&source);
+    let (harbour, old) = (ids[0][0], ids[1][0]);
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview");
+    draw_until(&mut source, harbour, |source, _| {
+        !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
+    });
+    // Another photo's tile is on its way (held on its worker): the queue is busy, this photo's asks are not.
+    let (release, ended) = store.hold_next_fetch(OLD);
+    assert!(source.thumbnail(old, Shape::Square).is_none());
+    assert!(store.busy(), "the queue is busy for another photo");
+    assert!(!store.busy_for(HARBOUR));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
+    release.send(()).unwrap();
+    ended.recv_timeout(WAIT).expect("the fetch ended");
+}
+
+#[test]
+fn dm_225_this_photos_own_ask_in_flight_says_loading_preview() {
+    let fake = fake("chip-own-ask");
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    let (release, ended) = store.hold_next_fetch(HARBOUR);
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview");
+    assert!(store.busy_for(HARBOUR), "its own ask is in flight");
+    release.send(()).unwrap();
+    ended.recv_timeout(WAIT).expect("the fetch ended");
+}
+
+#[test]
 fn dm_223_a_look_that_never_answers_stops_saying_loading_preview() {
     let fake = fake("look-never-answers");
     fake.no_large.store(true, Ordering::SeqCst);
