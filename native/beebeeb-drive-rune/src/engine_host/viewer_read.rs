@@ -33,6 +33,12 @@ pub(super) fn read<E: ViewerEngine>(
     cancel: &AtomicBool,
 ) -> Result<(SessionGeneration, zeroize::Zeroizing<Vec<u8>>, Origin), OpenFileError> {
     let mut behind = false;
+    // Dm-226: why an open went to the server, as words only (never a name, id or path).
+    let mut why = if recorded.here {
+        ""
+    } else {
+        "local state: no copy on this PC"
+    };
     let began = std::time::Instant::now();
     let mut local_ms = 0;
     if recorded.here {
@@ -55,11 +61,16 @@ pub(super) fn read<E: ViewerEngine>(
                 return Ok((copy.session, copy.bytes, origin));
             }
             // Not wholly on this PC after all, and in sync: the download is the way.
-            LocalCopy::NotHere => {}
+            LocalCopy::NotHere => why = "engine: no readable copy (NotHere)",
             // Behind the version Beebeeb has now (the engine's rule): Beebeeb's, said as not this PC's copy.
-            LocalCopy::Behind => behind = true,
+            LocalCopy::Behind => {
+                behind = true;
+                why = "engine: copy not provably the current version";
+            }
         }
     }
+    tracing::info!(why, "open: read goes to the server");
+    eprintln!("open: read goes to the server: {why}");
     let fetching = std::time::Instant::now();
     let opened = engine.fetch(file_id, max_bytes, progress, cancel)?;
     tracing::info!(

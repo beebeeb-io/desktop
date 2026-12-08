@@ -373,6 +373,7 @@ impl<C: CredentialStores> Engine<C> {
         // pull has already moved the row's size to the newer version's. Its own answer, never `not_read()`: a
         // copy with a change that is not sent is not "unreadable", and Beebeeb's newer version is what is shown.
         if behind {
+            tracing::info!(status = ?entry.status, "viewer: local copy not the current version, or none is known (no recorded version or hash of its bytes)");
             return Ok(LocalCopy::Behind);
         }
         // The key of the session the read is for, copied under the session-write lock as every other hand-over
@@ -388,7 +389,10 @@ impl<C: CredentialStores> Engine<C> {
         // A copy that is the version Beebeeb has may be downloaded instead; one with a change that is not sent
         // may not.
         let not_read = || match recorded {
-            OnThisPc::InSync => Ok(LocalCopy::NotHere),
+            OnThisPc::InSync => {
+                tracing::info!("viewer: no copy of this file could be read here (Finder's or the engine's own)");
+                Ok(LocalCopy::NotHere)
+            }
             OnThisPc::NotSentYet => Err(OpenFileError::CopyNotReadable),
         };
         let finding = std::time::Instant::now();
