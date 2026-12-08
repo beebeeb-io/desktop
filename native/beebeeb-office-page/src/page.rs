@@ -15,6 +15,15 @@ mod office_log {
     pub fn helper_not_started(reason: &str, detail: &str) {
         eprintln!("office_page: helper not started reason={reason} detail={detail}");
     }
+
+    // The app's open and typing timings are statistics only; the tool has no use for them.
+    pub fn open_service(_wait_ms: u64) {}
+
+    pub fn open_answered(_sent_ms: u64, _begun_ms: u64) {}
+
+    pub fn open_first_page(_answered_ms: u64, _begun_ms: u64) {}
+
+    pub fn typing_helper(_samples: &mut [u64], _pages_changed: u64) {}
 }
 
 /// The app's `windows_floor` logs through `tracing`, which this tool does not link. The host calls only this function of
