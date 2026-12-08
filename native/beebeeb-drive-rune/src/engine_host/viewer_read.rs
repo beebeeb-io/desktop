@@ -65,7 +65,7 @@ pub(super) fn read<E: ViewerEngine>(
             // Behind the version Beebeeb has now (the engine's rule): Beebeeb's, said as not this PC's copy.
             LocalCopy::Behind => {
                 behind = true;
-                why = "engine: copy not provably the current version (Behind)";
+                why = "engine: copy not provably the current version";
             }
         }
     }
