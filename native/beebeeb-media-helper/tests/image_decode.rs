@@ -278,7 +278,7 @@ mod image_decode {
         eprintln!("dng: {answer:?}");
         match answer {
             ImageAnswer::Pixels { width, height, .. } => {
-                assert!(cfg!(windows));
+                const { assert!(cfg!(windows)) };
                 assert!(width < height, "orientation 6 turns it portrait: {width}x{height}");
                 assert!(height <= 64);
             }

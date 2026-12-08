@@ -214,7 +214,7 @@ impl App {
             };
             let output = ChanWriter(helper_tx);
             // The result is the session's own end (Close, EOF or a refused message); the test reads the pipe.
-            let _ = beebeeb_media_helper::session::run_with_system(input, output, table, false);
+            beebeeb_media_helper::session::run_with_system(input, output, table, false);
         });
         App {
             to_helper: ChanWriter(app_tx),
@@ -336,7 +336,9 @@ fn rgba_luma(rgba: &[u8], bt709: bool) -> Vec<u8> {
     } else {
         (65.738, 129.057, 25.064)
     };
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let y = 16.0 + (kr * f64::from(p[0]) + kg * f64::from(p[1]) + kb * f64::from(p[2])) / 256.0;
             y.round().clamp(0.0, 255.0) as u8
