@@ -503,8 +503,10 @@ impl SystemAudio {
                 Vec::new()
             } else {
                 std::slice::from_raw_parts(base, len as usize)
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .map(|v| if v.is_finite() { v } else { 0.0 })
                     .collect()
             };

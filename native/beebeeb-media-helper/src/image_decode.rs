@@ -82,12 +82,13 @@ pub fn sniff_picture(head: &[u8]) -> Option<PictureKind> {
     }
     if head.get(4..8) == Some(b"ftyp") {
         let size = u32::from_be_bytes(head[0..4].try_into().ok()?) as usize;
-        if size < 16 || size % 4 != 0 {
+        if size < 16 || !size.is_multiple_of(4) {
             return None;
         }
         let ftyp = head.get(8..size.min(head.len()))?;
         // The major brand, then (after the minor version) the compatible brands.
-        let brands = std::iter::once(&ftyp[..4]).chain(ftyp.get(8..)?.chunks_exact(4));
+        let compatible = ftyp.get(8..)?.as_chunks::<4>().0.iter().map(|b| &b[..]);
+        let brands = std::iter::once(&ftyp[..4]).chain(compatible);
         for brand in brands {
             match brand {
                 b"crx " => return Some(PictureKind::Raw),
