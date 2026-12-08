@@ -958,8 +958,10 @@ fn windows_on_the_shared_state_folder_are_one_at_a_time() {
         "a second window was made while the first was alive: its lock would end the first's grant"
     );
     drop(first);
+    // No deadline: the other tests queue on the same lock (a std Mutex is not fair), so the second window may wait
+    // for any number of them under a parallel run. A panic in the thread drops the sender and fails this recv.
     made_at
-        .recv_timeout(Duration::from_secs(60))
+        .recv()
         .expect("the second window is made once the first is gone");
     second.join().unwrap();
 }
