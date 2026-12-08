@@ -261,7 +261,7 @@ fn system_decoder_plays_hevc_frames_at_the_asked_size() {
 
     let (w, h) = (640u32, 480u32);
     let mut times = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..8 {
         match app.ask(ToHelper::WantVideo { w, h }) {
             FromHelper::Frame {
                 pts_ms,
@@ -275,11 +275,12 @@ fn system_decoder_plays_hevc_frames_at_the_asked_size() {
                 let middle = ((h / 2 * w + w / 2) * 4) as usize;
                 assert_ne!(&rgba[middle..middle + 3], &[0, 0, 0], "the middle is the picture");
                 times.push(pts_ms);
+                eprintln!("PROBE pts {pts_ms}");
             }
             other => panic!("expected Frame, got {other:?}"),
         }
     }
-    assert_eq!(times, vec![0, 40, 80], "25 frames a second, in order");
+    assert_eq!(times[..3], vec![0, 40, 80], "25 frames a second, in order");
 
     app.send(&ToHelper::Seek { at_ms: 1_000 });
     match app.ask(ToHelper::WantVideo { w, h }) {
