@@ -373,7 +373,7 @@ impl<C: CredentialStores> Engine<C> {
         // pull has already moved the row's size to the newer version's. Its own answer, never `not_read()`: a
         // copy with a change that is not sent is not "unreadable", and Beebeeb's newer version is what is shown.
         if behind {
-            tracing::info!(status = ?entry.status, "viewer: local copy is behind (no recorded version/hash of its bytes)");
+            tracing::info!(status = ?entry.status, "viewer: local copy not the current version, or none is known (no recorded version or hash of its bytes)");
             return Ok(LocalCopy::Behind);
         }
         // The key of the session the read is for, copied under the session-write lock as every other hand-over
