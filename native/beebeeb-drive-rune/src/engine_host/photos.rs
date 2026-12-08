@@ -195,12 +195,18 @@ impl Verdict {
 /// A draw after a gap this long is the photo opened again (a viewer that is open draws more often).
 const REOPEN_GAP: Duration = Duration::from_secs(1);
 
+/// dm-223: how long the chip waits on a look that has not answered (a fetch that hangs, a worker that is gone). Then
+/// it stops saying "Loading preview"; a late answer is still taken.
+const LOOK_WAIT: Duration = Duration::from_secs(8);
+
 /// The stored preview of the photo that is open, as far as this source has looked (dm-159). Memory only.
 struct StoredView {
     file_id: String,
     stamp: Stamp,
     /// The look on its way, by number.
     loading: Option<u64>,
+    /// dm-223: when that look was started.
+    look_started: Instant,
     /// A look was asked for this photo (a failed one is not asked again by a draw).
     asked: bool,
     pixels: Option<Pixels>,
@@ -223,6 +229,11 @@ struct StoredView {
 }
 
 impl StoredView {
+    /// dm-223: a look is out and still within its wait. One that has not answered by then is not "loading" any more.
+    fn looking(&self) -> bool {
+        !self.asked || (self.loading.is_some() && self.look_started.elapsed() < LOOK_WAIT)
+    }
+
     /// The one log line of an open: counts and kinds only, never an id or a name.
     fn log_open(&mut self) {
         if std::mem::replace(&mut self.logged, true) {
@@ -598,6 +609,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
     fn start_look(&self, view: &mut StoredView) {
         let number = self.previews.fetch_add(1, Ordering::SeqCst) + 1;
         view.loading = Some(number);
+        view.look_started = Instant::now();
         view.asked = true;
         let (engine, answers, states) = (self.engine.clone(), self.answers.clone(), self.states.clone());
         let (file_id, session) = (view.file_id.clone(), view.stamp.0);
@@ -648,6 +660,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 file_id: photo.id.clone(),
                 stamp,
                 loading: None,
+                look_started: Instant::now(),
                 asked: false,
                 pixels: None,
                 words: String::new(),
@@ -707,7 +720,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
             view.first = view.first.or(shown);
             view.last = shown;
         }
-        let looking = view.loading.is_some() || !view.asked;
+        let looking = view.looking();
         let original_held = self.original(id).is_some();
         let words = match shown {
             Some(Shown::Stored) => view.words.clone(),
@@ -910,6 +923,19 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 &self.devices,
                 Local::now().date_naive(),
             ));
+            self.dirty = true;
+        }
+    }
+
+    /// dm-223: the chip is redrawn once when the wait on a look that has not answered runs out.
+    fn look_wait_ended(&mut self) {
+        let hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(view) = hold.as_ref()
+            && view.loading.is_some()
+            && view.asked
+            && view.look_started.elapsed() >= LOOK_WAIT
+            && view.look_started.elapsed() < LOOK_WAIT + Duration::from_secs(1)
+        {
             self.dirty = true;
         }
     }
@@ -1443,6 +1469,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             self.original_answers.push(OriginalAnswer::Progress { id, done, total });
         }
         self.take_preview_answers(preview_arrived);
+        self.look_wait_ended();
         self.take_trash_answers();
         if self.again && self.reading.is_none() {
             self.again = false;
@@ -1457,7 +1484,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
-                    .is_some_and(|view| view.loading.is_some() || view.making)
+                    .is_some_and(|view| view.looking() || view.making)
                 || !self.keeping.is_empty()
                 || self.thumbs.busy()
                 || self.original.as_ref().is_some_and(|job| job.pixels.is_none()),

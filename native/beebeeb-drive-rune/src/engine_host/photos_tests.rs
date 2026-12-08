@@ -1460,6 +1460,27 @@ fn dm_186_no_source_at_all_says_no_preview_once_the_lookups_end() {
 }
 
 #[test]
+fn dm_223_a_look_that_never_answers_stops_saying_loading_preview() {
+    let fake = fake("look-never-answers");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview");
+    // The look is lost: its number is one no worker will answer, and it started long ago.
+    {
+        let mut hold = source.preview.lock().unwrap();
+        let view = hold.as_mut().unwrap();
+        view.loading = Some(u64::MAX);
+        view.look_started = Instant::now() - LOOK_WAIT - Duration::from_secs(1);
+    }
+    draw_until(&mut source, harbour, |source, _| !source.thumbs.busy());
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
+}
+
+#[test]
 fn dm_220_a_held_original_with_no_preview_and_no_thumbnail_says_original_not_loading() {
     let fake = fake("no-preview-original");
     fake.no_large.store(true, Ordering::SeqCst);
