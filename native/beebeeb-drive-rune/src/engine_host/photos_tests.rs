@@ -1559,3 +1559,19 @@ fn dm_220_a_held_original_with_no_preview_and_no_thumbnail_says_original_not_loa
     });
     assert_eq!(source.viewing(harbour).unwrap().preview_format, "Original");
 }
+
+/// dm-232: the inputs the chip line prints for an original-only small PNG whose server preview is absent: no look
+/// in flight, no stored preview, no thumbnail, this photo's own ask gone past its wait. Never Loading.
+#[test]
+fn dm_232_original_only_photo_with_no_server_preview_is_not_loading() {
+    assert_eq!(chip_label(None, false, false, true), "Original");
+    assert_eq!(chip_label(None, false, false, false), "No preview");
+    // A busy_for that outlives its wait (a hung fetch) no longer counts: the caller passes waiting=false.
+    assert_eq!(chip_label(Some(Shown::Medium), false, false, true), "Thumbnail");
+    assert_eq!(chip_label(Some(Shown::Large), false, false, true), "");
+    // Still really waiting: Loading.
+    assert_eq!(chip_label(None, false, true, true), "Original");
+    assert_eq!(chip_label(None, false, true, false), "Loading preview");
+    assert_eq!(chip_label(Some(Shown::Large), false, true, true), "Loading preview");
+    assert_eq!(chip_label(None, true, false, true), "Loading preview");
+}

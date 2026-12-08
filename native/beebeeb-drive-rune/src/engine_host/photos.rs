@@ -192,6 +192,21 @@ impl Verdict {
     }
 }
 
+/// dm-232: the preview segment's words when no stored preview shows. "Loading preview" only while a look or this
+/// photo's own picture is really being waited for; otherwise what is on the stage.
+fn chip_label(shown: Option<Shown>, looking: bool, waiting: bool, original_held: bool) -> String {
+    match shown {
+        // dm-220: the original is on the stage and no look is out: say so, whatever else is queued.
+        None if original_held && !looking => "Original",
+        _ if looking || waiting => "Loading preview",
+        Some(Shown::Medium) => "Thumbnail",
+        Some(Shown::Large) => "",
+        // Stored never gets here (the caller says its words); nothing at all: no picture to wait for.
+        _ => "No preview",
+    }
+    .to_string()
+}
+
 /// A draw after a gap this long is the photo opened again (a viewer that is open draws more often).
 const REOPEN_GAP: Duration = Duration::from_secs(1);
 
@@ -226,6 +241,8 @@ struct StoredView {
     first: Option<Shown>,
     last: Option<Shown>,
     logged: bool,
+    /// dm-232: the "chip loading" line was printed for this photo.
+    chip_logged: bool,
 }
 
 impl StoredView {
@@ -673,6 +690,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 first: None,
                 last: None,
                 logged: false,
+                chip_logged: false,
             });
         }
         let view = hold.as_mut()?;
@@ -723,16 +741,30 @@ impl<C: CredentialStores> EnginePhotos<C> {
         }
         let looking = view.looking();
         let original_held = self.original(id).is_some();
-        let words = match shown {
-            Some(Shown::Stored) => view.words.clone(),
-            // dm-220: the original is on the stage and nothing else is: say so, not "Loading preview" for ever.
-            None if original_held && !looking => "Original".to_string(),
-            _ if looking || on_its_way => "Loading preview".to_string(),
-            Some(Shown::Medium) => "Thumbnail".to_string(),
-            Some(Shown::Large) => String::new(),
-            // Nothing is being looked up and nothing is on its way: there is no picture to wait for.
-            None => "No preview".to_string(),
+        // dm-232: this photo's own pictures are waited for as long as a look is (a fetch that hangs or a redraw
+        // that never comes must not keep the segment on "Loading preview" for ever).
+        let waiting = on_its_way && view.look_started.elapsed() < LOOK_WAIT;
+        let words = if shown == Some(Shown::Stored) {
+            view.words.clone()
+        } else {
+            chip_label(shown, looking, waiting, original_held)
         };
+        if words == "Loading preview" && !std::mem::replace(&mut view.chip_logged, true) {
+            eprintln!(
+                "photos: chip loading: look_asked={} look_in_flight={} look_failed={} busy_for={} store_hit={} large={} medium={} setting_enabled={} setting_px={} verdict={} original_held={}",
+                view.asked,
+                view.loading.is_some(),
+                view.failed,
+                on_its_way,
+                shown == Some(Shown::Stored),
+                self.thumbs.picture(&photo.id, ThumbCut::Whole).is_some(),
+                self.thumbs.picture(&photo.id, ThumbCut::WholeMedium).is_some(),
+                view.setting.as_ref().map_or("unknown".to_string(), |s| s.enabled.to_string()),
+                view.setting.as_ref().map_or(0, |s| s.px),
+                view.verdict.kind(),
+                original_held,
+            );
+        }
         if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
             view.log_open();
         }
