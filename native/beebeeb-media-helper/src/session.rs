@@ -698,7 +698,7 @@ mod tests {
             .filter(|line| !line.starts_with('#'))
             .filter_map(|line| line.split('\t').next())
             .collect();
-        assert_eq!(names.len(), 26, "the 26 fixture rows");
+        assert_eq!(names.len(), 28, "the 28 fixture rows");
         let mut probed = 0;
         println!("file\topen ms\tprobe ms (3 runs)\twhat");
         for name in names {
@@ -738,7 +738,7 @@ mod tests {
             let runs: Vec<String> = runs.iter().map(|ms| format!("{ms:.1}")).collect();
             println!("{name}\t{open_ms:.1}\t{}\t{what}", runs.join(" / "));
         }
-        println!("probed: {probed} of 26");
+        println!("probed: {probed} of 28");
         assert!(probed >= 4, "the H.264 fixtures in MP4, Matroska and AVI are probed");
     }
 
