@@ -1324,3 +1324,38 @@ fn a_copy_that_differs_from_the_download_stays_behind_after_it() {
         .expect("the download");
     assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)));
 }
+
+/// Dm-234: the Mac's path, as the rune's office open walks it (`LiveViewerEngine`: `open_local_copy_in_memory`, then
+/// on "behind" `open_file_in_memory`, then the next open's `open_local_copy_in_memory`): the copy is Finder's
+/// materialised item (no copy in the engine's own folder), with no record of the version it came from. Open 1 reads
+/// the server and stores the proof; open 2 reads here.
+#[test]
+fn a_materialised_finder_copy_is_proved_by_the_first_open_and_read_here_by_the_second() {
+    use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    let fake = fake("proved-finder");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    // No copy in the engine's own folder: Finder holds the only one.
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, None);
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    let finder = tempfile::tempdir().unwrap();
+    let finders_copy = finder.path().join("Invented note.txt");
+    std::fs::write(&finders_copy, note_text()).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(NOTE, &finders_copy);
+    with_finder_copies(port, || {
+        // Open 1: nothing proves the copy, so the read goes to the server, whose download proves it.
+        assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "open 1 is behind");
+        let served = engine
+            .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+            .expect("open 1's download");
+        assert_eq!(&*served.bytes, &note_text()[..]);
+        // Open 2: here, in sync, the same bytes, no network needed.
+        let second = opened(local(&engine, NOTE, NO_LIMIT));
+        assert_eq!(second.copy, OnThisPc::InSync);
+        assert_eq!(&*second.bytes, &note_text()[..]);
+    });
+    let contract = db.get_file_contract_state(NOTE).unwrap().unwrap();
+    assert_eq!((contract.local_base_version, contract.local_hash.is_some()), (4, true));
+}

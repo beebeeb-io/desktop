@@ -346,28 +346,69 @@ impl<C: CredentialStores> Engine<C> {
     /// the row moved on) records nothing and the server's bytes stay the answer. Never errors: a proof that
     /// could not be made is no proof.
     pub(super) fn prove_local_copy(&self, file_id: &str, version: i64, max_bytes: u64, cancel: &AtomicBool, server: &[u8]) {
-        let Ok(LocalCopy::Opened(copy)) = self.open_local_copy(file_id, max_bytes, cancel, true, true) else {
-            return;
+        // Dm-234: every way out says which check failed (words and numbers only), and the write says ok or its error.
+        let copy = match self.open_local_copy(file_id, max_bytes, cancel, true, true) {
+            Ok(LocalCopy::Opened(copy)) => copy,
+            Ok(LocalCopy::NotHere) => {
+                eprintln!("open proof: not written: no readable local copy (the reason is the line above)");
+                return;
+            }
+            Ok(LocalCopy::Behind) => {
+                eprintln!("open proof: not written: copy reported behind while proving (unexpected)");
+                return;
+            }
+            Err(error) => {
+                eprintln!("open proof: not written: local copy read failed: {}", error.kind());
+                return;
+            }
         };
-        if copy.bytes.as_slice() != server || version <= 0 {
+        if version <= 0 {
+            eprintln!("open proof: not written: the row held version {version} before the download (no version to prove)");
+            return;
+        }
+        if copy.bytes.as_slice() != server {
+            eprintln!(
+                "open proof: not written: hash differs (local copy {} bytes, download {} bytes)",
+                copy.bytes.len(),
+                server.len()
+            );
             return;
         }
         let hash = crate::engine_bridge::sha256_hex(server);
         // A write: the handle for changes (the read one refuses it).
         let Ok(state) = self.local_state_for_changes() else {
+            eprintln!("open proof: not written: the local state refused a write handle");
             return;
         };
-        let _ = state.with(|db| {
+        let done = state.with(|db| {
             // Only while the row still holds that very version and nothing of the file is mid-transfer.
-            let still = db
-                .get_file(file_id)?
-                .is_some_and(|row| row.status == crate::state_db::FileStatus::Local);
+            let status = db.get_file(file_id)?.map(|row| row.status);
             let at = db.get_file_contract_state(file_id)?.map(|c| c.current_version);
-            if still && at == Some(version) {
-                db.record_local_baseline(file_id, version, &hash)?;
+            if status != Some(crate::state_db::FileStatus::Local) {
+                return Ok::<_, rusqlite::Error>(Err(format!(
+                    "the row is not settled (status {})",
+                    status.map_or_else(|| "missing".to_string(), |s| format!("{s:?}"))
+                )));
             }
-            Ok::<_, rusqlite::Error>(())
+            if at != Some(version) {
+                return Ok(Err(format!(
+                    "the row moved on during the download (version {version} before, {} now)",
+                    at.map_or_else(|| "none".to_string(), |v| v.to_string())
+                )));
+            }
+            db.record_local_baseline(file_id, version, &hash)?;
+            let back = db.get_file_contract_state(file_id)?;
+            Ok(match back {
+                Some(c) if c.local_base_version == version && c.local_hash.is_some() => Ok(()),
+                _ => Err("the write did not stick (read back differs)".to_string()),
+            })
         });
+        match done {
+            Ok(Ok(Ok(()))) => eprintln!("open proof: written ok (version {version})"),
+            Ok(Ok(Err(why))) => eprintln!("open proof: not written: {why}"),
+            Ok(Err(error)) => eprintln!("open proof: not written: state error: {error}"),
+            Err(_) => eprintln!("open proof: not written: the local state is not available"),
+        }
     }
 
     fn open_local_copy(
@@ -407,6 +448,13 @@ impl<C: CredentialStores> Engine<C> {
         // copy with a change that is not sent is not "unreadable", and Beebeeb's newer version is what is shown.
         if behind && !proving {
             tracing::info!(status = ?entry.status, "viewer: local copy not the current version, or none is known (no recorded version or hash of its bytes)");
+            // Dm-234: which check failed, for the Mac's stderr (numbers and words only).
+            let why = self
+                .local_state()
+                .ok()
+                .and_then(|s| s.with(|db| copy_behind_reason(db, file_id)).ok().and_then(Result::ok).flatten())
+                .unwrap_or_else(|| "reason not readable".into());
+            eprintln!("open: local copy behind: {why}");
             return Ok(LocalCopy::Behind);
         }
         // The key of the session the read is for, copied under the session-write lock as every other hand-over
@@ -462,13 +510,27 @@ impl<C: CredentialStores> Engine<C> {
         if finders && recorded == OnThisPc::InSync && crate::file_provider_port::local_copies_are_finders() {
             let synced_size = u64::try_from(entry.size_bytes).ok();
             let mut answer = Ok(None);
+            let mut said = "Finder's copy: the system named no place for the item (not materialised, or the gate was busy)";
             crate::file_provider_port::with_finder_copy(file_id, &mut |path| {
                 answer = match wholly_here(path) {
-                    Some(length) if Some(length) == synced_size => read_at(path),
-                    _ => Ok(None),
+                    Some(length) if Some(length) == synced_size => {
+                        said = "Finder's copy: unreadable";
+                        read_at(path)
+                    }
+                    Some(_) => {
+                        said = "Finder's copy: length differs from the synced size";
+                        Ok(None)
+                    }
+                    None => {
+                        said = "Finder's copy: not a plain file wholly on disk (dataless or gone)";
+                        Ok(None)
+                    }
                 };
             });
             finders_copy = answer?.filter(|bytes| Some(bytes.len() as u64) == synced_size);
+            if finders_copy.is_none() && proving {
+                eprintln!("open proof: {said}");
+            }
         }
         let finder_ms = ms_of(finding.elapsed());
         let reading = std::time::Instant::now();
@@ -548,20 +610,41 @@ impl<C: CredentialStores> Engine<C> {
 /// more than one version (mixed: the bytes are none of them), is not provably the version Beebeeb has. A file at
 /// version 0 (never landed in Beebeeb) is never behind.
 pub(super) fn copy_is_behind(db: &crate::state_db::StateDb, file_id: &str) -> rusqlite::Result<bool> {
+    Ok(copy_behind_reason(db, file_id)?.is_some())
+}
+
+/// Dm-234: the same rule with its reason, in words and version numbers only: None is not behind.
+pub(super) fn copy_behind_reason(db: &crate::state_db::StateDb, file_id: &str) -> rusqlite::Result<Option<String>> {
     let Some(contract) = db.get_file_contract_state(file_id)? else {
-        return Ok(true);
+        return Ok(Some("no record of the file in the local state".into()));
     };
     if contract.current_version <= 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    let copy = match contract.local_hash {
-        Some(_) => Some(contract.local_base_version).filter(|version| *version > 0),
+    let current = contract.current_version;
+    let (copy, why) = match contract.local_hash {
+        Some(_) => (
+            Some(contract.local_base_version).filter(|version| *version > 0),
+            format!("no materialised record (agreed version {}, hash recorded)", contract.local_base_version),
+        ),
         // A mixed candidate (no hash) is not one version's bytes.
-        None => db
-            .fetched_content(file_id)?
-            .and_then(|(version, hash)| hash.map(|_| version)),
+        None => {
+            let fetched = db.fetched_content(file_id)?;
+            let why = match fetched {
+                None => "no materialised record and hash missing (nothing agreed, no fetch recorded)".to_string(),
+                Some((version, None)) => {
+                    format!("hash missing: fetches of more than one version (lowest {version}), none agreed")
+                }
+                Some((version, Some(_))) => format!("fetched version {version}"),
+            };
+            (fetched.and_then(|(version, hash)| hash.map(|_| version)), why)
+        }
     };
-    Ok(copy.is_none_or(|version| version < contract.current_version))
+    Ok(match copy {
+        None => Some(why),
+        Some(version) if version < current => Some(format!("record version {version} != current version {current}")),
+        Some(_) => None,
+    })
 }
 
 fn ms_of(elapsed: std::time::Duration) -> u64 {
