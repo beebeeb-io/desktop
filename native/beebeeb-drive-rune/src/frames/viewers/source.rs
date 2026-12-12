@@ -613,8 +613,9 @@ pub enum EditAnswer {
     Layouts(Vec<String>),
     /// The editor stopped; the document on screen is no longer live.
     Stopped,
-    /// A recovery snapshot was restored: the document is the one saved at `at`.
-    Restored { at: String },
+    /// A recovery snapshot was restored: the document is the one saved at `at`. `content`: the editor content id
+    /// the restored document had (a helper restart; `None`: not known, or the person's own Restore of a draft).
+    Restored { at: String, content: Option<u64> },
     /// The selection is too big to copy at all (not even as text): said as [`COPY_TOO_LARGE`].
     CopyTooLarge,
 }
@@ -1218,7 +1219,10 @@ impl ViewerSource for FixtureViewerSource {
         self.calls.push(format!("restore {file_id}"));
         match self.offer.take() {
             Some(offer) => {
-                self.edit_answers.push(EditAnswer::Restored { at: offer.at });
+                self.edit_answers.push(EditAnswer::Restored {
+                    at: offer.at,
+                    content: None,
+                });
                 true
             }
             None => false,

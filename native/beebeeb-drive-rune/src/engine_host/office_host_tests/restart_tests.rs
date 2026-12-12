@@ -548,6 +548,29 @@ fn the_sign_out_question_counts_an_editor_from_its_first_edit_until_its_save_lan
     assert_eq!(unsaved_count_in(&registry), 0, "saved");
 }
 
+/// dm-239: a save whose bytes were handed over and that did not land (Conflict, no network) is unsaved again: a
+/// sign-out counts it and a lock seals it.
+#[test]
+fn a_save_that_did_not_land_is_unsaved_again_and_a_lock_seals_it() {
+    let registry = Registry::new();
+    let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), &registry);
+    let kept = collecting(&mut host);
+    host.edit(EditOp::InsertText("a".to_owned())).expect("sent");
+    let id = host.save_bytes(Purpose::Save).expect("sent");
+    let mut got = Vec::new();
+    assert!(
+        wait_events(&mut host, &mut got, |got| got
+            .iter()
+            .any(|e| matches!(e, EditEvent::Saved { id: got_id, purpose: Purpose::Save, .. } if *got_id == id))),
+        "{got:?}"
+    );
+    assert_eq!(unsaved_count_in(&registry), 0, "the bytes are handed over");
+    host.save_not_landed();
+    assert_eq!(unsaved_count_in(&registry), 1, "the server said no: unsaved again");
+    flush_all_in(&registry, Duration::from_secs(2));
+    assert_eq!(kept.lock().unwrap().len(), 1, "the lock seals the edits no save holds");
+}
+
 /// dm-207: the first helper opens and is killed; the replacement dies before its handshake; the third lives. The
 /// replacement's death is no second crash: the document stays editable.
 #[test]

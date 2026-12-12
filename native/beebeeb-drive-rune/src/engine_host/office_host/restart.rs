@@ -153,7 +153,9 @@ impl<S: Starter> Worker<S> {
     /// helper is asked for a fresh snapshot; when none can be asked (it is restarting, or gone) the last one held is
     /// sealed. Every way out says done, so the lock never waits for more than its bound.
     pub(super) fn on_flush(&mut self) {
-        if !self.rs.unsaved {
+        // The shared flag too: a save whose bytes were handed over and that did not land is unsaved again
+        // (`OfficeHost::save_not_landed`, from the window's thread).
+        if !self.rs.unsaved && !self.shared.unsaved.load(std::sync::atomic::Ordering::SeqCst) {
             return self.flush_complete();
         }
         if self.editable() {

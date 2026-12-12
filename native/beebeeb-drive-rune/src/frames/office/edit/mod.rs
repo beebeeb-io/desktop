@@ -102,13 +102,15 @@ impl EditUi {
     }
 
     /// The document is another one now (a snapshot, or the kept editing): its revisions start again, nothing of the
-    /// old one's caret or undo holds. A helper restart with nothing unsaved before it opens the saved copy again:
-    /// nothing is unsaved until the content differs from it. Otherwise no version holds it until it is saved.
-    pub fn on_restored(&mut self, at: String) {
-        let was_clean = !self.unsaved();
+    /// old one's caret or undo holds. A helper restart that reopened the saved document (`content`, the reopened
+    /// snapshot's content id, is the last landed save's) opens the saved copy again: nothing is unsaved until the
+    /// content differs from it. Otherwise no version holds it until it is saved (a snapshot of edits, even if the
+    /// person had undone them before the crash, is not the saved copy).
+    pub fn on_restored(&mut self, at: String, content: Option<u64>) {
+        let saved = content == Some(self.saved_content) && self.saved_content != u64::MAX;
         self.restored = Some(at);
         self.restored_by_you = std::mem::take(&mut self.restore_asked);
-        self.restored_clean = was_clean && !self.restored_by_you;
+        self.restored_clean = saved && !self.restored_by_you;
         self.revision = 0;
         self.content = 0;
         if self.restored_clean {
@@ -154,7 +156,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             EditAnswer::Clip { text, html } => edit.clip = Some((text, html)),
             EditAnswer::Layouts(names) => edit.layouts = names,
             EditAnswer::Stopped => edit.stopped = true,
-            EditAnswer::Restored { at } => edit.on_restored(at),
+            EditAnswer::Restored { at, content } => edit.on_restored(at, content),
             EditAnswer::CopyTooLarge => {
                 clipboard::cancel_cut();
                 ui.toast = Some(crate::frames::viewers::source::COPY_TOO_LARGE.to_string());
@@ -194,7 +196,7 @@ mod restore_tests {
     #[test]
     fn a_restart_with_no_edits_leaves_nothing_unsaved() {
         let mut edit = EditUi::new(EditKind::Docx);
-        edit.on_restored("14:32".into());
+        edit.on_restored("14:32".into(), Some(0));
         assert!(!edit.unsaved(), "Save stays off");
         assert!(edit.restored_clean);
         // An edit that changes the content turns Save on.
@@ -206,7 +208,7 @@ mod restore_tests {
     fn a_restart_with_unsaved_edits_stays_unsaved() {
         let mut edit = EditUi::new(EditKind::Docx);
         edit.content = 5;
-        edit.on_restored("14:32".into());
+        edit.on_restored("14:32".into(), Some(5));
         assert!(edit.unsaved());
         assert!(!edit.restored_clean);
     }
@@ -215,8 +217,34 @@ mod restore_tests {
     fn the_persons_own_restore_is_unsaved() {
         let mut edit = EditUi::new(EditKind::Docx);
         edit.restore_asked = true;
-        edit.on_restored("14:32".into());
+        edit.on_restored("14:32".into(), None);
         assert!(edit.unsaved());
         assert!(!edit.restored_clean);
+    }
+
+    #[test]
+    fn a_restart_onto_a_snapshot_that_is_not_the_saved_content_is_not_clean() {
+        // Typed (content 5), snapshotted, undone back to the saved content (0), then the helper died: the restart
+        // reopens the snapshot of the typed text, which no save holds.
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.content = 0;
+        edit.on_restored("14:32".into(), Some(5));
+        assert!(edit.unsaved(), "the restored text is not the saved one: Save stays on");
+        assert!(!edit.restored_clean);
+        // Not known: never called clean.
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.on_restored("14:32".into(), None);
+        assert!(edit.unsaved() && !edit.restored_clean);
+    }
+
+    #[test]
+    fn a_restart_onto_the_last_saved_content_is_clean_even_after_unsaved_typing() {
+        // Saved at content 4, typed on (content 6) and the helper died before a snapshot: the restart reopens the
+        // saved document (the save's own bytes are what the worker holds).
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.content = 6;
+        edit.saved_content = 4;
+        edit.on_restored("14:32".into(), Some(4));
+        assert!(!edit.unsaved() && edit.restored_clean);
     }
 }

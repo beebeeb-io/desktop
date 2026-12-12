@@ -242,6 +242,24 @@ fn tap_close_clean_drops_and_close_unsaved_keeps() {
 }
 
 #[test]
+fn tap_a_save_not_confirmed_keeps_the_draft_and_a_queued_one_leaves_it_to_the_landing() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    // The bytes were handed over and the server answered Conflict: no call reaches the Tap, the draft stays.
+    assert!(tap.unsaved());
+    tap.closing();
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE), "a failed save keeps the draft");
+    // Stored on this PC: nothing unsaved, but the draft stays until the upload lands (not the Tap's to drop).
+    tap.queued(5);
+    assert!(!tap.unsaved());
+    tap.closing();
+    tap.edited(5);
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE), "queued: the landing check drops it");
+}
+
+#[test]
 fn tap_back_at_saved_drops_a_draft_it_did_not_write() {
     let (fake, recovery) = store();
     recovery.keep(FILE, 1, &bytes("older crash"));

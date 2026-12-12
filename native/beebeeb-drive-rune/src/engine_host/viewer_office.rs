@@ -130,6 +130,9 @@ pub(crate) trait Host: Send {
         Vec::new()
     }
     fn set_flush_sink(&mut self, _sink: crate::engine_host::office_host::FlushSink) {}
+    /// The save the helper handed bytes for did not land (Conflict, Failed, refused): its edits are unsaved again,
+    /// so a lock seals them and a sign-out counts them. Default: nothing.
+    fn save_not_landed(&mut self) {}
 }
 
 /// What an editing session answered. Every payload passed the protocol's check in the host.
@@ -355,6 +358,10 @@ impl Host for Live {
 
     fn set_flush_sink(&mut self, sink: crate::engine_host::office_host::FlushSink) {
         self.host.set_flush_sink(sink);
+    }
+
+    fn save_not_landed(&mut self) {
+        self.host.save_not_landed();
     }
 
     fn guarded(&self) -> Vec<beebeeb_office_protocol::office::DroppedPart> {
@@ -695,6 +702,9 @@ pub(crate) struct OfficeView {
     copies: Vec<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
+    /// The content id of what a helper restart reopens: the last bytes the helper handed over (a snapshot or a save,
+    /// the worker holds the newest), else the opened document (0). `None`: not known.
+    held: Option<u64>,
     /// How the window is woken (the editor's own, unthrottled): the stats timer rings it when typing pauses.
     wake: Option<Wake>,
     /// When the words are next asked ([`STATS_PAUSE`] after the last edit).
@@ -715,6 +725,17 @@ pub(crate) struct SavedBytes {
     pub(crate) revision: u64,
     pub(crate) content: u64,
     pub(crate) bytes: Zeroizing<Vec<u8>>,
+}
+
+/// What the server answered a save whose bytes the view handed over ([`OfficeView::save_answered`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveAnswer {
+    /// The server confirmed it (`Settled::Saved`).
+    Landed,
+    /// Stored on this PC, not sent yet (`Settled::Queued`): the draft goes once the upload lands.
+    Queued,
+    /// Conflict, failed or refused: nothing holds the edits but this PC's draft.
+    NotLanded,
 }
 
 /// Where a save the view asked for stands.
@@ -873,6 +894,7 @@ impl OfficeView {
             failed: Vec::new(),
             copies: Vec::new(),
             tap: None,
+            held: Some(0),
             wake: None,
             stats: Arc::default(),
             keys: VecDeque::new(),
@@ -1242,10 +1264,8 @@ impl OfficeView {
     pub(crate) fn save_wait(&mut self, request: u64) -> SaveWait {
         self.pump_edit();
         if let Some(at) = self.saved.iter().position(|saved| saved.id == request) {
+            // The draft stays: only the server's answer ([`OfficeView::save_answered`]) says the save holds it.
             let saved = self.saved.remove(at);
-            if let Some(tap) = &mut self.tap {
-                tap.saved(saved.content);
-            }
             return SaveWait::Done(saved.bytes, saved.revision, saved.content);
         }
         if let Some(at) = self.failed.iter().position(|id| *id == request) {
@@ -1255,6 +1275,34 @@ impl OfficeView {
         match self.model.get_mut().phase {
             Phase::Pages(_) | Phase::Sheets(_) => SaveWait::Waiting,
             _ => SaveWait::Failed,
+        }
+    }
+
+    /// The server answered the save of content id `content` (the bytes [`OfficeView::save_wait`] handed over).
+    /// Landed: that is the saved document, a draft equal to it goes. Queued: saved here, the draft stays until the
+    /// upload lands. Not landed: the edits are unsaved again; the worker counts them again (a lock seals them) and a
+    /// fresh snapshot is asked, so the draft holds what the save would have.
+    pub(crate) fn save_answered(&mut self, content: u64, answer: SaveAnswer) {
+        match answer {
+            SaveAnswer::Landed => {
+                if let Some(tap) = &mut self.tap {
+                    tap.saved(content);
+                }
+            }
+            SaveAnswer::Queued => {
+                if let Some(tap) = &mut self.tap {
+                    tap.queued(content);
+                }
+            }
+            SaveAnswer::NotLanded => {
+                let can_edit = self.can_edit();
+                if let Some(host) = self.host.get_mut() {
+                    host.save_not_landed();
+                    if can_edit && self.tap.is_some() {
+                        let _ = host.save_bytes(Purpose::Snapshot);
+                    }
+                }
+            }
         }
     }
 
@@ -1291,9 +1339,11 @@ impl OfficeView {
                 // A snapshot (the host's own timer) is kept as the file's recovery blob and never reaches a save.
                 HostEdit::Saved {
                     purpose: Purpose::Snapshot,
+                    content,
                     bytes,
                     ..
                 } => {
+                    self.held = Some(content);
                     if let Some(tap) = &mut self.tap {
                         tap.keep(&bytes);
                     }
@@ -1304,12 +1354,15 @@ impl OfficeView {
                     content,
                     bytes,
                     ..
-                } => self.saved.push(SavedBytes {
-                    id,
-                    revision,
-                    content,
-                    bytes,
-                }),
+                } => {
+                    self.held = Some(content);
+                    self.saved.push(SavedBytes {
+                        id,
+                        revision,
+                        content,
+                        bytes,
+                    });
+                }
                 // A copy the helper could not answer at all is said; any other refusal waits for who asked it.
                 HostEdit::Failed { id, too_large } => match self.copies.iter().position(|copy| *copy == id) {
                     Some(at) => {
@@ -1320,7 +1373,11 @@ impl OfficeView {
                     }
                     None => self.failed.push(id),
                 },
-                HostEdit::Restored { at } => self.edit_out.push_back(EditAnswer::Restored { at }),
+                // The restarted helper's content ids start again at 0 on what it reopened.
+                HostEdit::Restored { at } => {
+                    let content = self.held.replace(0);
+                    self.edit_out.push_back(EditAnswer::Restored { at, content });
+                }
                 HostEdit::ReadOnly => self.edit_out.push_back(EditAnswer::Stopped),
             }
         }
