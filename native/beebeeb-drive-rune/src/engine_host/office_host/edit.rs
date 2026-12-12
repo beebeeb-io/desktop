@@ -395,6 +395,12 @@ impl OfficeHost {
         Ok(id)
     }
 
+    /// The save handed bytes for did not land (Conflict, Failed, refused): its edits are unsaved again, so a lock
+    /// seals them (`Worker::on_flush`) and a sign-out counts them (`unsaved_count`).
+    pub fn save_not_landed(&self) {
+        self.shared.unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The editor's answers since the last call (call [`OfficeHost::poll`] first: it moves them here). Never blocks.
     pub fn poll_edit(&mut self) -> Vec<EditEvent> {
         std::mem::take(&mut lock(&self.shared.inner).edit_events).into()

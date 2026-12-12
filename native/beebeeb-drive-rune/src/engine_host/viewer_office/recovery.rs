@@ -159,12 +159,26 @@ impl Tap {
         }
     }
 
-    /// A save of content id `content` was handed over: that is the saved document now.
+    /// The server confirmed a save of content id `content` (`Settled::Saved`): that is the saved document now. Never
+    /// at the handover of the bytes: a save that answers Conflict or fails leaves the draft as the only copy.
     pub(crate) fn saved(&mut self, content: u64) {
         self.clean = Some(content);
         if self.is_clean() {
             self.drop_draft();
         }
+    }
+
+    /// A save of content id `content` is stored on this PC, not sent yet (`Settled::Queued`): nothing is unsaved, but
+    /// the draft on disk is the landing check's to drop (`discard_blob_before`), once the upload is in Beebeeb.
+    pub(crate) fn queued(&mut self, content: u64) {
+        self.clean = Some(content);
+        self.kept = false;
+    }
+
+    /// Edits no confirmed save holds.
+    #[cfg(test)]
+    pub(crate) fn unsaved(&self) -> bool {
+        !self.is_clean()
     }
 
     /// The editor closes: a draft equal to the saved document goes.
@@ -244,7 +258,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let mut view = (self.office.edit_opener)(&shown.helper, kind, bytes, wake, scratch);
         view.set_kept(shown.kept);
         view.set_recovery_restored(store, file_id, blob_base);
-        view.push_answer(EditAnswer::Restored { at: offer.at });
+        view.push_answer(EditAnswer::Restored {
+            at: offer.at,
+            content: None,
+        });
         if let Some(mut old) = shown.view.replace(view) {
             old.close(CloseWhy::Closed);
         }

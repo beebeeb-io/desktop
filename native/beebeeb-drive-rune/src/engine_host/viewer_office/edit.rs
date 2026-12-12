@@ -703,7 +703,19 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         // A save that landed (or is stored here to be sent) says first which revision it holds: what was typed after
         // the bytes were taken stays unsaved in the window.
         let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. });
-        match self.office.work.revision.take() {
+        let revision = self.office.work.revision.take();
+        // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
+        if let Some(saved) = &revision {
+            let answer = match settled {
+                Settled::Saved { .. } => SaveAnswer::Landed,
+                Settled::Queued { .. } => SaveAnswer::Queued,
+                _ => SaveAnswer::NotLanded,
+            };
+            if let Some(view) = self.office_view_mut(file_id) {
+                view.save_answered(saved.content, answer);
+            }
+        }
+        match revision {
             Some(revision) if landed => {
                 self.office.work.after_revision = Some(settled);
                 Some(Settled::SavedRevision(revision))

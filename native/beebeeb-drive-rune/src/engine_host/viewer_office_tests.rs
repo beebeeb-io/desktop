@@ -81,6 +81,8 @@ struct Log {
     answers: Vec<HostEdit>,
     /// Where the editor said its unsaved work is sealed at a lock (the real host's worker calls it).
     sink: Option<crate::engine_host::office_host::FlushSink>,
+    /// How often the view said a save did not land (the worker's edits are unsaved again).
+    not_landed: usize,
 }
 
 #[derive(Clone, Default)]
@@ -186,6 +188,10 @@ impl Fake {
 impl Host for Fake {
     fn set_flush_sink(&mut self, sink: crate::engine_host::office_host::FlushSink) {
         self.log().sink = Some(sink);
+    }
+
+    fn save_not_landed(&mut self) {
+        self.log().not_landed += 1;
     }
 
     fn state(&self) -> HostState {
@@ -2358,6 +2364,65 @@ fn a_queued_save_keeps_the_blob_until_it_landed() {
         e.source.poll("f1");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// dm-239 (review #515): a save answered Conflict keeps the draft (handing the bytes over is no save), says the edits
+/// are unsaved again to the worker (a lock seals them) and asks a fresh snapshot, which becomes the draft.
+#[test]
+fn a_save_answered_conflict_keeps_the_draft_and_the_edits_unsaved() {
+    use beebeeb_engine::app::office_recovery::split_content_id;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().versions.insert("f1".into(), 5);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(4, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    snapshot(&e.fake, b"SNAP", 4);
+    let _ = e.source.poll_edit("f1");
+    assert!(e.engine.s().blobs.contains_key("f1"), "the draft is kept");
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK mine", 4);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, crate::frames::viewers::source::Settled::Conflict(_)), "{settled:?}");
+    assert!(
+        e.engine.s().blobs.contains_key("f1"),
+        "the server did not take it: the draft stays on disk"
+    );
+    assert_eq!(e.fake.log().not_landed, 1, "the worker's edits are unsaved again");
+    assert_eq!(e.fake.asked_count("save"), 2, "a fresh snapshot is asked");
+    let id = e.fake.id_of("save");
+    e.fake.answer(HostEdit::Saved {
+        id,
+        purpose: Purpose::Snapshot,
+        revision: 4,
+        content: 4,
+        bytes: Zeroizing::new(b"FRESH".to_vec()),
+    });
+    let _ = e.source.poll_edit("f1");
+    let kept = e.engine.s().blobs.get("f1").cloned().expect("still kept");
+    let kept = Zeroizing::new(kept.2);
+    assert_eq!(split_content_id(&kept), (Some(4), &b"FRESH"[..]), "the draft holds the edits");
+    assert!(e.source.can_edit("f1"));
+}
+
+/// dm-239: a helper restart says the content id of what it reopened (the last snapshot), so the window marks the
+/// document clean only when that is the saved content.
+#[test]
+fn a_restart_says_the_content_id_of_the_snapshot_it_reopened() {
+    let mut e = editor("Invented.docx", false);
+    snapshot(&e.fake, b"SNAP", 5);
+    assert!(e.source.poll_edit("f1").is_none());
+    e.fake.answer(HostEdit::Restored { at: "14:32".into() });
+    assert!(matches!(
+        e.source.poll_edit("f1"),
+        Some(EditAnswer::Restored { content: Some(5), .. })
+    ));
+    // A second restart with no new snapshot reopens the same bytes: content 0 of the restarted helper.
+    e.fake.answer(HostEdit::Restored { at: "14:33".into() });
+    assert!(matches!(
+        e.source.poll_edit("f1"),
+        Some(EditAnswer::Restored { content: Some(0), .. })
+    ));
 }
 
 /// A save confirmed later does not delete a blob kept after the person pressed Save: it may hold what was typed since.
