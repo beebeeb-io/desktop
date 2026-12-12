@@ -46,7 +46,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::link_health::{self, LinkFailure, LinkFailureKind, LinkReason, LinkSnapshot};
 use crate::surfaces::phase::Connectivity;
@@ -344,6 +344,9 @@ pub fn tick_outcome(result: Result<(), &anyhow::Error>, link: &LinkSnapshot, tic
 
 // ── The tracker ─────────────────────────────────────────────────────────────
 
+/// How many ticks in a row an engine failure may end while files wait before it is shown as the error, not "Syncing".
+const LASTING_ENGINE_ERROR_TICKS: u32 = 3;
+
 #[derive(Debug)]
 struct Inner {
     sync_root: Option<String>,
@@ -362,6 +365,9 @@ struct Inner {
     /// RC5-1: the change feed's last answer to "a change waits for the scan" (the pulse's `changes_pending`), so a
     /// tick that ends in the seconds before the scan does not say `idle` either.
     changes_pending: bool,
+    /// Consecutive ticks that ended in an engine failure while files were still waiting (dm-125 reads those as
+    /// "Syncing"); at [`LASTING_ENGINE_ERROR_TICKS`] the error shows as the error.
+    engine_error_ticks: u32,
     /// What the pre-popover emitter last said for this state (`running` until the first tick
     /// ends, then `idle`, `error`, `paused`, `stopped`). The pulse repeats it, so a user who
     /// reads the tray tooltip sees the same words while a file moves as before this slice.
@@ -389,6 +395,7 @@ impl StatusTracker {
                 showing_syncing: false,
                 showing_checking: false,
                 changes_pending: false,
+                engine_error_ticks: 0,
                 legacy_state: "running",
             }),
         }
@@ -473,6 +480,7 @@ impl StatusTracker {
                 };
                 inner.showing_syncing = working;
                 inner.showing_checking = checking;
+                inner.engine_error_ticks = 0;
                 inner.error = None;
                 inner.reason = None;
                 inner.last_tick_ok_at = Some(now);
@@ -480,12 +488,21 @@ impl StatusTracker {
                 Self::payload(&inner, "idle", Some(activity))
             }
             Outcome::Down { down, error } => {
+                let engine_error_ticks = match down {
+                    Down::Engine(_) => inner.engine_error_ticks.saturating_add(1),
+                    _ => 0,
+                };
+                inner.engine_error_ticks = engine_error_ticks;
                 let (state, reason) = match down {
                     Down::Offline(reason) => (State::Offline, reason),
                     // dm-125: one file's failed step ends a tick with an error while the other files still go up and
                     // the next tick tries again: that is not "Sync stopped". Only an engine failure is read this way;
                     // the server not answering and a refused session stay as they were.
-                    Down::Engine(reason) if activity.files_remaining > 0 => (State::Syncing, reason),
+                    Down::Engine(reason)
+                        if activity.files_remaining > 0 && engine_error_ticks < LASTING_ENGINE_ERROR_TICKS =>
+                    {
+                        (State::Syncing, reason)
+                    }
                     Down::NoAnswer(reason) | Down::Engine(reason) | Down::Auth(reason) => (State::Error, reason),
                 };
                 inner.showing_syncing = state == State::Syncing;

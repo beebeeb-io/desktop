@@ -286,3 +286,14 @@ async fn a_thumbnail_404_has_no_retry_after() {
         })
     ));
 }
+
+#[tokio::test]
+async fn a_thumbnail_waits_out_the_shared_429_pause_before_it_is_sent() {
+    let base = one_shot("404 Not Found", String::new());
+    let client = ApiClient::new(base, "tok-thumb-pause".into(), [0u8; 32]);
+    client.rate_pause.refused(Some(1));
+    let started = std::time::Instant::now();
+    let _ = client.download_thumbnail("f", "small").await;
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900), "{:?}", started.elapsed());
+    client.forget_rate_pause();
+}

@@ -98,7 +98,7 @@ impl BackupSnapshot {
         for (id, path, parent, is_folder, size, updated_secs) in rows {
             known.insert(id.clone());
             let Some(parent) = parent else { continue };
-            let name = path.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_string);
+            let name = local_name(&path);
             by_parent.entry(parent).or_default().push(BackupChild {
                 id,
                 name,
@@ -119,6 +119,32 @@ impl BackupSnapshot {
     /// Does this snapshot know `id` as an item (a local one holds only what the mirror has)? A remote one is whole.
     pub fn knows(&self, id: &str) -> bool {
         self.local.as_ref().is_none_or(|local| local.known.contains(id))
+    }
+}
+
+/// The last segment of a mirror row's local path: Windows paths end in a name after a `\\`, others after a `/`.
+fn local_name(path: &str) -> Option<String> {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    path.rsplit(separators)
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod local_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_matches_by_its_server_name_whatever_its_local_path_looks_like() {
+        let row = |path: &str| ("f1".to_string(), path.to_string(), Some("p".to_string()), false, 1, 1);
+        let snapshot = BackupSnapshot::from_local(1, vec![row("Backups/dev/report.txt")]);
+        let kids = &snapshot.local.as_ref().unwrap().by_parent["p"];
+        assert_eq!(kids[0].name.as_deref(), Some("report.txt"));
+        let windows = local_name("C:\\Users\\sam\\Beebeeb\\Backups\\dev\\report.txt");
+        if cfg!(windows) {
+            assert_eq!(windows.as_deref(), Some("report.txt"));
+        }
     }
 }
 

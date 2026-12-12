@@ -138,7 +138,8 @@ impl<C: CredentialStores> Engine<C> {
     /// WRITES (the disk), at sign-out and account switch: every stored picture of this account goes. A failure is
     /// logged (no name, no path) and does not stop the sign-out.
     pub(crate) fn wipe_preview_store_at_session_end(&self) {
-        if wipe_account(&self.config.state_dir, &self.config.account_id).is_err() {
+        // The account the session belonged to (the runtime's id), not whatever `config.account_id` names after a switch.
+        if wipe_account(&self.config.state_dir, self.acct.id.as_str()).is_err() {
             tracing::warn!("preview store not deleted at session end");
         }
     }
