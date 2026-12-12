@@ -39,13 +39,13 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use beebeeb_engine::account::SessionGeneration;
-use beebeeb_engine::app::viewer_api::OpenFileError;
+use beebeeb_engine::app::viewer_api::{LocalCopy, OpenFileError};
 
-use crate::engine_host::viewer::{EngineViewerSource, Recorded, Shows, ViewerEngine, body_of, log, read, shows};
+use crate::engine_host::viewer::{body_of, log, read, shows, EngineViewerSource, Recorded, Shows, ViewerEngine};
 use crate::frames::viewers::native_preview::{NativeDoc, NativeKind, Stage, StagePort};
 use crate::frames::viewers::source::{Body, NoPreview, Stopped};
 use crate::frames::viewers::unsupported::{self, Note};
@@ -138,7 +138,7 @@ impl Host for SystemHost {
     }
 
     fn embed(&mut self, shower: Shower, file: &Path) -> bool {
-        use crate::shell::platform::macos_preview::{Hosted, embed};
+        use crate::shell::platform::macos_preview::{embed, Hosted};
         let kind = match shower {
             Shower::Player => Hosted::Player,
             Shower::QuickLook => Hosted::QuickLook,
@@ -194,7 +194,7 @@ pub(crate) use crate::shell::platform::macos::macos_fp::materialise::Finder;
 pub(crate) use crate::shell::platform::macos::macos_fp::materialise::SystemFinder;
 use crate::shell::platform::macos::macos_fp::materialise::{self, LOOK_EVERY, STALL};
 #[cfg(test)]
-use crate::shell::platform::macos::macos_fp::materialise::{Presence, presence_on_disk};
+use crate::shell::platform::macos::macos_fp::materialise::{presence_on_disk, Presence};
 
 /// A test's source finds nothing in Finder unless the test puts a finder of its own in.
 #[cfg(test)]
@@ -513,7 +513,27 @@ impl<E: ViewerEngine> Job<E> {
                 }
             }
         };
-        // Finder's copy first: the account's own file, while Beebeeb is in Finder.
+        // Dm-213: the engine's own kept-offline copy first (the read the viewer does before it downloads), a plain
+        // local read: no File Provider call, no gate, no Finder. Finder's copy only when the engine has none, it is
+        // behind Beebeeb's version, or it cannot be read here. Nothing of the path or the file is logged.
+        if self.recorded.here && self.size <= self.max {
+            let began = std::time::Instant::now();
+            if let Ok(LocalCopy::Opened(copy)) = self.engine.local(&self.file_id, self.max, &self.cancel) {
+                if self.cancelled() {
+                    return Some(Err(Stop::Open(OpenFileError::Cancelled)));
+                }
+                let session = copy.session;
+                let written = TempCopy::write(&self.root, &self.file_id, &self.name, &copy.bytes);
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    "office open: engine copy first, no Finder copy"
+                );
+                if let Ok(written) = written {
+                    return Some(Ok((session, Ready::Copy(written))));
+                }
+            }
+        }
+        // Finder's copy: the account's own file, while Beebeeb is in Finder.
         let mut looked = Looked::NotThere;
         if self.engine.in_finder(&self.file_id) {
             for attempt in 0..PLACE_TRIES {

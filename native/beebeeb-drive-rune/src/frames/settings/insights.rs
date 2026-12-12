@@ -1,17 +1,17 @@
 //! Storage insights (DW-0783): where the storage goes, by type and by the largest files;
 //! loading (DW-0783b), could not load (DW-0783c), nothing stored yet (DW-0783d).
 
-use crate::State;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::{space as sp, text};
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{type_, Theme};
 use crate::ui::kit;
 use crate::ui::settings_card as cards;
 use crate::ui::settings_meter as meters;
 use crate::ui::settings_shell::{self as shell, SUB};
-use crate::ui::view_state::{ViewState, try_again, view_state};
+use crate::ui::view_state::{try_again, view_state, ViewState};
+use crate::State;
 use rune::tok::Family;
-use rune::{El, TextStyle, col, el, row};
+use rune::{col, el, row, El, TextStyle};
 
 use super::drive::{Insights, InsightsData};
 use super::{Intent, SettingsUi};
@@ -28,16 +28,34 @@ const PATH: TextStyle = text::MONO;
 const SIZE: TextStyle = TextStyle::new(12.0, 600.0).family(Family::Mono).lh(15.5);
 
 /// The inner width of a card on the pane's column (540 less 16 each side).
-const INNER: f32 = 508.0;
+/// The account meter, a pill as wide as its card.
+fn fluid_meter(share: f32, t: &Theme) -> El {
+    el().key("meter-0")
+        .role("meter")
+        .w_full()
+        .h(9.0)
+        .radius(meters::BAR_R)
+        .fill(t.separator)
+        .clip_rounded(meters::BAR_R)
+        .child(
+            el().key("meter-0-part-0")
+                .w_frac(share.clamp(0.0, 1.0))
+                .h(9.0)
+                .radius(meters::BAR_R)
+                .fill(t.text),
+        )
+}
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let mut children = vec![
         shell::crumb("Storage", t, |s: &mut State| super::go(s, "DW-0712")),
         shell::heading(
             "Storage insights",
-            Some(
-                concat!("Where your storage goes, by type and by your largest files. Worked out on ", beebeeb_engine::device_word!(), ", from files that are already encrypted."),
-            ),
+            Some(concat!(
+                "Where your storage goes, by type and by your largest files. Worked out on ",
+                beebeeb_engine::device_word!(),
+                ", from files that are already encrypted."
+            )),
             t,
         ),
     ];
@@ -119,7 +137,7 @@ fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
                 .child(spacer("card-0-top-gap"))
                 .child(meters::chip(0, Some(&ic::SHIELD), &d.plan, t)),
         )
-        .child(meters::meter(0, INNER, 9.0, &[(d.share, t.text)], t))
+        .child(fluid_meter(d.share, t))
         .child(
             row()
                 .key("card-0-words")
@@ -168,7 +186,7 @@ fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
                                 .child(cap(1, i + 1, &kind.says, t)),
                         ),
                 )
-                .child(meters::bar(i, INNER, kind.share, inks[i.min(inks.len() - 1)], t)),
+                .child(meters::bar(i, kind.share, inks[i.min(inks.len() - 1)], t)),
         );
     }
 

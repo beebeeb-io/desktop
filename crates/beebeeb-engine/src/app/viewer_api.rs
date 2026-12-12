@@ -28,6 +28,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use zeroize::Zeroizing;
 use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
-use crate::api_client::ChunkUnreachable;
+use crate::api_client::{ApiClient, ChunkUnreachable};
 use crate::direct_download::DirectError;
 use crate::engine_bridge::{EngineBridge, EngineError, InMemoryOpen, error_http_status};
 use crate::state_db::FileStatus;
@@ -323,7 +324,7 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<LocalCopy, OpenFileError> {
-        self.open_local_copy(file_id, max_bytes, cancel, true)
+        self.open_local_copy(file_id, max_bytes, cancel, true, false)
     }
 
     /// [`Self::open_local_copy_in_memory`] of the copy in the engine's own folder only, never Finder's: for a
@@ -334,7 +335,80 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<LocalCopy, OpenFileError> {
-        self.open_local_copy(file_id, max_bytes, cancel, false)
+        self.open_local_copy(file_id, max_bytes, cancel, false, false)
+    }
+
+    /// Dm-231: proves, once, that the copy on this computer is the version `version` whose bytes `server` are
+    /// (just downloaded for it). A copy that predates the record of what a hydrate or a landing materialised, or
+    /// one whose record was lost, is read here (the engine's own folder's or Finder's) without the "behind"
+    /// rule and compared byte for byte: equal, and the row still at `version` and synced, the version and hash
+    /// are recorded as the agreed content, so the next open reads it here. Anything else (no copy, other bytes,
+    /// the row moved on) records nothing and the server's bytes stay the answer. Never errors: a proof that
+    /// could not be made is no proof.
+    pub(super) fn prove_local_copy(&self, file_id: &str, version: i64, max_bytes: u64, cancel: &AtomicBool, server: &[u8]) {
+        // Dm-234: every way out says which check failed (words and numbers only), and the write says ok or its error.
+        let copy = match self.open_local_copy(file_id, max_bytes, cancel, true, true) {
+            Ok(LocalCopy::Opened(copy)) => copy,
+            Ok(LocalCopy::NotHere) => {
+                eprintln!("open proof: not written: no readable local copy (the reason is the line above)");
+                return;
+            }
+            Ok(LocalCopy::Behind) => {
+                eprintln!("open proof: not written: copy reported behind while proving (unexpected)");
+                return;
+            }
+            Err(error) => {
+                eprintln!("open proof: not written: local copy read failed: {}", error.kind());
+                return;
+            }
+        };
+        if version <= 0 {
+            eprintln!("open proof: not written: the row held version {version} before the download (no version to prove)");
+            return;
+        }
+        if copy.bytes.as_slice() != server {
+            eprintln!(
+                "open proof: not written: hash differs (local copy {} bytes, download {} bytes)",
+                copy.bytes.len(),
+                server.len()
+            );
+            return;
+        }
+        let hash = crate::engine_bridge::sha256_hex(server);
+        // A write: the handle for changes (the read one refuses it).
+        let Ok(state) = self.local_state_for_changes() else {
+            eprintln!("open proof: not written: the local state refused a write handle");
+            return;
+        };
+        let done = state.with(|db| {
+            // Only while the row still holds that very version and nothing of the file is mid-transfer.
+            let status = db.get_file(file_id)?.map(|row| row.status);
+            let at = db.get_file_contract_state(file_id)?.map(|c| c.current_version);
+            if status != Some(crate::state_db::FileStatus::Local) {
+                return Ok::<_, rusqlite::Error>(Err(format!(
+                    "the row is not settled (status {})",
+                    status.map_or_else(|| "missing".to_string(), |s| format!("{s:?}"))
+                )));
+            }
+            if at != Some(version) {
+                return Ok(Err(format!(
+                    "the row moved on during the download (version {version} before, {} now)",
+                    at.map_or_else(|| "none".to_string(), |v| v.to_string())
+                )));
+            }
+            db.record_local_baseline(file_id, version, &hash)?;
+            let back = db.get_file_contract_state(file_id)?;
+            Ok(match back {
+                Some(c) if c.local_base_version == version && c.local_hash.is_some() => Ok(()),
+                _ => Err("the write did not stick (read back differs)".to_string()),
+            })
+        });
+        match done {
+            Ok(Ok(Ok(()))) => eprintln!("open proof: written ok (version {version})"),
+            Ok(Ok(Err(why))) => eprintln!("open proof: not written: {why}"),
+            Ok(Err(error)) => eprintln!("open proof: not written: state error: {error}"),
+            Err(_) => eprintln!("open proof: not written: the local state is not available"),
+        }
     }
 
     fn open_local_copy(
@@ -343,7 +417,9 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
         finders: bool,
+        proving: bool,
     ) -> Result<LocalCopy, OpenFileError> {
+        let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
         // The row and whether its copy is behind, in one visit to the local state.
         let (entry, behind) = self
@@ -357,6 +433,7 @@ impl<C: CredentialStores> Engine<C> {
             })
             .map_err(refused)?
             .map_err(|_| OpenFileError::Failed)?;
+        let state_ms = ms_of(began.elapsed());
         let entry = entry.ok_or(OpenFileError::NotFound)?;
         if entry.is_dir() {
             return Err(OpenFileError::NotFound);
@@ -369,7 +446,15 @@ impl<C: CredentialStores> Engine<C> {
         // would replace the newer version without the two-versions question. Before the size check below: the
         // pull has already moved the row's size to the newer version's. Its own answer, never `not_read()`: a
         // copy with a change that is not sent is not "unreadable", and Beebeeb's newer version is what is shown.
-        if behind {
+        if behind && !proving {
+            tracing::info!(status = ?entry.status, "viewer: local copy not the current version, or none is known (no recorded version or hash of its bytes)");
+            // Dm-234: which check failed, for the Mac's stderr (numbers and words only).
+            let why = self
+                .local_state()
+                .ok()
+                .and_then(|s| s.with(|db| copy_behind_reason(db, file_id)).ok().and_then(Result::ok).flatten())
+                .unwrap_or_else(|| "reason not readable".into());
+            eprintln!("open: local copy behind: {why}");
             return Ok(LocalCopy::Behind);
         }
         // The key of the session the read is for, copied under the session-write lock as every other hand-over
@@ -385,9 +470,13 @@ impl<C: CredentialStores> Engine<C> {
         // A copy that is the version Beebeeb has may be downloaded instead; one with a change that is not sent
         // may not.
         let not_read = || match recorded {
-            OnThisPc::InSync => Ok(LocalCopy::NotHere),
+            OnThisPc::InSync => {
+                tracing::info!("viewer: no copy of this file could be read here (Finder's or the engine's own)");
+                Ok(LocalCopy::NotHere)
+            }
             OnThisPc::NotSentYet => Err(OpenFileError::CopyNotReadable),
         };
+        let finding = std::time::Instant::now();
         // This process's own fetch of the file is refused until the read is over: a file that stops being
         // wholly on disk between the check and the open is not downloaded by the open.
         let _no_fetch = crate::no_fetch_scope::enter(&[file_id]);
@@ -421,14 +510,30 @@ impl<C: CredentialStores> Engine<C> {
         if finders && recorded == OnThisPc::InSync && crate::file_provider_port::local_copies_are_finders() {
             let synced_size = u64::try_from(entry.size_bytes).ok();
             let mut answer = Ok(None);
+            let mut said = "Finder's copy: the system named no place for the item (not materialised, or the gate was busy)";
             crate::file_provider_port::with_finder_copy(file_id, &mut |path| {
                 answer = match wholly_here(path) {
-                    Some(length) if Some(length) == synced_size => read_at(path),
-                    _ => Ok(None),
+                    Some(length) if Some(length) == synced_size => {
+                        said = "Finder's copy: unreadable";
+                        read_at(path)
+                    }
+                    Some(_) => {
+                        said = "Finder's copy: length differs from the synced size";
+                        Ok(None)
+                    }
+                    None => {
+                        said = "Finder's copy: not a plain file wholly on disk (dataless or gone)";
+                        Ok(None)
+                    }
                 };
             });
             finders_copy = answer?.filter(|bytes| Some(bytes.len() as u64) == synced_size);
+            if finders_copy.is_none() && proving {
+                eprintln!("open proof: {said}");
+            }
         }
+        let finder_ms = ms_of(finding.elapsed());
+        let reading = std::time::Instant::now();
         let bytes = match finders_copy {
             Some(bytes) => bytes,
             None => {
@@ -441,6 +546,14 @@ impl<C: CredentialStores> Engine<C> {
                 }
             }
         };
+        // Dm-211: where the time of a local read goes (numbers only): the local state, Finder's copy (the File
+        // Provider's lookup and the read of it), and the read of the engine's own folder's copy.
+        tracing::info!(
+            state_ms,
+            finder_ms,
+            read_ms = ms_of(reading.elapsed()),
+            "viewer: local copy read"
+        );
         if !self.session_is_still(turn, &key) {
             return Err(OpenFileError::NotSignedIn);
         }
@@ -497,20 +610,45 @@ impl<C: CredentialStores> Engine<C> {
 /// more than one version (mixed: the bytes are none of them), is not provably the version Beebeeb has. A file at
 /// version 0 (never landed in Beebeeb) is never behind.
 pub(super) fn copy_is_behind(db: &crate::state_db::StateDb, file_id: &str) -> rusqlite::Result<bool> {
+    Ok(copy_behind_reason(db, file_id)?.is_some())
+}
+
+/// Dm-234: the same rule with its reason, in words and version numbers only: None is not behind.
+pub(super) fn copy_behind_reason(db: &crate::state_db::StateDb, file_id: &str) -> rusqlite::Result<Option<String>> {
     let Some(contract) = db.get_file_contract_state(file_id)? else {
-        return Ok(true);
+        return Ok(Some("no record of the file in the local state".into()));
     };
     if contract.current_version <= 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    let copy = match contract.local_hash {
-        Some(_) => Some(contract.local_base_version).filter(|version| *version > 0),
+    let current = contract.current_version;
+    let (copy, why) = match contract.local_hash {
+        Some(_) => (
+            Some(contract.local_base_version).filter(|version| *version > 0),
+            format!("no materialised record (agreed version {}, hash recorded)", contract.local_base_version),
+        ),
         // A mixed candidate (no hash) is not one version's bytes.
-        None => db
-            .fetched_content(file_id)?
-            .and_then(|(version, hash)| hash.map(|_| version)),
+        None => {
+            let fetched = db.fetched_content(file_id)?;
+            let why = match fetched {
+                None => "no materialised record and hash missing (nothing agreed, no fetch recorded)".to_string(),
+                Some((version, None)) => {
+                    format!("hash missing: fetches of more than one version (lowest {version}), none agreed")
+                }
+                Some((version, Some(_))) => format!("fetched version {version}"),
+            };
+            (fetched.and_then(|(version, hash)| hash.map(|_| version)), why)
+        }
     };
-    Ok(copy.is_none_or(|version| version < contract.current_version))
+    Ok(match copy {
+        None => Some(why),
+        Some(version) if version < current => Some(format!("record version {version} != current version {current}")),
+        Some(_) => None,
+    })
+}
+
+fn ms_of(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Whether `metadata` describes a plain file whose every byte is on this computer: core's reading of it, the
@@ -615,6 +753,18 @@ fn read_bounded(
 }
 
 impl<C: CredentialStores> Engine<C> {
+    /// The runtime a person's open downloads on (dm-125): two threads of its own, made at the first open.
+    pub(super) fn open_runtime(&self) -> &tokio::runtime::Runtime {
+        self.open_runtime.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("beebeeb-open")
+                .build()
+                .expect("the open's runtime")
+        })
+    }
+
     /// The content of the file `file_id`, downloaded and decrypted in memory for the session in memory, by the
     /// download path every hydrate uses. See the module's doc for what is (not) written and the session rule.
     ///
@@ -641,19 +791,27 @@ impl<C: CredentialStores> Engine<C> {
         if self.acct.session.is_poisoned() {
             return Err(OpenFileError::NotSignedIn);
         }
-        let (token, key) = self
+        let (mut token, key) = self
             .acct
             .while_session_is(&self.writes, session, |current| {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
             })
             .ok_or(OpenFileError::NotSignedIn)?;
         let state = self.local_state_for_changes().map_err(refused)?;
+        // Dm-231: the version the row holds BEFORE the download: the bytes are at least that version's, so a
+        // proof recorded under it can say less than the bytes are, never more.
+        let version_before = self
+            .local_state()
+            .ok()
+            .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok().and_then(Result::ok).flatten())
+            .map_or(0, |contract| contract.current_version);
         let fetched = state
             .with_shared(|db| {
-                // The session's one client, shared with the Photos grid (dm-96): its TLS link, discovery and 429 pause.
-                let api = self.session_api(session, token, &key);
+                // dm-125: a client and a runtime of the open's own, not the session's shared one (the Photos grid's and
+                // the thumbnails' 429 pause, connections and tasks): a person's open goes first, never behind them.
+                let api = Arc::new(ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), *key));
                 let bridge = EngineBridge::new(self.identity, db, api);
-                self.runtime.block_on(async {
+                self.open_runtime().block_on(async {
                     let mut fetch = std::pin::pin!(bridge.open_in_memory(file_id, max_bytes, Some(progress)));
                     loop {
                         match tokio::time::timeout(ASK_EVERY, fetch.as_mut()).await {
@@ -683,6 +841,7 @@ impl<C: CredentialStores> Engine<C> {
         if !self.session_is_still(session, &key) {
             return Err(OpenFileError::NotSignedIn);
         }
+        self.prove_local_copy(file_id, version_before, max_bytes, cancel, &bytes);
         Ok(OpenedFile { session, bytes })
     }
 }

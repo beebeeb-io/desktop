@@ -81,6 +81,8 @@ struct Log {
     answers: Vec<HostEdit>,
     /// Where the editor said its unsaved work is sealed at a lock (the real host's worker calls it).
     sink: Option<crate::engine_host::office_host::FlushSink>,
+    /// How often the view said a save did not land (the worker's edits are unsaved again).
+    not_landed: usize,
 }
 
 #[derive(Clone, Default)]
@@ -132,6 +134,7 @@ impl Fake {
             id,
             purpose: Purpose::Save,
             revision,
+            content: revision,
             bytes: Zeroizing::new(bytes.to_vec()),
         });
     }
@@ -185,6 +188,10 @@ impl Fake {
 impl Host for Fake {
     fn set_flush_sink(&mut self, sink: crate::engine_host::office_host::FlushSink) {
         self.log().sink = Some(sink);
+    }
+
+    fn save_not_landed(&mut self) {
+        self.log().not_landed += 1;
     }
 
     fn state(&self) -> HostState {
@@ -684,6 +691,7 @@ fn first_body(source: &mut EngineViewerSource<TestEngine>, id: &str) -> Body {
 /// An `Edited` at `revision` (a caret on page one, nothing selected).
 pub(super) fn edited(revision: u64, dirty: Dirty) -> Edited {
     Edited {
+        content: revision,
         revision,
         caret: Some(PageRect {
             page: 0,
@@ -809,7 +817,7 @@ fn a_landed_save_says_its_revision_first_and_a_copy_too_large_is_said() {
         assert!(Instant::now() < end, "nothing settled");
         std::thread::sleep(Duration::from_millis(2));
     };
-    assert!(matches!(first, Settled::SavedRevision(4)), "the revision comes first");
+    assert!(matches!(first, Settled::SavedRevision(at) if at.revision == 4 && at.content == 4), "the revision comes first");
     assert!(
         matches!(e.source.settled("f1"), Some(Settled::Saved { version: 4, .. })),
         "then the save"
@@ -1254,35 +1262,35 @@ fn hold(fake: &Fake, view: &mut OfficeView, which: OfficePicture) {
 }
 
 #[test]
-fn an_edited_drops_the_pictures_it_names_and_nothing_older_is_drawn() {
+fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
     let fake = Fake::default();
     let mut view = editing_view(&fake, EditKind::Docx, pages(3));
     for page in 0..3 {
         hold(&fake, &mut view, page_key(page));
     }
-    // Page one was redrawn: only its pictures go, at every scale.
     let other_scale = OfficePicture::Page {
         page: 0,
         zoom_pct: 150,
         dpi: 96,
     };
     hold(&fake, &mut view, other_scale);
+    let asked = fake.log().pages.len();
     fake.answer(HostEdit::Edited(Box::new(edited(7, Dirty::Rects(vec![page_rect(0)])))));
     view.poll();
-    assert!(
-        !view.holds(page_key(0)) && !view.holds(other_scale),
-        "the named page's pictures are gone"
-    );
-    assert!(view.holds(page_key(1)) && view.holds(page_key(2)));
-    // The picture is not found for the old revision either: the old scale is not drawn in its place.
-    assert!(view.picture(page_key(0)).is_none(), "no stale picture stands in");
+    // Page one's pictures stay (stale) and are asked again; the others are left alone.
+    assert!(view.holds(page_key(0)) && view.holds(other_scale) && view.holds(page_key(1)));
+    assert!(view.picture(page_key(0)).is_some(), "the old pixels stand in until the new ones land");
+    assert!(view.picture(page_key(1)).is_some());
+    assert_eq!(fake.log().pages.len(), asked + 1, "only the named page is asked again");
+    assert_eq!(view.held_at(page_key(0)), Some(0), "still the old picture");
     fake.deliver(fake.last_page(), 8, 8, false);
     view.poll();
     assert_eq!(view.held_at(page_key(0)), Some(7), "held under the revision it claims");
-    // Everything redrawn: every picture of the older revision goes.
+    // Everything redrawn: every picture is asked again, none dropped.
     fake.answer(HostEdit::Edited(Box::new(edited(8, Dirty::All))));
     view.poll();
-    assert_eq!(view.held_pictures().0, 0);
+    assert_eq!(view.held_pictures().0, 4);
+    assert!(view.picture(page_key(2)).is_some());
 }
 
 #[test]
@@ -1292,8 +1300,11 @@ fn what_was_asked_before_an_edit_is_not_drawn_after_it() {
     assert!(view.picture(page_key(1)).is_none());
     let asked = fake.last_page();
     assert!(view.edit(typed()));
+    assert!(!fake.log().cancels.contains(&asked), "the key alone ends nothing");
+    // The Edited names the page: the ask older than the edit ends, and its answer is never held.
+    fake.answer(HostEdit::Edited(Box::new(edited(3, Dirty::Rects(vec![page_rect(1)])))));
+    view.poll();
     assert!(fake.log().cancels.contains(&asked), "the ask older than the edit ends");
-    // Its answer still comes (the helper rendered it before the edit): never held.
     fake.deliver(asked, 8, 8, false);
     view.poll();
     assert_eq!(view.held_pictures().0, 0);
@@ -2223,6 +2234,7 @@ fn snapshot(fake: &Fake, bytes: &[u8], revision: u64) {
         id: 900 + revision,
         purpose: Purpose::Snapshot,
         revision,
+        content: revision,
         bytes: Zeroizing::new(bytes.to_vec()),
     });
 }
@@ -2352,6 +2364,65 @@ fn a_queued_save_keeps_the_blob_until_it_landed() {
         e.source.poll("f1");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// dm-239 (review #515): a save answered Conflict keeps the draft (handing the bytes over is no save), says the edits
+/// are unsaved again to the worker (a lock seals them) and asks a fresh snapshot, which becomes the draft.
+#[test]
+fn a_save_answered_conflict_keeps_the_draft_and_the_edits_unsaved() {
+    use beebeeb_engine::app::office_recovery::split_content_id;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().versions.insert("f1".into(), 5);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(4, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    snapshot(&e.fake, b"SNAP", 4);
+    let _ = e.source.poll_edit("f1");
+    assert!(e.engine.s().blobs.contains_key("f1"), "the draft is kept");
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK mine", 4);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, crate::frames::viewers::source::Settled::Conflict(_)), "{settled:?}");
+    assert!(
+        e.engine.s().blobs.contains_key("f1"),
+        "the server did not take it: the draft stays on disk"
+    );
+    assert_eq!(e.fake.log().not_landed, 1, "the worker's edits are unsaved again");
+    assert_eq!(e.fake.asked_count("save"), 2, "a fresh snapshot is asked");
+    let id = e.fake.id_of("save");
+    e.fake.answer(HostEdit::Saved {
+        id,
+        purpose: Purpose::Snapshot,
+        revision: 4,
+        content: 4,
+        bytes: Zeroizing::new(b"FRESH".to_vec()),
+    });
+    let _ = e.source.poll_edit("f1");
+    let kept = e.engine.s().blobs.get("f1").cloned().expect("still kept");
+    let kept = Zeroizing::new(kept.2);
+    assert_eq!(split_content_id(&kept), (Some(4), &b"FRESH"[..]), "the draft holds the edits");
+    assert!(e.source.can_edit("f1"));
+}
+
+/// dm-239: a helper restart says the content id of what it reopened (the last snapshot), so the window marks the
+/// document clean only when that is the saved content.
+#[test]
+fn a_restart_says_the_content_id_of_the_snapshot_it_reopened() {
+    let mut e = editor("Invented.docx", false);
+    snapshot(&e.fake, b"SNAP", 5);
+    assert!(e.source.poll_edit("f1").is_none());
+    e.fake.answer(HostEdit::Restored { at: "14:32".into() });
+    assert!(matches!(
+        e.source.poll_edit("f1"),
+        Some(EditAnswer::Restored { content: Some(5), .. })
+    ));
+    // A second restart with no new snapshot reopens the same bytes: content 0 of the restarted helper.
+    e.fake.answer(HostEdit::Restored { at: "14:33".into() });
+    assert!(matches!(
+        e.source.poll_edit("f1"),
+        Some(EditAnswer::Restored { content: Some(0), .. })
+    ));
 }
 
 /// A save confirmed later does not delete a blob kept after the person pressed Save: it may hold what was typed since.

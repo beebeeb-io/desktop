@@ -605,6 +605,7 @@ mod fed_tests {
         anyhow::Error::from(crate::api_client::DesktopApiError::HttpStatus {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
             snippet: String::new(),
+            retry_after_secs: None,
         })
     }
 

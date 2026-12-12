@@ -146,6 +146,7 @@ async fn chunk_lanes_a_fatal_chunk_stops_the_lanes_and_the_record_keeps_only_the
                     return Err(anyhow::Error::new(crate::api_client::DesktopApiError::HttpStatus {
                         status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                         snippet: String::new(),
+                        retry_after_secs: None,
                     }));
                 }
                 api.upload_session_chunk_shared("session-1", index as u32, frame)

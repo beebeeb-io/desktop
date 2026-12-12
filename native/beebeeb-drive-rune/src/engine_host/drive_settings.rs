@@ -6,8 +6,8 @@
 //! local state database, decrypted names, in memory only), Sync and File Explorer, Bandwidth and Diagnostics;
 //! Thumbnails and previews once its host is bound.
 //!
-//! Storage's "Thumbnails and previews" row has no honest source: the engine keeps no previews cache on this PC and no
-//! limit for it, so its size and limit stay empty (the frame is not this module's to hide the row).
+//! Storage's "Thumbnails and previews" row reads the engine's preview store (dm-154): what it holds, its cap, and the
+//! range a cap may take; Save sets the cap, Clear empties the store. The row shows while the store answers.
 //!
 //! What each pane still lacks (every one is wired and draws what it has):
 //! - Sync and File Explorer: the sync state from the handle's view, Pause and Resume ([`Engine::pause`] /
@@ -97,6 +97,51 @@ pub use tools::SPEED_TEST_ON;
 #[cfg(test)]
 #[path = "drive_settings_tests.rs"]
 mod tests;
+
+/// The preview store counts in GiB (its `MIN_CAP_BYTES`); the pane counts and sends in the same unit and labels it GB
+/// as macOS does for storage, so the store's minimum and default round-trip.
+const PREVIEW_GB: u64 = 1024 * 1024 * 1024;
+
+/// The slider for the preview cap, in the store's unit.
+fn preview_limit(low: u64, cap: u64, high: u64) -> Limit {
+    let gb = |b: u64| u32::try_from(b / PREVIEW_GB).unwrap_or(u32::MAX);
+    let (min_gb, cap_gb) = (gb(low).max(1), gb(cap).max(1));
+    // No known free space: the slider still gets a bounded range.
+    let max_gb = gb(high).min(10_000).max(cap_gb).max(min_gb);
+    let at = if max_gb > min_gb {
+        (cap_gb.saturating_sub(min_gb) as f32 / (max_gb - min_gb) as f32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Limit { gb: cap_gb, min_gb, max_gb, at, says: String::new() }
+}
+
+#[cfg(test)]
+mod preview_unit_tests {
+    use super::*;
+    use beebeeb_engine::preview_store::{cap_range, default_cap_bytes, MIN_CAP_BYTES};
+
+    #[test]
+    fn default_shows_20_and_minimum_is_accepted_by_the_store() {
+        let disk = 1000 * PREVIEW_GB;
+        let (low, high) = cap_range(Some(disk / 4));
+        let l = preview_limit(low, default_cap_bytes(disk), high);
+        assert_eq!(l.gb, 20);
+        assert_eq!(u64::from(l.min_gb) * PREVIEW_GB, MIN_CAP_BYTES);
+        assert!(u64::from(l.min_gb) * PREVIEW_GB >= MIN_CAP_BYTES);
+        assert_eq!(u64::from(l.max_gb) * PREVIEW_GB, high);
+    }
+
+    #[test]
+    fn small_disk_default_is_a_tenth() {
+        let disk = 100 * PREVIEW_GB;
+        let (low, high) = cap_range(Some(disk / 2));
+        let l = preview_limit(low, default_cap_bytes(disk), high);
+        assert_eq!(l.gb, 10);
+        assert_eq!(l.max_gb, 25);
+    }
+}
+
 
 #[cfg(test)]
 mod use_rows_tests {
@@ -198,6 +243,7 @@ pub const PAUSE_FAILED: &str = "Couldn't pause or resume sync. Try again.";
 pub const OPEN_AT_LOGIN_FAILED: &str = "Couldn't change Open at login. Try again.";
 /// A change asked while no one is signed in with the vault open, or by an account that has left since.
 pub const CHANGE_LOCKED: &str = "Unlock Beebeeb to change this.";
+pub const PREVIEWS_CLEAR_FAILED: &str = "Couldn't clear thumbnails and previews. Try again.";
 pub const LIMIT_FAILED: &str = "Couldn't change the limit. Try again.";
 /// A press on a control this version does not draw: said, never done.
 pub const METERED_FAILED: &str = "Couldn't change the setting. Try again.";
@@ -262,6 +308,23 @@ pub trait DriveEngine: Send + Sync + 'static {
     ) -> Result<SpeedFigure, AccountCallError>;
     /// Save the support bundle under `session` (already redacted by the engine). BLOCKS: a worker's.
     fn export_bundle(&self, session: SessionGeneration) -> Result<SavedBundle, BundleRefused>;
+    /// The preview store's figures FOR `session`: what it holds and its cap, in bytes (`None`: it does not answer).
+    /// A worker's.
+    fn preview_store_usage(&self, _session: SessionGeneration) -> Option<(u64, u64)> {
+        None
+    }
+    /// The cap range this PC allows (bytes): 1 GB to half the free space.
+    fn preview_cap_range(&self) -> (u64, u64) {
+        (1_000_000_000, u64::MAX)
+    }
+    /// WRITES: set the store's cap under `session` (the store trims at once). A worker's.
+    fn set_preview_cap(&self, _session: SessionGeneration, _cap_bytes: u64) -> Result<(), String> {
+        Err("not available".into())
+    }
+    /// WRITES: empty the store under `session` (the previews kept on the server stay). A worker's.
+    fn clear_previews(&self, _session: SessionGeneration) -> Result<(), String> {
+        Err("not available".into())
+    }
 }
 
 impl<C: CredentialStores> DriveEngine for Engine<C> {
@@ -345,6 +408,40 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
     fn export_bundle(&self, session: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
         Engine::export_support_bundle_for(self, session)
     }
+    fn preview_store_usage(&self, session: SessionGeneration) -> Option<(u64, u64)> {
+        self.preview_store_usage_for(session).map(|u| (u.bytes, u.cap_bytes))
+    }
+    fn preview_cap_range(&self) -> (u64, u64) {
+        // The state folder sits in the home folder's volume.
+        let free = std::env::var_os("HOME")
+            .and_then(|home| beebeeb_engine::preview_store::disk_space(std::path::Path::new(&home)))
+            .map(|(_, free)| free);
+        beebeeb_engine::preview_store::cap_range(free)
+    }
+    fn set_preview_cap(&self, session: SessionGeneration, cap_bytes: u64) -> Result<(), String> {
+        self.set_preview_store_cap_for(session, cap_bytes)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    }
+    fn clear_previews(&self, session: SessionGeneration) -> Result<(), String> {
+        self.clear_preview_store_for(session);
+        Ok(())
+    }
+}
+
+/// What the preview store holds and allows, as last read (bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PreviewFigures {
+    used: u64,
+    cap: u64,
+    low: u64,
+    high: u64,
+}
+
+fn read_previews<E: DriveEngine>(engine: &E, session: SessionGeneration) -> Option<PreviewFigures> {
+    let (used, cap) = engine.preview_store_usage(session)?;
+    let (low, high) = engine.preview_cap_range();
+    Some(PreviewFigures { used, cap, low, high })
 }
 
 /// What this PC holds, as last read.
@@ -368,6 +465,12 @@ enum Ask {
     Pause(bool),
     OpenAtLogin(bool),
     FreeUp,
+    /// The preview store's figures, for Storage's Thumbnails and previews row.
+    Previews,
+    /// Set the preview store's cap (bytes), then read it again.
+    PreviewCap(u64),
+    /// Empty the preview store, then read it again.
+    PreviewClear,
     Keep(Vec<String>, Vec<String>),
     /// The Bandwidth pane's limits and traffic.
     Bandwidth,
@@ -400,6 +503,8 @@ enum Answer {
     /// Whether sync pauses on a metered network, as the settings file holds it (`None`: not readable).
     Metered(Option<bool>),
     OnThisPc(Option<OnThisPc>),
+    /// The preview store's figures (`None`: it does not answer).
+    Previews(Option<PreviewFigures>),
     OpenAtLogin(Option<bool>),
     Keep(Keep),
     Insights(Insights, Option<(i64, i64)>),
@@ -477,6 +582,8 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     /// When the local sizes and the folder tree were last answered, and whether that read is out.
     local_at: Option<Instant>,
     local_reading: bool,
+    /// The preview store's figures as last read (`None`: not read, or the store does not answer).
+    previews_fig: Option<PreviewFigures>,
     /// Thumbnails and previews (`drive_previews`): off until the app's start hands it the engine.
     previews: super::drive_previews::PreviewsHost,
     /// "Make missing thumbnails" (`thumb_repair`): none until the app's start hands it the engine.
@@ -565,6 +672,7 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             activity: app_activity::AppActivity::new(),
             local_at: None,
             local_reading: false,
+            previews_fig: None,
             previews: super::drive_previews::PreviewsHost::off(),
             thumb_repair: None,
         };
@@ -827,7 +935,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         });
     };
     let refuse = |words| send(Answer::Refused(words));
-    let reads = matches!(ask, Ask::Read | Ask::Usage | Ask::Insights | Ask::Trash | Ask::Bandwidth);
+    let reads = matches!(ask, Ask::Read | Ask::Usage | Ask::Insights | Ask::Trash | Ask::Bandwidth | Ask::Previews);
     if !reads && !still_for(engine, &account) {
         // The account that asked has left, or the vault is locked: nothing is changed for whoever is here now.
         log("drive settings: a change was not made (the account that asked is not signed in)");
@@ -888,6 +996,21 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
             if change.downloaded_copies_bytes.is_some() {
                 read_local(engine, platform, &account, &send);
             }
+        }
+        Ask::Previews => send(Answer::Previews(read_previews(engine, session))),
+        Ask::PreviewCap(bytes) => {
+            if engine.set_preview_cap(session, bytes).is_err() {
+                log("drive settings: the previews limit was not changed");
+                refuse(LIMIT_FAILED);
+            }
+            send(Answer::Previews(read_previews(engine, session)));
+        }
+        Ask::PreviewClear => {
+            if engine.clear_previews(session).is_err() {
+                log("drive settings: the previews were not cleared");
+                refuse(PREVIEWS_CLEAR_FAILED);
+            }
+            send(Answer::Previews(read_previews(engine, session)));
         }
         Ask::Repair => match engine.repair_explorer(session) {
             Ok(()) => send(Answer::Repaired(Repair::Idle)),
@@ -1000,8 +1123,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             // The engine's tick holds sync on a metered network while the file says `metered`.
             Control::SyncOnMetered => true,
             Control::SpeedTest => SPEED_TEST_ON,
-            // No honest source for what previews hold or their limit: the row would read " of 0 GB".
-            Control::PreviewsRow => false,
+            // The store answers: its figure and its cap are true.
+            Control::PreviewsRow => self.mine() && self.previews_fig.is_some(),
         }
     }
 
@@ -1015,6 +1138,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.seen = now;
             self.generation += 1;
             self.on_pc = None;
+            self.previews_fig = None;
             self.open_at_login = None;
             self.usage = None;
             self.trash = None;
@@ -1044,6 +1168,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     self.send(Ask::Trash);
                     self.ask_insights();
                     self.ask_local();
+                    self.send(Ask::Previews);
                 }
                 Some(Pane::Sync) => self.ask_local(),
                 Some(Pane::Bandwidth) => {
@@ -1097,6 +1222,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 Answer::Bandwidth(read) => self.bandwidth = read,
                 Answer::Metered(read) => self.metered_pause = read,
                 Answer::OnThisPc(on_pc) => self.on_pc = on_pc,
+                Answer::Previews(fig) => self.previews_fig = fig,
                 Answer::OpenAtLogin(on) => self.open_at_login = on,
                 Answer::Repaired(repair) => self.repair = repair,
                 Answer::Speed(test) => self.speed_test_reported(test),
@@ -1156,6 +1282,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         if pane == Pane::Storage {
             self.ask_usage();
             self.send(Ask::Trash);
+            self.send(Ask::Previews);
         }
         if matches!(pane, Pane::Insights | Pane::Storage) {
             let fresh = self.insights_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
@@ -1201,7 +1328,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 .filter(|_| mine)
                 .map_or_else(String::new, |n| count_words(n as usize, "item", "items")),
             downloaded: KeptOnPc {
-                used: on_pc.map(|p| size_words(p.downloaded)).unwrap_or_default(),
+                used: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
                 limit: Limit {
                     gb: limit_gb,
                     min_gb: 1,
@@ -1210,36 +1337,40 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     says: String::new(),
                 },
             },
-            previews: KeptOnPc {
-                used: String::new(),
-                limit: Limit {
-                    gb: 0,
-                    min_gb: 0,
-                    max_gb: 0,
-                    at: 0.0,
-                    says: String::new(),
+            previews: self.previews_fig.filter(|_| mine).map_or_else(
+                || KeptOnPc {
+                    used: String::new(),
+                    limit: Limit { gb: 0, min_gb: 0, max_gb: 0, at: 0.0, says: String::new() },
                 },
-            },
+                |p| {
+                    KeptOnPc {
+                        used: binary_words(i64::try_from(p.used).unwrap_or(i64::MAX)),
+                        limit: preview_limit(p.low, p.cap, p.high),
+                    }
+                },
+            ),
             offline: on_pc.map(|p| size_words(p.kept_bytes)).unwrap_or_default(),
         }
     }
 
     /// Downloaded copies: stored in this PC's settings file through the engine, under the session of the press; the
-    /// engine's eviction works to it. Previews: no engine call (they have no limit of their own yet).
+    /// engine's eviction works to it. Previews: the store's own cap, which the store trims to at once.
     fn set_limit(&mut self, which: Kept, gb: u32) {
-        if which == Kept::Downloaded {
-            self.change(Ask::Limits(TransferLimitsChange {
+        match which {
+            Kept::Downloaded => self.change(Ask::Limits(TransferLimitsChange {
                 downloaded_copies_bytes: Some(i64::from(gb) * 1_000_000_000),
                 ..TransferLimitsChange::default()
-            }));
+            })),
+            Kept::Previews => self.change(Ask::PreviewCap(u64::from(gb) * PREVIEW_GB)),
         }
     }
 
     /// Downloaded copies: the engine's Free up space (never a kept file, never an unsent change). Previews: no engine
-    /// call.
+    /// call here: it empties the preview store (the previews kept on the server stay).
     fn clear(&mut self, which: Kept) {
-        if which == Kept::Downloaded {
-            self.change(Ask::FreeUp);
+        match which {
+            Kept::Downloaded => self.change(Ask::FreeUp),
+            Kept::Previews => self.change(Ask::PreviewClear),
         }
     }
 

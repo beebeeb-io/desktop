@@ -111,7 +111,7 @@ impl ApiClient {
     /// without one.
     pub fn rate_limited_wait(error: &DesktopApiError) -> Option<u64> {
         match error {
-            DesktopApiError::HttpStatus { status, snippet } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            DesktopApiError::HttpStatus { status, snippet, .. } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
                 body_retry_after(snippet)
             }
             _ => None,
@@ -528,12 +528,12 @@ impl ApiClient {
                     }
                     _ => body.chars().take(300).collect(),
                 };
-                return Err(DesktopApiError::HttpStatus { status, snippet });
+                return Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs: hint });
             }
             self.rate_pause.refused(hint);
             if !again_after_429 || attempt >= MAX_429_RETRIES {
                 let snippet: String = body.chars().take(300).collect();
-                return Err(DesktopApiError::HttpStatus { status, snippet });
+                return Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs: hint });
             }
             attempt += 1;
         }
@@ -546,6 +546,7 @@ impl ApiClient {
         if status.is_success() {
             return Ok(resp);
         }
+        let retry_after_secs = super::headers::header_secs(resp.headers(), reqwest::header::RETRY_AFTER.as_str());
         let body = resp.text().await.unwrap_or_default();
         // L11: a custody write over a folder that still has legacy key rows is
         // refused until the owner upgrades it. It is its own state — never a
@@ -556,6 +557,6 @@ impl ApiClient {
             return Err(DesktopApiError::UpgradeRequired(UpgradeRequired));
         }
         let snippet: String = body.chars().take(300).collect();
-        Err(DesktopApiError::HttpStatus { status, snippet })
+        Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs })
     }
 }

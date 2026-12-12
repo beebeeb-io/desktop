@@ -27,17 +27,17 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::xpc::{
-    _xpc_type_dictionary, Block, KEY_GRANT, KEY_MEMORY, KEY_PROFILE, KEY_REGION, KEY_STATE, KEY_STDIN, KEY_STDOUT,
-    KEY_WRITE, STATE_APP_SANDBOX, XpcObject, mprotect, own_service, xpc_connection_cancel, xpc_connection_resume,
+    _xpc_type_dictionary, mprotect, own_service, xpc_connection_cancel, xpc_connection_resume,
     xpc_connection_send_message, xpc_connection_set_event_handler, xpc_dictionary_create_reply, xpc_dictionary_dup_fd,
     xpc_dictionary_get_remote_connection, xpc_dictionary_get_uint64, xpc_dictionary_get_value, xpc_get_type,
-    xpc_release, xpc_retain, xpc_shmem_map,
+    xpc_release, xpc_retain, xpc_shmem_map, Block, XpcObject, KEY_GRANT, KEY_HOLD, KEY_MEMORY, KEY_PROFILE, KEY_REGION,
+    KEY_STATE, KEY_STDIN, KEY_STDOUT, KEY_WRITE, STATE_APP_SANDBOX,
 };
 use super::{
-    HELLO_BOUND_MS, MappedInner, POLL, PROFILE_VERSION, STATE_CONFINED, STATE_REFUSED, UNCONFINED_EXIT_CODE,
-    apply_limits, apply_profile, end, footprint, has_sandbox, lock, sys,
+    apply_limits, apply_profile, end, footprint, has_sandbox, lock, sys, MappedInner, HELLO_BOUND_MS, POLL,
+    PROFILE_VERSION, STATE_CONFINED, STATE_REFUSED, UNCONFINED_EXIT_CODE,
 };
-use crate::{Access, SandboxError, over_memory};
+use crate::{over_memory, Access, SandboxError};
 
 /// How long [`map`] waits for a grant the app has named on the pipe to arrive on the connection: the two travel
 /// separately, the grant first.
@@ -47,6 +47,8 @@ unsafe extern "C" {
     fn dup2(from: c_int, to: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn abort() -> !;
+    /// `<xpc/xpc.h>`: an open transaction keeps the system from idle-exiting the process.
+    fn xpc_transaction_begin();
 }
 
 /// A grant that has arrived and is not mapped yet.
@@ -120,6 +122,16 @@ unsafe extern "C" fn document_event(_block: *const Block, event: XpcObject) {
     if unsafe { xpc_get_type(event) } != &raw const _xpc_type_dictionary {
         // The app closed the document, or is gone.
         end(0);
+    }
+    // The app's `hold` message (dm-206): kept and never answered, with a transaction open, so the system keeps the
+    // app's priority on this process and does not idle-exit it. Both last until the process ends.
+    // SAFETY: `event` is a dictionary; the key is a terminated constant; the retained message is never released.
+    if unsafe { xpc_dictionary_get_uint64(event, KEY_HOLD.as_ptr()) } == 1 {
+        unsafe {
+            xpc_retain(event);
+            xpc_transaction_begin();
+        }
+        return;
     }
     // SAFETY: `event` is a dictionary; the key is a terminated constant.
     let region = unsafe { xpc_dictionary_get_value(event, KEY_REGION.as_ptr()) };

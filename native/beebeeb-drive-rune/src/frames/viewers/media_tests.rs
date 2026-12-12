@@ -464,7 +464,8 @@ fn a_recording_plays_pauses_and_walks_its_queue() {
 fn a_pdf_turns_pages_and_zooms() {
     let (mut rt, _) = recording(board::PDF);
     assert_eq!(words(&rt, "item-count"), "Page 2 of 6 \u{00B7} 2.3 MB");
-    assert_eq!(info(&rt, "page").target[2], 420.0);
+    // dm-126: a page is fitted to the view at 100 %, width and height (404.9 wide in this fixture).
+    assert!((info(&rt, "page").target[2] - 404.91).abs() < 0.05);
     click(&mut rt, "thumb-4");
     assert_eq!(words(&rt, "item-count"), "Page 5 of 6 \u{00B7} 2.3 MB");
     press(&mut rt, Key::PageDown);

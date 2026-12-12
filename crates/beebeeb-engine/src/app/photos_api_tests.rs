@@ -186,11 +186,14 @@ fn fake(tag: &str) -> Fake {
     }
 }
 
+static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn engine_at(base: &str) -> Arc<TestEngine> {
     let state_dir = crate::state_paths::init_for_test();
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "an-invented-photos-slot".into(),
+        // Its own account directory: the preview store of one test is never another's.
+        account_id: format!("an-invented-photos-slot-{}", NEXT_SLOT.fetch_add(1, Ordering::SeqCst)),
         state_dir,
         api_base: base.to_string(),
     };
@@ -352,12 +355,77 @@ fn a_thumbnail_is_decrypted_in_memory_and_cut_as_asked() {
         .filter(|req| is_thumbnail(req))
         .map(|req| req.path.rsplit('/').next().unwrap().to_string())
         .collect();
-    assert_eq!(asked, ["medium", "medium", "large"]);
+    // The strip is cut from the medium picture the square kept (dm-156): one request each.
+    assert_eq!(asked, ["medium", "large"]);
 
     // Nothing about the file is recorded, and a `{:?}` prints no pixel.
     assert_eq!(db.get_file(HARBOUR).unwrap().unwrap().status, FileStatus::CloudOnly);
     assert_eq!(db.kept_rows().unwrap().len(), 1, "only the row the test kept");
     assert!(!format!("{square:?}").contains("200"));
+}
+
+#[test]
+fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
+    let fake = fake("kept");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    // A version of its own (see the relaunch test): the store keeps the newest.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 600, FileStatus::CloudOnly, false);
+    let session = engine.session_turn();
+
+    let first = engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched");
+    assert_eq!(thumbnail_requests(&fake), 1);
+    let again = engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("from the store");
+    assert_eq!(thumbnail_requests(&fake), 1, "the second look makes no request");
+    assert_eq!((again.width, again.height), (first.width, first.height));
+    assert_eq!(pixel(&again, 0, 0), [200, 0, 0, 255]);
+
+    // A new version of the file: the kept picture is stale, so it is asked for again.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 601, FileStatus::CloudOnly, false);
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched again");
+    assert_eq!(thumbnail_requests(&fake), 2);
+}
+
+#[test]
+fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
+    let fake = fake("relaunch");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    // A version of its own: the tests share one state directory and one account key, and the store keeps the newest.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 700, FileStatus::CloudOnly, false);
+    let session = engine.session_turn();
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched once");
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // A relaunch: a new handle over the same state directory and account, the disk as it was left.
+    let (host, _messages) = ChannelHost::new(|| {});
+    let config = EngineConfig {
+        account_id: engine.config.account_id.clone(),
+        state_dir: engine.config.state_dir.clone(),
+        api_base: fake.api.base.clone(),
+    };
+    let again: Arc<TestEngine> =
+        Arc::new(Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the handle opens"));
+    signed_in(&again, &fake.first);
+    let path = _dir.path().join("state.db");
+    again.use_local_state_for_test(path);
+    let session = again.session_turn();
+    for _ in 0..100 {
+        again
+            .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+            .expect("from the disk");
+    }
+    assert_eq!(thumbnail_requests(&fake), 1, "100 tiles, no new request");
 }
 
 #[test]

@@ -41,6 +41,7 @@ use crate::drive_v2::photo_meta::{self, PhotoMeta};
 use crate::engine_bridge::{
     EngineBridge, ThumbnailNotYet, UnknownItem, error_http_status, local_file_path_under_sync_root,
 };
+use crate::preview_store::{PictureFormat, PictureSlot, StoredPicture};
 use crate::state_db::{FileStatus, StateDb};
 
 #[cfg(test)]
@@ -176,6 +177,9 @@ pub enum ThumbCut {
     Strip,
     /// The whole stored large picture, at its own proportions, at most `MAX_WHOLE` a side.
     Whole,
+    /// dm-172: the whole stored medium picture, at its own proportions (never cropped): what the viewer shows while
+    /// the large one is out or refused.
+    WholeMedium,
 }
 
 /// A square is handed over no larger than this a side.
@@ -191,6 +195,7 @@ impl ThumbCut {
             ThumbCut::Square => "medium",
             ThumbCut::Strip => "medium",
             ThumbCut::Whole => "large",
+            ThumbCut::WholeMedium => "medium",
         }
     }
 }
@@ -216,6 +221,8 @@ impl std::fmt::Debug for ThumbPixels {
 /// Why no thumbnail was handed over. Never the server's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThumbRefused {
+    /// The server answered 429: ask again after `retry_after` (its Retry-After; a minute when it named none).
+    RateLimited { retry_after: Duration },
     /// No session in memory, or not the one it was asked for.
     NotSignedIn,
     /// The server ended the session.
@@ -234,6 +241,7 @@ impl ThumbRefused {
     /// A fixed word for a log line.
     pub fn kind(self) -> &'static str {
         match self {
+            ThumbRefused::RateLimited { .. } => "rate limited",
             ThumbRefused::NotSignedIn => "not signed in",
             ThumbRefused::SessionEnded => "session ended",
             ThumbRefused::NotYours => "another account's state",
@@ -267,6 +275,9 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
     if matches!(error_http_status(&error), Some(403 | 404)) {
         return ThumbRefused::NoThumbnail;
     }
+    if let Some(retry_after) = rate_limit_of(&error) {
+        return ThumbRefused::RateLimited { retry_after };
+    }
     match kind_of(&error) {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
@@ -275,7 +286,103 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
     }
 }
 
+/// The wait a 429 asks for (its Retry-After seconds, a minute when it has none); `None` for any other error.
+pub(super) fn rate_limit_of(error: &anyhow::Error) -> Option<Duration> {
+    error.chain().find_map(|cause| {
+        match cause.downcast_ref::<crate::api_client::DesktopApiError>() {
+            Some(crate::api_client::DesktopApiError::HttpStatus {
+                status,
+                retry_after_secs,
+                ..
+            }) if status.as_u16() == 429 => Some(Duration::from_secs(retry_after_secs.unwrap_or(60))),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use crate::api_client::DesktopApiError;
+
+    fn status(code: u16, retry_after_secs: Option<u64>) -> anyhow::Error {
+        anyhow::Error::from(DesktopApiError::HttpStatus {
+            status: reqwest::StatusCode::from_u16(code).unwrap(),
+            snippet: String::new(),
+            retry_after_secs,
+        })
+    }
+
+    #[test]
+    fn a_429_with_retry_after_5_is_rate_limited_for_5_seconds() {
+        assert_eq!(
+            failure(status(429, Some(5))),
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(5)
+            }
+        );
+    }
+
+    #[test]
+    fn a_429_without_retry_after_waits_a_minute() {
+        assert_eq!(
+            failure(status(429, None)),
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(60)
+            }
+        );
+    }
+
+    /// The real `download_thumbnail` against a local mock: the header reaches the fill (seconds and HTTP date).
+    #[tokio::test]
+    async fn a_downloaded_thumbnail_429_reaches_the_fill_with_its_retry_after() {
+        use std::io::{Read, Write};
+        async fn refused_with(header: String) -> ThumbRefused {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    let reply = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            let client = crate::api_client::ApiClient::new(base, "tok".into(), [0u8; 32]);
+            failure(client.download_thumbnail("f", "small").await.unwrap_err())
+        }
+        assert_eq!(
+            refused_with("Retry-After: 7\r\n".into()).await,
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(7)
+            }
+        );
+        let date = (chrono::Utc::now() + chrono::Duration::seconds(40)).format("%a, %d %b %Y %H:%M:%S GMT");
+        let ThumbRefused::RateLimited { retry_after } = refused_with(format!("Retry-After: {date}\r\n")).await else {
+            panic!("not rate limited")
+        };
+        assert!((38..=40).contains(&retry_after.as_secs()), "{retry_after:?}");
+    }
+
+    #[test]
+    fn a_500_is_failed_not_rate_limited() {
+        assert_eq!(failure(status(500, Some(5))), ThumbRefused::Failed);
+    }
+}
+
 /// The decrypted picture as pixels, cut as asked. `None`: too large, or it does not decode.
+/// How the encoded picture the server sent is stored: by its own signature. Anything else is not kept.
+fn picture_format_of(encoded: &[u8]) -> Option<PictureFormat> {
+    match image::guess_format(encoded).ok()? {
+        image::ImageFormat::WebP => Some(PictureFormat::Webp),
+        image::ImageFormat::Jpeg => Some(PictureFormat::Jpeg),
+        image::ImageFormat::Png => Some(PictureFormat::Png),
+        _ => None,
+    }
+}
+
 fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<u8>>)> {
     if encoded.len() > MAX_ENCODED {
         return None;
@@ -295,7 +402,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     }
     // The part that is kept: the middle, at the proportions of the cut.
     let (keep_w, keep_h) = match cut {
-        ThumbCut::Whole => (w, h),
+        ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
         ThumbCut::Square => (w.min(h), w.min(h)),
         // 36 by 52: as high as the picture where it is wide enough, else as wide as it is.
         ThumbCut::Strip => {
@@ -311,7 +418,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // Scaled down to the cut's cap, keeping its proportions.
     let cap = match cut {
         ThumbCut::Square => MAX_SQUARE,
-        ThumbCut::Strip | ThumbCut::Whole => MAX_WHOLE,
+        ThumbCut::Strip | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
     };
     let out = if keep_w > cap || keep_h > cap {
         let small = image::imageops::thumbnail(
@@ -388,6 +495,34 @@ impl<C: CredentialStores> Engine<C> {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
             })
             .ok_or(ThumbRefused::NotSignedIn)?;
+        // The file's version and whether this PC is uploading a change of it, read once (dm-156): a picture kept for
+        // this version is the picture, whatever the network does.
+        let (version, uploading) = state
+            .with_shared(|db| match db.get_file(file_id) {
+                Ok(Some(row)) => (Some(row.remote_updated_at.max(0)), row.status == FileStatus::Uploading),
+                _ => (None, false),
+            })
+            .map_err(refused)?;
+        let slot = if cut == ThumbCut::Whole {
+            PictureSlot::Large
+        } else {
+            PictureSlot::Medium
+        };
+        // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
+        if let (Some(version), false) = (version, uploading)
+            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version)
+            && let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut)
+        {
+            if !self.session_is_still(session, &key) {
+                return Err(ThumbRefused::NotSignedIn);
+            }
+            return Ok(ThumbPixels {
+                session,
+                width,
+                height,
+                rgba,
+            });
+        }
         let fetched = state
             .with_shared(|db| {
                 // A file this PC is uploading a change of: the stored picture is the previous version's. Not yet.
@@ -412,6 +547,24 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(refused)??;
         let encoded = fetched.map_err(failure)?;
         let (width, height, rgba) = cut_pixels(&encoded, cut).ok_or(ThumbRefused::Unreadable)?;
+        // What the server sent is kept, sealed, for the next look (dm-156). Only a picture that decoded; a refusal
+        // of the store loses nothing here.
+        if let (Some(version), false) = (version, uploading)
+            && let Some(format) = picture_format_of(&encoded)
+        {
+            let _ = self.keep_picture_for(
+                session,
+                file_id,
+                StoredPicture {
+                    version,
+                    slot,
+                    format,
+                    px: width.max(height),
+                    server_bytes: None,
+                    bytes: Zeroizing::new(encoded.to_vec()),
+                },
+            );
+        }
         // The hand-over: only while the session in memory is the one the token and the key were copied from.
         if !self.session_is_still(session, &key) {
             return Err(ThumbRefused::NotSignedIn);

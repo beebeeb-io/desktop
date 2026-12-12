@@ -106,7 +106,7 @@ impl ApiClient {
 
     /// The preview facts of every one of the account's own live media files.
     pub async fn preview_states(&self) -> ApiResult<Vec<PreviewState>> {
-        let wire: MediaWire = self.get_typed("/api/v1/files/media").await?;
+        let wire: MediaWire = self.get_typed_bulk("/api/v1/files/media").await?;
         let files = wire.files.ok_or(DesktopApiError::InvalidCountResponse)?;
         Ok(files
             .into_iter()

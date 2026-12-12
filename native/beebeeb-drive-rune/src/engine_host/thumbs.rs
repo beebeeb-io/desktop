@@ -455,6 +455,19 @@ impl<C: CredentialStores> EngineThumbStore<C> {
         !inner.wishes.is_empty() || !inner.in_flight.is_empty() || inner.retry_pending()
     }
 
+    /// dm-225: is a picture of the file `id` itself still on its way (wished, in flight, or a redraw owed)? Other
+    /// files' work does not count.
+    pub fn busy_for(&self, id: &str) -> bool {
+        let inner = self.inner();
+        let mine = |key: &Key| key.0 == id && matches!(key.1, Ask::Picture(_));
+        inner.wishes.iter().any(|(key, _, _)| mine(key))
+            || inner.in_flight.iter().any(mine)
+            || inner
+                .held
+                .iter()
+                .any(|(key, held)| mine(key) && matches!(held, Held::Nothing { again: Again::Once, .. }))
+    }
+
     fn start_workers(self: &Arc<Self>, inner: &mut Inner) {
         while inner.workers < WORKERS && inner.workers < inner.wishes.len() + inner.in_flight.len() {
             let store = Arc::downgrade(self);
@@ -645,7 +658,7 @@ pub fn make_local_thumbnail<C: CredentialStores>(
 pub(super) fn cut_made_here(whole: ThumbPixels, cut: ThumbCut) -> ThumbPixels {
     let (w, h) = (whole.width, whole.height);
     let (keep_w, keep_h) = match cut {
-        ThumbCut::Whole => (w, h),
+        ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
         ThumbCut::Square => (w.min(h), w.min(h)),
         ThumbCut::Strip => {
             let wide = (u64::from(h) * 36 / 52).max(1) as u32;
@@ -713,7 +726,11 @@ impl<C: CredentialStores> ThumbSource for EngineThumbs<C> {
 /// macOS: HEIC/HEIF and camera RAW, decoded by the confined Office helper's service (drive-macos-92), never here.
 #[cfg(target_os = "macos")]
 #[path = "thumbs_mac.rs"]
-mod mac;
+pub(crate) mod mac;
+
+/// The background fill of the preview store (dm-156).
+#[path = "preview_prefetch.rs"]
+pub(super) mod prefetch;
 
 /// The longest side the thumbnails' source is decoded at: room for the large thumbnail and a photo preview.
 pub const SOURCE_PX: u32 = 2048;

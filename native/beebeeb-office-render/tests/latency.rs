@@ -113,6 +113,7 @@ impl Session {
                 wire: granted.wire,
                 len: granted.len,
             },
+            max_px: matches!(kind, DocKind::Picture(_)).then_some(2048),
         };
         let payload = open.encode().expect("a small request fits a frame");
         let frame = session.ask(KIND_OPEN, &payload, expect_kind);

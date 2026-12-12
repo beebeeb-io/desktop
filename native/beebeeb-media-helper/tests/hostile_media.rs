@@ -5,7 +5,7 @@
 //! still answered. On Windows the system decoder is on (`MEDIA_SYSTEM_DECODER_ON`), so HEVC and HEIC go to Media
 //! Foundation and WIC; where those are missing the refusal is `NoSystemDecoder` / `NoDecoder`, equally fine.
 
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -25,6 +25,7 @@ enum Outcome {
     /// The helper's pipe closed (it exited, crashed or was ended by its limits) with no further answer.
     Exited,
     /// The helper opened or decoded the file; harmless for the app, but only if it was within the limits.
+    #[allow(dead_code, reason = "shown in the Debug text of a failed assert")]
     Decoded(String),
 }
 

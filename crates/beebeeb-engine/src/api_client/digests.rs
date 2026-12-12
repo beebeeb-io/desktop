@@ -133,6 +133,7 @@ impl ApiClient {
                         return Err(DesktopApiError::HttpStatus {
                             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                             snippet,
+                            retry_after_secs: retry_after,
                         }
                         .into());
                     }
@@ -166,13 +167,13 @@ impl ApiClient {
                             }
                             _ => body.chars().take(300).collect(),
                         };
-                        return Err(DesktopApiError::HttpStatus { status, snippet }.into());
+                        return Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs: hint }.into());
                     }
                     // Everyone waits (the loop's next turn included); the GET is sent again a bounded number of times.
                     self.rate_pause.refused(hint);
                     if attempt >= MAX_429_RETRIES {
                         let snippet: String = body.chars().take(300).collect();
-                        return Err(DesktopApiError::HttpStatus { status, snippet }.into());
+                        return Err(DesktopApiError::HttpStatus { status, snippet, retry_after_secs: hint }.into());
                     }
                     attempt += 1;
                 }

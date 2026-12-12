@@ -330,17 +330,44 @@ pub fn session_changed() {
 
 #[cfg(target_os = "macos")]
 #[cfg(test)]
-pub(crate) use macos::{spawn_with, FinderHost};
+pub(crate) use macos::{FinderHost, spawn_with};
+
+/// dm-215: the item identity / metadata format the system's replica holds. Bump it only when that format really
+/// changes (the replica must then be listed again); an app version bump alone must not reimport.
+#[cfg(any(test, target_os = "macos"))]
+const REIMPORT_GENERATION: &str = "1";
+
+/// dm-41 / dm-215: the system's replica may date from another format generation or from a state.db made fresh (the
+/// marker lives in the state folder, so a wiped state takes it along). When the marker differs from
+/// [`REIMPORT_GENERATION`], request one reimport and write the marker after the request whatever the call answers:
+/// the call can report "did not go through" while fileproviderd did start the reimport (RC38), and retrying then
+/// reimported on every launch. Returns whether a reimport was requested.
+#[cfg(any(test, target_os = "macos"))]
+fn reimport_if_generation_changed<E: std::fmt::Debug>(dir: &Path, request: impl FnOnce() -> Result<(), E>) -> bool {
+    let marker = dir.join("fp-reimport-generation");
+    if std::fs::read_to_string(&marker).is_ok_and(|seen| seen.trim() == REIMPORT_GENERATION) {
+        return false;
+    }
+    match request() {
+        Ok(()) => tracing::info!("finder setup: the reimport was requested"),
+        Err(error) => tracing::warn!(
+            ?error,
+            "finder setup: the reimport request answered an error; not asked again"
+        ),
+    }
+    let _ = std::fs::write(&marker, REIMPORT_GENERATION);
+    true
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
     use crate::shell::platform::macos::macos_fp::lifecycle_log;
     use crate::shell::platform::macos::macos_fp::ports::{
-        FpBridge, FpHost, MacosPorts, SystemBridge, BRIDGE_GATE_WAIT,
+        BRIDGE_GATE_WAIT, FpBridge, FpHost, MacosPorts, SystemBridge,
     };
     use beebeeb_engine::finder_setup::driver::{FinderSetupHandle, LifecycleEvent, SystemClock};
-    use beebeeb_engine::finder_setup::error::{app_code, FailureRecord};
+    use beebeeb_engine::finder_setup::error::{FailureRecord, app_code};
     use beebeeb_engine::finder_setup::policy::RetryPolicy;
 
     /// The ports' host over a [`Session`].
@@ -471,9 +498,7 @@ mod macos {
         }
     }
 
-    /// dm-41: the system's replica may date from another app generation (0.8.x) or from a state.db that was made
-    /// fresh (the marker lives in the state folder, so a wiped state takes it along). When the app version differs from the marker kept in the state folder, ask the
-    /// system once to list the whole tree again; the marker is written only after the bridge said yes.
+    /// dm-41 / dm-215: ask the system to list the whole tree again once per [`REIMPORT_GENERATION`], not per app version.
     pub(super) fn reimport_once_if_changed(identity: &'static beebeeb_engine::identity::EngineIdentity) {
         let _ = std::thread::Builder::new()
             .name("finder-reimport".into())
@@ -481,19 +506,7 @@ mod macos {
                 let Ok(dir) = beebeeb_engine::state_paths::beebeeb_state_dir_for(identity) else {
                     return;
                 };
-                let generation = RELEASE_VERSION.to_string();
-                let marker = dir.join("fp-reimport-generation");
-                if std::fs::read_to_string(&marker).is_ok_and(|seen| seen.trim() == generation) {
-                    return;
-                }
-                match crate::shell::platform::macos::macos_fp::bridge::reimport() {
-                    Ok(()) => {
-                        let _ = std::fs::write(&marker, generation);
-                    }
-                    Err(_) => {
-                        tracing::warn!("finder setup: the reimport request did not go through; tried again next start")
-                    }
-                }
+                super::reimport_if_generation_changed(&dir, crate::shell::platform::macos::macos_fp::bridge::reimport);
             });
     }
 

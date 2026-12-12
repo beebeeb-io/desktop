@@ -278,7 +278,9 @@ mod image_decode {
         eprintln!("dng: {answer:?}");
         match answer {
             ImageAnswer::Pixels { width, height, .. } => {
-                assert!(cfg!(windows));
+                if !cfg!(windows) {
+                    panic!("only Windows has a DNG decoder");
+                }
                 assert!(width < height, "orientation 6 turns it portrait: {width}x{height}");
                 assert!(height <= 64);
             }

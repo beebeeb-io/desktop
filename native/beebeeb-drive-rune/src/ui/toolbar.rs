@@ -222,11 +222,32 @@ pub fn search_box(input_key: &'static str, placeholder: &'static str, input: El,
     search_field_box(input, t)
 }
 
+/// The search field gives way as the toolbar tightens (dm-203): at full width the Ctrl+F keycap shows; under
+/// [`KEYCAP_FITS`] the keycap is gone (never a clipped fragment) and the field shrinks to its icon; the input stays in
+/// the tree (focus must not drop), clipped to nothing.
+pub const KEYCAP_FITS: f32 = 150.0;
+/// The field's room as laid out last frame; none before the first (the field is drawn whole).
+fn search_room() -> Option<f32> {
+    rune::memo::layout_with("search-box", |r| r[2])
+}
+
+/// Whether the keycap shows at `room` points wide.
+pub fn keycap_shows(room: Option<f32>) -> bool {
+    room.is_none_or(|w| w >= KEYCAP_FITS)
+}
+
 fn search_field_box(input: El, t: &Theme) -> El {
-    row()
+    let squeezed = squeezed() | icon_only();
+    let show_keycap = !squeezed && keycap_shows(search_room());
+    let mut field = row()
         .key("search-box")
         .role("search")
-        .w(210.0)
+        // 210 wide when there is room; it flexes down to its icon (34) before anything else gives way (the
+        // title holds its words until the field is at 34: see `title_block`).
+        .w(if squeezed { ICON_ONLY } else { 210.0 })
+        .shrink()
+        .min_w(ICON_ONLY)
+        .clip_rounded(8.0)
         .h(28.0)
         .gap(6.0)
         .pl(9.0)
@@ -235,9 +256,94 @@ fn search_field_box(input: El, t: &Theme) -> El {
         .fill(t.field)
         .box_shadow(kit::ring_inset(t.separator))
         .center_y()
-        .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary))
-        .child(input)
-        .child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t))
+        .child(kit::glyph("search-icon", &icons::SEARCH, 13.0, t.text_tertiary));
+    field = field.child(input.shrink());
+    if show_keycap {
+        field = field.child(kbd("kbd-hint", concat!(beebeeb_engine::primary_key!(), "F"), t).shrink().min_w(0.0).clip_rounded(6.0));
+    }
+    field
+}
+
+thread_local! {
+    /// Whether the row was past the search field's reach as of the last layout (see [`squeezed`]).
+    static SQUEEZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The search field's width as just its icon.
+const ICON_ONLY: f32 = 34.0;
+/// The least the title keeps once the row is squeezed past the field (dm-205): it truncates no further, and the
+/// viewer's chips drop their prefix first (see [`chips_compact`]).
+const TITLE_MIN: f32 = 140.0;
+
+thread_local! {
+    /// Whether the search field is its icon alone (see [`icon_only`]).
+    static ICON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The search field is its icon alone (no clipped fragment of its placeholder) once its room is under 100 pt, and
+/// keeps that until the spacer has 80 pt (so the field is back at 100 or more). Read from last frame's layout.
+fn icon_only() -> bool {
+    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
+    let (Some(search), Some(spacer)) = (rect("search-box"), rect("toolbar-spacer")) else {
+        ICON.with(|c| c.set(false));
+        return false;
+    };
+    let was = ICON.with(|c| c.get());
+    let now = if was { spacer[2] < 80.0 } else { search[2] < 100.0 };
+    ICON.with(|c| c.set(now));
+    now
+}
+
+thread_local! {
+    /// Whether the viewer's rendition chips show their value alone, as of the last layout (see [`chips_compact`]).
+    static COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The viewer's rendition chips drop their "Preview · " / "Original · " prefix (the value alone; the full words stay
+/// as the chip's label) once the keycap is gone and the row is still tight: the second thing to give way, before the
+/// search field shrinks to its icon. The toolbar's gaps go from 8 to 4 with them (the 960 window has no room else). It
+/// is kept until the spacer has the room that took back (prefixes about 110 pt, gaps 40), so the chips do not flip with
+/// each frame. Read from last frame's layout.
+const COMPACT_BACK: f32 = 160.0;
+
+pub fn chips_compact() -> bool {
+    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
+    // Only the viewer has the chips.
+    let (Some(search), Some(spacer), Some(_)) = (rect("search-box"), rect("toolbar-spacer"), rect("ph-seg")) else {
+        COMPACT.with(|c| c.set(false));
+        return false;
+    };
+    let was = COMPACT.with(|c| c.get());
+    let now = if was { spacer[2] < COMPACT_BACK } else { !keycap_shows(Some(search[2])) };
+    COMPACT.with(|c| c.set(now));
+    now
+}
+
+/// Whether the toolbar is past the search field's reach. Before that the title holds its words (rigid) and the field
+/// takes the squeeze, from 210 down to its icon; once the field is at its icon and the row still overflows, the field
+/// stays an icon (rigid) and the title takes the squeeze. It leaves that state only when the spacer has room again
+/// (the row fits with the title whole). Read from last frame's layout and kept, so there is no flip-flop.
+fn squeezed() -> bool {
+    let rect = |key: &str| rune::memo::window_layout_with(key, |r| r);
+    let (Some(search), Some(bar), Some(spacer)) = (rect("search-box"), rect("toolbar"), rect("toolbar-spacer")) else {
+        SQUEEZED.with(|s| s.set(false));
+        return false;
+    };
+    let was = SQUEEZED.with(|s| s.get());
+    let overflow = search[2] <= ICON_ONLY + 0.5 && search[0] + search[2] > bar[0] + bar[2] - 12.0 + 0.5;
+    let now = if was { spacer[2] < 0.5 } else { overflow };
+    SQUEEZED.with(|s| s.set(now));
+    now
+}
+
+/// The title's floor width: its whole words until the row is squeezed past the search field, then 140 at most.
+fn title_floor(title: &str, info: Option<&str>) -> f32 {
+    let sub = info.map_or(0.0, |i| rune::text::advance(i, type_::TITLE_SUB));
+    let whole = rune::text::advance(title, type_::TITLE).max(sub).ceil() + 8.0;
+    if squeezed() {
+        return TITLE_MIN.min(whole);
+    }
+    whole
 }
 
 /// The title block (`.mk-title`, key `folder-info`): the title, and under it the info line
@@ -246,10 +352,13 @@ pub fn title_block(title: &str, info: Option<&str>, t: &Theme) -> El {
     let mut block = col()
         .key("folder-info")
         .px(4.0)
-        .min_w(0.0)
+        // Shrinks (truncating) when the toolbar is tight, but only once the search field is down to its icon: until
+        // then it holds its whole words (dm-203). A stub of 40 is kept at the end.
+        .shrink()
+        .min_w(title_floor(title, info))
         .child(kit::label("folder-title", title.to_string(), type_::TITLE, t.text).truncate());
     if let Some(info) = info {
-        block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary));
+        block = block.child(kit::label("item-count", info.to_string(), type_::TITLE_SUB, t.text_tertiary).truncate());
     }
     block
 }
@@ -460,7 +569,7 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
         .pl(10.0)
         .pr(bar.trailing_inset.max(12.0))
         .center_y()
-        .gap(8.0)
+        .gap(if chips_compact() { 4.0 } else { 8.0 })
         .child(nav)
         .child(bar.title)
         .child(el().key("toolbar-spacer").grow(1.0))
@@ -598,4 +707,112 @@ pub fn toolbar_in(s: &State, t: &Theme, trailing_inset: f32, closed: Option<&Clo
         },
         t,
     )
+}
+
+#[cfg(test)]
+mod give_way_tests {
+    use std::sync::Arc;
+
+    use rune::{Env, Runtime};
+
+    use super::{KEYCAP_FITS, keycap_shows};
+    use crate::frames::shared::tests::settle;
+    use crate::shell::actions::FixtureEngine;
+    use crate::shell::host::Shell;
+    use crate::shell::platform::fake::FakePlatform;
+    use crate::{State, view};
+
+    fn viewer_scene_at(scene: &str, width: f32) -> Runtime<State> {
+        let engine = Arc::new(FixtureEngine::ready());
+        let shell = Shell::fixture_on(engine, Arc::new(FakePlatform::default()));
+        let mut state = crate::shell::state::init_with(shell);
+        match crate::frames::files::SCENES.iter().find(|(id, _)| *id == scene) {
+            Some((_, set)) => set(&mut state),
+            None => crate::frames::photos::set_scene(&mut state, scene),
+        }
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (width, 798.0),
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        settle(&mut rt);
+        rt
+    }
+
+    /// (search box width, keycap drawn, input drawn, title width, chip label widths, New's right edge, toolbar right edge)
+    fn read(rt: &Runtime<State>) -> (f32, bool, bool, f32, [f32; 2], f32, f32, f32) {
+        let els = rt.elements();
+        let get = |k: &str| els.iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting);
+        let rect = |k: &str| get(k).unwrap_or_else(|| panic!("{k}")).rect;
+        let new = els
+            .iter()
+            .filter(|e| !e.exiting && e.label.as_deref() == Some("New"))
+            .map(|e| e.rect)
+            .next();
+        let bar = rect("toolbar");
+        (
+            rect("search-box")[2],
+            get("kbd-hint-box").is_some(),
+            get("search-input").is_some(),
+            rect("folder-info")[2],
+            [rect("ph-seg-0-label")[2], rect("ph-seg-1-label")[2]],
+            new.map_or(f32::NAN, |r| r[0] + r[2]),
+            bar[0] + bar[2],
+            rect("search-box")[0] + rect("search-box")[2],
+        )
+    }
+
+    #[test]
+    fn the_keycap_goes_below_its_room() {
+        assert!(keycap_shows(None));
+        assert!(keycap_shows(Some(KEYCAP_FITS)));
+        assert!(!keycap_shows(Some(KEYCAP_FITS - 1.0)));
+    }
+
+    /// dm-205: from 1278 down to 960, in every viewer scene (the longest chip is MAKE-2K's "Preview · 1080p JPEG"):
+    /// the title keeps 140 pt (or its whole words, if shorter), and nothing ends outside the bar. The chips drop
+    /// their prefix only after the keycap is gone, and the title never truncates below its floor.
+    #[test]
+    fn the_viewer_bar_keeps_the_title_and_stays_inside_from_1278_down_to_960() {
+        for scene in ["DW-0605", "DM-193-VIEWER-NO-PREVIEW", "DM-193-VIEWER-MAKE-2K"] {
+            let at = |width: f32| {
+                let rt = viewer_scene_at(scene, width);
+                (read(&rt), rt)
+            };
+            let ((search, keycap, _, title_full, chips_full, ..), _) = at(1278.0);
+            assert!(keycap && search >= KEYCAP_FITS, "{scene} 1278: the field has its keycap ({search})");
+            let mut compact_seen = false;
+            for width in (960..=1278).rev().step_by(6) {
+                let ((search, keycap, _, title, chips, new_right, bar_right, search_right), _) = at(width as f32);
+                assert!(title >= title_full.min(140.0) - 0.5, "{scene} {width}: the title keeps 140 ({title})");
+                assert!(new_right <= bar_right, "{scene} {width}: New inside ({new_right} > {bar_right})");
+                assert!(search_right <= bar_right - 12.0 + 0.5, "{scene} {width}: the field inside the bar ({search_right} > {bar_right})");
+                if chips[0] < chips_full[0] - 0.5 || chips[1] < chips_full[1] - 0.5 {
+                    compact_seen = true;
+                } else {
+                    assert!(!compact_seen, "{scene} {width}: the chips do not come back whole while narrowing");
+                }
+                if keycap {
+                    assert!(search >= KEYCAP_FITS - 0.5, "{scene} {width}: a keycap is drawn only with its room ({search})");
+                }
+            }
+        }
+    }
+
+    /// The row's right edge at 960 with the longest chip is inside the window.
+    #[test]
+    fn at_960_with_the_longest_chip_the_row_ends_inside_the_window() {
+        let rt = viewer_scene_at("DM-193-VIEWER-MAKE-2K", 960.0);
+        let els = rt.elements();
+        for e in els.iter().filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("ph-") || k == "search-box" || k == "folder-info")) {
+            let right = e.rect[0] + e.rect[2];
+            assert!(right <= 960.0 + 0.5, "{:?} ends at {right} outside 960", e.key);
+        }
+        let title = els.iter().find(|e| e.key.as_deref() == Some("folder-info")).unwrap();
+        assert!(title.rect[2] >= 140.0 - 0.5, "title {}", title.rect[2]);
+    }
 }

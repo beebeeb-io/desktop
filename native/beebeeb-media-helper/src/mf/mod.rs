@@ -24,6 +24,7 @@
 
 pub mod convert;
 pub mod gate;
+pub mod mp4;
 pub mod pcm;
 
 #[cfg(windows)]

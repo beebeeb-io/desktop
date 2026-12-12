@@ -16,3 +16,107 @@ pub fn helper_stopped(why: &str, mode: &str, exit: Option<u32>, at: &str, line: 
 pub fn helper_not_started(reason: &str, detail: &str) {
     tracing::warn!(reason, detail, "office helper not started");
 }
+
+/// One key of typing was on screen: `ms` from the key to the last tile it redrew (a number, nothing of the text).
+pub fn typing_key(ms: u64) {
+    tracing::debug!(ms, "office typing: key to pixels");
+}
+
+/// The p50/p95 (nearest rank, rounded up) and the largest of `samples` (sorted by the call). Not empty.
+fn spread(samples: &mut [u64]) -> (u64, u64, u64) {
+    samples.sort_unstable();
+    let at = |per_cent: usize| samples[((samples.len() - 1) * per_cent).div_ceil(100)];
+    (at(50), at(95), samples[samples.len() - 1])
+}
+
+/// The document closed: the p50 and p95 of the keys it logged (ms). Nothing is written for a document nobody typed in.
+pub fn typing_closed(samples: &mut [u64]) {
+    if samples.is_empty() {
+        return;
+    }
+    let (p50_ms, p95_ms, _) = spread(samples);
+    tracing::info!(presses = samples.len(), p50_ms, p95_ms, "office typing: key to pixels");
+}
+
+/// Dm-176: the bytes of an Office file are in hand, from the press: `ms` to read them (the copy on this Mac, or download
+/// and decrypt), `kb` their size; `here`: they were the copy on this Mac.
+pub fn open_bytes(here: bool, ms: u64, kb: u64) {
+    tracing::info!(here, ms, kb, "office open: bytes in hand");
+}
+
+/// Dm-176: the helper's service started: `wait_ms` from the press (the slot and the service's start) to its start.
+pub fn open_service(wait_ms: u64) {
+    tracing::info!(wait_ms, "office open: service started");
+}
+
+/// Dm-176: Open answered (the helper's parse and layout): `sent_ms` from Open sent, `begun_ms` from the press.
+pub fn open_answered(sent_ms: u64, begun_ms: u64) {
+    tracing::info!(sent_ms, begun_ms, "office open: open answered");
+}
+
+/// Dm-176: the first page's pixels are in hand (render and upload): `answered_ms` from Open answered, `begun_ms` from the
+/// press.
+pub fn open_first_page(answered_ms: u64, begun_ms: u64) {
+    tracing::info!(answered_ms, begun_ms, "office open: first page");
+}
+
+/// Dm-176: at the pause in typing, the helper's share of the keys sent since the last line (op sent -> Edited), and how
+/// many of their answers came with pages changed. Nothing is written when no key was sent.
+pub fn typing_helper(samples: &mut [u64], pages_changed: u64) {
+    if samples.is_empty() {
+        return;
+    }
+    let (p50_ms, p95_ms, max_ms) = spread(samples);
+    tracing::info!(
+        presses = samples.len(),
+        p50_ms,
+        p95_ms,
+        max_ms,
+        pages_changed,
+        "office typing: helper"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::log_file::{AppLog, FILE_NAME, MAX_FILE_BYTES};
+
+    /// The open and typing lines through the REAL log writer: every field's number is in the written line, none masked.
+    #[test]
+    fn open_and_typing_lines_keep_every_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AppLog::open(dir.path(), MAX_FILE_BYTES).expect("the log opens");
+        tracing::subscriber::with_default(log, || {
+            super::open_bytes(false, 1234, 567);
+            super::open_service(321);
+            super::open_answered(701, 1055);
+            super::open_first_page(1888, 2999);
+            super::typing_helper(&mut [4, 9, 6, 120, 7, 5, 8, 3, 2, 11], 3);
+            super::typing_closed(&mut [10, 20, 30]);
+        });
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let line = |what: &str| {
+            text.lines()
+                .find(|l| l.contains(what))
+                .unwrap_or_else(|| panic!("no {what}: {text}"))
+                .to_string()
+        };
+        let cases: [(&str, &[&str]); 5] = [
+            ("bytes in hand", &["here=false", "ms=1234", "kb=567"]),
+            ("service started", &["wait_ms=321"]),
+            ("open answered", &["sent_ms=701", "begun_ms=1055"]),
+            ("first page", &["answered_ms=1888", "begun_ms=2999"]),
+            (
+                "office typing: helper",
+                &["presses=10", "p50_ms=7", "p95_ms=120", "max_ms=120", "pages_changed=3"],
+            ),
+        ];
+        for (what, fields) in cases {
+            let l = line(what);
+            for f in fields {
+                assert!(l.contains(f), "{what}: {f} in {l}");
+            }
+        }
+        assert!(!text.contains("\u{2026}"), "nothing is masked: {text}");
+    }
+}

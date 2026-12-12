@@ -180,9 +180,7 @@ impl DocKind {
             DocKind::Xls => 4,
             DocKind::Pptx => 5,
             DocKind::Pdf => 6,
-            DocKind::Picture(kind) => {
-                PICTURE_TAG + PictureKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) as u8
-            }
+            DocKind::Picture(kind) => PICTURE_TAG + PictureKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) as u8,
         }
     }
 
@@ -229,6 +227,10 @@ impl GrantRef {
 pub struct Open {
     pub kind: DocKind,
     pub doc: GrantRef,
+    /// Dm-158: a Picture's longest decoded side in pixels, at most [`crate::check::MAX_PICTURE_PX`]
+    /// ([`crate::check::check_open`] refuses 0, more, and a Picture without it). `None` for every other kind: not on
+    /// the wire for them. Decoded as `Some` for a Picture, so a Picture's frame that stops before it does not decode.
+    pub max_px: Option<u32>,
 }
 
 impl Open {
@@ -236,6 +238,10 @@ impl Open {
         let mut o = Out::new();
         o.u8(self.kind.tag());
         self.doc.put(&mut o);
+        if matches!(self.kind, DocKind::Picture(_)) {
+            // A picture without a size goes out as 0, which the check refuses.
+            o.u32(self.max_px.unwrap_or(0));
+        }
         o.finish()
     }
 
@@ -243,8 +249,12 @@ impl Open {
         let mut i = In::new(payload);
         let kind = DocKind::from_tag(i.u8()?)?;
         let doc = GrantRef::get(&mut i)?;
+        let max_px = match kind {
+            DocKind::Picture(_) => Some(i.u32()?),
+            _ => None,
+        };
         i.finish()?;
-        Ok(Open { kind, doc })
+        Ok(Open { kind, doc, max_px })
     }
 }
 

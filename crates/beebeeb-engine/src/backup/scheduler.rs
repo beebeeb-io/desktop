@@ -219,6 +219,14 @@ impl BackupScheduler {
         self.watcher = Some(watcher);
     }
 
+    /// Test stand-in for the watcher's event: a source changed just now. The OS watcher is not a fixed latency
+    /// (FSEvents under load, or not at all on a Mac whose fseventsd is stuck), so tests that check the debounce
+    /// inject the event instead of waiting on wall time.
+    #[cfg(test)]
+    pub(crate) fn note_change_for_test(&self) {
+        *self.changed.lock().unwrap() = Some(Instant::now());
+    }
+
     /// Whether a pass is due at `now`: the first one, the 10-minute one, or a change that has settled.
     pub fn due(&self, now: Instant) -> bool {
         let full = pass_requested()
@@ -487,6 +495,40 @@ pub async fn run_passes_with_digests(
                 tracing::warn!(category = %category.key(), %error, "backup: last_pass_at not recorded");
             }
         }
+        // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
+        let exclude = {
+            let (root, mut all) = (source.path.clone(), exclude.clone());
+            let left_out = all.clone();
+            let key = category.key();
+            // One walk per pass: a scan made in the last minutes is reused; core's walk is the pass's own.
+            super::skips::sync_overrides(bridge.db(), &root); // LD-142: "back this up anyway" survives a restart
+            let scan_key = key.clone();
+            let scanned = tokio::task::spawn_blocking(move || {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                super::skips::scan_for_pass(&scan_key, &root, home.as_deref(), &left_out)
+            })
+            .await
+            .ok();
+            // A failed scan keeps the last known skips; with none known the pass does not run.
+            let known = match scanned {
+                Some((known, fresh)) => {
+                    if let (true, Some((scan, skipped))) = (fresh, &known) {
+                        super::stats::record_and_persist(bridge.db(), &key, scan.into()); // LD-130/133: the card's numbers
+                        super::stats::record_skipped(&key, skipped.clone());
+                    }
+                    known
+                }
+                None => super::skips::skips_for_pass(&key, None),
+            };
+            let Some((scan, _)) = known else {
+                tracing::warn!(category = %key, "backup: the scan failed and no skips are known; no pass");
+                report.passes.push((category, Err("folder scan failed".into())));
+                continue;
+            };
+            tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
+            all.extend(scan.skips);
+            all
+        };
         if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {
             tracing::warn!(category = %category.key(), %error, "backup: records not rebuilt; the pass plans without them");
         }

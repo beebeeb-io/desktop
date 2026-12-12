@@ -125,6 +125,48 @@ impl std::fmt::Debug for Viewing {
     }
 }
 
+/// What the viewer says of a photo whose stored preview is older or smaller than the account's setting asks for
+/// (DW-0605 chip + DW-0608 pill; undrawn, built as Guus's 2026-12-04 line says).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OlderPreview {
+    /// Another person's photo: only its owner can make a better preview. The notice only.
+    Notice,
+    /// A better preview is being made.
+    Making,
+    /// An own photo that is online only: a button starts the upgrade with a download. `size` is the setting's
+    /// ("4K", "2K"), never fixed.
+    Make { size: &'static str },
+}
+
+impl OlderPreview {
+    /// The notice's words, with the setting's size where the preview is being made or offered.
+    pub fn words(&self) -> &'static str {
+        match self {
+            Self::Notice => "Older preview \u{00B7} only its owner can make a better one",
+            Self::Making => "Older preview \u{00B7} a better one is being made",
+            Self::Make { .. } => "Older preview",
+        }
+    }
+
+    /// The button's words: `Make 4K preview`.
+    pub fn button(&self) -> Option<String> {
+        match self {
+            Self::Make { size } => Some(format!("Make {size} preview")),
+            _ => None,
+        }
+    }
+}
+
+/// The chip's words: the stored preview's real size and format ("Preview \u{00B7} 4K HEIC"), or "Preview" while only
+/// the thumbnail shows (`format` empty).
+pub fn chip_words(format: &str) -> String {
+    if format.is_empty() {
+        "Preview".into()
+    } else {
+        format!("Preview \u{00B7} {format}")
+    }
+}
+
 /// One line of the Details dialog. `mono`: a figure, drawn in the machine face.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detail {
@@ -298,6 +340,16 @@ pub trait PhotosSource {
     fn holds_unshowable(&self) -> bool {
         false
     }
+    /// dm-159: the stored preview of the open photo `id` is older or smaller than the account's setting: what the
+    /// viewer says and offers. `None`: nothing (current, unknown, not asked yet). Never waits.
+    fn older_preview(&self, _id: PhotoId) -> Option<OlderPreview> {
+        None
+    }
+    /// dm-159: the Make button: upgrade the preview of `id` (the original is downloaded for it). `false`: nothing
+    /// was started.
+    fn make_preview(&mut self, _id: PhotoId) -> bool {
+        false
+    }
     /// Stops the original's download and wipes what is held of it. The preview is untouched.
     fn stop_original(&mut self, _id: PhotoId) {}
     /// The decoded original of `id`, once it is here.
@@ -418,6 +470,9 @@ pub struct FixturePhotos {
     folders: Vec<Folder>,
     trashed: Vec<PhotoId>,
     kept: Vec<PhotoId>,
+    /// The board's older-preview state (DW-0605c): what the viewer says, and the chip's format words.
+    older: Option<OlderPreview>,
+    stored: Option<String>,
 }
 
 impl FixturePhotos {
@@ -443,6 +498,17 @@ impl FixturePhotos {
             }],
             trashed: Vec::new(),
             kept: Vec::new(),
+            older: None,
+            stored: None,
+        }
+    }
+
+    /// The board's older-preview state: the stored preview is `stored` ("2K JPEG") and `older` is said.
+    pub fn with_older(self, stored: &str, older: OlderPreview) -> FixturePhotos {
+        FixturePhotos {
+            older: Some(older),
+            stored: Some(stored.into()),
+            ..self
         }
     }
 
@@ -620,7 +686,7 @@ impl PhotosSource for FixturePhotos {
             } else {
                 String::new()
             },
-            preview_format: "4K HEIC".into(),
+            preview_format: self.stored.clone().unwrap_or_else(|| "4K HEIC".into()),
             original_bytes: if place == board::HARBOUR { 30_900_000 } else { 14 * MB },
             // DW-0605: Harbour.heic is "Photo 1 of 12,430".
             position: (
@@ -655,6 +721,18 @@ impl PhotosSource for FixturePhotos {
             line("Where", "Backups / Anna's iPhone", false, false),
             line("Version history", "1 version", false, true),
         ]
+    }
+
+    fn older_preview(&self, id: PhotoId) -> Option<OlderPreview> {
+        self.older.clone().filter(|_| place_of(id) == board::HARBOUR)
+    }
+
+    fn make_preview(&mut self, id: PhotoId) -> bool {
+        let offered = matches!(self.older_preview(id), Some(OlderPreview::Make { .. }));
+        if offered {
+            self.older = Some(OlderPreview::Making);
+        }
+        offered
     }
 
     fn kept_offline(&self, id: PhotoId) -> bool {

@@ -56,6 +56,7 @@ another
 answer
 answer_ms
 answered
+answered_ms
 anyway
 api
 app
@@ -90,6 +91,7 @@ av1
 available
 away
 back
+back-off
 backed-up
 backend
 backing
@@ -112,6 +114,7 @@ beebeeb
 beebeeb-sync
 before
 began
+begun_ms
 being
 belong
 belongs
@@ -141,6 +144,7 @@ bytes_freed
 bytes_ms
 cache
 cadence
+call
 callback
 callbacks
 called
@@ -151,6 +155,7 @@ candidates
 cannot
 cap
 capped
+carries
 category
 cf
 cf_callback_info
@@ -267,6 +272,7 @@ decoder
 decrypt
 decrypt_ms
 decrypted
+default
 deferred
 degraded
 dehydrate
@@ -395,12 +401,14 @@ final
 finalization
 find
 finder
+finder_ms
 finish
 finished
 fired
 first
 first-listing
 first_ids
+first_page_ms
 first_pass
 flac
 flagged
@@ -454,6 +462,7 @@ guarded
 h264
 had
 half-made
+hand
 handed-over
 handle
 has
@@ -527,6 +536,7 @@ itself
 joined
 joined_ms
 journal
+kb
 keep
 keep-mine
 keeping
@@ -569,6 +579,8 @@ listing_requests
 lists
 live
 load
+load_ms
+loaded
 local
 local_id
 local_prunable
@@ -603,6 +615,7 @@ materialized
 max
 max_attempts
 max_bytes
+max_ms
 max_new_uploads
 may
 mb
@@ -625,6 +638,7 @@ missing
 mixed
 mode
 modifier
+modify
 more
 move
 moved
@@ -731,16 +745,21 @@ over
 overlapped
 overlay
 overlays
+override
+overrides
 overwriting
 owed
 own
 own-tree
 owner
 ownership
+p50_ms
+p95_ms
 pace
 paced
 page
 pages
+pages_changed
 panic
 panicked
 parallel
@@ -774,6 +793,7 @@ photo
 pin
 pinned
 pipes
+pixels
 place
 placed
 placeholder
@@ -800,12 +820,14 @@ presentation_read_failed
 presented
 preserved
 preserving
+presses
 preview
 previews
 previous
 primary
 prior_agent
 prior_pid
+priority
 proactive
 probe
 process
@@ -991,6 +1013,7 @@ seen_ms
 self-minted
 sender
 sent
+sent_ms
 seq_id
 served
 server
@@ -1035,9 +1058,12 @@ size
 size-resolve
 size_bytes
 sizes
+skip
 skipped
+skipped_folders
 skipped_gone
 skipping
+skips
 slides
 small
 smart
@@ -1072,6 +1098,8 @@ stat
 state
 state_db
 state_dir
+state_ms
+stats
 status
 status-flyout
 status-ui
@@ -1168,6 +1196,7 @@ turn-off
 turned
 turned_off
 type
+typing
 uid
 unaffected
 unavailable
@@ -1231,6 +1260,8 @@ vp9
 w2
 w3
 wait
+wait_ms
+wait_secs
 waiting
 waits
 walk

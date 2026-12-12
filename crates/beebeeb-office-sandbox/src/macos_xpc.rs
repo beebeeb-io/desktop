@@ -59,21 +59,22 @@
 //! `<mach/mach_vm.h>` and `Security.framework`, the last one loaded at run time so a helper never links it.
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::{
-    Check, Facts, MUST_BE_ALLOWED, MUST_BE_DENIED, PROFILE_VERSION, REAP_BOUND, STATE_CONFINED, STATE_REFUSED, Status,
-    UNKNOWN_EXIT_CODE, denied, errno, lock, owned, pipe, read_facts, sys,
+    denied, errno, lock, owned, pipe, read_facts, sys, Check, Facts, Status, MUST_BE_ALLOWED, MUST_BE_DENIED,
+    PROFILE_VERSION, REAP_BOUND, STATE_CONFINED, STATE_REFUSED, UNKNOWN_EXIT_CODE,
 };
-use crate::{ExitStatus, KILLED_EXIT_CODE, Limits, Mode, Pipes, SandboxError};
+use crate::{ExitStatus, Limits, Mode, Pipes, SandboxError, KILLED_EXIT_CODE};
 
 /// The handshake's state of a service whose confinement is the App Sandbox the system gave it.
 pub(super) const STATE_APP_SANDBOX: u32 = 3;
@@ -175,6 +176,13 @@ unsafe extern "C" {
     fn xpc_connection_get_pid(connection: XpcObject) -> c_int;
     pub(super) fn xpc_connection_send_message(connection: XpcObject, message: XpcObject);
     fn xpc_connection_send_message_with_reply_sync(connection: XpcObject, message: XpcObject) -> XpcObject;
+    /// `<xpc/connection.h>`: the reply handler is a block; a null queue is the connection's own.
+    fn xpc_connection_send_message_with_reply(
+        connection: XpcObject,
+        message: XpcObject,
+        replyq: *mut c_void,
+        handler: *const Block,
+    );
     /// No public header. Ends the service's process with the signal (measured: within 100 ms).
     fn xpc_connection_kill(connection: XpcObject, signal: c_int);
     fn xpc_dictionary_create(keys: *const *const c_char, values: *const XpcObject, count: usize) -> XpcObject;
@@ -237,6 +245,9 @@ pub(super) const KEY_PROFILE: &CStr = c"profile";
 pub(super) const KEY_GRANT: &CStr = c"grant";
 pub(super) const KEY_WRITE: &CStr = c"write";
 pub(super) const KEY_REGION: &CStr = c"region";
+/// The app's one message that the service keeps and never answers (dm-206): it keeps the app's priority on the
+/// service and the service out of the idle exit, until its process ends.
+pub(super) const KEY_HOLD: &CStr = c"hold";
 
 /// The service a helper path names: `<name>.xpc/Contents/MacOS/<file>` is the executable of the XPC service
 /// `<name>` (the bundle carries its identifier as its name; the bundle test holds that). `None` for any other path.
@@ -601,24 +612,30 @@ impl Signing {
             // SAFETY: the symbol is a pointer-sized constant of the library, readable for the whole process.
             symbol(name).map(|address| unsafe { *address.cast::<*const c_void>() })
         };
+        // SAFETY (for `function_at`): the pointer is read as a function pointer of the field's type.
+        unsafe fn function_at<F: Copy>(address: *mut c_void) -> F {
+            debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut c_void>());
+            // SAFETY: as above; the size is checked.
+            unsafe { std::mem::transmute_copy(&address) }
+        }
         // SAFETY: each address is that of the named function of the system's SDK, whose C signature is the type it
         // is given here (`CFNumber.h`, `CFDictionary.h`, `CFString.h`, `CFBase.h`, `SecCode.h`).
         unsafe {
             Some(Self {
-                number_create: std::mem::transmute::<*mut c_void, _>(symbol(c"CFNumberCreate")?),
-                dictionary_create: std::mem::transmute::<*mut c_void, _>(symbol(c"CFDictionaryCreate")?),
-                dictionary_count: std::mem::transmute::<*mut c_void, _>(symbol(c"CFDictionaryGetCount")?),
-                dictionary_value: std::mem::transmute::<*mut c_void, _>(symbol(c"CFDictionaryGetValue")?),
-                string_create: std::mem::transmute::<*mut c_void, _>(symbol(c"CFStringCreateWithCString")?),
-                release: std::mem::transmute::<*mut c_void, _>(symbol(c"CFRelease")?),
+                number_create: function_at(symbol(c"CFNumberCreate")?),
+                dictionary_create: function_at(symbol(c"CFDictionaryCreate")?),
+                dictionary_count: function_at(symbol(c"CFDictionaryGetCount")?),
+                dictionary_value: function_at(symbol(c"CFDictionaryGetValue")?),
+                string_create: function_at(symbol(c"CFStringCreateWithCString")?),
+                release: function_at(symbol(c"CFRelease")?),
                 key_callbacks: symbol(c"kCFTypeDictionaryKeyCallBacks")?,
                 value_callbacks: symbol(c"kCFTypeDictionaryValueCallBacks")?,
                 boolean_true: constant(c"kCFBooleanTrue")?,
                 guest_pid: constant(c"kSecGuestAttributePid")?,
                 info_entitlements: constant(c"kSecCodeInfoEntitlementsDict")?,
-                copy_guest: std::mem::transmute::<*mut c_void, _>(symbol(c"SecCodeCopyGuestWithAttributes")?),
-                check_validity: std::mem::transmute::<*mut c_void, _>(symbol(c"SecCodeCheckValidity")?),
-                copy_information: std::mem::transmute::<*mut c_void, _>(symbol(c"SecCodeCopySigningInformation")?),
+                copy_guest: function_at(symbol(c"SecCodeCopyGuestWithAttributes")?),
+                check_validity: function_at(symbol(c"SecCodeCheckValidity")?),
+                copy_information: function_at(symbol(c"SecCodeCopySigningInformation")?),
             })
         }
     }
@@ -680,19 +697,107 @@ fn signature(pid: c_int) -> Option<Signature> {
     }
 }
 
-/// The one service process of the app: taken by the helper that runs, free again when that helper is gone.
+/// How long an Office open waits for a spare service process that is still being started (dm-153): it would start
+/// the same process itself, so joining the start is never slower. Covers launchd's 10 s respawn delay and the
+/// handshake bound.
+pub(super) const SPARE_JOIN: Duration = Duration::from_secs(40);
+
+/// How long the spare's start waits for the slot before it gives up (an open or a picture took it first).
+const SPARE_SLOT_WAIT: Duration = Duration::from_secs(2);
+
+/// What waits ahead of the next open (dm-153): nothing, a spare being started, or a started and judged spare.
+enum SpareState {
+    Idle,
+    Starting,
+    Ready(Box<Spared>),
+}
+
+impl fmt::Debug for SpareState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SpareState::Idle => "Idle",
+            SpareState::Starting => "Starting",
+            SpareState::Ready(_) => "Ready",
+        })
+    }
+}
+
+/// A service process started and judged ahead of the next open, holding the slot and its two pipes.
+struct Spared {
+    child: ServiceChild,
+    pipes: Pipes,
+    memory_bytes: u64,
+    since: Instant,
+}
+
+/// How a service process is started again after a document's one ended: what the spare is made with.
+#[derive(Clone)]
+pub(super) struct Respawn {
+    pub(super) make: Arc<dyn Fn() -> Result<Box<dyn Link>, SandboxError> + Send + Sync>,
+    pub(super) limits: Limits,
+    pub(super) bounds: Bounds,
+}
+
+impl fmt::Debug for Respawn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Respawn")
+    }
+}
+
+/// What [`Slot::acquire`] hands out.
+pub(super) enum Got {
+    /// A process started and judged ahead of the open: no start to wait for.
+    Spare {
+        child: Box<ServiceChild>,
+        pipes: Pipes,
+        age: Duration,
+    },
+    /// The slot is free and the caller starts the process.
+    Slot(SlotGuard),
+}
+
+/// The one service process of the app: taken by the helper that runs, free again when that helper is gone. An Office
+/// open comes before a picture (dm-153): it stops a picture decode that holds the slot, and a picture waits while an
+/// open does.
 #[derive(Debug)]
 pub(super) struct Slot {
     taken: Mutex<bool>,
     freed: Condvar,
     /// The link of the document before, when its process was not seen to end within its close's wait: the next start
     /// waits for it first ([`Slot::wait_for_previous`]).
-    lingering: Mutex<Option<Box<dyn Link>>>,
+    lingering: Mutex<Option<Arc<dyn Link>>>,
+    /// The link of the picture decode that holds the slot, if one does: what an open stops.
+    holder: Mutex<Option<Weak<dyn Link>>>,
+    /// Office opens that wait for the slot or a spare.
+    office_waiting: AtomicUsize,
+    /// How many picture decodes an open has stopped.
+    preemptions: AtomicU64,
+    spare: Mutex<SpareState>,
+    spare_changed: Condvar,
+    /// False from a lock or sign-out until the next Office open: no spare is started then.
+    spares_allowed: AtomicBool,
 }
 
-/// Proof that the service is this helper's; dropping it lets the next start in.
+/// Proof that the service is this helper's; dropping it lets the next start in. `.1`: a picture decode holds it.
 #[derive(Debug)]
-pub(super) struct SlotGuard(&'static Slot);
+pub(super) struct SlotGuard(&'static Slot, bool);
+
+/// An Office open that waits: pictures stand back while one does.
+struct Wanting(&'static Slot);
+
+impl Wanting {
+    fn new(slot: &'static Slot) -> Self {
+        slot.office_waiting.fetch_add(1, Ordering::SeqCst);
+        Wanting(slot)
+    }
+}
+
+impl Drop for Wanting {
+    fn drop(&mut self) {
+        self.0.office_waiting.fetch_sub(1, Ordering::SeqCst);
+        self.0.freed.notify_all();
+    }
+}
 
 impl Slot {
     pub(super) const fn new() -> Self {
@@ -700,14 +805,26 @@ impl Slot {
             taken: Mutex::new(false),
             freed: Condvar::new(),
             lingering: Mutex::new(None),
+            holder: Mutex::new(None),
+            office_waiting: AtomicUsize::new(0),
+            preemptions: AtomicU64::new(0),
+            spare: Mutex::new(SpareState::Idle),
+            spare_changed: Condvar::new(),
+            spares_allowed: AtomicBool::new(false),
         }
     }
 
     /// Waits at most `bound` for the service to be free, and takes it.
+    #[cfg(test)]
     pub(super) fn take(&'static self, bound: Duration) -> Option<SlotGuard> {
+        self.take_as(false, bound)
+    }
+
+    /// [`Slot::take`] for a picture decode (`picture`: it also waits while an Office open does) or not.
+    pub(super) fn take_as(&'static self, picture: bool, bound: Duration) -> Option<SlotGuard> {
         let deadline = Instant::now() + bound;
         let mut taken = lock(&self.taken);
-        while *taken {
+        while *taken || (picture && self.office_waiting.load(Ordering::SeqCst) > 0) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
@@ -719,7 +836,166 @@ impl Slot {
                 .0;
         }
         *taken = true;
-        Some(SlotGuard(self))
+        Some(SlotGuard(self, picture))
+    }
+
+    /// Stops the picture decode that holds the slot, if one does (dm-153): its link is killed, its host sees the end
+    /// and gives the slot back.
+    fn preempt_picture(&self) {
+        let link = lock(&self.holder).as_ref().and_then(Weak::upgrade);
+        if let Some(link) = link {
+            link.kill();
+            self.preemptions.fetch_add(1, Ordering::SeqCst);
+            note("office open: stopped a picture decode that held the service");
+        }
+    }
+
+    /// The slot for an open or a picture: a started spare when one is ready (or being started: the open joins that
+    /// start), else the free slot, after stopping a picture decode that holds it (opens only).
+    pub(super) fn acquire(
+        &'static self,
+        picture: bool,
+        memory_bytes: u64,
+        bound: Duration,
+        join: Duration,
+    ) -> Option<Got> {
+        let _wanting = (!picture).then(|| Wanting::new(self));
+        if !picture {
+            self.spares_allowed.store(true, Ordering::SeqCst);
+            self.preempt_picture();
+        }
+        let deadline = Instant::now() + join;
+        let spared = {
+            let mut state = lock(&self.spare);
+            loop {
+                if matches!(*state, SpareState::Starting) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break None;
+                    }
+                    state = self
+                        .spare_changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                    continue;
+                }
+                break match std::mem::replace(&mut *state, SpareState::Idle) {
+                    SpareState::Ready(spared) => Some(*spared),
+                    _ => None,
+                };
+            }
+        };
+        if let Some(Spared {
+            mut child,
+            pipes,
+            memory_bytes: made_with,
+            since,
+        }) = spared
+        {
+            // A spare whose process ended meanwhile (the system reaped it, it crashed) is dropped and the open starts its
+            // own: never handed out to fail the open (dm-210).
+            let alive = made_with == memory_bytes && !child.link.ended_within(Duration::ZERO);
+            if made_with == memory_bytes && !alive {
+                note("office open: the spare service process had ended; starting a new one");
+            }
+            if alive {
+                if picture {
+                    // An open can stop it from now on.
+                    child._slot.1 = true;
+                    *lock(&self.holder) = Some(Arc::downgrade(&child.link));
+                }
+                return Some(Got::Spare {
+                    child: Box::new(child),
+                    pipes,
+                    age: since.elapsed(),
+                });
+            }
+            child.respawn = None;
+            drop(child);
+        }
+        self.take_as(picture, bound).map(Got::Slot)
+    }
+
+    /// Starts a spare at once, when no document holds the service (dm-210): the session became Ready, or a lock ended.
+    /// Spares are allowed again from here on.
+    pub(super) fn prepare(&'static self, respawn: Respawn) {
+        self.spares_allowed.store(true, Ordering::SeqCst);
+        self.start_spare(respawn);
+    }
+
+    /// Starts a spare service process after a document's one ended: taken, checked and held ready for the next open.
+    fn start_spare(&'static self, respawn: Respawn) {
+        if !self.spares_allowed.load(Ordering::SeqCst) || self.office_waiting.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        {
+            let mut state = lock(&self.spare);
+            if !matches!(*state, SpareState::Idle) {
+                return;
+            }
+            *state = SpareState::Starting;
+        }
+        let worker = respawn.clone();
+        let spawned = std::thread::Builder::new()
+            .name("office-spare-start".into())
+            .spawn(move || {
+                let made = (|| {
+                    let guard = self.take_as(false, SPARE_SLOT_WAIT)?;
+                    self.wait_for_previous(PREVIOUS_EXIT_BOUND);
+                    let link = (worker.make)().ok()?;
+                    start_service(link, guard, worker.limits, worker.bounds).ok()
+                })();
+                let mut leftover = None;
+                {
+                    let mut state = lock(&self.spare);
+                    match made {
+                        Some((mut child, pipes)) if self.spares_allowed.load(Ordering::SeqCst) => {
+                            child.respawn = Some(worker.clone());
+                            *state = SpareState::Ready(Box::new(Spared {
+                                child,
+                                pipes,
+                                memory_bytes: worker.limits.memory_bytes,
+                                since: Instant::now(),
+                            }));
+                        }
+                        Some((mut child, _)) => {
+                            child.respawn = None;
+                            leftover = Some(child);
+                            *state = SpareState::Idle;
+                        }
+                        None => *state = SpareState::Idle,
+                    }
+                    self.spare_changed.notify_all();
+                }
+                // Outside the lock: ending it frees the slot.
+                drop(leftover);
+            });
+        if spawned.is_err() {
+            *lock(&self.spare) = SpareState::Idle;
+            self.spare_changed.notify_all();
+        }
+    }
+
+    /// A lock, a sign-out: no spare is kept or started until the next Office open. One that is being started is
+    /// ended when it is done.
+    pub(super) fn drop_spare(&self) {
+        self.spares_allowed.store(false, Ordering::SeqCst);
+        let spared = {
+            let mut state = lock(&self.spare);
+            if matches!(*state, SpareState::Ready(_)) {
+                match std::mem::replace(&mut *state, SpareState::Idle) {
+                    SpareState::Ready(spared) => Some(*spared),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(mut spared) = spared {
+            spared.child.respawn = None;
+            drop(spared);
+        }
     }
 
     /// Before a new connection: waits at most `bound` for the process of the document before to be gone, when its
@@ -747,8 +1023,11 @@ impl Slot {
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
+        if self.1 {
+            *lock(&self.0.holder) = None;
+        }
         *lock(&self.0.taken) = false;
-        self.0.freed.notify_one();
+        self.0.freed.notify_all();
     }
 }
 
@@ -757,8 +1036,12 @@ static SLOT: Slot = Slot::new();
 /// A helper that runs as the app's XPC service. Dropping it ends the service's process.
 #[derive(Debug)]
 pub(crate) struct ServiceChild {
-    link: Box<dyn Link>,
+    link: Arc<dyn Link>,
     pid: c_int,
+    /// The start's phases (dm-153), for the open's log line.
+    phases: Phases,
+    /// Set for the app's own service: what the spare after this document is made with.
+    respawn: Option<Respawn>,
     /// How long dropping it waits for its process to be gone before the next start waits for that instead.
     reap: Duration,
     ended: Mutex<Option<ExitStatus>>,
@@ -830,9 +1113,42 @@ impl Drop for ServiceChild {
         // not seen to end in time is handed to the slot (before the guard below frees it), and the next start waits
         // for it before it connects.
         if matches!(self.wait(self.reap), Ok(None)) {
-            let link = std::mem::replace(&mut self.link, Box::new(Ended));
+            let link = std::mem::replace(&mut self.link, Arc::new(Ended));
             *lock(&self._slot.0.lingering) = Some(link);
         }
+        // A spare is started ahead of the next open (dm-153); the slot is still this one's, the spare's start takes it
+        // once this is dropped.
+        if let Some(respawn) = self.respawn.take() {
+            self._slot.0.start_spare(respawn);
+        }
+    }
+}
+
+/// How long the two phases of a service start took (dm-153).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Phases {
+    pub(super) start: Duration,
+    pub(super) judged: Duration,
+}
+
+/// The log line of one Office open's phases in ms (dm-153): the wait for the slot (and for a document's process before
+/// it), the service's start, the check of it. Numbers only; `spare` is the age of the spare the open found ready.
+/// The host adds its own (Open answered, first page).
+pub(super) fn open_phases_line(
+    slot_wait: Duration,
+    start: Duration,
+    judged: Duration,
+    spare: Option<Duration>,
+) -> String {
+    let base = format!(
+        "office open phases: slot_wait_ms={} service_start_ms={} judged_ms={}",
+        slot_wait.as_millis(),
+        start.as_millis(),
+        judged.as_millis()
+    );
+    match spare {
+        Some(age) => format!("{base} spare=true spare_age_ms={}", age.as_millis()),
+        None => format!("{base} spare=false"),
     }
 }
 
@@ -887,9 +1203,18 @@ pub(super) fn start_service(
             bounds.handshake.as_secs()
         ),
     });
+    let link: Arc<dyn Link> = Arc::from(link);
+    if slot.1 {
+        *lock(&slot.0.holder) = Some(Arc::downgrade(&link));
+    }
     let child = ServiceChild {
         link,
         pid: answer.map_or(0, |(_, pid)| pid),
+        phases: Phases {
+            start: waited,
+            judged: Duration::ZERO,
+        },
+        respawn: None,
         reap: bounds.reap,
         ended: Mutex::new(None),
         killed: AtomicBool::new(false),
@@ -900,6 +1225,7 @@ pub(super) fn start_service(
     // The service has been sent its two pipe ends and its memory limit, and nothing on them. What it says is checked
     // against what the kernel and its signature say; only then does the caller get the pipes.
     let status = answer.map(|(status, _)| status);
+    let judging = Instant::now();
     let mut facts = child.link.facts(child.pid, status);
     let mut judged = judge_service(&facts);
     // A service that says it is confined and is refused on what the kernel or its signature say is asked once more,
@@ -916,6 +1242,8 @@ pub(super) fn start_service(
     if judged.is_ok() {
         note(&confined_line(&facts));
     }
+    let mut child = child;
+    child.phases.judged = judging.elapsed();
     judged?;
     Ok((
         child,
@@ -1039,15 +1367,106 @@ pub(super) fn spawn_service(
             "a helper that is an XPC service takes no argument, so this mode has no confined start on macOS",
         ));
     }
-    let Some(slot) = SLOT.take(SERVICE_WAIT) else {
-        return Err(SandboxError::Os {
-            step: "service busy",
-            code: EBUSY,
-        });
+    let picture = PICTURE.with(Cell::get);
+    let began = Instant::now();
+    let slot = match SLOT.acquire(picture, limits.memory_bytes, SERVICE_WAIT, SPARE_JOIN) {
+        None => {
+            return Err(SandboxError::Os {
+                step: "service busy",
+                code: EBUSY,
+            });
+        }
+        Some(Got::Spare { child, pipes, age }) => {
+            if !picture {
+                note(&open_phases_line(
+                    began.elapsed(),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Some(age),
+                ));
+            }
+            return Ok((*child, pipes));
+        }
+        Some(Got::Slot(slot)) => slot,
     };
     // The process of the document before is gone first, so this connection reaches a new one.
     SLOT.wait_for_previous(PREVIOUS_EXIT_BOUND);
-    start_service(Box::new(XpcLink::connect(name)?), slot, limits, Bounds::SERVICE)
+    let slot_wait = began.elapsed();
+    let (mut child, pipes) = start_service(Box::new(XpcLink::connect(name)?), slot, limits, Bounds::SERVICE)?;
+    let name = name.to_owned();
+    child.respawn = Some(Respawn {
+        make: Arc::new(move || XpcLink::connect(&name).map(|link| Box::new(link) as Box<dyn Link>)),
+        limits,
+        bounds: Bounds::SERVICE,
+    });
+    if !picture {
+        note(&open_phases_line(
+            slot_wait,
+            child.phases.start,
+            child.phases.judged,
+            None,
+        ));
+    }
+    Ok((child, pipes))
+}
+
+thread_local! {
+    /// Whether the start this thread makes next is for a picture decode (a thumbnail) and not an Office document.
+    static PICTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The host says, on the thread that starts the helper, whether it is for a picture decode (dm-153): an Office open
+/// comes before a picture at the one service slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_next_start_is_picture(picture: bool) {
+    PICTURE.with(|cell| cell.set(picture));
+}
+
+/// A line of the host's (fixed text and numbers) to the same logs as the service's own lines.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_log(line: *const c_char) {
+    if line.is_null() {
+        return;
+    }
+    // SAFETY: a terminated string that lives for this call.
+    note(&unsafe { CStr::from_ptr(line) }.to_string_lossy());
+}
+
+/// The session is Ready (signed in, unlocked): a spare service process is started now, so the first Office open
+/// finds it (dm-210). `helper_exe` is the service's executable, as the host found it; anything else does nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_prepare(helper_exe: *const c_char) {
+    if helper_exe.is_null() {
+        return;
+    }
+    // SAFETY: a terminated string that lives for this call.
+    let path = unsafe { CStr::from_ptr(helper_exe) }.to_bytes();
+    let Some(name) = service_name(Path::new(std::ffi::OsStr::from_bytes(path))) else {
+        return;
+    };
+    SLOT.prepare(Respawn {
+        make: Arc::new(move || XpcLink::connect(&name).map(|link| Box::new(link) as Box<dyn Link>)),
+        limits: Limits::default(),
+        bounds: Bounds::SERVICE,
+    });
+}
+
+/// A lock, a sign-out: the spare service process is ended and none is started until the next Office open (dm-153).
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_end_spare() {
+    SLOT.drop_spare();
+}
+
+/// Whether an Office open waits for the service: a thumbnail asked now stands back (dm-153).
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_open_pending() -> bool {
+    SLOT.office_waiting.load(Ordering::SeqCst) > 0
+}
+
+/// How many picture decodes an open has stopped so far: a thumbnail whose decode ended while this grew asks again.
+#[unsafe(no_mangle)]
+pub extern "C" fn beebeeb_office_sandbox_picture_preemptions() -> u64 {
+    SLOT.preemptions.load(Ordering::SeqCst)
 }
 
 unsafe extern "C" fn ignore_event(_block: *const Block, _event: XpcObject) {}
@@ -1076,6 +1495,9 @@ struct XpcLink {
     exit: Mutex<Option<OwnedFd>>,
     pid: AtomicI32,
     gone: AtomicBool,
+    /// Set when the app itself ended the service (killed it or closed its connection): what tells that from the
+    /// system ending it (idle exit, memory pressure) in the `helper_stopped` line.
+    asked: Arc<AtomicBool>,
 }
 
 // SAFETY: a connection may be used from any thread; the rest is locked or atomic.
@@ -1112,7 +1534,86 @@ impl XpcLink {
             exit: Mutex::new(None),
             pid: AtomicI32::new(0),
             gone: AtomicBool::new(false),
+            asked: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Sends the `hold` message: with a reply the service never sends, so the system keeps the app's importance on
+    /// the service until its process ends (a reply handler left unanswered is what boosts it), and the service keeps
+    /// a transaction open. The reply handler fires once with an error when the process ends, and ignores it.
+    fn hold(&self) {
+        // SAFETY: a new dictionary with one key, a terminated constant; the connection is alive; the handler is a
+        // constant global block; the message is released here, the system holds its own reference.
+        unsafe {
+            let message = xpc_dictionary_create(null(), null(), 0);
+            if message.is_null() {
+                return;
+            }
+            xpc_dictionary_set_uint64(message, KEY_HOLD.as_ptr(), 1);
+            xpc_connection_send_message_with_reply(self.connection, message, null_mut(), &raw const IGNORE);
+            xpc_release(message);
+        }
+    }
+
+    /// Writes the `helper_stopped` line (reason, pid, exit kind) when the process of `pid` ends, on a thread that ends
+    /// with it. The exit status is the kernel's, when it gives one for a process that is no child of the app.
+    fn log_stop(&self, pid: c_int) {
+        let asked = Arc::clone(&self.asked);
+        let _ = std::thread::Builder::new()
+            .name("office-service-stop".into())
+            .spawn(move || {
+                // SAFETY: takes no pointer.
+                let queue = unsafe { sys::kqueue() };
+                if queue == -1 {
+                    return;
+                }
+                let queue = owned(queue);
+                let change = sys::kevent {
+                    ident: pid as usize,
+                    filter: sys::EVFILT_PROC,
+                    flags: sys::EV_ADD,
+                    fflags: sys::NOTE_EXIT | sys::NOTE_EXITSTATUS,
+                    data: 0,
+                    udata: null_mut(),
+                };
+                let mut event = sys::kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: null_mut(),
+                };
+                let mut first = true;
+                let exit = await_stop(
+                    pid,
+                    || {
+                        let register = if first { 1 } else { 0 };
+                        first = false;
+                        // SAFETY: one valid change (on the first call only) and room for one event, the counts
+                        // passed; no time limit (the process's end).
+                        let got = unsafe {
+                            sys::kevent(
+                                queue.as_raw_fd(),
+                                &raw const change,
+                                register,
+                                &raw mut event,
+                                1,
+                                null(),
+                            )
+                        };
+                        (got == 1).then_some(event.data as c_int)
+                    },
+                    process_is_gone,
+                    || std::thread::sleep(Duration::from_millis(100)),
+                );
+                let reason = if asked.load(Ordering::SeqCst) {
+                    "app_closed"
+                } else {
+                    "unrequested"
+                };
+                lifecycle_log(&stop_line(reason, pid, &exit, std::time::SystemTime::now()));
+            });
     }
 
     /// Registers the kernel's notice of the exit of `pid`. A process that is already gone is noted as such.
@@ -1207,11 +1708,15 @@ impl Link for XpcLink {
         if pid > 0 {
             self.pid.store(pid, Ordering::SeqCst);
             self.watch_exit(pid);
+            self.log_stop(pid);
         }
         let Some(status) = status else {
             self.kill();
             return None;
         };
+        if pid > 0 {
+            self.hold();
+        }
         (pid > 0).then_some((status, pid))
     }
 
@@ -1244,6 +1749,7 @@ impl Link for XpcLink {
     }
 
     fn kill(&self) {
+        self.asked.store(true, Ordering::SeqCst);
         // SAFETY: the connection is alive until `drop`. The signal goes to the service's process through the system
         // (the app itself may not signal it, measured); cancelling afterwards is what a service that still runs as
         // written ends itself on.
@@ -1294,12 +1800,109 @@ impl Link for XpcLink {
 
 impl Drop for XpcLink {
     fn drop(&mut self) {
+        self.asked.store(true, Ordering::SeqCst);
         // SAFETY: the connection made in `connect`, cancelled (fine a second time) and released once.
         unsafe {
             xpc_connection_cancel(self.connection);
             xpc_release(self.connection);
         }
     }
+}
+
+/// Whether no process of `pid` exists any more (`kill(pid, 0)` says ESRCH).
+fn process_is_gone(pid: c_int) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { sys::kill(pid, 0) == -1 && errno() == sys::ESRCH }
+}
+
+/// Waits for the end of `pid` and says how it ended. `wait` blocks until the kernel reports an event (`None`: the
+/// watch failed, `Some(status)`: a NOTE_EXIT). An event is believed only when the process is really gone: the RC38
+/// spares logged `helper_stopped` at birth for a helper that went on serving, so a report for a live pid is ignored
+/// and the wait goes on (after `pause`, so a repeating report cannot spin).
+fn await_stop(
+    pid: c_int,
+    mut wait: impl FnMut() -> Option<c_int>,
+    mut gone: impl FnMut(c_int) -> bool,
+    mut pause: impl FnMut(),
+) -> String {
+    loop {
+        let Some(status) = wait() else {
+            return "gone before it was watched".into();
+        };
+        if gone(pid) {
+            return exit_kind(status);
+        }
+        pause();
+    }
+}
+
+/// What a wait status says: "exit code N", "signal N", or "unknown" (no status for a process that is no child).
+fn exit_kind(status: c_int) -> String {
+    let signal = status & 0x7f;
+    match signal {
+        0 if status == 0 => "unknown".into(),
+        0 => format!("exit code {}", (status >> 8) & 0xff),
+        0x7f => "unknown".into(),
+        signal => format!("signal {signal}"),
+    }
+}
+
+/// `<utc time> helper_stopped reason=… pid=… exit=…`: one line of the lifecycle log. Fixed words and numbers only.
+fn stop_line(reason: &str, pid: c_int, exit: &str, at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days since 1970-01-01 to a calendar date (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z helper_stopped reason={reason} pid={pid} exit={}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60,
+        exit.replace(' ', "_")
+    )
+}
+
+/// Appends `line` to `~/Library/Logs/Beebeeb/lifecycle.log` (`Beebeeb Test` for the test identity, whose service name
+/// has `.test.` in it), and to the app's own log. Not in tests, and never an error.
+fn lifecycle_log(line: &str) {
+    note(line);
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let test = own_identity_is_test();
+        let dir = std::path::Path::new(&home)
+            .join("Library/Logs")
+            .join(if test { "Beebeeb Test" } else { "Beebeeb" });
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("lifecycle.log"))
+        {
+            let _ = writeln!(log, "{line}");
+        }
+    }
+}
+
+/// Whether the app is the test identity: its executable's bundle is `Beebeeb Test.app`.
+#[cfg(not(test))]
+fn own_identity_is_test() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains("Beebeeb Test.app"))
 }
 
 /// `struct timespec`.
@@ -1323,3 +1926,44 @@ pub(super) fn shared_object(region: *mut u8, span: usize) -> XpcObject {
 #[cfg(test)]
 #[path = "macos_xpc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_event_for_a_live_pid_logs_nothing_and_the_wait_goes_on() {
+        let mut events = vec![Some(0x0d), Some(9)].into_iter();
+        let mut checks = 0;
+        let mut pauses = 0;
+        let exit = await_stop(
+            42,
+            || events.next().flatten(),
+            |_| {
+                checks += 1;
+                checks > 1
+            },
+            || pauses += 1,
+        );
+        assert_eq!(
+            exit, "signal 9",
+            "the first event (pid alive) was skipped, the real exit reported once"
+        );
+        assert_eq!((checks, pauses), (2, 1));
+    }
+
+    #[test]
+    fn a_real_exit_is_reported_once() {
+        let exit = await_stop(42, || Some(3 << 8), |_| true, || panic!("no wait after a real exit"));
+        assert_eq!(exit, "exit code 3");
+    }
+
+    #[test]
+    fn our_own_pid_is_alive_and_a_reaped_child_is_gone() {
+        assert!(!process_is_gone(std::process::id() as c_int));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as c_int;
+        child.wait().unwrap();
+        assert!(process_is_gone(pid));
+    }
+}

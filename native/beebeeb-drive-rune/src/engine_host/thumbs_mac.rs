@@ -22,8 +22,10 @@ use zeroize::Zeroizing;
 
 use beebeeb_office_protocol::office::PictureKind;
 
-use super::super::office_host::{self, DocKind, Event, OfficeHost, OfficeState, Wake};
-use super::{SOURCE_PX, Thumbs};
+#[cfg(test)]
+use super::super::office_host::DocKind;
+use super::super::office_host::{self, Event, OfficeHost, OfficeState, Wake};
+use super::{Thumbs, SOURCE_PX};
 
 /// The picture kind the helper is told the bytes are, for the kinds decoded there; `None`: not decoded there.
 pub(super) fn kind_of(mime: &str) -> Option<PictureKind> {
@@ -52,14 +54,78 @@ const BACKSTOP: Duration = Duration::from_secs(90);
 /// `bytes` (a `kind` photo) as an upright picture of at most [`SOURCE_PX`] a side, decoded by the confined helper.
 /// `None`: no helper, or it did not decode. BLOCKS: the helper; a worker's.
 pub(super) fn generate(bytes: &[u8], kind: PictureKind) -> Option<Thumbs> {
-    if bytes.is_empty() {
+    decode_at(bytes, kind, SOURCE_PX)
+}
+
+/// [`generate`] at most `max_px` a side (dm-158; 1 to 3,840: a 4K stored preview, or an original made into one). Same
+/// helper, same confinement and checks: the picture is never decoded in the app's process. `None` for a size the
+/// protocol's check refuses. BLOCKS: the helper; a worker's.
+pub(crate) fn decode_at(bytes: &[u8], kind: PictureKind, max_px: u32) -> Option<Thumbs> {
+    if bytes.is_empty() || !(1..=beebeeb_office_protocol::check::MAX_PICTURE_PX).contains(&max_px) {
         return None;
     }
     let helper = office_host::helper_exe()?;
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let bytes = Zeroizing::new(bytes.to_vec());
-    let mut host = Waited::open(|wake| OfficeHost::open(&helper, DocKind::Picture(kind), bytes, wake));
-    decode_with(&mut host, BACKSTOP)
+    // Dm-153: an Office open comes before a picture. A decode an open stopped is asked again once the open has the
+    // service; a thumbnail never makes an open wait.
+    for attempt in 0..RETRIES {
+        if !wait_for_open_to_clear(attempt) {
+            return None;
+        }
+        let before = slot::preemptions();
+        let mut host = Waited::open(|wake| OfficeHost::open_picture(&helper, kind, max_px, bytes.clone(), wake));
+        let thumbs = decode_with_px(&mut host, BACKSTOP, max_px);
+        drop(host);
+        if thumbs.is_some() || slot::preemptions() == before {
+            return thumbs;
+        }
+    }
+    None
+}
+
+/// How many times one picture is asked when an Office open keeps stopping it.
+const RETRIES: usize = 3;
+
+/// The longest a picture stands back for an Office open.
+const STAND_BACK: Duration = Duration::from_secs(20);
+
+/// Stands back while an Office open waits for the service (not on the first try: nothing stopped it yet, and the
+/// slot's own rule makes it wait). `false` when the open still waits after [`STAND_BACK`].
+fn wait_for_open_to_clear(attempt: usize) -> bool {
+    if attempt == 0 && !slot::open_pending() {
+        return true;
+    }
+    let until = Instant::now() + STAND_BACK;
+    while slot::open_pending() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A moment for the open that just took the service to be the one that holds it.
+    std::thread::sleep(Duration::from_millis(250));
+    true
+}
+
+/// The sandbox crate's view of its one service slot (`macos_xpc.rs`), exported by name.
+mod slot {
+    unsafe extern "C" {
+        fn beebeeb_office_sandbox_open_pending() -> bool;
+        fn beebeeb_office_sandbox_picture_preemptions() -> u64;
+    }
+
+    /// An Office open waits for the service.
+    pub(super) fn open_pending() -> bool {
+        // SAFETY: takes nothing, reads an atomic.
+        unsafe { beebeeb_office_sandbox_open_pending() }
+    }
+
+    /// How many picture decodes an open has stopped.
+    pub(super) fn preemptions() -> u64 {
+        // SAFETY: takes nothing, reads an atomic.
+        unsafe { beebeeb_office_sandbox_picture_preemptions() }
+    }
 }
 
 /// What [`decode_with`] asks of a host: [`OfficeHost`], or a test's stand-in.
@@ -136,12 +202,18 @@ impl PictureHost for Waited {
 
 /// Opens, asks page 0 at scale 1 once the picture is open, and takes that page. Ends with `None` on any state but
 /// "opening" or "open", and after `backstop`. The caller drops the host, which ends the helper.
+#[cfg(test)]
 pub(super) fn decode_with(host: &mut impl PictureHost, backstop: Duration) -> Option<Thumbs> {
+    decode_with_px(host, backstop, SOURCE_PX)
+}
+
+/// [`decode_with`] for a picture of at most `max_px` a side.
+pub(super) fn decode_with_px(host: &mut impl PictureHost, backstop: Duration, max_px: u32) -> Option<Thumbs> {
     let until = Instant::now() + backstop;
     let mut asked = false;
     loop {
         if let Some((w, h, rgba)) = host.take_page() {
-            let fits = w > 0 && h > 0 && w.max(h) <= SOURCE_PX;
+            let fits = w > 0 && h > 0 && w.max(h) <= max_px;
             let whole = rgba.len() as u64 == u64::from(w) * u64::from(h) * 4;
             return (asked && fits && whole).then_some(Thumbs {
                 width: w,
@@ -153,7 +225,7 @@ pub(super) fn decode_with(host: &mut impl PictureHost, backstop: Duration) -> Op
             OfficeState::Opening => {}
             OfficeState::Pages { pages: 1, sizes } if !asked => {
                 let fits = sizes.first().is_some_and(|size| {
-                    size.w_pt >= 1.0 && size.h_pt >= 1.0 && size.w_pt.max(size.h_pt) <= SOURCE_PX as f32
+                    size.w_pt >= 1.0 && size.h_pt >= 1.0 && size.w_pt.max(size.h_pt) <= max_px as f32
                 });
                 if !fits || !host.ask() {
                     return None;

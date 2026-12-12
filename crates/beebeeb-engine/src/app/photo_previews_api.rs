@@ -24,8 +24,8 @@ use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
 use crate::api_client::{ApiClient, PreviewPutError, preview_retry_wait};
-use crate::photo_previews::runner::{RunEnd, Stopped};
 use crate::app::photos_api::ThumbPixels;
+use crate::photo_previews::runner::{RunEnd, Stopped};
 use crate::photo_previews::{
     PX_CHOICES, PreviewFormat, PreviewSetting, PreviewState, PreviewsSummary, averages, encode, plan, seal,
 };
@@ -33,6 +33,12 @@ use crate::photo_previews::{
 #[cfg(test)]
 #[path = "photo_previews_api_tests.rs"]
 mod tests;
+
+// dm-160: the remake's tests sit in the photo_previews folder (the engine's fields are private to this module's tree,
+// so they are mounted here).
+#[cfg(test)]
+#[path = "../photo_previews/remake_tests.rs"]
+mod remake_tests;
 
 /// The largest original that is read into memory to make a preview of.
 pub const MAX_ORIGINAL: u64 = 256 * 1024 * 1024;
@@ -78,6 +84,108 @@ const SETTING_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600
 /// and what it said. Dropped when the setting is changed here ([`Engine::set_photo_previews_for`]).
 type SettingRead = ((SessionGeneration, String, String), std::time::Instant, PreviewSetting);
 static SETTING_READ: std::sync::Mutex<Option<SettingRead>> = std::sync::Mutex::new(None);
+
+/// How long one media read answers every asker of its session (dm-170).
+const MEDIA_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+type MediaKey = (SessionGeneration, String, String);
+/// What one key kept: when it was read and the answer.
+type MediaKept = Option<(std::time::Instant, std::sync::Arc<Vec<PreviewState>>)>;
+type MediaSlot = std::sync::Arc<tokio::sync::Mutex<MediaKept>>;
+
+/// One media read per session and account (dm-170): each key's async lock IS the single flight (a second asker waits
+/// for the first one's answer), its slot keeps the answer for [`MEDIA_LIFETIME`]. Keys are independent, so one
+/// session's read never evicts another's (parallel tests rely on it). Slots nobody holds and that have expired are
+/// dropped whenever a new key comes in.
+// A list, not a map: `SessionGeneration` is not `Hash`, and there are few keys.
+static MEDIA_READ: std::sync::Mutex<Vec<(MediaKey, MediaSlot)>> = std::sync::Mutex::new(Vec::new());
+
+fn media_slot(key: &MediaKey) -> MediaSlot {
+    let mut guard = MEDIA_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slots = &mut *guard;
+    if let Some((_, slot)) = slots.iter().find(|(kept, _)| kept == key) {
+        return slot.clone();
+    }
+    slots.retain(|(_, slot)| {
+        std::sync::Arc::strong_count(slot) > 1
+            || slot.try_lock().map_or(true, |kept| {
+                kept.as_ref().is_some_and(|(at, _)| at.elapsed() < MEDIA_LIFETIME)
+            })
+    });
+    let slot = MediaSlot::default();
+    slots.push((key.clone(), slot.clone()));
+    slot
+}
+
+/// One log line for a failed read: which call, the kind and the HTTP status. Never an id or a body.
+pub(super) fn log_read_failure(call: &str, error: &anyhow::Error) {
+    let status = crate::engine_bridge::error_http_status(error).map_or(0_i64, i64::from);
+    let kind = if status == 429 {
+        "429"
+    } else {
+        match super::settings_api::kind_of(error) {
+            AccountCallError::Offline => "offline",
+            AccountCallError::Unreadable => "unreadable",
+            AccountCallError::NotSignedIn | AccountCallError::SessionEnded => "session_ended",
+            AccountCallError::ServerError => "server_error",
+        }
+    };
+    tracing::warn!(call, kind, status, "photo previews: a read failed");
+}
+
+/// Drops the kept media answer, so a test that changes the server's list sees it at once (the keep is 60 s).
+impl<C: CredentialStores> Engine<C> {
+    /// Drops this engine's kept media answer for `session`, so a test that changes the server's list sees it at once.
+    /// Waits for a read in flight; call it from a plain thread.
+    #[cfg(test)]
+    pub(super) fn forget_media_read(&self, session: SessionGeneration) {
+        let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
+        media_slot(&key).blocking_lock().take();
+    }
+
+    /// Drops this engine's kept media answer for `session` (a remake changed the server's facts for one file).
+    /// Waits for a read in flight. WORKER call.
+    fn drop_media_read(&self, session: SessionGeneration) {
+        let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
+        let slot = media_slot(&key);
+        self.runtime.block_on(async move {
+            slot.lock().await.take();
+        });
+    }
+
+    /// The media list for `session`: the answer of the last 60 s for this session and account, else one read that
+    /// every other asker waits for. `fresh` (a run that makes previews must see the server as it is now) skips the
+    /// kept answer, still waits for a read in flight, and keeps what it read.
+    pub(super) async fn shared_media_read(
+        &self,
+        session: SessionGeneration,
+        api: &ApiClient,
+        fresh: bool,
+    ) -> anyhow::Result<std::sync::Arc<Vec<PreviewState>>> {
+        let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
+        let slot = media_slot(&key);
+        let mut slot = slot.lock().await;
+        if let Some((read, states)) = slot.as_ref()
+            && !fresh
+            && read.elapsed() < MEDIA_LIFETIME
+        {
+            return Ok(states.clone());
+        }
+        slot.take();
+        match api.preview_states().await {
+            Ok(states) => {
+                let states = std::sync::Arc::new(states);
+                *slot = Some((std::time::Instant::now(), states.clone()));
+                Ok(states)
+            }
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                log_read_failure("media", &error);
+                Err(error)
+            }
+        }
+    }
+}
 
 /// What [`Engine::upload_made_thumbnail_for`] came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,9 +280,18 @@ impl<C: CredentialStores> Engine<C> {
     pub fn photo_previews_for(&self, session: SessionGeneration) -> Result<PreviewsFacts, PreviewsRefused> {
         let (setting, summary, states) = self
             .account_call_for(session, |api| async move {
-                let setting = api.photo_previews_setting().await?;
-                let summary = api.previews_summary().await?;
-                let states = api.preview_states().await?;
+                let setting = api.photo_previews_setting().await.map_err(|error| {
+                    let error = anyhow::Error::from(error);
+                    log_read_failure("setting", &error);
+                    error
+                })?;
+                let summary = api.previews_summary().await.map_err(|error| {
+                    let error = anyhow::Error::from(error);
+                    log_read_failure("summary", &error);
+                    error
+                })?;
+                // The averages come from the media read when it answers; the pane draws without them when it fails.
+                let states = self.shared_media_read(session, &api, false).await.ok();
                 Ok((setting, summary, states))
             })
             .map_err(from_call)?;
@@ -183,7 +300,7 @@ impl<C: CredentialStores> Engine<C> {
             session,
             setting,
             summary,
-            averages: averages(&states),
+            averages: states.map_or_else(Vec::new, |states| averages(&states)),
         })
     }
 
@@ -279,9 +396,9 @@ impl<C: CredentialStores> Engine<C> {
         let read_server = self.runtime.block_on(async {
             let setting = api.photo_previews_setting().await?;
             if !setting.enabled || setting.format != PreviewFormat::Jpeg {
-                return Ok::<_, anyhow::Error>((setting, Vec::new()));
+                return Ok::<_, anyhow::Error>((setting, std::sync::Arc::new(Vec::new())));
             }
-            Ok((setting, api.preview_states().await?))
+            Ok((setting, self.shared_media_read(session, &api, true).await?))
         });
         let (setting, states) = match read_server {
             Ok(read) => read,
@@ -302,7 +419,8 @@ impl<C: CredentialStores> Engine<C> {
             tracing::info!("photo previews: the setting is HEIC, nothing is made on this PC");
             return stopped(Stopped::HeicNotMadeHere);
         }
-        let owned: HashMap<String, PreviewState> = states.into_iter().map(|state| (state.id.clone(), state)).collect();
+        let owned: HashMap<String, PreviewState> =
+            states.iter().map(|state| (state.id.clone(), state.clone())).collect();
         let photos = match self.local_state() {
             Ok(state) if state.session() == session => match state.with(plan::local_photos) {
                 Ok(Some(photos)) => photos,
@@ -413,20 +531,23 @@ impl<C: CredentialStores> Engine<C> {
         // known (an older row, another version): the cache entry's 404 decides, as before. A 404 the caller saw just
         // now is newer than the row and wins.
         let server_has = match self.local_state() {
-            Ok(state) if state.session() == session => {
-                state.with(|db| db.server_has_thumbnail(file_id, version).ok().flatten()).ok().flatten()
-            }
+            Ok(state) if state.session() == session => state
+                .with(|db| db.server_has_thumbnail(file_id, version).ok().flatten())
+                .ok()
+                .flatten(),
             _ => None,
         };
-        let Some(entry) = entry.filter(|entry| {
-            !entry.uploaded && (server_404 || server_has.map_or(entry.server_404, |has| !has))
-        }) else {
+        let Some(entry) =
+            entry.filter(|entry| !entry.uploaded && (server_404 || server_has.map_or(entry.server_404, |has| !has)))
+        else {
             return MadeUpload::NothingToSend;
         };
         if self.is_paused() {
             return MadeUpload::Paused;
         }
-        let metered = crate::config::DesktopConfig::load_for(self.identity).ok().and_then(|c| c.metered);
+        let metered = crate::config::DesktopConfig::load_for(self.identity)
+            .ok()
+            .and_then(|c| c.metered);
         let hold = crate::power::hold_now(metered, &crate::power::SystemPower);
         if let Some(hold) = hold {
             return MadeUpload::NotNow(NotNow::Hold(hold));
@@ -553,10 +674,7 @@ impl<C: CredentialStores> Engine<C> {
         server_404: bool,
     ) -> MadeUpload {
         use crate::photo_previews::thumbs_upload::{MadeThumb, SendResult, Sent, send_all};
-        if pixels.session != session
-            || self.acct.session.is_poisoned()
-            || !self.acct.session_unchanged_since(session)
-        {
+        if pixels.session != session || self.acct.session.is_poisoned() || !self.acct.session_unchanged_since(session) {
             return MadeUpload::SessionMoved;
         }
         let rgba_len = u64::from(pixels.width) * u64::from(pixels.height) * 4;
@@ -565,7 +683,12 @@ impl<C: CredentialStores> Engine<C> {
         }
         let version = match self.local_state() {
             Ok(state) if state.session() == session => state
-                .with(|db| db.get_file_contract_state(file_id).ok().flatten().map(|c| c.current_version))
+                .with(|db| {
+                    db.get_file_contract_state(file_id)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.current_version)
+                })
                 .ok()
                 .flatten(),
             _ => return MadeUpload::SessionMoved,
@@ -632,7 +755,10 @@ impl<C: CredentialStores> Engine<C> {
         // Best effort, after the one every grid shows: the large thumbnail, then the photo preview.
         if let Ok(sealed) = seal_large(&key, file_id, pixels, pin)
             && self.session_is_still(session, &key)
-            && self.runtime.block_on(api.upload_thumbnail(file_id, "large", &sealed, None)).is_err()
+            && self
+                .runtime
+                .block_on(api.upload_thumbnail(file_id, "large", &sealed, None))
+                .is_err()
         {
             tracing::info!("generated thumbnails: the large thumbnail was not sent");
         }
@@ -642,7 +768,10 @@ impl<C: CredentialStores> Engine<C> {
         {
             drop(jpeg);
             if self.session_is_still(session, &key)
-                && self.runtime.block_on(api.upload_preview(file_id, setting.px, &sealed)).is_err()
+                && self
+                    .runtime
+                    .block_on(api.upload_preview(file_id, setting.px, &sealed))
+                    .is_err()
             {
                 tracing::info!("generated thumbnails: the photo preview was not sent");
             }
@@ -654,7 +783,10 @@ impl<C: CredentialStores> Engine<C> {
     /// name, not folders, not on their way out, whose `has_thumbnail` says none (`server_said_none`) or is not known
     /// at their current version. One already said to have one is left out. In path order, so a folder is done
     /// together.
-    pub fn files_missing_thumbnails_for(&self, session: SessionGeneration) -> Result<Vec<MissingThumb>, PreviewsRefused> {
+    pub fn files_missing_thumbnails_for(
+        &self,
+        session: SessionGeneration,
+    ) -> Result<Vec<MissingThumb>, PreviewsRefused> {
         use crate::drive_v2::model::{leaf_name, mime_for_name};
         use crate::state_db::FileStatus;
         let state = match self.local_state() {
@@ -674,8 +806,11 @@ impl<C: CredentialStores> Engine<C> {
                     if !mime_for_name(&name).is_some_and(|mime| mime.starts_with("image/")) {
                         continue;
                     }
-                    let Some(version) =
-                        db.get_file_contract_state(&row.file_id).ok().flatten().map(|c| c.current_version)
+                    let Some(version) = db
+                        .get_file_contract_state(&row.file_id)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.current_version)
                     else {
                         continue;
                     };
@@ -719,7 +854,9 @@ impl<C: CredentialStores> Engine<C> {
         if self.is_paused() {
             return Err(MadeUpload::Paused);
         }
-        let metered = crate::config::DesktopConfig::load_for(self.identity).ok().and_then(|c| c.metered);
+        let metered = crate::config::DesktopConfig::load_for(self.identity)
+            .ok()
+            .and_then(|c| c.metered);
         if let Some(hold) = crate::power::hold_now(metered, &crate::power::SystemPower) {
             return Err(MadeUpload::NotNow(NotNow::Hold(hold)));
         }
@@ -929,6 +1066,96 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
+    /// dm-160: a JPEG preview of `file_id` at `px` made from already decoded pixels (`upright`, the original at
+    /// `version`): encoded, sealed with [`seal::seal_preview`], sent as the preview runner sends (a 429 is waited out
+    /// by its rule), then kept in the preview store as the Preview slot. Refused (`Failed`, nothing sent) for an id
+    /// that is not the owner's, and for a file whose row is no longer at `version` (checked before the encode and
+    /// again right before every send). A HEIC setting is no business of this call: the JPEG at `px` is what it makes.
+    /// WORKER call: the network.
+    pub fn remake_preview_for(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        version: i64,
+        upright: &encode::Upright,
+        px: u32,
+    ) -> Result<crate::preview_store::StoredPicture, PreviewsRefused> {
+        use crate::preview_store::{PictureFormat, PictureSlot, StoredPicture};
+        use beebeeb_core::item_id::{ItemClass, item_class};
+        if !matches!(item_class(file_id), Ok(ItemClass::Owner)) || px == 0 {
+            return Err(PreviewsRefused::Failed);
+        }
+        self.previews_handed_over(session)?;
+        let at_version = || match self.local_state() {
+            Ok(state) if state.session() == session => state
+                .with(|db| {
+                    db.get_file_contract_state(file_id)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.current_version)
+                })
+                .ok()
+                .flatten()
+                .is_some_and(|current| current == version),
+            _ => false,
+        };
+        if !at_version() {
+            return Err(PreviewsRefused::Failed);
+        }
+        let Ok(Some((token, key))) = self.person_session(|current, generation| {
+            (generation == session).then(|| (current.token.clone(), Zeroizing::new(current.master_key)))
+        }) else {
+            return Err(PreviewsRefused::NotSignedIn);
+        };
+        let api = ApiClient::new(self.config.api_base.clone(), token, [0; 32]);
+        let (jpeg, _) = encode::preview_jpeg(upright, px).map_err(|_| PreviewsRefused::Failed)?;
+        let sealed = seal::seal_preview(&key, file_id, &jpeg).map_err(|_| PreviewsRefused::Failed)?;
+        let (mut retries, mut waited) = (0, 0);
+        let never = AtomicBool::new(false);
+        loop {
+            if !self.session_is_still(session, &key) {
+                return Err(PreviewsRefused::NotSignedIn);
+            }
+            if !at_version() {
+                return Err(PreviewsRefused::Failed);
+            }
+            match self.runtime.block_on(api.upload_preview(file_id, px, &sealed)) {
+                Ok(()) => break,
+                Err(PreviewPutError::RateLimited { retry_after }) => {
+                    let Some(wait) = preview_retry_wait(retries, waited, retry_after) else {
+                        return Err(PreviewsRefused::Failed);
+                    };
+                    if !self.wait_while_running(session, &never, std::time::Duration::from_secs(wait)) {
+                        return Err(PreviewsRefused::NotSignedIn);
+                    }
+                    retries += 1;
+                    waited += wait;
+                }
+                Err(PreviewPutError::Offline) => return Err(PreviewsRefused::Offline),
+                Err(PreviewPutError::Status(401)) => return Err(PreviewsRefused::SessionEnded),
+                Err(_) => return Err(PreviewsRefused::Failed),
+            }
+        }
+        let picture = |bytes: Zeroizing<Vec<u8>>| StoredPicture {
+            version,
+            slot: PictureSlot::Preview,
+            format: PictureFormat::Jpeg,
+            px,
+            server_bytes: Some(sealed.len() as u64),
+            bytes,
+        };
+        // The upload landed: the server's facts for this file changed, so the kept 60 s media answer is dropped
+        // (the next look must not see the old size and format).
+        self.drop_media_read(session);
+        // A store refusal (disk) after a successful upload is no failure of the remake: the next look fetches it.
+        if let Err(crate::preview_store::StoreRefused::NotSignedIn) =
+            self.keep_picture_for(session, file_id, picture(jpeg.clone()))
+        {
+            return Err(PreviewsRefused::NotSignedIn);
+        }
+        Ok(picture(jpeg))
+    }
+
     /// The sample a window compares, for `session`: `picked` (a file the person chose on this PC), else the newest of
     /// the account's own photos here that decodes. Read and measured on this PC only; nothing is uploaded.
     pub fn measure_sample_for(
@@ -960,9 +1187,12 @@ impl<C: CredentialStores> Engine<C> {
     /// The newest of the account's own photos on this PC that decodes, as its size and its upright picture.
     fn newest_sample(&self, session: SessionGeneration) -> Result<Option<(u64, encode::Upright)>, PreviewsRefused> {
         let states = self
-            .account_call_for(session, |api| async move { Ok(api.preview_states().await?) })
+            .account_call_for(session, |api| async move {
+                self.shared_media_read(session, &api, false).await
+            })
             .map_err(from_call)?;
-        let owned: HashMap<String, PreviewState> = states.into_iter().map(|state| (state.id.clone(), state)).collect();
+        let owned: HashMap<String, PreviewState> =
+            states.iter().map(|state| (state.id.clone(), state.clone())).collect();
         let state = self.local_state().map_err(|_| PreviewsRefused::Failed)?;
         if state.session() != session {
             return Err(PreviewsRefused::NotSignedIn);

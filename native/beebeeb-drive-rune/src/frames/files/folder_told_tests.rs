@@ -20,7 +20,7 @@ type R = Result<(), ActionError>;
 #[derive(Default, Clone)]
 struct Told(Arc<Mutex<Vec<Option<String>>>>);
 
-struct Counting(Told);
+struct Counting(Told, Arc<Mutex<Vec<Duration>>>);
 
 #[rustfmt::skip]
 impl FilesSource for Counting {
@@ -47,14 +47,15 @@ impl FilesSource for Counting {
     fn free_up_space(&mut self, _: &[DriveItem]) -> R { Ok(()) }
     fn open_in_file_explorer(&mut self, _: Option<&str>) -> R { Ok(()) }
     fn changes(&mut self) -> Vec<Change> { Vec::new() }
-    fn wake_after(&mut self, _: Duration) {}
+    fn wake_after(&mut self, after: Duration) { self.1.lock().unwrap().push(after); }
+    fn backups_root(&self) -> Option<String> { Some("backups".into()) }
     fn folder_shown(&mut self, folder: Option<&str>) { (self.0).0.lock().unwrap().push(folder.map(str::to_string)); }
 }
 
 fn window() -> (Runtime<State>, Told) {
     let told = Told::default();
     let mut state = crate::init();
-    state.actions.source = Box::new(Counting(told.clone()));
+    state.actions.source = Box::new(Counting(told.clone(), Arc::default()));
     (runtime_of(state), told)
 }
 
@@ -97,4 +98,16 @@ fn folder_shown_is_told_once_per_folder_and_again_after_a_session_change() {
     frame(&mut rt);
     frame(&mut rt);
     assert_eq!(told(&log), [Some(folder)]);
+}
+
+#[test]
+fn a_frame_is_asked_for_when_the_places_wait_is_over() {
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    let mut state = crate::init();
+    state.actions.source = Box::new(Counting(Told::default(), wakes.clone()));
+    let mut rt = runtime_of(state);
+    frame(&mut rt);
+    assert_eq!(*wakes.lock().unwrap(), [crate::frames::files::protected::PLACES_WAIT], "one wake at the end of the wait");
+    frame(&mut rt);
+    assert_eq!(wakes.lock().unwrap().len(), 1, "told once, woken once");
 }

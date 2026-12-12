@@ -14,6 +14,10 @@ use rune::{col, el, row, Cx, El, Tx};
 /// arrives the rows are only those listed so far, and the words say so: "Listed so far: …" (RC2-10, the large
 /// account read "483 online only" for a folder of thousands).
 pub fn pc_summary(s: &State) -> String {
+    if super::browse_states::opening_unanswered(s) {
+        // The read is out: nothing is known about emptiness yet (dm-163).
+        return String::new();
+    }
     if s.listing.items.is_empty() {
         // The whole account is empty (DW-0114), or this folder is (DW-1106).
         return if s.listing.folder.id.is_none() {

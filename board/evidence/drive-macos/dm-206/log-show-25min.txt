@@ -1,0 +1,6 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-06 21:56:34.597 Df launchd[1:ea3b454] [pid/94311/io.beebeeb.app.test.office-render [94313]:] Successfully spawned beebeeb-office-render[94313] because ipc (mach)
+2026-12-06 21:56:34.607 Df secinitd[38842:ea39be9] beebeeb-office-render[94313]: root path for bundle "<private>" of main executable "<private>"
+2026-12-06 21:56:34.614 Df secinitd[38842:ea39be9] beebeeb-office-render[94313]: AppSandbox request successful
+2026-12-06 21:56:34.625 E  kernel[0:ea3e0cd] (Sandbox) Sandbox: beebeeb-office-render(94313) deny(1) forbidden-sandbox-reinit
+2026-12-06 21:59:54.017 Df runningboardd[669:ea49c0f] [com.apple.runningboard:process] Resolved XPC Service io.beebeeb.app.test.office-render (beebeeb-office-render) with host pid 94311, variant 1, scope 1, uuid (null), pid 94313, and auid 501

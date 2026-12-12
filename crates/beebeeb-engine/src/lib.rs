@@ -110,6 +110,7 @@ pub mod sync_view;
 pub mod test_api;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_sandbox;
+pub mod preview_store;
 pub mod thumb_cache;
 pub mod transfer_progress;
 pub mod unknown_check;

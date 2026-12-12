@@ -1204,3 +1204,158 @@ fn dm72_on_a_mac_a_kept_file_opens_from_finders_copy() {
         assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::NotHere)));
     });
 }
+
+/// dm-125: a person's open is not queued behind background transfers. Every worker of the engine's runtime is held
+/// busy (what a bulk upload does to it: blocking SQLite, hashing and sealing inside tasks), and the open's first
+/// bytes still arrive within 2 s, because the open's download runs on a runtime and a client of its own.
+#[test]
+fn an_open_fetches_its_first_bytes_within_two_seconds_while_uploads_hold_the_engines_runtime() {
+    let fake = fake("open-first");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, _db) = local_state(&engine, &fake.first);
+
+    // N uploads in flight: more blocked tasks than the runtime has workers, each held for 8 s.
+    let in_flight = 4 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    let started = std::time::Instant::now();
+    for _ in 0..in_flight {
+        engine.runtime.spawn(async {
+            std::thread::sleep(Duration::from_secs(8));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let first_bytes = Arc::new(Mutex::new(None));
+    let first_in = first_bytes.clone();
+    let opened = engine
+        .open_file_in_memory(
+            NOTE,
+            NO_LIMIT,
+            &move |done, _| {
+                if done > 0 {
+                    first_in.lock().unwrap().get_or_insert(started.elapsed());
+                }
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("the file opens");
+    let first = first_bytes.lock().unwrap().expect("bytes arrived");
+    eprintln!("time to first byte with {in_flight} uploads in flight: {first:?}");
+    assert_eq!(&*opened.bytes, &note_text()[..]);
+    assert!(
+        first < Duration::from_secs(2) + Duration::from_millis(200),
+        "first bytes after {first:?}"
+    );
+}
+
+/// Dm-211: the local read of a 6 KB file, cold then warm (prints where the time goes; the bound is loose).
+#[test]
+fn a_small_local_copy_is_read_fast() {
+    let fake = fake("small-local");
+    let engine = engine_at("http://127.0.0.1:9");
+    signed_in(&engine, &fake.first);
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, Some(&vec![b'x'; 6 * 1024]));
+    db.record_local_baseline(NOTE, 1, "invented-agreed-hash").unwrap();
+    for round in 0..3 {
+        let at = std::time::Instant::now();
+        let copy = opened(local(&engine, NOTE, NO_LIMIT));
+        eprintln!("DM211 round {round}: {:?} for {} bytes", at.elapsed(), copy.bytes.len());
+        assert!(at.elapsed() < std::time::Duration::from_millis(250), "{:?}", at.elapsed());
+    }
+    // As on a Mac: Finder's copy (a test port: no File Provider call, so only the engine's part is timed).
+    use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    let finder = tempfile::tempdir().unwrap();
+    let finders_copy = finder.path().join("Invented note.txt");
+    std::fs::write(&finders_copy, vec![b'x'; 6 * 1024]).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(NOTE, &finders_copy);
+    with_finder_copies(port, || {
+        db.set_status(NOTE, FileStatus::Local).unwrap();
+        for round in 0..3 {
+            let at = std::time::Instant::now();
+            let copy = opened(local(&engine, NOTE, NO_LIMIT));
+            eprintln!("DM211 finder round {round}: {:?} for {} bytes", at.elapsed(), copy.bytes.len());
+        }
+    });
+}
+
+/// Dm-231: a copy with no record of the version it was materialised from (it predates the record) is proved once,
+/// by the download an open makes anyway: equal bytes at the version the row holds are recorded as agreed, so the
+/// next open reads it here. Other bytes, or a version the row has moved past, prove nothing.
+#[test]
+fn a_copy_with_no_record_is_proved_once_by_the_download_and_then_read_here() {
+    let fake = fake("proved-once");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, Some(&note_text()));
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "no proof yet");
+    // A proof for a version the row is not at records nothing.
+    engine.prove_local_copy(NOTE, 3, NO_LIMIT, &AtomicBool::new(false), &note_text());
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "other version");
+    // Other bytes than the copy's: nothing.
+    let mut other = note_text();
+    other[0] ^= 1;
+    engine.prove_local_copy(NOTE, 4, NO_LIMIT, &AtomicBool::new(false), &other);
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "other bytes");
+    // The download an open makes proves it.
+    engine
+        .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+        .expect("the download");
+    assert_eq!(opened(local(&engine, NOTE, NO_LIMIT)).copy, OnThisPc::InSync, "proved");
+    let contract = db.get_file_contract_state(NOTE).unwrap().unwrap();
+    assert_eq!((contract.local_base_version, contract.local_hash.is_some()), (4, true));
+}
+
+/// Dm-231: a copy whose bytes differ from the server's is never recorded as the version, whatever the download says.
+#[test]
+fn a_copy_that_differs_from_the_download_stays_behind_after_it() {
+    let fake = fake("proved-differs");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let mut edited = note_text();
+    edited[0] ^= 1;
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, Some(&edited));
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    engine
+        .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+        .expect("the download");
+    assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)));
+}
+
+/// Dm-234: the Mac's path, as the rune's office open walks it (`LiveViewerEngine`: `open_local_copy_in_memory`, then
+/// on "behind" `open_file_in_memory`, then the next open's `open_local_copy_in_memory`): the copy is Finder's
+/// materialised item (no copy in the engine's own folder), with no record of the version it came from. Open 1 reads
+/// the server and stores the proof; open 2 reads here.
+#[test]
+fn a_materialised_finder_copy_is_proved_by_the_first_open_and_read_here_by_the_second() {
+    use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    let fake = fake("proved-finder");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    // No copy in the engine's own folder: Finder holds the only one.
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, None);
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    let finder = tempfile::tempdir().unwrap();
+    let finders_copy = finder.path().join("Invented note.txt");
+    std::fs::write(&finders_copy, note_text()).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(NOTE, &finders_copy);
+    with_finder_copies(port, || {
+        // Open 1: nothing proves the copy, so the read goes to the server, whose download proves it.
+        assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)), "open 1 is behind");
+        let served = engine
+            .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+            .expect("open 1's download");
+        assert_eq!(&*served.bytes, &note_text()[..]);
+        // Open 2: here, in sync, the same bytes, no network needed.
+        let second = opened(local(&engine, NOTE, NO_LIMIT));
+        assert_eq!(second.copy, OnThisPc::InSync);
+        assert_eq!(&*second.bytes, &note_text()[..]);
+    });
+    let contract = db.get_file_contract_state(NOTE).unwrap().unwrap();
+    assert_eq!((contract.local_base_version, contract.local_hash.is_some()), (4, true));
+}

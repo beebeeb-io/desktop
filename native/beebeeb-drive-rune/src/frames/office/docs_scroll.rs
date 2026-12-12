@@ -93,7 +93,12 @@ impl DocBody {
     pub fn page_rect(&self, r: &PageRect) -> [f32; 4] {
         let n = r.page.saturating_add(1).clamp(1, self.view.pages.max(1));
         let k = self.page_scale(n);
-        [r.rect.x * k, self.page_top(n) + r.rect.y * k, r.rect.w * k, r.rect.h * k]
+        [
+            r.rect.x * k,
+            self.page_top(n) + r.rect.y * k,
+            r.rect.w * k,
+            r.rect.h * k,
+        ]
     }
 
     /// The offset the asks band reads: where the stage was last seen scrolled to, or, when that is not where the page in
@@ -169,6 +174,15 @@ pub fn viewport(pages: El, stage_y: Option<f32>, heights: Rc<[f32]>, t: &Theme) 
     }
     col()
         .key(STAGE)
+        // The fit-page zoom follows the stage's size (the window, the outline pane) until the user picks a zoom; a
+        // change runs the view again, so the tiles are asked at the new scale.
+        .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            if !viewers::doc_mut(s).is_some_and(|d| d.refit(r[2], r[3])) {
+                tx.live_only();
+            } else if let Some(d) = viewers::doc_mut(s) {
+                show_page(d, tx);
+            }
+        })
         .role("group")
         .label("Document")
         .grow(1.0)

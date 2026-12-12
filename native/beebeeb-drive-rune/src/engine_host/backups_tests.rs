@@ -157,6 +157,7 @@ fn row(key: &'static str, name: &'static str, on: bool, state: FolderState) -> B
         state,
         items: Some(214),
         last_pass_at_ms: Some(1_700_000_000_000),
+        scan: None,
         stop_words: (state == FolderState::Stopped).then(|| "Invented-Laptop's Videos folder was removed.".to_string()),
     }
 }

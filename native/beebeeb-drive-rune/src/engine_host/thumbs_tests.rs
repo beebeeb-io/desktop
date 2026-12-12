@@ -430,3 +430,145 @@ mod local_decode {
         assert!(!looks_like_heif(b"ftyp"));
     }
 }
+
+// ---- dm-156: the fill of the preview store ----------------------------------------------------------------------
+
+mod fill {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use beebeeb_engine::account::SessionGeneration;
+    use beebeeb_engine::app::photo_previews_api::PreviewsRefused;
+    use beebeeb_engine::app::photos_api::ThumbRefused;
+    use beebeeb_engine::photo_previews::PreviewState;
+
+    use super::super::prefetch::{End, FillPhoto, FillSource, fill};
+    use super::*;
+
+    /// An engine that is not one: counts what the fill asks, keeps each picture's size, and can be locked.
+    struct Fake {
+        session: SessionGeneration,
+        mediums: AtomicUsize,
+        previews: AtomicUsize,
+        stored: AtomicUsize,
+        cap: usize,
+        medium_size: usize,
+        preview_size: usize,
+        /// The session ends after this many medium thumbnails.
+        lock_after: usize,
+        locked: AtomicBool,
+        paused: AtomicBool,
+    }
+
+    fn fake(cap: usize, lock_after: usize) -> Fake {
+        Fake {
+            session: SessionGeneration::for_test(1),
+            mediums: AtomicUsize::new(0),
+            previews: AtomicUsize::new(0),
+            stored: AtomicUsize::new(0),
+            cap,
+            medium_size: 10,
+            preview_size: 100,
+            lock_after,
+            locked: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    impl FillSource for Fake {
+        fn session_is(&self, _: SessionGeneration) -> bool {
+            !self.locked.load(Ordering::SeqCst)
+        }
+        fn held(&self) -> bool {
+            self.paused.load(Ordering::SeqCst)
+        }
+        fn medium(&self, _: SessionGeneration, _: &str) -> Result<(), ThumbRefused> {
+            if self.mediums.fetch_add(1, Ordering::SeqCst) + 1 >= self.lock_after {
+                self.locked.store(true, Ordering::SeqCst);
+            }
+            self.stored.fetch_add(self.medium_size, Ordering::SeqCst);
+            Ok(())
+        }
+        fn preview_states(&self, _: SessionGeneration) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
+            Ok((0..1000)
+                .map(|n| {
+                    let id = format!("p{n}");
+                    (
+                        id.clone(),
+                        PreviewState {
+                            id,
+                            has_preview: true,
+                            format: None,
+                            px: Some(1600),
+                            bytes: Some(self.preview_size as u64),
+                            updated_at: Some(1),
+                            size: Some(1),
+                        },
+                    )
+                })
+                .collect())
+        }
+        fn preview(&self, _: SessionGeneration, _: &str, _: &PreviewState) -> Result<(), ThumbRefused> {
+            self.previews.fetch_add(1, Ordering::SeqCst);
+            self.stored.fetch_add(self.preview_size, Ordering::SeqCst);
+            Ok(())
+        }
+        fn usage(&self, _: SessionGeneration) -> Option<(u64, u64)> {
+            Some((self.stored.load(Ordering::SeqCst) as u64, self.cap as u64))
+        }
+    }
+
+    fn photos(n: usize) -> Vec<FillPhoto> {
+        (0..n)
+            .map(|n| FillPhoto {
+                id: format!("p{n}"),
+                video: false,
+            })
+            .collect()
+    }
+
+    const POLL: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn the_fill_keeps_every_thumbnail_and_then_the_newest_500_previews() {
+        let source = fake(usize::MAX, usize::MAX);
+        let done = fill(&source, source.session, &photos(800), POLL);
+        assert_eq!((done.thumbnails, done.previews, done.end), (800, 500, End::Done));
+    }
+
+    #[test]
+    fn the_fill_stops_at_the_cap_and_never_goes_past_it() {
+        // Room for the 20 thumbnails and two previews: the third preview would not fit.
+        let source = fake(20 * 10 + 2 * 100, usize::MAX);
+        let done = fill(&source, source.session, &photos(20), POLL);
+        assert_eq!((done.thumbnails, done.previews, done.end), (20, 2, End::Cap));
+        assert!(source.stored.load(Ordering::SeqCst) <= source.cap);
+        // A cap that thumbnails alone reach ends it in the thumbnail phase, within one check's steps.
+        let tight = fake(50, usize::MAX);
+        let done = fill(&tight, tight.session, &photos(100), POLL);
+        assert_eq!((done.previews, done.end), (0, End::Cap));
+        assert!(done.thumbnails <= 5 + 16);
+    }
+
+    #[test]
+    fn the_fill_stops_when_the_session_ends() {
+        let source = fake(usize::MAX, 7);
+        let done = fill(&source, source.session, &photos(100), POLL);
+        assert_eq!((done.thumbnails, done.previews, done.end), (7, 0, End::SessionEnded));
+    }
+
+    #[test]
+    fn the_fill_waits_while_paused_and_goes_on_after() {
+        let source = std::sync::Arc::new(fake(usize::MAX, usize::MAX));
+        source.paused.store(true, Ordering::SeqCst);
+        let worker = {
+            let source = source.clone();
+            std::thread::spawn(move || fill(&*source, source.session, &photos(3), POLL))
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(source.mediums.load(Ordering::SeqCst), 0, "nothing is fetched while paused");
+        source.paused.store(false, Ordering::SeqCst);
+        let done = worker.join().unwrap();
+        assert_eq!((done.thumbnails, done.end), (3, End::Done));
+    }
+}

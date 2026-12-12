@@ -7,11 +7,23 @@
 # What goes in (all three binaries: the app, beebeeb-office-render, beebeeb-media-helper): `cargo about` lists every
 # crate of each Cargo.lock graph with its licence text; render.py merges the three lists (one text once, with every
 # crate under it) and adds our own AGPL-3.0 text and source locations, the fonts, the bundled data (THIRD-PARTY-NOTICES.md),
-# the Ubuntu Font Licence and the MPL-2.0 notice. Needs network (crate sources) and python3. Release: VERSION=0.9.0.
+# the Ubuntu Font Licence and the MPL-2.0 notice. Needs network (crate sources) and python3. VERSION defaults to BEEBEEB_RELEASE_VERSION, else the nearest desktop-v* tag (override: VERSION=x.y.z).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-VERSION="${VERSION:-0.9.0}"
+# Version: VERSION if set and non-empty, else BEEBEEB_RELEASE_VERSION, else the nearest desktop-v* tag. Never a fixed number.
+if [ -z "${VERSION:-}" ]; then
+  VERSION="${BEEBEEB_RELEASE_VERSION:-}"
+fi
+if [ -z "$VERSION" ]; then
+  VERSION="$(git -C "$ROOT" describe --tags --abbrev=0 --match 'desktop-v*' 2>/dev/null || true)"
+  VERSION="${VERSION#desktop-v}"
+fi
+VERSION="${VERSION#v}"
+if [ -z "$VERSION" ]; then
+  echo "[licences] no version: set VERSION (or BEEBEEB_RELEASE_VERSION), or build from a checkout with a desktop-v* tag" >&2
+  exit 2
+fi
 MODE=write; [ "${1:-}" = "--check" ] && MODE=check
 OUT="$HERE/THIRD-PARTY-LICENSES.md"
 

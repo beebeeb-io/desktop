@@ -56,8 +56,8 @@ pub trait EditingDoc: OpenDoc {
     fn insert_image(&mut self, bytes: Vec<u8>, png: bool) -> Result<Edited, ErrorCode>;
     /// A click or drag at a point on a page (slide), in points.
     fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> Result<Edited, ErrorCode>;
-    /// Serialises the document: its bytes, and the revision they are of.
-    fn save(&mut self) -> Result<(Vec<u8>, u64), ErrorCode>;
+    /// Serialises the document: its bytes, the revision they are of and the content state.
+    fn save(&mut self) -> Result<(Vec<u8>, u64, u64), ErrorCode>;
     /// The selection as text and, where there is one, html.
     fn copy(&self) -> Clip;
     /// The slide layouts' names (empty for anything else).
@@ -126,8 +126,8 @@ impl Engine for Office {
                 eng::Document::open(eng::DocKind::Doc, bytes, &limits).map_err(open_code)?,
             )),
             DocKind::Pptx => Box::new(Slides::new(eng::Deck::open(bytes, &limits).map_err(open_code)?)),
-            DocKind::Xlsx => sheets(eng::Workbook::open(eng::SheetKind::Xlsx, bytes, &limits).map_err(open_code)?),
-            DocKind::Xls => sheets(eng::Workbook::open(eng::SheetKind::Xls, bytes, &limits).map_err(open_code)?),
+            DocKind::Xlsx => sheets(open_book(eng::SheetKind::Xlsx, bytes, &limits)?),
+            DocKind::Xls => sheets(open_book(eng::SheetKind::Xls, bytes, &limits)?),
             DocKind::Pdf => Box::new(pdf::open(bytes)?),
             DocKind::Picture(picture) => Box::new(crate::picture::open(picture, bytes)?),
         };
@@ -136,14 +136,25 @@ impl Engine for Office {
 
     fn open_edit(&self, kind: EditKind, bytes: &[u8]) -> Result<Box<dyn EditingDoc>, ErrorCode> {
         let doc = eng::edit::EditDoc::open(edit_map::kind(kind), bytes, &eng::Limits::default()).map_err(open_code)?;
-        Ok(Box::new(Editing::new(doc, Some(bytes))?))
+        Ok(Box::new(Editing::new(doc)?))
     }
 
     fn new_doc(&self, kind: EditKind, template: Template) -> Result<Box<dyn EditingDoc>, ErrorCode> {
         let doc = eng::edit::EditDoc::new_from(edit_map::kind(kind), edit_map::template(template))
             .map_err(edit_map::edit_code)?;
-        Ok(Box::new(Editing::new(doc, None)?))
+        Ok(Box::new(Editing::new(doc)?))
     }
+}
+
+thread_local! {
+    /// How many times this thread parsed a workbook with the viewer's reader (a test reads it).
+    static BOOK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The viewer's reader over a workbook's bytes: the one place a workbook is parsed for viewing.
+fn open_book(kind: eng::SheetKind, bytes: &[u8], limits: &eng::Limits) -> Result<eng::Workbook, ErrorCode> {
+    BOOK_PARSES.with(|n| n.set(n.get() + 1));
+    eng::Workbook::open(kind, bytes, limits).map_err(open_code)
 }
 
 fn page_sizes(sizes_pt: &[(f32, f32)]) -> Vec<PageSize> {
@@ -391,12 +402,13 @@ struct Editing {
     doc: eng::edit::EditDoc,
     /// What the file is, as the first answer says it: kept current when an edit changes the pages.
     opening: Opening,
+    /// The content-state id the last edit answer carried (0: as opened): what a save is of.
+    content: u64,
 }
 
 impl Editing {
-    /// `original`: the bytes a file was opened from. A workbook's sheet list comes from the viewer's reader over them
-    /// (the edit API has no sheet list), or, for a new workbook, over its own serialised bytes.
-    fn new(doc: eng::edit::EditDoc, original: Option<&[u8]>) -> Result<Editing, ErrorCode> {
+    /// A workbook's sheet list comes from the edit document itself: the file is parsed once, by the editor.
+    fn new(doc: eng::edit::EditDoc) -> Result<Editing, ErrorCode> {
         let opening = match doc.kind() {
             eng::edit::EditKind::Docx | eng::edit::EditKind::Pptx => {
                 let info = doc.info().map_err(edit_map::edit_code)?;
@@ -406,19 +418,9 @@ impl Editing {
                 })
             }
             eng::edit::EditKind::Xlsx => {
-                let saved;
-                let bytes = match original {
-                    Some(bytes) => bytes,
-                    None => {
-                        saved = doc.save().map_err(edit_map::save_code)?;
-                        &saved
-                    }
-                };
-                let book =
-                    eng::Workbook::open(eng::SheetKind::Xlsx, bytes, &eng::Limits::default()).map_err(open_code)?;
+                let info = doc.sheets().map_err(edit_map::edit_code)?;
                 Opening::Sheets(
-                    book.info()
-                        .sheets
+                    info.sheets
                         .into_iter()
                         .map(|s| SheetInfo {
                             name: s.name,
@@ -429,12 +431,17 @@ impl Editing {
                 )
             }
         };
-        Ok(Editing { doc, opening })
+        Ok(Editing {
+            doc,
+            opening,
+            content: 0,
+        })
     }
 
     /// An edit's change as the protocol's `Edited`, with the page list kept current.
     fn edited(&mut self, change: eng::edit::Change) -> Edited {
         let edited = edit_map::change(change);
+        self.content = edited.content;
         if let (Some(pages), Opening::Pages(held)) = (&edited.pages, &mut self.opening) {
             *held = pages.clone();
         }
@@ -523,10 +530,10 @@ impl EditingDoc for Editing {
         Ok(self.edited(change))
     }
 
-    fn save(&mut self) -> Result<(Vec<u8>, u64), ErrorCode> {
+    fn save(&mut self) -> Result<(Vec<u8>, u64, u64), ErrorCode> {
         let revision = self.doc.revision();
         let bytes = self.doc.save().map_err(edit_map::save_code)?;
-        Ok((bytes, revision))
+        Ok((bytes, revision, self.content))
     }
 
     fn copy(&self) -> Clip {
@@ -602,6 +609,22 @@ fn anchor_of(a: eng::Anchor) -> Anchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An xlsx edit open parses the workbook once (the editor), and its sheet list is the viewer reader's own.
+    #[test]
+    fn xlsx_edit_open_parses_once() {
+        let bytes: &[u8] = include_bytes!("../tests/fixtures/sheets-3.xlsx");
+        let before = BOOK_PARSES.with(|n| n.get());
+        let doc = Office.open_edit(EditKind::Xlsx, bytes).unwrap();
+        assert_eq!(
+            BOOK_PARSES.with(|n| n.get()),
+            before,
+            "the viewer's reader must not parse it again"
+        );
+        let viewed = Office.open(DocKind::Xlsx, bytes).unwrap();
+        assert_eq!(BOOK_PARSES.with(|n| n.get()), before + 1);
+        assert_eq!(doc.opened(), viewed.opened(), "same sheet list from the edit document");
+    }
 
     #[test]
     fn render_errors_map_to_the_fixed_codes() {

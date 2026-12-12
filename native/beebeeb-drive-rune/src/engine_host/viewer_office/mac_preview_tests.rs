@@ -46,6 +46,9 @@ struct World {
     looks: AtomicU64,
     /// The account may change the files (dm-80's editor route). Off: no edit facts, as before.
     writable: AtomicBool,
+    /// The engine keeps a copy of the files offline (dm-213): facts say so and `local` reads it.
+    kept: AtomicBool,
+    local_reads: AtomicUsize,
 }
 
 impl World {
@@ -57,6 +60,8 @@ impl World {
             moving: AtomicBool::new(true),
             looks: AtomicU64::new(0),
             writable: AtomicBool::new(false),
+            kept: AtomicBool::new(false),
+            local_reads: AtomicUsize::new(0),
         })
     }
 
@@ -88,7 +93,10 @@ impl ViewerEngine for World {
             name: (*name).to_string(),
             folders: vec!["Invented".to_string()],
             size: bytes.len() as u64,
-            on_this_pc: None,
+            on_this_pc: self
+                .kept
+                .load(Ordering::SeqCst)
+                .then_some(beebeeb_engine::app::viewer_api::OnThisPc::InSync),
             unsettled_here: false,
         })
     }
@@ -115,8 +123,20 @@ impl ViewerEngine for World {
         })
     }
 
-    fn local(&self, _file_id: &str, _max_bytes: u64, _cancel: &AtomicBool) -> Result<LocalCopy, OpenFileError> {
-        Ok(LocalCopy::NotHere)
+    fn local(&self, file_id: &str, _max_bytes: u64, _cancel: &AtomicBool) -> Result<LocalCopy, OpenFileError> {
+        if !self.kept.load(Ordering::SeqCst) {
+            return Ok(LocalCopy::NotHere);
+        }
+        self.local_reads.fetch_add(1, Ordering::SeqCst);
+        let (_, _, bytes) = FILES
+            .iter()
+            .find(|(id, _, _)| *id == file_id)
+            .ok_or(OpenFileError::NotFound)?;
+        Ok(LocalCopy::Opened(beebeeb_engine::app::viewer_api::OpenedLocalCopy {
+            session: self.session_turn(),
+            bytes: Zeroizing::new(bytes.to_vec()),
+            copy: beebeeb_engine::app::viewer_api::OnThisPc::InSync,
+        }))
     }
 
     fn is_syncing(&self) -> bool {
@@ -550,6 +570,26 @@ fn a_file_finder_has_is_handed_over_by_finders_place_with_no_decrypt_and_no_copy
     assert_eq!(rig.seen().closed, vec![place.clone()]);
     assert!(rig.let_go(), "the thread left Finder's place");
     assert_eq!(std::fs::read(&place).unwrap(), FINDERS);
+}
+
+#[test]
+fn an_open_with_an_engine_copy_does_not_call_the_finder_copy_path() {
+    let mut rig = rig();
+    let place = rig.in_finder("d1", false);
+    rig.world.kept.store(true, Ordering::SeqCst);
+    rig.source.open("d1").expect("opens");
+    let body = rig.settle("d1");
+    stage_of(&body, NativeKind::QuickLook);
+    {
+        let seen = rig.seen();
+        assert_eq!(seen.embedded.len(), 1);
+        assert_ne!(seen.embedded[0].1, place, "the viewer was not handed Finder's place");
+        assert_eq!(seen.embedded[0].2, FILES[3].2, "it was handed the engine's own copy");
+    }
+    assert_eq!(rig.world.local_reads.load(Ordering::SeqCst), 1);
+    assert!(rig.world.fetched().is_empty());
+    assert!(rig.finder.requested().is_empty());
+    assert_eq!(rig.finder.inside(), 0, "Finder's read call was never entered");
 }
 
 #[test]

@@ -28,6 +28,7 @@ fn marks() -> office::Marks {
 
 fn edited(revision: u64) -> Message {
     Message::Edited(office::Edited {
+        content: revision,
         revision,
         caret: None,
         selection: Vec::new(),
@@ -67,6 +68,7 @@ fn mortal_slow(delay_ms: u64) -> Fake {
                 Message::SaveSize(_) => {
                     std::thread::sleep(Duration::from_millis(delay_ms));
                     Message::SaveReady(office::SaveReady {
+                    content: 0,
                     token: 7,
                     len: SNAPSHOT_LEN,
                     revision,
@@ -299,7 +301,7 @@ fn steady_typing_still_snapshots_every_so_often() {
 fn collecting(host: &mut OfficeHost) -> Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
     let kept: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
     let sink = kept.clone();
-    host.set_flush_sink(Arc::new(move |bytes| sink.lock().unwrap().push(bytes.to_vec())));
+    host.set_flush_sink(Arc::new(move |bytes, _content| sink.lock().unwrap().push(bytes.to_vec())));
     kept
 }
 
@@ -457,6 +459,7 @@ fn dies_once_at(exit_at: usize) -> Fake {
                     edited(revision)
                 }
                 Message::SaveSize(_) => Message::SaveReady(office::SaveReady {
+                    content: 0,
                     token: 7,
                     len: SNAPSHOT_LEN,
                     revision,
@@ -543,4 +546,61 @@ fn the_sign_out_question_counts_an_editor_from_its_first_edit_until_its_save_lan
         "{got:?}"
     );
     assert_eq!(unsaved_count_in(&registry), 0, "saved");
+}
+
+/// dm-239: a save whose bytes were handed over and that did not land (Conflict, no network) is unsaved again: a
+/// sign-out counts it and a lock seals it.
+#[test]
+fn a_save_that_did_not_land_is_unsaved_again_and_a_lock_seals_it() {
+    let registry = Registry::new();
+    let mut host = start(mortal(), cadence(30_000, 30_000, 60_000), &registry);
+    let kept = collecting(&mut host);
+    host.edit(EditOp::InsertText("a".to_owned())).expect("sent");
+    let id = host.save_bytes(Purpose::Save).expect("sent");
+    let mut got = Vec::new();
+    assert!(
+        wait_events(&mut host, &mut got, |got| got
+            .iter()
+            .any(|e| matches!(e, EditEvent::Saved { id: got_id, purpose: Purpose::Save, .. } if *got_id == id))),
+        "{got:?}"
+    );
+    assert_eq!(unsaved_count_in(&registry), 0, "the bytes are handed over");
+    host.save_not_landed();
+    assert_eq!(unsaved_count_in(&registry), 1, "the server said no: unsaved again");
+    flush_all_in(&registry, Duration::from_secs(2));
+    assert_eq!(kept.lock().unwrap().len(), 1, "the lock seals the edits no save holds");
+}
+
+/// dm-207: the first helper opens and is killed; the replacement dies before its handshake; the third lives. The
+/// replacement's death is no second crash: the document stays editable.
+#[test]
+fn a_replacement_that_dies_before_its_handshake_does_not_make_it_read_only() {
+    let registry = Registry::new();
+    let links = Arc::new(AtomicUsize::new(0));
+    let fake = Fake::new(move |link| {
+        let nth = links.fetch_add(1, SeqCst);
+        let mut revision = 0;
+        while let Some((id, message)) = link.next() {
+            if nth == 1 {
+                return;
+            }
+            let reply = match message {
+                Message::Open(_) | Message::OpenEdit(_) | Message::NewDoc(_) => opened(&[LETTER]),
+                Message::Edit(office::Edit { op: EditOp::InsertText(text) }) if text == "die" => return,
+                Message::Edit(_) => {
+                    revision += 1;
+                    edited(revision)
+                }
+                _ => Message::Error(office::Error { code: office::ErrorCode::Internal }),
+            };
+            link.answer(id, reply);
+        }
+    });
+    let mut host = start(fake, cadence(30_000, 30_000, 60_000), &registry);
+    let mut got = Vec::new();
+    host.edit(die()).expect("sent");
+    assert!(wait_events(&mut host, &mut got, |got| restored(got) == 1), "{got:?}");
+    assert!(!host.read_only(), "{got:?}");
+    assert!(!got.iter().any(|event| matches!(event, EditEvent::ReadOnly { .. })), "{got:?}");
+    host.edit(EditOp::InsertText("a".to_owned())).expect("still editing");
 }

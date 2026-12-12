@@ -79,32 +79,28 @@ dnx = ["filmcraft-codecs/dnx"]
 # its own pull request there, with the diff of every crate this helper links, and then a new `rev` here.
 # `rev`: the commit with the vendored tarballs and the patches on them (the Office engine's `filmcraft/PATCHES.md`).
 [patch.crates-io]
-filmcraft-aac = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-ac3 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-apv = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-av1 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-avi = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-bitstream = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-codecs = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-color = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-dng = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-dnx = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-frame = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-h264 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-hevc = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-isobmff = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-matroska = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-media = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-mpa = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-mpeg2v = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-mpegts = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-mxf = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-ogg = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-opus = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-prores = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-time = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-vp8 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
-filmcraft-vp9 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "ae093962503d1a654199ae551fb42498ed2f613f" }
+filmcraft-aac = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-ac3 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-av1 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-avi = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-bitstream = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-codecs = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-color = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-dnx = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-frame = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-h264 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-isobmff = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-matroska = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-media = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-mpa = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-mpeg2v = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-mpegts = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-ogg = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-opus = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-prores = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-time = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-vp8 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
+filmcraft-vp9 = { git = "https://github.com/beebeeb-io/desktop-office", rev = "c6ae60bef3a11931b024d110fb00ad0b0c35bc36" }
 
 [profile.release]
 panic = "abort"

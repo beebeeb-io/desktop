@@ -181,7 +181,8 @@ fn hotkey_enters_and_leaves_comment_mode() {
             assert_eq!(
                 rt.state.feedback.mode,
                 Mode::Off,
-                beebeeb_engine::os_words::for_this_os("Ctrl+{c} (shift {shift}) is not ours").as_str()
+                "{}",
+                beebeeb_engine::os_words::for_this_os(&format!("Ctrl+{c} (shift {shift}) is not ours"))
             );
         }
     }

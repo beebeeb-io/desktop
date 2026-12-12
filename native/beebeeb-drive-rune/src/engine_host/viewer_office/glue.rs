@@ -241,6 +241,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 .name("viewer-office-open".into())
                 .spawn(move || {
                     let cancel = worker_cancel;
+                    let pressed = std::time::Instant::now();
                     let answer: Read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         read(
                             &*engine,
@@ -250,7 +251,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                             &|_: u64, _: u64| {},
                             &cancel,
                         )
-                        .map(|(session, bytes, _)| (session, bytes))
+                        .map(|(session, bytes, origin)| {
+                            // Dm-176: bytes in hand, from the press: a number and a yes/no, nothing of the file.
+                            let ms = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let here = matches!(
+                                origin,
+                                crate::frames::viewers::source::Origin::ThisPc { .. }
+                                    | crate::frames::viewers::source::Origin::ThisPcSyncOff
+                            );
+                            crate::office_log::open_bytes(here, ms, bytes.len() as u64 / 1024);
+                            super::note_open_read(here, pressed, ms);
+                            (session, bytes)
+                        })
                     }))
                     .unwrap_or(Err(OpenFileError::Failed));
                     // Nobody waits any more: the bytes are dropped here (wiped), never queued.
@@ -338,7 +350,22 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 Ok(Ok((session, bytes))) if session == shown.session => {
                     shown.inbox = None;
                     let waker = self.engine.clone();
-                    let wake: Wake = Arc::new(move || waker.wake());
+                    // The editor's own wakes (an `Edited`, a tile of the open document) are asked for at once.
+                    let editing = shown.edit.is_some();
+                    let wake: Wake = Arc::new(move || {
+                        if editing {
+                            crate::shell::redraw::urgent();
+                        }
+                        waker.wake();
+                    });
+                    let wake_again = wake.clone();
+                    let recovery = (shown.edit.is_some()).then(|| {
+                        recovery::Recovery::new(Arc::new(recovery::EngineBlobs(self.engine.clone())), shown.session)
+                    });
+                    // An old draft (no content id) equal to the opened bytes is the opened document: dropped.
+                    if let Some(recovery) = &recovery {
+                        recovery.drop_if_same(&shown.file_id, &bytes);
+                    }
                     let mut view = match shown.edit {
                         Some(edit) => {
                             let scratch = engine.office_scratch(shown.session);
@@ -347,12 +374,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         None => (self.office.opener)(&shown.helper, shown.kind, bytes, wake),
                     };
                     if shown.edit.is_some() {
+                        view.set_wake(wake_again);
                         self.engine.office_install_session_end_hook();
-                        let recovery = recovery::Recovery::new(
-                            Arc::new(recovery::EngineBlobs(self.engine.clone())),
-                            shown.session,
-                        );
-                        view.set_recovery(recovery, &shown.file_id, shown.base);
+                        if let Some(recovery) = recovery {
+                            view.set_recovery(recovery, &shown.file_id, shown.base);
+                        }
                     }
                     view.set_kept(shown.kept);
                     shown.view = Some(view);

@@ -17,13 +17,22 @@ struct Fake {
 }
 
 impl Blobs for Fake {
-    fn put(&self, session: SessionGeneration, id: &str, base: i64, bytes: &Zeroizing<Vec<u8>>) -> Result<(), RecoveryRefused> {
+    fn put(
+        &self,
+        session: SessionGeneration,
+        id: &str,
+        base: i64,
+        bytes: &Zeroizing<Vec<u8>>,
+    ) -> Result<(), RecoveryRefused> {
         if session != SessionGeneration::for_test(self.turn) {
             return Err(RecoveryRefused::NotSignedIn);
         }
         // 14:32:07 UTC on a day.
         let at = 86_400 * 100 + 14 * 3600 + 32 * 60 + 7;
-        self.blobs.lock().unwrap().insert(id.to_string(), (at, base, bytes.to_vec()));
+        self.blobs
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), (at, base, bytes.to_vec()));
         Ok(())
     }
     fn list(&self, session: SessionGeneration) -> Result<Vec<RecoveryEntry>, RecoveryRefused> {
@@ -35,14 +44,28 @@ impl Blobs for Fake {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, (at, base, _))| RecoveryEntry { file_id: id.clone(), saved_at: *at, base: *base })
+            .map(|(id, (at, base, _))| RecoveryEntry {
+                file_id: id.clone(),
+                saved_at: *at,
+                base: *base,
+            })
             .collect())
     }
     fn take(&self, _session: SessionGeneration, id: &str) -> Result<Zeroizing<Vec<u8>>, RecoveryRefused> {
-        self.blobs.lock().unwrap().get(id).map(|b| Zeroizing::new(b.2.clone())).ok_or(RecoveryRefused::NotFound)
+        self.blobs
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|b| Zeroizing::new(b.2.clone()))
+            .ok_or(RecoveryRefused::NotFound)
     }
     fn discard(&self, _session: SessionGeneration, id: &str) -> Result<(), RecoveryRefused> {
-        self.blobs.lock().unwrap().remove(id).map(|_| ()).ok_or(RecoveryRefused::NotFound)
+        self.blobs
+            .lock()
+            .unwrap()
+            .remove(id)
+            .map(|_| ())
+            .ok_or(RecoveryRefused::NotFound)
     }
 }
 
@@ -107,9 +130,11 @@ fn recovery_another_session_keeps_and_lists_nothing() {
 
 /// The blob's 14:32:07 UTC, on this PC's clock.
 fn local_1432() -> String {
-    chrono::DateTime::<chrono::Local>::from(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * 100 + 14 * 3600 + 32 * 60 + 7))
-        .format("%H:%M")
-        .to_string()
+    chrono::DateTime::<chrono::Local>::from(
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * 100 + 14 * 3600 + 32 * 60 + 7),
+    )
+    .format("%H:%M")
+    .to_string()
 }
 
 #[test]
@@ -123,7 +148,11 @@ fn recovery_pending_lists_the_accounts_blobs_for_the_notice() {
     assert!(pending.iter().all(|p| p.at == local_1432()));
     assert_eq!(
         words::unlocked_words(2, None).unwrap(),
-        concat!("Unsaved changes to 2 files were kept on ", beebeeb_engine::device_word!(), ".")
+        concat!(
+            "Unsaved changes to 2 files were kept on ",
+            beebeeb_engine::device_word!(),
+            "."
+        )
     );
 }
 
@@ -131,15 +160,24 @@ fn recovery_pending_lists_the_accounts_blobs_for_the_notice() {
 fn recovery_words_follow_the_editor_state() {
     let mut edit = EditUi::new(beebeeb_office_protocol::office::EditKind::Docx);
     assert_eq!(words::banner(Some(&edit), None), None);
-    let offer = RecoveryOffer { at: "14:32".to_string() };
+    let offer = RecoveryOffer {
+        at: "14:32".to_string(),
+    };
     assert_eq!(
         words::banner(Some(&edit), Some(&offer)),
-        Some(words::Banner::Offer { at: "14:32".to_string() })
+        Some(words::Banner::Offer {
+            at: "14:32".to_string()
+        })
     );
-    assert_eq!(words::offer_words("Plan.docx", "14:32"), "Unsaved changes to Plan.docx from 14:32.");
+    assert_eq!(
+        words::offer_words("Plan.docx", "14:32"),
+        "Unsaved changes to Plan.docx from 14:32."
+    );
     edit.restored = Some("14:32".to_string());
     let restored = words::banner(Some(&edit), Some(&offer)).unwrap();
-    assert!(words::words(&restored, "Plan.docx").starts_with("The editor stopped. Your changes up to 14:32 are restored."));
+    assert!(
+        words::words(&restored, "Plan.docx").starts_with("The editor stopped. Your changes up to 14:32 are restored.")
+    );
     // Two crashes: read-only, with the restored copy as the Keep both path.
     edit.stopped = true;
     let read_only = words::banner(Some(&edit), None).unwrap();
@@ -170,3 +208,65 @@ fn restore_by_the_person_does_not_say_the_editor_stopped() {
 
 /// The blobs by file id: `(saved_at, session, bytes)`.
 type BlobMap = BTreeMap<String, (i64, i64, Vec<u8>)>;
+
+#[test]
+fn tap_type_undo_to_saved_drops_the_draft() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE));
+    tap.edited(0);
+    assert!(
+        fake.blobs.lock().unwrap().is_empty(),
+        "back at the saved content: no draft"
+    );
+    tap.keep(&bytes("late snapshot of an earlier state"));
+    assert!(fake.blobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tap_close_clean_drops_and_close_unsaved_keeps() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    tap.closing();
+    assert!(
+        fake.blobs.lock().unwrap().contains_key(FILE),
+        "unsaved: the draft stays"
+    );
+    // A save of content 5 is handed over: the draft is the saved document.
+    tap.saved(5);
+    assert!(fake.blobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tap_a_save_not_confirmed_keeps_the_draft_and_a_queued_one_leaves_it_to_the_landing() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    // The bytes were handed over and the server answered Conflict: no call reaches the Tap, the draft stays.
+    assert!(tap.unsaved());
+    tap.closing();
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE), "a failed save keeps the draft");
+    // Stored on this PC: nothing unsaved, but the draft stays until the upload lands (not the Tap's to drop).
+    tap.queued(5);
+    assert!(!tap.unsaved());
+    tap.closing();
+    tap.edited(5);
+    assert!(fake.blobs.lock().unwrap().contains_key(FILE), "queued: the landing check drops it");
+}
+
+#[test]
+fn tap_back_at_saved_drops_a_draft_it_did_not_write() {
+    let (fake, recovery) = store();
+    recovery.keep(FILE, 1, &bytes("older crash"));
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(0);
+    assert!(
+        fake.blobs.lock().unwrap().is_empty(),
+        "back at the saved content: the older draft goes too"
+    );
+}

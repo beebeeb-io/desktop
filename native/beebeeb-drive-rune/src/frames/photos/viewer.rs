@@ -6,14 +6,30 @@ use rune::{Color, El, SurfaceFit, col, el, row};
 
 use super::chrome::{self, Bar, rgb, style};
 use super::grid::{length, megabytes, thousands};
-use super::source::{Kind, Shape, Viewing};
+use super::source::{Kind, OlderPreview, Shape, Viewing, chip_words};
 use super::{Intent, Menu, Original, Ui, icons, overlay};
 use crate::State;
 use crate::theme::tokens::Theme;
 use crate::ui::toolbar::tool;
 use crate::ui::kit;
 
+/// dm-172: the chip's words. The source says what is happening ("Loading preview", "Thumbnail") or the stored
+/// preview's size and format ("4K HEIC", empty when it is the large thumbnail alone).
+fn chip_of(said: &str) -> String {
+    match said {
+        "Loading preview" | "Thumbnail" | "No preview" => said.to_string(),
+        format => chip_words(format),
+    }
+}
+
+/// The chip's value alone: the words after "Preview · " / "Original · " (a chip with no prefix is unchanged).
+fn value_of(words: &str) -> &str {
+    words.split_once(" \u{00B7} ").map_or(words, |(_, value)| value)
+}
+
 fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
+    // dm-205: under pressure the chip shows its value; the full words stay as its label.
+    let shown = if crate::ui::toolbar::chips_compact() { value_of(&words).to_string() } else { words.clone() };
     let mut tab = el()
         .key(format!("ph-seg-{i}"))
         .role("tab")
@@ -24,12 +40,14 @@ fn tab(i: usize, words: String, on: bool, t: &Theme) -> El {
         .radius(8.0)
         .center()
         .focusable(true)
-        .child(kit::label(
-            format!("ph-seg-{i}-label"),
-            words,
-            style::SEG,
-            if on { t.text } else { t.text_secondary },
-        ));
+        .child(
+            kit::label(
+                format!("ph-seg-{i}-label"),
+                shown,
+                style::SEG,
+                if on { t.text } else { t.text_secondary },
+            ),
+        );
     if on {
         tab = tab
             .fill(t.card)
@@ -64,7 +82,7 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
                 .child(
                     tab(
                         0,
-                        format!("Preview \u{00B7} {}", viewing.preview_format),
+                        chip_of(&viewing.preview_format),
                         original == Original::Preview,
                         t,
                     )
@@ -76,13 +94,6 @@ pub fn bar(ui: &Ui, viewing: &Viewing, t: &Theme) -> Bar {
                 ),
         );
     }
-    let open = viewing.id;
-    let show_label = crate::frames::show_in_folder::label();
-    middle = middle.child(
-        tool("ph-show-in-folder", show_label, &crate::theme::icons_settings::FOLDER, t)
-            .help(show_label)
-            .on_press(move |s: &mut State| s.photos.ask(Intent::ShowInFolder(open))),
-    );
     middle = middle.child(
         tool("ph-more", "More", &icons::MORE, t)
             .expanded(ui.menu.is_some_and(|m| m.which == Menu::More))
@@ -199,6 +210,10 @@ pub fn live_for(
 #[path = "live_tests.rs"]
 mod live_tests;
 
+#[cfg(test)]
+#[path = "viewer_preview_tests.rs"]
+mod viewer_preview_tests;
+
 /// The stage's picture of a video the player plays: the player's frame, scaled to fit, and the player's bar on it
 /// (the drawing of `viewers::video::bar`, shared with a video opened from Files).
 fn live_stage(photo: El, handle: &crate::media::player::PlayerHandle, own: Option<&str>, t: &Theme) -> El {
@@ -256,6 +271,12 @@ fn live_stage(photo: El, handle: &crate::media::player::PlayerHandle, own: Optio
             .child(inner),
     )
 }
+
+/// The stage's margin around the picture (DW-0605: it is centred, the strip below).
+const STAGE_PAD_X: f32 = 40.0;
+const STAGE_PAD_Y: f32 = 24.0;
+/// The older-preview notice's band above the strip: the 34 pt pill and 4 pt either side.
+const NOTICE_BAND: f32 = 42.0;
 
 pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
     let white = Color::WHITE;
@@ -352,15 +373,25 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
         // player the stored picture of a video shows, and the status line says why.
         photo = photo.child(player(ui, shown, seconds, t));
     }
+    // The older-preview notice (DW-0608's pill) has a band of its own above the strip, so the picture ends above it.
+    let older = if ui.toast.is_none() && viewing.kind == Kind::Photo {
+        ui.source.older_preview(viewer.id)
+    } else {
+        None
+    };
     stage = stage.child(
         el().key("ph-photo-area")
             .grow(1.0)
             .min_h(0.0)
             .w_full()
-            .px(40.0)
+            .px(STAGE_PAD_X)
+            .py(STAGE_PAD_Y)
             .center()
             .child(photo),
     );
+    if older.is_some() {
+        stage = stage.child(el().key("ph-older-band").w_full().h(NOTICE_BAND));
+    }
 
     let mut strip = row()
         .key("ph-strip")
@@ -425,6 +456,24 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
 
     if let Some(toast) = &ui.toast {
         stage = stage.child(overlay::toast_layer(toast, 118.0, false, t));
+    } else if let Some(older) = older {
+        stage = stage.child(older_notice(viewer.id, &older, t));
     }
     stage
+}
+
+/// The older-preview notice (undrawn: the DW-0608 pill over the strip, the chip of DW-0605 above showing the stored
+/// size): what is wrong, and what happens, with the Make button where the photo is online only.
+pub fn older_notice(id: super::source::PhotoId, older: &OlderPreview, t: &Theme) -> El {
+    let action = older.button().map(|words| {
+        chrome::button("ph-make-preview", &words, None, chrome::Tone::Plain, 24.0, crate::theme::tokens::type_::BUTTON_SM, t)
+            .on_press(move |s: &mut State| {
+                s.photos.source.make_preview(id);
+            })
+    });
+    row()
+        .key("ph-older-layer")
+        .pin(Some(0.0), None, Some(0.0), Some(118.0 + 4.0))
+        .center()
+        .child(crate::ui::toast::toast_with("ph-older", older.words(), crate::ui::toast::Lead::Lock, action, t))
 }

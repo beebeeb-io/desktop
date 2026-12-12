@@ -4,11 +4,11 @@
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::source::{BackupsSource, FixtureSource, RootAction, Status};
-use super::{BackupsUi, Dialog, FRAMES, Intent, Page};
-use crate::State;
+use super::{BackupsUi, Dialog, Intent, Page, FRAMES};
 use crate::shell::app::{Screen, SettingsPane};
 use crate::shell::registry::view;
 use crate::shell::state::init;
+use crate::State;
 
 fn scene(id: &str) -> fn(&mut State) {
     FRAMES
@@ -609,11 +609,9 @@ fn a_late_delete_keeps_the_dialog_until_the_answer_and_a_refusal_shows_under_the
         .delete_answered(Err("That password isn't right. Nothing was deleted."));
     settle(&mut rt);
     assert_eq!(rt.state.backups.dialog, Some(Dialog::DeleteDevice("pc".into())));
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|t| t == "That password isn't right. Nothing was deleted.")
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|t| t == "That password isn't right. Nothing was deleted."));
     assert_eq!(source(&rt).devices().len(), 1);
 
     // Done: the dialog closes and the section shows (the source reads its list again).
@@ -749,7 +747,10 @@ impl BackupsSource for Quiet {
     }
 }
 
-fn quiet_runtime(loading: bool, refusal: Option<&'static str>) -> (Runtime<State>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+fn quiet_runtime(
+    loading: bool,
+    refusal: Option<&'static str>,
+) -> (Runtime<State>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut state = init();
     crate::frames::settings::go(&mut state, "DW-0737");
@@ -774,11 +775,149 @@ fn the_section_says_loading_empty_and_failed_and_try_again_reads_again() {
     assert!(!has(&rt, "backups-empty"));
 
     let (rt, _) = quiet_runtime(false, None);
-    assert!(has(&rt, "backups-empty"), "no folders: an empty state, not a blank list");
+    assert!(
+        has(&rt, "backups-empty"),
+        "no folders: an empty state, not a blank list"
+    );
 
     let (mut rt, flag) = quiet_runtime(false, Some("Could not read."));
     assert!(has(&rt, "backups-failed"));
     assert!(!has(&rt, "backups-empty"));
     click(&mut rt, "backups-failed-retry");
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst), "Try again reads again");
+}
+
+/// The page is rows of at most two cards (dm-134): two share a row only if the shorter is at least 60 % of the
+/// taller, else each takes a full row, in order. Status and This Mac are full rows (the status card is short, This Mac
+/// tall); no empty area beside a card taller than the row gap plus 40 % of the taller one; one column when narrow.
+#[test]
+fn the_page_is_rows_with_no_empty_space_beside_a_short_card() {
+    let at = |width: f32| {
+        let mut state = init();
+        scene("DW-0737")(&mut state);
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, view, (width, 800.0), env);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let r: Vec<[f32; 4]> = (0..8)
+            .filter(|i| {
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(&format!("set-item-{i}")))
+            })
+            .map(|i| info(&rt, &format!("set-item-{i}")).rect)
+            .collect();
+        r
+    };
+    for width in [1280.0, 2560.0] {
+        let r = at(width);
+        assert!(r.len() >= 3, "{width}: status, This Mac and Other devices");
+        let col = info(
+            &{
+                let mut state = init();
+                scene("DW-0737")(&mut state);
+                let mut rt = Runtime::new(
+                    state,
+                    view,
+                    (width, 800.0),
+                    Env {
+                        system_dark: false,
+                        scale: 1.0,
+                    },
+                );
+                for _ in 0..4 {
+                    rt.frame(0.016);
+                }
+                rt
+            },
+            "set-col",
+        )
+        .rect;
+        for (i, a) in r.iter().enumerate() {
+            assert!(
+                a[0] + a[2] <= col[0] + col[2] + 0.5,
+                "{width}: item {i} is inside the column"
+            );
+            for b in &r[i + 1..] {
+                if (a[1] - b[1]).abs() < 0.5 {
+                    let (lo, hi) = (a[3].min(b[3]), a[3].max(b[3]));
+                    assert!(lo >= 0.6 * hi - 0.5, "{width}: a {lo} high card beside a {hi} one");
+                    assert!(hi - lo <= 14.0 + 0.4 * hi, "{width}: empty area beside a card");
+                }
+            }
+        }
+        assert!(
+            r[1][1] > r[0][1] + 20.0,
+            "{width}: This Mac is under the status card, not beside it"
+        );
+        assert!(
+            (r[0][2] - col[2]).abs() < 0.5 && (r[1][2] - col[2]).abs() < 0.5,
+            "{width}: both are full rows"
+        );
+    }
+    let narrow = at(700.0);
+    assert!(
+        narrow.iter().all(|c| (c[0] - narrow[0][0]).abs() < 0.5) && narrow[1][1] > narrow[0][1],
+        "a narrow window is one column"
+    );
+}
+
+/// LD-130: the card's line for a folder the engine has scanned.
+#[test]
+fn a_scanned_folder_says_its_files_size_and_skipped_folders() {
+    use super::source::{Folder, ScanFacts};
+    use super::view::folder_sub;
+    let mut folder = Folder {
+        id: "custom:Projects".into(),
+        name: "Projects".into(),
+        items: 0,
+        size: String::new(),
+        scan: Some(ScanFacts {
+            files: 12_400,
+            bytes: 3_100_000_000,
+            skipped_folders: 41,
+        }),
+        chosen_by_you: false,
+        on: true,
+        last_backup: None,
+    };
+    assert_eq!(
+        folder_sub(&folder, "Today, 09:30"),
+        "12,400 files \u{00B7} 3.1 GB \u{00B7} skips 41 folders \u{00B7} Today, 09:30"
+    );
+    folder.scan = Some(ScanFacts {
+        files: 1,
+        bytes: 220_000,
+        skipped_folders: 1,
+    });
+    folder.chosen_by_you = true;
+    assert_eq!(
+        folder_sub(&folder, "off"),
+        "1 file \u{00B7} 220 KB \u{00B7} skips 1 folder \u{00B7} chosen by you \u{00B7} off"
+    );
+    folder.scan = Some(ScanFacts {
+        files: 0,
+        bytes: 0,
+        skipped_folders: 0,
+    });
+    assert_eq!(
+        folder_sub(&folder, "off"),
+        "0 files \u{00B7} 0 KB \u{00B7} chosen by you \u{00B7} off"
+    );
+    // no scan yet: the older words, never a guess
+    folder.scan = None;
+    assert_eq!(folder_sub(&folder, "off"), "chosen by you \u{00B7} off");
+}
+
+/// LD-141: the card names what was skipped by kind, not "build folders".
+#[test]
+fn the_card_names_the_kinds_a_backup_skipped() {
+    use super::view::skips_words;
+    assert_eq!(skips_words(3, &["build output", "caches", ".git"]), "skips 3 folders: build output, caches, .git");
+    assert_eq!(skips_words(1, &[".git"]), "skips 1 folder: .git");
+    assert_eq!(skips_words(41, &[]), "skips 41 folders");
 }

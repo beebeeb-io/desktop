@@ -52,7 +52,7 @@ use beebeeb_engine::signin::gate::GateState;
 use super::backups_devices::{DeviceCalls, DevicesEngine};
 use super::log;
 use crate::frames::backups::source::{
-    BackupsRoot, BackupsSource, Device, FileKind, Folder, NotBackedUp, Part, Pumped, Status,
+    BackupsRoot, BackupsSource, Device, FileKind, Folder, NotBackedUp, Part, Pumped, ScanFacts, SkippedRow, Status,
 };
 
 #[cfg(test)]
@@ -111,6 +111,10 @@ pub trait BackupsEngine: DevicesEngine + Send + Sync + 'static {
     fn nested_words(&self, _key: &str) -> Option<String> {
         None
     }
+    /// "Back this up anyway" for a skipped folder, saved at the click (LD-144). The default holds it in memory only.
+    fn allow_skipped(&self, path: &str) {
+        beebeeb_engine::backup::skips::allow_folder(Path::new(path));
+    }
     /// Add a chosen folder for `session` (`Engine::add_backup_folder_for`). BLOCKS: a worker's. The default
     /// adds nothing.
     fn add_folder_for(
@@ -165,6 +169,16 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
     }
     fn nested_words(&self, key: &str) -> Option<String> {
         self.switch_on_refused(key).map(|refused| refused.words())
+    }
+    fn allow_skipped(&self, path: &str) {
+        let path = Path::new(path);
+        let stored = self
+            .local_state()
+            .ok()
+            .and_then(|h| h.with(|db| beebeeb_engine::backup::skips::allow_and_store(db, path)).ok());
+        if stored.is_none() {
+            beebeeb_engine::backup::skips::allow_folder(path);
+        }
     }
     fn add_folder_for(
         &self,
@@ -449,6 +463,7 @@ fn folder_of(row: &BackupFolderRow, today: chrono::NaiveDate) -> Folder {
         items: row.items.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         // The engine has no size of a backed-up folder (PR body): never a guess.
         size: String::new(),
+        scan: row.scan.map(|s| ScanFacts { files: s.files, bytes: s.bytes, skipped_folders: s.skipped_folders }),
         chosen_by_you: row.chosen_by_you(),
         on: row.on,
         last_backup: row
@@ -676,6 +691,24 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
             // The engine counts a folder's files up to a bound and has no size: never a guess.
             from_this_pc: String::new(),
         }
+    }
+
+    fn skipped(&self) -> Vec<SkippedRow> {
+        use beebeeb_engine::backup::stats::skipped_list;
+        let mut rows: Vec<_> = self
+            .rows()
+            .flat_map(|row| skipped_list(&row.key))
+            .map(|s| SkippedRow {
+                path: s.path.to_string_lossy().into_owned(),
+                rule: s.rule,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    }
+
+    fn allow_skipped(&mut self, path: &str) {
+        self.engine.allow_skipped(path);
     }
 
     fn folders(&self) -> Vec<Folder> {

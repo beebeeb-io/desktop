@@ -167,6 +167,11 @@ impl StateDb {
         )?;
         Ok(n == 1)
     }
+    /// A File Provider write (an upload with a write id) of this file is queued or parked.
+    pub fn has_finder_write(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        super::conn::has_finder_write_conn(&conn, file_id)
+    }
     /// Task 1640: a sync-folder upload of this file's content (no write id: Windows) is
     /// queued, in any state, parked included. Its bytes are not sent until it lands.
     pub fn sync_folder_upload_queued(&self, file_id: &str) -> Result<bool> {
@@ -378,6 +383,105 @@ impl StateDb {
         tx.commit()?;
         Ok(outcome)
     }
+    fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+    fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+    /// dm-110: seconds a failed snapshot keeps the next one away: 1 min, doubling to 30 min.
+    pub const SNAPSHOT_BACKOFF_MIN_SECS: i64 = 60;
+    pub const SNAPSHOT_BACKOFF_MAX_SECS: i64 = 1800;
+    /// dm-110: at most one snapshot per this many seconds for uploads waiting on their base.
+    pub const BASE_PENDING_SNAPSHOT_EVERY_SECS: i64 = 600;
+    /// dm-110: is a snapshot allowed at `now` (no failure back-off running)?
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn snapshot_backoff_until(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(Self::sync_state_i64(&conn, "snapshot_backoff_until")?.unwrap_or(0))
+    }
+    /// dm-110: a snapshot failed at `now`: back off (doubling, from `retry_after` at least).
+    /// Returns the seconds the next one waits.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_snapshot_failed(&self, now: i64, retry_after_secs: Option<i64>) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
+        let doubled = if prev <= 0 {
+            Self::SNAPSHOT_BACKOFF_MIN_SECS
+        } else {
+            prev.saturating_mul(2)
+        };
+        let step = doubled.min(Self::SNAPSHOT_BACKOFF_MAX_SECS);
+        let wait = step.max(retry_after_secs.unwrap_or(0));
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
+        Ok(wait)
+    }
+    /// dm-110: a snapshot landed at `now`: clears the back-off, stamps the time.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_snapshot_ok(&self, now: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until')",
+            [],
+        )?;
+        Self::set_sync_state_i64(&conn, "snapshot_last_ok_at", now)
+    }
+    /// Tests only: move the snapshot clock past the back-off and the 10-minute spacing (as if the time had passed).
+    #[cfg(test)]
+    pub fn rewind_snapshot_clock(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until', 'snapshot_last_ok_at')",
+            [],
+        )?;
+        Ok(())
+    }
+    /// dm-110: may an upload waiting for its base ask for a snapshot at `now`? Once per 10 minutes.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn base_pending_snapshot_due(&self, now: i64) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let last = Self::sync_state_i64(&conn, "snapshot_last_ok_at")?.unwrap_or(0);
+        Ok(now.saturating_sub(last) >= Self::BASE_PENDING_SNAPSHOT_EVERY_SECS)
+    }
+    /// dm-111: the account's own tree as the local mirror holds it, with the op cursor it is current to:
+    /// `(cursor, rows)`, a row being `(file_id, path, parent_id, is_folder, size_bytes, remote_updated_at_secs)`.
+    /// `None` when the mirror was never bootstrapped (no cursor): it says nothing about the tree then.
+    /// Rows of other namespaces and a delete still pending (`trashing`) are left out.
+    #[allow(clippy::type_complexity)]
+    pub fn backup_tree_rows(&self) -> Result<Option<(i64, Vec<(String, String, Option<String>, bool, i64, i64)>)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(cursor) = Self::sync_state_i64(&conn, Self::SYNC_CURSOR_KEY)? else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT file_id, path, parent_id, item_kind, size_bytes, remote_updated_at FROM files
+             WHERE namespace = 'my_files' AND status != 'trashing' AND parent_id IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)? == "folder",
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((cursor, rows)))
+    }
     /// An upload waits for a snapshot to learn its base (spec §6.3.3).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn has_base_pending_uploads(&self) -> Result<bool> {
@@ -496,11 +600,7 @@ impl StateDb {
     /// consumes the same monotonic cursor, so a client that stops mid-window
     /// resumes exactly where it stopped, and a client that never resumes
     /// cannot lose data (the anchor only advances when it re-polls from nil).
-    pub fn list_file_changes_paged(
-        &self,
-        since_anchor: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Option<ChangePage>> {
+    pub fn list_file_changes_paged(&self, since_anchor: Option<&[u8]>, limit: usize) -> Result<Option<ChangePage>> {
         let limit = limit.max(1);
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let since: i64 = match since_anchor {
@@ -852,5 +952,94 @@ mod resnapshot_served_tests {
         let served = db2.peek_resnapshot_request().unwrap().unwrap();
         db2.clear_resnapshot_request(served).unwrap();
         assert_eq!(db2.peek_resnapshot_request().unwrap(), None);
+    }
+}
+
+/// dm-110/dm-111: the rules that keep the engine from fetching the whole `/sync/snapshot` again and again.
+#[cfg(test)]
+mod resnapshot_rules_tests {
+    use super::super::*;
+
+    fn db() -> (tempfile::TempDir, StateDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        (dir, db)
+    }
+
+    /// A base-pending upload asks for at most one snapshot per 10 minutes: due at first, not for 10 minutes after
+    /// one landed, due again at the 10th.
+    #[test]
+    fn resnapshot_base_pending_asks_at_most_once_per_ten_minutes() {
+        let (_d, db) = db();
+        assert!(db.base_pending_snapshot_due(1_000).unwrap(), "never snapshotted: due");
+        db.note_snapshot_ok(1_000).unwrap();
+        assert!(!db.base_pending_snapshot_due(1_001).unwrap());
+        assert!(!db.base_pending_snapshot_due(1_000 + 599).unwrap());
+        assert!(db.base_pending_snapshot_due(1_000 + 600).unwrap());
+    }
+
+    /// A failed snapshot backs the next one off, doubling from 1 minute to 30 minutes; a good one clears it.
+    #[test]
+    fn resnapshot_failure_backs_off_doubling_from_one_to_thirty_minutes() {
+        let (_d, db) = db();
+        let mut waits = Vec::new();
+        for i in 0..7 {
+            let now = 10_000 + i;
+            let wait = db.note_snapshot_failed(now, None).unwrap();
+            assert_eq!(db.snapshot_backoff_until().unwrap(), now + wait);
+            waits.push(wait);
+        }
+        assert_eq!(waits, vec![60, 120, 240, 480, 960, 1800, 1800]);
+        db.note_snapshot_ok(20_000).unwrap();
+        assert_eq!(
+            db.snapshot_backoff_until().unwrap(),
+            0,
+            "a good snapshot clears the back-off"
+        );
+        assert_eq!(
+            db.note_snapshot_failed(30_000, None).unwrap(),
+            60,
+            "and the steps start over"
+        );
+    }
+
+    /// A 429's Retry-After is honoured: the wait is never shorter than it (even when longer than the step).
+    #[test]
+    fn resnapshot_429_retry_after_is_honoured() {
+        let (_d, db) = db();
+        assert_eq!(db.note_snapshot_failed(5_000, Some(900)).unwrap(), 900);
+        assert_eq!(db.snapshot_backoff_until().unwrap(), 5_900);
+        // A short Retry-After does not shorten the doubled step (120 s next).
+        assert_eq!(db.note_snapshot_failed(6_000, Some(30)).unwrap(), 120);
+    }
+
+    /// dm-111: the backup pass's tree comes from the mirror: nothing before the first bootstrap, then the rows with
+    /// the cursor they are current to.
+    #[test]
+    fn resnapshot_backup_tree_rows_come_from_the_local_mirror() {
+        let (_d, db) = db();
+        assert!(db.backup_tree_rows().unwrap().is_none(), "never bootstrapped: no tree");
+        db.set_sync_cursor(42).unwrap();
+        let folder = FileEntry {
+            file_id: "f0000000-0000-4000-8000-000000000001".into(),
+            path: "Backups/dev".into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 0,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 7,
+            parent_id: Some("f0000000-0000-4000-8000-000000000000".into()),
+            item_kind: ItemKind::Folder,
+        };
+        db.upsert_file_with_contract(&folder, |c| {
+            c.parent_id = folder.parent_id.clone();
+            c.item_kind = ItemKind::Folder;
+        })
+        .unwrap();
+        let (cursor, rows) = db.backup_tree_rows().unwrap().unwrap();
+        assert_eq!(cursor, 42);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "Backups/dev");
+        assert!(rows[0].3, "a folder");
     }
 }

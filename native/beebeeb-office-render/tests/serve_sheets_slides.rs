@@ -72,7 +72,7 @@ fn open_fake_sheets(memory: &Arc<FakeMemory>, fake: Fake) -> (Running, Arc<Fake>
 fn open_real(memory: &Arc<FakeMemory>, kind: DocKind, bytes: &[u8]) -> (Running, Message) {
     let mut helper = Running::start(Arc::clone(memory), Arc::new(Office));
     let doc = memory.section(bytes.to_vec());
-    helper.send(0, &Message::Open(Open { kind, doc }));
+    helper.send(0, &Message::Open(Open { kind, doc, max_px: None }));
     let (id, answer) = helper.answer();
     assert_eq!(id, 0, "the answer carries the Open's id");
     (helper, answer)

@@ -851,6 +851,9 @@ pub struct Marks {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edited {
     pub revision: u64,
+    /// The id of the document's content state: kept by a caret move, fresh for each content change, and Undo/Redo
+    /// give back the id of the state they return to (dm-174). What "unsaved" compares.
+    pub content: u64,
     pub caret: Option<PageRect>,
     pub selection: Vec<PageRect>,
     pub can_undo: bool,
@@ -866,6 +869,7 @@ impl Edited {
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut o = Out::new();
         o.u64(self.revision);
+        o.u64(self.content);
         match &self.caret {
             None => o.u8(0),
             Some(c) => {
@@ -910,6 +914,7 @@ impl Edited {
     pub fn decode(payload: &[u8]) -> Result<Edited, DecodeError> {
         let mut i = In::new(payload);
         let revision = i.u64()?;
+        let content = i.u64()?;
         let caret = match i.u8()? {
             0 => None,
             1 => Some(PageRect::get(&mut i)?),
@@ -947,6 +952,7 @@ impl Edited {
         i.finish()?;
         Ok(Edited {
             revision,
+            content,
             caret,
             selection,
             can_undo,
@@ -960,12 +966,13 @@ impl Edited {
     }
 }
 
-/// The serialised document is ready under `token`: `len` bytes, as of `revision`.
+/// The serialised document is ready under `token`: `len` bytes, as of `revision` (content state `content`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveReady {
     pub token: u32,
     pub len: u64,
     pub revision: u64,
+    pub content: u64,
 }
 
 impl SaveReady {
@@ -974,6 +981,7 @@ impl SaveReady {
         o.u32(self.token);
         o.u64(self.len);
         o.u64(self.revision);
+        o.u64(self.content);
         o.finish()
     }
 
@@ -983,6 +991,7 @@ impl SaveReady {
             token: i.u32()?,
             len: i.u64()?,
             revision: i.u64()?,
+            content: i.u64()?,
         };
         i.finish()?;
         Ok(got)

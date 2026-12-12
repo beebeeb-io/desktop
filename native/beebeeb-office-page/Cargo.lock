@@ -629,6 +629,7 @@ dependencies = [
  "beebeeb-office-protocol",
  "beebeeb-office-sandbox",
  "rune",
+ "tracing",
  "windows-sys 0.59.0",
  "zeroize",
 ]

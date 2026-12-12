@@ -143,6 +143,7 @@ fn refused() -> anyhow::Error {
     anyhow::Error::from(DesktopApiError::HttpStatus {
         status: reqwest::StatusCode::UNAUTHORIZED,
         snippet: String::new(),
+        retry_after_secs: None,
     })
 }
 

@@ -40,6 +40,8 @@ struct Session {
     to_helper: File,
     answers: Receiver<Result<Frame, String>>,
     ids: Ids,
+    /// From the write of `Open` to its answer.
+    open_took: Duration,
     // Held so the helper's read-only mapping of the document stays valid.
     _doc: Section,
 }
@@ -58,6 +60,11 @@ impl Session {
 
     /// Starts the helper, sends `Open` and returns its answer, which must be of `expect_kind`.
     fn start_as(kind: DocKind, bytes: &[u8], expect_kinds: &[u16]) -> (Session, Frame) {
+        Session::start_after(Duration::ZERO, kind, bytes, expect_kinds)
+    }
+
+    /// [`Session::start_as`], with `Open` sent `wait` after the helper started.
+    fn start_after(wait: Duration, kind: DocKind, bytes: &[u8], expect_kinds: &[u16]) -> (Session, Frame) {
         let sandbox = Sandbox::new(SandboxLimits::default()).expect("the sandbox starts");
         let mut child = sandbox.spawn(Path::new(HELPER)).expect("the confined helper starts");
         let pipes = child.take_pipes().expect("the pipes are there the first time");
@@ -88,6 +95,7 @@ impl Session {
             to_helper: pipes.to_helper,
             answers,
             ids: Ids::new(Side::App),
+            open_took: Duration::ZERO,
             _doc: doc,
         };
         let open = Open {
@@ -96,8 +104,12 @@ impl Session {
                 wire: granted.wire,
                 len: granted.len,
             },
+            max_px: matches!(kind, DocKind::Picture(_)).then_some(2048),
         };
+        std::thread::sleep(wait);
+        let sent = Instant::now();
         let frame = session.ask_any(KIND_OPEN, &open.encode().expect("a small request"), expect_kinds);
+        session.open_took = sent.elapsed();
         (session, frame)
     }
 
@@ -181,6 +193,37 @@ fn the_confined_helper_opens_a_small_document_and_renders_a_page() {
         rendered += 1;
     }
     assert_eq!(rendered, 2);
+}
+
+/// Drive-macos-209: a helper started ahead of its document warms the fonts and the layout while it waits, so an `Open`
+/// that arrives a second after the start is answered in the time of the document alone. Cold (`Open` right behind the
+/// start) it also pays for the font scan and the first layout: 120-210 ms through XPC at normal priority (office-perf.md).
+#[test]
+fn an_open_a_second_after_the_start_is_answered_warm() {
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    for _ in 0..5 {
+        let (session, frame) = Session::start_after(Duration::ZERO, DocKind::Docx, LETTER, &[KIND_OPENED]);
+        assert_eq!(frame.kind, KIND_OPENED);
+        cold.push(session.open_took);
+        drop(session);
+        let (session, frame) = Session::start_after(Duration::from_secs(1), DocKind::Docx, LETTER, &[KIND_OPENED]);
+        assert_eq!(frame.kind, KIND_OPENED);
+        warm.push(session.open_took);
+    }
+    let ms = |v: &[Duration]| v.iter().map(|d| d.as_millis()).collect::<Vec<_>>();
+    println!(
+        "Open answered in (ms), right after the start: {:?}; one second after it: {:?}",
+        ms(&cold),
+        ms(&warm)
+    );
+    warm.sort();
+    let median = warm[warm.len() / 2];
+    assert!(
+        median < Duration::from_millis(40),
+        "the median Open after a second's wait took {} ms",
+        median.as_millis()
+    );
 }
 
 /// Drive-macos-92: a HEIC goes to the confined helper (the app never decodes one), and the helper answers without

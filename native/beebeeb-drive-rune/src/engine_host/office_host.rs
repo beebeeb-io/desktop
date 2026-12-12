@@ -611,6 +611,8 @@ impl Starter for Confined {
                 code: 0,
             });
         };
+        #[cfg(target_os = "macos")]
+        tracing::info!("office helper: priority={}", helper_priority(child.id()));
         Ok(Link {
             helper: child,
             to_helper: Box::new(pipes.to_helper),
@@ -746,6 +748,60 @@ pub(crate) fn kill_all_in(registry: &Registry, why: CloseWhy) {
     for shared in live {
         shared.close(why);
     }
+    // Dm-153: the spare service process (macOS) goes with them, and none is started until the next open.
+    end_spare();
+}
+
+/// The session is Ready (signed in, unlocked) or a lock ended: starts a spare service process now, so the first Office
+/// open after it finds one (dm-210). Never blocks. Only on a Mac; nothing elsewhere.
+pub fn prepare() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn beebeeb_office_sandbox_prepare(helper_exe: *const std::ffi::c_char);
+        }
+        let Some(helper) = helper_exe() else { return };
+        let Ok(path) = std::ffi::CString::new(helper.as_os_str().as_encoded_bytes()) else {
+            return;
+        };
+        // SAFETY: a terminated string that lives for this call; the sandbox starts the spare on a thread of its own.
+        unsafe { beebeeb_office_sandbox_prepare(path.as_ptr()) };
+    }
+}
+
+/// The helper's scheduling priority (Mach, 0-127: a normal process 31, the app 46), one number in the log per start,
+/// so a helper that runs at background priority again (4) shows in the RC log (dm-210). -1 when it cannot be read.
+#[cfg(target_os = "macos")]
+fn helper_priority(pid: u32) -> i32 {
+    /// `struct proc_taskinfo` of <sys/proc_info.h>: 6 u64, then 12 i32 of which the last is the priority.
+    #[repr(C)]
+    #[derive(Default)]
+    struct TaskInfo {
+        sizes_and_times: [u64; 6],
+        counters: [i32; 11],
+        priority: i32,
+    }
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
+    }
+    const PROC_PIDTASKINFO: i32 = 4;
+    let mut info = TaskInfo::default();
+    let size = std::mem::size_of::<TaskInfo>() as i32;
+    // SAFETY: `info` is a valid place of `size` bytes, the layout of `proc_taskinfo`.
+    let got = unsafe { proc_pidinfo(pid as i32, PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size) };
+    if got == size { info.priority } else { -1 }
+}
+
+/// Ends the spare service process the sandbox keeps ready for the next open. Only on a Mac; nothing elsewhere.
+fn end_spare() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn beebeeb_office_sandbox_end_spare();
+        }
+        // SAFETY: takes nothing; ends the sandbox crate's spare, if any.
+        unsafe { beebeeb_office_sandbox_end_spare() };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -767,10 +823,17 @@ struct Shared {
     flush: (Mutex<Flush>, Condvar),
     /// Edits are held that no save has landed (the worker's `unsaved`, read by [`unsaved_count`] for a sign-out).
     unsaved: AtomicBool,
+    /// Dm-158: the longest side a picture is decoded at (the `max_px` of its `Open`); read when the first message is
+    /// built. 0 for a document that is not a picture.
+    picture_px: u32,
 }
 
-/// Where a snapshot the worker takes for a lock is sealed: the file's recovery blob (called on the worker's thread).
-pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>) + Send + Sync>;
+/// What a picture is decoded at unless the caller names a size: the thumbnails' source size.
+pub const PICTURE_DEFAULT_PX: u32 = 2048;
+
+/// Where a snapshot the worker takes for a lock is sealed: the file's recovery blob (called on the worker's thread)
+/// with the snapshot's bytes and the editor content id they were taken at (`None`: a held copy whose id is unknown).
+pub type FlushSink = Arc<dyn Fn(&Zeroizing<Vec<u8>>, Option<u64>) + Send + Sync>;
 
 #[derive(Default)]
 struct Flush {
@@ -1053,6 +1116,21 @@ impl OfficeHost {
         Self::open_in(&PROCESS, helper, kind, bytes, wake)
     }
 
+    /// Dm-158: [`OfficeHost::open`] for a `kind` photo decoded at most `max_px` a side (1 to 3,840; anything else is
+    /// `CannotOpen::Damaged` without a helper). Never blocks.
+    pub fn open_picture(
+        helper: &Path,
+        kind: office::PictureKind,
+        max_px: u32,
+        bytes: Zeroizing<Vec<u8>>,
+        wake: Wake,
+    ) -> OfficeHost {
+        let starter = Confined {
+            helper: helper.to_path_buf(),
+        };
+        open_picture_with(starter, &PROCESS, Timeouts::PRODUCTION, kind, max_px, bytes, wake)
+    }
+
     /// [`OfficeHost::open`] joining `registry`, not the process's: a test's own, which no other test's session end
     /// (`end_session` on [`PROCESS`]) reaches.
     pub(crate) fn open_in(
@@ -1330,6 +1408,39 @@ pub(crate) fn open_with<S: Starter>(
     open_mode(starter, registry, timeouts, Mode::View, kind, Some(bytes), wake)
 }
 
+/// [`open_with`] for a picture at `max_px` (dm-158).
+pub(crate) fn open_picture_with<S: Starter>(
+    starter: S,
+    registry: &Registry,
+    timeouts: Timeouts,
+    kind: office::PictureKind,
+    max_px: u32,
+    bytes: Zeroizing<Vec<u8>>,
+    wake: Wake,
+) -> OfficeHost {
+    let kind = DocKind::Picture(kind);
+    // The app's own check, before anything starts.
+    let asked = office::Open {
+        kind,
+        doc: office::GrantRef { wire: 0, len: 0 },
+        max_px: Some(max_px),
+    };
+    let picture_px = if check::check_open(&asked).is_ok() { max_px } else { 0 };
+    let bytes = if picture_px == 0 { Zeroizing::new(Vec::new()) } else { bytes };
+    open_mode_sized(
+        starter,
+        registry,
+        timeouts,
+        Cadence::PRODUCTION,
+        Mode::View,
+        kind,
+        Some(bytes),
+        wake,
+        None,
+        picture_px,
+    )
+}
+
 /// The one way a host starts: a viewer (`Mode::View`), an editor of `bytes` (`Mode::Edit`) or a new document
 /// (`Mode::New`, no bytes). Never blocks.
 pub(crate) fn open_mode<S: Starter>(
@@ -1373,6 +1484,24 @@ pub(crate) fn open_mode_held<S: Starter>(
     wake: Wake,
     scratch: Option<ScratchStore>,
 ) -> OfficeHost {
+    let picture_px = if matches!(kind, DocKind::Picture(_)) { PICTURE_DEFAULT_PX } else { 0 };
+    open_mode_sized(starter, registry, timeouts, cadence, mode, kind, bytes, wake, scratch, picture_px)
+}
+
+/// [`open_mode_held`] with the size a picture is decoded at (dm-158).
+#[allow(clippy::too_many_arguments)]
+fn open_mode_sized<S: Starter>(
+    starter: S,
+    registry: &Registry,
+    timeouts: Timeouts,
+    cadence: Cadence,
+    mode: Mode,
+    kind: DocKind,
+    bytes: Option<Zeroizing<Vec<u8>>>,
+    wake: Wake,
+    scratch: Option<ScratchStore>,
+    picture_px: u32,
+) -> OfficeHost {
     let (commands, inputs) = mpsc::channel();
     // Refused before anything starts: `bytes` is wiped when this returns.
     let refused = match &bytes {
@@ -1399,6 +1528,7 @@ pub(crate) fn open_mode_held<S: Starter>(
         frames_wiped: AtomicUsize::new(0),
         flush: (Mutex::new(Flush::default()), Condvar::new()),
         unsaved: AtomicBool::new(false),
+        picture_px,
     });
     let host = OfficeHost {
         shared: shared.clone(),

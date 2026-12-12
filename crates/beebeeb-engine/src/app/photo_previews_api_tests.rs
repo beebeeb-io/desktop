@@ -521,9 +521,40 @@ fn the_sample_is_the_newest_own_photo_measured_here() {
         .unwrap();
     assert_eq!(sample.photo.unwrap().original_bytes, jpeg(800, 600).len() as u64);
     // No photo of the account on this PC: no photo, said as that.
+    // The kept media answer (60 s) is dropped: the server's list changed.
+    world.engine.forget_media_read(session);
     world.previews.list_media(&[]);
     let none = world.run(|| world.engine.measure_sample_for(session, None)).unwrap();
     assert!(none.photo.is_none());
+}
+
+/// Two askers at once: both get the list, one network read, no panic (dm-182).
+#[test]
+fn two_callers_at_once_share_one_media_read() {
+    let world = world("twice", &[(ONE, "Invented one.jpg", FileStatus::Local, jpeg(800, 600))]);
+    let session = world.engine.session_turn();
+    let barrier = std::sync::Barrier::new(2);
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let asks: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    world.engine.preview_states_for(session)
+                })
+            })
+            .collect();
+        asks.into_iter().map(|ask| ask.join().expect("no panic")).collect()
+    });
+    for answer in &answers {
+        assert!(answer.as_ref().expect("an answer").contains_key(ONE));
+    }
+    let reads = world
+        .api
+        .requests()
+        .iter()
+        .filter(|req| req.method == "GET" && req.path.starts_with("/api/v1/files/media"))
+        .count();
+    assert_eq!(reads, 1, "one network read for both askers");
 }
 
 /// The server's file changed after the version this PC holds (another device saved a newer one; this PC has not

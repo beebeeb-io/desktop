@@ -84,7 +84,7 @@ pub(super) fn lane_retryable(error: &anyhow::Error) -> bool {
                 // No answer (refused, reset, timed out, cut mid-body): the chunk PUT names its index, so sending it
                 // again is safe.
                 DesktopApiError::Transport(e) => transport_retryable(e),
-                DesktopApiError::HttpStatus { status, snippet } if status.as_u16() == 429 => {
+                DesktopApiError::HttpStatus { status, snippet, .. } if status.as_u16() == 429 => {
                     // A policy refusal (a long wait or a ban) is the account's state, not a moment's.
                     let banned = serde_json::from_str::<serde_json::Value>(snippet)
                         .is_ok_and(|value| value["error"] == "banned");

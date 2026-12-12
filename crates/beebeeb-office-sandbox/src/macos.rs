@@ -62,7 +62,7 @@
 //! the system mapped, with its invariant stated.
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -74,8 +74,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::{
-    Access, DEFAULT_MEMORY_LIMIT_BYTES, ExitStatus, Granted, KILLED_EXIT_CODE, LaunchGuard, Limits, MAX_SECTION_BYTES,
-    Pipes, Profile, SandboxError, over_memory,
+    over_memory, Access, ExitStatus, Granted, LaunchGuard, Limits, Pipes, Profile, SandboxError,
+    DEFAULT_MEMORY_LIMIT_BYTES, KILLED_EXIT_CODE, MAX_SECTION_BYTES,
 };
 
 /// The helper's side of being the app's XPC service.
@@ -195,6 +195,8 @@ mod sys {
     pub const EVFILT_PROC: i16 = -5;
     pub const EV_ADD: u16 = 1;
     pub const NOTE_EXIT: u32 = 0x8000_0000;
+    /// Returns the exit status in `data` (the kernel gives it to a parent only; otherwise `data` stays 0).
+    pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
     pub const RUSAGE_INFO_V0: c_int = 0;
     pub const PROC_PIDLISTFDS: c_int = 1;
     pub const TASK_VM_INFO: u32 = 22;

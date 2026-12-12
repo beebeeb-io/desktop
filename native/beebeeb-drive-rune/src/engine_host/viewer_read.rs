@@ -12,6 +12,10 @@ pub(super) struct Recorded {
     pub(super) unsettled: bool,
 }
 
+fn ms_since(at: std::time::Instant) -> u64 {
+    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The file's bytes: the copy on this PC when the local state says it is here and it really is (no network at
 /// all), else the download. The answer says which, and the session the bytes were read for. The buffer is the
 /// engine's own, wiped when it is dropped. At most `max_bytes` are read (`IN_MEMORY_MAX` for the viewer's own kinds,
@@ -29,9 +33,26 @@ pub(super) fn read<E: ViewerEngine>(
     cancel: &AtomicBool,
 ) -> Result<(SessionGeneration, zeroize::Zeroizing<Vec<u8>>, Origin), OpenFileError> {
     let mut behind = false;
+    // Dm-226: why an open went to the server, as words only (never a name, id or path).
+    let mut why = if recorded.here {
+        ""
+    } else {
+        "local state: no copy on this PC"
+    };
+    let began = std::time::Instant::now();
+    let mut local_ms = 0;
     if recorded.here {
-        match engine.local(file_id, max_bytes, cancel)? {
+        let local = engine.local(file_id, max_bytes, cancel);
+        local_ms = ms_since(began);
+        match local? {
             LocalCopy::Opened(copy) => {
+                // Dm-211: where the time of "bytes in hand" goes: `ms` is the engine's whole local read (state
+                // lookup, session key, the file read). Numbers only, nothing of the file.
+                tracing::info!(
+                    ms = local_ms,
+                    kb = copy.bytes.len() as u64 / 1024,
+                    "office open: bytes in hand, local read"
+                );
                 let origin = match copy.copy {
                     OnThisPc::NotSentYet => Origin::ThisPc { unsent: true },
                     OnThisPc::InSync if engine.is_syncing() => Origin::ThisPc { unsent: false },
@@ -40,12 +61,23 @@ pub(super) fn read<E: ViewerEngine>(
                 return Ok((copy.session, copy.bytes, origin));
             }
             // Not wholly on this PC after all, and in sync: the download is the way.
-            LocalCopy::NotHere => {}
+            LocalCopy::NotHere => why = "engine: no readable copy (NotHere)",
             // Behind the version Beebeeb has now (the engine's rule): Beebeeb's, said as not this PC's copy.
-            LocalCopy::Behind => behind = true,
+            LocalCopy::Behind => {
+                behind = true;
+                why = "engine: copy not provably the current version";
+            }
         }
     }
+    tracing::info!(why, "open: read goes to the server");
+    eprintln!("open: read goes to the server: {why}");
+    let fetching = std::time::Instant::now();
     let opened = engine.fetch(file_id, max_bytes, progress, cancel)?;
+    tracing::info!(
+        ms = local_ms,
+        fetch_ms = ms_since(fetching),
+        "office open: bytes in hand, download"
+    );
     // A copy here with a change of its own not settled says the most: Beebeeb's version is not what is on this PC.
     // Only then is a copy behind it said as one this PC could not confirm (delta check of desktop#432, round 3).
     let origin = if recorded.unsettled {

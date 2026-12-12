@@ -44,7 +44,7 @@ fn error(code: ErrorCode) -> Message {
 fn open_real(memory: &Arc<FakeMemory>, kind: DocKind, bytes: &[u8]) -> (Running, Message) {
     let mut helper = Running::start(Arc::clone(memory), Arc::new(Office));
     let doc = memory.section(bytes.to_vec());
-    helper.send(0, &Message::Open(Open { kind, doc }));
+    helper.send(0, &Message::Open(Open { kind, doc, max_px: None }));
     let (id, answer) = helper.answer();
     assert_eq!(id, 0, "the answer carries the Open's id");
     (helper, answer)
@@ -617,6 +617,7 @@ fn every_mapping_is_dropped_after_its_request() {
         &Message::Open(Open {
             kind: DocKind::Docx,
             doc,
+            max_px: None,
         }),
     );
     assert!(matches!(helper.answer(), (0, Message::Opened(_))));
@@ -706,6 +707,7 @@ fn a_bad_frame_ends_the_helper() {
                     &Message::Open(Open {
                         kind: DocKind::Docx,
                         doc,
+                        max_px: None,
                     }),
                 );
             }
@@ -823,6 +825,7 @@ fn open_errors_map_to_their_codes() {
         &Message::Open(Open {
             kind: DocKind::Docx,
             doc: too_large,
+            max_px: None,
         }),
     );
     assert_eq!(helper.answer(), (0, error(ErrorCode::TooLarge)));

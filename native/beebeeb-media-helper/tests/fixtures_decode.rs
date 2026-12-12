@@ -1,7 +1,7 @@
 //! M9: every fixture row decodes right, or is refused honestly, through the helper's session over in-memory pipes.
 //!
 //! The fixtures are written by `scripts/media-fixtures.sh` (ffmpeg's own test sources, nothing third-party) with a
-//! `manifest.tsv`: `file kind codec expect sha256 ref`. A fixtures dir with fewer than 26 rows, a row without its file,
+//! `manifest.tsv`: `file kind codec expect sha256 ref`. A fixtures dir with fewer than 28 rows, a row without its file,
 //! or a file whose hash is not the manifest's is a failure, never a skip.
 //!
 //! The session entry point used here is `beebeeb_media_helper::session::run_with_system(input, output, table, false)`:
@@ -27,7 +27,7 @@ use std::time::Duration;
 use beebeeb_media_helper::{ROUTES, Route};
 use beebeeb_media_protocol::{Codec, ErrorCode, FromHelper, KindHint, Opened, ToHelper, read_to_app, write_msg};
 
-const ROWS_EXPECTED: usize = 26;
+const ROWS_EXPECTED: usize = 28;
 const W: u32 = 320;
 const H: u32 = 180;
 const PSNR_MIN_DB: f64 = 45.0;
@@ -214,7 +214,7 @@ impl App {
             };
             let output = ChanWriter(helper_tx);
             // The result is the session's own end (Close, EOF or a refused message); the test reads the pipe.
-            let _ = beebeeb_media_helper::session::run_with_system(input, output, table, false);
+            beebeeb_media_helper::session::run_with_system(input, output, table, false);
         });
         App {
             to_helper: ChanWriter(app_tx),
@@ -336,7 +336,9 @@ fn rgba_luma(rgba: &[u8], bt709: bool) -> Vec<u8> {
     } else {
         (65.738, 129.057, 25.064)
     };
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let y = 16.0 + (kr * f64::from(p[0]) + kg * f64::from(p[1]) + kb * f64::from(p[2])) / 256.0;
             y.round().clamp(0.0, 255.0) as u8
@@ -587,7 +589,7 @@ fn fixtures_manifest_has_every_row() {
         assert!(
             matches!(
                 r.expect.as_str(),
-                "play" | "silent" | "system" | "unsupported" | "refuse"
+                "play" | "silent" | "system" | "unsupported" | "refuse" | "offset"
             ),
             "{}: expect {}",
             r.file,

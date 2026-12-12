@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use rune::Tx;
 
-use crate::State;
 use crate::frames::global::source::GlobalStatus;
+use crate::State;
 
 /// The window is asked at most this often while the engine keeps ringing: the rate a progress line moves at.
 pub(crate) const AT_MOST_EVERY: Duration = Duration::from_millis(100);
@@ -86,6 +86,15 @@ pub(crate) fn engine_woke(s: &mut State, tx: &mut Tx) -> bool {
     super::host::poll(s, now, tx)
 }
 
+/// The open document's editor rang ([`urgent`]): the gate's next ask does not wait out its interval.
+static URGENT: AtomicBool = AtomicBool::new(false);
+
+/// The editor's own ring (an `Edited` answer, a tile of the open document): the window is asked at once, not after
+/// the interval the other engine rings keep. Call it, then ring the engine as usual.
+pub(crate) fn urgent() {
+    URGENT.store(true, Ordering::Release);
+}
+
 struct Rings {
     /// A ring the worker has not asked the window for yet.
     pending: AtomicBool,
@@ -116,7 +125,10 @@ impl EngineWakes {
                 {
                     let mut guard = worker.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     while !worker.pending.load(Ordering::Acquire) && !worker.closed.load(Ordering::Acquire) {
-                        guard = worker.rang.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard = worker
+                            .rang
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
                 if worker.closed.load(Ordering::Acquire) {
@@ -124,8 +136,16 @@ impl EngineWakes {
                 }
                 // Cleared before the ask: a ring that comes while the window is asked is asked for again.
                 worker.pending.store(false, Ordering::Release);
+                URGENT.store(false, Ordering::Release);
                 ask();
-                std::thread::sleep(every);
+                // The interval, cut short by an editor's ring.
+                let guard = worker.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = worker
+                    .rang
+                    .wait_timeout_while(guard, every, |_| {
+                        !URGENT.load(Ordering::Acquire) && !worker.closed.load(Ordering::Acquire)
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         });
         if started.is_err() {
@@ -137,8 +157,13 @@ impl EngineWakes {
     /// The engine has something new. Many rings before the window was asked are one.
     pub(crate) fn ring(&self) {
         RANG.store(true, Ordering::Release);
-        if !self.rings.pending.swap(true, Ordering::AcqRel) {
-            let _guard = self.rings.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_pending = self.rings.pending.swap(true, Ordering::AcqRel);
+        if !was_pending || URGENT.load(Ordering::Acquire) {
+            let _guard = self
+                .rings
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.rings.rang.notify_one();
         }
     }
@@ -147,7 +172,11 @@ impl EngineWakes {
 impl Drop for EngineWakes {
     fn drop(&mut self) {
         self.rings.closed.store(true, Ordering::Release);
-        let _guard = self.rings.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .rings
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.rings.rang.notify_one();
     }
 }
@@ -213,38 +242,40 @@ mod tests {
         let wakes = EngineWakes::start(AT_MOST_EVERY, move || {
             let _ = asked.send(());
         });
+        // No sleeps: the burst is as fast as the engine's thread runs, so the count of asks does not grow with the
+        // host's load (a stall of two seconds would be needed to pass 20 asks at the 100 ms interval).
         let engine = std::thread::spawn(move || {
             for row in 1..=ROWS {
                 count.store(row, Ordering::SeqCst);
                 wakes.ring();
-                // 20 ms per 1,000 rows: the burst lasts about a fifth of a second.
-                if row % 1_000 == 0 {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
             }
             wakes
         });
 
         let began = Instant::now();
         let (mut asks_taken, mut redraws) = (0, 0);
-        // Until the engine is done AND the window has read its last count: the last ring's ask comes after the
-        // gate's interval, however late a loaded machine runs it, so the end is that condition, not a quiet spell.
-        loop {
-            if let Ok(()) = asks.recv_timeout(AT_MOST_EVERY) {
-                asks_taken += 1;
-                if rt.update_if(engine_woke) {
-                    rt.frame(0.016);
-                    redraws += 1;
+        // The gate stays alive in the joined thread's result: the last ring's ask still comes. Wait by condition (the
+        // window has read the last count), with a ceiling that only a hang reaches.
+        while listed(&rt) != Some(ROWS) {
+            match asks.recv_timeout(AT_MOST_EVERY * 3) {
+                Ok(()) => {
+                    asks_taken += 1;
+                    if rt.update_if(engine_woke) {
+                        rt.frame(0.016);
+                        redraws += 1;
+                    }
                 }
+                // The engine is done and the gate quiet, yet the count is not read: the ring flag is process-wide, so
+                // another test's poll may have taken it. Ask once as the window's own poll does, not a gate ask.
+                Err(_) if engine.is_finished() => {
+                    if rt.update_if(engine_woke) {
+                        rt.frame(0.016);
+                        redraws += 1;
+                    }
+                }
+                Err(_) => {}
             }
-            if engine.is_finished() && listed(&rt) == Some(ROWS) {
-                break;
-            }
-            assert!(
-                began.elapsed() < Duration::from_secs(60),
-                "the burst never ended: the window last read {:?}",
-                listed(&rt)
-            );
+            assert!(began.elapsed() < Duration::from_secs(120), "the burst never ended");
         }
         let _wakes = engine.join().expect("the engine's thread");
         assert!(asks_taken >= 1, "the window was never asked");
@@ -254,6 +285,29 @@ mod tests {
 
         // And at rest: a ring with nothing new draws nothing.
         assert!(!rt.update_if(engine_woke), "a ring with the same count is no redraw");
+    }
+
+    /// An editor's ring is asked for at once, inside the interval the other rings keep.
+    #[test]
+    fn an_urgent_ring_does_not_wait_out_the_interval() {
+        let (asked, asks) = mpsc::channel();
+        let wakes = EngineWakes::start(Duration::from_secs(5), move || {
+            let _ = asked.send(());
+        });
+        wakes.ring();
+        assert!(asks.recv_timeout(Duration::from_secs(2)).is_ok());
+        // The gate now sleeps its 5 s; an ordinary ring waits, an urgent one does not.
+        wakes.ring();
+        assert!(
+            asks.recv_timeout(Duration::from_millis(300)).is_err(),
+            "an ordinary ring waits"
+        );
+        urgent();
+        wakes.ring();
+        assert!(
+            asks.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "an urgent ring is asked at once"
+        );
     }
 
     /// A gate nobody rings asks nothing, and its thread ends with it.

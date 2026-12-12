@@ -12,8 +12,10 @@
 //!
 //! Nothing here is Amber: a measure is ink on a tint of ink.
 
+/// Half the 9 px bar height.
+pub const BAR_R: f32 = 4.5;
 use crate::theme::tokens::Theme;
-use rune::{Color, El, Icon, Span, TextStyle, el, rich, row};
+use rune::{el, rich, row, Color, El, Icon, Span, TextStyle};
 
 use super::kit;
 
@@ -120,17 +122,23 @@ fn capped(key: &str, w: f32, h: f32, left: bool, right: bool, ink: Color) -> El 
 
 /// A share bar (`.mk-insbar`): one kind's size against the largest kind's.
 /// Keys: `insbar-<N>`, `insbar-<N>-fill`.
-pub fn bar(index: usize, width: f32, share: f32, ink: Color, t: &Theme) -> El {
+pub fn bar(index: usize, share: f32, ink: Color, t: &Theme) -> El {
     let key = format!("insbar-{index}");
-    let w = width * share.clamp(0.0, 1.0);
     let fill_key = format!("{key}-fill");
     // (A 9 pt bar's ends stay Rune's own rounded clip: as vector circles they come out
     // further from the board's than this does; an 8 pt meter's come out nearer.)
     el().key(key.clone())
-        .size(width, 9.0)
+        .w_full()
+        .h(9.0)
         .fill(t.text.alpha(0.08))
-        .clip_rounded(4.5)
-        .child(el().key(fill_key).size(w, 9.0).radius(4.5).fill(ink))
+        .clip_rounded(BAR_R)
+        .child(
+            el().key(fill_key)
+                .w_frac(share.clamp(0.0, 1.0))
+                .h(9.0)
+                .radius(BAR_R)
+                .fill(ink),
+        )
 }
 
 /// The knob sits this much right of where its box says (device-pixel-free CSS px): Rune's vector disc
@@ -202,7 +210,13 @@ pub fn mixed(key: &str, words: &str, mono: &[std::ops::Range<usize>], style: Tex
 
 /// `mixed` for the common case: the value comes first, the words follow ("240 GB used").
 pub fn value_then(key: &str, value: &str, words: &str, style: TextStyle, ink: Color) -> El {
-    mixed(key, &format!("{value}{words}"), std::slice::from_ref(&(0..value.len())), style, ink)
+    mixed(
+        key,
+        &format!("{value}{words}"),
+        std::slice::from_ref(&(0..value.len())),
+        style,
+        ink,
+    )
 }
 
 /// `mixed` with the value last ("of 1 TB").

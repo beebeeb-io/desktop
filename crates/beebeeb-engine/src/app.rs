@@ -103,6 +103,8 @@ pub mod state_owner;
 pub mod transfer_limits_api;
 pub mod trash_api;
 mod thumb_cache_api;
+mod preview_store_api;
+pub mod preview_grade_api;
 // What uploads, Try again on one, and the cancel of a new file's upload, for the native Files window.
 pub mod downloads_api;
 pub mod uploads_api;
@@ -268,6 +270,9 @@ pub struct Engine<C: CredentialStores> {
     accounts: Accounts,
     acct: Arc<AccountRuntime>,
     runtime: tokio::runtime::Runtime,
+    /// dm-125: the runtime a person's open downloads on, built at the first open: its tasks never queue behind the
+    /// sync's and the backup's uploads on `runtime`.
+    open_runtime: std::sync::OnceLock<tokio::runtime::Runtime>,
     client: reqwest::Client,
     /// The session tokens this process still owes the server a logout for (LD-0028): sign-out records into it, the
     /// engine start and the network coming back pay from it.
@@ -326,6 +331,8 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<Self, String> {
         // A test build keeps its list in memory, one per handle: the machine's own store is never touched and one
         // test's owed token is never paid to another test's server.
+        #[cfg(test)]
+        crate::test_sandbox::raise_fd_limit();
         #[cfg(test)]
         let owed = Arc::new(crate::keychain::owed_revocations::OwedRevocations::with_backend(Box::new(
             crate::keychain::owed_revocations::MemoryOwed::default(),
@@ -391,6 +398,7 @@ impl<C: CredentialStores> Engine<C> {
             accounts,
             acct,
             runtime,
+            open_runtime: std::sync::OnceLock::new(),
             client,
             owed,
             transition: tokio::sync::Mutex::new(()),
@@ -1134,6 +1142,7 @@ impl<C: CredentialStores> Engine<C> {
             self.wipe_office_recovery_at_session_end();
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
+            self.wipe_preview_store_at_session_end();
             let mut vault = self.vault();
             let token = vault
                 .session_token()

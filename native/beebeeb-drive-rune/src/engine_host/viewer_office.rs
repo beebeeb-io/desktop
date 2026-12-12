@@ -24,7 +24,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::office_scratch::ScratchStore;
@@ -56,6 +57,9 @@ mod edit;
 mod glue;
 #[path = "viewer_office/recovery.rs"]
 mod recovery;
+#[cfg(test)]
+#[path = "viewer_office/typing_latency_tests.rs"]
+mod typing_latency_tests;
 use cells::{Inflight, covers};
 #[cfg_attr(not(test), allow(unused_imports))] // the tests set it
 pub(crate) use glue::{EditShips, Office};
@@ -126,6 +130,9 @@ pub(crate) trait Host: Send {
         Vec::new()
     }
     fn set_flush_sink(&mut self, _sink: crate::engine_host::office_host::FlushSink) {}
+    /// The save the helper handed bytes for did not land (Conflict, Failed, refused): its edits are unsaved again,
+    /// so a lock seals them and a sign-out counts them. Default: nothing.
+    fn save_not_landed(&mut self) {}
 }
 
 /// What an editing session answered. Every payload passed the protocol's check in the host.
@@ -142,6 +149,7 @@ pub(crate) enum HostEdit {
         #[cfg_attr(not(test), allow(dead_code))] // a snapshot's (w04) is told apart by it
         purpose: Purpose,
         revision: u64,
+        content: u64,
         bytes: Zeroizing<Vec<u8>>,
     },
     /// The helper refused request `id` and the session goes on. `too_large`: it said the answer is too large (a copy
@@ -151,7 +159,9 @@ pub(crate) enum HostEdit {
         too_large: bool,
     },
     /// The helper restarted from a snapshot; `at` is its time of day (UTC, "09:41").
-    Restored { at: String },
+    Restored {
+        at: String,
+    },
     /// A second crash within a minute: the document is read-only now (the editor is no longer live).
     ReadOnly,
 }
@@ -257,7 +267,6 @@ impl Live {
             }
         }
     }
-
 }
 
 impl Host for Live {
@@ -351,6 +360,10 @@ impl Host for Live {
         self.host.set_flush_sink(sink);
     }
 
+    fn save_not_landed(&mut self) {
+        self.host.save_not_landed();
+    }
+
     fn guarded(&self) -> Vec<beebeeb_office_protocol::office::DroppedPart> {
         self.host.guarded()
     }
@@ -380,11 +393,13 @@ impl Host for Live {
                     id,
                     purpose,
                     revision,
+                    content,
                     bytes,
                 } => HostEdit::Saved {
                     id: self.answered(id),
                     purpose,
                     revision,
+                    content,
                     bytes,
                 },
                 EditEvent::Failed { id, why } => HostEdit::Failed {
@@ -502,6 +517,9 @@ struct Held {
     /// view claims (an `Edited` drops what it names).
     #[cfg(test)]
     revision: u64,
+    /// An edit redrew what this shows: it stays on screen (its pixels are the nearest to the truth) until the picture
+    /// asked again replaces it.
+    stale: bool,
 }
 
 /// One ask on its way.
@@ -528,12 +546,58 @@ struct Pictures {
     revision: u64,
 }
 
+/// A key's typing latency being measured: the pictures its edit redrew that the window wants, and when it was typed.
+struct Measure {
+    start: Instant,
+    waiting: HashSet<OfficePicture>,
+}
+
+/// Stats are asked once typing pauses this long.
+const STATS_PAUSE: Duration = Duration::from_millis(300);
+
+/// When the words are next asked, and whether a timer thread waits for it.
+#[derive(Default)]
+struct StatsDue {
+    at: Option<Instant>,
+    armed: bool,
+}
+
 impl Pictures {
     /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: an edit sent after
     /// the ask cancelled it already (`OfficeView::sent`), so what comes back was drawn after the last edit sent.
     fn drop_where(&mut self, gone: impl Fn(&OfficePicture) -> bool) {
         self.held.retain(|key, _| !gone(key));
         self.refused.retain(|key| !gone(key));
+    }
+
+    /// An edit redrew the pictures `hit` names: what is held of them stays, marked stale, and what is on its way
+    /// for them (asked before the edit's answer) ends; returns those cancelled asks' ids and the keys that will be
+    /// asked again because the window wants them.
+    fn stale_where(&mut self, hit: impl Fn(&OfficePicture) -> bool) -> (Vec<u64>, HashSet<OfficePicture>) {
+        let turn = self.turn;
+        let mut waiting = HashSet::new();
+        for (key, held) in self.held.iter_mut() {
+            if hit(key) {
+                held.stale = true;
+                if held.wanted.saturating_add(1) >= turn {
+                    waiting.insert(*key);
+                }
+            }
+        }
+        self.refused.retain(|key| !hit(key));
+        let ended: Vec<u64> = self
+            .out
+            .iter()
+            .filter(|(_, out)| hit(&out.key))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ended {
+            if let Some(out) = self.out.remove(id) {
+                self.asking.remove(&out.key);
+                waiting.insert(out.key);
+            }
+        }
+        (ended, waiting)
     }
 
     fn forget(&mut self) {
@@ -638,20 +702,47 @@ pub(crate) struct OfficeView {
     copies: Vec<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
+    /// The content id of what a helper restart reopens: the last bytes the helper handed over (a snapshot or a save,
+    /// the worker holds the newest), else the opened document (0). `None`: not known.
+    held: Option<u64>,
+    /// How the window is woken (the editor's own, unthrottled): the stats timer rings it when typing pauses.
+    wake: Option<Wake>,
+    /// When the words are next asked ([`STATS_PAUSE`] after the last edit).
+    stats: Arc<Mutex<StatsDue>>,
+    /// When each edit not yet answered was sent, oldest first.
+    keys: VecDeque<Instant>,
+    /// The keys whose redrawn pictures are not all on screen yet.
+    measures: Vec<Measure>,
+    /// Key-to-pixels times of this document, in ms (logged as p50/p95 when it closes).
+    samples: Vec<u64>,
+    /// The open's clock until its first page is drawn (then None).
+    open_times: Option<OpenTimes>,
 }
 
 /// The document as the helper serialised it, for request `id`.
 pub(crate) struct SavedBytes {
     pub(crate) id: u64,
     pub(crate) revision: u64,
+    pub(crate) content: u64,
     pub(crate) bytes: Zeroizing<Vec<u8>>,
+}
+
+/// What the server answered a save whose bytes the view handed over ([`OfficeView::save_answered`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveAnswer {
+    /// The server confirmed it (`Settled::Saved`).
+    Landed,
+    /// Stored on this PC, not sent yet (`Settled::Queued`): the draft goes once the upload lands.
+    Queued,
+    /// Conflict, failed or refused: nothing holds the edits but this PC's draft.
+    NotLanded,
 }
 
 /// Where a save the view asked for stands.
 pub(crate) enum SaveWait {
     Waiting,
-    /// The document's bytes and the revision they are.
-    Done(Zeroizing<Vec<u8>>, u64),
+    /// The document's bytes, the revision they are and the content state.
+    Done(Zeroizing<Vec<u8>>, u64, u64),
     /// The helper refused it, or stopped: nothing will come.
     Failed,
 }
@@ -665,13 +756,76 @@ fn view_kind(kind: EditKind) -> OfficeKind {
     }
 }
 
+/// What the read of the bytes took, noted by the reading worker for the view opened on them next (one open at a time).
+static LAST_READ: Mutex<Option<ReadNote>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ReadNote {
+    here: bool,
+    pressed: Instant,
+    read_ms: u64,
+}
+
+/// The reading worker: the bytes are in hand `read_ms` after the press at `pressed`; `here`: the copy on this Mac.
+pub(crate) fn note_open_read(here: bool, pressed: Instant, read_ms: u64) {
+    if let Ok(mut last) = LAST_READ.lock() {
+        *last = Some(ReadNote { here, pressed, read_ms });
+    }
+}
+
+/// One open's clock, from the press to the first page drawn. Logs once, as numbers: no name, no path.
+struct OpenTimes {
+    note: ReadNote,
+    opened: Instant,
+    loaded: Option<Instant>,
+}
+
+impl OpenTimes {
+    /// The note the reader left (none: a new document, or a test's view, is not timed).
+    fn take() -> Option<OpenTimes> {
+        let note = LAST_READ.lock().ok()?.take()?;
+        Some(OpenTimes {
+            note,
+            opened: Instant::now(),
+            loaded: None,
+        })
+    }
+
+    fn mark_loaded(&mut self) {
+        self.loaded.get_or_insert_with(Instant::now);
+    }
+
+    /// The first page is drawn: the one line of this open.
+    fn finish(self) {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let loaded = self.loaded.unwrap_or(self.opened);
+        let (total_ms, load_ms, first_page_ms) = (
+            ms(self.note.pressed.elapsed()),
+            ms(loaded.saturating_duration_since(self.opened)),
+            ms(loaded.elapsed()),
+        );
+        // The product build has no tracing subscriber on stderr; the phases line (macos_xpc) uses eprintln, so this does too.
+        eprintln!(
+            "office open: total total_ms={total_ms} read_ms={} here={} load_ms={load_ms} first_page_ms={first_page_ms}",
+            self.note.read_ms, self.note.here
+        );
+        tracing::info!(
+            total_ms,
+            read_ms = self.note.read_ms,
+            here = self.note.here,
+            load_ms,
+            first_page_ms,
+            "office open: total"
+        );
+    }
+}
+
 impl OfficeView {
     /// Start the renderer for `bytes` (moved in, never copied elsewhere). Returns at once. A `.ppt` starts nothing: its
     /// bytes are dropped (wiped) unread, and the view says there is no preview for this type.
     pub(crate) fn open(helper: &Path, kind: OfficeKind, bytes: Zeroizing<Vec<u8>>, wake: Wake) -> OfficeView {
-        let host = doc_kind(kind).map(|doc| {
-            Box::new(Live::new(OfficeHost::open(helper, doc, bytes, wake))) as Box<dyn Host>
-        });
+        let host =
+            doc_kind(kind).map(|doc| Box::new(Live::new(OfficeHost::open(helper, doc, bytes, wake))) as Box<dyn Host>);
         OfficeView::on(host, kind)
     }
 
@@ -684,7 +838,9 @@ impl OfficeView {
         wake: Wake,
         scratch: Option<ScratchStore>,
     ) -> OfficeView {
-        let host = Box::new(Live::new(OfficeHost::open_edit_scratch(helper, kind, bytes, wake, scratch))) as Box<dyn Host>;
+        let host = Box::new(Live::new(OfficeHost::open_edit_scratch(
+            helper, kind, bytes, wake, scratch,
+        ))) as Box<dyn Host>;
         OfficeView::editing_on(host, kind)
     }
 
@@ -696,7 +852,9 @@ impl OfficeView {
         wake: Wake,
         scratch: Option<ScratchStore>,
     ) -> OfficeView {
-        let host = Box::new(Live::new(OfficeHost::new_doc_scratch(helper, kind, template, wake, scratch))) as Box<dyn Host>;
+        let host = Box::new(Live::new(OfficeHost::new_doc_scratch(
+            helper, kind, template, wake, scratch,
+        ))) as Box<dyn Host>;
         OfficeView::editing_on(host, kind)
     }
 
@@ -711,6 +869,7 @@ impl OfficeView {
     /// state now.
     pub(crate) fn on(host: Option<Box<dyn Host>>, kind: OfficeKind) -> OfficeView {
         let host = if doc_kind(kind).is_some() { host } else { None };
+        let host_live = host.is_some();
         let mut view = OfficeView {
             host: RefCell::new(host),
             kind,
@@ -735,6 +894,13 @@ impl OfficeView {
             failed: Vec::new(),
             copies: Vec::new(),
             tap: None,
+            held: Some(0),
+            wake: None,
+            stats: Arc::default(),
+            keys: VecDeque::new(),
+            measures: Vec::new(),
+            samples: Vec::new(),
+            open_times: if host_live { OpenTimes::take() } else { None },
         };
         let state = match view.host.get_mut() {
             Some(host) => host.state(),
@@ -744,13 +910,30 @@ impl OfficeView {
         view
     }
 
+    /// As `set_recovery`, for a session opened on the restored draft (no saved content id holds it).
+    pub(crate) fn set_recovery_restored(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
+        self.set_recovery(recovery, file_id, base);
+        if let Some(tap) = &mut self.tap {
+            tap.not_clean();
+            // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
+            if let Some(host) = self.host.get_mut() {
+                host.set_flush_sink(tap.sink(false));
+            }
+        }
+    }
+
     /// Keep the snapshots this editing session hands over as `file_id`'s recovery blob (edited from version `base`).
     pub(crate) fn set_recovery(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         // A lock seals the unsaved work through the same door, on the host's thread, before the session ends.
         if let Some(host) = self.host.get_mut() {
-            host.set_flush_sink(recovery.sink(file_id, base));
+            host.set_flush_sink(recovery.sink(file_id, base, true));
         }
         self.tap = Some(recovery::Tap::new(recovery, file_id, base));
+    }
+
+    /// The window's wake for this session: rung when typing pauses and the words are due.
+    pub(crate) fn set_wake(&mut self, wake: Wake) {
+        self.wake = Some(wake);
     }
 
     /// Queue an answer for the editor (the source's restore).
@@ -805,6 +988,7 @@ impl OfficeView {
             }
         }
         self.pump_edit();
+        self.stats_if_due();
         self.end_turn();
         let model = self.model.get_mut();
         if let Some(closing) = model.closing.take() {
@@ -818,9 +1002,13 @@ impl OfficeView {
         let mut pictures = self.pictures.borrow_mut();
         let turn = pictures.turn;
         pictures.wanted.insert(which);
-        if let Some(held) = pictures.held.get_mut(&which) {
+        // A stale picture stays up while its replacement is asked: never a blank between an edit and its pixels.
+        let kept = pictures.held.get_mut(&which).map(|held| {
             held.wanted = turn;
-            return Some(held.pixels.clone());
+            (held.pixels.clone(), held.stale)
+        });
+        if let Some((pixels, false)) = &kept {
+            return Some(pixels.clone());
         }
         if let Some(id) = pictures.asking.get(&which).copied() {
             if let Some(out) = pictures.out.get_mut(&id) {
@@ -845,7 +1033,10 @@ impl OfficeView {
                 Asked::NotNow => {}
             }
         }
-        pictures.nearest(which)
+        match kept {
+            Some((pixels, _)) => Some(pixels),
+            None => pictures.nearest(which),
+        }
     }
 
     /// Ask the host for `which`.
@@ -939,6 +1130,14 @@ impl OfficeView {
 
     /// End the renderer and drop every picture and the text the body holds.
     pub(crate) fn close(&mut self, why: CloseWhy) {
+        crate::office_log::typing_closed(&mut self.samples);
+        if let Some(tap) = &mut self.tap {
+            tap.closing();
+        }
+        self.samples.clear();
+        self.keys.clear();
+        self.measures.clear();
+        self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).at = None;
         if let Some(host) = self.host.get_mut() {
             host.close(why);
         }
@@ -963,12 +1162,19 @@ impl OfficeView {
     /// What the editor's guard said editing would drop: the document is open read-only in the viewer. Empty: not
     /// guarded (or no renderer).
     pub(crate) fn guarded(&self) -> Vec<beebeeb_office_protocol::office::DroppedPart> {
-        self.host.borrow().as_ref().map(|host| host.guarded()).unwrap_or_default()
+        self.host
+            .borrow()
+            .as_ref()
+            .map(|host| host.guarded())
+            .unwrap_or_default()
     }
 
     /// The renderer ended or failed (not opening, not open): nothing more comes of it.
     pub(crate) fn ended(&self) -> bool {
-        !matches!(self.model.borrow().phase, Phase::Pages(_) | Phase::Sheets(_) | Phase::State(ViewState::Opening))
+        !matches!(
+            self.model.borrow().phase,
+            Phase::Pages(_) | Phase::Sheets(_) | Phase::State(ViewState::Opening)
+        )
     }
 
     /// The body as it is now (a save's answer carries it: the document stays as it is on screen).
@@ -1002,7 +1208,25 @@ impl OfficeView {
     }
 
     pub(crate) fn edit(&mut self, op: EditOp) -> bool {
-        self.send(|host| host.edit(op)).is_some()
+        if self.kind != OfficeKind::Docx {
+            return self.send(|host| host.edit(op)).is_some();
+        }
+        // A document's key ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and
+        // only those are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
+        if !self.can_edit() {
+            return false;
+        }
+        let Some(host) = self.host.get_mut().as_mut() else {
+            return false;
+        };
+        if host.edit(op).is_none() {
+            return false;
+        }
+        self.model.get_mut().stale_inflight();
+        if self.keys.len() < 256 {
+            self.keys.push_back(Instant::now());
+        }
+        true
     }
 
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
@@ -1040,8 +1264,9 @@ impl OfficeView {
     pub(crate) fn save_wait(&mut self, request: u64) -> SaveWait {
         self.pump_edit();
         if let Some(at) = self.saved.iter().position(|saved| saved.id == request) {
+            // The draft stays: only the server's answer ([`OfficeView::save_answered`]) says the save holds it.
             let saved = self.saved.remove(at);
-            return SaveWait::Done(saved.bytes, saved.revision);
+            return SaveWait::Done(saved.bytes, saved.revision, saved.content);
         }
         if let Some(at) = self.failed.iter().position(|id| *id == request) {
             self.failed.remove(at);
@@ -1050,6 +1275,34 @@ impl OfficeView {
         match self.model.get_mut().phase {
             Phase::Pages(_) | Phase::Sheets(_) => SaveWait::Waiting,
             _ => SaveWait::Failed,
+        }
+    }
+
+    /// The server answered the save of content id `content` (the bytes [`OfficeView::save_wait`] handed over).
+    /// Landed: that is the saved document, a draft equal to it goes. Queued: saved here, the draft stays until the
+    /// upload lands. Not landed: the edits are unsaved again; the worker counts them again (a lock seals them) and a
+    /// fresh snapshot is asked, so the draft holds what the save would have.
+    pub(crate) fn save_answered(&mut self, content: u64, answer: SaveAnswer) {
+        match answer {
+            SaveAnswer::Landed => {
+                if let Some(tap) = &mut self.tap {
+                    tap.saved(content);
+                }
+            }
+            SaveAnswer::Queued => {
+                if let Some(tap) = &mut self.tap {
+                    tap.queued(content);
+                }
+            }
+            SaveAnswer::NotLanded => {
+                let can_edit = self.can_edit();
+                if let Some(host) = self.host.get_mut() {
+                    host.save_not_landed();
+                    if can_edit && self.tap.is_some() {
+                        let _ = host.save_bytes(Purpose::Snapshot);
+                    }
+                }
+            }
         }
     }
 
@@ -1069,6 +1322,9 @@ impl OfficeView {
         for event in events {
             match event {
                 HostEdit::Edited(edited) => {
+                    if let Some(tap) = &mut self.tap {
+                        tap.edited(edited.content);
+                    }
                     self.apply_edited(&edited);
                     self.edit_out.push_back(EditAnswer::Edited(*edited));
                 }
@@ -1083,14 +1339,30 @@ impl OfficeView {
                 // A snapshot (the host's own timer) is kept as the file's recovery blob and never reaches a save.
                 HostEdit::Saved {
                     purpose: Purpose::Snapshot,
+                    content,
                     bytes,
                     ..
                 } => {
-                    if let Some(tap) = &self.tap {
+                    self.held = Some(content);
+                    if let Some(tap) = &mut self.tap {
                         tap.keep(&bytes);
                     }
                 }
-                HostEdit::Saved { id, revision, bytes, .. } => self.saved.push(SavedBytes { id, revision, bytes }),
+                HostEdit::Saved {
+                    id,
+                    revision,
+                    content,
+                    bytes,
+                    ..
+                } => {
+                    self.held = Some(content);
+                    self.saved.push(SavedBytes {
+                        id,
+                        revision,
+                        content,
+                        bytes,
+                    });
+                }
                 // A copy the helper could not answer at all is said; any other refusal waits for who asked it.
                 HostEdit::Failed { id, too_large } => match self.copies.iter().position(|copy| *copy == id) {
                     Some(at) => {
@@ -1101,7 +1373,11 @@ impl OfficeView {
                     }
                     None => self.failed.push(id),
                 },
-                HostEdit::Restored { at } => self.edit_out.push_back(EditAnswer::Restored { at }),
+                // The restarted helper's content ids start again at 0 on what it reopened.
+                HostEdit::Restored { at } => {
+                    let content = self.held.replace(0);
+                    self.edit_out.push_back(EditAnswer::Restored { at, content });
+                }
                 HostEdit::ReadOnly => self.edit_out.push_back(EditAnswer::Stopped),
             }
         }
@@ -1120,12 +1396,13 @@ impl OfficeView {
                 let sheets: HashSet<u32> = edited.cells.iter().map(|(sheet, _)| *sheet).collect();
                 if matches!(edited.dirty, Dirty::All) || !sheets.is_empty() {
                     let all = matches!(edited.dirty, Dirty::All);
-                    pictures.drop_where(|key| {
-                        matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet))
-                    });
+                    pictures.drop_where(
+                        |key| matches!(key, OfficePicture::Anchor { sheet, .. } if all || sheets.contains(sheet)),
+                    );
                 }
                 self.model.get_mut().edited_cells(&edited.cells);
             }
+            OfficeKind::Docx => self.stale_pictures(edited, everything),
             _ if everything => pictures.drop_where(|_| true),
             _ => {
                 let pages: HashSet<u32> = match &edited.dirty {
@@ -1148,12 +1425,152 @@ impl OfficeView {
         // The words and the outline of a document are read again (what is drawn is of the revision it claims).
         if kind == OfficeKind::Docx {
             let regrown = edited.pages.is_some() || matches!(edited.dirty, Dirty::All);
-            if let Some(host) = self.host.get_mut() {
-                host.request_stats();
-                if regrown {
-                    host.request_outline();
-                }
+            self.stats_later();
+            if regrown && let Some(host) = self.host.get_mut() {
+                host.request_outline();
             }
+        }
+    }
+
+    /// A document's `Edited`: what its dirty rects hit stays on screen, marked stale, and is asked again when the window
+    /// wants it; an ask on its way for it ends; a tile no rect hits is left alone.
+    fn stale_pictures(&mut self, edited: &Edited, everything: bool) {
+        let scales = |key: &OfficePicture| match *key {
+            OfficePicture::Tile {
+                zoom_pct,
+                dpi,
+                col,
+                row,
+                page,
+            } => Some((page, scale_of(zoom_pct, dpi), col, row)),
+            _ => None,
+        };
+        let sizes = self.model.get_mut().sizes.clone();
+        let rects: Vec<_> = match &edited.dirty {
+            Dirty::Rects(rects) => rects.clone(),
+            Dirty::All => Vec::new(),
+        };
+        let hit = |key: &OfficePicture| match *key {
+            OfficePicture::Page { page, .. } | OfficePicture::Thumb { slide: page, .. } => {
+                everything || rects.iter().any(|rect| rect.page == page)
+            }
+            OfficePicture::Tile { .. } => {
+                let Some((page, scale, col, row)) = scales(key) else {
+                    return false;
+                };
+                if everything {
+                    return true;
+                }
+                let Some(region) = sizes
+                    .get(page as usize)
+                    .and_then(|size| tile_region(size, scale, col, row))
+                else {
+                    return true;
+                };
+                rects.iter().filter(|rect| rect.page == page).any(|rect| {
+                    let (x0, y0) = ((rect.rect.x * scale).floor(), (rect.rect.y * scale).floor());
+                    let (x1, y1) = (
+                        ((rect.rect.x + rect.rect.w) * scale).ceil(),
+                        ((rect.rect.y + rect.rect.h) * scale).ceil(),
+                    );
+                    x0 < (region.x + region.w) as f32
+                        && x1 > region.x as f32
+                        && y0 < (region.y + region.h) as f32
+                        && y1 > region.y as f32
+                })
+            }
+            OfficePicture::Anchor { .. } => false,
+        };
+        let (ended, waiting) = self.pictures.get_mut().stale_where(hit);
+        if let Some(host) = self.host.get_mut() {
+            for id in ended {
+                host.cancel(id);
+            }
+        }
+        // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
+        let start = self.keys.pop_front().unwrap_or_else(Instant::now);
+        for older in &mut self.measures {
+            older.waiting.retain(|key| !waiting.contains(key));
+        }
+        self.measures.retain(|older| !older.waiting.is_empty());
+        if waiting.is_empty() {
+            self.record(start);
+        } else {
+            self.measures.push(Measure { start, waiting });
+        }
+    }
+
+    /// A picture of `key` is held: the keys waiting for it may be on screen now.
+    fn drawn(&mut self, key: OfficePicture) {
+        let mut done = Vec::new();
+        for measure in &mut self.measures {
+            measure.waiting.remove(&key);
+            if measure.waiting.is_empty() {
+                done.push(measure.start);
+            }
+        }
+        self.measures.retain(|measure| !measure.waiting.is_empty());
+        for start in done {
+            self.record(start);
+        }
+    }
+
+    fn record(&mut self, start: Instant) {
+        let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if self.samples.len() < 10_000 {
+            self.samples.push(ms);
+        }
+        crate::office_log::typing_key(ms);
+    }
+
+    /// The words are asked once typing pauses: this edit moves the due time, and a timer rings the window then.
+    fn stats_later(&mut self) {
+        let mut due = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        due.at = Some(Instant::now() + STATS_PAUSE);
+        let Some(wake) = self.wake.clone() else {
+            return;
+        };
+        if due.armed {
+            return;
+        }
+        due.armed = true;
+        let shared = self.stats.clone();
+        let spawned = std::thread::Builder::new().name("office-stats".into()).spawn(move || {
+            loop {
+                let wait = {
+                    let mut due = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match due.at {
+                        Some(at) if at > Instant::now() => at - Instant::now(),
+                        Some(_) => {
+                            due.armed = false;
+                            break;
+                        }
+                        None => {
+                            due.armed = false;
+                            return;
+                        }
+                    }
+                };
+                std::thread::sleep(wait);
+            }
+            wake();
+        });
+        if spawned.is_err() {
+            due.armed = false;
+        }
+    }
+
+    /// Typing paused: ask for the words once.
+    fn stats_if_due(&mut self) {
+        let due = {
+            let mut due = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match due.at {
+                Some(at) if at <= Instant::now() => due.at.take().is_some(),
+                _ => false,
+            }
+        };
+        if due && let Some(host) = self.host.get_mut() {
+            host.request_stats();
         }
     }
 
@@ -1294,6 +1711,15 @@ impl OfficeView {
             wipe_state(state);
             return;
         }
+        match phase {
+            Phase::Pages(_) | Phase::Sheets(_) => {
+                if let Some(times) = self.open_times.as_mut() {
+                    times.mark_loaded();
+                }
+            }
+            Phase::State(ViewState::Opening) => {}
+            _ => self.open_times = None,
+        }
         // Whatever was open before goes, whatever this one is.
         self.forget();
         // An editing session that ends is told once: the document on screen is no longer live.
@@ -1405,8 +1831,13 @@ impl OfficeView {
                 wanted: out.wanted,
                 #[cfg(test)]
                 revision: pictures.revision,
+                stale: false,
             },
         );
+        self.drawn(out.key);
+        if let Some(times) = self.open_times.take() {
+            times.finish();
+        }
         if missing_content {
             let model = self.model.get_mut();
             match &mut model.body {
@@ -1552,4 +1983,47 @@ fn set_deck_count(deck: &mut DeckBody, count: u32) {
     deck.view.slides = (1..=count).map(|n| SlideThumb { n }).collect();
     deck.view.count = count;
     deck.view.current = deck.view.current.clamp(1, count.max(1));
+}
+
+#[cfg(test)]
+mod open_total_tests {
+    use super::*;
+    use crate::log_file::{AppLog, FILE_NAME, MAX_FILE_BYTES};
+
+    /// One line per open, the numbers in order, nothing of the file; a second finish (a second picture) writes nothing.
+    #[test]
+    fn open_total_line_once_in_order_without_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AppLog::open(dir.path(), MAX_FILE_BYTES).expect("the log opens");
+        tracing::subscriber::with_default(log, || {
+            let note = ReadNote {
+                here: true,
+                pressed: Instant::now(),
+                read_ms: 42,
+            };
+            let mut times = OpenTimes {
+                note,
+                opened: Instant::now(),
+                loaded: None,
+            };
+            times.mark_loaded();
+            let mut slot = Some(times);
+            for _ in 0..2 {
+                if let Some(times) = slot.take() {
+                    times.finish();
+                }
+            }
+        });
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("office open: total")).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let at = |key: &str| lines[0].find(key).unwrap_or_else(|| panic!("{key} in {}", lines[0]));
+        let order = ["total_ms=", "read_ms=42", "here=true", "load_ms=", "first_page_ms="].map(at);
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "fields in order: {}", lines[0]);
+        assert!(
+            !lines[0].contains('/') && !lines[0].contains('\\'),
+            "no path: {}",
+            lines[0]
+        );
+    }
 }

@@ -26,6 +26,8 @@ pub enum DesktopApiError {
     HttpStatus {
         status: reqwest::StatusCode,
         snippet: String,
+        /// The `Retry-After` seconds of a 429/503 (delta-seconds form only; an HTTP-date is ignored).
+        retry_after_secs: Option<u64>,
     },
     /// An upload init refused with 409: the class, and the plan reason when the
     /// server named one.
@@ -63,6 +65,26 @@ impl Listing {
     }
 }
 
+impl DesktopApiError {
+    /// dm-119: the pause a failed snapshot request asks for, in seconds clamped to [60, 1800]: a 429/503 asks for one
+    /// (its `Retry-After`, else the 60 s minimum); any other failure asks for none.
+    pub fn snapshot_retry_after(&self) -> Option<i64> {
+        let Self::HttpStatus {
+            status,
+            retry_after_secs,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if status.as_u16() != 429 && status.as_u16() != 503 {
+            return None;
+        }
+        let secs = retry_after_secs.map_or(i64::MIN, |s| i64::try_from(s).unwrap_or(i64::MAX));
+        Some(secs.clamp(60, 1800))
+    }
+}
+
 impl From<reqwest::Error> for DesktopApiError {
     fn from(error: reqwest::Error) -> Self {
         DesktopApiError::Transport(error)
@@ -73,7 +95,7 @@ impl std::fmt::Display for DesktopApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DesktopApiError::Transport(error) => error.fmt(f),
-            DesktopApiError::HttpStatus { status, snippet } => write!(f, "HTTP {status}: {snippet}"),
+            DesktopApiError::HttpStatus { status, snippet, .. } => write!(f, "HTTP {status}: {snippet}"),
             DesktopApiError::InitConflict(error) => error.fmt(f),
             DesktopApiError::UploadRefused(error) => error.fmt(f),
             DesktopApiError::UpgradeRequired(error) => error.fmt(f),
