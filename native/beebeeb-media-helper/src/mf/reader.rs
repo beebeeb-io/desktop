@@ -346,6 +346,7 @@ impl SystemVideo {
     /// edit's start taken off, so the first frame came at 80 ms, not 0. The audio clock also starts at 0.
     fn find_origin(&mut self) -> Result<(), ErrorCode> {
         if let Some((sample, at_ms)) = self.take_sample()? {
+            eprintln!("DM236 raw first sample {at_ms} ms");
             self.origin_ms = at_ms;
             self.pending = Some((sample, at_ms));
         }
