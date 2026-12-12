@@ -17,15 +17,15 @@
 //! `viewers::doc_mut(&mut State) -> Option<&mut DocBody>` and `viewers::open_doc(&mut State, OpenFile) -> bool` calls,
 //! the window arm calling [`window`], and the key route calling [`DocBody::on_key`].
 
-use rune::{Color, Cx, El, Icon, Key, Mods, Pixels, SurfaceFit, TextStyle, col, el, row};
 use beebeeb_office_protocol::office::EditKind;
+use rune::{Color, Cx, El, Icon, Key, Mods, Pixels, SurfaceFit, TextStyle, col, el, row};
 use zeroize::Zeroize;
 
-use crate::theme::scale::{self as sc, space};
-use crate::State;
 use super::edit::{EditUi, ime, word};
+use crate::State;
 use crate::frames::viewers::{self, Ui};
 use crate::theme::icons;
+use crate::theme::scale::{self as sc, space};
 use crate::theme::tokens::{self, Theme, type_};
 use crate::ui::{caption, kit, sidebar};
 
@@ -83,6 +83,8 @@ pub struct DocBody {
     /// The editor asked to show the caret once it has moved: where it stood (page, x, y in points) when it was asked
     /// (`edit::word`). `None`: nothing is asked.
     pub reveal: Option<(u32, f32, f32)>,
+    /// The zoom is the fit-page one (DM-235): it follows the stage's size until the user picks a zoom himself.
+    pub fit: bool,
 }
 
 /// Counts only, never a heading or a word.
@@ -94,6 +96,8 @@ impl std::fmt::Debug for DocBody {
 
 pub const ZOOM_MIN: u16 = 50;
 pub const ZOOM_MAX: u16 = 200;
+/// The most a fit-page zoom goes to (a very large window).
+pub const FIT_MAX: u16 = 300;
 const ZOOM_STEP: u16 = 10;
 
 impl DocBody {
@@ -107,7 +111,38 @@ impl DocBody {
             outline_open: true,
             scroll_y: 0.0,
             reveal: None,
+            fit: true,
         }
+    }
+
+    /// The zoom, in per cent, at which page 1 shows whole in a stage of `stage_w` x `stage_h` points, less the
+    /// stage's own margin: the smaller of the two fits, rounded down, within [`ZOOM_MIN`, `FIT_MAX`].
+    pub fn fit_zoom(&self, stage_w: f32, stage_h: f32) -> u16 {
+        let (w_pt, h_pt) = size_pt(self, 1);
+        let aw = stage_w - 2.0 * scroll::PAD_TOP;
+        let ah = stage_h - 2.0 * scroll::PAD_TOP;
+        let by_w = aw / PAGE_W;
+        let by_h = ah * w_pt / h_pt / PAGE_W;
+        let z = (by_w.min(by_h) * 100.0).floor();
+        if z.is_finite() {
+            z.clamp(f32::from(ZOOM_MIN), f32::from(FIT_MAX)) as u16
+        } else {
+            100
+        }
+    }
+
+    /// The stage was laid out at `stage_w` x `stage_h`: while the zoom is the fit one it follows. `true`: it changed.
+    pub fn refit(&mut self, stage_w: f32, stage_h: f32) -> bool {
+        if !self.fit || stage_w < 1.0 || stage_h < 1.0 {
+            return false;
+        }
+        let z = self.fit_zoom(stage_w, stage_h);
+        if z == self.view.zoom {
+            return false;
+        }
+        self.view.zoom = z;
+        self.go_to_page(self.page);
+        true
     }
 
     /// Show page `n` at the top of the stage (clamped to the document). The stage's viewport is moved there by
@@ -133,11 +168,13 @@ impl DocBody {
 
     /// A zoom keeps the page in view: it is shown from its top at the new size.
     pub fn zoom_in(&mut self) {
+        self.fit = false;
         self.view.zoom = (self.view.zoom + ZOOM_STEP).min(ZOOM_MAX);
         self.go_to_page(self.page);
     }
 
     pub fn zoom_out(&mut self) {
+        self.fit = false;
         self.view.zoom = self.view.zoom.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
         self.go_to_page(self.page);
     }
@@ -159,6 +196,7 @@ impl DocBody {
             Key::Command('+') | Key::Command('=') if command => self.zoom_in(),
             Key::Command('-') if command => self.zoom_out(),
             Key::Command('0') if command => {
+                self.fit = false;
                 self.view.zoom = 100;
                 self.go_to_page(self.page);
             }
@@ -563,7 +601,13 @@ pub enum Pictures<'a> {
 /// The pages on grey in the stage's viewport (`docs_scroll`). Every page keeps its box, so the scroll height is right;
 /// live, only the pages near the screen ask the renderer for a picture, and the rest are blank paper of their size; the
 /// fixture draws its pages as it always did.
-fn stage(doc: &DocBody, pics: &Pictures, stage_rect: Option<[f32; 4]>, ed: Option<(&EditUi, Option<El>)>, t: &Theme) -> El {
+fn stage(
+    doc: &DocBody,
+    pics: &Pictures,
+    stage_rect: Option<[f32; 4]>,
+    ed: Option<(&EditUi, Option<El>)>,
+    t: &Theme,
+) -> El {
     let count = doc.view.pages.max(1);
     let mut pages = col()
         .key("pages")
@@ -740,6 +784,7 @@ fn window_with(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: &DocBody, pics: &Pic
     } else {
         cx.layout_with(scroll::STAGE, |r| [0.0, r[1], 0.0, 0.0])
     };
+    // zoom_in/zoom_out above are the zoom the user picks; with none picked, the stage's size sets it (`scroll::viewport`).
     let mut body = row()
         .key("viewer-row")
         .grow(1.0)
@@ -763,7 +808,10 @@ fn window_with(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: &DocBody, pics: &Pic
         .min_w(0.0)
         .h_full()
         .fill(t.bg)
-        .child(super::band(viewers::office::toolbar(s, ui, false, &t), super::PANE_TOOLBAR));
+        .child(super::band(
+            viewers::office::toolbar(s, ui, false, &t),
+            super::PANE_TOOLBAR,
+        ));
     if doc.view.older_format {
         main = main.child(note(&t));
     }
@@ -774,14 +822,12 @@ fn window_with(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: &DocBody, pics: &Pic
             .child(body)
             .child(super::band(status(doc, &t), super::PANE_STATUS)),
     };
-    let mut under = el().key("under-caption").grow(1.0).min_h(0.0).w_full().child(
-        row()
-            .key("body")
-            .w_full()
-            .h_full()
-            .child(side_bar)
-            .child(main),
-    );
+    let mut under = el()
+        .key("under-caption")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(row().key("body").w_full().h_full().child(side_bar).child(main));
     if let Some(over) = viewers::office_over::over(ui, &t) {
         under = under.child(over);
     }
@@ -997,7 +1043,11 @@ mod tests {
         press_with(&mut rt, Key::Command('+'), ctrl());
         assert_eq!(doc(&mut rt).view.zoom, 110);
         press_with(&mut rt, Key::Command('0'), ctrl());
-        assert_eq!(doc(&mut rt).view.zoom, 100, concat!(beebeeb_engine::primary_key!(), "0 is the actual size"));
+        assert_eq!(
+            doc(&mut rt).view.zoom,
+            100,
+            concat!(beebeeb_engine::primary_key!(), "0 is the actual size")
+        );
         press_with(&mut rt, Key::Command('+'), ctrl());
         for _ in 0..20 {
             press_with(&mut rt, Key::Command('-'), ctrl());
@@ -1008,6 +1058,62 @@ mod tests {
             d.zoom_in();
         }
         assert_eq!(d.view.zoom, ZOOM_MAX);
+    }
+
+    fn a4_body() -> DocBody {
+        let mut view = docs_fixture::view();
+        view.page_sizes_pt = vec![(595.0, 842.0); view.pages as usize];
+        DocBody::new(view, "English (UK)")
+    }
+
+    /// DM-235: an A4 page fits by height in a wide, short stage and by width in a narrow, tall one.
+    #[test]
+    fn office_docs_fit_page_by_the_smaller_side() {
+        let d = a4_body();
+        let pad = 2.0 * scroll::PAD_TOP;
+        // Wide and short: the height decides.
+        let z = d.fit_zoom(1600.0, 700.0);
+        let want = ((700.0 - pad) * 595.0 / 842.0 / PAGE_W * 100.0).floor() as u16;
+        assert_eq!(z, want);
+        assert!(f32::from(z) / 100.0 * PAGE_W * 842.0 / 595.0 <= 700.0 - pad);
+        // Narrow and tall: the width decides.
+        let z = d.fit_zoom(500.0, 1600.0);
+        assert_eq!(z, ((500.0 - pad) / PAGE_W * 100.0).floor() as u16);
+        // Never past the bounds.
+        assert_eq!(d.fit_zoom(10.0, 10.0), ZOOM_MIN);
+        assert_eq!(d.fit_zoom(9000.0, 9000.0), FIT_MAX);
+    }
+
+    /// DM-235: the stage's size sets the zoom until the user presses + (or -, or the actual size); then a resize leaves it.
+    #[test]
+    fn office_docs_refit_stops_when_the_user_zooms() {
+        let mut d = a4_body();
+        assert!(d.refit(1600.0, 700.0));
+        let fitted = d.view.zoom;
+        assert!(!d.refit(1600.0, 700.0), "the same size changes nothing");
+        assert!(d.refit(900.0, 1200.0) && d.view.zoom != fitted, "a resize refits");
+        d.zoom_in();
+        let chosen = d.view.zoom;
+        assert!(!d.refit(1600.0, 700.0));
+        assert_eq!(d.view.zoom, chosen);
+    }
+
+    /// DM-235: a document that opens fitted shows the percent it is drawn at.
+    #[test]
+    fn office_docs_fit_label_equals_the_zoom() {
+        let mut state = init();
+        scene_docx(&mut state);
+        viewers::doc_mut(&mut state).expect("a document").fit = true;
+        let mut rt = runtime_of(state, false);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let d = doc(&mut rt);
+        assert_eq!(
+            find(&rt, "zoom").and_then(|e| e.text),
+            Some(format!("{}%", d.view.zoom))
+        );
+        let [_, _, sw, sh] = find(&rt, scroll::STAGE).expect("the stage").rect;
+        assert_eq!(d.view.zoom, d.fit_zoom(sw, sh));
     }
 
     /// "Open in another app…" on a file that is not kept on this PC says to keep it first, and asks nothing else.
