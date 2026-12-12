@@ -69,11 +69,28 @@ pub fn mark_lead() {
 /// Two cards share a row only if the shorter is at least this share of the taller's height.
 pub const PAIR_MIN_RATIO: f32 = 0.6;
 
+/// Two paired cards split only below this share (between it and [`PAIR_MIN_RATIO`] the last layout stays).
+pub const SPLIT_BELOW_RATIO: f32 = 0.5;
+
+thread_local! {
+    /// Which flow children took a full row in the last layout (the hysteresis of [`full_rows`]).
+    static LAST_FULL: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Which flow children take a full row, from the heights each had in the last layout (`None`: not
 /// laid out yet, taken as a match). Greedy in order: i and i+1 share a row when the shorter is at
 /// least [`PAIR_MIN_RATIO`] of the taller, else i takes a full row. A child left without a neighbour
 /// (the last one, or the only one) takes a full row too. With one column nothing needs a full row.
 fn full_rows(heights: &[Option<f32>], columns: usize) -> Vec<bool> {
+    let prev = LAST_FULL.with(|l| l.borrow().clone());
+    let full = full_rows_from(heights, columns, &prev);
+    LAST_FULL.with(|l| *l.borrow_mut() = full.clone());
+    full
+}
+
+/// [`full_rows`] with the last layout's answer: a pair splits below [`SPLIT_BELOW_RATIO`] and pairs again only at
+/// [`PAIR_MIN_RATIO`] or more; between the two, what the last layout did stays (no flip per layout).
+fn full_rows_from(heights: &[Option<f32>], columns: usize, prev: &[bool]) -> Vec<bool> {
     let mut full = vec![false; heights.len()];
     if columns < 2 {
         return full;
@@ -82,7 +99,11 @@ fn full_rows(heights: &[Option<f32>], columns: usize) -> Vec<bool> {
     while i < heights.len() {
         if i + 1 < heights.len() {
             let close = match (heights[i], heights[i + 1]) {
-                (Some(a), Some(b)) => a.min(b) >= PAIR_MIN_RATIO * a.max(b),
+                (Some(a), Some(b)) => {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let paired = |k: usize| prev.get(k) == Some(&false);
+                    lo >= PAIR_MIN_RATIO * hi || (lo >= SPLIT_BELOW_RATIO * hi && paired(i) && paired(i + 1))
+                }
                 _ => true,
             };
             if close {
@@ -413,6 +434,29 @@ pub fn app_sidebar(selected: Option<&str>, previews: bool, go: Go, t: &Theme) ->
 /// items draw none of their own) so the keyboard's place shows on an unselected item.
 fn roving_item(item: El, on: bool, t: &Theme) -> El {
     super::focus::apply(item.focus_selected(on), t.accent_deep)
+}
+
+#[cfg(test)]
+mod pairing_hysteresis_tests {
+    use super::*;
+
+    fn pair(ratio: f32) -> [Option<f32>; 2] {
+        [Some(100.0 * ratio), Some(100.0)]
+    }
+
+    #[test]
+    fn a_pair_splits_below_half_and_pairs_again_only_at_sixty_percent() {
+        let mut full = full_rows_from(&pair(0.55), 2, &[]);
+        assert_eq!(full, [true, false], "first layout in the band: split");
+        full = full_rows_from(&pair(0.6), 2, &full);
+        assert_eq!(full, [false, false], "paired at 0.6");
+        full = full_rows_from(&pair(0.55), 2, &full);
+        assert_eq!(full, [false, false], "stays paired in the band");
+        full = full_rows_from(&pair(0.49), 2, &full);
+        assert_eq!(full, [true, false], "splits below 0.5");
+        full = full_rows_from(&pair(0.55), 2, &full);
+        assert_eq!(full, [true, false], "stays split in the band");
+    }
 }
 
 #[cfg(test)]
@@ -758,7 +802,7 @@ mod settings_flow_tests {
                         if (a[1] - b[1]).abs() < 0.5 {
                             let (lo, hi) = (a[3].min(b[3]), a[3].max(b[3]));
                             assert!(
-                                lo >= PAIR_MIN_RATIO * hi - 0.5,
+                                lo >= SPLIT_BELOW_RATIO * hi - 0.5,
                                 "{window} {heights:?}: {lo} beside {hi}"
                             );
                             assert!(
