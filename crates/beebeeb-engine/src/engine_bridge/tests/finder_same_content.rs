@@ -90,12 +90,14 @@ async fn a_queued_write_is_never_skipped_by_a_revert() {
 }
 
 #[tokio::test]
-async fn without_a_stored_hash_the_cached_copy_is_compared() {
+async fn without_a_stored_hash_a_modify_uploads_even_when_it_matches_the_cached_copy() {
+    // dm-237: the cached copy is unversioned. A Finder restore of the pre-edit bytes after a viewer or Office save
+    // (which records no hash) matched it and was never sent, so the server kept the edit.
     let dir = tempfile::tempdir().unwrap();
     let server = VersionedServerMock::start();
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [34u8; 32]);
     seed_uploaded_row(&bridge, &server, ID);
-    // No hash, no cached copy: uploaded as today.
+    // No hash, no cached copy: uploaded.
     modify(&bridge, dir.path(), b"kept bytes");
     assert!(bridge.db.has_finder_write(ID).unwrap());
     drain_upload_queue(&bridge, dir.path()).await;
@@ -104,13 +106,57 @@ async fn without_a_stored_hash_the_cached_copy_is_compared() {
     let cache = dir.path().join("cache-copy");
     std::fs::write(&cache, b"cached bytes").unwrap();
     bridge.db.mark_cached(ID, &cache.to_string_lossy(), 12, 1).unwrap();
+    assert_eq!(bridge.db.get_file_contract_state(ID).unwrap().unwrap().local_hash, None, "no hash recorded");
     let before = versions(&server);
     modify(&bridge, dir.path(), b"cached bytes");
-    assert!(!bridge.db.has_finder_write(ID).unwrap(), "same as the cached copy");
-    modify(&bridge, dir.path(), b"cached bytez");
-    assert!(bridge.db.has_finder_write(ID).unwrap());
+    assert!(bridge.db.has_finder_write(ID).unwrap(), "same bytes as the cached copy, no hash: queued");
     drain_upload_queue(&bridge, dir.path()).await;
-    assert_eq!(versions(&server), before + 1);
+    assert_eq!(versions(&server), before + 1, "the restored bytes reached the server");
+}
+
+#[tokio::test]
+async fn same_bytes_with_a_new_name_is_sent_as_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = VersionedServerMock::start();
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [35u8; 32]);
+    seed_uploaded_row(&bridge, &server, ID);
+    agreed(&bridge, b"kept bytes");
+    let contents = dir.path().join("save-rename.txt");
+    std::fs::write(&contents, b"kept bytes").unwrap();
+    let out = bridge
+        .queue_file_provider_modify(finder_file_target(
+            Some(ID),
+            "renamed.txt",
+            &contents,
+            Some(held_content_version(&bridge, ID)),
+        ))
+        .unwrap();
+    assert!(
+        !matches!(&out.outcome, FinderWriteOutcome::Queued { op_id, .. } if op_id == "unchanged"),
+        "a rename carried in the modify is not skipped"
+    );
+    assert!(bridge.db.has_finder_write(ID).unwrap(), "the write is queued");
+    drain_upload_queue(&bridge, dir.path()).await;
+    assert_eq!(bridge.db.get_file(ID).unwrap().unwrap().path, "renamed.txt", "the new name stuck");
+}
+
+#[tokio::test]
+async fn same_bytes_with_a_new_parent_is_not_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = VersionedServerMock::start();
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [36u8; 32]);
+    seed_uploaded_row(&bridge, &server, ID);
+    agreed(&bridge, b"kept bytes");
+    let contents = dir.path().join("save-move.txt");
+    std::fs::write(&contents, b"kept bytes").unwrap();
+    let mut target = finder_file_target(Some(ID), "notes.txt", &contents, Some(held_content_version(&bridge, ID)));
+    target.parent_id = Some("9b2f6a1e-0000-4000-8000-000000000001".into());
+    let out = bridge.queue_file_provider_modify(target).unwrap();
+    assert!(
+        !matches!(&out.outcome, FinderWriteOutcome::Queued { op_id, .. } if op_id == "unchanged"),
+        "a move carried in the modify is not skipped"
+    );
+    assert!(bridge.db.has_finder_write(ID).unwrap(), "the write is queued");
 }
 
 /// A reader that yields `total` zero bytes and records the largest buffer it was asked to fill.

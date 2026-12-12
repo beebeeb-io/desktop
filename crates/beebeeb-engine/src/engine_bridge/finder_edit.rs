@@ -60,11 +60,14 @@ fn hash_modify_contents(path: &str, opened: Option<&std::fs::File>) -> std::io::
 impl EngineBridge {
     /// Whether a File Provider content modify carries the bytes the file already has: nothing to send (dm-214; RC38: a
     /// reimport rewrote kept files, the system called modify, and each got a new server version with no edit).
-    /// The file's agreed content is its recorded hash at the current version, else (none recorded) the engine's own cached
-    /// copy. Any doubt (a queued write of the file, a row that is not plainly `local`, a read that fails) is `false`: upload.
+    /// The file's agreed content is its recorded hash at the current version; with none recorded it is unknown, and the
+    /// modify uploads (dm-237: the cached copy is unversioned, so a restore of pre-edit bytes matched it and was never
+    /// sent). A modify that also carries a new name or parent is a rename or move and is never skipped. Any doubt (a
+    /// queued write of the file, a row that is not plainly `local`, a read that fails) is `false`: upload.
     fn modify_changes_nothing(
         &self,
         file_id: &str,
+        target: &FinderWriteTarget,
         contents_path: &str,
         opened: Option<&std::fs::File>,
     ) -> bool {
@@ -79,27 +82,28 @@ impl EngineBridge {
         {
             return false;
         }
-        if !matches!(self.db.get_file(file_id), Ok(Some(row)) if row.status == FileStatus::Local) {
+        let Ok(Some(row)) = self.db.get_file(file_id) else {
+            return false;
+        };
+        if row.status != FileStatus::Local {
             return false;
         }
-        let disk_len = match opened {
-            Some(file) => file.metadata().map(|m| m.len()),
-            None => std::fs::metadata(contents_path).map(|m| m.len()),
+        // Same name and same parent (the row's or its contract's: live rows may leave `parent_id` empty), else the
+        // modify renames or moves the file and must be sent.
+        let path = row.path.trim_matches('/');
+        let leaf = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
+        let same_parent = target.parent_id == row.parent_id || target.parent_id == contract.parent_id;
+        if target.filename != leaf || !same_parent {
+            return false;
+        }
+        let Some(hash) = contract.local_hash.as_ref() else {
+            return false;
         };
-        let Ok(disk_len) = disk_len else { return false };
-        let agreed = match (&contract.local_hash, contract.cache_path.as_deref()) {
-            (Some(hash), _) => (contract.local_base_version == contract.current_version).then(|| hash.clone()),
-            (None, Some(cache)) if !cache.is_empty() && cache != contents_path => {
-                match std::fs::metadata(cache) {
-                    Ok(meta) if meta.is_file() && meta.len() == disk_len => sha256_file_hex(Path::new(cache)).ok(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some(agreed) = agreed else { return false };
+        if contract.local_base_version != contract.current_version {
+            return false;
+        }
         match hash_modify_contents(contents_path, opened) {
-            Ok(hash) => hash == agreed,
+            Ok(new_hash) => &new_hash == hash,
             Err(_) => false,
         }
     }
@@ -538,7 +542,7 @@ impl EngineBridge {
         };
         if skip_same_content
             && sealed.is_none()
-            && self.modify_changes_nothing(&file_id, &contents_path, contents)
+            && self.modify_changes_nothing(&file_id, &target, &contents_path, contents)
         {
             // Answered as done: the reply reads the item back from its row, which is the version the system holds.
             tracing::info!(file_id = %file_id, "modify carries the file's own bytes; nothing queued");
