@@ -4,38 +4,40 @@
 #![allow(unsafe_code)]
 
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use beebeeb_media_protocol::{
     Codec, ErrorCode, FromHelper, MAX_AUDIO_FRAMES, MAX_CHANNELS, MAX_FRAME_H, MAX_FRAME_W, MAX_RATE,
 };
+use windows::core::{IUnknown, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_POINTER};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
+    IMF2DBuffer, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, MFAudioFormat_Float,
+    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_P010, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_OBJECT_TYPE, MF_PD_DURATION,
     MF_RESOLUTION_CONTENT_DOES_NOT_HAVE_TO_MATCH_EXTENSION_OR_MIME_TYPE, MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MFAudioFormat_Float, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_P010,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::core::{GUID, IUnknown, Interface, PCWSTR};
 
-use super::Unavailable;
-use super::api::{Api, api};
+use filmcraft_media::ByteReader;
+
+use super::api::{api, Api};
 use super::convert::{
-    Area, CODEC_NOT_FOUND, Matrix, Planes, area_of, container_hint, failure, full_range_of, halves, hundred_ns,
-    matrix_of, pts_ms, quarter_turns, rotate_rgba, yuv420_to_rgba,
+    area_of, container_hint, failure, full_range_of, halves, hundred_ns, matrix_of, pts_ms, quarter_turns, rotate_rgba,
+    yuv420_to_rgba, Area, Matrix, Planes, CODEC_NOT_FOUND,
 };
 use super::gate::Gate;
-use super::pcm::{Resampler, deinterleave};
+use super::pcm::{deinterleave, Resampler};
 use super::stream::byte_stream;
+use super::Unavailable;
 use crate::decode::{display_size, mix_channels, scale_letterbox};
 use crate::read::{PipeReader, ReadFlags};
 use crate::system::refusal;
@@ -199,6 +201,9 @@ pub struct SystemVideo {
     skip_before_ms: Option<u64>,
     /// Windows' time of the first frame, taken off every time the app sees (see `find_origin`).
     origin_ms: u64,
+    /// The video's real start offset (the MP4's empty edit), which Media Foundation hides: added back to every time
+    /// the app sees (see `super::mp4`).
+    start_offset_ms: u64,
     /// The sample `find_origin` read, still to be given out.
     pending: Option<(IMFSample, u64)>,
 }
@@ -215,6 +220,7 @@ impl SystemVideo {
     ) -> Result<SystemVideo, ErrorCode> {
         let api = started(codec)?;
         let fail = |e: windows::core::Error| code_of(&e, codec, &flags);
+        let start_offset_ms = super::mp4::video_start_offset_ms(pipe.len(), |at, buf| pipe.read_at(at, buf));
         let reader = open_reader(api, pipe, gate, container, FIRST_VIDEO).map_err(fail)?;
         let mut refused: Option<windows::core::Error> = None;
         let mut chosen = None;
@@ -259,6 +265,7 @@ impl SystemVideo {
             ended: false,
             skip_before_ms: None,
             origin_ms: 0,
+            start_offset_ms,
             pending: None,
         };
         video.find_origin()?;
@@ -289,7 +296,12 @@ impl SystemVideo {
                 }
                 _ => self.skip_before_ms = None,
             }
-            return self.convert(&sample, at_ms.saturating_sub(self.origin_ms), w, h);
+            return self.convert(
+                &sample,
+                at_ms.saturating_sub(self.origin_ms) + self.start_offset_ms,
+                w,
+                h,
+            );
         }
     }
 
@@ -346,7 +358,6 @@ impl SystemVideo {
     /// edit's start taken off, so the first frame came at 80 ms, not 0. The audio clock also starts at 0.
     fn find_origin(&mut self) -> Result<(), ErrorCode> {
         if let Some((sample, at_ms)) = self.take_sample()? {
-            eprintln!("DM236 raw first sample {at_ms} ms");
             self.origin_ms = at_ms;
             self.pending = Some((sample, at_ms));
         }
@@ -376,7 +387,9 @@ impl SystemVideo {
 
     /// The next frame is the one at `at_ms` (or the first after it).
     pub fn seek(&mut self, at_ms: u64) {
-        let at_ms = at_ms.saturating_add(self.origin_ms);
+        let at_ms = at_ms
+            .saturating_sub(self.start_offset_ms)
+            .saturating_add(self.origin_ms);
         if set_position(&self.reader, at_ms).is_ok() {
             self.ended = false;
             self.pending = None;

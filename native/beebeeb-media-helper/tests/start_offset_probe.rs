@@ -1,4 +1,4 @@
-//! The `System` route on Windows, in-process and unconfined: the helper's loop with a fake app on two in-memory
+//! Start offset of a System-route video (dm-236). The `System` route on Windows, in-process and unconfined: the helper's loop with a fake app on two in-memory
 //! pipes, Windows' own decoders (Media Foundation) behind it, the media fixtures as the files
 //! (`tests/fixtures/`, written by `scripts/media-fixtures.sh` at the checkpoint). A missing fixture is a failure.
 //!
@@ -9,13 +9,12 @@
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use beebeeb_media_helper::session::run_with_system;
-use beebeeb_media_helper::sniff::{Bare, sniff};
-use beebeeb_media_helper::{ROUTES, Route, route};
-use beebeeb_media_protocol::{Codec, FromHelper, KindHint, ToHelper, read_to_app, write_msg};
+use beebeeb_media_helper::ROUTES;
+use beebeeb_media_protocol::{read_to_app, write_msg, FromHelper, KindHint, ToHelper};
 
 struct ChanRead {
     rx: Receiver<Vec<u8>>,
@@ -130,12 +129,15 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|_| panic!("fixture {name} is missing: run scripts/media-fixtures.sh"))
 }
 
-/// Probe (dm-233 item 5): the first video frame's time on a clip whose video really starts late.
+/// dm-236 (found by the dm-233 probe): the first video frame's time on a clip whose video really starts late.
 /// offset.mp4: an empty edit of 500 ms (media_time -1) then the clip: audio starts at 0, video at ~0.5 s.
 /// plain.mp4: only the B-frame decoder-delay edit (media_time 80 ms): the first frame is at 0.
 fn first_pts(name: &str) -> (Vec<u64>, bool) {
     let mut app = App::start(fixture(name));
-    let opened = match app.ask(ToHelper::Open { len: app.file.len() as u64, hint: KindHint::Video }) {
+    let opened = match app.ask(ToHelper::Open {
+        len: app.file.len() as u64,
+        hint: KindHint::Video,
+    }) {
         FromHelper::Opened(o) => o,
         other => panic!("open {name}: {other:?}"),
     };
@@ -152,11 +154,14 @@ fn first_pts(name: &str) -> (Vec<u64>, bool) {
 }
 
 #[test]
-fn probe_start_offset_of_video() {
+fn video_start_offset_survives_the_decoder_delay_edit() {
     let (plain, pa) = first_pts("probe-plain.mp4");
     let (offset, oa) = first_pts("probe-offset.mp4");
-    println!("PROBE plain  (decoder delay only) video pts_ms = {plain:?} audio={pa}");
-    println!("PROBE offset (500 ms empty edit)  video pts_ms = {offset:?} audio={oa}");
+    assert!(pa && oa, "both clips carry audio");
     assert_eq!(plain[0], 0, "decoder delay must not show as a start offset");
-    assert!(offset[0] >= 400, "a real 500 ms start offset must survive: first frame at {}", offset[0]);
+    assert!(
+        offset[0] >= 400,
+        "a real 500 ms start offset must survive: first frame at {}",
+        offset[0]
+    );
 }
