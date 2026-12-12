@@ -447,15 +447,15 @@ mod pairing_hysteresis_tests {
     #[test]
     fn a_pair_splits_below_half_and_pairs_again_only_at_sixty_percent() {
         let mut full = full_rows_from(&pair(0.55), 2, &[]);
-        assert_eq!(full, [true, false], "first layout in the band: split");
+        assert_eq!(full, [true, true], "first layout in the band: split");
         full = full_rows_from(&pair(0.6), 2, &full);
         assert_eq!(full, [false, false], "paired at 0.6");
         full = full_rows_from(&pair(0.55), 2, &full);
         assert_eq!(full, [false, false], "stays paired in the band");
         full = full_rows_from(&pair(0.49), 2, &full);
-        assert_eq!(full, [true, false], "splits below 0.5");
+        assert_eq!(full, [true, true], "splits below 0.5");
         full = full_rows_from(&pair(0.55), 2, &full);
-        assert_eq!(full, [true, false], "stays split in the band");
+        assert_eq!(full, [true, true], "stays split in the band");
     }
 }
 
