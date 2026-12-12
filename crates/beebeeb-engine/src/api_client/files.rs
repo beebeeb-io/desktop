@@ -166,8 +166,9 @@ impl ApiClient {
     /// [`DesktopApiError::HttpStatus`]: the status and, for a 429, the `Retry-After` (seconds or HTTP date);
     /// the caller treats any other error as "no thumbnail" and lets Explorer fall back to the file-type icon.
     pub async fn download_thumbnail(&self, file_id: &str, variant: &str) -> anyhow::Result<Vec<u8>> {
-        // Sent once, not through `send_paced`: a 429 here must reach the preview fill with its wait (it backs off on
-        // its own), not be retried inside this call.
+        // Waits out a running shared 429 pause first, but is sent once, not through `send_paced`: a 429 here must
+        // reach the preview fill with its wait (it backs off on its own), not be retried inside this call.
+        self.rate_pause.wait().await;
         let resp = self
             .client
             .get(self.thumbnail_url(FileId::new(file_id), variant))

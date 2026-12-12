@@ -1,7 +1,7 @@
 //! Payload state machine tests split out of engine_status.rs.
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 // ── the payload, one test per state ─────────────────────────────────────
 
@@ -628,4 +628,24 @@ fn a_waiting_change_does_not_outrank_offline_paused_or_stopped() {
     );
     t.stopped();
     assert_eq!(t.pulse_seeing(false, false, true, never_read), None);
+}
+
+#[test]
+fn a_lasting_engine_error_with_files_waiting_shows_as_the_error() {
+    let t = tracker();
+    let down = || Outcome::Down {
+        down: Down::Engine(Reason::engine_error()),
+        error: Some("boom".into()),
+    };
+    // One failed step while files still go up is not "Sync stopped" (dm-125) ...
+    let p = t.finish_tick(&down(), 1, busy(3, 10, 1));
+    assert_eq!(p.state, State::Syncing);
+    t.finish_tick(&down(), 2, busy(3, 10, 1));
+    // ... but the same failure tick after tick is the error.
+    let p = t.finish_tick(&down(), 3, busy(3, 10, 1));
+    assert_eq!(p.state, State::Error);
+    // A good tick ends the streak.
+    t.finish_tick(&Outcome::Synced, 4, Activity::default());
+    let p = t.finish_tick(&down(), 5, busy(3, 10, 1));
+    assert_eq!(p.state, State::Syncing);
 }

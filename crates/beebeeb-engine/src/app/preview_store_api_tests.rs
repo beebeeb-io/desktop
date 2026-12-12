@@ -62,3 +62,17 @@ fn a_sign_out_wipes_the_preview_store() {
     engine.sign_out_keeping_local_data().expect("signed out");
     assert_eq!(folder_files(&engine), 0, "no picture file is left");
 }
+
+#[test]
+fn a_session_end_wipes_the_store_of_the_account_the_session_belonged_to() {
+    let mut engine = engine_with_a_session("an-invented-slot-preview-owner");
+    let session = engine.acct.session_generation();
+    engine.keep_picture_for(session, FILE, picture()).expect("kept");
+    let owner_files = folder_files(&engine);
+    assert!(owner_files > 0);
+    // After a switch the config names another account; the wipe must still take the session's own store.
+    let owner_dir = crate::preview_store::account_dir(&engine.config.state_dir, engine.acct.id.as_str());
+    engine.config.account_id = "another-account-slot".into();
+    engine.wipe_preview_store_at_session_end();
+    assert!(!owner_dir.exists() || std::fs::read_dir(&owner_dir).unwrap().count() == 0);
+}
