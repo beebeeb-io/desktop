@@ -536,8 +536,8 @@ name = "beebeeb-api"
 version = "0.3.0"
 source = "git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4#5aec2fd5e7a92f00c1e9318be32472cffb76cce4"
 dependencies = [
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-core",
+ "beebeeb-types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -549,8 +549,8 @@ name = "beebeeb-backup"
 version = "0.3.0"
 source = "git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4#5aec2fd5e7a92f00c1e9318be32472cffb76cce4"
 dependencies = [
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-core",
+ "beebeeb-types",
  "tokio",
  "unicode-normalization",
  "uuid",
@@ -563,7 +563,7 @@ source = "git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32
 dependencies = [
  "base64 0.23.1",
  "beebeeb-api",
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-core",
  "chrono",
  "security-framework",
  "security-framework-sys",
@@ -585,50 +585,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.23.1",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
- "bip39",
- "blake3",
- "chrono",
- "curve25519-dalek",
- "flate2",
- "hkdf 0.12.4",
- "hmac 0.12.1",
- "hmac 0.13.0",
- "image",
- "opaque-ke",
- "p256",
- "rand 0.8.8",
- "rayon",
- "reed-solomon-erasure",
- "rusqlite",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha1 0.11.0",
- "sha2 0.10.9",
- "spake2",
- "subtle",
- "thiserror 2.0.21",
- "unicode-normalization",
- "uuid",
- "webp",
- "windows-sys 0.61.2",
- "x25519-dalek",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "beebeeb-core"
-version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=9b3219cf415c553d50cfb8a93f886c2bd0d06332#9b3219cf415c553d50cfb8a93f886c2bd0d06332"
-dependencies = [
- "aes",
- "aes-gcm",
- "argon2",
- "base64 0.23.1",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=9b3219cf415c553d50cfb8a93f886c2bd0d06332)",
+ "beebeeb-types",
  "bip39",
  "blake3",
  "chrono",
@@ -666,7 +623,7 @@ dependencies = [
 name = "beebeeb-drive-rune"
 version = "0.0.1"
 dependencies = [
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=9b3219cf415c553d50cfb8a93f886c2bd0d06332)",
+ "beebeeb-core",
  "beebeeb-engine",
  "beebeeb-media-protocol",
  "beebeeb-office-protocol",
@@ -710,10 +667,10 @@ dependencies = [
  "beebeeb-api",
  "beebeeb-backup",
  "beebeeb-client",
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-core",
  "beebeeb-sync",
  "beebeeb-transfer",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-types",
  "bip39",
  "bytes",
  "chrono",
@@ -766,8 +723,8 @@ name = "beebeeb-sync"
 version = "0.3.0"
 source = "git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4#5aec2fd5e7a92f00c1e9318be32472cffb76cce4"
 dependencies = [
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-core",
+ "beebeeb-types",
  "chrono",
  "notify",
  "reqwest 0.13.5",
@@ -784,8 +741,8 @@ name = "beebeeb-transfer"
 version = "0.3.0"
 source = "git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4#5aec2fd5e7a92f00c1e9318be32472cffb76cce4"
 dependencies = [
- "beebeeb-core 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
- "beebeeb-types 0.3.0 (git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4)",
+ "beebeeb-core",
+ "beebeeb-types",
  "bytes",
  "futures-util",
  "serde",
@@ -798,15 +755,6 @@ dependencies = [
 name = "beebeeb-types"
 version = "0.3.0"
 source = "git+https://github.com/beebeeb-io/core?rev=5aec2fd5e7a92f00c1e9318be32472cffb76cce4#5aec2fd5e7a92f00c1e9318be32472cffb76cce4"
-dependencies = [
- "serde",
- "uuid",
-]
-
-[[package]]
-name = "beebeeb-types"
-version = "0.3.0"
-source = "git+https://github.com/beebeeb-io/core?rev=9b3219cf415c553d50cfb8a93f886c2bd0d06332#9b3219cf415c553d50cfb8a93f886c2bd0d06332"
 dependencies = [
  "serde",
  "uuid",
