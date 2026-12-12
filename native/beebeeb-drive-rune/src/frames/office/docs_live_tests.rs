@@ -117,6 +117,7 @@ pub(crate) fn doc_of(pages: u32, zoom: u16, at: u32) -> Body {
     view.zoom = zoom;
     let mut body = DocBody::new(view, "English (UK)");
     body.page = at;
+    body.fit = false;
     Body::Doc(body)
 }
 
