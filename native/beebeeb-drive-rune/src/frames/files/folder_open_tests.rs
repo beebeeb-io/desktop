@@ -424,3 +424,22 @@ fn an_unknown_count_draws_eight_rows_and_one_line_of_tiles() {
 fn a_big_folder_is_capped_at_a_windows_worth() {
     assert_eq!(skeleton_counts(&pressed(Some(5000), false)).0, 24);
 }
+
+#[test]
+fn a_read_worker_that_died_leaves_the_error_and_not_an_empty_folder() {
+    let mut state = crate::init();
+    let reader: super::reread::FolderReader = Arc::new(|_: Option<&str>| panic!("the worker dies"));
+    state.folder_reads.reader = Some(reader);
+    state.show_folder(Some("f-1".into()));
+    assert!(state.folder_reads.opening.is_some());
+    let until = Instant::now() + Duration::from_secs(5);
+    while state.folder_reads.lost.is_none() && Instant::now() < until {
+        assert!(state.folder_reads.take().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state.folder_reads.lost, Some(ReadFor::Open));
+    assert!(state.folder_reads.opening.is_none(), "no skeleton any more");
+    assert!(state.lose_read());
+    assert!(state.list_error.is_some(), "the folder says it could not be read, with Try again");
+    assert!(!state.lose_read(), "said once");
+}

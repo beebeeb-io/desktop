@@ -303,6 +303,10 @@ impl State {
             self.actions.source.folder_shown(shown.1.as_deref());
             self.actions.protected.told = Some(shown);
             self.actions.protected.told_at = Some(std::time::Instant::now());
+            // The skeleton and the disabled Add end on time: a frame is asked for when the wait is over.
+            if self.actions.source.backups_root().is_some() {
+                self.actions.source.wake_after(PLACES_WAIT);
+            }
         }
     }
 

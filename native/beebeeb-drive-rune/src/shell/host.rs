@@ -1081,7 +1081,7 @@ fn scroll_files_to(s: &State, tx: &mut Tx, scroll: Option<f32>) {
 /// once that closed. An open or a gate's root replaces the rows. `true`: the window changed.
 fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
     let Some((asked, read, error)) = s.folder_reads.take() else {
-        return false;
+        return s.lose_read();
     };
     if !super::session_gate::open(s) || asked.account.as_deref() != s.shell.app.account() {
         return false;

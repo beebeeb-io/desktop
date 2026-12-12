@@ -55,6 +55,19 @@ impl State {
     /// Takes the folder shown, read again, into the view (the module's rules). Returns how far down the list is to be
     /// scrolled so the rows in view stay where they were on screen; `None`: as it is.
     ///
+    /// A read whose worker died: an open or a gate shows the error with Try again, never an empty folder; a re-read
+    /// keeps the rows it has. `true`: the window changed.
+    pub(crate) fn lose_read(&mut self) -> bool {
+        match self.folder_reads.lost.take() {
+            Some(ReadFor::Open | ReadFor::Gate) => {
+                self.list_error = Some(SourceError::Unreadable);
+                self.selected = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A read that failed: a list with rows keeps them when the data could not be read for a moment (the next check
     /// reads again); a folder that is gone, or data that is not this account's, shows what navigation shows, and
     /// nothing of the rows stays.
@@ -230,6 +243,8 @@ pub struct FolderReads {
     pub(crate) opening: Option<Opening>,
     /// The folders read in this session; dropped with the session (`drop_pending`).
     pub(crate) cache: ListingCache,
+    /// The kind of a read whose worker died without answering, until the window has said so ([`State::lose_read`]).
+    pub(crate) lost: Option<ReadFor>,
 }
 
 impl FolderReads {
@@ -276,7 +291,8 @@ impl FolderReads {
             Ok((listing, error)) => self.pending.take().map(|p| (p, listing, error)),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.pending = None;
+                self.lost = self.pending.take().map(|p| p.kind);
+                self.opening = None;
                 None
             }
         }
