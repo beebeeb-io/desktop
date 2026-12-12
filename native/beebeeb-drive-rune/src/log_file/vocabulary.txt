@@ -549,6 +549,8 @@ known
 landed
 landed_after_ms
 landing
+lane
+lanes
 large
 last
 last_pass_at
@@ -605,6 +607,7 @@ mark_not_in_sync
 marked
 marking
 marks
+master
 match
 matched
 materialise
@@ -787,7 +790,6 @@ periodic
 persisted
 phase
 photo
-phrase
 pin
 pinned
 pipes

@@ -1202,13 +1202,23 @@ async fn flow7_a_cut_upload_restarts_in_a_fresh_session_and_never_continues_the_
     for (path, sent) in [
         ("/api/v1/uploads/session-1/chunks/0", 1),
         ("/api/v1/uploads/session-1/chunks/1", 1),
-        ("/api/v1/uploads/session-1/chunks/2", 0),
         ("/api/v1/uploads/session-2/chunks/0", 1),
         ("/api/v1/uploads/session-2/chunks/1", 1),
         ("/api/v1/uploads/session-2/chunks/2", 1),
     ] {
         assert_eq!(count_requests(&requests, "PUT", path), sent, "{path}");
     }
+    // Chunk lanes send chunk 2 while chunk 1 hangs, so it may reach the old session BEFORE the cut; the
+    // mutant (a retry that goes on in the old session) sends into it AFTER the abandon.
+    let abandon_at = requests
+        .iter()
+        .position(|r| r.method == "POST" && r.path.ends_with("/upload/abandon"))
+        .expect("the cut session is abandoned");
+    assert!(
+        requests[abandon_at..].iter().all(|r| !r.path.starts_with("/api/v1/uploads/session-1/")),
+        "nothing is sent into the old session after the cut"
+    );
+    assert!(count_requests(&requests, "PUT", "/api/v1/uploads/session-1/chunks/2") <= 1);
     assert_eq!(
         count_requests(&requests, "POST", "/api/v1/uploads/session-1/complete"),
         0,

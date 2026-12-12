@@ -27,6 +27,7 @@ test = false
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "c92e462e", default-features = false, features = ["accessibility"] }
 zeroize = "1"
+tracing = "0.1"
 beebeeb-engine = { path = "../../crates/beebeeb-engine", default-features = false }
 beebeeb-office-protocol = { path = "../../crates/beebeeb-office-protocol" }
 beebeeb-office-sandbox = { path = "../../crates/beebeeb-office-sandbox" }

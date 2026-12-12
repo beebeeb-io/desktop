@@ -17,7 +17,7 @@ use crate::State;
 use crate::theme::scale::{self, space};
 use crate::theme::tokens::{self, Theme, type_};
 use crate::ui::au::{self, Keys, Tone, type_au};
-use crate::ui::au_entry::{self, mono_width};
+use crate::ui::au_entry::mono_width;
 use crate::ui::kit;
 
 /// The checkbox's tick: the board's path at its own 2.5 stroke (the kit's check is 1.6).
@@ -40,8 +40,6 @@ pub static DOWNLOAD: Icon = Icon {
 /// `.kit-btn-sm`'s label: 12px/500 on its own line.
 /// A checkbox's sentence: 12px on a relaxed line.
 const CHECK_LABEL: TextStyle = TextStyle::new(12.0, 400.0).lh(19.5);
-/// `.kit-chip`: 12px/600.
-const CHIP: TextStyle = TextStyle::new(12.0, 600.0).lh(14.5);
 const CAPTION_MONO: TextStyle = TextStyle::new(11.0, 500.0).family(Family::Mono).lh(14.0);
 
 /// A control's handler on a sign-up screen: `super::act`, and the field a scene pictured as
@@ -158,30 +156,6 @@ pub fn page_item(k: &mut Keys, icon: &'static Icon, title: &str, sub: &str, chev
         );
     }
     r
-}
-
-/// A suggestion (`.kit-chip`): the word as a secure text node, because which words are
-/// offered follows what was typed. Its name says its place, not the word.
-pub fn chip(i: usize, word: &str, t: &Theme) -> El {
-    let (wash, _) = crate::ui::pill::colors(crate::ui::pill::Tone::Neutral, t);
-    row()
-        .key(format!("chip-{i}"))
-        .role("button")
-        .label(format!("Use suggestion {}", i + 1))
-        .h(26.0)
-        .px(space::S10)
-        .center()
-        .radius(13.0)
-        .fill(wash)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, t.accent_deep)
-        .cursor(rune::Cursor::Pointer)
-        .child(au_entry::shown_secret(
-            &format!("chip-{i}-text"),
-            word,
-            CHIP,
-            t.text_secondary,
-        ))
 }
 
 /// The strength meter (`.kit-strength`) under field `key`: four bars, `lit` of them coloured

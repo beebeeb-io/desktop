@@ -42,13 +42,13 @@ fn every_screen_reports_its_frame_and_only_files_allows_comment_mode() {
             machine([section(Section::SyncHistory)]),
             "DW-1301",
             "sync-history",
-            true,
+            false,
         ),
         (
             machine([section(Section::AvailableOffline)]),
             "no board frame (Available offline)",
             "available-offline",
-            true,
+            false,
         ),
         (
             machine([Event::Navigate(Route::folder(Section::Files, "f-1"))]),
@@ -114,8 +114,8 @@ fn every_screen_reports_its_frame_and_only_files_allows_comment_mode() {
     }
     assert_eq!(
         (rows.len(), allowed),
-        (16, 4),
-        "Files and a folder of Files, Sync history and Available offline: nothing else"
+        (16, 2),
+        "Files and a folder of Files, nothing else"
     );
     // No id or name of a folder or a file is in the route.
     assert!(rows.iter().all(|(app, ..)| {
@@ -124,15 +124,15 @@ fn every_screen_reports_its_frame_and_only_files_allows_comment_mode() {
     }));
 }
 
-/// The frames that take a password, a recovery phrase or a code say so, and are denied without
+/// The frames that take a password, a master key or a code say so, and are denied without
 /// any registry line. Every registered line is read: the count below is the registry's.
 #[test]
 fn sign_in_and_first_run_are_denied_with_their_reason_and_the_registry_is_default_deny() {
     for (gate, word) in [
         (GateState::SignedOut, "password"),
-        (GateState::FirstRun, "not opted in"),
-        (GateState::Locked, "locked"),
-        (GateState::NeedsRecoveryPhrase, "recovery phrase"),
+        (GateState::FirstRun, "master key"),
+        (GateState::Locked, "password"),
+        (GateState::NeedsRecoveryPhrase, "master key"),
     ] {
         let app = machine([Event::Gate(gate)]);
         match frame::on_screen(&app).feedback {
@@ -152,11 +152,7 @@ fn sign_in_and_first_run_are_denied_with_their_reason_and_the_registry_is_defaul
         .collect();
     assert_eq!(
         allowed,
-        [
-            FrameGroup::Section(Section::Files),
-            FrameGroup::Section(Section::SyncHistory),
-            FrameGroup::Section(Section::AvailableOffline),
-        ],
+        [FrameGroup::Section(Section::Files)],
         "a group that opts in adds itself here, with its secret-redaction test"
     );
     assert_eq!(

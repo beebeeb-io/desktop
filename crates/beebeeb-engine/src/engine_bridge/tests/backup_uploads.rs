@@ -88,11 +88,17 @@ async fn backup_upload_leaves_source_byte_identical() {
             1,
             "the cut session is abandoned on the server"
         );
-        assert_eq!(
-            count_requests(&requests, "PUT", "/api/v1/uploads/session-1/chunks/2"),
-            0,
+        // Chunk lanes send chunk 2 while chunk 1 hangs, so it may reach the cut session before the cut; nothing
+        // reaches it after the abandon.
+        let abandon_at = requests
+            .iter()
+            .position(|r| r.method == "POST" && r.path.ends_with("/upload/abandon"))
+            .expect("the cut session is abandoned");
+        assert!(
+            requests[abandon_at..].iter().all(|r| !r.path.starts_with("/api/v1/uploads/session-1/")),
             "nothing more is sent into the cut session"
         );
+        assert!(count_requests(&requests, "PUT", "/api/v1/uploads/session-1/chunks/2") <= 1);
         assert_eq!(
             count_requests(&requests, "POST", "/api/v1/uploads/session-1/complete"),
             0

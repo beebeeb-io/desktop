@@ -1,8 +1,8 @@
-//! `retry_decision` tests: bounded 429 backoff and server hints.
+//! Retry tests: the shared 429 pause, `retry_decision` (previews only) and the transport retries.
 
 use super::*;
 
-// ── 429 backoff/retry decision (pure helper) ───────────────────────────────
+// ── old per-request 429 decision (pure helper; previews.rs is its last caller) ──
 
 #[test]
 fn retry_decision_first_429_uses_default_when_no_hint() {
@@ -16,19 +16,6 @@ fn retry_decision_honours_retry_after_capped() {
     assert_eq!(retry_decision(0, 0, Some(2), None), Some(2));
     // … but an absurd one is clamped to the per-attempt cap.
     assert_eq!(retry_decision(0, 0, Some(120), None), Some(RETRY_WAIT_CAP_SECS));
-}
-
-#[test]
-fn retry_decision_uses_reset_when_retry_after_absent() {
-    // `x-ratelimit-reset` delta (seconds-until-reset) drives the wait.
-    assert_eq!(retry_decision(0, 0, None, Some(3)), Some(3));
-}
-
-#[test]
-fn retry_decision_takes_larger_of_two_hints() {
-    // When BOTH hints are present we wait the longer of the two.
-    assert_eq!(retry_decision(0, 0, Some(2), Some(4)), Some(4));
-    assert_eq!(retry_decision(0, 0, Some(4), Some(2)), Some(4));
 }
 
 #[test]
@@ -55,10 +42,10 @@ fn retry_decision_trims_wait_to_remaining_budget() {
 fn header_secs_parses_numeric_and_rejects_dates() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("retry-after", "  7 ".parse().unwrap());
-    headers.insert("x-ratelimit-reset", "1718000000".parse().unwrap());
+    headers.insert("x-seconds", "1718000000".parse().unwrap());
     headers.insert("x-http-date", "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
     assert_eq!(header_secs(&headers, "retry-after"), Some(7));
-    assert_eq!(header_secs(&headers, "x-ratelimit-reset"), Some(1718000000));
+    assert_eq!(header_secs(&headers, "x-seconds"), Some(1718000000));
     // Non-numeric (HTTP-date) header → None (default wait covers it).
     assert_eq!(header_secs(&headers, "x-http-date"), None);
     // Absent header → None.
@@ -146,24 +133,39 @@ fn rate_limit_write_with_an_idempotency_key_is_resent_after_the_pause() {
 }
 
 #[test]
-fn rate_limit_wait_doubles_from_the_floor_honours_retry_after_and_is_capped() {
+fn rate_limit_wait_follows_the_core_rule() {
     let (floor, cap) = (RATE_FLOOR, RATE_CAP);
-    let no_jitter = |streak, hint| rate_limit_wait(streak, hint, floor, cap, 0.0);
-    assert_eq!(no_jitter(0, None), Duration::from_secs(2));
-    assert_eq!(no_jitter(1, None), Duration::from_secs(4));
-    assert_eq!(no_jitter(3, None), Duration::from_secs(16));
-    assert_eq!(no_jitter(30, None), cap, "doubling stops at the cap");
+    let no_jitter = |streak, hint| rate_limit_wait(streak, hint, floor, cap, 0);
+    // The ladder of `beebeeb_core::retry::rate_limit_wait_ms`: 2, 4, 8, 16, 32, 60 s.
+    for (streak, secs) in [
+        (0, 2),
+        (1, 4),
+        (2, 8),
+        (3, 16),
+        (4, 32),
+        (5, 60),
+        (30, 60),
+        (u32::MAX, 60),
+    ] {
+        assert_eq!(no_jitter(streak, None), Duration::from_secs(secs), "streak {streak}");
+    }
     assert_eq!(
         no_jitter(0, Some(10)),
         Duration::from_secs(10),
         "Retry-After above the floor"
     );
     assert_eq!(no_jitter(0, Some(1)), Duration::from_secs(2), "the floor still holds");
-    assert_eq!(no_jitter(0, Some(3600)), cap);
-    // Full jitter spreads a wait over base..2*base and never shortens it or passes the cap.
-    assert_eq!(rate_limit_wait(0, None, floor, cap, 1.0), Duration::from_secs(4));
-    assert_eq!(rate_limit_wait(5, None, floor, cap, 1.0), cap);
-    assert_eq!(rate_limit_wait(0, Some(30), floor, cap, 0.5), Duration::from_secs(45));
+    // The 60 s cap bounds the ladder, not the server's wait; that one stops at MAX_RETRY_AFTER_SECONDS.
+    assert_eq!(no_jitter(0, Some(60)), Duration::from_secs(60));
+    assert_eq!(no_jitter(0, Some(120)), Duration::from_secs(120));
+    assert_eq!(no_jitter(0, Some(3600)), Duration::from_secs(300));
+    // The jitter adds 0-25 % on top, after the cap, and never shortens a wait.
+    assert_eq!(rate_limit_wait(0, None, floor, cap, 1000), Duration::from_millis(2_500));
+    assert_eq!(rate_limit_wait(0, None, floor, cap, 500), Duration::from_millis(2_250));
+    assert_eq!(rate_limit_wait(0, None, floor, cap, 9999), Duration::from_millis(2_500));
+    assert_eq!(rate_limit_wait(5, None, floor, cap, 1000), Duration::from_secs(75));
+    assert_eq!(rate_limit_wait(0, Some(60), floor, cap, 1000), Duration::from_secs(75));
+    assert_eq!(rate_limit_wait(0, Some(30), floor, cap, 400), Duration::from_secs(33));
 }
 
 #[test]
@@ -190,6 +192,133 @@ fn rate_limit_retries_after_429_only_for_safe_requests() {
     assert!(retries_after_429(&req(c
         .post("http://h/x")
         .header("Idempotency-Key", "k"))));
+}
+
+// ── one pause per account (the registry) ───────────────────────────────────
+
+#[test]
+fn rate_limit_two_clients_for_one_account_share_one_pause_and_another_account_does_not() {
+    let (base, arrivals) = refuse_once_server();
+    let first = ApiClient::new(base.clone(), "session-a".into(), [1; 32]);
+    // A client built for one call, as about 30 call sites do; a trailing slash is the same base.
+    let second = ApiClient::new(format!("{base}/"), "session-a".into(), [1; 32]);
+    let other_account = ApiClient::new(base.clone(), "session-b".into(), [2; 32]);
+    let other_base = ApiClient::new("http://127.0.0.1:9".into(), "session-a".into(), [1; 32]);
+    assert!(std::sync::Arc::ptr_eq(&first.rate_pause, &second.rate_pause));
+    assert!(std::sync::Arc::ptr_eq(
+        &first.rate_pause,
+        &first.for_backup_pass().rate_pause
+    ));
+    assert!(!std::sync::Arc::ptr_eq(&first.rate_pause, &other_account.rate_pause));
+    assert!(!std::sync::Arc::ptr_eq(&first.rate_pause, &other_base.rate_pause));
+
+    // The first client is refused (a POST: it is not sent again, so nothing here sleeps).
+    let url = format!("{base}/x");
+    let err = run_async(first.send_with_retry(|| first.client.post(&url))).unwrap_err();
+    assert!(err.to_string().starts_with("HTTP 429"), "{err}");
+    assert_eq!(arrivals.lock().unwrap().len(), 1);
+    let paused = |client: &ApiClient| {
+        let state = client.rate_pause.state.lock().unwrap();
+        (
+            state.until.is_some_and(|at| at > tokio::time::Instant::now()),
+            state.streak,
+        )
+    };
+    assert_eq!(
+        paused(&second),
+        (true, 1),
+        "the account's other client waits and keeps the streak"
+    );
+    assert_eq!(paused(&other_account), (false, 0), "another account is not held back");
+
+    // A client built after the first is gone still finds the pause.
+    drop(first);
+    drop(second);
+    let later = ApiClient::new(base.clone(), "session-a".into(), [1; 32]);
+    assert_eq!(paused(&later), (true, 1));
+
+    // Sign-out clears the account's entry: the next client starts clean.
+    later.forget_rate_pause();
+    let after_sign_out = ApiClient::new(base, "session-a".into(), [1; 32]);
+    assert!(!std::sync::Arc::ptr_eq(&later.rate_pause, &after_sign_out.rate_pause));
+    assert_eq!(paused(&after_sign_out), (false, 0));
+}
+
+// ── policy refusals (a ban, or a wait above 60 s) ──────────────────────────
+
+/// A raw 429 with `retry_after_header` (when given) and `body`.
+fn too_many(retry_after_header: Option<u64>, body: &str) -> &'static str {
+    let header = retry_after_header.map_or(String::new(), |secs| format!("retry-after: {secs}\r\n"));
+    let raw = format!(
+        "HTTP/1.1 429 Too Many Requests\r\n{header}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    Box::leak(raw.into_boxed_str())
+}
+
+#[test]
+fn rate_limit_a_429_with_retry_after_400_returns_at_once() {
+    for (raw, wait) in [
+        (
+            too_many(None, r#"{"error":"rate_limited","retry_after":400}"#),
+            Some(400),
+        ),
+        (too_many(Some(400), "{}"), Some(400)),
+        (
+            too_many(Some(401), r#"{"error":"rate_limited","retry_after":30}"#),
+            Some(401),
+        ),
+        (too_many(Some(5), r#"{"error":"banned"}"#), Some(5)),
+        (too_many(None, r#"{"error":"banned"}"#), None),
+    ] {
+        // A GET would be sent again after an ordinary 429; the second answer is there to be counted.
+        let (base, hits) = scripted_server(vec![Some(raw), Some(OK_JSON)]);
+        let client = link_client(base);
+        let started = std::time::Instant::now();
+        let err = run_async(client.get_typed::<serde_json::Value>("/x")).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{raw}: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&err, DesktopApiError::HttpStatus { status, .. } if status.as_u16() == 429),
+            "{err}"
+        );
+        assert_eq!(ApiClient::rate_limited_wait(&err), wait, "{err}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "never sent again: {raw}"
+        );
+        // Nobody sleeps through it: no pause runs, and the streak did not move.
+        let state = client.rate_pause.state.lock().unwrap();
+        assert!(state.until.is_none(), "{raw}");
+        assert_eq!(state.streak, 0, "{raw}");
+        // And it is a wait, not a signed-out session, even when the wait reads 401.
+        assert_eq!(
+            crate::operation_failure::classify_operation_error(&err.to_string()),
+            crate::operation_failure::OperationFailureClass::Retryable,
+            "{err}"
+        );
+        assert_eq!(
+            crate::operation_failure::classify_api_error(&err),
+            crate::operation_failure::OperationFailureClass::Retryable
+        );
+    }
+}
+
+#[test]
+fn rate_limit_a_wait_of_60_is_still_a_pause_and_61_is_policy() {
+    assert!(!is_policy_refusal(Some(60), "{}"));
+    assert!(is_policy_refusal(Some(61), "{}"));
+    assert!(!is_policy_refusal(None, r#"{"error":"rate_limited"}"#));
+    assert!(is_policy_refusal(None, r#"{"error":"banned"}"#));
+    // The pause itself refuses to start for a policy wait (digests.rs hands it the header as is).
+    let pause = RatePause::with_limits(Duration::from_secs(2), Duration::from_secs(60));
+    run_async(async { pause.refused(Some(400)) });
+    assert!(pause.state.lock().unwrap().until.is_none());
+    assert_eq!(pause.state.lock().unwrap().streak, 0);
 }
 
 // ── transport / 5xx retries on a fake server ───────────────────────────────

@@ -220,15 +220,15 @@ fn paste_hint(k: &mut Keys, doors: bool, t: &Theme) -> El {
     if !doors {
         return kit::label(
             k.next("note"),
-            "Your password is right. Enter your 12 words (paste all 12 into any box).",
+            "Your password is right. Enter your master key (12 words; paste all 12 into any box).",
             type_::CAPTION,
             t.text_tertiary,
         )
         .wrap()
         .w_full();
     }
-    const LINE_1: &str = "Your password is right. Enter your 12 words (paste all 12 into any";
-    const LINE_2: &str = "box), or ";
+    const LINE_1: &str = "Your password is right. Enter your master key (12 words; paste all 12 into";
+    const LINE_2: &str = "any box), or ";
     const LINK: &str = "approve from another device";
     let note = k.next("note");
     let note_box = format!("{note}-box");
@@ -260,7 +260,7 @@ fn phrase_banner(k: &mut Keys, problem: &PhraseProblem, t: &Theme) -> El {
             k,
             Tone::Red,
             &icons::INFO,
-            Some("That phrase doesn't open this account"),
+            Some("That master key doesn't open this account"),
             Some("Check the words against what you wrote down. Nothing was restored."),
             true,
             t,
@@ -308,7 +308,7 @@ pub(super) fn word_grid(ui: &Ui, t: &Theme) -> El {
     let mut grid = col()
         .key("secure-words")
         .role("group")
-        .label("Recovery phrase")
+        .label("Master key")
         .w_full()
         .gap(space::S6);
     for line in 0..4 {
@@ -359,7 +359,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         "Set up this device",
         Some(concat!(
             beebeeb_engine::device_word_cap!(),
-            " doesn't have your encryption keys yet. Restore them to continue."
+            " doesn't have your master key yet. Enter it to continue."
         )),
         false,
         t,
@@ -376,7 +376,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     } else {
         ButtonState::Disabled
     };
-    let lost = au::link(k, "I've lost my recovery phrase", None, t).on_press_tx(act(|ui| ui.lost_phrase(true)));
+    let lost = au::link(k, "I've lost my master key", None, t).on_press_tx(act(|ui| ui.lost_phrase(true)));
     // The button comes first in the board's markup, so it takes `btn-0` before the link's key.
     c.child(grid).child(
         actions(6.0)
