@@ -107,7 +107,7 @@ fn a_frame_is_asked_for_when_the_places_wait_is_over() {
     state.actions.source = Box::new(Counting(Told::default(), wakes.clone()));
     let mut rt = runtime_of(state);
     frame(&mut rt);
-    assert_eq!(*wakes.lock().unwrap(), [super::protected::PLACES_WAIT], "one wake at the end of the wait");
+    assert_eq!(*wakes.lock().unwrap(), [crate::frames::files::protected::PLACES_WAIT], "one wake at the end of the wait");
     frame(&mut rt);
     assert_eq!(wakes.lock().unwrap().len(), 1, "told once, woken once");
 }
