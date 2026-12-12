@@ -131,23 +131,6 @@ fn local_name(path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(test)]
-mod local_name_tests {
-    use super::*;
-
-    #[test]
-    fn a_row_matches_by_its_server_name_whatever_its_local_path_looks_like() {
-        let row = |path: &str| ("f1".to_string(), path.to_string(), Some("p".to_string()), false, 1, 1);
-        let snapshot = BackupSnapshot::from_local(1, vec![row("Backups/dev/report.txt")]);
-        let kids = &snapshot.local.as_ref().unwrap().by_parent["p"];
-        assert_eq!(kids[0].name.as_deref(), Some("report.txt"));
-        let windows = local_name("C:\\Users\\sam\\Beebeeb\\Backups\\dev\\report.txt");
-        if cfg!(windows) {
-            assert_eq!(windows.as_deref(), Some("report.txt"));
-        }
-    }
-}
-
 /// A snapshot row's stamp. The snapshot carries no `uploaded_at` (RE3-a), and `created_at`/`updated_at` are not the
 /// current version's upload time, so a listing read from it is NEVER used to rebuild records (that reads the pages).
 fn snapshot_stamp_ms(entry: &serde_json::Value) -> i64 {
@@ -402,5 +385,22 @@ impl EngineBridge {
             .await?;
         tracing::info!(file_id = %id, "backup: file moved");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod local_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_matches_by_its_server_name_whatever_its_local_path_looks_like() {
+        let row = |path: &str| ("f1".to_string(), path.to_string(), Some("p".to_string()), false, 1, 1);
+        let snapshot = BackupSnapshot::from_local(1, vec![row("Backups/dev/report.txt")]);
+        let kids = &snapshot.local.as_ref().unwrap().by_parent["p"];
+        assert_eq!(kids[0].name.as_deref(), Some("report.txt"));
+        let windows = local_name("C:\\Users\\sam\\Beebeeb\\Backups\\dev\\report.txt");
+        if cfg!(windows) {
+            assert_eq!(windows.as_deref(), Some("report.txt"));
+        }
     }
 }
