@@ -224,6 +224,16 @@ impl StateDb {
             |row| row.get(0),
         )
     }
+    /// The ids of every file with a Beebeeb-queued upload that has not parked, in one read: what
+    /// [`Self::sync_folder_upload_queued`] answers per id (a folder's listing asks once, not once per row).
+    pub fn sync_folder_upload_queued_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT file_id FROM operation_queue
+              WHERE file_id IS NOT NULL AND write_id IS NULL AND kind IN ('upload_version', 'upload_file')",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
+    }
     /// Clear transient transfer states left behind by a previous process.
     ///
     /// `Uploading` and `Downloading` mean "the current engine is actively moving

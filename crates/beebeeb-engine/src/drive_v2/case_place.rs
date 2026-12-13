@@ -21,8 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::DriveError;
 use super::dto::{DriveItem, LocalState};
+use super::DriveError;
 use crate::state_db::{FileEntry, FileStatus, PrunedRow, StateDb};
 
 /// How the volume under the account's folder compares names.
@@ -210,6 +210,9 @@ pub struct PlaceCheck<'a> {
     /// When set: the folded places that more than one row of the folder holds (a case twin). A row at any other place
     /// has no row to clash with by case, so the disk is not read for it.
     twins: Option<HashSet<String>>,
+    /// When set: the places more than one live row holds ([`StateDb::doubled_live_places`]); a row at any other place
+    /// shares no exact path, so its two reads are skipped.
+    doubled: Option<HashSet<(String, bool)>>,
 }
 
 impl<'a> PlaceCheck<'a> {
@@ -221,7 +224,14 @@ impl<'a> PlaceCheck<'a> {
             listings: Listings::default(),
             held: None,
             twins: None,
+            doubled: None,
         }
+    }
+
+    /// Ask for an exact-path twin only of rows whose place is in `doubled`.
+    fn with_doubled(mut self, doubled: HashSet<(String, bool)>) -> Self {
+        self.doubled = Some(doubled);
+        self
     }
 
     /// Read the disk only for rows whose folded place is in `twins`.
@@ -237,7 +247,11 @@ impl<'a> PlaceCheck<'a> {
     /// Whether the entry at `entry`'s place is another row's, and why ([`place_is_another_rows`]). `Err`: a folder on
     /// the way or the local state could not be read.
     pub fn clash(&mut self, entry: &FileEntry) -> Result<Option<Clash>, DriveError> {
-        if shares_its_exact_path(self.db, entry)? {
+        let may_share = self
+            .doubled
+            .as_ref()
+            .is_none_or(|doubled| doubled.contains(&(entry.path.trim_matches('/').to_string(), entry.is_dir())));
+        if may_share && shares_its_exact_path(self.db, entry)? {
             return Ok(Some(Clash::SameName));
         }
         if self
@@ -291,6 +305,10 @@ pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem
         return;
     };
     let mut places = PlaceCheck::new(db, sync_root, rule);
+    // One read for the whole listing; if it cannot be read, every row is asked, as before.
+    if let Ok(doubled) = db.doubled_live_places() {
+        places = places.with_doubled(doubled);
+    }
     if rule == CaseRule::Insensitive {
         // The disk is read only for a row that has a case twin: one query per parent folder, none per row.
         let mut twins = HashSet::new();

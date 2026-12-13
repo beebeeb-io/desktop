@@ -32,6 +32,13 @@ impl StateDb {
         Ok(flag.flatten().is_some_and(|flag| flag != 0))
     }
 
+    /// The ids of the rows with the mark, in one read (a folder's listing asks once, not once per row).
+    pub fn unreadable_name_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached("SELECT file_id FROM files WHERE COALESCE(name_unreadable, 0) <> 0")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
+    }
+
     /// How many rows carry the mark.
     pub fn unreadable_name_count(&self) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
