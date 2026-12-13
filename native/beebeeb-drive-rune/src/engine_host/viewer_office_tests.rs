@@ -817,7 +817,10 @@ fn a_landed_save_says_its_revision_first_and_a_copy_too_large_is_said() {
         assert!(Instant::now() < end, "nothing settled");
         std::thread::sleep(Duration::from_millis(2));
     };
-    assert!(matches!(first, Settled::SavedRevision(at) if at.revision == 4 && at.content == 4), "the revision comes first");
+    assert!(
+        matches!(first, Settled::SavedRevision(at) if at.revision == 4 && at.content == 4),
+        "the revision comes first"
+    );
     assert!(
         matches!(e.source.settled("f1"), Some(Settled::Saved { version: 4, .. })),
         "then the save"
@@ -1279,11 +1282,18 @@ fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
     view.poll();
     // Page one's pictures stay (stale) and are asked again; the others are left alone.
     assert!(view.holds(page_key(0)) && view.holds(other_scale) && view.holds(page_key(1)));
-    assert!(view.picture(page_key(0)).is_some(), "the old pixels stand in until the new ones land");
+    assert!(
+        view.picture(page_key(0)).is_some(),
+        "the old pixels stand in until the new ones land"
+    );
     assert!(view.picture(page_key(1)).is_some());
-    assert_eq!(fake.log().pages.len(), asked + 1, "only the named page is asked again");
+    // Both pictures of page one the window wanted last turn are asked in the Edited's own turn; pages two and three are not.
+    assert_eq!(fake.log().pages.len(), asked + 2, "only the named page is asked again");
     assert_eq!(view.held_at(page_key(0)), Some(0), "still the old picture");
-    fake.deliver(fake.last_page(), 8, 8, false);
+    let fresh: Vec<u64> = fake.log().pages[asked..].iter().map(|ask| ask.0).collect();
+    for id in fresh {
+        fake.deliver(id, 8, 8, false);
+    }
     view.poll();
     assert_eq!(view.held_at(page_key(0)), Some(7), "held under the revision it claims");
     // Everything redrawn: every picture is asked again, none dropped.
@@ -2383,7 +2393,10 @@ fn a_save_answered_conflict_keeps_the_draft_and_the_edits_unsaved() {
     e.source.poll("f1");
     e.fake.saved(b"PK mine", 4);
     let settled = until_settled(&mut e.source, "f1", || {});
-    assert!(matches!(settled, crate::frames::viewers::source::Settled::Conflict(_)), "{settled:?}");
+    assert!(
+        matches!(settled, crate::frames::viewers::source::Settled::Conflict(_)),
+        "{settled:?}"
+    );
     assert!(
         e.engine.s().blobs.contains_key("f1"),
         "the server did not take it: the draft stays on disk"
@@ -2401,7 +2414,11 @@ fn a_save_answered_conflict_keeps_the_draft_and_the_edits_unsaved() {
     let _ = e.source.poll_edit("f1");
     let kept = e.engine.s().blobs.get("f1").cloned().expect("still kept");
     let kept = Zeroizing::new(kept.2);
-    assert_eq!(split_content_id(&kept), (Some(4), &b"FRESH"[..]), "the draft holds the edits");
+    assert_eq!(
+        split_content_id(&kept),
+        (Some(4), &b"FRESH"[..]),
+        "the draft holds the edits"
+    );
     assert!(e.source.can_edit("f1"));
 }
 
