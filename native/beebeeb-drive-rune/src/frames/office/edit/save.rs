@@ -14,6 +14,10 @@ pub const SAVING: &str = "Saving\u{2026}";
 /// The toast, and the status line, of a save kept on this PC while Beebeeb cannot be reached.
 pub const QUEUED_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!(), ", uploads when online");
 
+/// mac-254: the toast, and the status line, of a save that is durable on this PC and uploading now (the line changes in
+/// place to "saved as version N" when it lands). Not the offline words.
+pub const UPLOADING_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!(), ", uploading\u{2026}");
+
 /// The status line says the same.
 pub const QUEUED_STATUS: &str = QUEUED_TOAST;
 

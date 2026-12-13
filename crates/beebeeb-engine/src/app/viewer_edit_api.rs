@@ -13,7 +13,8 @@
 //! - [`Engine::save_text_copy_for`]: Keep both: the text as a new file next to the first, under the
 //!   Keep-both name every conflict copy takes.
 //!
-//! BLOCKS: the state database and, for a save, up to [`LAND_WAIT`] for the upload to land: a worker's. Must not:
+//! BLOCKS: the state database and, for a save, up to [`LAND_WAIT`] for the upload to land (an Office save, mac-254,
+//! answers as soon as it is durable on this PC: [`SaveEnd::Uploading`]): a worker's. Must not:
 //! log a name, a path or a byte of the text. The text is held in an anonymous file the queue copies from, never
 //! under a name of its own.
 
@@ -37,6 +38,16 @@ use crate::write_token::ChainAfter;
 /// How long a save waits for the upload to land before it says "stored here, sent later".
 pub const LAND_WAIT: Duration = Duration::from_secs(20);
 const LAND_POLL: Duration = Duration::from_millis(20);
+/// mac-254: how long, and how often, the engine itself watches a background upload land (the host's own watch and the
+/// queue outlive it: a landing after this is still a landing, only its timing line and local copy are not made).
+const WATCH_LANDING: Duration = Duration::from_secs(600);
+const WATCH_POLL: Duration = Duration::from_millis(100);
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
 /// How long a save whose op left the queue without a landing is waited for before it is called not saved.
 const GONE_GRACE: Duration = Duration::from_secs(2);
 
@@ -306,6 +317,10 @@ pub enum SaveEnd {
     /// Stored on this PC; the upload is not done yet (it is sent as soon as Beebeeb can be reached). `base`: the
     /// version it was saved from (the one this save continued from, which the view's text is then based on).
     Queued { base: i64 },
+    /// mac-254: stored on this PC for good (the sealed blob staged, the op queued) and on its way to Beebeeb in the
+    /// background; the answer does not wait for the server. Its landing (or its refusal as stale) is told by the
+    /// version the file is at, as an offline save's is. `base`: as for [`Self::Queued`].
+    Uploading { base: i64 },
     /// The file is already past the version the edit began from; nothing was written.
     Conflict { theirs: i64 },
 }
@@ -408,6 +423,33 @@ impl<C: CredentialStores> Engine<C> {
         base: i64,
         opening: u64,
         seal_kind: Option<u8>,
+    ) -> Result<SaveEnd, EditRefused> {
+        self.save_bytes_inner(session, file_id, bytes, base, opening, seal_kind, false)
+    }
+
+    /// mac-254: [`Self::save_bytes_for`] that answers once the change is durable on this PC (staged, queued), at once:
+    /// the upload and its landing go on in the background ([`SaveEnd::Uploading`]). The Office save uses it.
+    pub(in crate::app) fn save_bytes_local_first_for(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        bytes: &[u8],
+        base: i64,
+        opening: u64,
+    ) -> Result<SaveEnd, EditRefused> {
+        self.save_bytes_inner(session, file_id, bytes, base, opening, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_bytes_inner(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        bytes: &[u8],
+        base: i64,
+        opening: u64,
+        seal_kind: Option<u8>,
+        local_first: bool,
     ) -> Result<SaveEnd, EditRefused> {
         let began = Instant::now();
         let (token, key) = self.edit_credentials(session)?;
@@ -523,7 +565,19 @@ impl<C: CredentialStores> Engine<C> {
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
         // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
         // while this one sends it (`OPS_IN_FLIGHT`), and picks it up again if this send fails.
-        self.send_now(&asking);
+        if local_first && self.is_syncing() && self.link_failure().is_none() {
+            // The answer is given here: the upload runs on the runtime, and its landing is watched there.
+            self.send_in_background(&asking);
+            self.nudge_runner();
+            if let Ok(mut last) = LAST_SAVE_MS.lock() {
+                *last = (queued_ms, 0);
+            }
+            self.watch_landing(&state, file_id, queued, asking, bytes, began, queued_ms);
+            return Ok(SaveEnd::Uploading { base });
+        }
+        if !local_first {
+            self.send_now(&asking);
+        }
         self.nudge_runner();
         // Wait, bounded, for the upload to land: the op leaves the queue, and the version it became is the one the
         // landing recorded for this save's write (never a version read off the row, which may be another device's).
@@ -606,6 +660,75 @@ impl<C: CredentialStores> Engine<C> {
         Ok(SaveEnd::Queued { base })
     }
 
+    /// mac-254: the landing of a save answered [`SaveEnd::Uploading`], watched on the runtime (bounded; a worker's, it
+    /// returns at once). The landing keeps the saved bytes as the file's local copy and prints the timing; a refusal as
+    /// stale is settled as a Conflict save is (the server's head is taken in, so the open viewer is asked); a save
+    /// that cannot land leaves no claim on the file. If the engine stops first, the op stays queued and the upload
+    /// resumes at the next start (the watch is not needed for that).
+    #[allow(clippy::too_many_arguments)]
+    fn watch_landing(
+        &self,
+        state: &super::owned_state::OwnedState<'_>,
+        file_id: &str,
+        queued: QueuedSave,
+        credentials: (String, Zeroizing<[u8; 32]>),
+        bytes: &[u8],
+        began: Instant,
+        queued_ms: u64,
+    ) {
+        let Ok(db) = state.with_shared(|db| db) else {
+            return;
+        };
+        let acct = self.acct.clone();
+        let api = ApiClient::new(self.config.api_base.clone(), credentials.0, *credentials.1);
+        let (file_id, base, session) = (file_id.to_string(), queued.base, queued.session);
+        let bytes = Zeroizing::new(bytes.to_vec());
+        self.runtime.spawn(async move {
+            use viewer_edit_landing::{Fate, look_with_head};
+            let deadline = Instant::now() + WATCH_LANDING;
+            let (mut head, mut asked, mut gone_since) = (None::<(i64, i64)>, None::<Instant>, None::<Instant>);
+            let forget = || {
+                with_saves(&acct.viewer_saves, &file_id, session, queued.epoch, |saves| saves.queued = None);
+            };
+            while Instant::now() < deadline {
+                match look_with_head(&db, &file_id, &queued, base, head) {
+                    Err(_) => return,
+                    Ok(Fate::Landed(version)) => {
+                        note_landed(&acct.viewer_saves, &file_id, &queued, version);
+                        keep_saved_copy(session, &file_id, version, &bytes);
+                        let upload_ms = (began.elapsed().as_millis() as u64).saturating_sub(queued_ms);
+                        if let Ok(mut last) = LAST_SAVE_MS.lock() {
+                            *last = (queued_ms, upload_ms);
+                        }
+                        eprintln!("office save: landed upload_ms={upload_ms} version={version}");
+                        return;
+                    }
+                    Ok(Fate::Conflict { .. } | Fate::Failed) => {
+                        forget();
+                        return;
+                    }
+                    Ok(Fate::Gone) => {
+                        if gone_since.get_or_insert_with(Instant::now).elapsed() > GONE_GRACE {
+                            forget();
+                            return;
+                        }
+                    }
+                    Ok(Fate::ParkedStale) => {
+                        if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                            asked = Some(Instant::now());
+                            head = api.get_file(&file_id).await.ok().as_ref().and_then(head_of).filter(|(v, _)| *v > base);
+                            if head.is_some() {
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(Fate::Waiting) => gone_since = None,
+                }
+                tokio::time::sleep(WATCH_POLL).await;
+            }
+        });
+    }
+
     /// The head the server holds for `file_id` now, its version and size (one request; a worker's). `None`: it could
     /// not be read.
     fn server_head(&self, token: &str, key: &Zeroizing<[u8; 32]>, file_id: &str) -> Option<(i64, i64)> {
@@ -623,42 +746,56 @@ impl<C: CredentialStores> Engine<C> {
     /// Ask the runner for a queue step now (it would otherwise send the save at its next tick). No runner: nothing.
     /// The due sync changes, sent on this thread now (never the backup's uploads). A failure is the runner's to retry.
     fn send_now(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+        let Some((bridge, root)) = self.send_job(credentials) else {
+            return;
+        };
+        let now = unix_now();
+        if let Err(error) = self.runtime.block_on(bridge.process_due_changes(&root, now)) {
+            tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
+        }
+    }
+
+    /// [`Self::send_now`] on the runtime, not waited for (mac-254). A failure is the runner's to retry.
+    fn send_in_background(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+        let Some((bridge, root)) = self.send_job(credentials) else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            if let Err(error) = bridge.process_due_changes(&root, unix_now()).await {
+                tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
+            }
+        });
+    }
+
+    /// What a direct send needs: the bridge and the sync root. `None`: sync is off, or there is no root.
+    fn send_job(&self, credentials: &(String, Zeroizing<[u8; 32]>)) -> Option<(EngineBridge, std::path::PathBuf)> {
         // Sync off (paused, or no engine running): the save stays stored here, as it always did.
         if !self.is_syncing() {
-            return;
+            return None;
         }
         let Ok(configured) = self.configured_sync_root() else {
-            return;
+            return None;
         };
         let root = match configured {
             Some(root) => root,
             #[cfg(not(any(test, feature = "test-support")))]
             None => crate::config::default_sync_root_suggestion(self.identity),
             #[cfg(any(test, feature = "test-support"))]
-            None => return,
+            None => return None,
         };
-        let Ok(state) = self.local_state_for_changes() else {
-            return;
-        };
-        let Ok(bridge) = state.with_shared(|db| {
+        let state = self.local_state_for_changes().ok()?;
+        let bridge = state.with_shared(|db| {
             let api = Arc::new(ApiClient::new(
                 self.config.api_base.clone(),
                 credentials.0.clone(),
                 *credentials.1,
             ));
             EngineBridge::new(self.identity, db.clone(), api)
-        }) else {
-            return;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        if let Err(error) = self.runtime.block_on(bridge.process_due_changes(&root, now)) {
-            tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
-        }
+        }).ok()?;
+        Some((bridge, root))
     }
 
-    pub(in crate::app) fn nudge_runner(&self) {
+pub(in crate::app) fn nudge_runner(&self) {
         self.runtime.block_on(async {
             if let Some(runner) = self.acct.engine.lock().await.as_ref() {
                 runner.send_phase().nudge();
