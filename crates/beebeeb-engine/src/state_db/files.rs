@@ -630,6 +630,12 @@ impl StateDb {
     }
     /// Return every tracked file. Used by virtual filesystem directory
     /// enumeration to expose known cloud-only and local files.
+    /// The database file this handle is on (empty for an in-memory one): which engine's queue an op id belongs to.
+    pub(crate) fn file_key(&self) -> String {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.path().unwrap_or_default().to_string()
+    }
+
     pub fn list_files(&self) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(

@@ -36,9 +36,52 @@ use crate::write_token::ChainAfter;
 
 /// How long a save waits for the upload to land before it says "stored here, sent later".
 pub const LAND_WAIT: Duration = Duration::from_secs(20);
-const LAND_POLL: Duration = Duration::from_millis(100);
+const LAND_POLL: Duration = Duration::from_millis(20);
 /// How long a save whose op left the queue without a landing is waited for before it is called not saved.
 const GONE_GRACE: Duration = Duration::from_secs(2);
+
+/// Where the last viewer save's time went, in ms: (encrypt + stage + queue, upload until it landed). Numbers only;
+/// saves of the viewer run one at a time, and the Office save line (`office save: ...`) reads it.
+static LAST_SAVE_MS: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+
+/// mac-247: the bytes of the last save that landed, kept in memory only (never written anywhere): the next open of the
+/// file reads them when the row is still at that version, instead of a copy Finder may not hold yet.
+struct SavedCopy {
+    session: SessionGeneration,
+    file_id: String,
+    version: i64,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+static SAVED_COPY: Mutex<Option<SavedCopy>> = Mutex::new(None);
+/// A bigger document is not kept (the open reads it as before).
+const SAVED_COPY_MAX: usize = 64 * 1024 * 1024;
+
+/// The bytes saved as `version` of `file_id` in `session`, if they are the last save's.
+pub(super) fn saved_copy(session: SessionGeneration, file_id: &str, version: i64) -> Option<Zeroizing<Vec<u8>>> {
+    let held = SAVED_COPY.lock().ok()?;
+    let copy = held.as_ref()?;
+    (copy.session == session && copy.file_id == file_id && copy.version == version).then(|| copy.bytes.clone())
+}
+
+fn keep_saved_copy(session: SessionGeneration, file_id: &str, version: i64, bytes: &[u8]) {
+    if bytes.len() > SAVED_COPY_MAX {
+        return;
+    }
+    if let Ok(mut held) = SAVED_COPY.lock() {
+        *held = Some(SavedCopy {
+            session,
+            file_id: file_id.to_string(),
+            version,
+            bytes: Zeroizing::new(bytes.to_vec()),
+        });
+    }
+}
+
+/// `(encrypt_ms, upload_ms)` of the last viewer save that landed (0, 0 before one did).
+pub fn last_save_timing() -> (u64, u64) {
+    LAST_SAVE_MS.lock().map_or((0, 0), |last| *last)
+}
 
 /// A save that ended as [`SaveEnd::Queued`]: which upload carries it, from which base, for which session and which
 /// opening (`epoch`), under which write. Once that upload has landed, the version it became (the landing records it
@@ -475,8 +518,12 @@ impl<C: CredentialStores> Engine<C> {
         // this viewer's own by its read of the version (`EditFacts::own`), also one between the last look below and
         // the Queued answer.
         remember_queued(saves, file_id, queued.clone());
-        tracing::debug!(queued_after_ms = began.elapsed().as_millis() as u64, "viewer save queued");
-        // The runner sends it now, not at its next tick (w26, v5 bug 3: a save waited for the tick, 20 s).
+        let queued_ms = began.elapsed().as_millis() as u64;
+        tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
+        // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
+        // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
+        // while this one sends it (`OPS_IN_FLIGHT`), and picks it up again if this send fails.
+        self.send_now(&asking);
         self.nudge_runner();
         // Wait, bounded, for the upload to land: the op leaves the queue, and the version it became is the one the
         // landing recorded for this save's write (never a version read off the row, which may be another device's).
@@ -500,7 +547,12 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
                     note_landed(saves, file_id, &queued, version);
-                    tracing::debug!(landed_after_ms = began.elapsed().as_millis() as u64, "viewer save landed");
+                    keep_saved_copy(session, file_id, version, bytes);
+                    let landed_ms = began.elapsed().as_millis() as u64;
+                    tracing::info!(landed_after_ms = landed_ms, "viewer save landed");
+                    if let Ok(mut last) = LAST_SAVE_MS.lock() {
+                        *last = (queued_ms, landed_ms.saturating_sub(queued_ms));
+                    }
                     return Ok(SaveEnd::Saved { version });
                 }
                 Ok(Ok(Fate::Conflict { theirs })) => {
@@ -569,6 +621,43 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Ask the runner for a queue step now (it would otherwise send the save at its next tick). No runner: nothing.
+    /// The due sync changes, sent on this thread now (never the backup's uploads). A failure is the runner's to retry.
+    fn send_now(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+        // Sync off (paused, or no engine running): the save stays stored here, as it always did.
+        if !self.is_syncing() {
+            return;
+        }
+        let Ok(configured) = self.configured_sync_root() else {
+            return;
+        };
+        let root = match configured {
+            Some(root) => root,
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => crate::config::default_sync_root_suggestion(self.identity),
+            #[cfg(any(test, feature = "test-support"))]
+            None => return,
+        };
+        let Ok(state) = self.local_state_for_changes() else {
+            return;
+        };
+        let Ok(bridge) = state.with_shared(|db| {
+            let api = Arc::new(ApiClient::new(
+                self.config.api_base.clone(),
+                credentials.0.clone(),
+                *credentials.1,
+            ));
+            EngineBridge::new(self.identity, db.clone(), api)
+        }) else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if let Err(error) = self.runtime.block_on(bridge.process_due_changes(&root, now)) {
+            tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
+        }
+    }
+
     pub(in crate::app) fn nudge_runner(&self) {
         self.runtime.block_on(async {
             if let Some(runner) = self.acct.engine.lock().await.as_ref() {

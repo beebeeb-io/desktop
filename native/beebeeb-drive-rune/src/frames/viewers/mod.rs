@@ -488,6 +488,23 @@ impl Ui {
         self.focus = Some("tb-btn-0");
     }
 
+    /// mac-247: a save of the Office document being edited changes the version and the name the window holds and
+    /// nothing else: the body the answer carries is a copy taken when the save was pressed, and putting it in place
+    /// of the live one would reset the page, the zoom, the caret and the scroll. `true`: it was kept that way.
+    fn keep_live_office(&mut self, mut file: OpenFile) -> Result<(), OpenFile> {
+        let live = self.office.edit.is_some()
+            && file.id == self.file.id
+            && matches!(self.file.body, Body::Doc(_) | Body::Sheet(_) | Body::Deck(_));
+        if !live {
+            return Err(file);
+        }
+        file.body.wipe();
+        self.file.name = file.name;
+        self.file.version = file.version;
+        self.file.newer = file.newer;
+        Ok(())
+    }
+
     /// Save (Ctrl+S): encrypted on this PC, a new version (DW-1524); or the two-versions
     /// question when someone saved it elsewhere meanwhile (DW-1526).
     pub fn save(&mut self) {

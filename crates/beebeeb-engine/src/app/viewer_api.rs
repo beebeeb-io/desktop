@@ -441,6 +441,28 @@ impl<C: CredentialStores> Engine<C> {
         let Some(recorded) = on_this_pc(&entry.status) else {
             return Ok(LocalCopy::NotHere);
         };
+        // mac-247: the bytes this viewer saved last, when the row is still at the version they became: read from memory
+        // (never written anywhere), so the open right after a save is local on a Mac before Finder holds the new copy.
+        if recorded == OnThisPc::InSync
+            && !proving
+            && let Some(version) = self
+                .local_state()
+                .ok()
+                .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok())
+                .and_then(Result::ok)
+                .flatten()
+                .map(|contract| contract.current_version)
+            && let Some(bytes) = super::viewer_edit_api::saved_copy(turn, file_id, version)
+            && bytes.len() as u64 <= max_bytes
+            && u64::try_from(entry.size_bytes).ok() == Some(bytes.len() as u64)
+        {
+            tracing::info!(version, "viewer: local copy is the bytes this viewer saved");
+            return Ok(LocalCopy::Opened(OpenedLocalCopy {
+                session: turn,
+                bytes,
+                copy: OnThisPc::InSync,
+            }));
+        }
         // A copy of an older version than the one the local state holds is never
         // read: the viewer labels what it shows with that version, and an edit saved from older bytes under it
         // would replace the newer version without the two-versions question. Before the size check below: the

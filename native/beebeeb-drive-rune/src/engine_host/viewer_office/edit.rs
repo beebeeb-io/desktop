@@ -58,6 +58,8 @@ struct Pending {
     /// The file is a document made here whose upload had not landed when it was opened (no version then): the save
     /// waits for that landing first.
     unlanded: bool,
+    /// When the person pressed Save (for `office save: total_ms`).
+    pressed: Instant,
 }
 
 /// A save answered "stored here, not sent yet": its recovery blob goes once the server has the version (w26, v5 bug 7:
@@ -348,6 +350,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             request,
             pressed_at: unix_now(),
             unlanded,
+            pressed: Instant::now(),
         });
         // The file is not opened again while its save is on its way (`begin`), and the window says so (`saving`).
         self.changes.busy = true;
@@ -437,8 +440,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             how,
             pressed_at,
             unlanded,
+            pressed,
             ..
         } = pending;
+        let serialize_ms = pressed.elapsed().as_millis() as u64;
         let unconfirmed = self.office.work.unconfirmed.clone();
         let (session, epoch, name, id) = (stamp.session, stamp.epoch, stamp.name.clone(), file_id.clone());
         let started = self.spawn(&file_id, stamp, move |engine| {
@@ -480,6 +485,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     }
                 }
             };
+            // Where a save's time goes (numbers only): the helper's serialise, the engine's encrypt + stage, the upload.
+            if let Settled::Saved { version, .. } = &end.0 {
+                let (encrypt_ms, upload_ms) = beebeeb_engine::app::viewer_edit_api::last_save_timing();
+                tracing::info!(
+                    total_ms = pressed.elapsed().as_millis() as u64,
+                    serialize_ms,
+                    encrypt_ms,
+                    upload_ms,
+                    version = *version,
+                    "office save: total"
+                );
+            }
             match end.0 {
                 // The server confirmed it: the file's recovery blob is not needed any more.
                 Settled::Saved { .. } => {
