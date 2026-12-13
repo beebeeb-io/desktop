@@ -5,7 +5,7 @@
 
 use super::*;
 use beebeeb_core::chunk_stream::{ExpectedChunkFormat, VersionCommitment};
-use beebeeb_core::kdf::{MasterKey, derive_file_key, derive_file_subkey};
+use beebeeb_core::kdf::{derive_file_key, derive_file_subkey, MasterKey};
 
 /// The key the names are sealed under.
 const KEY: [u8; 32] = [36u8; 32];
@@ -310,4 +310,46 @@ fn name_unreadable_plaintext_never_renames_a_named_file() {
         &node(file, &sealed_by_this_core(KEY, file, "notes-fixed.txt"), LISTED_AT + 2),
     );
     assert_eq!(shown(&db, file), ("notes-fixed.txt".to_string(), false));
+}
+
+/// mac-250: a name no key opens stays marked for good. The unlock at every launch asks for the list again only
+/// when the key is new: a relaunch under the same key asks nothing, and the sync cursor survives the restart, so
+/// the next start resumes from it with no re-snapshot.
+#[test]
+fn a_relaunch_under_the_same_key_asks_for_no_new_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = "13600000-0000-4000-8000-000000000051";
+    let tag = crate::state_db::unlock_key_tag(&KEY);
+    {
+        let db = state_in(dir.path());
+        list(
+            &bridge_with(&db, KEY),
+            &node(file, &sealed_by_this_core(OTHER_KEY, file, "secret.txt"), LISTED_AT),
+        );
+        assert!(shown(&db, file).1, "no key here opens it");
+        // That listing's own ask is served by the snapshot that ran (the tick clears it).
+        let _ = db.take_needs_resnapshot_for_test();
+        db.set_sync_cursor(42).unwrap();
+        // First unlock under this key: the names are tried once.
+        assert_eq!(db.retry_unreadable_names_for_key(&tag).unwrap(), 1);
+        assert!(
+            db.peek_resnapshot_request().unwrap().is_some(),
+            "first try under a key asks"
+        );
+        assert!(db.resnapshot_reason().unwrap().unwrap().contains("name_unreadable.rs"));
+        let _ = db.take_needs_resnapshot_for_test();
+    }
+    // Stop, start again: same state.db, same key.
+    let db = state_in(dir.path());
+    assert_eq!(
+        db.get_sync_cursor().unwrap(),
+        Some(42),
+        "the cursor survived the restart"
+    );
+    assert_eq!(db.retry_unreadable_names_for_key(&tag).unwrap(), 1);
+    assert_eq!(db.peek_resnapshot_request().unwrap(), None, "same key: no re-snapshot");
+    // A rotated key is a real change: asked again.
+    let rotated = crate::state_db::unlock_key_tag(&OTHER_KEY);
+    assert_eq!(db.retry_unreadable_names_for_key(&rotated).unwrap(), 1);
+    assert!(db.peek_resnapshot_request().unwrap().is_some());
 }

@@ -653,6 +653,7 @@ mod system_role;
 mod thumbnail_flag;
 // dc-136b: a row whose newest server name could not be read.
 mod name_unreadable;
+pub use name_unreadable::unlock_key_tag;
 // Folder digests (task 13): what the sync drift check trusts of the server tree, and the mirror reads it compares.
 pub(crate) mod folder_digests;
 // fd-18: the backup digest cache, kept across restarts.

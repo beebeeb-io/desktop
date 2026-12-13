@@ -375,7 +375,14 @@ async fn sync_tick_pull(
             });
         }
         Some(c) if needs_resnapshot => {
-            tracing::info!("sync_tick: re-snapshot requested (gap recovery); bootstrapping");
+            // mac-250: name who asked (a call site, kept with the request across restarts) and which cursor it
+            // overrides, so a snapshot at every launch can be traced to its cause.
+            let asked_by = bridge.db().resnapshot_reason().ok().flatten();
+            tracing::info!(
+                cursor = c,
+                asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
+                "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
+            );
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]

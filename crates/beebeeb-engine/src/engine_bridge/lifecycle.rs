@@ -274,7 +274,10 @@ impl EngineBridge {
             resume.done.fetch_max(asked, Ordering::SeqCst);
             // dc-136d: a sign-in or an unlock put a key in memory (also a rotated one, which reaches this PC only
             // this way): the names no earlier key opened are tried again. Best effort: a failure keeps the marks.
-            if let Err(error) = self.db.retry_unreadable_names() {
+            // mac-250: only when the key is not the one the marks were last tried under; asking at every launch made a
+            // whole-tree re-snapshot at every launch for names no key opens.
+            let key_tag = crate::state_db::unlock_key_tag(self.api.master_key());
+            if let Err(error) = self.db.retry_unreadable_names_for_key(&key_tag) {
                 tracing::warn!(%error, "could not ask to read the unreadable names again after the unlock");
             }
         }
