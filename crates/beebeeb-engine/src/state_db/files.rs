@@ -383,6 +383,19 @@ impl StateDb {
         }
         Ok(None)
     }
+    /// The places (path without its outer slashes, and whether it is a folder) that more than one live row holds, in one
+    /// read: a row at any other place cannot share its exact path (`case_place::shares_its_exact_path`), so a listing
+    /// asks the rows one by one only for these. "Live": not being trashed, and the server has the row.
+    pub fn doubled_live_places(&self) -> Result<std::collections::HashSet<(String, bool)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT TRIM(path, '/'), item_kind = 'folder' FROM files
+              WHERE status != 'trashing' AND remote_updated_at > 0 AND TRIM(path, '/') != ''
+              GROUP BY TRIM(path, '/'), item_kind = 'folder' HAVING COUNT(*) > 1",
+        )?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+            .collect()
+    }
     /// Task 2271: every row at `path`, in the order [`Self::get_file_by_path`] meets them (its first
     /// is that one), in the stored slash shape it finds; empty without a row.
     pub fn file_rows_at_path(&self, path: &str) -> Result<Vec<FileEntry>> {
