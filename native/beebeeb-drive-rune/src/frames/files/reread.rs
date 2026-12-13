@@ -179,6 +179,10 @@ pub struct PendingRead {
     pub(crate) account: Option<String>,
     pub(crate) kind: ReadFor,
     answer: std::sync::mpsc::Receiver<(Listing, Option<SourceError>)>,
+    /// When the read was asked for (the press), for `files: folder shown`.
+    pub(crate) asked_at: std::time::Instant,
+    /// How long the worker's read took, in ms; set just before the answer is sent.
+    pub(crate) read_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The folders read earlier in this session, last 32 (their last rows show at once when one opens again).
@@ -256,15 +260,17 @@ impl FolderReads {
         let (send, answer) = std::sync::mpsc::channel();
         let (asked, worker, on_worker) = (folder.clone(), send.clone(), reader.clone());
         let waker = self.waker.clone();
+        let asked_at = std::time::Instant::now();
+        let read_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let took = read_ms.clone();
         let spawned = std::thread::Builder::new().name("files-read".into()).spawn(move || {
             let started = std::time::Instant::now();
             let answer = on_worker(asked.as_deref());
             // Milliseconds only: never a name or an id.
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            took.store(ms, Ordering::Relaxed);
             if kind == ReadFor::Open {
-                eprintln!(
-                    "beebeeb files: folder open read took {} ms",
-                    started.elapsed().as_millis()
-                );
+                eprintln!("beebeeb files: folder open read took {ms} ms");
             }
             let _ = worker.send(answer);
             if let Some(wake) = waker {
@@ -280,6 +286,8 @@ impl FolderReads {
             account,
             kind,
             answer,
+            asked_at,
+            read_ms,
         });
         true
     }

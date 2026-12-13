@@ -31,7 +31,11 @@ fn db_with(n: usize) -> (tempfile::TempDir, StateDb) {
     };
     put("top".into(), "Top".into(), None, true, FileStatus::Local);
     for i in 0..n {
-        let status = if i % 2 == 0 { FileStatus::Local } else { FileStatus::CloudOnly };
+        let status = if i % 2 == 0 {
+            FileStatus::Local
+        } else {
+            FileStatus::CloudOnly
+        };
         put(format!("f{i}"), format!("Top/file {i}.txt"), Some("top"), false, status);
     }
     (dir, db)

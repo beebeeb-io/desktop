@@ -911,18 +911,29 @@ impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
     /// state: that, a folder that is gone and a database that cannot be read are errors, never an empty folder.
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError> {
         let sync_root = self.engine.sync_root().ok();
+        let started = std::time::Instant::now();
         let read = |db: &StateDb| -> Result<Listing, DriveError> {
+            // Milliseconds and a count only: never a name or an id. `open_ms`: the time until the account-bound state was handed out.
+            let open_ms = started.elapsed().as_millis();
             let (mut rows, _total) = model::children_of(db, folder_id, EngineSort::default(), 0, usize::MAX)?;
+            let children_ms = started.elapsed().as_millis() - open_ms;
             // A row whose place on this PC is another item's is marked: its presses on disk are refused.
             if let Some(sync_root) = &sync_root {
                 case_place::mark_shared_places(db, sync_root, &mut rows);
             }
+            let places_done = started.elapsed().as_millis();
             let folder = model::resolve_folder(db, folder_id)?;
             let path: Vec<_> = model::crumbs(db, folder.as_ref())?
                 .into_iter()
                 .map(crate::source_engine::crumb)
                 .collect();
             let folder = path.last().cloned().ok_or(DriveError::NotFound)?;
+            eprintln!(
+                "beebeeb files: folder read parts rows={} open_ms={open_ms} children_ms={children_ms} places_ms={} crumbs_ms={}",
+                rows.len(),
+                places_done - open_ms - children_ms,
+                started.elapsed().as_millis() - places_done
+            );
             Ok(Listing {
                 folder,
                 path,

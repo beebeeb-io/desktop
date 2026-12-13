@@ -1086,6 +1086,17 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
     if !super::session_gate::open(s) || asked.account.as_deref() != s.shell.app.account() {
         return false;
     }
+    if asked.kind != ReadFor::Reread {
+        // Milliseconds and a count only: never a name or an id. The read is made from this PC's own state
+        // (`EngineDriveSource::list`); a read that failed shows no rows, so it says `from=none`.
+        let rows = read.items.len();
+        let from = if error.is_none() { "local" } else { "none" };
+        let complete_ms = asked.read_ms.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "beebeeb files: folder shown rows={rows} from={from} first_rows_ms={} complete_ms={complete_ms}",
+            asked.asked_at.elapsed().as_millis()
+        );
+    }
     match asked.kind {
         ReadFor::Reread => {
             if asked.folder != s.listing.folder.id {
