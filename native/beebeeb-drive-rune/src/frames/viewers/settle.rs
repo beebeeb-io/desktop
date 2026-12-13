@@ -14,7 +14,9 @@ impl Ui {
             SaveOutcome::Saved { file, at } => {
                 self.toast = Some(format!("Saved \u{00B7} encrypted \u{00B7} version {}", file.version));
                 self.saved_at = Some(at);
-                self.show(file);
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
             }
             SaveOutcome::Opened(file) => self.show(file),
             SaveOutcome::Conflict(other) => self.ask(Dialog::Conflict(other)),

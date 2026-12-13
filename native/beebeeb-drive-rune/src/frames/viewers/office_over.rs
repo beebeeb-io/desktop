@@ -185,7 +185,9 @@ impl Ui {
             SaveOutcome::Saved { file, .. } => {
                 self.toast = Some(format!("Saved \u{00B7} encrypted \u{00B7} version {}", file.version));
                 self.office.over = None;
-                self.replace(file);
+                if let Err(file) = self.keep_live_office(file) {
+                    self.replace(file);
+                }
                 if let (Some(edit), Some(sent)) = (self.office.edit.as_mut(), sent.as_ref()) {
                     save::landed(edit, sent);
                 }
@@ -1385,6 +1387,32 @@ mod tests {
         assert_eq!(edit.saved_revision, 1, "saved up to the revision that was sent");
         assert_eq!(edit.saved_content, 1, "and the content state that was sent");
         assert!(edit.unsaved());
+        assert_eq!(ui.file.version, 8);
+        assert_eq!(ui.toast.as_deref(), Some("Saved \u{00B7} encrypted \u{00B7} version 8"));
+    }
+
+    /// mac-247: the answer of a save carries a copy of the body taken when Save was pressed; the window keeps the live
+    /// one, so the page, the zoom and the scroll the person has now are not reset when "Saved" appears.
+    #[test]
+    fn a_save_that_lands_keeps_the_page_the_zoom_and_the_scroll() {
+        let (mut ui, _, settled) = live();
+        let Body::Doc(live) = &mut ui.file.body else {
+            panic!("the agreement is a document");
+        };
+        (live.page, live.view.zoom, live.scroll_y) = (2, 150, 321.0);
+        ui.office_save();
+        let mut answer = saved_as(&ui, 8);
+        if let Settled::Saved { body: Body::Doc(copy), .. } = &mut answer {
+            (copy.page, copy.view.zoom, copy.scroll_y) = (1, 100, 0.0);
+        } else {
+            panic!("a saved answer of a document");
+        }
+        settled.borrow_mut().push_back(answer);
+        assert!(ui.pump() && ui.office_settle_save());
+        let Body::Doc(now) = &ui.file.body else {
+            panic!("still a document");
+        };
+        assert_eq!((now.page, now.view.zoom, now.scroll_y), (2, 150, 321.0));
         assert_eq!(ui.file.version, 8);
         assert_eq!(ui.toast.as_deref(), Some("Saved \u{00B7} encrypted \u{00B7} version 8"));
     }
