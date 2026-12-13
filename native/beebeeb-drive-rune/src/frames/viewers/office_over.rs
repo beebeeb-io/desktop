@@ -1396,6 +1396,7 @@ mod tests {
     #[test]
     fn a_save_that_lands_keeps_the_page_the_zoom_and_the_scroll() {
         let (mut ui, _, settled) = live();
+        ui.file = crate::frames::office::docs::docs_fixture::file(false);
         let Body::Doc(live) = &mut ui.file.body else {
             panic!("the agreement is a document");
         };

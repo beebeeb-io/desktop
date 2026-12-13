@@ -44,6 +44,40 @@ const GONE_GRACE: Duration = Duration::from_secs(2);
 /// saves of the viewer run one at a time, and the Office save line (`office save: ...`) reads it.
 static LAST_SAVE_MS: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 
+/// mac-247: the bytes of the last save that landed, kept in memory only (never written anywhere): the next open of the
+/// file reads them when the row is still at that version, instead of a copy Finder may not hold yet.
+struct SavedCopy {
+    session: SessionGeneration,
+    file_id: String,
+    version: i64,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+static SAVED_COPY: Mutex<Option<SavedCopy>> = Mutex::new(None);
+/// A bigger document is not kept (the open reads it as before).
+const SAVED_COPY_MAX: usize = 64 * 1024 * 1024;
+
+/// The bytes saved as `version` of `file_id` in `session`, if they are the last save's.
+pub(super) fn saved_copy(session: SessionGeneration, file_id: &str, version: i64) -> Option<Zeroizing<Vec<u8>>> {
+    let held = SAVED_COPY.lock().ok()?;
+    let copy = held.as_ref()?;
+    (copy.session == session && copy.file_id == file_id && copy.version == version).then(|| copy.bytes.clone())
+}
+
+fn keep_saved_copy(session: SessionGeneration, file_id: &str, version: i64, bytes: &[u8]) {
+    if bytes.len() > SAVED_COPY_MAX {
+        return;
+    }
+    if let Ok(mut held) = SAVED_COPY.lock() {
+        *held = Some(SavedCopy {
+            session,
+            file_id: file_id.to_string(),
+            version,
+            bytes: Zeroizing::new(bytes.to_vec()),
+        });
+    }
+}
+
 /// `(encrypt_ms, upload_ms)` of the last viewer save that landed (0, 0 before one did).
 pub fn last_save_timing() -> (u64, u64) {
     LAST_SAVE_MS.lock().map_or((0, 0), |last| *last)
@@ -513,6 +547,7 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
                     note_landed(saves, file_id, &queued, version);
+                    keep_saved_copy(session, file_id, version, bytes);
                     let landed_ms = began.elapsed().as_millis() as u64;
                     tracing::info!(landed_after_ms = landed_ms, "viewer save landed");
                     if let Ok(mut last) = LAST_SAVE_MS.lock() {
