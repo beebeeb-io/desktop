@@ -18,8 +18,13 @@ pub fn helper_not_started(reason: &str, detail: &str) {
 }
 
 /// One key of typing was on screen: `ms` from the key to the last tile it redrew (a number, nothing of the text).
-pub fn typing_key(ms: u64) {
-    tracing::debug!(ms, "office typing: key to pixels");
+pub fn typing_key(ms: u64, edited_ms: u64) {
+    tracing::debug!(
+        ms,
+        edited_ms,
+        render_ms = ms.saturating_sub(edited_ms),
+        "office typing: key to pixels"
+    );
 }
 
 /// The p50/p95 (nearest rank, rounded up) and the largest of `samples` (sorted by the call). Not empty.

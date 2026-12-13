@@ -549,6 +549,8 @@ struct Pictures {
 /// A key's typing latency being measured: the pictures its edit redrew that the window wants, and when it was typed.
 struct Measure {
     start: Instant,
+    /// Key to the helper's `Edited` having been applied (ms).
+    edited_ms: u64,
     waiting: HashSet<OfficePicture>,
 }
 
@@ -1487,16 +1489,42 @@ impl OfficeView {
                 host.cancel(id);
             }
         }
+        // Ask the redrawn pictures now, in this turn, not at the next draw: one wake and one frame fewer between the
+        // helper's answer and its render (the window draws what is held, stale, meanwhile).
+        for key in &waiting {
+            let pictures = self.pictures.get_mut();
+            if pictures.asking.contains_key(key) || pictures.refused.contains(key) {
+                continue;
+            }
+            let turn = pictures.turn;
+            if let Asked::Id(id) = self.ask(*key) {
+                let pictures = self.pictures.get_mut();
+                pictures.out.insert(
+                    id,
+                    Out {
+                        key: *key,
+                        misses: 0,
+                        wanted: turn,
+                    },
+                );
+                pictures.asking.insert(*key, id);
+            }
+        }
         // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
         let start = self.keys.pop_front().unwrap_or_else(Instant::now);
+        let edited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         for older in &mut self.measures {
             older.waiting.retain(|key| !waiting.contains(key));
         }
         self.measures.retain(|older| !older.waiting.is_empty());
         if waiting.is_empty() {
-            self.record(start);
+            self.record(start, edited_ms);
         } else {
-            self.measures.push(Measure { start, waiting });
+            self.measures.push(Measure {
+                start,
+                edited_ms,
+                waiting,
+            });
         }
     }
 
@@ -1506,21 +1534,21 @@ impl OfficeView {
         for measure in &mut self.measures {
             measure.waiting.remove(&key);
             if measure.waiting.is_empty() {
-                done.push(measure.start);
+                done.push((measure.start, measure.edited_ms));
             }
         }
         self.measures.retain(|measure| !measure.waiting.is_empty());
-        for start in done {
-            self.record(start);
+        for (start, edited_ms) in done {
+            self.record(start, edited_ms);
         }
     }
 
-    fn record(&mut self, start: Instant) {
+    fn record(&mut self, start: Instant, edited_ms: u64) {
         let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         if self.samples.len() < 10_000 {
             self.samples.push(ms);
         }
-        crate::office_log::typing_key(ms);
+        crate::office_log::typing_key(ms, edited_ms);
     }
 
     /// The words are asked once typing pauses: this edit moves the due time, and a timer rings the window then.
