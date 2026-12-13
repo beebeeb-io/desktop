@@ -623,6 +623,10 @@ impl<C: CredentialStores> Engine<C> {
     /// Ask the runner for a queue step now (it would otherwise send the save at its next tick). No runner: nothing.
     /// The due sync changes, sent on this thread now (never the backup's uploads). A failure is the runner's to retry.
     fn send_now(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+        // Sync off (paused, or no engine running): the save stays stored here, as it always did.
+        if !self.is_syncing() {
+            return;
+        }
         let Ok(configured) = self.configured_sync_root() else {
             return;
         };
