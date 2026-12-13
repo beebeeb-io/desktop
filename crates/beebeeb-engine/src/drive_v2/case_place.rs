@@ -306,7 +306,16 @@ pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem
     };
     let mut places = PlaceCheck::new(db, sync_root, rule);
     // One read for the whole listing; if it cannot be read, every row is asked, as before.
-    if let Ok(doubled) = db.doubled_live_places() {
+    // Asked for the folders the rows are in (mac-253), not the whole table; the whole table only where the index
+    // that makes that cheap is not there yet.
+    let mut folders: Vec<Option<&str>> = entries.values().map(|entry| entry.parent_id.as_deref()).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    let scoped: Result<HashSet<(String, bool)>, _> = folders.iter().try_fold(HashSet::new(), |mut all, folder| {
+        all.extend(db.doubled_live_places_in_folder(*folder)?);
+        Ok::<_, rusqlite::Error>(all)
+    });
+    if let Ok(doubled) = scoped.or_else(|_| db.doubled_live_places()) {
         places = places.with_doubled(doubled);
     }
     if rule == CaseRule::Insensitive {
