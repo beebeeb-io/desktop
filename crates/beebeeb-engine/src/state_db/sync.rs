@@ -22,6 +22,10 @@ impl StateDb {
     // rows; the ops path applies trash/delete ops).
     const SYNC_CURSOR_KEY: &'static str = "sync_ops_cursor";
     const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
+    /// mac-250: the key tag the unreadable names were last tried under.
+    pub(super) const UNREADABLE_TRIED_KEY: &'static str = "unreadable_names_tried_key";
+    /// mac-250: who first asked for the pending re-snapshot (call site), kept across a restart so the log names why.
+    const RESNAPSHOT_REASON_KEY: &'static str = "sync_resnapshot_reason";
     /// Read the persisted `/sync/ops` cursor (highest applied `seq_id`).
     /// `Ok(None)` when unset (fresh DB / never bootstrapped) — the caller treats
     /// that as "needs a full snapshot". A stored-but-unparseable value is also
@@ -95,6 +99,7 @@ impl StateDb {
             tracing::debug!(%at, "re-snapshot requested");
         } else {
             tracing::info!(%at, "re-snapshot requested");
+            Self::note_resnapshot_reason(conn, at)?;
         }
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, '1')
@@ -114,12 +119,41 @@ impl StateDb {
             return Ok(());
         }
         tracing::info!(%at, "re-snapshot requested");
+        Self::note_resnapshot_reason(conn, at)?;
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, '1')
              ON CONFLICT(key) DO UPDATE SET value = '1'",
             params![Self::NEEDS_RESNAPSHOT_KEY],
         )?;
         Ok(())
+    }
+    /// mac-250: keep the call site of the request that starts a pending re-snapshot, so the tick that serves it
+    /// (maybe after a restart) can say why a gap was declared. The first asker stays until the request is served.
+    fn note_resnapshot_reason(conn: &Connection, at: &std::panic::Location<'_>) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![Self::RESNAPSHOT_REASON_KEY, format!("{}:{}", at.file(), at.line())],
+        )?;
+        Ok(())
+    }
+    /// Test helper: drop the pending request, whatever the platform.
+    #[cfg(test)]
+    pub fn take_needs_resnapshot_for_test(&self) -> Result<()> {
+        if let Some(seen) = self.peek_resnapshot_request()? {
+            self.clear_resnapshot_request(seen)?;
+        }
+        Ok(())
+    }
+    /// mac-250: who asked for the pending re-snapshot (a call site), or `None` for a request from before this was kept.
+    pub fn resnapshot_reason(&self) -> Result<Option<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            params![Self::RESNAPSHOT_REASON_KEY],
+            |row| row.get(0),
+        )
+        .optional()
     }
     /// Atomically read-and-clear the "needs re-snapshot" flag. Returns `true`
     /// exactly once per [`Self::request_resnapshot`] call, so the bootstrap runs
@@ -165,6 +199,12 @@ impl StateDb {
             "DELETE FROM sync_state WHERE key = ?1 AND CAST(value AS INTEGER) = ?2",
             params![Self::NEEDS_RESNAPSHOT_KEY, seen],
         )?;
+        if n == 1 {
+            conn.execute(
+                "DELETE FROM sync_state WHERE key = ?1",
+                params![Self::RESNAPSHOT_REASON_KEY],
+            )?;
+        }
         Ok(n == 1)
     }
     /// A File Provider write (an upload with a write id) of this file is queued or parked.
