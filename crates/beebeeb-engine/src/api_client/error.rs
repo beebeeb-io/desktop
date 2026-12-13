@@ -46,6 +46,9 @@ pub enum DesktopApiError {
     InvalidAdoptionResponse,
     /// The file counters answered without a trashed count (missing, null or not a whole number).
     InvalidCountResponse,
+    /// A bulk GET answered 2xx and its body arrived whole, but is not the wire type (a server shape change, not a
+    /// cut connection). `detail` is serde's position/field message; never the body.
+    BodyShape { path: String, detail: String },
 }
 
 /// Which listing outgrew its cap. The text names the listing, because a failure
@@ -108,6 +111,9 @@ impl std::fmt::Display for DesktopApiError {
             }
             DesktopApiError::InvalidAdoptionResponse => f.write_str("invalid adoption response"),
             DesktopApiError::InvalidCountResponse => f.write_str("the file counters carry no trashed count"),
+            DesktopApiError::BodyShape { path, detail } => {
+                write!(f, "the answer of {path} is not the shape this app reads: {detail}")
+            }
         }
     }
 }

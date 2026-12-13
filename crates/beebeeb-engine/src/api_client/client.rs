@@ -50,6 +50,16 @@ impl zeroize::ZeroizeOnDrop for ApiClient {}
 
 /// The longest a bulk GET may run in all, however steadily its body arrives.
 const BULK_GET_CEILING: Duration = Duration::from_secs(15 * 60);
+/// Reads of a bulk GET's body before a cut body is the error (the first read plus two more).
+const BULK_BODY_ATTEMPTS: u32 = 3;
+
+fn bulk_body_retry_pause() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs(2)
+    }
+}
 
 /// The longest the body of a 429 is waited for before the pause starts from the header alone.
 const RATE_BODY_WAIT: Duration = Duration::from_secs(2);
@@ -397,10 +407,30 @@ impl ApiClient {
             .default_headers(headers)
             .build()
             .expect("reqwest client");
-        let resp = self
-            .send_with_retry_on(&http, || http.get(&url).timeout(BULK_GET_CEILING))
-            .await?;
-        Ok(resp.json::<T>().await?)
+        // A body that is cut while it streams (a reset connection, a proxy that gives up on a slow transfer) surfaced
+        // as "error decoding response body" and failed the whole tick. It is read again, a bounded number of times:
+        // the tick retries the request, not the layers above it (a re-snapshot, a back-off). A body that arrived whole
+        // and is not the wire type is a different failure ([`DesktopApiError::BodyShape`]): no resend helps.
+        let mut attempt = 0u32;
+        loop {
+            let resp = self
+                .send_with_retry_on(&http, || http.get(&url).timeout(BULK_GET_CEILING))
+                .await?;
+            match resp.bytes().await {
+                Ok(bytes) => {
+                    return serde_json::from_slice::<T>(&bytes).map_err(|e| DesktopApiError::BodyShape {
+                        path: path.to_string(),
+                        detail: e.to_string(),
+                    });
+                }
+                Err(e) if attempt + 1 < BULK_BODY_ATTEMPTS => {
+                    attempt += 1;
+                    tracing::warn!(error = %e, path, attempt, "bulk GET: the body was cut; reading it again");
+                    tokio::time::sleep(bulk_body_retry_pause()).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Internal: issue an arbitrary request (built by `build`) with the shared 429 pause,

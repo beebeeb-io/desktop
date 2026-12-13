@@ -259,6 +259,7 @@ mod tests {
     }
 
     mod bearer;
+    mod bulk_body;
     mod errors;
     mod ids;
     mod link;
