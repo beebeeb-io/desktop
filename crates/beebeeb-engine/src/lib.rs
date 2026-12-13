@@ -88,6 +88,7 @@ pub mod path_safety;
 pub mod photo_previews;
 pub mod power;
 pub mod reauth;
+pub mod resnapshot_stage;
 pub mod runner;
 pub mod session;
 #[cfg(any(target_os = "windows", any(test, feature = "test-support")))]

@@ -309,6 +309,8 @@ async fn sync_tick_pull(
     // only after the bootstrap succeeded (spec §6.3.2, I-2(b)): a failed snapshot
     // keeps it, and a request made while the snapshot ran survives the clear.
     // Elsewhere the flag is taken here, once.
+    crate::resnapshot_stage::begin_tick(bridge.db());
+    let resnap_started = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     let resnapshot_request = {
         // §6.3.2 / dm-110: an upload waiting for its base asks for a snapshot at most once per 10 minutes;
@@ -361,6 +363,7 @@ async fn sync_tick_pull(
                     bridge.db().clear_resnapshot_request(seen)?;
                 }
             }
+            crate::resnapshot_stage::finished(needs_resnapshot, resnap_started);
             // P1-B: mark the heal done only after a successful bootstrap.
             if needs_envelope_heal {
                 bridge.db().mark_envelope_heal_done()?;
@@ -392,6 +395,7 @@ async fn sync_tick_pull(
                             bridge.db().clear_resnapshot_request(seen)?;
                         }
                     }
+                    crate::resnapshot_stage::finished(true, resnap_started);
                     // P1-B: mark the heal done only after a successful bootstrap.
                     if needs_envelope_heal {
                         bridge.db().mark_envelope_heal_done()?;
@@ -774,6 +778,7 @@ pub(super) async fn bootstrap_from_snapshot(
         fetch_ms = started.elapsed().as_millis() as u64,
         "first listing: the server's list arrived"
     );
+    crate::resnapshot_stage::listed(snapshot.nodes.len());
     // RE-a: the bar counts from here (it said "list on its way" through the whole decrypt pass), and the log says
     // how far it is every LISTING_LOG_EVERY.
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
@@ -797,6 +802,14 @@ pub(super) async fn bootstrap_from_snapshot(
         tracing::info!("a re-snapshot asked for while the list was on its way is served by this list");
     }
     let ingested = ingest_snapshot(bridge, sync_root, snapshot, now_secs, conflicts, &mut progress).await;
+    if crate::resnapshot_stage::take_cut() {
+        // mac-257: a staged cut. Not marked done: the request stays (elsewhere the take-once flag is given
+        // back), the stop flag is set as a quit sets it, and the tick waits for the quit.
+        #[cfg(not(target_os = "macos"))]
+        bridge.db().request_resnapshot()?;
+        bridge.stopping.store(true, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    }
     #[cfg(target_os = "macos")]
     if let (Some(seen), Ok(_)) = (served_meanwhile, &ingested) {
         bridge.db().clear_resnapshot_request(seen)?;
@@ -937,6 +950,7 @@ fn apply_snapshot_rows(
     // is known before its children, then thread it into `process_metadata_row`
     // exactly as the BFS threaded the folder's path.
     let order = order_snapshot_nodes(&snapshot.nodes);
+    let order_len = order.len();
 
     let mut seen: HashSet<String> = HashSet::new();
     // file_id → resolved FULL relative path (so children can prefix their leaf).
@@ -957,6 +971,9 @@ fn apply_snapshot_rows(
         }
         #[cfg(test)]
         first_pull_batch_tests::crash_point(listed);
+        if crate::resnapshot_stage::cut_here(listed, order_len) {
+            return Err(anyhow::anyhow!("a staged cut of the re-snapshot").into());
+        }
         let file_id = f["id"].as_str().unwrap_or_default();
         if file_id.is_empty() {
             continue;
