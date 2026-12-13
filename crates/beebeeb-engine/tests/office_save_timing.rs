@@ -8,6 +8,7 @@ mod common;
 #[test]
 fn a_six_kb_docx_saves_as_a_new_version_within_a_second() {
     use beebeeb_engine::app::SyncStart;
+    use beebeeb_engine::app::viewer_api::LocalCopy;
     use beebeeb_engine::app::viewer_edit_api::{SaveEnd, last_save_timing};
     use std::time::Instant;
     use zeroize::Zeroizing;
@@ -78,6 +79,13 @@ fn a_six_kb_docx_saves_as_a_new_version_within_a_second() {
         eprintln!("office save test: round={round} total_ms={total} encrypt_ms={encrypt_ms} upload_ms={upload_ms} end={saved:?}");
         assert_eq!(saved.ok(), Some(SaveEnd::Saved { version: base + 1 }));
         assert!(total <= 1000, "save took {total} ms");
+    }
+    // The next open reads the bytes just saved, here (never the older version in the folder).
+    let last = docx(b'b' + 2);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    match s.engine.open_local_copy_in_memory(ID, 1 << 26, &cancel) {
+        Ok(LocalCopy::Opened(copy)) => assert_eq!(copy.bytes.as_slice(), last.as_slice(), "the saved bytes are the local copy"),
+        other => panic!("the next open is not local: {:?}", other.map(|_| ())),
     }
     s.engine.stop();
 }
