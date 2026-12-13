@@ -435,11 +435,9 @@ fn a_refusal_is_a_fixed_word() {
         LocalStateRefused::Unreadable,
     ];
     let mut kinds: Vec<&str> = all.iter().map(|refused| refused.kind()).collect();
-    assert!(
-        kinds
-            .iter()
-            .all(|kind| kind.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
-    );
+    assert!(kinds
+        .iter()
+        .all(|kind| kind.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
     assert_eq!(
         all.map(|refused| refused.to_string()),
         all.map(|refused| refused.kind().to_string())
@@ -755,7 +753,10 @@ fn a_kept_read_handle_is_never_handed_out_after_a_change() {
     assert_eq!(refusal(&engine), Some(LocalStateRefused::Locked));
     signed_in(&engine, Some("user-a"), Some("a@example.eu"));
     let unlocked = engine.local_state().expect("the same account after an unlock");
-    assert!(!Arc::ptr_eq(&first.db, &unlocked.db), "a new session generation never gets the old handle");
+    assert!(
+        !Arc::ptr_eq(&first.db, &unlocked.db),
+        "a new session generation never gets the old handle"
+    );
     assert_eq!(rows(&unlocked), Ok(1));
 
     // A sign-out, then another account: nothing of the first account's rows is shown.

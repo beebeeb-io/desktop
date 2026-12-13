@@ -16,9 +16,8 @@ impl StateDb {
     /// [`Self::unreadable_name_ids`] for the children of `parent_id` (root when `None`).
     pub fn unreadable_name_ids_in_folder(&self, parent_id: Option<&str>) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare_cached(
-            "SELECT file_id FROM files WHERE parent_id IS ?1 AND COALESCE(name_unreadable, 0) <> 0",
-        )?;
+        let mut stmt = conn
+            .prepare_cached("SELECT file_id FROM files WHERE parent_id IS ?1 AND COALESCE(name_unreadable, 0) <> 0")?;
         stmt.query_map(params![parent_id], |r| r.get::<_, String>(0))?.collect()
     }
 
@@ -55,8 +54,10 @@ impl StateDb {
                         AND b.status != 'trashing' AND b.remote_updated_at > 0
                         AND (b.item_kind = 'folder') = (a.item_kind = 'folder')) > 1",
         )?;
-        stmt.query_map(params![parent_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
-            .collect()
+        stmt.query_map(params![parent_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
+        .collect()
     }
 }
 
@@ -65,7 +66,7 @@ mod tests {
     use super::*;
 
     fn row(db: &StateDb, id: &str, path: &str, parent: Option<&str>, folder: bool, remote: i64) {
-        db.upsert_file(&FileEntry {
+        let entry = FileEntry {
             file_id: id.to_string(),
             path: path.to_string(),
             status: FileStatus::Local,
@@ -75,6 +76,10 @@ mod tests {
             remote_updated_at: remote,
             parent_id: parent.map(str::to_string),
             item_kind: if folder { ItemKind::Folder } else { ItemKind::File },
+        };
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.parent_id = parent.map(str::to_string);
+            contract.item_kind = entry.item_kind.clone();
         })
         .unwrap();
     }
@@ -142,7 +147,13 @@ mod tests {
         assert!(!doubled.is_empty() && !queued.is_empty() && !unreadable.is_empty());
         // Scoped: d2's folder knows nothing of d1's rows.
         assert_eq!(db.unreadable_name_ids_in_folder(Some("d2")).unwrap().len(), 1);
-        assert!(db.sync_folder_upload_queued_ids_in_folder(Some("d1")).unwrap().contains("f1"));
-        assert!(!db.sync_folder_upload_queued_ids_in_folder(Some("d1")).unwrap().contains("f8"));
+        assert!(db
+            .sync_folder_upload_queued_ids_in_folder(Some("d1"))
+            .unwrap()
+            .contains("f1"));
+        assert!(!db
+            .sync_folder_upload_queued_ids_in_folder(Some("d1"))
+            .unwrap()
+            .contains("f8"));
     }
 }
