@@ -15,6 +15,9 @@
 mod common;
 
 #[cfg(not(target_os = "macos"))]
+use std::sync::atomic::Ordering;
+
+#[cfg(not(target_os = "macos"))]
 mod scenarios {
     use super::common;
     use beebeeb_engine::app::SyncStart;
