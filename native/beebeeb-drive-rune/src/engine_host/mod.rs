@@ -818,8 +818,17 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
             .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
 
+    /// Quit never waits on the engine for long (RC44: 11 minutes frozen behind a gap-recovery re-snapshot that has no
+    /// await point to cancel at). The stop runs on its own thread; the UI thread waits at most [`QUIT_STOP_BUDGET`], then
+    /// the quit goes on. A re-snapshot cut by the exit is not marked done (the request is cleared only after a finished
+    /// bootstrap), so the next launch runs it again.
     fn stop_for_quit(&self) {
-        let _ = self.engine.stop();
+        let engine = self.engine.clone();
+        let started = std::time::Instant::now();
+        let done = bounded(QUIT_STOP_BUDGET, move || {
+            let _ = engine.stop();
+        });
+        eprintln!("beebeeb shell: quit: engine stop {} after {} ms", if done { "done" } else { "still running, quitting anyway" }, started.elapsed().as_millis());
     }
 
     fn resume_after_cancelled_quit(&self) {
@@ -848,10 +857,49 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     }
 }
 
+/// How long the UI thread waits for the engine's stop at quit.
+const QUIT_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Runs `job` on its own thread and waits at most `budget` for it. True: it finished in time.
+fn bounded(budget: std::time::Duration, job: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let started = std::thread::Builder::new().name("quit-stop".into()).spawn(move || {
+        job();
+        let _ = done.send(());
+    });
+    started.is_ok() && finished.recv_timeout(budget).is_ok()
+}
+
 /// Runs `job` on its own named thread; the caller never waits for it. A thread that cannot start is logged.
 fn on_worker(name: &str, job: impl FnOnce() + Send + 'static) {
     if std::thread::Builder::new().name(name.into()).spawn(job).is_err() {
         log("a worker did not start");
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use std::time::{Duration, Instant};
+
+    /// A stop that never ends (a re-snapshot inside non-async code) must not hold the quit past the budget.
+    /// Mutant: call the job inline in `bounded` -> red (the test thread blocks for 30 s).
+    #[test]
+    fn a_long_stop_returns_within_the_budget() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let t = Instant::now();
+        let done = super::bounded(Duration::from_millis(300), move || {
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+        });
+        let took = t.elapsed();
+        eprintln!("quit stop test: returned after {} ms (budget 300 ms)", took.as_millis());
+        assert!(!done);
+        assert!(took < Duration::from_secs(2));
+        drop(release);
+    }
+
+    #[test]
+    fn a_quick_stop_reports_done() {
+        assert!(super::bounded(Duration::from_secs(2), || {}));
     }
 }
 
