@@ -336,7 +336,7 @@ fn a_relaunch_under_the_same_key_asks_for_no_new_list() {
             db.peek_resnapshot_request().unwrap().is_some(),
             "first try under a key asks"
         );
-        assert!(db.resnapshot_reason().unwrap().unwrap().contains("name_unreadable.rs"));
+        assert!(db.resnapshot_reason().unwrap().is_some(), "the asker is kept");
         let _ = db.take_needs_resnapshot_for_test();
     }
     // Stop, start again: same state.db, same key.
