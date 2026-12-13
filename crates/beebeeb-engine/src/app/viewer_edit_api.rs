@@ -36,7 +36,7 @@ use crate::write_token::ChainAfter;
 
 /// How long a save waits for the upload to land before it says "stored here, sent later".
 pub const LAND_WAIT: Duration = Duration::from_secs(20);
-const LAND_POLL: Duration = Duration::from_millis(100);
+const LAND_POLL: Duration = Duration::from_millis(20);
 /// How long a save whose op left the queue without a landing is waited for before it is called not saved.
 const GONE_GRACE: Duration = Duration::from_secs(2);
 
@@ -486,7 +486,10 @@ impl<C: CredentialStores> Engine<C> {
         remember_queued(saves, file_id, queued.clone());
         let queued_ms = began.elapsed().as_millis() as u64;
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
-        // The runner sends it now, not at its next tick (w26, v5 bug 3: a save waited for the tick, 20 s).
+        // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
+        // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
+        // while this one sends it (`OPS_IN_FLIGHT`), and picks it up again if this send fails.
+        self.send_now(&asking);
         self.nudge_runner();
         // Wait, bounded, for the upload to land: the op leaves the queue, and the version it became is the one the
         // landing recorded for this save's write (never a version read off the row, which may be another device's).
@@ -583,6 +586,39 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Ask the runner for a queue step now (it would otherwise send the save at its next tick). No runner: nothing.
+    /// The due sync changes, sent on this thread now (never the backup's uploads). A failure is the runner's to retry.
+    fn send_now(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+        let Ok(configured) = self.configured_sync_root() else {
+            return;
+        };
+        let root = match configured {
+            Some(root) => root,
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => crate::config::default_sync_root_suggestion(self.identity),
+            #[cfg(any(test, feature = "test-support"))]
+            None => return,
+        };
+        let Ok(state) = self.local_state_for_changes() else {
+            return;
+        };
+        let Ok(bridge) = state.with_shared(|db| {
+            let api = Arc::new(ApiClient::new(
+                self.config.api_base.clone(),
+                credentials.0.clone(),
+                *credentials.1,
+            ));
+            EngineBridge::new(self.identity, db.clone(), api)
+        }) else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if let Err(error) = self.runtime.block_on(bridge.process_due_changes(&root, now)) {
+            tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
+        }
+    }
+
     pub(in crate::app) fn nudge_runner(&self) {
         self.runtime.block_on(async {
             if let Some(runner) = self.acct.engine.lock().await.as_ref() {

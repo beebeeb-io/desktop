@@ -33,7 +33,6 @@ impl EngineBridge {
             transfers: crate::transfer_progress::TransferBoard::new(),
             stopping,
             thumbnails_pending: std::sync::Mutex::new(HashSet::new()),
-            ops_in_flight: std::sync::Mutex::new(HashSet::new()),
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
@@ -343,9 +342,9 @@ impl EngineBridge {
 
     /// w36: `op_id` is this step's to send until the guard drops, or `None`: another step is sending it.
     pub(super) fn begin_op(&self, op_id: &str) -> Option<OpInFlight<'_>> {
-        let mut in_flight = self.ops_in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        let mut in_flight = OPS_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
         in_flight.insert(op_id.to_string()).then(|| OpInFlight {
-            ops: &self.ops_in_flight,
+            ops: &OPS_IN_FLIGHT,
             op_id: op_id.to_string(),
         })
     }
@@ -915,6 +914,11 @@ fn protected_folder_refusal(error: &anyhow::Error) -> Option<String> {
 }
 
 /// w36: one op a queue step is sending ([`EngineBridge::begin_op`]); dropping it lets the next step take the op again.
+/// mac-247: the ops a step is sending, process-wide: a save sends its own upload at once from its own bridge while the
+/// runner's loop has another, and the two must never both send one op.
+static OPS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
 pub(super) struct OpInFlight<'a> {
     ops: &'a std::sync::Mutex<HashSet<String>>,
     op_id: String,
