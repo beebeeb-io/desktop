@@ -61,6 +61,7 @@ fn a_six_kb_docx_saves_as_a_new_version_within_a_second() {
     s.unlock();
     let folder = s.home.join("Beebeeb Test");
     assert_eq!(s.engine.start_sync(folder.clone()), Ok(SyncStart::Started));
+    s.engine.use_sync_root_for_test(folder.clone());
     assert!(common::wait_for_rows(&s.state_db(), 8) >= 8);
     let session = s.engine.session_turn();
     let opening = s.engine.viewer_opening(session, ID);
