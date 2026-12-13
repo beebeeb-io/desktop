@@ -5,6 +5,7 @@
 //! flyout, a link) asks with [`request`]. Nothing else moves the window.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -1262,7 +1263,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
             }
         }
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
-        TrayEvent::CloseRequested => tx.quit(),
+        TrayEvent::CloseRequested => quit_now(tx),
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
             let shell = &mut s.shell;
@@ -1300,7 +1301,7 @@ pub fn on_control(s: &mut State, request: Request, tx: &mut Tx) {
         // The normal quit path: `on_quit` stops the engine, then the app exits.
         Request::QuitForUpdate => {
             s.shell.hide_flyout();
-            tx.quit();
+            quit_now(tx);
         }
     }
 }
@@ -1323,7 +1324,7 @@ pub fn on_menu(s: &mut State, action: MenuAction, tx: &mut Tx) {
         }
         MenuAction::Quit => {
             if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
-                tx.quit();
+                quit_now(tx);
             }
             Ok(())
         }
@@ -1353,7 +1354,7 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
     if s.shell.close_quits() {
         // Unsaved changes in an open editor: the window stays and asks first.
         if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
-            tx.quit();
+            quit_now(tx);
         }
         return;
     }
@@ -1376,17 +1377,109 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
 /// sends `TrayEvent::ShutdownCancelled`, which resumes the engine. The icon is finally removed
 /// when the shell is dropped with the root state.
 pub fn on_quit(s: &mut State, _tx: &mut Tx) {
+    let started = Instant::now();
+    let event = unpoisoned(&QUIT_EVENT).take();
     s.shell.save_window_place();
     // A Windows Hello prompt that is up goes with the app: the lock screen stops waiting for it (a shutdown Windows
     // then cancels leaves its Unlock working), and Windows is asked to close every prompt before the process ends. A
     // prompt whose owner is gone stays on screen with nobody to answer.
     crate::frames::signin::on_quit(s);
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
+    // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
+    // (below), and no teardown after it writes one: a skipped flush is lost work.
+    flush_office_drafts();
     s.shell.actions.stop_for_quit();
     s.shell.stopped_for_quit = true;
     if let Some(tray) = &s.shell.tray {
         tray.remove_for_quit();
     }
+    let hook_end = Instant::now();
+    let origin = event.unwrap_or(started);
+    *unpoisoned(&QUIT_DONE) = Some(QuitDone {
+        origin,
+        event_to_hook_ms: event.map(|at| millis(started.saturating_duration_since(at))),
+        hook_ms: millis(hook_end.saturating_duration_since(started)),
+        hook_end,
+    });
+    // macOS: this hook is the quit's last word (AppKit's terminate; nothing cancels it), and everything after it only
+    // tears down what holds nothing durable. Every durable step is done: the process ends now. Windows keeps going:
+    // `WM_QUERYENDSESSION` may be cancelled, so it ends after the loop has really ended (`quit_finished`).
+    if cfg!(target_os = "macos") && FAST_EXIT.load(Ordering::SeqCst) {
+        let to_hook = event.map(|at| millis(started.saturating_duration_since(at)));
+        eprintln!("{}", phases_line(to_hook, millis(hook_end - started), 0, 0, millis(hook_end - origin)));
+        end_process(0);
+    }
+}
+
+/// The durable steps every quit finishes, in one place for the Windows path: an edited office document's draft.
+fn flush_office_drafts() {
+    #[cfg(test)]
+    QUIT_STEPS.with(|steps| steps.borrow_mut().push("flush"));
+    crate::engine_host::office_host::on_session_end(beebeeb_engine::app::office_session_end::SessionEnding::Lock);
+}
+
+/// mac-256: the quit's clock. `QUIT_EVENT` is the first moment this shell saw (the b's Quit, the installer's
+/// quit-for-update, a close with no b); a quit that starts in AppKit (Cmd-Q) has none, and says -1.
+static QUIT_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
+static QUIT_DONE: Mutex<Option<QuitDone>> = Mutex::new(None);
+/// Set by `run` for the real app only: tests and tooling runs never end the process.
+static FAST_EXIT: AtomicBool = AtomicBool::new(false);
+
+struct QuitDone {
+    origin: Instant,
+    event_to_hook_ms: Option<u128>,
+    hook_ms: u128,
+    hook_end: Instant,
+}
+
+#[cfg(test)]
+thread_local! {
+    static QUIT_STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn millis(d: std::time::Duration) -> u128 {
+    d.as_millis()
+}
+
+/// Quit after this handler, with the quit's clock started.
+fn quit_now(tx: &mut Tx) {
+    note_quit_event();
+    tx.quit();
+}
+
+/// The quit began: stamped once, by the first caller.
+pub(crate) fn note_quit_event() {
+    unpoisoned(&QUIT_EVENT).get_or_insert_with(Instant::now);
+}
+
+/// The real app ends its process after the quit's durable steps (see [`on_quit`], [`quit_finished`]).
+pub(super) fn arm_fast_exit() {
+    FAST_EXIT.store(true, Ordering::SeqCst);
+}
+
+/// The phases line: numbers only. `event_to_hook_ms` is -1 when the quit began outside this shell (Cmd-Q).
+pub(crate) fn phases_line(event_to_hook: Option<u128>, hook: u128, loop_end: u128, teardown: u128, total: u128) -> String {
+    let first = event_to_hook.map_or("-1".to_string(), |ms| ms.to_string());
+    format!("beebeeb shell: quit phases event_to_hook_ms={first} hook_ms={hook} loop_end_ms={loop_end} teardown_ms={teardown} total_ms={total}")
+}
+
+fn end_process(code: i32) -> ! {
+    #[cfg(test)]
+    QUIT_STEPS.with(|steps| steps.borrow_mut().push("exit"));
+    std::process::exit(code)
+}
+
+/// After `rune::run_windows` returned: the loop has really ended (a Windows shutdown another app refused never gets
+/// here). Prints the phases and ends the process at once, so no static's drop or thread join holds it. Does nothing
+/// when no quit hook ran, or in a run that is not the real app.
+pub(super) fn quit_finished() {
+    if !FAST_EXIT.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(done) = unpoisoned(&QUIT_DONE).take() else { return };
+    let loop_end = millis(done.hook_end.elapsed());
+    eprintln!("{}", phases_line(done.event_to_hook_ms, done.hook_ms, loop_end, 0, millis(done.origin.elapsed())));
+    end_process(0);
 }
 
 /// A second launch without a link (Windows), or the Dock icon (macOS): the main window comes
