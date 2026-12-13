@@ -342,10 +342,12 @@ impl EngineBridge {
 
     /// w36: `op_id` is this step's to send until the guard drops, or `None`: another step is sending it.
     pub(super) fn begin_op(&self, op_id: &str) -> Option<OpInFlight<'_>> {
+        // Keyed by the database too: two engines (tests) can hold the same op id.
+        let key = format!("{}\u{0}{op_id}", self.db.file_key());
         let mut in_flight = OPS_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
-        in_flight.insert(op_id.to_string()).then(|| OpInFlight {
+        in_flight.insert(key.clone()).then(|| OpInFlight {
             ops: &OPS_IN_FLIGHT,
-            op_id: op_id.to_string(),
+            op_id: key,
         })
     }
 
