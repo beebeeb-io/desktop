@@ -1287,8 +1287,8 @@ fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
         "the old pixels stand in until the new ones land"
     );
     assert!(view.picture(page_key(1)).is_some());
-    // Both pictures of page one the window wanted last turn are asked in the Edited's own turn; pages two and three are not.
-    assert_eq!(fake.log().pages.len(), asked + 2, "only the named page is asked again");
+    // Each wanted picture of page one is asked once; pages two and three are not.
+    assert_eq!(fake.log().pages.len(), asked + 1, "only the named page is asked again");
     assert_eq!(view.held_at(page_key(0)), Some(0), "still the old picture");
     let fresh: Vec<u64> = fake.log().pages[asked..].iter().map(|ask| ask.0).collect();
     for id in fresh {
