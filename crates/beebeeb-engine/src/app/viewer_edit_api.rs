@@ -40,6 +40,15 @@ const LAND_POLL: Duration = Duration::from_millis(100);
 /// How long a save whose op left the queue without a landing is waited for before it is called not saved.
 const GONE_GRACE: Duration = Duration::from_secs(2);
 
+/// Where the last viewer save's time went, in ms: (encrypt + stage + queue, upload until it landed). Numbers only;
+/// saves of the viewer run one at a time, and the Office save line (`office save: ...`) reads it.
+static LAST_SAVE_MS: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+
+/// `(encrypt_ms, upload_ms)` of the last viewer save that landed (0, 0 before one did).
+pub fn last_save_timing() -> (u64, u64) {
+    LAST_SAVE_MS.lock().map_or((0, 0), |last| *last)
+}
+
 /// A save that ended as [`SaveEnd::Queued`]: which upload carries it, from which base, for which session and which
 /// opening (`epoch`), under which write. Once that upload has landed, the version it became (the landing records it
 /// for that write) is that opening's own: see [`ViewerSaves`].
@@ -475,7 +484,8 @@ impl<C: CredentialStores> Engine<C> {
         // this viewer's own by its read of the version (`EditFacts::own`), also one between the last look below and
         // the Queued answer.
         remember_queued(saves, file_id, queued.clone());
-        tracing::debug!(queued_after_ms = began.elapsed().as_millis() as u64, "viewer save queued");
+        let queued_ms = began.elapsed().as_millis() as u64;
+        tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
         // The runner sends it now, not at its next tick (w26, v5 bug 3: a save waited for the tick, 20 s).
         self.nudge_runner();
         // Wait, bounded, for the upload to land: the op leaves the queue, and the version it became is the one the
@@ -500,7 +510,11 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
                     note_landed(saves, file_id, &queued, version);
-                    tracing::debug!(landed_after_ms = began.elapsed().as_millis() as u64, "viewer save landed");
+                    let landed_ms = began.elapsed().as_millis() as u64;
+                    tracing::info!(landed_after_ms = landed_ms, "viewer save landed");
+                    if let Ok(mut last) = LAST_SAVE_MS.lock() {
+                        *last = (queued_ms, landed_ms.saturating_sub(queued_ms));
+                    }
                     return Ok(SaveEnd::Saved { version });
                 }
                 Ok(Ok(Fate::Conflict { theirs })) => {

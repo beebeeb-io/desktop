@@ -485,7 +485,10 @@ impl Ui {
         self.editor = None;
         self.dialog = None;
         self.md_source = false;
-        self.focus = Some("tb-btn-0");
+        // An Office document stays as it is after a save (caret, page): focus is not moved off it.
+        if !matches!(self.file.body, Body::Word(_)) {
+            self.focus = Some("tb-btn-0");
+        }
     }
 
     /// Save (Ctrl+S): encrypted on this PC, a new version (DW-1524); or the two-versions
