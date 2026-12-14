@@ -34,7 +34,7 @@ fn quit_end_is_clean() {
     let exe = std::env::current_exe().unwrap();
     for _ in 0..3 {
         let out = Command::new(&exe)
-            .args(["quit_end_tests::quit_end_is_clean", "--exact", "--nocapture"])
+            .args(["shell::host::quit_end_tests::quit_end_is_clean", "--exact", "--nocapture"])
             .env("BB_QUIT_CHILD", "1")
             .output()
             .unwrap();
