@@ -547,10 +547,10 @@ fn an_office_file_opens_in_the_editor_and_a_save_is_a_new_version_on_the_server(
     assert!(w.account.stored_frames(DOC).is_some_and(|frames| !frames.is_empty()));
 }
 
-/// mac-263: through the engine's own source. A save answered while the upload is on its way says so, keeps the live
+/// mac-263: through the engine's own source. A save kept on this PC says so, keeps the live
 /// document (zoom, no Opening state), and once the upload landed the same line says "saved as version N" in place.
 #[test]
-fn a_save_says_uploading_keeps_the_document_and_flips_in_place_when_it_landed() {
+fn an_offline_save_keeps_the_document_and_flips_in_place_when_it_landed() {
     use crate::frames::viewers::source::Body;
     let mut w = window("landed");
     w.sign_in();
@@ -574,16 +574,17 @@ fn a_save_says_uploading_keeps_the_document_and_flips_in_place_when_it_landed() 
     w.until("the helper is asked for the document's bytes", |w| w.helper.asked_count("save") == 1);
     w.helper.saved(&edited_version(), 1);
     w.until("the save answered", |w| w.edit() == Some((false, false, None)));
+    // This window's engine does not sync (offline): the save is Queued. The online words are the unit tests'
+    // (`settle_edit_tests` in viewer_office/edit.rs, through `Settled::Uploading`).
     let said = w.toast().unwrap_or_default();
-    assert!(said.contains("uploading"), "online: {said:?}");
-    assert!(!said.contains("uploads when online"), "never the offline words while online: {said:?}");
-    assert!(w.drawn().contains("uploading"), "the status line says it: {}", w.drawn());
+    assert!(said.contains("uploads when online"), "offline: {said:?}");
+    assert!(w.drawn().contains("uploads when online"), "the status line says it: {}", w.drawn());
     assert_eq!(zoom(&w), zoomed, "the zoom stays");
     assert!(w.has("edit-chrome"));
     // The upload lands: within a few polls the line flips, with no reload.
     assert_eq!(w.upload(), 1);
     w.until("the status says the version", |w| w.drawn().contains("saved as version 2"));
-    assert!(!w.drawn().contains("uploading"), "uploading is cleared: {}", w.drawn());
+    assert!(!w.drawn().contains("uploads when online"), "queued is cleared: {}", w.drawn());
     assert_eq!(w.toast().as_deref(), Some("Saved as version 2"));
     assert_eq!(zoom(&w), zoomed, "no reload: the zoom stays");
     assert_eq!(w.viewed.load(Ordering::SeqCst), 0);
