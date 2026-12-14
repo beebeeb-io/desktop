@@ -22,6 +22,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) mod macos_notify;
+#[cfg(target_os = "macos")]
 pub(crate) mod macos_open_url;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_panels;
@@ -54,6 +56,8 @@ mod windows_share;
 // The lock screen's prompt (`engine_host::hello`). Compiled on every platform (a stub off Windows).
 #[allow(dead_code)]
 pub mod windows_hello;
+// The rule every OS shares for a notice of the engine (which switch lets it through, the words).
+pub(crate) mod notice_rules;
 // plan40 batch 1: toasts (slice B5) and File Explorer's menu items (slice B6).
 #[cfg(windows)]
 pub(crate) mod windows_toast;
