@@ -567,7 +567,18 @@ impl<C: CredentialStores> Engine<C> {
             });
         }
         let mut asked_at: Option<AbsentAt> = None;
-        let fetched = state
+        // A file in a shared-with-me folder whose custody this PC has not remembered yet (or whose deferred index
+        // waits for it): the key path writes that once, so this one fetch goes through a handle for changes. Every
+        // later tile of the folder finds the custody row and reads only.
+        let writes_custody = state.with(|db| custody_write_due(db, file_id)).map_err(refused)?;
+        let change_state = if writes_custody {
+            Some(self.local_state_for_changes().map_err(refused)?)
+        } else {
+            None
+        };
+        let fetched = change_state
+            .as_ref()
+            .unwrap_or(&state)
             .with_shared(|db| {
                 // A file this PC is uploading a change of: the stored picture is the previous version's. Not yet.
                 if matches!(db.get_file(file_id), Ok(Some(row)) if row.status == FileStatus::Uploading) {
@@ -1026,4 +1037,19 @@ mod session_client_tests {
         drop(runtime);
         assert_eq!(held.strong_count(), 0);
     }
+}
+
+/// Whether fetching a thumbnail of `file_id` will have to remember the custody of its shared folder: the file is in
+/// a shared-with-me folder and that folder's custody row is missing, or its index repair still waits for it.
+pub(crate) fn custody_write_due(db: &StateDb, file_id: &str) -> bool {
+    let Ok(Some(contract)) = db.get_file_contract_state(file_id) else {
+        return false;
+    };
+    if contract.namespace != crate::state_db::Namespace::SharedWithMe {
+        return false;
+    }
+    let Some(root) = contract.shared_root_id.as_deref() else {
+        return false;
+    };
+    !db.has_seen_folder_custody(root).unwrap_or(true) || db.shared_index_deferred(root).unwrap_or(false)
 }
