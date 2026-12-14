@@ -814,3 +814,90 @@ fn dm72_on_a_mac_a_kept_photos_copy_is_finders_and_an_online_only_photo_has_none
     });
     assert_eq!(fake.api.requests().len(), 0, "nothing is asked of Beebeeb");
 }
+
+/// C2 (0.9.0-mac.46: 55 % of the thumbnail requests answered 404, asked again at every look and every fill pass):
+/// a 404 of the medium thumbnail is remembered for the session, at the file's version.
+#[test]
+fn c2_a_404_is_not_asked_again_in_the_session_until_the_file_or_its_flag_changes() {
+    let fake = fake("c2-404");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    let ask = || engine.thumbnail_pixels_for(session, NO_PICTURE, ThumbCut::Square).map(|_| ());
+
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 1, "the first look asks the server");
+    for _ in 0..5 {
+        assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    }
+    assert_eq!(thumbnail_requests(&fake), 1, "a 404 is not asked again");
+    // The strip is the same stored picture (medium): not asked either.
+    assert_eq!(
+        engine.thumbnail_pixels_for(session, NO_PICTURE, ThumbCut::Strip).map(|_| ()),
+        Err(ThumbRefused::NoThumbnail)
+    );
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // The file changed: what was remembered was of the version before.
+    row(&db, NO_PICTURE, &format!("Other/{NO_PICTURE}.jpg"), 11, FileStatus::CloudOnly, false);
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 2, "a new version is asked for once");
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 2);
+
+    // The server said it has one now (another device sent it; the sync wrote the row's flag): asked again.
+    assert!(db.set_server_has_thumbnail(NO_PICTURE, true).unwrap());
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 3, "the row's flag changed since the 404");
+
+    // Another session of the same account starts with nothing remembered.
+    signed_in(&engine, &fake.first);
+    let _again = local_state(&engine, &fake.first);
+    assert_eq!(
+        engine
+            .thumbnail_pixels_for(engine.session_turn(), NO_PICTURE, ThumbCut::Square)
+            .map(|_| ()),
+        Err(ThumbRefused::NoThumbnail)
+    );
+    assert_eq!(thumbnail_requests(&fake), 4, "a new session asks once");
+}
+
+/// C2: a row the server's listing said has no thumbnail (`files.has_thumbnail` = 0 at its version, dc-168) is not
+/// fetched at all; one it said has one is, and a failure that is no 404 is not remembered.
+#[test]
+fn c2_a_row_the_server_said_has_no_thumbnail_costs_no_request() {
+    let fake = fake("c2-flag");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    let ask = |id: &str| engine.thumbnail_pixels_for(session, id, ThumbCut::Square).map(|_| ());
+
+    assert!(db.set_server_has_thumbnail(NO_PICTURE, false).unwrap());
+    assert!(engine.medium_thumbnail_known_absent_for(session, NO_PICTURE));
+    for _ in 0..3 {
+        assert_eq!(ask(NO_PICTURE), Err(ThumbRefused::NoThumbnail));
+    }
+    assert_eq!(thumbnail_requests(&fake), 0, "the row said none: no request");
+
+    // The flag says there is one: fetched as before.
+    assert!(db.set_server_has_thumbnail(HARBOUR, true).unwrap());
+    assert!(!engine.medium_thumbnail_known_absent_for(session, HARBOUR));
+    ask(HARBOUR).expect("the picture");
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // The server said it has one after all: asked.
+    assert!(db.set_server_has_thumbnail(NO_PICTURE, true).unwrap());
+    assert!(!engine.medium_thumbnail_known_absent_for(session, NO_PICTURE));
+    assert_eq!(ask(NO_PICTURE), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 2);
+    assert!(engine.medium_thumbnail_known_absent_for(session, NO_PICTURE), "the 404 is remembered");
+
+    // A server error is no "none": asked again each time, and nothing is known of the file.
+    fake.mode.store(SERVER_ERROR, Ordering::SeqCst);
+    assert_eq!(ask(BROKEN), Err(ThumbRefused::Failed));
+    assert_eq!(ask(BROKEN), Err(ThumbRefused::Failed));
+    assert_eq!(thumbnail_requests(&fake), 4);
+    assert!(!engine.medium_thumbnail_known_absent_for(session, BROKEN));
+}

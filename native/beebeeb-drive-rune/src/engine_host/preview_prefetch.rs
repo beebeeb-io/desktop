@@ -84,6 +84,11 @@ pub trait FillSource: Send + Sync + 'static {
     fn medium_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
         false
     }
+    /// C2: the server is known to hold no medium thumbnail of `id` (the row's flag, or a 404 earlier this session):
+    /// nothing to fetch, so no request and no budget.
+    fn medium_absent(&self, _session: SessionGeneration, _id: &str) -> bool {
+        false
+    }
     /// The stored preview of `id` is in the store already.
     fn preview_stored(&self, _session: SessionGeneration, _id: &str) -> bool {
         false
@@ -108,6 +113,9 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
     }
     fn medium_stored(&self, session: SessionGeneration, id: &str) -> bool {
         self.picture_is_stored_for(session, id, PictureSlot::Medium)
+    }
+    fn medium_absent(&self, session: SessionGeneration, id: &str) -> bool {
+        self.medium_thumbnail_known_absent_for(session, id)
     }
     fn preview_stored(&self, session: SessionGeneration, id: &str) -> bool {
         self.picture_is_stored_for(session, id, PictureSlot::Preview)
@@ -495,6 +503,11 @@ pub fn fill_yielding<S: FillSource>(
             progress_line(&out, n);
         }
         let stored = source.medium_stored(session, &photo.id);
+        // C2: the server has none of it: counted as the refusal it would be, with no request and no budget slot.
+        if !stored && source.medium_absent(session, &photo.id) {
+            *out.refused.entry(ThumbRefused::NoThumbnail.kind()).or_insert(0) += 1;
+            continue;
+        }
         if let Step::End(end) = step(
             source,
             session,
@@ -576,6 +589,8 @@ mod tests {
     struct Fake<'c> {
         clock: &'c FakeClock,
         stored: HashSet<String>,
+        /// Photos the server is known to hold no medium thumbnail of.
+        absent: HashSet<String>,
         /// Fetches from this one on answer with the refusal.
         refuse_from: usize,
         refuse_with: ThumbRefused,
@@ -593,6 +608,7 @@ mod tests {
             Fake {
                 clock,
                 stored: HashSet::new(),
+                absent: HashSet::new(),
                 refuse_from: usize::MAX,
                 refuse_with: ThumbRefused::RateLimited { retry_after: RATE_WAIT },
                 session_calls: AtomicUsize::new(0),
@@ -614,6 +630,9 @@ mod tests {
         }
         fn medium_stored(&self, _: SessionGeneration, id: &str) -> bool {
             self.stored.contains(id)
+        }
+        fn medium_absent(&self, _: SessionGeneration, id: &str) -> bool {
+            self.absent.contains(id)
         }
         fn preview_stored(&self, _: SessionGeneration, _: &str) -> bool {
             false
@@ -715,6 +734,22 @@ mod tests {
         assert_eq!(out.kept, 600);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
         assert_eq!(clock.now(), Duration::ZERO);
+    }
+
+    /// C2: a pass over photos the server has no thumbnail of asks nothing and waits for no budget; they are counted
+    /// as refused, by kind, in the fill's line.
+    #[test]
+    fn c2_photos_known_to_have_no_thumbnail_cost_no_request_and_no_budget() {
+        let clock = clock();
+        let mut fake = Fake::new(clock);
+        fake.absent = (0..500).map(|i| format!("p{i}")).collect();
+        // One fetch a minute: the 100 that are asked for take 99 minutes, and the 500 known ones none.
+        let out = fill_paced(&fake, session(), &photos(600), Duration::ZERO, clock, 1);
+        assert_eq!(out.end, End::Done);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 100, "only the photos not known to have none are asked");
+        assert_eq!(out.thumbnails, 100);
+        assert_eq!(out.refused.get("no thumbnail"), Some(&500));
+        assert_eq!(clock.now(), WINDOW * 99);
     }
 
     #[test]
