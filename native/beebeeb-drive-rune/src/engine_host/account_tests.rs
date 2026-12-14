@@ -573,9 +573,9 @@ fn a_read_that_fails_keeps_what_was_drawn_says_so_and_is_asked_again() {
     assert_eq!(ids(&source).len(), 3);
     assert_eq!(source.notice(), None, "read whole: nothing to say");
 
-    for mode in [SERVER_ERROR, UNREADABLE, DROP_CONNECTION, SESSION_ENDED] {
-        // A 401 counts in the engine's run of them. A call of the engine that works in between clears the
-        // run, so every read here is ONE failed read, never a session the engine holds as ended.
+    for mode in [SERVER_ERROR, UNREADABLE, DROP_CONNECTION] {
+        // A 401 is the end of the session (`one_401_ends_the_session_for_every_pane_and_sign_out_still_finishes`).
+        // Every read here is ONE failed read.
         let engine = source.engine.clone();
         server.read_mode.store(mode, Ordering::SeqCst);
         for pane in [Pane::Account, Pane::Sessions] {
@@ -903,13 +903,11 @@ fn a_name_that_cannot_be_read_is_the_email_and_not_a_failed_pane() {
     opened(&mut source, Pane::Account);
     opened(&mut source, Pane::Account);
     assert_eq!(server.asked("GET /api/v1/me/profile"), asked + 2, "whole: fresh");
-    // A 401 on the name is one 401 for the whole read: a read that failed, and what was drawn stays.
+    // A 401 on the name is a 401 for the whole read: the session ended, nothing of the account is drawn.
     server.name_mode.store(SESSION_ENDED, Ordering::SeqCst);
     source.reload(Pane::Account);
     settle(&mut source);
-    assert_eq!(source.pane_state(Pane::Account), PaneState::Ready);
-    assert_eq!(source.identity().name, FIRST_NAME);
-    assert_eq!(source.notice(), Some(NOT_REFRESHED));
+    assert_eq!(source.pane_state(Pane::Account), PaneState::SessionEnded);
 }
 
 /// A part that fails on a re-read (the name, the plan) keeps what was drawn for it: never the email in place
