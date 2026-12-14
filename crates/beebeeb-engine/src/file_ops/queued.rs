@@ -79,7 +79,11 @@ fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Re
 }
 
 fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
-    db.child_names_lowercase(parent.map(|p| p.file_id.as_str()))
+    taken_in(db, parent.map(|p| p.file_id.as_str()), name)
+}
+
+fn taken_in(db: &StateDb, parent_id: Option<&str>, name: &str) -> bool {
+    db.child_names_lowercase(parent_id)
         .map(|names| names.contains(&name.to_lowercase()))
         .unwrap_or(true)
 }
@@ -205,11 +209,8 @@ pub fn rename(bridge: &EngineBridge, entry: &FileEntry, name: &str) -> Result<St
     refuse_if_protected(db, &old_rel, Mutation::Rename)?;
     let case_only = leaf.to_lowercase() == name.to_lowercase();
     if !case_only {
-        let parent = match entry.parent_id.as_deref() {
-            Some(id) => db.get_file(id).map_err(DriveError::db)?,
-            None => None,
-        };
-        if taken(db, parent.as_ref(), &name) {
+        // The entry's own parent id, never the root's names when that parent row is missing.
+        if taken_in(db, entry.parent_id.as_deref(), &name) {
             return Err(DriveError::NameTaken);
         }
     }
@@ -229,6 +230,7 @@ pub fn move_items(
     let target_id = target.map(|t| t.file_id.as_str());
     refuse_if_shared_read_only(db, target)?;
     let mut plan = Vec::new();
+    let mut batch_names = std::collections::HashSet::new();
     for entry in entries {
         if entry.parent_id.as_deref() == target_id {
             continue;
@@ -246,6 +248,10 @@ pub fn move_items(
             return Err(DriveError::ReadOnly);
         }
         if taken(db, target, &name) {
+            return Err(DriveError::NameTaken);
+        }
+        // Two items of one batch with the same name (case-insensitive) would meet in the folder.
+        if !batch_names.insert(name.to_lowercase()) {
             return Err(DriveError::NameTaken);
         }
         plan.push((entry, name, new_rel));
@@ -276,10 +282,13 @@ pub fn duplicate(
     let db = bridge.db();
     let old_rel = entry.path.trim_matches('/').to_string();
     let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
+    // A parent id whose row is missing: the copy is not made at the top.
     let parent = match entry.parent_id.as_deref() {
-        Some(p) => db.get_file(p).map_err(DriveError::db)?,
+        Some(p) => Some(db.get_file(p).map_err(DriveError::db)?.ok_or(DriveError::NotFound)?),
         None => None,
     };
+    // Every file of the tree is checked before the first create: no partial copy for a file that is too large.
+    check_copyable(db, entry)?;
     for attempt in 1..1000 {
         let candidate = copy_name(&name, attempt);
         if taken(db, parent.as_ref(), &candidate) {
@@ -289,6 +298,24 @@ pub fn duplicate(
         return Ok(());
     }
     Err(DriveError::NameTaken)
+}
+
+fn check_copyable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError> {
+    if !entry.is_dir() {
+        let size = u64::try_from(entry.size_bytes).unwrap_or(0);
+        return if size > crate::app::queued_files_api::DUPLICATE_MAX {
+            Err(DriveError::TooLarge)
+        } else {
+            Ok(())
+        };
+    }
+    for (child, _) in db.children_of(Some(entry.file_id.as_str())).map_err(DriveError::db)? {
+        let leaf = vault_tree::folder_leaf_name(child.path.trim_matches('/')).ok_or(DriveError::NotFound)?;
+        if !is_ignored_finder_name(&leaf) {
+            check_copyable(db, &child)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_tree(

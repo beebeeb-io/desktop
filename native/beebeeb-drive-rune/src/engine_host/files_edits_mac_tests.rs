@@ -258,3 +258,49 @@ fn a_picked_folder_with_names_the_bridge_ignores_still_goes_in_whole() {
     assert_eq!(set.names_in(Some(DIR)).iter().filter(|n| n.starts_with("Invented opened dir")).count(), 1);
     set.nothing_under_the_root();
 }
+
+fn put_sized(db: &StateDb, id: &str, path: &str, parent: Option<&str>, size: i64) {
+    put(db, id, path, ItemKind::File, parent);
+    let mut entry = db.get_file(id).unwrap().unwrap();
+    entry.size_bytes = size;
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.item_kind = ItemKind::File;
+        contract.parent_id = parent.map(str::to_string);
+    })
+    .unwrap();
+}
+
+#[test]
+fn review_two_same_named_items_in_one_move_batch_are_refused_before_anything_is_queued() {
+    let mut set = set("rv7");
+    let (a, b) = ("a0000000-0000-4000-8000-000000000811", "a0000000-0000-4000-8000-000000000812");
+    put_sized(&set.db(), a, "Invented Dir/same.txt", Some(DIR), 10);
+    put_sized(&set.db(), b, "Invented Other/Same.txt", Some(OTHER_DIR), 10);
+    let target = "a0000000-0000-4000-8000-000000000813";
+    put(&set.db(), target, "Invented Target", ItemKind::Folder, None);
+    let result = set.source.move_to(&[item(a, "same.txt", false), item(b, "Same.txt", false)], Some(target));
+    assert_eq!(result, Err(ActionError::NameTaken));
+    assert!(set.ops().iter().all(|op| op.kind != OperationKind::MoveFile), "nothing was queued");
+    assert_eq!(set.db().get_file(a).unwrap().unwrap().path, "Invented Dir/same.txt");
+}
+
+#[test]
+fn review_duplicate_of_an_item_whose_parent_row_is_missing_is_not_found_and_makes_nothing() {
+    let set = set("rv6");
+    let orphan = "a0000000-0000-4000-8000-000000000821";
+    put_sized(&set.db(), orphan, "Invented Gone/orphan.txt", Some("a0000000-0000-4000-8000-0000000008ff"), 10);
+    let result = set.engine.queued_duplicate_using(&[orphan.to_string()], &|_| Ok(b"x".to_vec()));
+    assert!(matches!(result, Err(beebeeb_engine::drive_v2::DriveError::NotFound)), "{result:?}");
+    assert!(!set.names_in(None).iter().any(|n| n.contains("orphan")), "no copy at the top");
+}
+
+#[test]
+fn review_duplicate_of_a_folder_with_a_file_over_the_limit_is_refused_before_the_first_create() {
+    let set = set("rv2");
+    let big = "a0000000-0000-4000-8000-000000000831";
+    put_sized(&set.db(), big, "Invented Dir/big.bin", Some(DIR), 65 * 1024 * 1024);
+    let before = set.names_in(None);
+    let result = set.engine.queued_duplicate_using(&[DIR.to_string()], &|_| Ok(b"x".to_vec()));
+    assert!(matches!(result, Err(beebeeb_engine::drive_v2::DriveError::TooLarge)), "{result:?}");
+    assert_eq!(set.names_in(None), before, "no partial copy");
+}
