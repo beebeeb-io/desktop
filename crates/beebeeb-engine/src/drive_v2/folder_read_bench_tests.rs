@@ -148,12 +148,14 @@ fn read_in_steps(db: &StateDb, folder: &str, sync_root: &std::path::Path) -> usi
 /// `cargo test --release --config profile.release.debug-assertions=true folder_read_under_finder_load -- --ignored --nocapture`
 #[cfg(unix)]
 #[test]
-#[ignore = "300,000 rows; run by the wave's optimised leg"]
 fn folder_read_under_finder_load() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let optimised = option_env!("BEEBEEB_OPT_LEVEL").is_some_and(|level| level != "0");
+    // The engine has no build script to say the opt level; an optimised test binary lives under `target/release`.
+    let optimised = std::env::current_exe().is_ok_and(|exe| exe.components().any(|c| c.as_os_str() == "release"));
     let (dir, db) = big_account(300_000);
     let db = std::sync::Arc::new(db);
+    // The window's read handle: its own connection to the file (`owned_state`'s kept read-only handle).
+    let own = StateDb::open_read_only(dir.path().join("state.db")).unwrap();
     for threads in [2usize, 12] {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let loads: Vec<_> = (0..threads)
@@ -171,25 +173,28 @@ fn folder_read_under_finder_load() {
             .collect();
         std::thread::sleep(std::time::Duration::from_millis(300));
         for (folder, rows, budget_ms) in [("k1000", 1_000usize, 100.0), ("one", 1, 30.0)] {
-            let mut before = Vec::new();
-            let mut after = Vec::new();
+            let (mut before, mut shared, mut own_ms) = (Vec::new(), Vec::new(), Vec::new());
             for _ in 0..20 {
                 let t = Instant::now();
                 assert_eq!(read_in_steps(&db, folder, dir.path()), rows);
                 before.push(t.elapsed().as_secs_f64() * 1000.0);
                 let t = Instant::now();
                 let read = model::folder_read(&db, Some(folder), Some(dir.path())).unwrap();
-                after.push(t.elapsed().as_secs_f64() * 1000.0);
+                shared.push(t.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(read.rows.len(), rows);
+                let t = Instant::now();
+                let read = model::folder_read(&own, Some(folder), Some(dir.path())).unwrap();
+                own_ms.push(t.elapsed().as_secs_f64() * 1000.0);
                 assert_eq!(read.rows.len(), rows);
             }
-            let (before, after) = (p95(before), p95(after));
+            let (before, shared, own_ms) = (p95(before), p95(shared), p95(own_ms));
             println!(
-                "folder_read_under_load threads={threads} rows={rows} p95_steps_ms={before:.1} p95_one_hold_ms={after:.1} budget_ms={budget_ms} optimised={optimised}"
+                "folder_read_under_load threads={threads} rows={rows} p95_steps_ms={before:.1} p95_one_hold_shared_conn_ms={shared:.1} p95_one_hold_own_conn_ms={own_ms:.1} budget_ms={budget_ms} optimised={optimised}"
             );
             if optimised {
                 assert!(
-                    after <= budget_ms,
-                    "{rows}-row folder read p95 {after:.1} ms > {budget_ms} ms under {threads} Finder threads"
+                    own_ms <= budget_ms,
+                    "{rows}-row folder read p95 {own_ms:.1} ms > {budget_ms} ms under {threads} Finder threads"
                 );
             }
         }
