@@ -364,6 +364,57 @@ fn a_thumbnail_is_decrypted_in_memory_and_cut_as_asked() {
     assert!(!format!("{square:?}").contains("200"));
 }
 
+/// Fix-all C1: a thumbnail only reads the local state, so it goes through the kept read handle. A read-write open
+/// per tile (the journal mode, `BEGIN IMMEDIATE` and the schema migration) queues behind the sync engine's writes:
+/// with a writer holding the write lock, such an open waits out its 5 s and the tile is refused as `Failed`.
+#[test]
+fn fixall_c1_a_thumbnail_is_read_while_the_sync_engine_holds_the_write_lock() {
+    let fake = fake("c1-write-lock");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (dir, _db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+
+    // The sync engine in the middle of a write: another connection holds the database's one write lock.
+    let writer = rusqlite::Connection::open(dir.path().join("state.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute(
+            "UPDATE files SET modified_at = modified_at WHERE file_id = ?1",
+            [NOTE],
+        )
+        .unwrap();
+
+    let began = std::time::Instant::now();
+    let square = engine.thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square);
+    let took = began.elapsed();
+    assert!(
+        square.is_ok(),
+        "a thumbnail is a read: it is not refused behind a write ({:?} after {took:?})",
+        square.as_ref().err()
+    );
+    assert!(took < Duration::from_secs(2), "it did not wait on the write lock: {took:?}");
+    // The kept picture (dm-156) is read the same way: still no wait, and no second request.
+    let began = std::time::Instant::now();
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("the kept picture");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(thumbnail_requests(&fake), 1);
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+/// Fix-all C1, the source pin: the thumbnail path asks for the read handle, never a handle for changes.
+#[test]
+fn fixall_c1_the_thumbnail_path_opens_no_handle_for_changes() {
+    let source = include_str!("photos_api.rs");
+    let start = source.find("pub fn thumbnail_pixels_for(").expect("the function");
+    let end = start + source[start..].find("\n    pub fn ").expect("the next function");
+    let body = &source[start..end];
+    assert!(body.contains("self.local_state()"));
+    assert!(!body.contains("local_state_for_changes") && !body.contains("local_state_for_work"));
+}
+
 #[test]
 fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
     let fake = fake("kept");
