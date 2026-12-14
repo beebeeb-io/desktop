@@ -236,3 +236,25 @@ fn files_and_folders_from_this_pc_are_queued_creates_in_the_folder() {
     assert!(set.names_in(Some(DIR)).contains(&"Invented drop (2).txt".to_string()));
     set.nothing_under_the_root();
 }
+
+#[test]
+fn a_picked_folder_with_names_the_bridge_ignores_still_goes_in_whole() {
+    let mut set = set("ignored");
+    let from = tempfile::tempdir().unwrap();
+    let folder = from.path().join("Invented opened dir");
+    std::fs::create_dir_all(folder.join("Inner")).unwrap();
+    for ignored in [".DS_Store", "~$a.docx", "._a.txt", "x.tmp", "y.part"] {
+        std::fs::write(folder.join(ignored), b"junk").unwrap();
+    }
+    std::fs::write(folder.join("a.txt"), b"a").unwrap();
+    std::fs::write(folder.join("Inner").join(".DS_Store"), b"junk").unwrap();
+    std::fs::write(folder.join("Inner").join("b.txt"), b"b").unwrap();
+    assert_eq!(set.source.upload(Some(DIR), &[folder]), Ok(()));
+    let made = set.db().children_of(Some(DIR)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Invented opened dir")).unwrap().0;
+    assert_eq!(set.names_in(Some(&made.file_id)), vec!["Inner".to_string(), "a.txt".to_string()]);
+    let inner = set.db().children_of(Some(&made.file_id)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Inner")).unwrap().0;
+    assert_eq!(set.names_in(Some(&inner.file_id)), vec!["b.txt".to_string()]);
+    // Nothing for an ignored name, and no second folder from a Try again.
+    assert_eq!(set.names_in(Some(DIR)).iter().filter(|n| n.starts_with("Invented opened dir")).count(), 1);
+    set.nothing_under_the_root();
+}

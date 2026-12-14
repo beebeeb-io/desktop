@@ -22,60 +22,66 @@ impl<C: CredentialStores> Engine<C> {
     /// Run `queue` with a bridge on the session's own state and credentials, then tell Finder about `queue`'s ids.
     fn queued_files<T>(
         &self,
-        queue: impl FnOnce(&EngineBridge) -> Result<(T, Vec<String>), DriveError>,
+        queue: impl FnOnce(&EngineBridge, &mut Vec<String>) -> Result<T, DriveError>,
     ) -> Result<T, DriveError> {
         let state = self.local_state_for_changes().map_err(|_| DriveError::SignedOut)?;
         let (token, key) = self
             .edit_credentials(state.session())
             .map_err(|_| DriveError::SignedOut)?;
+        // The ids queued before an error are told to Finder too: their rows are in the list and their ops are due.
         let (answer, ids) = state
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
-                queue(&EngineBridge::new(self.identity, db, api))
+                let mut ids = Vec::new();
+                let answer = queue(&EngineBridge::new(self.identity, db, api), &mut ids);
+                (answer, ids)
             })
-            .map_err(|_| DriveError::SignedOut)??;
-        queued::signal_ids(&ids);
-        self.nudge_runner();
-        Ok(answer)
+            .map_err(|_| DriveError::SignedOut)?;
+        if !ids.is_empty() {
+            queued::signal_ids(&ids);
+            self.nudge_runner();
+        }
+        answer
     }
 
     /// New folder named `name` in the folder `parent` (`None`: the top). Returns its id.
     pub fn queued_new_folder(&self, parent: Option<&str>, name: &str) -> Result<String, DriveError> {
-        self.queued_files(|bridge| {
+        self.queued_files(|bridge, ids| {
             let parent = file_ops::resolve_folder(bridge.db(), parent)?;
             let id = queued::create_folder(bridge, parent.as_ref(), name)?;
-            Ok((id.clone(), vec![id]))
+            ids.push(id.clone());
+            Ok(id)
         })
     }
 
     /// A new file named `name` holding `bytes` in the folder `folder` (`None`: the top). Returns its id.
     pub fn queued_new_file(&self, folder: Option<&str>, name: &str, bytes: &[u8]) -> Result<String, DriveError> {
-        self.queued_files(|bridge| {
+        self.queued_files(|bridge, ids| {
             let parent = file_ops::resolve_folder(bridge.db(), folder)?;
             let id = queued::create_file(bridge, parent.as_ref(), name, bytes)?;
-            Ok((id.clone(), vec![id]))
+            ids.push(id.clone());
+            Ok(id)
         })
     }
 
     /// Rename the item `id`.
     pub fn queued_rename(&self, id: &str, name: &str) -> Result<(), DriveError> {
-        self.queued_files(|bridge| {
+        self.queued_files(|bridge, ids| {
             let entry = file_ops::resolve(bridge.db(), id)?;
-            let id = queued::rename(bridge, &entry, name)?;
-            Ok(((), vec![id]))
+            ids.push(queued::rename(bridge, &entry, name)?);
+            Ok(())
         })
     }
 
     /// Move the items `ids` into the folder `folder` (`None`: the top).
     pub fn queued_move(&self, ids: &[String], folder: Option<&str>) -> Result<(), DriveError> {
-        self.queued_files(|bridge| {
+        self.queued_files(|bridge, queued_ids| {
             let entries = ids
                 .iter()
                 .map(|id| file_ops::resolve(bridge.db(), id))
                 .collect::<Result<Vec<_>, _>>()?;
             let target = file_ops::resolve_folder(bridge.db(), folder)?;
-            let moved = queued::move_items(bridge, &entries, target.as_ref())?;
-            Ok(((), moved))
+            queued::move_items(bridge, &entries, target.as_ref(), queued_ids)
         })
     }
 
@@ -86,13 +92,12 @@ impl<C: CredentialStores> Engine<C> {
 
     /// [`Self::queued_duplicate`] with the bytes of each file asked of `bytes_of` (a test's way past the download).
     pub fn queued_duplicate_using(&self, ids: &[String], bytes_of: &queued::BytesOf<'_>) -> Result<(), DriveError> {
-        self.queued_files(|bridge| {
-            let mut all = Vec::new();
+        self.queued_files(|bridge, all| {
             for id in ids {
                 let entry = file_ops::resolve(bridge.db(), id)?;
-                all.extend(queued::duplicate(bridge, &entry, bytes_of)?);
+                queued::duplicate(bridge, &entry, bytes_of, all)?;
             }
-            Ok(((), all))
+            Ok(())
         })
     }
 
@@ -120,9 +125,9 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Files and folders of this PC into the folder `folder` (`None`: the top). How many top-level items went in.
     pub fn queued_copy_in(&self, folder: Option<&str>, sources: &[PathBuf]) -> Result<usize, DriveError> {
-        self.queued_files(|bridge| {
+        self.queued_files(|bridge, ids| {
             let parent = file_ops::resolve_folder(bridge.db(), folder)?;
-            queued::copy_in(bridge, parent.as_ref(), sources)
+            queued::copy_in(bridge, parent.as_ref(), sources, ids)
         })
     }
 }
