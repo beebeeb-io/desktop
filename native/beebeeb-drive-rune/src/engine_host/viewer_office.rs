@@ -1505,9 +1505,15 @@ impl OfficeView {
         }
         // Ask the redrawn pictures now, in this turn, not at the next draw: one wake and one frame fewer between the
         // helper's answer and its render (the window draws what is held, stale, meanwhile).
+        // A key waits only for pictures that are on their way: one the host will not draw never lands.
+        let mut unasked = Vec::new();
         for key in &waiting {
             let pictures = self.pictures.get_mut();
-            if pictures.asking.contains_key(key) || pictures.refused.contains(key) {
+            if pictures.asking.contains_key(key) {
+                continue;
+            }
+            if pictures.refused.contains(key) {
+                unasked.push(*key);
                 continue;
             }
             let turn = pictures.turn;
@@ -1522,7 +1528,13 @@ impl OfficeView {
                     },
                 );
                 pictures.asking.insert(*key, id);
+            } else {
+                unasked.push(*key);
             }
+        }
+        let mut waiting = waiting;
+        for key in &unasked {
+            waiting.remove(key);
         }
         // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
         let start = self.keys.pop_front().unwrap_or_else(Instant::now);
@@ -2001,9 +2013,11 @@ impl OfficeView {
                 }
             }
         }
+        let mut cancelled = Vec::new();
         for id in gone {
             if let Some(ask) = out.remove(&id) {
                 asking.remove(&ask.key);
+                cancelled.push(ask.key);
             }
             if let Some(host) = self.host.get_mut() {
                 host.cancel(id);
@@ -2011,6 +2025,10 @@ impl OfficeView {
         }
         wanted.clear();
         pictures.turn += 1;
+        // A picture nobody wants any more is never drawn: no key waits for it.
+        for key in cancelled {
+            self.drawn(key);
+        }
     }
 }
 
