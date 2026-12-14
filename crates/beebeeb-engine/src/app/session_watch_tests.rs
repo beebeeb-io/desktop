@@ -138,21 +138,6 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// Beebeeb refused the session: a 401, as the API client returns it.
-fn refused() -> anyhow::Error {
-    anyhow::Error::from(DesktopApiError::HttpStatus {
-        status: reqwest::StatusCode::UNAUTHORIZED,
-        snippet: String::new(),
-        retry_after_secs: None,
-    })
-}
-
-fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + limit;
-    while Instant::now() < until {
-        if done() {
-            return true;
-        }
         std::thread::sleep(Duration::from_millis(5));
     }
     done()
@@ -173,17 +158,12 @@ fn the_watch_closes_an_ended_session_with_no_runner() {
 
     // Steps back to back, under a period no step reaches: only the watch's own answers could make one look fed.
     let watch = fake.watch(&acct, LONG);
-    let steps: Vec<Step> = (0..3).map(|_| rt.block_on(watch.step())).collect();
-    assert_eq!(
-        steps,
-        [Step::Refused; 3],
-        "nothing fed the run, so every step asks (M1b)"
-    );
+    assert_eq!(rt.block_on(watch.step()), Step::Refused, "the step asks (M1b)");
     assert!(
         acct.auth_health.is_expired(),
-        "three refusals in a row: the session is held as ended (M1)"
+        "ONE refusal: the session is held as ended (M1; task drive-complete-mac-271)"
     );
-    assert_eq!(fake.checks(), 3, "one check per step");
+    assert_eq!(fake.checks(), 1, "one check per step");
     assert!(
         fake.seen
             .lock()
@@ -197,7 +177,7 @@ fn the_watch_closes_an_ended_session_with_no_runner() {
         Step::AlreadyEnded,
         "a session held as ended is not asked again"
     );
-    assert_eq!(fake.checks(), 3);
+    assert_eq!(fake.checks(), 1);
 
     // The running watch, on another account (a run of its own), at the test period.
     let acct = account();
@@ -215,8 +195,8 @@ fn the_watch_closes_an_ended_session_with_no_runner() {
     let checks: Vec<Instant> = fake.seen.lock().unwrap()[before..].iter().map(|seen| seen.at).collect();
     assert_eq!(
         checks.len(),
-        3,
-        "three checks made the run, and none came after it ({took:?})"
+        1,
+        "one check made the run, and none came after it ({took:?})"
     );
     assert!(
         checks[0].duration_since(started) >= PERIOD,
@@ -239,13 +219,7 @@ fn the_watch_never_counts_offline_or_5xx() {
     let acct = account();
     sign_in(&acct, TOKEN);
     let watch = fake.watch(&acct, LONG);
-    for _ in 0..2 {
-        acct.auth_health.note_watch_answer(Some(&refused()));
-    }
-    assert!(
-        !acct.auth_health.is_expired(),
-        "precondition: two refusals are not yet the run"
-    );
+    assert!(!acct.auth_health.is_expired(), "precondition: nothing refused yet");
 
     for me in [Me::Unavailable, Me::Suspended, Me::HangsUp] {
         fake.set_answer(me);
@@ -267,7 +241,7 @@ fn the_watch_never_counts_offline_or_5xx() {
     }
     assert!(!acct.auth_health.is_expired(), "offline added to the run");
 
-    // The run was kept, not cleared: one more refusal is the third.
+    // None of those cleared or counted anything: one refusal ends it.
     fake.set_answer(Me::Refuses);
     assert_eq!(rt.block_on(watch.step()), Step::Refused);
     assert!(
@@ -314,12 +288,9 @@ fn a_slow_answer_still_counts_and_a_stop_ends_the_check() {
     let rt = runtime();
     let fake = Fake::start(Me::Refuses);
 
-    // A refusal after 5.5 s is the third of the run.
+    // A refusal after 5.5 s still counts.
     let acct = account();
     sign_in(&acct, TOKEN);
-    for _ in 0..2 {
-        acct.auth_health.note_watch_answer(Some(&refused()));
-    }
     fake.set_delay(SLOW);
     let started = Instant::now();
     assert_eq!(
@@ -338,9 +309,6 @@ fn a_slow_answer_still_counts_and_a_stop_ends_the_check() {
     fake.set_delay(Duration::from_secs(50));
     let acct = account();
     sign_in(&acct, TOKEN);
-    for _ in 0..2 {
-        acct.auth_health.note_watch_answer(Some(&refused()));
-    }
     let watch = Arc::new(fake.watch(&acct, LONG));
     let before = fake.checks();
     let stepping = {
@@ -368,9 +336,6 @@ fn a_slow_answer_still_counts_and_a_stop_ends_the_check() {
     // The engine's stop drops its runtime: the watch, and the check in flight with it, end at once.
     let acct = account();
     sign_in(&acct, TOKEN);
-    for _ in 0..2 {
-        acct.auth_health.note_watch_answer(Some(&refused()));
-    }
     let engine_runtime = runtime();
     let before = fake.checks();
     let _running = engine_runtime.spawn(fake.watch(&acct, PERIOD).run());
