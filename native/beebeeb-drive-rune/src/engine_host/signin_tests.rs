@@ -31,6 +31,8 @@ const OTHER_PHRASE: &str = "legal winner thank year wave sausage worth useful le
 const ANSWERS: u8 = 0;
 const RATE_LIMITED: u8 = 1;
 const NO_ANSWER: u8 = 2;
+const BAD_GATEWAY: u8 = 3;
+const SERVER_ERROR: u8 = 4;
 
 type Source = EngineSignInSource<MemoryCredentials>;
 
@@ -87,6 +89,8 @@ fn refused(mode: u8) -> Option<Reply> {
     match mode {
         RATE_LIMITED => Some(Reply::error(429, "rate_limited")),
         NO_ANSWER => Some(Reply::hang_up()),
+        BAD_GATEWAY => Some(Reply::error(502, "bad_gateway")),
+        SERVER_ERROR => Some(Reply::error(500, "server_error")),
         _ => None,
     }
 }
@@ -424,6 +428,43 @@ fn a_server_that_does_not_answer_is_offline_at_every_step() {
         next(&mut source),
         SignInEvent::TwoFactor(Ok(NextAfterSignIn::RecoveryPhrase))
     );
+}
+
+/// The 2026-12-14 real run: the proxy in front of the API answered 502, and the screen said "We couldn't sign you
+/// in" after 46 s. A gateway, a refused connection and a hang-up are the offline words, promptly; the API's own 500
+/// keeps the generic words; a wrong password stays a wrong password.
+#[test]
+fn an_unreachable_server_is_offline_within_seconds_and_never_a_wrong_password() {
+    let fake = fake("gateway");
+    let (_engine, mut source) = source(&fake);
+    for mode in [BAD_GATEWAY, NO_ANSWER] {
+        fake.sign_in.store(mode, Ordering::SeqCst);
+        let began = Instant::now();
+        source.begin_sign_in(&fake.first.email, PASSWORD);
+        assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Offline)));
+        assert!(began.elapsed() < Duration::from_secs(5), "mode {mode}: {:?}", began.elapsed());
+    }
+    fake.sign_in.store(SERVER_ERROR, Ordering::SeqCst);
+    source.begin_sign_in(&fake.first.email, PASSWORD);
+    assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Other)));
+    fake.sign_in.store(ANSWERS, Ordering::SeqCst);
+    source.begin_sign_in(&fake.first.email, "not the password at all");
+    assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Invalid)));
+    assert_eq!(source.gate(), GateState::SignedOut);
+}
+
+#[test]
+fn a_server_that_is_not_listening_is_offline_within_seconds() {
+    let base = {
+        let gone = fake("gone");
+        gone.fake.base.clone()
+    };
+    let engine = engine_at(&base);
+    let mut source = EngineSignInSource::with_tick(engine, Duration::from_millis(2));
+    let began = Instant::now();
+    source.begin_sign_in("anna@example.eu", PASSWORD);
+    assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Offline)));
+    assert!(began.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
