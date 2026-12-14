@@ -656,3 +656,79 @@ fn review_p2_5_only_a_create_shows_the_owner_only_notice() {
         "a self-minted create in a shared folder still says it stays owner-only"
     );
 }
+
+fn app_rename_target(file_id: &str, parent: Option<&str>, name: &str, kind: FinderWriteItemKind) -> FinderWriteTarget {
+    FinderWriteTarget {
+        file_id: Some(file_id.into()),
+        parent_id: parent.map(str::to_string),
+        filename: name.into(),
+        rel_path: None,
+        kind,
+        contents_path: None,
+        content_type: None,
+        base_version_identifier: None,
+    }
+}
+
+/// Review of the Files-window rename: the queued op carries where the item was, as `queue_local_rename` does, so a move
+/// of a subtree with foreign items is judged against its old parent at send.
+#[test]
+fn review_an_app_rename_op_carries_the_vacated_path_and_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(&dir.path().join("state.db"));
+    let (root, item, other) = (
+        "40000000-0000-4000-8000-0000000000b1",
+        "40000000-0000-4000-8000-0000000000b2",
+        "40000000-0000-4000-8000-0000000000b3",
+    );
+    seed_folder_row(&bridge, root, "shared");
+    seed_folder_row(&bridge, other, "other");
+    seed_bridge_row(&bridge, item, "shared/item.txt", Some(root), FileStatus::Local, 0);
+    bridge
+        .queue_app_rename(
+            app_rename_target(item, Some(other), "item.txt", FinderWriteItemKind::File),
+            "shared/item.txt",
+            "other/item.txt",
+        )
+        .unwrap();
+    let op = bridge
+        .db()
+        .list_due_operations(i64::MAX / 2)
+        .unwrap()
+        .into_iter()
+        .find(|op| op.file_id.as_deref() == Some(item))
+        .expect("the queued op");
+    let meta: serde_json::Value = serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["vacated_path"], "shared/item.txt");
+    assert_eq!(meta["vacated_parent_id"], root);
+}
+
+/// Review of the Files-window rename: a folder's descendants follow it whichever path form they are stored in
+/// ("/Docs/a.txt" or "Docs/a.txt"), and "Docs2" is not under "Docs".
+#[test]
+fn review_an_app_folder_rename_moves_descendants_in_either_stored_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(&dir.path().join("state.db"));
+    let (folder, a, b, c) = (
+        "40000000-0000-4000-8000-0000000000c1",
+        "40000000-0000-4000-8000-0000000000c2",
+        "40000000-0000-4000-8000-0000000000c3",
+        "40000000-0000-4000-8000-0000000000c4",
+    );
+    seed_folder_row(&bridge, folder, "/Docs");
+    seed_bridge_row(&bridge, a, "Docs/a.txt", Some(folder), FileStatus::Local, 0);
+    seed_bridge_row(&bridge, b, "/Docs/b.txt", Some(folder), FileStatus::Local, 0);
+    seed_bridge_row(&bridge, c, "Docs2/c.txt", None, FileStatus::Local, 0);
+    bridge
+        .queue_app_rename(
+            app_rename_target(folder, None, "Renamed", FinderWriteItemKind::Folder),
+            "/Docs",
+            "/Renamed",
+        )
+        .unwrap();
+    let path = |id: &str| bridge.db().get_file(id).unwrap().unwrap().path;
+    assert_eq!(path(folder), "/Renamed");
+    assert_eq!(path(a), "Renamed/a.txt");
+    assert_eq!(path(b), "/Renamed/b.txt");
+    assert_eq!(path(c), "Docs2/c.txt");
+}

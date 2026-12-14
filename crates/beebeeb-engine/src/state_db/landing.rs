@@ -800,11 +800,15 @@ impl StateDb {
             "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
             params![file_id, new_path, new_parent_id],
         )?;
-        // A folder's descendants keep their folder: only the leading part of their path changes.
+        // A folder's descendants keep their folder: only the leading part of their path changes. Both stored forms
+        // ("/Docs/a.txt" and "Docs/a.txt") exist (`idx_files_trimmed_path`), so the match is on the trimmed path and
+        // each row is rebuilt in its own form.
+        let (old_trim, new_trim) = (old_path.trim_matches('/'), new_path.trim_matches('/'));
         tx.execute(
-            "UPDATE files SET path = ?3 || substr(path, length(?2) + 1)
-             WHERE substr(path, 1, length(?2) + 1) = ?2 || '/'",
-            params![file_id, old_path, new_path],
+            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+             WHERE substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+            params![file_id, old_trim, new_trim],
         )?;
         let kind = if old_parent.as_deref() == new_parent_id {
             FpChangeKind::Modified

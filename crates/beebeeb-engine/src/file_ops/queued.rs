@@ -21,7 +21,9 @@ use super::{
     vault_tree, Mutation,
 };
 use crate::drive_v2::DriveError;
-use crate::engine_bridge::{EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget};
+use crate::engine_bridge::{
+    is_ignored_finder_name, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
+};
 use crate::state_db::{FileEntry, StateDb};
 
 /// The label the staged copy of a window's bytes is journaled under (never a path, never opened).
@@ -77,7 +79,11 @@ fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Re
 }
 
 fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
-    db.child_names_lowercase(parent.map(|p| p.file_id.as_str()))
+    taken_in(db, parent.map(|p| p.file_id.as_str()), name)
+}
+
+fn taken_in(db: &StateDb, parent_id: Option<&str>, name: &str) -> bool {
+    db.child_names_lowercase(parent_id)
         .map(|names| names.contains(&name.to_lowercase()))
         .unwrap_or(true)
 }
@@ -203,11 +209,8 @@ pub fn rename(bridge: &EngineBridge, entry: &FileEntry, name: &str) -> Result<St
     refuse_if_protected(db, &old_rel, Mutation::Rename)?;
     let case_only = leaf.to_lowercase() == name.to_lowercase();
     if !case_only {
-        let parent = match entry.parent_id.as_deref() {
-            Some(id) => db.get_file(id).map_err(DriveError::db)?,
-            None => None,
-        };
-        if taken(db, parent.as_ref(), &name) {
+        // The entry's own parent id, never the root's names when that parent row is missing.
+        if taken_in(db, entry.parent_id.as_deref(), &name) {
             return Err(DriveError::NameTaken);
         }
     }
@@ -220,12 +223,14 @@ pub fn move_items(
     bridge: &EngineBridge,
     entries: &[FileEntry],
     target: Option<&FileEntry>,
-) -> Result<Vec<String>, DriveError> {
+    ids: &mut Vec<String>,
+) -> Result<(), DriveError> {
     let db = bridge.db();
     let target_rel = folder_rel(target);
     let target_id = target.map(|t| t.file_id.as_str());
     refuse_if_shared_read_only(db, target)?;
     let mut plan = Vec::new();
+    let mut batch_names = std::collections::HashSet::new();
     for entry in entries {
         if entry.parent_id.as_deref() == target_id {
             continue;
@@ -245,9 +250,12 @@ pub fn move_items(
         if taken(db, target, &name) {
             return Err(DriveError::NameTaken);
         }
+        // Two items of one batch with the same name (case-insensitive) would meet in the folder.
+        if !batch_names.insert(name.to_lowercase()) {
+            return Err(DriveError::NameTaken);
+        }
         plan.push((entry, name, new_rel));
     }
-    let mut ids = Vec::new();
     for (entry, name, new_rel) in plan {
         ids.push(rename_queue(
             bridge,
@@ -257,32 +265,57 @@ pub fn move_items(
             &new_rel,
         )?);
     }
-    Ok(ids)
+    Ok(())
 }
 
 /// Where a file's bytes come from for [`duplicate`]: asked for each file of the copy, one at a time.
 pub type BytesOf<'a> = dyn Fn(&FileEntry) -> Result<Vec<u8>, DriveError> + 'a;
 
 /// A copy of `entry` next to it, named as `file_ops::copy_name` names it. A folder is copied with what is in it.
-/// Returns the ids queued, the copy's first.
-pub fn duplicate(bridge: &EngineBridge, entry: &FileEntry, bytes_of: &BytesOf<'_>) -> Result<Vec<String>, DriveError> {
+/// The ids queued are added to `ids`, the copy's first.
+pub fn duplicate(
+    bridge: &EngineBridge,
+    entry: &FileEntry,
+    bytes_of: &BytesOf<'_>,
+    ids: &mut Vec<String>,
+) -> Result<(), DriveError> {
     let db = bridge.db();
     let old_rel = entry.path.trim_matches('/').to_string();
     let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
+    // A parent id whose row is missing: the copy is not made at the top.
     let parent = match entry.parent_id.as_deref() {
-        Some(p) => db.get_file(p).map_err(DriveError::db)?,
+        Some(p) => Some(db.get_file(p).map_err(DriveError::db)?.ok_or(DriveError::NotFound)?),
         None => None,
     };
-    let mut ids = Vec::new();
+    // Every file of the tree is checked before the first create: no partial copy for a file that is too large.
+    check_copyable(db, entry)?;
     for attempt in 1..1000 {
         let candidate = copy_name(&name, attempt);
         if taken(db, parent.as_ref(), &candidate) {
             continue;
         }
-        copy_tree(bridge, entry, parent.as_ref(), &candidate, bytes_of, &mut ids)?;
-        return Ok(ids);
+        copy_tree(bridge, entry, parent.as_ref(), &candidate, bytes_of, ids)?;
+        return Ok(());
     }
     Err(DriveError::NameTaken)
+}
+
+fn check_copyable(db: &StateDb, entry: &FileEntry) -> Result<(), DriveError> {
+    if !entry.is_dir() {
+        let size = u64::try_from(entry.size_bytes).unwrap_or(0);
+        return if size > crate::app::queued_files_api::DUPLICATE_MAX {
+            Err(DriveError::TooLarge)
+        } else {
+            Ok(())
+        };
+    }
+    for (child, _) in db.children_of(Some(entry.file_id.as_str())).map_err(DriveError::db)? {
+        let leaf = vault_tree::folder_leaf_name(child.path.trim_matches('/')).ok_or(DriveError::NotFound)?;
+        if !is_ignored_finder_name(&leaf) {
+            check_copyable(db, &child)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_tree(
@@ -304,6 +337,10 @@ fn copy_tree(
     let made = db.get_file(&id).map_err(DriveError::db)?.ok_or(DriveError::NotFound)?;
     for (child, _) in db.children_of(Some(entry.file_id.as_str())).map_err(DriveError::db)? {
         let leaf = vault_tree::folder_leaf_name(child.path.trim_matches('/')).ok_or(DriveError::NotFound)?;
+        // A name the bridge ignores (a `.DS_Store`) was never uploaded: it is not copied either.
+        if is_ignored_finder_name(&leaf) {
+            continue;
+        }
         copy_tree(bridge, &child, Some(&made), &leaf, bytes_of, ids)?;
     }
     Ok(())
@@ -315,10 +352,10 @@ pub fn copy_in(
     bridge: &EngineBridge,
     parent: Option<&FileEntry>,
     sources: &[PathBuf],
-) -> Result<(usize, Vec<String>), DriveError> {
+    ids: &mut Vec<String>,
+) -> Result<usize, DriveError> {
     refuse_if_shared_read_only(bridge.db(), parent)?;
     let mut started = 0;
-    let mut ids = Vec::new();
     for source in sources {
         let Ok(meta) = std::fs::symlink_metadata(source) else {
             continue;
@@ -329,14 +366,15 @@ pub fn copy_in(
         let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if validate_name(&name).is_err() {
+        // A name the bridge ignores (`.DS_Store`, `~$x.docx`, `*.tmp`) is never queued, so never an error either.
+        if validate_name(&name).is_err() || is_ignored_finder_name(&name) {
             continue;
         }
         let free = free_name(bridge.db(), parent, &name)?;
-        copy_in_tree(bridge, source, parent, &free, &mut ids)?;
+        copy_in_tree(bridge, source, parent, &free, ids)?;
         started += 1;
     }
-    Ok((started, ids))
+    Ok(started)
 }
 
 fn free_name(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<String, DriveError> {
@@ -386,7 +424,7 @@ fn copy_in_tree(
     children.sort_by_key(|c| c.file_name());
     for child in children {
         let child_name = child.file_name().to_string_lossy().into_owned();
-        if validate_name(&child_name).is_err() {
+        if validate_name(&child_name).is_err() || is_ignored_finder_name(&child_name) {
             continue;
         }
         copy_in_tree(bridge, &child.path(), Some(&made), &child_name, ids)?;

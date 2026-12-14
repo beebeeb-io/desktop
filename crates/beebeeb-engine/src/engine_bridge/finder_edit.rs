@@ -320,7 +320,12 @@ impl EngineBridge {
             return Ok(ignored_finder_item(&target.filename));
         };
         let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
+        let row = self.db.get_file(&file_id)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
+        // Where the item was, as `queue_local_rename_guarded` records it: a move of a subtree with foreign items is
+        // judged against its old parent when the op is sent (`owner_keys/moves.rs`).
+        payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
+        payload["vacated_parent_id"] = row.and_then(|row| row.parent_id).into();
         let op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
