@@ -4,6 +4,7 @@ use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
+use crate::ui::settings_notice as notices;
 use crate::ui::settings_shell as shell;
 use crate::State;
 use rune::El;
@@ -165,7 +166,8 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let menu = super::menu_overlay(ui, MenuKind::Theme, t);
     let overlay = match ui.dialog {
         Some(Dialog::ReportProblem) => Some(report_problem(ui.crash_record.as_ref(), t)),
-        _ => menu,
+        // A menu in front of the pane wins; else what went wrong (or "Copied") is said over the pane (GEN-11).
+        _ => menu.or_else(|| ui.toast.map(|words| notices::toast(0, words, t))),
     };
     (shell::pane(children, t), overlay)
 }

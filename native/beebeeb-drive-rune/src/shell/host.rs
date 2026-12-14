@@ -29,8 +29,12 @@ use crate::frames::global::sync_off::SyncOff;
 use crate::ui::sidebar::SidebarSection;
 
 /// One line for the developer's console. Never a link, a path of the person's, or a secret.
-pub(super) fn log(message: impl AsRef<str>) {
+///
+/// Also a line of the log file (`log_file`): a launch from the Dock has no stderr, and these lines say why a page,
+/// a picker or a window did nothing. The file's own redaction masks any word it does not know.
+pub(crate) fn log(message: impl AsRef<str>) {
     eprintln!("beebeeb shell: {}", message.as_ref());
+    tracing::warn!("{}", message.as_ref());
 }
 
 fn unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -329,6 +333,10 @@ impl Shell {
         if desired == self.capture_excluded {
             // Already applied. Reset retries in case a previous desired state was failing.
             self.capture_exclusion_retries = 0;
+            // A window made since (a viewer, the flyout) takes it too.
+            if desired {
+                self.platform.refresh_capture_exclusion();
+            }
             return;
         }
         if self.capture_exclusion_retries >= 3 {

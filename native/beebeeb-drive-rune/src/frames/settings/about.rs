@@ -7,6 +7,7 @@ use crate::ui::settings_card as cards;
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
+use crate::ui::settings_notice as notices;
 use crate::ui::settings_shell as shell;
 use crate::State;
 use rune::{col, El};
@@ -28,8 +29,18 @@ pub const SOURCE_LINE: &str =
 /// Shown when this build has no installed notice beside it (a development build, or a damaged install).
 pub const LICENCES_MISSING: &str = "The licence file is not installed with this build";
 
-/// Where the licence file sits for the program at `exe`: in the same folder.
+/// Where the licence file sits for the program at `exe`: in the same folder; in an app bundle on a Mac, in the
+/// bundle's `Contents/Resources` (`scripts/macos/bundle-app.sh` puts it there: a data file in `Contents/MacOS`
+/// would break the seal of the signature).
 pub fn licences_beside(exe: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(contents) = exe
+        .parent()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "MacOS"))
+        .and_then(|dir| dir.parent())
+    {
+        return contents.join("Resources").join(LICENCES_FILE);
+    }
     exe.with_file_name(LICENCES_FILE)
 }
 
@@ -227,7 +238,8 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
     let overlay = match ui.dialog {
         Some(Dialog::ReleaseNotes) => Some(release_notes(ui, t)),
-        _ => super::menu_overlay(ui, MenuKind::Channel, t),
+        _ => super::menu_overlay(ui, MenuKind::Channel, t)
+            .or_else(|| ui.toast.map(|words| notices::toast(0, words, t))),
     };
     (shell::pane(children, t), overlay)
 }
@@ -312,6 +324,22 @@ mod about_tests {
             "and the uninstaller removes it"
         );
         assert!(nsi.contains("licences.lnk"), "and gives it a Start Menu entry");
+    }
+
+    /// ABT-07: the app on a Mac looked beside the program in `Contents/MacOS`, where the bundle never had it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_an_app_bundle_the_licence_file_is_in_resources() {
+        let exe = Path::new("/Applications/Beebeeb.app/Contents/MacOS/beebeeb-drive");
+        assert_eq!(
+            licences_beside(exe),
+            Path::new("/Applications/Beebeeb.app/Contents/Resources/THIRD-PARTY-LICENSES.md")
+        );
+        let script = include_str!("../../../../../scripts/macos/bundle-app.sh");
+        assert!(
+            script.contains("\"$CONTENTS/Resources/THIRD-PARTY-LICENSES.md\""),
+            "the bundle script puts the notice where the app looks"
+        );
     }
 
     #[test]

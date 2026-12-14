@@ -44,6 +44,8 @@ mod tests_more;
 #[cfg(test)]
 mod tests_previews;
 #[cfg(test)]
+mod tests_truth;
+#[cfg(test)]
 mod tests_update;
 
 use crate::State;
