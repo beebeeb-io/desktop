@@ -88,9 +88,63 @@ static SETTING_READ: std::sync::Mutex<Option<SettingRead>> = std::sync::Mutex::n
 /// How long one media read answers every asker of its session (dm-170).
 const MEDIA_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// fixall C4: how long the first failed media read answers every asker of its session; each failure after it doubles
+/// the wait, up to [`MEDIA_FAILED_WAIT_MAX`]. 0.9.0-mac.46 read the list again at every look of the grid, the pane and
+/// the fill while the server cut each answer: 48 reads in 8 minutes, each of them the whole list of the account.
+const MEDIA_FAILED_WAIT: std::time::Duration = MEDIA_LIFETIME;
+const MEDIA_FAILED_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The wait after the `run`th failed media read in a row: a minute, two, four, eight, then ten.
+fn media_failed_wait(run: u32) -> std::time::Duration {
+    MEDIA_FAILED_WAIT
+        .saturating_mul(1u32 << run.saturating_sub(1).min(8))
+        .min(MEDIA_FAILED_WAIT_MAX)
+}
+
+/// fixall C4: a media read that failed, kept so its askers are answered without another read: when, the failures in
+/// a row, and the failure itself.
+struct MediaFailed {
+    at: std::time::Instant,
+    run: u32,
+    error: std::sync::Arc<anyhow::Error>,
+}
+
+/// The kept failure as the error an asker gets: its chain is the failure's own, so the kind and the HTTP status a
+/// caller reads from it (`kind_of`, `error_http_status`, `rate_limit_of`) are those of the read that failed.
+#[derive(Debug)]
+struct MediaReadWaits(std::sync::Arc<anyhow::Error>);
+
+impl std::fmt::Display for MediaReadWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the media read failed a moment ago; not asked again yet")
+    }
+}
+
+impl std::error::Error for MediaReadWaits {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
 type MediaKey = (SessionGeneration, String, String);
-/// What one key kept: when it was read and the answer.
-type MediaKept = Option<(std::time::Instant, std::sync::Arc<Vec<PreviewState>>)>;
+/// What one key kept: when it was read and the answer, and the failure of the read after it, if it failed.
+#[derive(Default)]
+struct MediaKept {
+    answer: Option<(std::time::Instant, std::sync::Arc<Vec<PreviewState>>)>,
+    failed: Option<MediaFailed>,
+}
+
+impl MediaKept {
+    /// Still of use to an asker: an answer or a failure whose time is not over.
+    fn live(&self) -> bool {
+        self.answer.as_ref().is_some_and(|(at, _)| at.elapsed() < MEDIA_LIFETIME)
+            || self
+                .failed
+                .as_ref()
+                .is_some_and(|failed| failed.at.elapsed() < media_failed_wait(failed.run))
+    }
+}
+
 type MediaSlot = std::sync::Arc<tokio::sync::Mutex<MediaKept>>;
 
 /// One media read per session and account (dm-170): each key's async lock IS the single flight (a second asker waits
@@ -108,9 +162,7 @@ fn media_slot(key: &MediaKey) -> MediaSlot {
     }
     slots.retain(|(_, slot)| {
         std::sync::Arc::strong_count(slot) > 1
-            || slot.try_lock().map_or(true, |kept| {
-                kept.as_ref().is_some_and(|(at, _)| at.elapsed() < MEDIA_LIFETIME)
-            })
+            || slot.try_lock().map_or(true, |kept| kept.live())
     });
     let slot = MediaSlot::default();
     slots.push((key.clone(), slot.clone()));
@@ -140,13 +192,18 @@ impl<C: CredentialStores> Engine<C> {
     #[cfg(test)]
     pub(super) fn forget_media_read(&self, session: SessionGeneration) {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
-        media_slot(&key).blocking_lock().take();
+        *media_slot(&key).blocking_lock() = MediaKept::default();
     }
 
     /// fixall C4: makes the kept failure of this engine's media read for `session` `by` older, so a test need not
     /// wait out a minute. Waits for a read in flight; call it from a plain thread.
     #[cfg(test)]
-    pub(super) fn age_media_failure(&self, _session: SessionGeneration, _by: std::time::Duration) {}
+    pub(super) fn age_media_failure(&self, session: SessionGeneration, by: std::time::Duration) {
+        let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
+        if let Some(failed) = media_slot(&key).blocking_lock().failed.as_mut() {
+            failed.at = failed.at.checked_sub(by).expect("a clock that old");
+        }
+    }
 
     /// Drops this engine's kept media answer for `session` (a remake changed the server's facts for one file).
     /// Waits for a read in flight. WORKER call.
@@ -154,13 +211,16 @@ impl<C: CredentialStores> Engine<C> {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
         let slot = media_slot(&key);
         self.runtime.block_on(async move {
-            slot.lock().await.take();
+            slot.lock().await.answer.take();
         });
     }
 
     /// The media list for `session`: the answer of the last 60 s for this session and account, else one read that
     /// every other asker waits for. `fresh` (a run that makes previews must see the server as it is now) skips the
     /// kept answer, still waits for a read in flight, and keeps what it read.
+    ///
+    /// fixall C4: a read that failed is kept too. Until its wait is over ([`media_failed_wait`]) every asker gets that
+    /// failure and the server is not asked; a `fresh` read asks anyway. A 401 is never kept: it is the session's news.
     pub(super) async fn shared_media_read(
         &self,
         session: SessionGeneration,
@@ -170,23 +230,42 @@ impl<C: CredentialStores> Engine<C> {
         let key = (session, self.config.account_id.clone(), self.config.api_base.clone());
         let slot = media_slot(&key);
         let mut slot = slot.lock().await;
-        if let Some((read, states)) = slot.as_ref()
+        if let Some((read, states)) = slot.answer.as_ref()
             && !fresh
             && read.elapsed() < MEDIA_LIFETIME
         {
             return Ok(states.clone());
         }
-        slot.take();
+        if let Some(failed) = slot.failed.as_ref()
+            && !fresh
+            && failed.at.elapsed() < media_failed_wait(failed.run)
+        {
+            return Err(anyhow::Error::new(MediaReadWaits(failed.error.clone())));
+        }
+        slot.answer.take();
         match api.preview_states().await {
             Ok(states) => {
                 let states = std::sync::Arc::new(states);
-                *slot = Some((std::time::Instant::now(), states.clone()));
+                *slot = MediaKept {
+                    answer: Some((std::time::Instant::now(), states.clone())),
+                    failed: None,
+                };
                 Ok(states)
             }
             Err(error) => {
                 let error = anyhow::Error::from(error);
                 log_read_failure("media", &error);
-                Err(error)
+                if super::settings_api::kind_of(&error) == AccountCallError::SessionEnded {
+                    slot.failed = None;
+                    return Err(error);
+                }
+                let error = std::sync::Arc::new(error);
+                slot.failed = Some(MediaFailed {
+                    at: std::time::Instant::now(),
+                    run: slot.failed.as_ref().map_or(0, |failed| failed.run).saturating_add(1),
+                    error: error.clone(),
+                });
+                Err(anyhow::Error::new(MediaReadWaits(error)))
             }
         }
     }
