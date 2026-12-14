@@ -615,6 +615,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         let finder_ms = ms_of(finding.elapsed());
         let reading = std::time::Instant::now();
+        let finders_was_read = finders_copy.is_some();
         let bytes = match finders_copy {
             Some(bytes) => bytes,
             None => {
@@ -637,6 +638,16 @@ impl<C: CredentialStores> Engine<C> {
         );
         if !self.session_is_still(turn, &key) {
             return Err(OpenFileError::NotSignedIn);
+        }
+        if recorded == OnThisPc::InSync && finders_was_read && !proving {
+            let version = self
+                .local_state()
+                .ok()
+                .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok())
+                .and_then(Result::ok)
+                .flatten()
+                .map_or(0, |contract| contract.current_version);
+            eprintln!("open: local copy is Finder's downloaded copy (version {version})");
         }
         // A copy whose length is not the synced size was changed here, whatever the row says so far.
         let copy = if recorded == OnThisPc::InSync && u64::try_from(entry.size_bytes).ok() == Some(bytes.len() as u64) {
@@ -926,6 +937,8 @@ impl<C: CredentialStores> Engine<C> {
         // mac-252: only where Finder's copy is the local one (a Mac); elsewhere the copy on disk answers.
         if crate::file_provider_port::local_copies_are_finders() {
             keep_opened_copy(session, file_id, version_before, &bytes);
+            // Mac-269: Finder keeps the file downloaded too, for the next open after a relaunch.
+            crate::file_provider_port::request_finder_download(file_id);
         }
         Ok(OpenedFile { session, bytes })
     }
