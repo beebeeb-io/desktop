@@ -81,5 +81,31 @@ pub(crate) fn reveal_file(path: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The folders `open_folder` was asked to open on this thread (tests only: a test build opens nothing).
+    pub(crate) static FOLDERS: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Opens an ordinary local folder (one of the app's own, not a File Provider item) in Finder through
+/// `NSWorkspace openURL:` with a file URL: never a child process. `false`: no usable path, or the system refused.
+pub(crate) fn open_folder(path: &std::path::Path) -> bool {
+    use objc2_foundation::{NSString, NSURL};
+    let Some(text) = path.to_str() else { return false };
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(text), true);
+    #[cfg(test)]
+    {
+        let _ = url;
+        FOLDERS.with(|f| f.borrow_mut().push(path.to_path_buf()));
+        true
+    }
+    #[cfg(not(test))]
+    {
+        use objc2_app_kit::NSWorkspace;
+        #[allow(deprecated)]
+        NSWorkspace::sharedWorkspace().openURL(&url)
+    }
+}
+
+#[cfg(test)]
 #[path = "macos_open_url_tests.rs"]
 mod tests;

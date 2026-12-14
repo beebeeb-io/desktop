@@ -1093,10 +1093,12 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
         let rows = read.items.len();
         let from = if error.is_none() { "local" } else { "none" };
         let complete_ms = asked.read_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let first_rows_ms = asked.asked_at.elapsed().as_millis() as u64;
         eprintln!(
-            "beebeeb files: folder shown rows={rows} from={from} first_rows_ms={} complete_ms={complete_ms}",
-            asked.asked_at.elapsed().as_millis()
+            "beebeeb files: folder shown rows={rows} from={from} first_rows_ms={first_rows_ms} complete_ms={complete_ms}"
         );
+        // The same numbers in the log file: a launch from Finder or the Dock has no stderr to read.
+        tracing::info!(rows, from, first_rows_ms, complete_ms, "files: folder shown");
     }
     match asked.kind {
         ReadFor::Reread => {
@@ -1407,6 +1409,7 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     if cfg!(target_os = "macos") && FAST_EXIT.load(Ordering::SeqCst) {
         let to_hook = event.map(|at| millis(started.saturating_duration_since(at)));
         eprintln!("{}", phases_line(to_hook, millis(hook_end - started), 0, 0, millis(hook_end - origin)));
+        log_quit_phases(to_hook, millis(hook_end - started), 0, millis(hook_end - origin));
         end_process(0);
     }
 }
@@ -1463,6 +1466,19 @@ pub(crate) fn phases_line(event_to_hook: Option<u128>, hook: u128, loop_end: u12
     format!("beebeeb shell: quit phases event_to_hook_ms={first} hook_ms={hook} loop_end_ms={loop_end} teardown_ms={teardown} total_ms={total}")
 }
 
+/// The quit's phases in the log file (numbers only; -1: the quit began outside this shell): a launch from the Dock has
+/// no stderr, and the file is written unbuffered, so the line is there when the process ends right after.
+fn log_quit_phases(event_to_hook: Option<u128>, hook: u128, loop_end: u128, total: u128) {
+    let event_to_hook_ms = event_to_hook.map_or(-1, |ms| ms as i64);
+    tracing::info!(
+        event_to_hook_ms,
+        hook_ms = hook as u64,
+        loop_end_ms = loop_end as u64,
+        total_ms = total as u64,
+        "quit phases"
+    );
+}
+
 fn end_process(code: i32) -> ! {
     #[cfg(test)]
     QUIT_STEPS.with(|steps| steps.borrow_mut().push("exit"));
@@ -1494,6 +1510,7 @@ pub(super) fn quit_finished() {
     let Some(done) = unpoisoned(&QUIT_DONE).take() else { return };
     let loop_end = millis(done.hook_end.elapsed());
     eprintln!("{}", phases_line(done.event_to_hook_ms, done.hook_ms, loop_end, 0, millis(done.origin.elapsed())));
+    log_quit_phases(done.event_to_hook_ms, done.hook_ms, loop_end, millis(done.origin.elapsed()));
     end_process(0);
 }
 

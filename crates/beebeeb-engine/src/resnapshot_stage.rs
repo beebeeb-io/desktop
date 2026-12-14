@@ -130,6 +130,7 @@ pub(crate) fn listing_asked() {
 pub(crate) fn applied(done: usize, total: usize) {
     if SERVING.load(Ordering::SeqCst) && due(&LAST_APPLIED) {
         say(format!("resnapshot: applied rows={done} of {total}"));
+        tracing::info!(done, total, "resnapshot: applied");
     }
 }
 
@@ -137,6 +138,7 @@ pub(crate) fn applied(done: usize, total: usize) {
 pub(crate) fn failed(kind: &str) {
     if SERVING.swap(false, Ordering::SeqCst) {
         say(format!("resnapshot: failed kind={kind}"));
+        tracing::info!(kind, "resnapshot: failed");
     }
 }
 
@@ -147,6 +149,7 @@ pub(crate) fn listed(rows: usize, fetch_ms: u64) {
         // the apply's first line comes 10 s after the list
         *LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         say(format!("resnapshot: listed rows={rows} fetch_ms={fetch_ms}"));
+        tracing::info!(rows, fetch_ms, "resnapshot: listed");
     }
 }
 
@@ -167,10 +170,9 @@ pub(crate) fn take_cut() -> bool {
     if at == usize::MAX {
         return false;
     }
-    say(format!(
-        "resnapshot: cut at rows={at} of {} (not marked done)",
-        CUT_OF.load(Ordering::SeqCst)
-    ));
+    let total = CUT_OF.load(Ordering::SeqCst);
+    say(format!("resnapshot: cut at rows={at} of {total} (not marked done)"));
+    tracing::info!(at, total, "resnapshot: cut, not marked done");
     true
 }
 
@@ -178,11 +180,9 @@ pub(crate) fn take_cut() -> bool {
 pub(crate) fn finished(for_request: bool, started: std::time::Instant) {
     if for_request {
         DONE.fetch_add(1, Ordering::SeqCst);
-        say(format!(
-            "resnapshot: done rows={} ms={}",
-            LISTED.load(Ordering::SeqCst),
-            started.elapsed().as_millis()
-        ));
+        let (rows, ms) = (LISTED.load(Ordering::SeqCst), started.elapsed().as_millis() as u64);
+        say(format!("resnapshot: done rows={rows} ms={ms}"));
+        tracing::info!(rows, ms, "resnapshot: done");
     }
     SERVING.store(false, Ordering::SeqCst);
 }

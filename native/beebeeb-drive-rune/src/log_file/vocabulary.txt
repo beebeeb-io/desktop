@@ -178,6 +178,7 @@ check
 checked
 checks
 child
+children_ms
 chosen
 chunk
 chunk_count
@@ -213,6 +214,7 @@ commits
 committed
 compare
 complete
+complete_ms
 completed
 completely
 completing
@@ -253,6 +255,7 @@ created
 creation
 credential
 credentials
+crumbs_ms
 current
 cursor
 custom
@@ -351,6 +354,7 @@ email
 emptied
 empty
 encoded
+encrypt_ms
 encrypted
 end
 ended
@@ -368,6 +372,7 @@ error_kind
 errors
 even
 event
+event_to_hook_ms
 every
 every_backup
 evicted
@@ -415,6 +420,7 @@ first-listing
 first_ids
 first_page_ms
 first_pass
+first_rows_ms
 flac
 flagged
 flipped
@@ -489,6 +495,7 @@ hit
 holds
 home
 home_dir
+hook_ms
 host
 hr
 hresult
@@ -589,6 +596,7 @@ load_ms
 loaded
 local
 local_id
+local_ms
 local_prunable
 locally-removed
 locally-renamed
@@ -602,6 +610,7 @@ longest_rows
 looked
 lookup
 loop
+loop_end_ms
 mac
 machine
 macos
@@ -728,6 +737,7 @@ op_type
 open
 open-time
 open_conflict_window
+open_ms
 opened
 opened_ms
 opening
@@ -777,6 +787,7 @@ parent_resolved
 parked
 parked_op_id
 parking
+parts
 pass
 passes
 password
@@ -795,6 +806,7 @@ per-scan
 periodic
 persisted
 phase
+phases
 photo
 pin
 pinned
@@ -804,6 +816,7 @@ place
 placed
 placeholder
 placeholders
+places_ms
 plain
 plaintext
 plaintext_len
@@ -871,6 +884,7 @@ question
 queue
 queued
 queued_after_ms
+quit
 raised
 ran
 range
@@ -957,6 +971,7 @@ required_offset
 reset
 resize
 resized
+resnapshot
 resnapshot_request_failed
 resolution
 resolved
@@ -1024,6 +1039,7 @@ sender
 sent
 sent_ms
 seq_id
+serialize_ms
 served
 server
 server_seq
@@ -1074,6 +1090,7 @@ skipped_gone
 skipping
 skips
 slides
+slow
 small
 smart
 snapshot
@@ -1245,6 +1262,7 @@ upgrade
 upload
 upload-staging
 upload-time
+upload_ms
 uploaded
 uploading
 uploads
@@ -1272,6 +1290,7 @@ w3
 wait
 wait_ms
 wait_secs
+waited_ms
 waiting
 waits
 walk

@@ -377,11 +377,40 @@ mod explorer_select_tests {
 /// path). The launch lock is held, the bridge gate is not.
 #[cfg(target_os = "macos")]
 fn macos_start(path: &std::path::Path) -> Result<(), files_source::ActionError> {
+    // 12-14: a place no press registered is not the File Provider's: an address, or a local folder or file of the
+    // app's own (a kept folder, the licence notice). It ended as "macOS reports no location" and nothing opened.
+    if !crate::shell::platform::macos::macos_fp::open::is_registered(path) {
+        return macos_start_plain(path);
+    }
     crate::shell::platform::macos::macos_fp::open::start_registered(path).map_err(|failure| {
         // Dm-84: the system's domain and code go to the log (RC15 dropped them: "Couldn't open" with nothing to read).
         tracing::warn!("{}", macos_start_failure_line(&failure));
         files_source::ActionError::Failed
     })
+}
+
+/// A place that is not a Finder (File Provider) item, through `NSWorkspace` (no child process, sandbox-safe): one of
+/// the app's own addresses opens in its app; a folder opens in Finder; a file is shown in Finder, selected (it is
+/// never started: only the Files list's own open, which checks the kind first, starts a file). Anything else is
+/// refused and said in the log by its kind, never by its path.
+#[cfg(target_os = "macos")]
+fn macos_start_plain(path: &std::path::Path) -> Result<(), files_source::ActionError> {
+    use crate::shell::platform::macos_open_url;
+    let opened = match path.to_str() {
+        Some(address) if macos_open_url::is_openable(address) => signin::open_web_page(address).is_ok(),
+        _ if path.is_dir() => macos_open_url::open_folder(path),
+        _ if path.is_file() => macos_open_url::reveal_file(path),
+        _ => {
+            tracing::warn!("files: the open failed: nothing is at that place on this Mac");
+            return Err(files_source::ActionError::Failed);
+        }
+    };
+    if opened {
+        Ok(())
+    } else {
+        tracing::warn!("files: the open failed: macOS did not open the place");
+        Err(files_source::ActionError::Failed)
+    }
 }
 
 /// Dm-87: a Files-list open or reveal waits for Finder setup as a whole (every attempt), on the launch worker and
@@ -442,6 +471,46 @@ mod macos_start_tests {
         assert!(line.ends_with("(underlying domain=NSOSStatusErrorDomain code=-10673)"));
         assert!(!line.contains("never logged"), "{line}");
         assert!(macos_start_failure_line(&OpenFailure::NoLocation).contains("no location"));
+    }
+
+    /// 12-14: a place no press registered (a support draft, a kept folder, a file the app wrote) is opened through
+    /// the workspace. Before, it reached the File Provider registry and ended as "macOS reports no location".
+    #[test]
+    fn a_place_that_is_not_a_finder_item_opens_through_the_workspace() {
+        use crate::shell::platform::macos_open_url::{FOLDERS, REVEALED};
+        let draft = "mailto:support@beebeeb.io?subject=Support%20bundle";
+        assert_eq!(macos_start(std::path::Path::new(draft)), Ok(()));
+        assert_eq!(signin::OPENED.with(|o| o.borrow().clone()), vec![draft.to_string()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(macos_start(dir.path()), Ok(()));
+        assert_eq!(FOLDERS.with(|f| f.borrow().clone()), vec![dir.path().to_path_buf()]);
+
+        let file = dir.path().join("kept.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(macos_start(&file), Ok(()));
+        assert_eq!(REVEALED.with(|r| r.borrow().clone()), vec![file.clone()]);
+
+        // Nothing there, and an address the opener does not take: refused, nothing asked of the system.
+        assert_eq!(macos_start(&dir.path().join("gone")), Err(files_source::ActionError::Failed));
+        assert_eq!(
+            macos_start(std::path::Path::new("file:///etc/hosts")),
+            Err(files_source::ActionError::Failed)
+        );
+        assert_eq!(FOLDERS.with(|f| f.borrow().len()), 1);
+        assert_eq!(REVEALED.with(|r| r.borrow().len()), 1);
+    }
+
+    /// A registered place still goes to the File Provider (and never to the workspace's plain opener).
+    #[test]
+    fn a_registered_place_is_still_the_file_providers() {
+        use crate::shell::platform::macos::macos_fp::open;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registered-by-a-press");
+        std::fs::create_dir(&path).unwrap();
+        open::register_item(&path, "an-item-id");
+        assert!(open::is_registered(&path));
+        assert!(!open::is_registered(dir.path()));
     }
 
     unsafe extern "C" {
@@ -827,7 +896,10 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         let done = bounded(QUIT_STOP_BUDGET, move || {
             let _ = engine.stop();
         });
-        eprintln!("beebeeb shell: quit: engine stop {} after {} ms", if done { "done" } else { "still running, quitting anyway" }, started.elapsed().as_millis());
+        let ms = started.elapsed().as_millis() as u64;
+        eprintln!("beebeeb shell: quit: engine stop {} after {ms} ms", if done { "done" } else { "still running, quitting anyway" });
+        // In the log file too (written unbuffered, so it is there when the process ends right after).
+        tracing::info!(done, ms, "quit: engine stop");
     }
 
     fn resume_after_cancelled_quit(&self) {
@@ -973,6 +1045,14 @@ impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
                 read.children_ms,
                 read.places_ms,
                 read.crumbs_ms
+            );
+            tracing::info!(
+                rows = read.rows.len(),
+                open_ms = open_ms as u64,
+                children_ms = read.children_ms as u64,
+                places_ms = read.places_ms as u64,
+                crumbs_ms = read.crumbs_ms as u64,
+                "files: folder read parts"
             );
             Ok(Listing {
                 folder,

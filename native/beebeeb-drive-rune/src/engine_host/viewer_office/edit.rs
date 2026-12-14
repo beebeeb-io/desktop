@@ -479,10 +479,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             let settle = |saved: Result<SaveEnd, EditRefused>, id: &str, name: &str| {
                 if matches!(saved, Ok(SaveEnd::Uploading { .. })) {
                     let (encrypt_ms, _) = beebeeb_engine::app::viewer_edit_api::last_save_timing();
+                    let local_ms = pressed.elapsed().as_millis() as u64;
                     eprintln!(
-                        "office save: total local_ms={} serialize_ms={serialize_ms} encrypt_ms={encrypt_ms} version=pending",
-                        pressed.elapsed().as_millis() as u64
+                        "office save: total local_ms={local_ms} serialize_ms={serialize_ms} encrypt_ms={encrypt_ms} version=pending"
                     );
+                    tracing::info!(local_ms, serialize_ms, encrypt_ms, "office save: stored on this computer");
                 }
                 settle(saved, id, name)
             };

@@ -454,6 +454,12 @@ impl Connection {
             Some((items, ms)) => {
                 if ms + waited_ms > SLOW_LISTING_MS {
                     eprintln!("finder: listing rows={} ms={ms} waited_ms={waited_ms}", items.len());
+                    tracing::info!(
+                        rows = items.len(),
+                        ms = ms as u64,
+                        waited_ms = waited_ms as u64,
+                        "finder: slow listing"
+                    );
                 }
                 IpcResponse::FileProviderItems { items }
             }
@@ -824,11 +830,11 @@ fn answered_outcome(response: &IpcResponse, refused: bool) -> &'static str {
 }
 
 fn log_answered(op: &str, response: &IpcResponse, refused: bool, started: std::time::Instant) {
-    eprintln!(
-        "finder: {op} answered outcome={} ms={}",
-        answered_outcome(response, refused),
-        started.elapsed().as_millis()
-    );
+    let (outcome, ms) = (answered_outcome(response, refused), started.elapsed().as_millis() as u64);
+    eprintln!("finder: {op} answered outcome={outcome} ms={ms}");
+    // The same in the log file (a fixed word for the call and the outcome, a number): a launch from the Dock has no
+    // stderr.
+    tracing::info!(op, outcome, ms, "finder: write answered");
 }
 
 /// Run a write on the blocking pool whole, dedup bookkeeping included: with no `request_id`, or on a

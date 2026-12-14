@@ -701,6 +701,7 @@ impl<C: CredentialStores> Engine<C> {
                             *last = (queued_ms, upload_ms);
                         }
                         eprintln!("office save: landed upload_ms={upload_ms} version={version}");
+                        tracing::info!(upload_ms, version, "office save: landed");
                         return;
                     }
                     Ok(Fate::Conflict { .. } | Fate::Failed) => {
