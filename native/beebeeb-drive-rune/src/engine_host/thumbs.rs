@@ -326,6 +326,11 @@ impl Inner {
         due
     }
 
+    /// Does a tile's wish wait, or is a fetch for one in flight? A redraw owed by a failure is not an ask.
+    fn asking(&self) -> bool {
+        !self.wishes.is_empty() || !self.in_flight.is_empty()
+    }
+
     /// Is a redraw owed by a failure that is not given yet?
     fn retry_pending(&self) -> bool {
         self.held
@@ -453,6 +458,12 @@ impl<C: CredentialStores> EngineThumbStore<C> {
     pub fn busy(&self) -> bool {
         let inner = self.inner();
         !inner.wishes.is_empty() || !inner.in_flight.is_empty() || inner.retry_pending()
+    }
+
+    /// Does a tile's wish wait, or is a fetch for one in flight? The background fill (`preview_prefetch.rs`) starts
+    /// no fetch while this is so.
+    pub fn asking(&self) -> bool {
+        self.inner().asking()
     }
 
     /// dm-225: is a picture of the file `id` itself still on its way (wished, in flight, or a redraw owed)? Other
