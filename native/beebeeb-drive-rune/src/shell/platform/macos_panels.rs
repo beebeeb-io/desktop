@@ -356,6 +356,36 @@ pub fn pick_folder(title: &str, start: &Path, key: &str) -> Result<Option<PathBu
     })
 }
 
+/// The upload picker: NSOpenPanel with several files (`folders` false) or one folder with everything in it (`folders`
+/// true), for the Files window's Upload files... and Upload a folder.... What the person picks is readable (the "user
+/// selected read-write" entitlement). BLOCKS until closed. `Ok(None)`: closed without a choice. Paths are never logged.
+pub fn pick_files(title: &str, folders: bool) -> Result<Option<Vec<PathBuf>>, String> {
+    let title = title.to_string();
+    on_main(move || {
+        let panel = send!(Id; class("NSOpenPanel"), "openPanel");
+        if panel.is_null() {
+            return Err("the upload panel could not open".to_string());
+        }
+        send!((); panel, "setCanChooseDirectories:", u8::from(folders) => u8);
+        send!((); panel, "setCanChooseFiles:", u8::from(!folders) => u8);
+        send!((); panel, "setAllowsMultipleSelection:", u8::from(!folders) => u8);
+        let msg = nsstring(&title);
+        send!((); panel, "setMessage:", msg => Id);
+        if send!(c_long; panel, "runModal") != MODAL_OK {
+            return Ok(None);
+        }
+        let urls = send!(Id; panel, "URLs");
+        if urls.is_null() {
+            return Ok(None);
+        }
+        let count = send!(c_ulong; urls, "count");
+        let chosen: Vec<PathBuf> = (0..count)
+            .filter_map(|i| url_path(send!(Id; urls, "objectAtIndex:", i => c_ulong)))
+            .collect();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    })
+}
+
 /// The app chooser: NSOpenPanel on `/Applications`, application bundles only (dm-63, "Open with another app").
 /// BLOCKS until closed. `None`: cancelled.
 #[allow(dead_code)] // no caller yet in every build; kept with its tests

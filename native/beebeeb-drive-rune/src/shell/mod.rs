@@ -42,6 +42,7 @@ pub mod instance;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos_menu;
 pub mod intents;
+pub(crate) mod files_picker;
 mod settings_open;
 mod settings_open_finder;
 mod settings_open_pages;

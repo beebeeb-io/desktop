@@ -303,6 +303,49 @@ impl EngineBridge {
         }
     }
 
+    /// The Files window's rename or move of an item on a Mac: the same op a Finder rename queues (the one the extension's
+    /// `QueueFinderModify` makes), with the row moved to `new_path` (and a folder's descendants) in the transaction that
+    /// queues it ([`StateDb::enqueue_app_rename`]). Checked as every Finder modify is (a read-only share, the Backups
+    /// tree: [`DriveGuard::Check`]). `old_path` is the row's path as stored.
+    #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-support"))), allow(dead_code))]
+    pub fn queue_app_rename(
+        &self,
+        target: FinderWriteTarget,
+        old_path: &str,
+        new_path: &str,
+    ) -> anyhow::Result<FinderWriteOutcome> {
+        let Some((file_id, item_contract)) =
+            self.start_finder_modify(&target, crate::backup_protect::DriveGuard::Check)?
+        else {
+            return Ok(ignored_finder_item(&target.filename));
+        };
+        let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
+        payload["local_rename"] = serde_json::Value::Bool(true);
+        let op = self.finder_operation(
+            kind.clone(),
+            Some(file_id.clone()),
+            target.parent_id.clone(),
+            Some(target.filename.clone()),
+            payload,
+            None,
+            None,
+            item_contract.and_then(|contract| contract.current_object_version_id),
+        )?;
+        match self
+            .db
+            .enqueue_app_rename(&op, &file_id, old_path, new_path, target.parent_id.as_deref())?
+        {
+            crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
+            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
+                op_id: op.op_id,
+                file_id: Some(file_id),
+                kind,
+                ignored: false,
+                message: "queued for encrypted sync".to_string(),
+            }),
+        }
+    }
+
     /// What every Finder modify checks first: the file id, and the item's contract when it
     /// is shared. `None`: the name is one Finder writes for itself, which is ignored.
     fn start_finder_modify(

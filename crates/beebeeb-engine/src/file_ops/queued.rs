@@ -1,0 +1,395 @@
+//! The Files window's changes on a Mac, through the engine's own Finder-write queue.
+//!
+//! On a Mac the engine's sync root is an empty app-private folder: the person's files live in the system's File Provider
+//! storage, and nothing watches a folder (`runner.rs`: macOS gets its creates over `ipc_socket` from the extension). So
+//! a New folder, New file, Rename, Move, Duplicate or dropped file that did `std::fs` under that root either failed
+//! (ENOENT) or went into a folder nothing reads. Here each one is the SAME queued write Finder's own create, rename or
+//! move makes (`EngineBridge::queue_file_provider_create_from`, `queue_app_rename`): the row is written in the
+//! transaction that queues the upload or op ("record the completion first"), so the list shows it at once, and the
+//! caller owes Finder the working-set signal ([`signal_ids`]).
+//!
+//! The checks are `file_ops`' own, read from the state alone (nothing under the sync root is looked at): the name rules,
+//! a read-only share, the Backups tree (`backup_protect`), and a taken name in the folder (case-insensitive). The 8.3
+//! short-name check (`name_alias::conflict_below`) guards a name on a disk folder; here there is none.
+//! The bridge itself refuses a read-only share and the Backups tree again for a rename and a move, as for Finder's.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use super::{
+    backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only, validate_name,
+    vault_tree, Mutation,
+};
+use crate::drive_v2::DriveError;
+use crate::engine_bridge::{EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget};
+use crate::state_db::{FileEntry, StateDb};
+
+/// The label the staged copy of a window's bytes is journaled under (never a path, never opened).
+const LABEL: &str = "files-window";
+
+fn queue_error(error: anyhow::Error) -> DriveError {
+    if crate::engine_bridge::engine_cause::<crate::engine_bridge::AcceptsClosed>(&error).is_some() {
+        return DriveError::SignedOut;
+    }
+    if crate::engine_bridge::engine_cause::<crate::engine_bridge::UnknownItem>(&error).is_some() {
+        return DriveError::NotFound;
+    }
+    let text = error.to_string();
+    if text.contains("read-only") {
+        DriveError::ReadOnly
+    } else if crate::engine_bridge::engine_cause::<std::io::Error>(&error)
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+    {
+        DriveError::Quota
+    } else {
+        DriveError::Failed("queue")
+    }
+}
+
+fn id_of(outcome: FinderWriteOutcome) -> Result<String, DriveError> {
+    match outcome {
+        FinderWriteOutcome::Queued {
+            file_id: Some(id),
+            ignored: false,
+            ..
+        } => Ok(id),
+        _ => Err(DriveError::Failed("queue")),
+    }
+}
+
+/// The ids to tell Finder about once a write is queued.
+pub fn signal_ids(ids: &[String]) {
+    crate::runner::owe_working_set_signal(ids);
+}
+
+/// A name that is free in `parent` (case-insensitive, from the state), after every check a create has.
+fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<(String, String), DriveError> {
+    let name = validate_name(name)?;
+    refuse_if_shared_read_only(db, parent)?;
+    let rel = join_rel(&folder_rel(parent), &name);
+    if backup_protect::protected_destination(db, &rel).is_some() {
+        return Err(DriveError::ReadOnly);
+    }
+    if taken(db, parent, &name) {
+        return Err(DriveError::NameTaken);
+    }
+    Ok((name, rel))
+}
+
+fn taken(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> bool {
+    db.child_names_lowercase(parent.map(|p| p.file_id.as_str()))
+        .map(|names| names.contains(&name.to_lowercase()))
+        .unwrap_or(true)
+}
+
+fn create_target(parent: Option<&FileEntry>, name: &str, rel: String, kind: FinderWriteItemKind) -> FinderWriteTarget {
+    let file = kind == FinderWriteItemKind::File;
+    FinderWriteTarget {
+        file_id: None,
+        parent_id: parent.map(|p| p.file_id.clone()),
+        filename: name.to_string(),
+        rel_path: Some(rel),
+        kind,
+        contents_path: file.then(|| LABEL.to_string()),
+        content_type: None,
+        base_version_identifier: None,
+    }
+}
+
+/// New folder in `parent` (`None`: the top). Returns the folder's id.
+pub fn create_folder(bridge: &EngineBridge, parent: Option<&FileEntry>, name: &str) -> Result<String, DriveError> {
+    let (name, rel) = checked_new_child(bridge.db(), parent, name)?;
+    let target = create_target(parent, &name, rel, FinderWriteItemKind::Folder);
+    let write = bridge
+        .queue_file_provider_create_from(target, None)
+        .map_err(queue_error)?;
+    id_of(write.outcome)
+}
+
+/// A new file holding `held` (read from the start), named `name`, in `parent`. Returns the file's id.
+fn create_file_from(
+    bridge: &EngineBridge,
+    parent: Option<&FileEntry>,
+    name: &str,
+    held: &File,
+) -> Result<String, DriveError> {
+    let (name, rel) = checked_new_child(bridge.db(), parent, name)?;
+    let target = create_target(parent, &name, rel, FinderWriteItemKind::File);
+    let write = bridge
+        .queue_file_provider_create_from(target, Some(held))
+        .map_err(queue_error)?;
+    id_of(write.outcome)
+}
+
+/// A new file of `bytes` (empty for a new text file). Over [`super::CREATE_FILE_LIMIT`] is [`DriveError::TooLarge`].
+pub fn create_file(
+    bridge: &EngineBridge,
+    parent: Option<&FileEntry>,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String, DriveError> {
+    if bytes.len() as u64 > super::CREATE_FILE_LIMIT {
+        return Err(DriveError::TooLarge);
+    }
+    let held = held_bytes(bytes)?;
+    create_file_from(bridge, parent, name, &held)
+}
+
+fn held_bytes(bytes: &[u8]) -> Result<File, DriveError> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = tempfile::tempfile().map_err(DriveError::io)?;
+    file.write_all(bytes).map_err(DriveError::io)?;
+    file.flush().map_err(DriveError::io)?;
+    file.seek(SeekFrom::Start(0)).map_err(DriveError::io)?;
+    Ok(file)
+}
+
+/// The row's path in the form the state stores it (a leading `/` when the row's has one).
+fn stored_like(entry: &FileEntry, rel: &str) -> String {
+    if entry.path.starts_with('/') {
+        format!("/{rel}")
+    } else {
+        rel.to_string()
+    }
+}
+
+fn kind_of(entry: &FileEntry) -> FinderWriteItemKind {
+    if entry.is_dir() {
+        FinderWriteItemKind::Folder
+    } else {
+        FinderWriteItemKind::File
+    }
+}
+
+fn rename_queue(
+    bridge: &EngineBridge,
+    entry: &FileEntry,
+    name: &str,
+    parent_id: Option<String>,
+    new_rel: &str,
+) -> Result<String, DriveError> {
+    let content_type = bridge
+        .db()
+        .get_file_contract_state(&entry.file_id)
+        .map_err(DriveError::db)?
+        .and_then(|c| c.content_type);
+    let target = FinderWriteTarget {
+        file_id: Some(entry.file_id.clone()),
+        parent_id,
+        filename: name.to_string(),
+        rel_path: None,
+        kind: kind_of(entry),
+        contents_path: None,
+        content_type,
+        base_version_identifier: None,
+    };
+    let write = bridge
+        .queue_app_rename(target, &entry.path, &stored_like(entry, new_rel))
+        .map_err(queue_error)?;
+    id_of(write)
+}
+
+/// Rename `entry`. Returns its id (the same row).
+pub fn rename(bridge: &EngineBridge, entry: &FileEntry, name: &str) -> Result<String, DriveError> {
+    let db = bridge.db();
+    let name = validate_name(name)?;
+    let old_rel = entry.path.trim_matches('/').to_string();
+    let parent_rel = old_rel.rsplit_once('/').map_or("", |(p, _)| p).to_string();
+    let leaf = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
+    if leaf == name {
+        return Ok(entry.file_id.clone());
+    }
+    refuse_if_shared_read_only(db, Some(entry))?;
+    refuse_if_protected(db, &old_rel, Mutation::Rename)?;
+    let case_only = leaf.to_lowercase() == name.to_lowercase();
+    if !case_only {
+        let parent = match entry.parent_id.as_deref() {
+            Some(id) => db.get_file(id).map_err(DriveError::db)?,
+            None => None,
+        };
+        if taken(db, parent.as_ref(), &name) {
+            return Err(DriveError::NameTaken);
+        }
+    }
+    let new_rel = join_rel(&parent_rel, &name);
+    rename_queue(bridge, entry, &name, entry.parent_id.clone(), &new_rel)
+}
+
+/// Move `entries` into `target` (`None`: the top). All are checked before the first is queued.
+pub fn move_items(
+    bridge: &EngineBridge,
+    entries: &[FileEntry],
+    target: Option<&FileEntry>,
+) -> Result<Vec<String>, DriveError> {
+    let db = bridge.db();
+    let target_rel = folder_rel(target);
+    let target_id = target.map(|t| t.file_id.as_str());
+    refuse_if_shared_read_only(db, target)?;
+    let mut plan = Vec::new();
+    for entry in entries {
+        if entry.parent_id.as_deref() == target_id {
+            continue;
+        }
+        let old_rel = entry.path.trim_matches('/').to_string();
+        let (lower_old, lower_target) = (old_rel.to_lowercase(), target_rel.to_lowercase());
+        if entry.is_dir() && (lower_target == lower_old || lower_target.starts_with(&format!("{lower_old}/"))) {
+            return Err(DriveError::Conflict);
+        }
+        refuse_if_shared_read_only(db, Some(entry))?;
+        let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
+        let new_rel = join_rel(&target_rel, &name);
+        let own = backup_protect::own_backups();
+        if backup_protect::move_refusal(db, &own, &old_rel, Mutation::Move, Some(&new_rel)).is_some() {
+            return Err(DriveError::ReadOnly);
+        }
+        if taken(db, target, &name) {
+            return Err(DriveError::NameTaken);
+        }
+        plan.push((entry, name, new_rel));
+    }
+    let mut ids = Vec::new();
+    for (entry, name, new_rel) in plan {
+        ids.push(rename_queue(
+            bridge,
+            entry,
+            &name,
+            target_id.map(str::to_string),
+            &new_rel,
+        )?);
+    }
+    Ok(ids)
+}
+
+/// Where a file's bytes come from for [`duplicate`]: asked for each file of the copy, one at a time.
+pub type BytesOf<'a> = dyn Fn(&FileEntry) -> Result<Vec<u8>, DriveError> + 'a;
+
+/// A copy of `entry` next to it, named as `file_ops::copy_name` names it. A folder is copied with what is in it.
+/// Returns the ids queued, the copy's first.
+pub fn duplicate(bridge: &EngineBridge, entry: &FileEntry, bytes_of: &BytesOf<'_>) -> Result<Vec<String>, DriveError> {
+    let db = bridge.db();
+    let old_rel = entry.path.trim_matches('/').to_string();
+    let name = vault_tree::folder_leaf_name(&old_rel).ok_or(DriveError::NotFound)?;
+    let parent = match entry.parent_id.as_deref() {
+        Some(p) => db.get_file(p).map_err(DriveError::db)?,
+        None => None,
+    };
+    let mut ids = Vec::new();
+    for attempt in 1..1000 {
+        let candidate = copy_name(&name, attempt);
+        if taken(db, parent.as_ref(), &candidate) {
+            continue;
+        }
+        copy_tree(bridge, entry, parent.as_ref(), &candidate, bytes_of, &mut ids)?;
+        return Ok(ids);
+    }
+    Err(DriveError::NameTaken)
+}
+
+fn copy_tree(
+    bridge: &EngineBridge,
+    entry: &FileEntry,
+    parent: Option<&FileEntry>,
+    name: &str,
+    bytes_of: &BytesOf<'_>,
+    ids: &mut Vec<String>,
+) -> Result<(), DriveError> {
+    let db = bridge.db();
+    if !entry.is_dir() {
+        let held = held_bytes(&bytes_of(entry)?)?;
+        ids.push(create_file_from(bridge, parent, name, &held)?);
+        return Ok(());
+    }
+    let id = create_folder(bridge, parent, name)?;
+    ids.push(id.clone());
+    let made = db.get_file(&id).map_err(DriveError::db)?.ok_or(DriveError::NotFound)?;
+    for (child, _) in db.children_of(Some(entry.file_id.as_str())).map_err(DriveError::db)? {
+        let leaf = vault_tree::folder_leaf_name(child.path.trim_matches('/')).ok_or(DriveError::NotFound)?;
+        copy_tree(bridge, &child, Some(&made), &leaf, bytes_of, ids)?;
+    }
+    Ok(())
+}
+
+/// Files and folders from this PC into `parent` (the window's upload and a drop). A clash gets a numeric suffix.
+/// Returns how many top-level items went in. The bytes are read from each file as the queue stages them.
+pub fn copy_in(
+    bridge: &EngineBridge,
+    parent: Option<&FileEntry>,
+    sources: &[PathBuf],
+) -> Result<(usize, Vec<String>), DriveError> {
+    refuse_if_shared_read_only(bridge.db(), parent)?;
+    let mut started = 0;
+    let mut ids = Vec::new();
+    for source in sources {
+        let Ok(meta) = std::fs::symlink_metadata(source) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if validate_name(&name).is_err() {
+            continue;
+        }
+        let free = free_name(bridge.db(), parent, &name)?;
+        copy_in_tree(bridge, source, parent, &free, &mut ids)?;
+        started += 1;
+    }
+    Ok((started, ids))
+}
+
+fn free_name(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<String, DriveError> {
+    if !taken(db, parent, name) {
+        return Ok(name.to_string());
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    for n in 2..1000 {
+        let candidate = match ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        if !taken(db, parent, &candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(DriveError::NameTaken)
+}
+
+fn copy_in_tree(
+    bridge: &EngineBridge,
+    source: &Path,
+    parent: Option<&FileEntry>,
+    name: &str,
+    ids: &mut Vec<String>,
+) -> Result<(), DriveError> {
+    let meta = std::fs::symlink_metadata(source).map_err(DriveError::io)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        let file = File::open(source).map_err(DriveError::io)?;
+        ids.push(create_file_from(bridge, parent, name, &file)?);
+        return Ok(());
+    }
+    let id = create_folder(bridge, parent, name)?;
+    ids.push(id.clone());
+    let made = bridge
+        .db()
+        .get_file(&id)
+        .map_err(DriveError::db)?
+        .ok_or(DriveError::NotFound)?;
+    let mut children: Vec<_> = std::fs::read_dir(source).map_err(DriveError::io)?.flatten().collect();
+    children.sort_by_key(|c| c.file_name());
+    for child in children {
+        let child_name = child.file_name().to_string_lossy().into_owned();
+        if validate_name(&child_name).is_err() {
+            continue;
+        }
+        copy_in_tree(bridge, &child.path(), Some(&made), &child_name, ids)?;
+    }
+    Ok(())
+}

@@ -61,6 +61,8 @@ pub mod files;
 pub mod found_while_paused;
 #[cfg(test)]
 mod files_case_twins_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod files_edits_mac_tests;
 mod files_conflicts;
 mod files_downloads;
 mod files_facts;
@@ -1560,13 +1562,20 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn duplicate(&mut self, items: &[DriveItem], _taken: &[&str]) -> Result<(), ActionError> {
-        self.local(|db, sync_root| {
+        // A Mac: the copy is a queued create (the File Provider's storage, not the app's empty sync folder).
+        #[cfg(target_os = "macos")]
+        return self.local(|_, _| Ok(())).and_then(|()| {
+            let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+            self.engine.queued_duplicate(&ids).map_err(map_drive_err)
+        });
+        #[cfg(not(target_os = "macos"))]
+        return self.local(|db, sync_root| {
             for item in items {
                 let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
                 file_ops::duplicate(db, sync_root, &entry).map_err(map_drive_err)?;
             }
             Ok(())
-        })
+        });
     }
 
     fn keep_offline(&mut self, items: &[DriveItem], keep: bool) -> Result<(), ActionError> {
@@ -1806,6 +1815,19 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.upload_left = None;
         // How many files are in: the copies stop at the first refusal, so what is left is the files from there on.
         let mut copied = 0;
+        // A Mac: each file is a queued create into the folder (the File Provider's storage, not the app's empty sync
+        // folder, which nothing watches).
+        #[cfg(target_os = "macos")]
+        let result = self.local(|_, _| Ok(())).and_then(|()| {
+            for file in files {
+                self.engine
+                    .queued_copy_in(folder, std::slice::from_ref(file))
+                    .map_err(map_drive_err)?;
+                copied += 1;
+            }
+            Ok(())
+        });
+        #[cfg(not(target_os = "macos"))]
         let result = self.local(|db, sync_root| {
             let parent = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
             for file in files {
@@ -1884,6 +1906,15 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     fn new_folder(&mut self, parent: Option<&str>, name: &str) -> Result<(), ActionError> {
         // RD-b: every refusal is told in the log (never the name: it is the person's).
         let at_root = parent.is_none();
+        // A Mac: a queued create of a folder under the parent's id (the same write Finder's New Folder makes).
+        #[cfg(target_os = "macos")]
+        let done = self.local(|_, _| Ok(())).and_then(|()| {
+            self.engine.queued_new_folder(parent, name).map(|_| ()).map_err(|why| {
+                tracing::warn!(at_root, ?why, "new folder: refused");
+                map_drive_err(why)
+            })
+        });
+        #[cfg(not(target_os = "macos"))]
         let done = self.local(|db, sync_root| {
             let parent_entry = file_ops::resolve_folder(db, parent).map_err(|why| {
                 tracing::warn!(at_root, ?why, "new folder: the parent folder was not found");
@@ -1903,26 +1934,51 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn new_file(&mut self, folder: Option<&str>, name: &str) -> Result<(), ActionError> {
+        // A Mac: a queued create of an empty file (listed and queued by the same write).
+        #[cfg(target_os = "macos")]
+        return self.local(|_, _| Ok(())).and_then(|()| {
+            self.engine
+                .queued_new_file(folder, name, &[])
+                .map(|_| ())
+                .map_err(map_new_file_err)
+        });
+        #[cfg(not(target_os = "macos"))]
         let made = self.local(|db, sync_root| {
             let folder_entry = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
             file_ops::create_file(db, sync_root, folder_entry.as_ref(), name, &[]).map_err(map_new_file_err)
         })?;
         // w36: listed and queued now, not when the folder scan next finds it (the window reads the folder again
         // right after this, `frames::files::create_file`). Not queued here: the scan finds it, as before.
-        self.engine.list_new_file(&made);
-        Ok(())
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.engine.list_new_file(&made);
+            return Ok(());
+        }
     }
 
     fn rename(&mut self, item: &DriveItem, name: &str) -> Result<(), ActionError> {
-        self.local(|db, sync_root| {
+        // A Mac: a queued rename of the item's row (the same write Finder's rename makes).
+        #[cfg(target_os = "macos")]
+        return self
+            .local(|_, _| Ok(()))
+            .and_then(|()| self.engine.queued_rename(&item.id, name).map_err(map_drive_err));
+        #[cfg(not(target_os = "macos"))]
+        return self.local(|db, sync_root| {
             let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
             file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
             Ok(())
-        })
+        });
     }
 
     fn move_to(&mut self, items: &[DriveItem], folder: Option<&str>) -> Result<(), ActionError> {
-        self.local(|db, sync_root| {
+        // A Mac: a queued move of each row (the same write Finder's move makes).
+        #[cfg(target_os = "macos")]
+        return self.local(|_, _| Ok(())).and_then(|()| {
+            let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+            self.engine.queued_move(&ids, folder).map_err(map_drive_err)
+        });
+        #[cfg(not(target_os = "macos"))]
+        return self.local(|db, sync_root| {
             let entries: Vec<_> = items
                 .iter()
                 .map(|i| file_ops::resolve(db, &i.id))
@@ -1931,7 +1987,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             let target = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
             file_ops::move_items(db, sync_root, &entries, target.as_ref()).map_err(map_drive_err)?;
             Ok(())
-        })
+        });
     }
 
     fn free_up_space(&mut self, items: &[DriveItem]) -> Result<(), ActionError> {
