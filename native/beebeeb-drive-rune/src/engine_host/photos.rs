@@ -411,6 +411,11 @@ pub(crate) fn original_refused_for(name: &str) -> Option<&'static str> {
     if shows(name) == Shows::Picture {
         return None;
     }
+    // A Mac decodes a HEIC itself (ImageIO, in the confined Office service): the media helper has no decoder there,
+    // which is why this refused every HEIC on a Mac (the owner's 2026-12-14 report).
+    if cfg!(target_os = "macos") && HelperPicture::of_name(name) == Some(HelperPicture::Heif) {
+        return None;
+    }
     // 095: a HEIC or a RAW opens through the confined helper unless this PC is known to have no decoder for it.
     if HelperPicture::of_name(name).is_some_and(|kind| !kind.decoder_missing()) {
         return None;
@@ -450,7 +455,12 @@ fn decoders() -> &'static rune::ImageCache {
 /// The decoder reads a copy of the bytes; it is overwritten once the decoder let go of it.
 fn decode(bytes: &[u8]) -> Option<Pixels> {
     use zeroize::Zeroize;
-    // A HEIC or a RAW is decoded by the confined helper, never in this process.
+    // A HEIC or a RAW is decoded by a confined helper, never in this process.
+    #[cfg(target_os = "macos")]
+    if HelperPicture::of_bytes(bytes) == Some(HelperPicture::Heif) {
+        // The media helper reads neither on a Mac: ImageIO in the Office service does (at most 3,840 a side).
+        return decode_heic(bytes, 3840);
+    }
     if HelperPicture::of_bytes(bytes).is_some() {
         return super::media::helper_pixels(bytes).ok();
     }

@@ -355,7 +355,23 @@ pub fn stage(ui: &Ui, viewing: &Viewing, t: &Theme) -> El {
                 .pixels_fit(&pixels, SurfaceFit::Fill)
         }
         // No picture yet: a placeholder at the board's drawing size.
-        None => photo.size(600.0, 400.0).fill(white.alpha(0.07)),
+        // Never an empty box: it says why (no stored preview and no thumbnail).
+        None => {
+            let words = if matches!(viewer.original, Original::Downloading { .. }) {
+                "Opening the photo\u{2026}"
+            } else if shown.preview_format == "No preview" && ui.source.original_refused(viewer.id).is_none() {
+                "No preview for this photo yet. Choose Original to open it."
+            } else if shown.preview_format == "No preview" {
+                "This photo has no preview to show."
+            } else {
+                "Loading preview\u{2026}"
+            };
+            photo
+                .size(600.0, 400.0)
+                .fill(white.alpha(0.07))
+                .center()
+                .child(kit::label("ph-empty-words", words, style::SUB, white.alpha(0.75)))
+        }
     };
     // A video the shell's player is playing: its frames on the stage, the bar working (Space and the button
     // play and pause), a refusal in the bar's place.

@@ -473,6 +473,8 @@ pub struct FixturePhotos {
     /// The board's older-preview state (DW-0605c): what the viewer says, and the chip's format words.
     older: Option<OlderPreview>,
     stored: Option<String>,
+    /// A photo with no stored preview and no thumbnail (a test's): the stage has nothing to draw.
+    no_picture: bool,
 }
 
 impl FixturePhotos {
@@ -500,7 +502,14 @@ impl FixturePhotos {
             kept: Vec::new(),
             older: None,
             stored: None,
+            no_picture: false,
         }
+    }
+
+    /// A library whose open photo has no preview and no thumbnail.
+    #[cfg(test)]
+    pub fn without_pictures(self) -> FixturePhotos {
+        FixturePhotos { no_picture: true, ..self }
     }
 
     /// The board's older-preview state: the stored preview is `stored` ("2K JPEG") and `older` is said.
@@ -632,6 +641,9 @@ impl PhotosSource for FixturePhotos {
 
     fn thumbnail(&self, id: PhotoId, shape: Shape) -> Option<Pixels> {
         // DW-0611 draws the playing video with the third sample.
+        if self.no_picture && shape == Shape::Preview {
+            return None;
+        }
         let number = if place_of(id) == board::VIDEO && shape == Shape::Preview {
             3
         } else {
@@ -686,7 +698,11 @@ impl PhotosSource for FixturePhotos {
             } else {
                 String::new()
             },
-            preview_format: self.stored.clone().unwrap_or_else(|| "4K HEIC".into()),
+            preview_format: if self.no_picture {
+                "No preview".into()
+            } else {
+                self.stored.clone().unwrap_or_else(|| "4K HEIC".into())
+            },
             original_bytes: if place == board::HARBOUR { 30_900_000 } else { 14 * MB },
             // DW-0605: Harbour.heic is "Photo 1 of 12,430".
             position: (

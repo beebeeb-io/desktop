@@ -12,7 +12,7 @@
 
 use rune::{El, Tx, col};
 
-use super::source::{Answered, Left, Loaded, OriginalAnswer, PhotoId, Viewing};
+use super::source::{Answered, Kind, Left, Loaded, OriginalAnswer, PhotoId, Shape, Viewing};
 use super::{Intent, Original, Toast, Ui, Viewer, icons};
 use crate::State;
 use crate::frames::files::dialogs::Purpose;
@@ -56,6 +56,8 @@ pub struct Later {
     /// The shell's session gate was closed at the last poll (`shell::session_gate`): a source that answers later
     /// is not asked for a change. The second line; the source's own look at the session at the press is the first.
     closed: bool,
+    /// The photo whose original was opened by itself because it has no picture to show (once per photo).
+    auto_original: Option<PhotoId>,
     /// What Undo (Ctrl+Z) puts back: the photos the source said Beebeeb moved to Trash.
     pub(super) undo: Vec<PhotoId>,
     /// The photos whose move to Trash was accepted and is not answered yet: Move… on one of them is refused, as in
@@ -304,6 +306,27 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// A photo whose stored preview is settled as missing and which has no thumbnail shows nothing on the stage:
+    /// its original is asked for (once per photo), unless it is one this PC cannot show. `true`: it was asked.
+    pub(super) fn open_original_for_empty_stage(&mut self) -> bool {
+        let Some(viewer) = &self.viewer else { return false };
+        let id = viewer.id;
+        if viewer.original != Original::Preview || viewer.gone.is_some() || self.later.auto_original == Some(id) {
+            return false;
+        }
+        let Some(viewing) = self.source.viewing(id) else { return false };
+        if viewing.kind != Kind::Photo
+            || viewing.preview_format != "No preview"
+            || self.source.original_refused(id).is_some()
+            || self.source.thumbnail(id, Shape::Preview).is_some()
+        {
+            return false;
+        }
+        self.later.auto_original = Some(id);
+        self.show_original();
+        true
     }
 
     pub(super) fn answered(&mut self, answer: Answered) {
@@ -715,6 +738,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             ui.cursor = cursor_on.and_then(|id| ui.place_of(id));
         }
     }
+    // An open photo with no stored preview and no thumbnail opens its original by itself, so the stage is a picture.
+    changed |= ui.open_original_for_empty_stage();
     // What the changes did, first: an open photo that Beebeeb moved to Trash leaves the stage its own way.
     for answer in pumped.answered {
         ui.answered(answer);
