@@ -221,9 +221,12 @@ fn copy_stream(
     Ok(())
 }
 
-/// A new part file name in the app's own temp folder (inside the container on a sandboxed Mac). It is never put
-/// beside the destination: the save panel grants the chosen path only, not its folder, so a sibling is refused.
-fn part_path() -> PathBuf {
+/// The part file of a save to `dest`.
+///
+/// macOS: a new name in the app's own temp folder (inside the container on a sandboxed Mac). It is never put beside the
+/// destination there: the save panel grants the chosen path only, not its folder, so a sibling is refused.
+#[cfg(target_os = "macos")]
+fn part_of(_dest: &Path) -> PathBuf {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -233,34 +236,76 @@ fn part_path() -> PathBuf {
     std::env::temp_dir().join(format!(".beebeeb-part-{}-{nanos}-{n}", std::process::id()))
 }
 
-/// Puts the whole part file at `dest`: a rename when the volume and the sandbox allow it (atomic), else a copy into
-/// `dest` itself, which the chosen path's grant covers. A copy that fails removes `dest` when it was not there before.
+/// Windows and Linux: the part file next to `dest` (no sandbox there), renamed over it when whole.
+#[cfg(not(target_os = "macos"))]
+fn part_of(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".beebeeb-part");
+    dest.with_file_name(name)
+}
+
+/// Windows and Linux: a rename over `dest`, as before. A part file that stays behind is removed by `place`.
+#[cfg(not(target_os = "macos"))]
+fn put_in_place(part: &Path, dest: &Path) -> Result<(), SaveRefused> {
+    std::fs::rename(part, dest).map_err(|_| SaveRefused::Failed)
+}
+
+/// macOS: puts the whole part file at `dest`: a rename when the volume and the sandbox allow it (atomic), else a copy
+/// into `dest` itself, which the chosen path's grant covers ([`replace_by_copy`]).
+#[cfg(target_os = "macos")]
 fn put_in_place(part: &Path, dest: &Path) -> Result<(), SaveRefused> {
     if std::fs::rename(part, dest).is_ok() {
         return Ok(());
     }
-    let existed = dest.exists();
-    let copied = (|| -> std::io::Result<()> {
+    replace_by_copy(part, dest, |part, out| {
         let mut input = File::open(part)?;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dest)?;
-        std::io::copy(&mut input, &mut out)?;
-        out.sync_all()
-    })();
-    if copied.is_err() {
-        if !existed {
-            let _ = std::fs::remove_file(dest);
-        }
-        return Err(SaveRefused::Failed);
-    }
-    Ok(())
+        std::io::copy(&mut input, out)?;
+        Ok(())
+    })
 }
 
-/// Runs `fill` on a new part file in the temp folder and puts it at `dest` only when `fill` finished, nobody
-/// cancelled and `still` holds. Any other end removes the part file. Nothing is created when `still` fails first.
+/// Writes the part file's bytes into `dest` itself with `copy` (the sandbox grants the chosen path, not a sibling,
+/// so a rename is out of reach). The destination's old bytes are never lost to a copy that fails: a file that was
+/// there is read first and given back when the copy fails (when its bytes cannot be read first, nothing is truncated
+/// and the save is refused); a file that was not there is removed again.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn replace_by_copy(
+    part: &Path,
+    dest: &Path,
+    copy: impl FnOnce(&Path, &mut File) -> std::io::Result<()>,
+) -> Result<(), SaveRefused> {
+    let existed = dest.exists();
+    let old = if existed {
+        Some(std::fs::read(dest).map_err(|_| SaveRefused::Failed)?)
+    } else {
+        None
+    };
+    let mut out = match std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(dest) {
+        Ok(out) => out,
+        Err(_) => return Err(SaveRefused::Failed),
+    };
+    let copied = copy(part, &mut out).and_then(|()| out.sync_all());
+    if copied.is_ok() {
+        return Ok(());
+    }
+    match old {
+        Some(old) => {
+            use std::io::Seek;
+            let _ = out.set_len(0);
+            let _ = out.rewind();
+            let _ = out.write_all(&old).and_then(|()| out.sync_all());
+        }
+        None => {
+            drop(out);
+            let _ = std::fs::remove_file(dest);
+        }
+    }
+    Err(SaveRefused::Failed)
+}
+
+/// Runs `fill` on a new part file (next to `dest`; in the temp folder on a Mac) and puts it at `dest` only when `fill`
+/// finished, nobody cancelled and `still` holds. Any other end removes the part file. Nothing is created when `still`
+/// fails first.
 fn place(
     dest: &Path,
     still: &dyn Fn() -> bool,
@@ -268,7 +313,7 @@ fn place(
     fill: impl FnOnce(&mut File) -> Result<(), SaveRefused>,
 ) -> Result<(), SaveRefused> {
     stopped(still, cancel)?;
-    let part = part_path();
+    let part = part_of(dest);
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -279,7 +324,10 @@ fn place(
         .and_then(|()| stopped(still, cancel));
     drop(out);
     let end = end.and_then(|()| put_in_place(&part, dest));
-    let _ = std::fs::remove_file(&part);
+    if end.is_err() || cfg!(target_os = "macos") {
+        // (A Mac's part file stays after a rename that was refused and a copy that worked.)
+        let _ = std::fs::remove_file(&part);
+    }
     end
 }
 
@@ -470,5 +518,33 @@ mod tests {
         assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), err);
         assert_eq!(names(&out), ["saved.txt"]);
         assert!(names(&tmp).is_empty(), "the part file was left in temp");
+    }
+
+    #[test]
+    fn a_copy_into_the_chosen_path_that_fails_gives_the_old_bytes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("part");
+        std::fs::write(&part, b"the whole new copy").unwrap();
+        let half_then_fail = |part: &Path, out: &mut File| {
+            let bytes = std::fs::read(part)?;
+            out.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("the disk is full"))
+        };
+        // Replace: the person chose a file that was there.
+        let dest = dir.path().join("copy.bin");
+        std::fs::write(&dest, b"the earlier copy").unwrap();
+        assert_eq!(replace_by_copy(&part, &dest, half_then_fail), Err(SaveRefused::Failed));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the earlier copy", "never a truncated file");
+        // A new name: gone again.
+        let fresh = dir.path().join("fresh.bin");
+        assert_eq!(replace_by_copy(&part, &fresh, half_then_fail), Err(SaveRefused::Failed));
+        assert!(!fresh.exists());
+        // A whole copy lands.
+        let whole = |part: &Path, out: &mut File| {
+            let mut input = File::open(part)?;
+            std::io::copy(&mut input, out).map(|_| ())
+        };
+        replace_by_copy(&part, &dest, whole).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the whole new copy");
     }
 }
