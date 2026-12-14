@@ -653,6 +653,8 @@ mod system_role;
 mod thumbnail_flag;
 // dc-136b: a row whose newest server name could not be read.
 mod name_unreadable;
+// mac-253: the same marks asked for one folder.
+mod folder_marks;
 pub use name_unreadable::unlock_key_tag;
 // Folder digests (task 13): what the sync drift check trusts of the server tree, and the mirror reads it compares.
 pub(crate) mod folder_digests;

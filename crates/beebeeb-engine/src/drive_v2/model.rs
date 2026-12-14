@@ -154,18 +154,18 @@ fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     }
 }
 
-/// `queued_local` for a whole listing: the two marks are read once (`unreadable_name_ids`,
-/// `sync_folder_upload_queued_ids`), not once per row. A mark that cannot be read is no mark, as there.
+/// `queued_local` for a whole listing: the two marks are read once for the folder (`unreadable_name_ids_in_folder`,
+/// `sync_folder_upload_queued_ids_in_folder`), not once per row and not for the whole table. A mark that cannot be read is no mark, as there.
 struct RowMarks {
     unreadable: std::collections::HashSet<String>,
     queued: std::collections::HashSet<String>,
 }
 
 impl RowMarks {
-    fn read(db: &StateDb) -> Self {
+    fn read(db: &StateDb, parent_id: Option<&str>) -> Self {
         Self {
-            unreadable: db.unreadable_name_ids().unwrap_or_default(),
-            queued: db.sync_folder_upload_queued_ids().unwrap_or_default(),
+            unreadable: db.unreadable_name_ids_in_folder(parent_id).unwrap_or_default(),
+            queued: db.sync_folder_upload_queued_ids_in_folder(parent_id).unwrap_or_default(),
         }
     }
 
@@ -541,7 +541,7 @@ pub fn children_of(
     // Backups tree, and the Backups root is the first row.
     let backups = crate::backup_protect::BackupsTree::read(db);
     let mut items: Vec<DriveItem> = Vec::with_capacity(rows.len());
-    let marks = RowMarks::read(db);
+    let marks = RowMarks::read(db, want_parent);
     for (entry, contract, child_count) in &rows {
         // Shared-with-me roots at the top level go in Shared, not Files.
         if want_parent.is_none() && contract.namespace == Namespace::SharedWithMe {
