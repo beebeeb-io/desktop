@@ -36,6 +36,7 @@ static EARLIER_PENDING: AtomicBool = AtomicBool::new(false);
 static SERVING: AtomicBool = AtomicBool::new(false);
 /// mac-265: how often the repeating lines (held, applied) are written.
 const LINE_EVERY: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
 static LAST_HELD: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_APPLIED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Test support: every line written so far, in order.
@@ -98,6 +99,7 @@ pub(crate) fn begin_tick(db: &StateDb) {
 }
 
 /// The back-off holds the snapshot this tick although a request is pending: `wait_secs` left. At most every 10 s.
+#[cfg(target_os = "macos")]
 pub(crate) fn held(wait_secs: i64) {
     if due(&LAST_HELD) {
         say(format!("resnapshot: held by back-off for {} s", wait_secs.max(0)));
@@ -217,6 +219,9 @@ pub fn lines_for_test(clear: bool) -> Vec<String> {
 /// Test support: forget the 10 s spacing of the repeating lines.
 #[doc(hidden)]
 pub fn reset_spacing_for_test() {
-    *LAST_HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(target_os = "macos")]
+    {
+        *LAST_HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     *LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
