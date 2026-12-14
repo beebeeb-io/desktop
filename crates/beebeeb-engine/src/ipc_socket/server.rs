@@ -342,6 +342,11 @@ impl Connection {
         let response = match request {
             IpcRequest::GetFileStatus { file_id } => self.file_status(&ItemId::new(file_id)),
             IpcRequest::ListFileProviderItems { container_id } => self.list_items(&ContainerId::new(container_id)),
+            IpcRequest::FindFileProviderChild {
+                container_id,
+                filename,
+                kind,
+            } => self.find_child(&ContainerId::new(container_id), &filename, &kind),
             IpcRequest::HydrateFile {
                 file_id,
                 dest_path,
@@ -432,6 +437,13 @@ impl Connection {
         }
     }
 
+    /// mac-258: one child by name and kind, for the `.mayAlreadyExist` check.
+    fn find_child(&self, container_id: &ContainerId, filename: &str, kind: &str) -> IpcResponse {
+        IpcResponse::FileProviderChild {
+            item: find_file_provider_child(&self.db, container_id.as_str(), filename, kind),
+        }
+    }
+
     /// Hydrate writes its own progress frames, so it answers the client itself
     /// and can find it gone.
     async fn hydrate(
@@ -496,6 +508,7 @@ impl Connection {
                     parse_write_kind_name(&target.kind)
                 );
                 let (work_db, work_bridge) = (self.db.clone(), self.bridge.clone());
+                let kind_name = parse_write_kind_name(&target.kind);
                 let deletion_conflict = request.deletion_conflict;
                 let template_identifier = request.template_identifier;
                 let template_content_version = request.template_content_version;
@@ -531,6 +544,10 @@ impl Connection {
                                 .queue_finder_create_from(target, opened)
                                 .map(crate::engine_bridge::FpWrite::plain)
                         };
+                        if let Ok(write) = &result {
+                            // mac-258: `finder create: queued kind=..`, the engine's half of the trail.
+                            crate::engine_bridge::EngineBridge::log_finder_create_queued(&write.outcome, kind_name);
+                        }
                         let response = write_outcome_response("create", &work_db, result);
                         drop(staged);
                         response

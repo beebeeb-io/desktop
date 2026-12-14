@@ -160,6 +160,63 @@ pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &st
         .collect()
 }
 
+/// mac-258: the child of `container_id` named `filename` of `kind` ("folder" | "file"), the item
+/// [`list_file_provider_items`] lists under that name and kind, found through the parent index
+/// (`StateDb::children_of`) instead of a scan of every row. The extension's `.mayAlreadyExist`
+/// check asks this once per replayed create; a reimport replays thousands (mac-255).
+///
+/// The same rules as the listing: the root lists the rows with no contract parent in My files, a
+/// folder the rows whose contract parent it is, a device folder's manifest is never one, and the
+/// trash container has no child to match (a create there is refused). A trashed folder's children
+/// are not looked up: `children_of` leaves `Trashing` rows out, and nothing is created there.
+pub fn find_file_provider_child(
+    db: &crate::state_db::StateDb,
+    container_id: &str,
+    filename: &str,
+    kind: &str,
+) -> Option<FileProviderItemPayload> {
+    if filename.is_empty() || is_trash_container(container_id) {
+        return None;
+    }
+    let root = is_file_provider_root(container_id);
+    let parent = if root { None } else { Some(container_id) };
+    let named: Vec<_> = db
+        .children_of(parent)
+        .ok()?
+        .into_iter()
+        .map(|(entry, _pinned)| entry)
+        .filter(|entry| super::payloads::filename_from_path(&entry.path) == filename)
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    let backups = crate::backup_protect::BackupsTree::read(db);
+    named
+        .into_iter()
+        .filter(|entry| entry.status != crate::state_db::FileStatus::Trashing)
+        .filter(|entry| {
+            let contract = db.get_file_contract_state(&entry.file_id).ok().flatten();
+            if root {
+                // As the root arm of the listing: no contract parent, a name, My files.
+                let parent = match &contract {
+                    Some(contract) => contract.parent_id.clone(),
+                    None => entry.parent_id.clone(),
+                };
+                parent.is_none()
+                    && !entry.path.trim_matches('/').is_empty()
+                    && contract
+                        .map(|contract| contract.namespace == crate::state_db::Namespace::MyFiles)
+                        .unwrap_or(true)
+            } else {
+                // As the folder arm: the contract's parent is this container, and no manifest.
+                contract.and_then(|contract| contract.parent_id).as_deref() == Some(container_id)
+                    && !backups.is_hidden(&entry.path)
+            }
+        })
+        .map(|entry| file_entry_payload_for_db(db, &entry, if root { FP_ROOT_APPLE } else { container_id }))
+        .find(|payload| payload.kind == kind)
+}
+
 /// Task 1698: is `entry`'s PARENT row itself in `Trashing`? A child inside a
 /// trashed folder stays parented to the folder (trash-view content); a row
 /// whose parent row is NOT trashed is TOP of trash — presented directly under

@@ -53,6 +53,41 @@ enum ExtensionLog {
         return prefix.count == 12 && prefix.allSatisfy({ $0.isHexDigit }) ? prefix : nil
     }
 
+    /// mac-258: how a create was answered. `error` whenever the completion carried an error.
+    enum CreateOutcome: String {
+        case queued
+        case existing
+        case newVersion = "new_version"
+        /// A temporary Finder item the app does not sync: nothing queued, no item.
+        case ignored
+        case error
+    }
+
+    /// mac-258: the fields of the `create begin` line: the options bitmask and the kind.
+    struct CreateBeginLine: Equatable {
+        let options: UInt
+        let kind: String
+    }
+
+    /// mac-258: the fields of the `create answered` line. `code`/`domain` only for an error.
+    struct CreateAnsweredLine: Equatable {
+        let ms: Int
+        let outcome: String
+        let error: ErrorFields?
+    }
+
+    static func createBeginLine(options: UInt, kind: BeebeebItemKind) -> CreateBeginLine {
+        CreateBeginLine(options: options, kind: kind == .folder ? "folder" : "file")
+    }
+
+    static func createAnsweredLine(ms: Int, outcome: CreateOutcome, error: Error?) -> CreateAnsweredLine {
+        CreateAnsweredLine(
+            ms: max(0, ms),
+            outcome: (error == nil ? outcome : .error).rawValue,
+            error: error.map(errorFields)
+        )
+    }
+
     static func errorFields(_ error: Error) -> ErrorFields {
         let ns = error as NSError
         return ErrorFields(domain: ns.domain, code: ns.code)
@@ -106,6 +141,30 @@ enum ExtensionLog {
             )
         } else {
             logger.notice("BeebeebFileProvider: \(call.rawValue, privacy: .public) request_id_kind=non_hex")
+        }
+    }
+
+    /// mac-258: every create, whatever its options (0 too), the moment the system asks. With
+    /// `create answered` this shows whether a Finder create reached the extension and how long it
+    /// waited. No name and no id.
+    static func createBegin(options: UInt, kind: BeebeebItemKind) {
+        let line = createBeginLine(options: options, kind: kind)
+        logger.notice(
+            "BeebeebFileProvider: create begin options=\(line.options, privacy: .public) kind=\(line.kind, privacy: .public)"
+        )
+    }
+
+    /// mac-258: how and how fast a create was answered (`ms` from `create begin`).
+    static func createAnswered(ms: Int, outcome: CreateOutcome, error: Error?) {
+        let line = createAnsweredLine(ms: ms, outcome: outcome, error: error)
+        if let fields = line.error {
+            logger.notice(
+                "BeebeebFileProvider: create answered ms=\(line.ms, privacy: .public) outcome=\(line.outcome, privacy: .public) code=\(fields.code, privacy: .public) domain=\(fields.domain, privacy: .public)"
+            )
+        } else {
+            logger.notice(
+                "BeebeebFileProvider: create answered ms=\(line.ms, privacy: .public) outcome=\(line.outcome, privacy: .public)"
+            )
         }
     }
 
