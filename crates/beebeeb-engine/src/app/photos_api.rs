@@ -526,7 +526,9 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<ThumbPixels, ThumbRefused> {
         // The account-bound handle first (it answers nothing for a session the server ended), then the token and
         // the key of the session asked for: copied under the session's lock, and only while it is that session.
-        let state = self.local_state_for_changes().map_err(refused)?;
+        // The read handle (fix-all C1): nothing here writes the local state, and a handle for changes is a fresh
+        // read-write open per tile (journal mode, write lock, schema migration) behind the sync engine's writes.
+        let state = self.local_state().map_err(refused)?;
         if self.acct.session.is_poisoned() {
             return Err(ThumbRefused::NotSignedIn);
         }
