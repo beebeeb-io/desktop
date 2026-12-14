@@ -188,7 +188,7 @@ impl<C: CredentialStores> Engine<C> {
         // No vault key: these calls decrypt nothing, so the client is given none.
         let api = ApiClient::new(self.config.api_base.clone(), token.to_string(), [0; 32]);
         drop(token);
-        let answer = self.run_bounded(call(api));
+        let answer = self.run_bounded(ACCOUNT_CALL_WITHIN, call(api));
         self.note_for_session(session, answer.as_ref().err().copied());
         answer
     }
@@ -199,6 +199,22 @@ impl<C: CredentialStores> Engine<C> {
     /// change chosen under an earlier one. Never waits on a session change: while one is under way the answer is
     /// `NotSignedIn`, and nothing is sent. Also the Trash's restore (`app::trash_api`).
     pub(super) fn account_call_for<T, F, Fut>(&self, session: SessionGeneration, call: F) -> Result<T, AccountCallError>
+    where
+        F: FnOnce(ApiClient) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        self.account_call_for_within(session, ACCOUNT_CALL_WITHIN, call)
+    }
+
+    /// [`Engine::account_call_for`] with a wait of its own, for the calls that move a lot by design: the media list of
+    /// a large account (a bulk read with its own ceiling) and a speed test's rounds. Cut at [`ACCOUNT_CALL_WITHIN`]
+    /// they would answer `Offline` on a slow connection although Beebeeb is answering.
+    pub(super) fn account_call_for_within<T, F, Fut>(
+        &self,
+        session: SessionGeneration,
+        within: std::time::Duration,
+        call: F,
+    ) -> Result<T, AccountCallError>
     where
         F: FnOnce(ApiClient) -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
@@ -214,20 +230,21 @@ impl<C: CredentialStores> Engine<C> {
             .flatten()
             .ok_or(AccountCallError::NotSignedIn)?;
         let api = ApiClient::new(self.config.api_base.clone(), token, [0; 32]);
-        let answer = self.run_bounded(call(api));
+        let answer = self.run_bounded(within, call(api));
         // Only while the session in memory is still `session`: a late answer never counts for the next one.
         self.note_for_session(session, answer.as_ref().err().copied());
         answer
     }
 
-    /// Runs one account call on the handle's runtime for at most [`ACCOUNT_CALL_WITHIN`]: one that has not answered
-    /// by then is `Offline` (a failed read with Try again), never a page left on "Loading". A failure is its kind.
-    pub(super) fn run_bounded<T, Fut>(&self, call: Fut) -> Result<T, AccountCallError>
+    /// Runs one account call on the handle's runtime for at most `within` ([`ACCOUNT_CALL_WITHIN`] for a page's read):
+    /// one that has not answered by then is `Offline` (a failed read with Try again), never a page left on "Loading".
+    /// A failure is its kind.
+    pub(super) fn run_bounded<T, Fut>(&self, within: std::time::Duration, call: Fut) -> Result<T, AccountCallError>
     where
         Fut: Future<Output = anyhow::Result<T>>,
     {
         self.runtime.block_on(async {
-            match tokio::time::timeout(ACCOUNT_CALL_WITHIN, call).await {
+            match tokio::time::timeout(within, call).await {
                 Ok(answer) => answer.map_err(|error| kind_of(&error)),
                 Err(_) => Err(AccountCallError::Offline),
             }
@@ -237,6 +254,9 @@ impl<C: CredentialStores> Engine<C> {
 
 /// How long an account call waits for Beebeeb before it is a failed call (`Offline`).
 pub(super) const ACCOUNT_CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+/// The wait of a call that moves a lot by design (`account_call_for_within`): past the API client's own ceiling for a
+/// bulk read (15 minutes), so the client's limits decide, not this one.
+pub(super) const LONG_CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(16 * 60);
 
 /// The kind of a failed call, read from the error's chain (never its text). Also the Trash listing's
 /// (`app::trash_api`).

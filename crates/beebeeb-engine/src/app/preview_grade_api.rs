@@ -78,7 +78,8 @@ impl<C: CredentialStores> Engine<C> {
         session: SessionGeneration,
     ) -> Result<HashMap<String, PreviewState>, PreviewsRefused> {
         let states = self
-            .account_call_for(session, |api| async move {
+            // The media list of a large account is a bulk read: its own ceiling decides, not the page's 20 s.
+            .account_call_for_within(session, super::settings_api::LONG_CALL_WITHIN, |api| async move {
                 self.shared_media_read(session, &api, false).await
             })
             .map_err(|error| match error {

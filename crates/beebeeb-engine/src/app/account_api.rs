@@ -252,7 +252,7 @@ impl<C: CredentialStores> Engine<C> {
         // No vault key: these calls decrypt nothing. The token is moved (not copied) into the client, which wipes
         // it when it is dropped.
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = match self.run_bounded(call(api)) {
+        let answer = match self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api)) {
             Ok(value) if refused(&value) => Err(AccountCallError::SessionEnded),
             Ok(value) => Ok(value),
             Err(kind) => Err(kind),
@@ -274,7 +274,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AccountCallError::NotSignedIn);
         }
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = self.run_bounded(call(api));
+        let answer = self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api));
         // How the change ended is the caller's whatever the session did since; only the run of 401s is not
         // touched for a session that moved on.
         self.note_for_session(listed_under, answer.as_ref().err().copied());
