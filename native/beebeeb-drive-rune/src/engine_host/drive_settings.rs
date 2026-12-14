@@ -256,6 +256,11 @@ const BUCKET_MINUTES: i64 = 20;
 pub trait DriveEngine: Send + Sync + 'static {
     /// The handle's view. Never waits.
     fn view(&self) -> SyncView;
+    /// A Mac: Beebeeb's Finder location is set up and ready. `view().explorer` is Windows' fact (only its connect
+    /// reports `Added`), so a Mac reads this instead (SYN-01). Never waits.
+    fn finder_ready(&self) -> bool {
+        false
+    }
     /// Whose account is signed in (the stored email, else the user id the server named). Never waits.
     fn account(&self) -> Option<String>;
     /// Read the signed-in account's local state, through the engine's account-bound handle (task 2488). `Err`: it
@@ -330,6 +335,9 @@ pub trait DriveEngine: Send + Sync + 'static {
 impl<C: CredentialStores> DriveEngine for Engine<C> {
     fn view(&self) -> SyncView {
         Engine::view(self)
+    }
+    fn finder_ready(&self) -> bool {
+        cfg!(target_os = "macos") && super::finder_setup::is_ready()
     }
     fn account(&self) -> Option<String> {
         self.account_email().or_else(|| self.user_id())
@@ -1151,7 +1159,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             // The engine stores the setting and nothing honours it.
             Control::StatusOnFiles => false,
             // The engine's tick holds sync on a metered network while the file says `metered`.
-            Control::SyncOnMetered => true,
+            // Only Windows detects a metered network: a saved choice would never be applied on a Mac (BWD-04).
+            Control::SyncOnMetered => !cfg!(target_os = "macos"),
+            // Only Windows evicts downloaded copies to a limit; a Mac's are the system's (SYN-07).
+            Control::DownloadLimit => !cfg!(target_os = "macos"),
             Control::SpeedTest => SPEED_TEST_ON,
             // The store answers: its figure and its cap are true.
             Control::PreviewsRow => self.mine() && self.previews_fig.is_some(),
@@ -1399,6 +1410,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         let says = super::sync::sync_word(&view).unwrap_or("").to_string();
         SyncPane {
             in_explorer: view.explorer == Explorer::Added,
+            finder_ready: self.engine.finder_ready(),
             status_on_files: on_pc.is_some_and(|p| p.status_on_files),
             repair: if mine { self.repair } else { Repair::Idle },
             status: if view.paused {
@@ -1490,7 +1502,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
 
     /// The engine's tick reads and honours the setting (`power::decide`).
     fn metered_control(&self) -> bool {
-        true
+        !cfg!(target_os = "macos")
     }
 
     /// Start the speed test against Beebeeb's own servers on a thread of its own (it takes up to 90 seconds and
