@@ -10,7 +10,8 @@
 //!    (the viewer is asked), and a save from the old base answers Conflict;
 //! 3. the engine stops before the landing: the op and its staged blob are still in the state database;
 //! 4. three saves in a row, each answering in under a second.
-//! (The recovery draft is the host's: `edit_window_tests.rs`.) Everything invented.
+//!
+//! The recovery draft is the host's: `edit_window_tests.rs`. Everything invented.
 
 mod common;
 
@@ -69,7 +70,7 @@ mod scenarios {
         out.extend_from_slice(&dir_at.to_le_bytes());
         let comment = 6 * 1024 - out.len() - 2;
         out.extend_from_slice(&(comment as u16).to_le_bytes());
-        out.extend(std::iter::repeat(fill).take(comment));
+        out.extend(std::iter::repeat_n(fill, comment));
         out
     }
 
@@ -126,11 +127,13 @@ mod scenarios {
                     && !req.path.contains('?')
                     && !req.path.contains("/chunks/")
                     && !req.path.ends_with("/versions");
-                if head && stale.load(Ordering::SeqCst) && reply.status == 200 {
-                    if let Ok(mut node) = serde_json::from_slice::<serde_json::Value>(&reply.body) {
-                        node["download_version"]["version_number"] = serde_json::json!(2);
-                        reply.body = node.to_string().into_bytes();
-                    }
+                if head
+                    && stale.load(Ordering::SeqCst)
+                    && reply.status == 200
+                    && let Ok(mut node) = serde_json::from_slice::<serde_json::Value>(&reply.body)
+                {
+                    node["download_version"]["version_number"] = serde_json::json!(2);
+                    reply.body = node.to_string().into_bytes();
                 }
                 reply
             })
