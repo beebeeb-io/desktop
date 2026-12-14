@@ -32,14 +32,9 @@ fn the_macos_items_have_the_words_keys_and_targets_of_f1_to_f11() {
         ("hide", "Hide Beebeeb", "cmd+h", Act::Native),
         ("quit", "Quit Beebeeb", "cmd+q", Act::Native),
         ("open-in-finder", "Open in Finder", "cmd+o", Act::OpenInFinder),
-        ("upload-files", "Upload Files…", "cmd+u", Act::UploadFiles),
-        ("new-folder", "New Folder…", "shift+cmd+n", Act::NewFolder),
         ("open-web-app", "Open Web App", "shift+cmd+o", Act::OpenWebApp),
         ("home", "Home", "cmd+1", Act::Home),
         ("back", "Back", "cmd+[", Act::Back),
-        ("zoom-in", "Zoom in", "cmd+=", Act::ZoomIn),
-        ("zoom-out", "Zoom out", "cmd+-", Act::ZoomOut),
-        ("actual-size", "Actual size", "cmd+0", Act::ActualSize),
         ("shortcuts", "Keyboard shortcuts", "cmd+/", Act::Shortcuts),
     ];
     for (id, label, key, act) in expect {
@@ -83,18 +78,13 @@ fn the_menu_is_the_order_of_section_1() {
         ]
     );
     let file: Vec<_> = rows().filter(|r| r.menu == "File").map(|r| r.label).collect();
-    assert_eq!(file, ["Open in Finder", "Upload Files…", "New Folder…", "Open Web App"]);
+    assert_eq!(file, ["Open in Finder", "Open Web App"]);
     let view: Vec<_> = rows().filter(|r| r.menu == "View").map(|r| r.label).collect();
-    assert_eq!(view, ["Home", "Back", "Zoom in", "Zoom out", "Actual size"]);
+    assert_eq!(view, ["Home", "Back"]);
     let help: Vec<_> = rows().filter(|r| r.menu == "Help").map(|r| r.label).collect();
     assert_eq!(
         help,
-        [
-            "Documentation",
-            "Keyboard shortcuts",
-            "Report a problem",
-            "Service status"
-        ]
+["Keyboard shortcuts", "Report a problem"]
     );
     // Menus come in the order App, File, View, Help (Edit and Window are rune's).
     let mut menus: Vec<&str> = Vec::new();
@@ -114,12 +104,26 @@ fn the_pause_label_follows_the_pause_state() {
 }
 
 #[test]
-fn every_item_is_installed_once_and_a_missing_action_is_disabled_not_hidden() {
+fn every_item_is_installed_once() {
     let installed = items(false);
     let own = rows().filter(|r| r.act != Act::Native).count();
     let lines = TABLE.iter().filter(|r| r.id.is_empty()).count();
     assert_eq!(installed.len(), own + lines);
-    // Nothing is dropped for being unbuilt: the unbuilt rows are in the table and in the install.
-    assert!(rows().any(|r| !r.act.built() && r.act != Act::Native));
-    assert!(Act::Settings.built() && !Act::UploadFiles.built());
+}
+
+/// A greyed item that does nothing is worse than none (MNU-09, 10, 14-17, 21): the menu holds only items that act.
+/// Upload Files… and New Folder… come back when the work that builds them lands.
+#[test]
+fn no_item_is_a_stub_that_does_nothing() {
+    for id in [
+        "upload-files",
+        "new-folder",
+        "zoom-in",
+        "zoom-out",
+        "actual-size",
+        "documentation",
+        "service-status",
+    ] {
+        assert!(row(id).is_none(), "{id} is a stub: it is not in the menu");
+    }
 }

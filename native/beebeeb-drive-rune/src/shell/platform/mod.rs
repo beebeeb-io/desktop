@@ -22,6 +22,7 @@ mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) mod macos_capture;
 pub(crate) mod macos_notify;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_open_url;
@@ -260,6 +261,9 @@ pub trait Platform: Send + Sync {
     fn set_capture_exclusion(&self, _window: Option<&rune::WindowHandle>, _exclude: bool) -> Result<(), PlatformError> {
         Ok(())
     }
+    /// The switch is on and stays on: a window made since it went on takes it. Called from the shell's poll; cheap
+    /// when nothing changed. The default has nothing to do (Windows sets the one window's affinity at the change).
+    fn refresh_capture_exclusion(&self) {}
     /// Starts taking the text that reaches the main window as Unicode packets (`packet_text`): what a remote
     /// desktop, an on-screen keyboard and `SendInput`'s Unicode mode type with, and what the key after a dead key
     /// types. Called on the window's thread, from the poll, until it answers true. `wake` is called (on that thread) when there is text to take, so the

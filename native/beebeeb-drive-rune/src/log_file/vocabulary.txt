@@ -28,11 +28,13 @@ accounts
 ack
 acknowledged
 acquire
+act
 action
 active
 activity
 add
 added
+address
 adopted
 adoption
 after
@@ -66,6 +68,7 @@ apply
 approved
 archived_legacy_state_dir
 are
+area
 arrived
 as
 aside
@@ -91,6 +94,7 @@ auto_resolve_keep_both
 av1
 available
 away
+b
 back
 back-off
 backed-up
@@ -101,6 +105,7 @@ backup_unknown_kept
 backups
 badge
 bandwidth_samples
+bar
 base
 base_unknown
 base_version
@@ -135,8 +140,11 @@ branch
 breadcrumb
 bridge
 brought
+browser
 build
+built
 bulk
+bundle
 busy
 but
 by
@@ -158,6 +166,7 @@ candidates
 cannot
 cap
 capped
+capture
 carries
 category
 cf
@@ -173,6 +182,7 @@ change
 change-log
 changed
 changes
+channel
 chart
 check
 checked
@@ -234,6 +244,7 @@ context
 continued
 continuing
 contract
+control
 convert
 converted
 cookie
@@ -297,6 +308,7 @@ detail
 device
 device_folder_id
 device_id
+dialog
 did
 differ
 different
@@ -433,12 +445,14 @@ folders
 folders_changed
 folders_from_cache
 folders_listed
+followed
 following
 follows
 for
 force-aborting
 forced
 forgotten
+form
 found
 frame
 frame_ms
@@ -480,8 +494,10 @@ handed-over
 handle
 has
 hash
+have
 head
 heal
+hear
 heartbeat
 heic
 held
@@ -492,6 +508,7 @@ helper
 helper_ms
 here
 hevc
+history
 hit
 holds
 home
@@ -527,6 +544,8 @@ init
 initialized
 inside
 inspect
+instance
+intent
 internal
 interrupted
 interval
@@ -570,6 +589,7 @@ last
 last_pass_at
 last_refusal
 later
+launchagent
 layout
 ld-0105
 lease
@@ -579,10 +599,12 @@ legacy_state_dir
 len
 length
 let
+licences
 lifecycle
 lifetime
 limit
 limits
+link
 linux
 list
 list_by_status
@@ -605,6 +627,7 @@ location
 lock
 locked
 log
+login
 longer
 longest_ms
 longest_rows
@@ -616,6 +639,7 @@ mac
 machine
 macos
 made
+mailbackup
 manifest
 mark
 mark_failed
@@ -637,6 +661,7 @@ may
 mb
 meanwhile
 media
+menu
 merged
 message
 met
@@ -704,6 +729,7 @@ notify
 notify_conflict
 notify_quota_warning
 notify_sync_complete
+notwired
 now
 nscocoaerrordomain
 nsfileprovidererrordomain
@@ -741,7 +767,11 @@ open_conflict_window
 open_ms
 opened
 opened_ms
+opener
+openinfiles
 opening
+openinphotos
+openmailfolder
 operation
 operations
 oplock
@@ -809,6 +839,9 @@ persisted
 phase
 phases
 photo
+phrase
+picked
+picker
 pin
 pinned
 pipes
@@ -832,6 +865,7 @@ poison
 poisoned
 poisoning
 policy
+polls
 post
 post-complete
 post-queue
@@ -845,6 +879,7 @@ preview
 previews
 previous
 primary
+print
 prior_agent
 prior_pid
 priority
@@ -855,6 +890,7 @@ processed
 processing
 produced
 producer
+program
 progress
 progressive
 promoted
@@ -886,6 +922,7 @@ queue
 queued
 queued_after_ms
 quit
+quits
 raised
 ran
 range
@@ -1026,10 +1063,13 @@ scan_interval_secs
 scanning
 scheduling
 scope
+screen
 sealed-key
 search
 search-index
+second
 secs
+see
 seeded
 seeding
 seen
@@ -1090,6 +1130,7 @@ skipped_folders
 skipped_gone
 skipping
 skips
+sleep
 slides
 slow
 small
@@ -1146,6 +1187,7 @@ stored
 streamed
 streaming
 success
+support
 suspected
 sweep
 switch
@@ -1161,7 +1203,10 @@ synced
 system
 t
 t_ms
+take
 taken
+takes
+target
 task
 telemetry
 tell
@@ -1170,6 +1215,7 @@ ten
 terminal
 termination
 terms
+text
 than
 that
 the
@@ -1270,12 +1316,14 @@ uploads
 usable
 usage
 used
+user
 utf-8
 vacated
 valid
 variant
 vault
 vc1
+verb
 verify
 version
 version_number
@@ -1291,9 +1339,11 @@ w3
 wait
 wait_ms
 wait_secs
+waited
 waited_ms
 waiting
 waits
+wakes
 walk
 walked
 walking
@@ -1336,6 +1386,7 @@ write
 writes
 written
 wrong
+x
 yet
 your
 yours

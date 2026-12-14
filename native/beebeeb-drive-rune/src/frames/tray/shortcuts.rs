@@ -224,15 +224,32 @@ fn column(c: usize, list: &List, t: &Theme) -> El {
 
 /// The board's Windows words in this OS's: "Ctrl+Shift+N" becomes "\u{21E7}\u{2318}N" on a Mac, "File Explorer" "Finder".
 /// Windows keeps the board's text ("File Explorer" is its file manager); Linux's file manager is "Files".
-fn os_text(board: &str) -> String {
+pub(super) fn os_text(board: &str) -> String {
     let board = board.replace("File Explorer", beebeeb_engine::os_words::file_manager());
     if !cfg!(target_os = "macos") {
         return board;
+    }
+    if let Some(mac) = mac_home(&board) {
+        return mac.to_string();
     }
     match board.strip_prefix("Ctrl+") {
         Some(rest) if !rest.contains(' ') => beebeeb_engine::os_words::shortcut(rest),
         _ => board,
     }
+}
+
+/// The homes the board gives in Windows' words (a caption button, the taskbar, "Windows has none"), said the way a
+/// Mac does it (MNU-19). Keyed by the board's whole line: a line this does not know keeps its board text.
+fn mac_home(board: &str) -> Option<&'static str> {
+    Some(match board {
+        "Windows has none (Win+D shows the desktop)" => "\u{2325}\u{2318}H",
+        "Windows has none" => "the Beebeeb menu",
+        "the \u{2013} caption button (Win+\u{2193})" => "\u{2318}M",
+        "the \u{25A1} caption button (Win+\u{2191})" => "the green button, or the Window menu",
+        "Windows has none: one window" => "the Window menu",
+        "the taskbar, Alt+Tab" => "the Dock, \u{2318}Tab",
+        _ => return None,
+    })
 }
 
 /// `.wn-cmd`: the command at the start, its key or its home at the end, on one baseline

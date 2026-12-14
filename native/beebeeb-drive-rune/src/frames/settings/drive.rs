@@ -164,6 +164,9 @@ pub enum Repair {
 pub struct SyncPane {
     /// Beebeeb has its location in File Explorer's navigation pane.
     pub in_explorer: bool,
+    /// A Mac: Beebeeb's Finder location is set up and ready (`finder_setup`). `in_explorer` is Windows' fact and
+    /// never true on a Mac: reading it there said "Off" while Beebeeb was in Finder (SYN-01).
+    pub finder_ready: bool,
     pub status_on_files: bool,
     pub repair: Repair,
     pub status: SyncStatus,
@@ -188,6 +191,9 @@ pub enum Control {
     SyncOnMetered,
     /// Bandwidth: the speed test, and the link to it in Diagnostics.
     SpeedTest,
+    /// Sync and Finder: the "Limit" row of "Space on this PC" and its dialog. Hidden where nothing evicts to a
+    /// limit (a Mac: its downloaded copies are the system's, `macos_downloaded.rs`).
+    DownloadLimit,
     /// Storage: the "Thumbnails and previews" row of "On this PC". Hidden until a source can say what previews hold
     /// and what limit they have.
     PreviewsRow,
@@ -372,6 +378,8 @@ pub struct BoardDrive {
     insights: Insights,
     sync: SyncPane,
     bandwidth: BoardBandwidth,
+    /// Controls this board source does not draw (tests: the engine source's choices on a Mac).
+    hidden: Vec<Control>,
 }
 
 impl Default for BoardDrive {
@@ -428,6 +436,7 @@ impl BoardDrive {
             },
             sync: SyncPane {
                 in_explorer: true,
+                finder_ready: false,
                 status_on_files: true,
                 repair: Repair::Idle,
                 status: SyncStatus::Running("Up to date · last change 2 min ago".into()),
@@ -485,12 +494,27 @@ impl BoardDrive {
                 more: Some(("And 43 more, down to ".into(), "48 MB".into())),
             })),
             bandwidth: BoardBandwidth::default(),
+            hidden: Vec::new(),
         }
     }
 
     /// The last repair did not finish (DW-0746d).
     pub fn with_repair_failed(mut self) -> Self {
         self.sync.repair = Repair::Failed;
+        self
+    }
+
+    /// The source does not draw `control` (as the engine source on a Mac).
+    #[cfg(test)]
+    pub fn without(mut self, control: Control) -> Self {
+        self.hidden.push(control);
+        self
+    }
+
+    /// Sync stands as `status` says.
+    #[cfg(test)]
+    pub fn with_sync_status(mut self, status: SyncStatus) -> Self {
+        self.sync.status = status;
         self
     }
 
@@ -554,7 +578,10 @@ impl BoardDrive {
 
 impl DriveSettings for BoardDrive {
     fn metered_control(&self) -> bool {
-        true
+        !self.hidden.contains(&Control::SyncOnMetered)
+    }
+    fn shows(&self, control: Control) -> bool {
+        !self.hidden.contains(&control)
     }
     fn storage(&self) -> Storage {
         self.storage.clone()

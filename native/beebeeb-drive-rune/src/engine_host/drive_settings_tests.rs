@@ -97,6 +97,8 @@ struct Fake {
     kept_calls: Mutex<Vec<(String, bool)>>,
     freed: Mutex<u32>,
     account: Mutex<Option<String>>,
+    /// A Mac: whether the Finder location is ready (`DriveEngine::finder_ready`).
+    finder_ready: AtomicBool,
     /// The engine's session: a test moves it on as a lock or a sign-in does.
     session: std::sync::atomic::AtomicU64,
     /// The settings file's limits, and every change the engine took.
@@ -145,6 +147,7 @@ impl Fake {
             kept_calls: Mutex::new(Vec::new()),
             freed: Mutex::new(0),
             account: Mutex::new(Some(email.to_string())),
+            finder_ready: AtomicBool::new(false),
             session: std::sync::atomic::AtomicU64::new(1),
             limits: Mutex::new(TransferLimits::default()),
             limit_changes: Mutex::new(Vec::new()),
@@ -169,6 +172,9 @@ impl Fake {
 impl DriveEngine for Fake {
     fn view(&self) -> SyncView {
         *self.view.lock().unwrap()
+    }
+    fn finder_ready(&self) -> bool {
+        self.finder_ready.load(Ordering::SeqCst)
     }
     fn account(&self) -> Option<String> {
         self.account.lock().unwrap().clone()
@@ -446,6 +452,32 @@ fn a_locked_vault_shows_no_insights_and_no_folders() {
     settle(&mut source);
     assert_eq!(ready(&source).used, "240 GB");
     assert!(matches!(source.keep(), Keep::Ready { .. }));
+}
+
+/// SYN-01: a Mac's view never says `Added` (only Windows' connect does), so the Sync pane read "Off" while Beebeeb was
+/// in Finder. The Finder location's own readiness is what a Mac reads.
+#[test]
+fn a_macs_finder_location_is_read_from_the_finder_setup_not_the_windows_view() {
+    let fake = account();
+    fake.view.lock().unwrap().explorer = Explorer::Unknown;
+    let platform = Arc::new(FakePlatform::default());
+    let source = source(&fake, platform);
+    assert!(!source.sync().in_explorer && !source.sync().finder_ready, "nothing ready: off");
+    fake.finder_ready.store(true, Ordering::SeqCst);
+    let sync = source.sync();
+    assert!(sync.finder_ready, "the Finder location is ready");
+    assert!(!sync.in_explorer, "and that is not Windows' navigation pane");
+}
+
+/// SYN-07 and BWD-04: the controls nothing honours on a Mac are not offered there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_does_not_offer_a_limit_or_a_metered_switch_nothing_applies() {
+    let fake = account();
+    let source = source(&fake, Arc::new(FakePlatform::default()));
+    assert!(!source.shows(Control::DownloadLimit));
+    assert!(!source.shows(Control::SyncOnMetered));
+    assert!(!source.metered_control());
 }
 
 /// The Sync pane's reads: where sync stands from the handle's view, Open at login from the platform, the sizes on

@@ -13,7 +13,7 @@ use crate::theme::tokens::radius as rad;
 use crate::ui::kit;
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_list::{self as lists, Item};
-use crate::ui::settings_notice::NOTE;
+use crate::ui::settings_notice::{self as notices, NOTE};
 use crate::ui::settings_shell as shell;
 use crate::ui::view_state::{ViewState, view_state};
 use rune::{El, Shape, Span, canvas, el, rich, row};
@@ -335,5 +335,5 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             .on_press(|s: &mut State| super::go(s, "DW-0782")),
     ]);
     children.push(lists::roving_list(2, Some("Help"), help, None, t));
-    (shell::pane(children, t), None)
+    (shell::pane(children, t), ui.toast.map(|words| notices::toast(0, words, t)))
 }

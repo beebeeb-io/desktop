@@ -470,10 +470,16 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
     // Sync: paused while the extension is turned off.
     let off = page.view.setup == FinderSetup::UserDisabled;
+    // The engine's own words (as the Sync pane says them): "Up to date" only after a check that reached Beebeeb,
+    // never a fixed claim while sync is off, offline or refused (FND-11).
+    let engine_says = match ui.drive.sync().status {
+        SyncStatus::Running(words) | SyncStatus::WaitingMetered(words) => words,
+        SyncStatus::Paused => "Paused".to_string(),
+    };
     let (says, act) = match (off, page.sync_is_paused()) {
         (true, _) => (SYNC_PAUSED_OFF_WHY, Press::ResumeSync),
         (false, true) => ("Paused", Press::ResumeSync),
-        (false, false) => ("Up to date", Press::PauseSync),
+        (false, false) => (engine_says.as_str(), Press::PauseSync),
     };
     let mut sync_item = Item::new(Some(&ic::SYNC), "Sync").sub(says);
     if off {
