@@ -1277,6 +1277,9 @@ fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
         dpi: 96,
     };
     hold(&fake, &mut view, other_scale);
+    // The window now wants page one at its own zoom (the other zoom is not wanted any more).
+    let _ = view.picture(page_key(0));
+    view.poll();
     let asked = fake.log().pages.len();
     fake.answer(HostEdit::Edited(Box::new(edited(7, Dirty::Rects(vec![page_rect(0)])))));
     view.poll();
