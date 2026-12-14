@@ -858,7 +858,7 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
 }
 
 /// How long the UI thread waits for the engine's stop at quit.
-const QUIT_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+const QUIT_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(900);
 
 /// Runs `job` on its own thread and waits at most `budget` for it. True: it finished in time.
 fn bounded(budget: std::time::Duration, job: impl FnOnce() + Send + 'static) -> bool {
