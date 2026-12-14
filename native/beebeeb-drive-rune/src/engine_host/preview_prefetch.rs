@@ -149,9 +149,7 @@ impl Passes {
     /// A library read asks for a pass over the library `mark` for `session`. `true`: a worker is to start.
     /// `false`: one runs for the session, or a pass over this very library ended `Done` or `Cap` in it.
     fn begin(&mut self, session: SessionGeneration, mark: u64) -> bool {
-        // RED (fixall C4): today's behaviour, only a running worker stops a new pass.
-        let _ = mark;
-        if self.running == Some(session) {
+        if self.running == Some(session) || self.finished == Some((session, mark)) {
             return false;
         }
         self.running = Some(session);
@@ -352,8 +350,12 @@ fn wait_for_grid<S: FillSource>(
     clock: &dyn Clock,
     grid: &dyn Fn() -> bool,
 ) -> bool {
-    // RED (fixall C4): today's behaviour, the fill does not look at the grid.
-    let _ = (source, session, clock, grid, GRID_POLL);
+    while grid() {
+        if !source.session_is(session) {
+            return false;
+        }
+        clock.sleep(GRID_POLL);
+    }
     true
 }
 
