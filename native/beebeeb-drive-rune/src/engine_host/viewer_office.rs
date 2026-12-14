@@ -939,10 +939,18 @@ impl OfficeView {
     /// Keep the snapshots this editing session hands over as `file_id`'s recovery blob (edited from version `base`).
     pub(crate) fn set_recovery(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         // A lock seals the unsaved work through the same door, on the host's thread, before the session ends.
+        let tap = recovery::Tap::new(recovery, file_id, base);
         if let Some(host) = self.host.get_mut() {
-            host.set_flush_sink(recovery.sink(file_id, base, true));
+            host.set_flush_sink(tap.sink(true));
         }
-        self.tap = Some(recovery::Tap::new(recovery, file_id, base));
+        self.tap = Some(tap);
+    }
+
+    /// Discard was chosen: this session writes no draft until its content changes.
+    pub(crate) fn recovery_discarded(&mut self) {
+        if let Some(tap) = &mut self.tap {
+            tap.discarded();
+        }
     }
 
     /// The window's wake for this session: rung when typing pauses and the words are due.
