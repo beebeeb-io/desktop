@@ -1104,6 +1104,10 @@ pub struct EngineFilesSource<C: CredentialStores> {
     links: files_link::LinkCalls<C>,
     /// After a refused upload: the files of it that were not copied in.
     upload_left: Option<Vec<PathBuf>>,
+    /// A Mac: a Duplicate or an upload runs on a worker (it downloads, or reads whole files); what it leaves for
+    /// the window ([`MacEditsLater`]).
+    #[cfg(target_os = "macos")]
+    edits_later: Arc<MacEditsLater>,
     /// The sidebar's figures and each folder's sort.
     facts: files_facts::Facts<C>,
     /// The sidebar's Pinned folders.
@@ -1165,7 +1169,47 @@ impl<C: CredentialStores> EngineFilesSource<C> {
             }),
             engine,
             upload_left: None,
+            #[cfg(target_os = "macos")]
+            edits_later: Arc::new(MacEditsLater::default()),
         }
+    }
+}
+
+/// A Mac's Duplicate and upload, which wait (downloads, whole files), run on a worker and answer through `changes`.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacEditsLater {
+    /// What the workers answered and the window has not taken.
+    changes: Mutex<Vec<Change>>,
+    /// After an upload that stopped: the folder and the files that were NOT copied in.
+    upload_retry: Mutex<Option<(Option<String>, Vec<PathBuf>)>>,
+    /// A worker queued something: the Uploads panel reads again.
+    uploads_dirty: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl<C: CredentialStores> EngineFilesSource<C> {
+    /// Run `job` on a worker of its own, never on the window's thread. A job that ends after the session changed
+    /// answers nothing. Starts nothing and says so when the thread does not start.
+    fn edit_on_worker(
+        &self,
+        name: &str,
+        job: impl FnOnce(&Engine<C>, &MacEditsLater, &dyn Fn() -> bool) + Send + 'static,
+    ) -> Result<(), ActionError> {
+        let turn = self.engine.session_turn();
+        let (engine, later) = (self.engine.clone(), self.edits_later.clone());
+        let started = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let still = || engine.session_turn() == turn;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&engine, &later, &still)));
+            if ran.is_err() {
+                log("files: an edit ended early");
+            }
+            engine.wake_host();
+        });
+        started.map(|_| ()).map_err(|_| {
+            log("files: could not start the worker");
+            ActionError::Failed
+        })
     }
 }
 
@@ -1179,6 +1223,7 @@ fn local_items(items: &[DriveItem]) -> Vec<(String, bool)> {
 
 /// What `upload_left` answers after a drop of which `copied` files went in, in the order dropped: the files that
 /// are NOT in the folder yet. `None`: it was not refused, or nothing went in (Try again sends all of it).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn upload_rest(files: &[PathBuf], copied: usize, refused: bool) -> Option<Vec<PathBuf>> {
     (refused && copied > 0).then(|| files.iter().skip(copied).cloned().collect())
 }
@@ -1567,11 +1612,38 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn duplicate(&mut self, items: &[DriveItem], _taken: &[&str]) -> Result<(), ActionError> {
-        // A Mac: the copy is a queued create (the File Provider's storage, not the app's empty sync folder).
+        // A Mac: the copy is a queued create (the File Provider's storage, not the app's empty sync folder), made on
+        // a worker (a folder's files are downloaded one by one); each copy arrives through `changes`.
         #[cfg(target_os = "macos")]
         return self.local(|_, _| Ok(())).and_then(|()| {
             let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-            self.engine.queued_duplicate(&ids).map_err(map_drive_err)
+            self.edit_on_worker("files-duplicate", move |engine, later, still| {
+                for id in ids {
+                    let made = engine.queued_duplicate_item(&id);
+                    if !still() {
+                        return;
+                    }
+                    let change = match made {
+                        Ok(copy) => {
+                            let item = engine
+                                .local_state_for_changes()
+                                .ok()
+                                .and_then(|state| state.with(|db| files_item_of::item_of(db, &copy)).ok().flatten());
+                            match item {
+                                Some(item) => Change::Copied { after: id, item: Box::new(item) },
+                                None => continue,
+                            }
+                        }
+                        Err(why) => Change::Failed(files_source::Action::Duplicate, map_drive_err(why)),
+                    };
+                    let failed = matches!(change, Change::Failed(..));
+                    later.changes.lock().unwrap_or_else(PoisonError::into_inner).push(change);
+                    engine.wake_host();
+                    if failed {
+                        return;
+                    }
+                }
+            })
         });
         #[cfg(not(target_os = "macos"))]
         return self.local(|db, sync_root| {
@@ -1815,40 +1887,68 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn upload(&mut self, folder: Option<&str>, files: &[std::path::PathBuf]) -> Result<(), ActionError> {
-        // One file at a time, so a refusal part-way knows what is already in the folder: Try again sends the rest
-        // alone (`upload_left`), never a second copy of a file that went in.
         self.upload_left = None;
-        // How many files are in: the copies stop at the first refusal, so what is left is the files from there on.
-        let mut copied = 0;
         // A Mac: each file is a queued create into the folder (the File Provider's storage, not the app's empty sync
-        // folder, which nothing watches).
+        // folder, which nothing watches), on a worker (each picked file is copied whole into the staging folder). A
+        // refusal arrives through `changes`, with Try again for the files that are left.
         #[cfg(target_os = "macos")]
-        let result = self.local(|_, _| Ok(())).and_then(|()| {
-            for file in files {
-                self.engine
-                    .queued_copy_in(folder, std::slice::from_ref(file))
-                    .map_err(map_drive_err)?;
-                copied += 1;
-            }
-            Ok(())
-        });
-        #[cfg(not(target_os = "macos"))]
-        let result = self.local(|db, sync_root| {
-            let parent = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
-            for file in files {
-                file_ops::copy_in(db, sync_root, parent.as_ref(), std::slice::from_ref(file)).map_err(map_drive_err)?;
-                copied += 1;
-            }
-            Ok(())
-        });
-        // Also when every file is in and the answer was still refused (the session changed during the last
-        // copy): an EMPTY list, which the window reads as "nothing to try again" (`None` would send all again).
-        self.upload_left = upload_rest(files, copied, result.is_err());
-        if result.is_ok() {
-            // What was just accepted uploads now: the panel reads it.
+        {
+            self.local(|_, _| Ok(()))?;
+            let (folder, files) = (folder.map(str::to_string), files.to_vec());
+            *self.edits_later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.edit_on_worker("files-upload", move |engine, later, still| {
+                // One file at a time, so a refusal part-way knows what is already in the folder.
+                for (copied, file) in files.iter().enumerate() {
+                    let made = engine.queued_copy_in(folder.as_deref(), std::slice::from_ref(file));
+                    later.uploads_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Err(why) = made {
+                        if still() {
+                            *later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some((folder.clone(), files.iter().skip(copied).cloned().collect()));
+                            later
+                                .changes
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(Change::Failed(files_source::Action::Upload, map_drive_err(why)));
+                        }
+                        return;
+                    }
+                }
+            })?;
             self.uploads.ask();
+            return Ok(());
         }
-        result
+        #[cfg(not(target_os = "macos"))]
+        {
+            // One file at a time, so a refusal part-way knows what is already in the folder: Try again sends the
+            // rest alone (`upload_left`), never a second copy of a file that went in.
+            // How many files are in: the copies stop at the first refusal, so what is left is the files from there on.
+            let mut copied = 0;
+            let result = self.local(|db, sync_root| {
+                let parent = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
+                for file in files {
+                    file_ops::copy_in(db, sync_root, parent.as_ref(), std::slice::from_ref(file))
+                        .map_err(map_drive_err)?;
+                    copied += 1;
+                }
+                Ok(())
+            });
+            // Also when every file is in and the answer was still refused (the session changed during the last
+            // copy): an EMPTY list, which the window reads as "nothing to try again" (`None` would send all again).
+            self.upload_left = upload_rest(files, copied, result.is_err());
+            if result.is_ok() {
+                // What was just accepted uploads now: the panel reads it.
+                self.uploads.ask();
+            }
+            result
+        }
+    }
+
+    fn upload_retry_later(&mut self) -> Option<(Option<String>, Vec<PathBuf>)> {
+        #[cfg(target_os = "macos")]
+        return self.edits_later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner).take();
+        #[cfg(not(target_os = "macos"))]
+        return None;
     }
 
     fn uploads(&self) -> Option<crate::frames::files::uploads::Uploads> {
@@ -2034,6 +2134,13 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         changes.extend(self.versions.take());
         changes.extend(self.conflicts.take());
         changes.append(&mut self.start_failed.lock().unwrap_or_else(PoisonError::into_inner));
+        #[cfg(target_os = "macos")]
+        {
+            changes.append(&mut self.edits_later.changes.lock().unwrap_or_else(PoisonError::into_inner));
+            if self.edits_later.uploads_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.uploads.ask();
+            }
+        }
         // Where the rows stand in the Backups tree: an arrival redraws by its wake.
         self.places.pump();
         // The sidebar's figures are read again after a change (`files_facts`); an arrival redraws by its wake.

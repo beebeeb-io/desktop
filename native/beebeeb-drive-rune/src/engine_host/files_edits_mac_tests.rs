@@ -136,6 +136,23 @@ impl Set {
     }
 }
 
+/// Upload and Duplicate run on a worker and answer through `changes`: take them until `done` holds.
+fn wait_until(set: &mut Set, done: impl Fn(&Set) -> bool) -> Vec<Change> {
+    let mut all = Vec::new();
+    for _ in 0..400 {
+        all.extend(set.source.changes());
+        if done(set) {
+            return all;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("the worker did not finish");
+}
+
+fn child_id(set: &Set, parent: &str, name: &str) -> Option<String> {
+    set.db().children_of(Some(parent)).unwrap().into_iter().find(|(e, _)| e.path.ends_with(name)).map(|(e, _)| e.file_id)
+}
+
 fn item(id: &str, name: &str, is_folder: bool) -> DriveItem {
     DriveItem {
         id: id.to_string(),
@@ -227,12 +244,14 @@ fn files_and_folders_from_this_pc_are_queued_creates_in_the_folder() {
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("deep.txt"), b"deep").unwrap();
     assert_eq!(set.source.upload(Some(DIR), &[file.clone(), folder]), Ok(()));
+    wait_until(&mut set, |s| child_id(s, DIR, "Invented dropped dir").and_then(|d| child_id(s, &d, "deep.txt")).is_some() && child_id(s, DIR, "Invented drop.txt").is_some());
     assert!(set.names_in(Some(DIR)).contains(&"Invented drop.txt".to_string()));
     assert!(set.names_in(Some(DIR)).contains(&"Invented dropped dir".to_string()));
     let made = set.db().children_of(Some(DIR)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Invented dropped dir")).unwrap().0;
     assert!(set.names_in(Some(&made.file_id)).contains(&"deep.txt".to_string()), "the folder's file is in it");
     // The same file again gets a numbered name, never the first one's place.
     assert_eq!(set.source.upload(Some(DIR), &[file]), Ok(()));
+    wait_until(&mut set, |s| s.names_in(Some(DIR)).contains(&"Invented drop (2).txt".to_string()));
     assert!(set.names_in(Some(DIR)).contains(&"Invented drop (2).txt".to_string()));
     set.nothing_under_the_root();
 }
@@ -250,6 +269,7 @@ fn a_picked_folder_with_names_the_bridge_ignores_still_goes_in_whole() {
     std::fs::write(folder.join("Inner").join(".DS_Store"), b"junk").unwrap();
     std::fs::write(folder.join("Inner").join("b.txt"), b"b").unwrap();
     assert_eq!(set.source.upload(Some(DIR), &[folder]), Ok(()));
+    wait_until(&mut set, |s| child_id(s, DIR, "Invented opened dir").and_then(|d| child_id(s, &d, "Inner")).and_then(|i| child_id(s, &i, "b.txt")).is_some());
     let made = set.db().children_of(Some(DIR)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Invented opened dir")).unwrap().0;
     assert_eq!(set.names_in(Some(&made.file_id)), vec!["Inner".to_string(), "a.txt".to_string()]);
     let inner = set.db().children_of(Some(&made.file_id)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Inner")).unwrap().0;
@@ -303,4 +323,24 @@ fn review_duplicate_of_a_folder_with_a_file_over_the_limit_is_refused_before_the
     let result = set.engine.queued_duplicate_using(&[DIR.to_string()], &|_| Ok(b"x".to_vec()));
     assert!(matches!(result, Err(beebeeb_engine::drive_v2::DriveError::TooLarge)), "{result:?}");
     assert_eq!(set.names_in(None), before, "no partial copy");
+}
+
+#[test]
+fn review_duplicate_runs_on_a_worker_and_the_copy_arrives_through_changes() {
+    let mut set = set("rv2w");
+    // Accepted at once; nothing has to be downloaded on the window's thread (the fake serves no bytes: the copy of a
+    // file fails on the worker and is said through `changes`, never in the call).
+    assert_eq!(set.source.duplicate(&[item(INSIDE, "inside.txt", false)], &[]), Ok(()));
+    let mut seen = Vec::new();
+    for _ in 0..400 {
+        seen.extend(set.source.changes());
+        if !seen.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        seen.iter().any(|c| matches!(c, Change::Copied { .. } | Change::Failed(files_source::Action::Duplicate, _))),
+        "the worker answered through changes"
+    );
 }

@@ -92,12 +92,22 @@ impl<C: CredentialStores> Engine<C> {
 
     /// [`Self::queued_duplicate`] with the bytes of each file asked of `bytes_of` (a test's way past the download).
     pub fn queued_duplicate_using(&self, ids: &[String], bytes_of: &queued::BytesOf<'_>) -> Result<(), DriveError> {
+        for id in ids {
+            self.queued_duplicate_item_using(id, bytes_of)?;
+        }
+        Ok(())
+    }
+
+    /// A copy of the one item `id`, next to it; the copy's id. BLOCKS (the downloads): a worker's.
+    pub fn queued_duplicate_item(&self, id: &str) -> Result<String, DriveError> {
+        self.queued_duplicate_item_using(id, &|entry| self.download_for_duplicate(&entry.file_id))
+    }
+
+    fn queued_duplicate_item_using(&self, id: &str, bytes_of: &queued::BytesOf<'_>) -> Result<String, DriveError> {
         self.queued_files(|bridge, all| {
-            for id in ids {
-                let entry = file_ops::resolve(bridge.db(), id)?;
-                queued::duplicate(bridge, &entry, bytes_of, all)?;
-            }
-            Ok(())
+            let entry = file_ops::resolve(bridge.db(), id)?;
+            queued::duplicate(bridge, &entry, bytes_of, all)?;
+            all.first().cloned().ok_or(DriveError::Failed("queue"))
         })
     }
 
