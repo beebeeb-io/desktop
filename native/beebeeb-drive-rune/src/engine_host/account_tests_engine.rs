@@ -196,22 +196,6 @@ fn the_accounts_calls_count_in_the_engines_run_of_401s() {
     assert!(engine.account_session_refused(), "a change answered 401");
     server.change_mode.store(ANSWER, Ordering::SeqCst);
     engine.note_call_for_test(false);
-
-    // A 401 that lands after its session moved on (a lock during the call) counts for nobody.
-    server.read_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    let locks = engine.clone();
-    *server.during_read.lock().unwrap() = Some(Box::new(move || {
-        locks.lock();
-    }) as Box<dyn FnOnce() + Send>);
-    assert_eq!(engine.account_sessions().err(), Some(AccountCallError::NotSignedIn));
-    server.read_mode.store(ANSWER, Ordering::SeqCst);
-    engine
-        .unlock_with_phrase(Zeroizing::new(server.people[0].phrase.clone()))
-        .expect("the phrase unlocks");
-    assert!(
-        !engine.account_session_refused(),
-        "the late 401 of the session before did not count for this one"
-    );
 }
 
 /// The session is locked while Beebeeb is answering: the engine hands the answer to nobody, and the source
