@@ -327,6 +327,14 @@ async fn sync_tick_pull(
     let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
     #[cfg(not(target_os = "macos"))]
     let needs_resnapshot = bridge.db().take_needs_resnapshot()?;
+    // mac-265: the stderr lines say held, running, listing, applying and failing apart. A first listing that no
+    // request asked for writes none.
+    #[cfg(target_os = "macos")]
+    if snapshot_held && resnapshot_request.is_some() {
+        let wait = bridge.db().snapshot_backoff_until()?.saturating_sub(unix_now_secs());
+        crate::resnapshot_stage::held(wait);
+    }
+    crate::resnapshot_stage::run_starts(bridge.db(), needs_resnapshot);
 
     let cursor = match bridge.db().get_sync_cursor()? {
         // Never bootstrapped, or a re-snapshot was explicitly requested → full
@@ -347,6 +355,7 @@ async fn sync_tick_pull(
             let applied = match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => applied,
                 Err(e) => {
+                    crate::resnapshot_stage::failed(error_category(&e));
                     bridge
                         .db()
                         .note_snapshot_failed(unix_now_secs(), None)
@@ -355,7 +364,13 @@ async fn sync_tick_pull(
                 }
             };
             #[cfg(not(target_os = "macos"))]
-            let applied = bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await?;
+            let applied = match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
+                Ok(applied) => applied,
+                Err(e) => {
+                    crate::resnapshot_stage::failed(error_category(&e));
+                    return Err(e.into());
+                }
+            };
             #[cfg(target_os = "macos")]
             {
                 bridge.failed_snapshots.store(0, Ordering::SeqCst);
@@ -409,7 +424,10 @@ async fn sync_tick_pull(
                         rebuilt_agreed: 0,
                     });
                 }
-                Err(e) => after_failed_snapshot(bridge, c, e.into())?,
+                Err(e) => {
+                    crate::resnapshot_stage::failed(error_category(&e));
+                    after_failed_snapshot(bridge, c, e.into())?
+                }
             }
         }
         Some(c) => c,
@@ -772,13 +790,15 @@ pub(super) async fn bootstrap_from_snapshot(
     // prune freshness cutoff that never prunes a row a concurrent local
     // completion stamps while this snapshot is in flight (see `prune_absent`).
     let started = std::time::Instant::now();
+    crate::resnapshot_stage::listing_asked();
     let snapshot = bridge.api().sync_snapshot().await?;
+    let fetch_ms = started.elapsed().as_millis() as u64;
     tracing::info!(
         rows = snapshot.nodes.len(),
-        fetch_ms = started.elapsed().as_millis() as u64,
+        fetch_ms,
         "first listing: the server's list arrived"
     );
-    crate::resnapshot_stage::listed(snapshot.nodes.len());
+    crate::resnapshot_stage::listed(snapshot.nodes.len(), fetch_ms);
     // RE-a: the bar counts from here (it said "list on its way" through the whole decrypt pass), and the log says
     // how far it is every LISTING_LOG_EVERY.
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
@@ -971,6 +991,7 @@ fn apply_snapshot_rows(
         }
         #[cfg(test)]
         first_pull_batch_tests::crash_point(listed);
+        crate::resnapshot_stage::applied(listed, order_len);
         if crate::resnapshot_stage::cut_here(listed, order_len) {
             return Err(anyhow::anyhow!("a staged cut of the re-snapshot").into());
         }
