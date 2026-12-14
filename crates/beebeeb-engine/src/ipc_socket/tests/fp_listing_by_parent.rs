@@ -278,7 +278,10 @@ fn listing_by_parent_on_300k_rows_is_fast() {
     assert_eq!(root_n, 201);
     assert_eq!(big_n, BIG);
     // The optimised build only: the plain suite's debug build measures and prints.
-    if cfg!(not(debug_assertions)) || option_env!("BEEBEEB_OPT_LEVEL").is_some_and(|level| level != "0") {
+    // `BEEBEEB_OPT_LEVEL` comes from the crate's build.rs: set whatever `debug-assertions` is.
+    let optimised = option_env!("BEEBEEB_OPT_LEVEL").is_some_and(|level| level != "0");
+    println!("mac-261 budget asserted: {optimised}");
+    if optimised {
         assert!(root_ms <= 50.0, "root {root_ms} ms");
         assert!(big_ms <= 50.0, "folder {big_ms} ms");
     }

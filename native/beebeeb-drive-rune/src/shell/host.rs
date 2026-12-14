@@ -1469,8 +1469,9 @@ fn end_process(code: i32) -> ! {
     // macOS (mac-262): `std::process::exit` ran the thread-local destructors while AppKit's terminate stack still
     // borrowed them, and one read another already gone: SIGABRT on every quit. The POSIX immediate exit runs none of
     // them and no atexit handler. The log file writes unbuffered, so nothing is lost.
-    #[cfg(all(target_os = "macos", not(test)))]
-    {
+    // A unit test never reaches this arm, except the quit test's child process (`BB_QUIT_CHILD`): it runs the real end.
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) || std::env::var_os("BB_QUIT_CHILD").is_some() {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
@@ -1480,7 +1481,6 @@ fn end_process(code: i32) -> ! {
         // SAFETY: `_exit` takes an int and never returns; no Rust state is touched after it.
         unsafe { _exit(code) }
     }
-    #[cfg(not(all(target_os = "macos", not(test))))]
     std::process::exit(code)
 }
 
@@ -1529,3 +1529,7 @@ mod tests;
 #[cfg(test)]
 #[path = "host_tests_rc2_keys.rs"]
 mod rc2_keys_tests;
+
+#[cfg(test)]
+#[path = "host_tests_quit_end.rs"]
+mod quit_end_tests;
