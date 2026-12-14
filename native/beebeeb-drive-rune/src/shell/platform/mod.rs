@@ -23,6 +23,7 @@ mod linux;
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_capture;
+#[cfg(target_os = "macos")]
 pub(crate) mod macos_notify;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_open_url;
