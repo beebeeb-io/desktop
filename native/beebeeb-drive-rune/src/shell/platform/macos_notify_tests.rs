@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use beebeeb_engine::app::{Engine, EngineConfig};
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::{ChannelHost, HostMessage, Notice};
-use beebeeb_engine::identity::TEST;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
 
 use super::*;
@@ -76,13 +75,13 @@ fn live() -> (Arc<LiveEngine<MemoryCredentials>>, mpsc::Sender<HostMessage>) {
         state_dir: crate::engine_host::tests::process_state_dir(),
         api_base: open::ApiBase::engine_default().origin().to_string(),
     };
-    let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the engine opens");
+    let engine = Engine::open(crate::shell::identity::engine_identity(), config, host, MemoryCredentials::default()).expect("the engine opens");
     engine.restore();
     let engine = Arc::new(engine);
     let (reports, messages) = mpsc::channel();
     let opened = Opened {
         engine: engine.clone(),
-        identity: &TEST,
+        identity: crate::shell::identity::engine_identity(),
         gate: engine.gate(),
     };
     (Arc::new(LiveEngine::new(&opened, messages)), reports)

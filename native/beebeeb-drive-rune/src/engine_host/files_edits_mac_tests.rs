@@ -10,7 +10,6 @@ use std::sync::Arc;
 use beebeeb_engine::account_binding::Identity;
 use beebeeb_engine::app::{Engine, EngineConfig};
 use beebeeb_engine::host::ChannelHost;
-use beebeeb_engine::identity::TEST;
 use beebeeb_engine::runner::EngineRunner;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
 use beebeeb_engine::state_db::{FileEntry, FileStatus, ItemKind, OperationKind, PendingOperation, StateDb};
@@ -63,7 +62,7 @@ fn put(db: &StateDb, id: &str, path: &str, kind: ItemKind, parent: Option<&str>)
 /// A signed-in engine, sync "running", the sync folder EMPTY, the state holding `Dir/`, `Other Dir/`, `Dir/inside.txt`,
 /// `top.txt` and `Dir/Sub/`.
 fn set(tag: &str) -> Set {
-    let (account, phrase) = FakeAccount::register(&format!("window-edits-{tag}@example.eu"), PASSWORD, TEST_PHRASE);
+    let (account, phrase) = FakeAccount::register(&format!("window-edits-{tag}@beebeeb.io"), PASSWORD, TEST_PHRASE);
     let account = Arc::new(account);
     let fake = start_fake(account.clone());
     let (host, _messages) = ChannelHost::new(|| {});
@@ -72,7 +71,7 @@ fn set(tag: &str) -> Set {
         state_dir: crate::engine_host::tests::process_state_dir(),
         api_base: fake.base.clone(),
     };
-    let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the engine opens");
+    let engine = Engine::open(crate::shell::identity::engine_identity(), config, host, MemoryCredentials::default()).expect("the engine opens");
     engine.restore();
     let engine = Arc::new(engine);
     engine

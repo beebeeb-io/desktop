@@ -267,7 +267,7 @@ mod real {
             let (title, body) = (NSString::from_str(words.title), NSString::from_str(words.body));
             let _: () = msg_send![&*content, setTitle: &*title];
             let _: () = msg_send![&*content, setBody: &*body];
-            let id = NSString::from_str(&format!("io.beebeeb.notice.{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+            let id = NSString::from_str(&format!("notice-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
             let none: *const AnyObject = std::ptr::null();
             let request: Option<Retained<AnyObject>> = msg_send![
                 class!(UNNotificationRequest),
