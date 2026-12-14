@@ -116,9 +116,12 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
     std::fs::write(&pending, &pending_bytes).unwrap();
     s.state_db_with_one_row(&s.this_account());
 
+    let (folder_1, folder_2) = (s.home.join("Beebeeb Test"), s.home.join("Beebeeb Test 2"));
+    std::fs::create_dir_all(&folder_1).unwrap();
+    std::fs::create_dir_all(&folder_2).unwrap();
     mode.store(DEVICE_401, Ordering::SeqCst);
     assert_eq!(
-        s.engine.start_sync(s.home.join("Beebeeb Test")),
+        s.engine.start_sync(folder_1),
         Ok(SyncStart::Started),
         "the engine starts (its registration is refused)"
     );
@@ -165,10 +168,7 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
     s.sign_in();
     s.unlock();
     assert!(!s.engine.account_session_refused());
-    assert_eq!(
-        s.engine.start_sync(s.home.join("Beebeeb Test 2")),
-        Ok(SyncStart::Started)
-    );
+    assert_eq!(s.engine.start_sync(folder_2), Ok(SyncStart::Started));
     assert!(
         common::wait_until(60, || s
             .fake
