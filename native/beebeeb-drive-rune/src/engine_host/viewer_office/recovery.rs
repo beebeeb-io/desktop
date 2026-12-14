@@ -101,6 +101,9 @@ pub(crate) struct Tap {
     /// A draft of the file may be on disk: this session wrote one, or the file had one when it opened (an older
     /// session's, a crash's). Back at the saved content, any such draft is dropped. Not set for a restored session.
     kept: bool,
+    /// The person chose Discard: no draft is written (by a snapshot or the flush on close) until the editor's
+    /// content changes again, so the discarded draft does not come back as a banner.
+    muted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tap {
@@ -113,12 +116,26 @@ impl Tap {
             clean: Some(0),
             last: None,
             kept: true,
+            muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    /// The flush door for this session (see [`Recovery::sink`]).
+    /// The flush door for this session (see [`Recovery::sink`]); silent after [`Tap::discarded`].
     pub(crate) fn sink(&self, stamped: bool) -> crate::engine_host::office_host::FlushSink {
-        self.recovery.sink(&self.file_id, self.base, stamped)
+        let inner = self.recovery.sink(&self.file_id, self.base, stamped);
+        let muted = self.muted.clone();
+        Arc::new(move |bytes, content| {
+            if !muted.load(std::sync::atomic::Ordering::SeqCst) {
+                inner(bytes, content);
+            }
+        })
+    }
+
+    /// Discard was chosen for this file: drop the draft and write none until the content changes.
+    pub(crate) fn discarded(&mut self) {
+        self.muted.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.recovery.discard(&self.file_id);
+        self.kept = false;
     }
 
     /// The session's document is the restored draft: no content id of it is a saved one.
@@ -140,7 +157,7 @@ impl Tap {
     /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on. Nothing is
     /// kept while the editor's content is the saved one (a late snapshot of an earlier state is not a draft).
     pub(crate) fn keep(&mut self, bytes: &Zeroizing<Vec<u8>>) {
-        if self.is_clean() {
+        if self.is_clean() || self.muted.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         // The content id stamps the draft only while the session's document is the opened version's (a restored
@@ -153,6 +170,9 @@ impl Tap {
 
     /// The editor answered content id `content`: back at the saved one, the draft is dropped.
     pub(crate) fn edited(&mut self, content: u64) {
+        if self.last != Some(content) {
+            self.muted.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         self.last = Some(content);
         if self.is_clean() {
             self.drop_draft();
@@ -220,6 +240,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     pub(in crate::engine_host::viewer) fn office_discard_recovery(&mut self, file_id: &str) {
         if let Some(store) = self.office_recovery_store() {
             store.discard(file_id);
+        }
+        // The open editor of the file must not write the draft back (a snapshot, or the flush when it closes).
+        if let Some(view) = self
+            .office
+            .shown
+            .as_mut()
+            .filter(|shown| shown.file_id == file_id)
+            .and_then(|shown| shown.view.as_mut())
+        {
+            view.recovery_discarded();
         }
     }
 

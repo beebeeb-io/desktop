@@ -2297,6 +2297,21 @@ fn a_snapshot_is_kept_survives_a_restart_and_restores() {
 }
 
 #[test]
+fn discard_keeps_the_open_editor_from_writing_the_draft_back() {
+    let mut e = editor("Invented.docx", false);
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    e.source.poll_edit("f1");
+    assert!(e.source.office_recovery("f1").is_some());
+    e.source.office_discard_recovery("f1");
+    assert!(e.engine.s().blobs.is_empty());
+    // The editor still holds the same unsaved words: its next snapshot must not bring the banner back.
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    e.source.poll_edit("f1");
+    assert!(e.engine.s().blobs.is_empty(), "no draft after Discard");
+    assert!(e.source.office_recovery("f1").is_none());
+}
+
+#[test]
 fn a_restore_saves_from_the_blobs_version_so_a_newer_one_conflicts() {
     // The blob was edited from version 2; the file is at 3 when it is opened again.
     let engine = TestEngine::new(&[("f1", "Invented.docx", 64)]);
