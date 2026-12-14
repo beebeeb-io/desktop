@@ -105,7 +105,7 @@ pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &st
             FpContainer::Folder(_) => true,
         })
         .filter(|row| !backups.is_hidden(&row.entry.path))
-        .map(|row| file_entry_payload_from_listed(db, &row, parent_identifier, &backups))
+        .map(|row| super::payloads::file_entry_payload_from_listed(db, &row, parent_identifier, &backups))
         .collect()
 }
 
