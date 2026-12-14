@@ -125,11 +125,12 @@ impl Ui {
                 if version >= self.file.version {
                     self.file.version = version;
                 }
-                if let Some(edit) = self.office.edit.as_mut() {
-                    if edit.queued.is_some() && !edit.saving {
-                        edit.queued = None;
-                        edit.uploading = false;
-                    }
+                if let Some(edit) = self.office.edit.as_mut()
+                    && edit.queued.is_some()
+                    && !edit.saving
+                {
+                    edit.queued = None;
+                    edit.uploading = false;
                 }
                 self.toast = Some(format!("Saved as version {version}"));
             }
