@@ -602,12 +602,18 @@ impl<C: CredentialStores> Engine<C> {
             // A new password step replaces a half-done one: its challenge, stretch and held recovery go first.
             self.forget_half_done_sign_in();
             let email = account_binding::canonical_email(email);
-            let legs = password::password_legs(
-                |req| auth_transport::send_to(&self.config.api_base, &self.client, None, req),
-                &email,
-                &password,
+            // The legs as a whole end after the network's own bound: a person waiting is told "offline", not left on
+            // "Unlocking vault" while a proxy holds the request (each request also ends after 30 s).
+            let legs = tokio::time::timeout(
+                SIGN_IN_LEGS_WITHIN,
+                password::password_legs(
+                    |req| auth_transport::send_to(&self.config.api_base, &self.client, None, req),
+                    &email,
+                    &password,
+                ),
             )
             .await
+            .unwrap_or_else(|_| Err(auth_transport::OFFLINE.to_string()))
             .map_err(|code| self.problem(&code))?;
             // The server accepted this password: stretch it for the screen lock's check record (`lock_password_api`).
             self.stretch_for_sign_in(&email, &password);
@@ -1248,6 +1254,9 @@ impl<C: CredentialStores> Engine<C> {
 }
 
 /// The server's record of the account behind `token` (`GET /api/v1/auth/me`). The body is never passed on.
+/// The password legs' whole bound: the network's own (`auth_transport::client_for`), over both requests.
+const SIGN_IN_LEGS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn fetch_profile(client: &reqwest::Client, base: &str, token: &str) -> Result<AccountProfile, String> {
     let response = client
         .get(format!("{base}/api/v1/auth/me"))
@@ -1255,6 +1264,9 @@ async fn fetch_profile(client: &reqwest::Client, base: &str, token: &str) -> Res
         .send()
         .await
         .map_err(|_| auth_transport::OFFLINE.to_string())?;
+    if password::is_gateway_down(response.status().as_u16()) {
+        return Err(auth_transport::OFFLINE.to_string());
+    }
     if !response.status().is_success() {
         return Err("session_not_verified".to_string());
     }

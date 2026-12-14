@@ -54,3 +54,7 @@ impl<C: CredentialStores> Engine<C> {
 #[cfg(test)]
 #[path = "signin_api_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "signin_unreachable_tests.rs"]
+mod unreachable_tests;
