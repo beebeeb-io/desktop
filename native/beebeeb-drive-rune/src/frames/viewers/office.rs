@@ -806,6 +806,8 @@ pub(crate) enum Keeping {
     Saving,
     /// The last save is kept on this PC only: it uploads when Beebeeb can be reached.
     Queued,
+    /// The last save is kept on this PC and uploading now (online).
+    Uploading,
     /// The last save found a newer version; the question is open (DW-1554).
     Conflict,
     /// The editor did not start: the file is shown by nothing here (DW-1556).
@@ -838,7 +840,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (
             super::source::Body::Doc(d),
             None,
-            Keeping::Saved | Keeping::Queued | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
+            Keeping::Saved | Keeping::Queued | Keeping::Uploading | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
         ) => Some(d),
         _ => None,
     };
@@ -892,6 +894,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (Keeping::Unsaved, _) => "unsaved changes".to_string(),
         (Keeping::Saving, _) => "saving\u{2026}".to_string(),
         (Keeping::Queued, _) => crate::frames::office::edit::save::QUEUED_STATUS.to_string(),
+        (Keeping::Uploading, _) => crate::frames::office::edit::save::UPLOADING_TOAST.to_string(),
         (Keeping::Conflict, _) => "not saved \u{00B7} conflict".to_string(),
         (Keeping::NoEditor, _) | (Keeping::Saved, None) => "read-only for now".to_string(),
     };
@@ -1197,7 +1200,11 @@ pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: Option<&WordDoc>) -> 
                 .as_ref()
                 .is_some_and(|edit| edit.queued == Some(ui.file.version)) =>
         {
-            Keeping::Queued
+            if ui.office.edit.as_ref().is_some_and(|edit| edit.uploading) {
+                Keeping::Uploading
+            } else {
+                Keeping::Queued
+            }
         }
         (Some(_), _) => Keeping::Saved,
     };

@@ -16,7 +16,6 @@ pub const QUEUED_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!
 
 /// mac-254: the toast, and the status line, of a save that is durable on this PC and uploading now (the line changes in
 /// place to "saved as version N" when it lands). Not the offline words.
-#[allow(dead_code)] // the status line and the toast read it in `viewers/office.rs` and `settle.rs` (not this task's files)
 pub const UPLOADING_TOAST: &str = concat!("Saved on ", beebeeb_engine::device_word!(), ", uploading\u{2026}");
 
 /// The status line says the same.
@@ -42,6 +41,8 @@ pub enum Seen {
     Landed,
     /// Kept on this PC, not sent yet (offline): the file has not moved.
     Queued,
+    /// Kept on this PC and uploading now (online).
+    Uploading,
     Failed,
 }
 
@@ -56,6 +57,7 @@ pub fn landed(edit: &mut EditUi, sent: &Sent) {
     edit.saved_content = sent.content;
     edit.saving = false;
     edit.queued = None;
+    edit.uploading = false;
 }
 
 /// The save of `sent` is kept on this PC only: nothing is unsaved, but it is not a version yet.
@@ -64,10 +66,18 @@ pub fn queued(edit: &mut EditUi, sent: &Sent) {
     edit.queued = Some(sent.version);
 }
 
+/// The save of `sent` is kept on this PC and uploading now: the same as [`queued`], said as uploading.
+pub fn uploading(edit: &mut EditUi, sent: &Sent) {
+    queued(edit, sent);
+    edit.uploading = true;
+}
+
 /// How the document is kept, as the status line says it after Encrypted (Word, sheet and deck alike).
 pub fn kept_words(edit: &EditUi, version: u32) -> String {
     if edit.unsaved() {
         "unsaved changes".to_string()
+    } else if edit.queued == Some(version) && edit.uploading {
+        UPLOADING_TOAST.to_string()
     } else if edit.queued == Some(version) {
         QUEUED_STATUS.to_string()
     } else {
@@ -102,6 +112,7 @@ pub fn keeping(ui: &Ui) -> Keeping {
         (Some(_), Some(Over::Conflict(_))) => Keeping::Conflict,
         (Some(edit), _) if edit.saving => Keeping::Saving,
         (Some(edit), _) if edit.unsaved() => Keeping::Unsaved,
+        (Some(edit), _) if edit.queued.is_some() && edit.uploading => Keeping::Uploading,
         (Some(edit), _) if edit.queued.is_some() => Keeping::Queued,
         _ => Keeping::Saved,
     }
@@ -124,6 +135,26 @@ mod tests {
         assert_eq!(seen(&Sent { answer: Some(Seen::Queued), ..sent() }, "f1", 7), Seen::Queued);
         assert_eq!(seen(&Sent { answer: Some(Seen::Failed), ..sent() }, "f1", 7), Seen::Failed);
         assert_eq!(seen(&sent(), "f1", 8), Seen::Landed);
+    }
+
+    /// mac-259: the four words of the status line: saved, uploading, offline (queued) and conflict.
+    #[test]
+    fn the_four_states_say_their_own_words() {
+        let device = beebeeb_engine::device_word!();
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.revision = 3;
+        edit.content = 3;
+        landed(&mut edit, &sent());
+        assert_eq!(kept_words(&edit, 7), "saved as version 7");
+        uploading(&mut edit, &sent());
+        assert_eq!(kept_words(&edit, 7), format!("Saved on {device}, uploading\u{2026}"));
+        assert!(!kept_words(&edit, 7).contains("uploads when online"));
+        queued(&mut edit, &sent());
+        assert_eq!(kept_words(&edit, 7), format!("Saved on {device}, uploads when online"));
+        // A landing clears both.
+        uploading(&mut edit, &sent());
+        landed(&mut edit, &sent());
+        assert_eq!(kept_words(&edit, 7), "saved as version 7");
     }
 
     #[test]

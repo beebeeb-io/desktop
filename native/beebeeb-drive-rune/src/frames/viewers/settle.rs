@@ -74,6 +74,16 @@ impl Ui {
                 self.office_answer(Seen::Queued);
                 self.toast = Some(crate::frames::office::edit::save::QUEUED_TOAST.to_string());
             }
+            Settled::Uploading { body, version } => {
+                let file = OpenFile {
+                    body,
+                    version,
+                    ..self.file.clone()
+                };
+                self.show(file);
+                self.office_answer(Seen::Uploading);
+                self.toast = Some(crate::frames::office::edit::save::UPLOADING_TOAST.to_string());
+            }
             Settled::Opened { body, version } => {
                 let file = OpenFile {
                     body,

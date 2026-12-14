@@ -409,6 +409,9 @@ pub enum Settled {
     /// The edit is stored on this PC and sent as soon as Beebeeb can be reached; the version it becomes is not known
     /// yet. `version`: the one it was saved from, which the text on screen is based on (its label).
     Queued { body: Body, version: u32 },
+    /// Stored on this PC and uploading now (mac-259): the same as `Queued`, but Beebeeb can be reached; the status
+    /// says "uploading", not the offline words.
+    Uploading { body: Body, version: u32 },
     /// Keep theirs: the edit is dropped and the file as Beebeeb has it is shown.
     Opened { body: Body, version: u32 },
     /// The file is at a version past the one the edit began from (saved on another device, or by an earlier opening
@@ -438,6 +441,7 @@ impl fmt::Debug for Settled {
             Settled::Offline { on, done } => write!(f, "Offline(on {on}, done {done})"),
             Settled::Saved { body, version, .. } => write!(f, "Saved(version {version}, {body:?})"),
             Settled::Queued { body, version } => write!(f, "Queued(version {version}, {body:?})"),
+            Settled::Uploading { body, version } => write!(f, "Uploading(version {version}, {body:?})"),
             Settled::Opened { body, version } => write!(f, "Opened(version {version}, {body:?})"),
             Settled::Conflict(theirs) => write!(f, "Conflict(version {})", theirs.version),
             Settled::Newer(_) => f.write_str("Newer"),
