@@ -315,3 +315,116 @@ fn a_429_with_retry_after_7_on_the_grade_fetch_is_rate_limited_for_7_seconds() {
 fn a_500_on_the_grade_fetch_still_fails() {
     assert_eq!(fetch_failure(&http_status(500, None)), ThumbRefused::Failed);
 }
+
+/// A server on this machine that answers every `GET /files/media` as `cut` says: `true` sends the head of a body
+/// and closes the connection under it (what the app saw of production on 0.9.0-mac.46), `false` an empty list.
+/// Counts the requests.
+fn cutting_media(cut: Arc<std::sync::atomic::AtomicBool>, hits: Arc<AtomicUsize>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = [0u8; 4096];
+            let _ = stream.read(&mut head);
+            hits.fetch_add(1, Ordering::SeqCst);
+            let answer = if cut.load(Ordering::SeqCst) {
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4096\r\nconnection: close\r\n\r\n{\"files\":["
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"files\":[]}"
+            };
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    base
+}
+
+/// fixall C4 (0.9.0-mac.46, 12:54-13:02 UTC: `GET /files/media` 48 times in 8 minutes, 7 a minute at the end, every
+/// one cut by the server): a media read that failed is not asked again by the next asker. Its failure answers every
+/// asker for a minute, then two, four, eight, ten at most; a read that answers ends it.
+#[test]
+fn c4_a_media_read_that_failed_is_not_asked_again_until_its_wait_is_over() {
+    const ATTEMPTS: usize = 3; // one read sends a cut body again twice (`BULK_BODY_ATTEMPTS`)
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = cutting_media(cut.clone(), hits.clone());
+    let engine = engine_at(&base, "an-invented-media-cut");
+    let engine = &engine;
+    let session = engine.acct.session_generation();
+    let reads = || hits.load(Ordering::SeqCst) / ATTEMPTS;
+    let minute = std::time::Duration::from_secs(60);
+
+    // Ten looks of the grid, the pane and the fill: one read, and each is told the same failure.
+    let first = engine.preview_states_for(session).unwrap_err();
+    assert_eq!(reads(), 1);
+    for _ in 0..9 {
+        assert_eq!(engine.preview_states_for(session).unwrap_err(), first);
+    }
+    assert_eq!(reads(), 1, "a failed read is not asked again at once");
+    assert_eq!(hits.load(Ordering::SeqCst), ATTEMPTS);
+
+    // A minute later it is read again; it fails again, and the wait is two minutes now.
+    engine.age_media_failure(session, minute);
+    assert_eq!(engine.preview_states_for(session).unwrap_err(), first);
+    assert_eq!(reads(), 2, "asked again after the wait");
+    engine.age_media_failure(session, minute);
+    engine.preview_states_for(session).unwrap_err();
+    assert_eq!(reads(), 2, "the second failure waits two minutes");
+    engine.age_media_failure(session, minute);
+    engine.preview_states_for(session).unwrap_err();
+    assert_eq!(reads(), 3);
+
+    // Never longer than ten minutes, however often it failed.
+    for _ in 0..8 {
+        engine.age_media_failure(session, minute * 10);
+        engine.preview_states_for(session).unwrap_err();
+    }
+    assert_eq!(reads(), 11, "ten minutes is the longest wait");
+
+    // A run that makes previews must see the server now: it reads whatever the wait says, and its failure is kept too.
+    let fresh = engine.account_call_for(session, |api| async move {
+        engine.shared_media_read(session, &api, true).await.map(|_| ())
+    });
+    assert!(fresh.is_err());
+    assert_eq!(reads(), 12, "a fresh read is not held back");
+
+    // The server answers again: the list, kept as any answer is, and the next failure starts at a minute again.
+    cut.store(false, Ordering::SeqCst);
+    engine.preview_states_for(session).unwrap_err();
+    assert_eq!(hits.load(Ordering::SeqCst), 12 * ATTEMPTS, "still waiting: the server is not asked");
+    engine.age_media_failure(session, minute * 10);
+    assert!(engine.preview_states_for(session).expect("the list").is_empty());
+    engine.preview_states_for(session).expect("kept");
+    assert_eq!(hits.load(Ordering::SeqCst), 12 * ATTEMPTS + 1);
+    engine.forget_media_read(session);
+    cut.store(true, Ordering::SeqCst);
+    engine.preview_states_for(session).unwrap_err();
+    engine.age_media_failure(session, minute);
+    engine.preview_states_for(session).unwrap_err();
+    assert_eq!(hits.load(Ordering::SeqCst), 12 * ATTEMPTS + 1 + 2 * ATTEMPTS, "the wait starts at a minute again");
+}
+
+/// fixall C4: a session Beebeeb refuses (401) is not a failure to wait out: nothing of it is kept.
+#[test]
+fn c4_a_refused_session_is_not_kept_as_a_failed_media_read() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let api = FakeApi::start(Arc::new(move |req: &Request| {
+        if req.path.starts_with("/api/v1/files/media") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        Reply::error(401, "unauthorized")
+    }));
+    let engine = engine_at(&api.base, "an-invented-media-401");
+    let engine = &engine;
+    let session = engine.acct.session_generation();
+    let read = || {
+        engine.account_call_for(session, |api| async move {
+            engine.shared_media_read(session, &api, false).await.map(|_| ())
+        })
+    };
+    assert_eq!(read().unwrap_err(), AccountCallError::SessionEnded);
+    assert_eq!(read().unwrap_err(), AccountCallError::SessionEnded);
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "each ask reaches the server: its 401 is the session's news");
+}
