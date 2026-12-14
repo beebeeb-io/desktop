@@ -20,8 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::drive_v2::DriveError;
-use beebeeb_engine::drive_v2::case_place;
-use beebeeb_engine::drive_v2::model::{self, Sort as EngineSort};
+use beebeeb_engine::drive_v2::model;
 use beebeeb_engine::engine_status::EngineStatusView;
 use beebeeb_engine::file_ops;
 use beebeeb_engine::host::{EngineEvent, HostMessage, PauseState};
@@ -963,29 +962,22 @@ impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
         let read = |db: &StateDb| -> Result<Listing, DriveError> {
             // Milliseconds and a count only: never a name or an id. `open_ms`: the time until the account-bound state was handed out.
             let open_ms = started.elapsed().as_millis();
-            let (mut rows, _total) = model::children_of(db, folder_id, EngineSort::default(), 0, usize::MAX)?;
-            let children_ms = started.elapsed().as_millis() - open_ms;
-            // A row whose place on this PC is another item's is marked: its presses on disk are refused.
-            if let Some(sync_root) = &sync_root {
-                case_place::mark_shared_places(db, sync_root, &mut rows);
-            }
-            let places_done = started.elapsed().as_millis();
-            let folder = model::resolve_folder(db, folder_id)?;
-            let path: Vec<_> = model::crumbs(db, folder.as_ref())?
-                .into_iter()
-                .map(crate::source_engine::crumb)
-                .collect();
+            // mac-267: rows, marks, places and crumbs in one hold of the state's connection. A row whose place on
+            // this PC is another item's is marked: its presses on disk are refused.
+            let read = model::folder_read(db, folder_id, sync_root.as_deref())?;
+            let path: Vec<_> = read.crumbs.into_iter().map(crate::source_engine::crumb).collect();
             let folder = path.last().cloned().ok_or(DriveError::NotFound)?;
             eprintln!(
-                "beebeeb files: folder read parts rows={} open_ms={open_ms} children_ms={children_ms} places_ms={} crumbs_ms={}",
-                rows.len(),
-                places_done - open_ms - children_ms,
-                started.elapsed().as_millis() - places_done
+                "beebeeb files: folder read parts rows={} open_ms={open_ms} children_ms={} places_ms={} crumbs_ms={}",
+                read.rows.len(),
+                read.children_ms,
+                read.places_ms,
+                read.crumbs_ms
             );
             Ok(Listing {
                 folder,
                 path,
-                items: rows.into_iter().map(crate::source_engine::item).collect(),
+                items: read.rows.into_iter().map(crate::source_engine::item).collect(),
             })
         };
         // The account-bound handle (task 2488): a state that is not the signed-in account's answers nothing, and
