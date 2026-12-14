@@ -260,7 +260,8 @@ impl<C: CredentialStores> Engine<C> {
         // Not sealed (`None`): every reader of an op's staged file other than the upload (Keep both / Keep the other in
         // conflicts, the Finder hydrate, the sign-out keep step) takes it for the plaintext document. Seal it again
         // only when those readers open `staged_seal` too.
-        self.save_bytes_sealed_for(session, file_id, bytes, base, opening, None)
+        // mac-254: answered once durable on this PC; the upload lands in the background.
+        self.save_bytes_local_first_for(session, file_id, bytes, base, opening)
     }
 }
 

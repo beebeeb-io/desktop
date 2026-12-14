@@ -617,6 +617,7 @@ fn settle_save(
     match &saved {
         Ok(SaveEnd::Saved { version }) => tracing::info!(version, "viewer save: sent"),
         Ok(SaveEnd::Queued { base }) => tracing::warn!(base, "viewer save: stored on this PC, not sent yet"),
+        Ok(SaveEnd::Uploading { base }) => tracing::info!(base, "viewer save: stored on this PC, uploading"),
         Ok(SaveEnd::Conflict { theirs }) => tracing::info!(theirs, "viewer save: a newer version exists, asked"),
         Err(refused) => tracing::warn!(?refused, "viewer save: not saved"),
     }
@@ -634,7 +635,7 @@ fn settle_save(
             ),
             None => (Settled::Failed, None),
         },
-        Ok(SaveEnd::Queued { base }) => match body_of_text(text, shows) {
+        Ok(SaveEnd::Queued { base } | SaveEnd::Uploading { base }) => match body_of_text(text, shows) {
             Some(body) => (
                 Settled::Queued {
                     body,

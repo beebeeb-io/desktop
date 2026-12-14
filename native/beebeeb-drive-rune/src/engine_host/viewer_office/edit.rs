@@ -214,7 +214,9 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
             },
             Some(version),
         ),
-        Ok(SaveEnd::Queued { base }) => (
+        // mac-254: durable here, uploading in the background: the same answer as stored-for-later; the draft stays until
+        // the landing (`office_discard_when_landed`).
+        Ok(SaveEnd::Queued { base } | SaveEnd::Uploading { base }) => (
             Settled::Queued {
                 body: placeholder(),
                 version: u32::try_from(base).unwrap_or(0),
@@ -447,6 +449,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let unconfirmed = self.office.work.unconfirmed.clone();
         let (session, epoch, name, id) = (stamp.session, stamp.epoch, stamp.name.clone(), file_id.clone());
         let started = self.spawn(&file_id, stamp, move |engine| {
+            // The save answers once it is durable on this PC (`SaveEnd::Uploading`): its line is printed then, the
+            // landing's (`office save: landed`) comes later from the engine. Numbers only.
+            let settle = |saved: Result<SaveEnd, EditRefused>, id: &str, name: &str| {
+                if matches!(saved, Ok(SaveEnd::Uploading { .. })) {
+                    let (encrypt_ms, _) = beebeeb_engine::app::viewer_edit_api::last_save_timing();
+                    eprintln!(
+                        "office save: total local_ms={} serialize_ms={serialize_ms} encrypt_ms={encrypt_ms} version=pending",
+                        pressed.elapsed().as_millis() as u64
+                    );
+                }
+                settle(saved, id, name)
+            };
             let end = match how {
                 // A document made here, opened before its upload landed: saved from the version that upload became (a
                 // new file's first, 1; a file already past it answers Conflict). Not landed in time: said, nothing stored.
@@ -485,18 +499,6 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     }
                 }
             };
-            // Where a save's time goes (numbers only): the helper's serialise, the engine's encrypt + stage, the upload.
-            if let Settled::Saved { version, .. } = &end.0 {
-                let (encrypt_ms, upload_ms) = beebeeb_engine::app::viewer_edit_api::last_save_timing();
-                tracing::info!(
-                    total_ms = pressed.elapsed().as_millis() as u64,
-                    serialize_ms,
-                    encrypt_ms,
-                    upload_ms,
-                    version = *version,
-                    "office save: total"
-                );
-            }
             match end.0 {
                 // The server confirmed it: the file's recovery blob is not needed any more.
                 Settled::Saved { .. } => {
