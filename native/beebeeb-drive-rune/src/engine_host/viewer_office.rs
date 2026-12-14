@@ -513,6 +513,8 @@ struct Held {
     bytes: u64,
     /// The poll turn it was last wanted in.
     wanted: u64,
+    /// The poll turn the window last asked for exactly this picture (a stand-in shown for another scale does not count).
+    sought: u64,
     /// The newest revision the editor had reported when it was held: nothing held is older than the revision the
     /// view claims (an `Edited` drops what it names).
     #[cfg(test)]
@@ -581,7 +583,7 @@ impl Pictures {
         for (key, held) in self.held.iter_mut() {
             if hit(key) {
                 held.stale = true;
-                if held.wanted.saturating_add(1) >= turn {
+                if held.sought.saturating_add(1) >= turn {
                     waiting.insert(*key);
                 }
             }
@@ -1007,6 +1009,7 @@ impl OfficeView {
         // A stale picture stays up while its replacement is asked: never a blank between an edit and its pixels.
         let kept = pictures.held.get_mut(&which).map(|held| {
             held.wanted = turn;
+            held.sought = turn;
             (held.pixels.clone(), held.stale)
         });
         if let Some((pixels, false)) = &kept {
@@ -1857,6 +1860,7 @@ impl OfficeView {
                 pixels,
                 bytes,
                 wanted: out.wanted,
+                sought: out.wanted,
                 #[cfg(test)]
                 revision: pictures.revision,
                 stale: false,
