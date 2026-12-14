@@ -259,6 +259,14 @@ impl Ui {
                 }
                 true
             }
+            Seen::Uploading => {
+                self.office.save = None;
+                self.office.over = None;
+                if let Some(edit) = self.office.edit.as_mut() {
+                    save::uploading(edit, &sent);
+                }
+                true
+            }
             Seen::Failed => {
                 self.office.save = None;
                 if let Some(edit) = self.office.edit.as_mut() {

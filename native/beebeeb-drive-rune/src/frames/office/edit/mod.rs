@@ -49,6 +49,8 @@ pub struct EditUi {
     pub saving: bool,
     /// The last save is kept on this PC only (offline), made on this version: not yet a version of its own.
     pub queued: Option<u32>,
+    /// `queued` is uploading now (online), not waiting for Beebeeb to be reached (mac-259).
+    pub uploading: bool,
     /// An editor surface has the keyboard.
     pub has_keyboard: bool,
     /// The input method's text not yet committed.
@@ -85,6 +87,7 @@ impl EditUi {
             can_redo: false,
             saving: false,
             queued: None,
+            uploading: false,
             has_keyboard: false,
             preedit: None,
             clip: None,
