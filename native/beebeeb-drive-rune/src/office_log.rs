@@ -43,6 +43,35 @@ pub fn typing_closed(samples: &mut [u64]) {
     tracing::info!(presses = samples.len(), p50_ms, p95_ms, "office typing: key to pixels");
 }
 
+/// mac-264: the typing line on stderr, numbers only, for the keys since the last one: `presses` on screen, `lost` that were
+/// not within a second of their edit. Nothing is written when there was neither.
+pub fn typing_stderr(samples: &mut [u64], lost: u64) {
+    if samples.is_empty() && lost == 0 {
+        return;
+    }
+    let (presses, p50_ms, p95_ms) = if samples.is_empty() {
+        (0, 0, 0)
+    } else {
+        let (p50, p95, _) = spread(samples);
+        (samples.len(), p50, p95)
+    };
+    let line = format!("office typing: key to pixels presses={presses} lost={lost} p50_ms={p50_ms} p95_ms={p95_ms}");
+    eprintln!("{line}");
+    #[cfg(test)]
+    LAST_LINE.with(|last| *last.borrow_mut() = Some(line));
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_LINE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test: the last stderr typing line of this thread, taken.
+#[cfg(test)]
+pub fn last_typing_line() -> Option<String> {
+    LAST_LINE.with(|last| last.borrow_mut().take())
+}
+
 /// Dm-176: the bytes of an Office file are in hand, from the press: `ms` to read them (the copy on this Mac, or download
 /// and decrypt), `kb` their size; `here`: they were the copy on this Mac.
 pub fn open_bytes(here: bool, ms: u64, kb: u64) {

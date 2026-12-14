@@ -275,3 +275,97 @@ fn a_redraw_of_everything_keeps_the_pixels_until_the_new_ones_land() {
     assert_eq!(build(&view), 21, "nothing blank");
     assert_eq!(helper.log().asked.len() - before, 21, "all of it is asked again");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The stderr line (mac-264): 30 keys at 100 % and at the page-fit 146 %, and a dropped picture answer.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What the window of 1512x982 points at DPI 192 asks at `zoom`: the page held under the tiles, and the tiles of the
+/// columns and rows it shows (the page at 146 % is 5 columns of tiles wide; the window shows its first 4 rows).
+fn wants(view: &OfficeView, zoom: u16) -> usize {
+    let (cols, rows) = if zoom == 100 { (4, 5) } else { (5, 4) };
+    let page = OfficePicture::Page {
+        page: 0,
+        zoom_pct: zoom,
+        dpi: DPI,
+    };
+    let mut shown = usize::from(view.picture(page).is_some());
+    for row in 0..rows {
+        for col in 0..cols {
+            let key = OfficePicture::Tile {
+                page: 0,
+                zoom_pct: zoom,
+                dpi: DPI,
+                col,
+                row,
+            };
+            shown += usize::from(view.picture(key).is_some());
+        }
+    }
+    shown
+}
+
+/// Type `keys` keys at `zoom` through the host path, answering every ask (but the first of key `drop`, when given);
+/// the stderr line the view wrote at its close.
+fn typed_line(zoom: u16, keys: u64, drop: Option<u64>) -> String {
+    crate::office_log::last_typing_line();
+    let (helper, mut view) = open();
+    wants(&view, zoom);
+    let answer = |helper: &Helper, view: &mut OfficeView, from: usize, skip: bool| {
+        let asked: Vec<_> = helper.log().asked[from..].to_vec();
+        for (n, (id, _, region)) in asked.into_iter().enumerate() {
+            if skip && n == 0 {
+                continue;
+            }
+            helper.deliver(id, region);
+            view.poll();
+        }
+    };
+    answer(&helper, &mut view, 0, false);
+    for key in 1..=keys {
+        let before = helper.log().asked.len();
+        assert!(view.edit(EditOp::InsertText("x".into())));
+        helper
+            .log()
+            .answers
+            .push(HostEdit::Edited(Box::new(edited(key, strip()))));
+        view.poll();
+        wants(&view, zoom);
+        answer(&helper, &mut view, before, drop == Some(key));
+        wants(&view, zoom);
+    }
+    if drop.is_some() {
+        std::thread::sleep(LOST_AFTER + Duration::from_millis(100));
+        view.poll();
+    }
+    view.close(CloseWhy::Closed);
+    crate::office_log::last_typing_line().expect("the line is on stderr")
+}
+
+#[test]
+fn thirty_keys_at_100_percent_print_the_stderr_line() {
+    let line = typed_line(100, 30, None);
+    assert!(
+        line.starts_with("office typing: key to pixels presses=30 lost=0 p50_ms="),
+        "{line}"
+    );
+}
+
+#[test]
+fn thirty_keys_at_page_fit_146_print_the_stderr_line() {
+    let line = typed_line(146, 30, None);
+    assert!(
+        line.starts_with("office typing: key to pixels presses=30 lost=0 p50_ms="),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_dropped_picture_answer_is_lost_not_silent() {
+    // The last key's first tile never arrives (a later key would ask it again).
+    let line = typed_line(146, 30, Some(30));
+    assert!(
+        line.starts_with("office typing: key to pixels presses=29 lost=1 p50_ms="),
+        "{line}"
+    );
+}
