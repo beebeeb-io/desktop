@@ -2,7 +2,7 @@
 //!
 //! A local state of 300,000 rows (40,000 photos) in WAL mode; a second connection writes 200 rows a second the whole
 //! time (the sync engine); a loopback server answers every thumbnail GET in 50 ms; the real `EngineThumbStore` is drawn
-//! with a first screen of 60 tiles, then with 10 more screens. One library read (two full scans of the rows, on the one
+//! with a first screen of 60 tiles, then with 9 more screens (600 pictures: what the store holds at once). One library read (two full scans of the rows, on the one
 //! kept read connection the tiles read through) runs while the first screen loads, as after a sync check.
 //!
 //! Held:
@@ -73,7 +73,9 @@ const PASSWORD: &str = "an invented password for the bench";
 const ROWS: usize = 300_000;
 const PHOTOS: usize = 40_000;
 const SCREEN: usize = 60;
-const MORE_SCREENS: usize = 10;
+/// After the first screen. 10 screens in all: 600 pictures, what the store holds at once (`thumbs::MAX_PICTURES`); an
+/// 11th would wait for a picture to leave, which a test build's 20 s `WISH_LIVES` makes a wait of its own.
+const MORE_SCREENS: usize = 9;
 const SERVER_MS: u64 = 50;
 const WRITES_A_SECOND: u64 = 200;
 const WORKERS: usize = 6;
@@ -247,9 +249,13 @@ fn the_first_screen_of_photos_draws_while_the_sync_engine_writes() {
     let first_requests = served.load(Ordering::SeqCst);
     let mut scrolled = Duration::ZERO;
     let mut scrolled_whole = true;
+    let mut slowest_screen = Duration::ZERO;
     for screen in 1..=MORE_SCREENS {
         match draw_until_complete(&store, &ids[screen * SCREEN..(screen + 1) * SCREEN], Duration::from_secs(120)) {
-            Some(took) => scrolled += took,
+            Some(took) => {
+                slowest_screen = slowest_screen.max(took);
+                scrolled += took;
+            }
             None => scrolled_whole = false,
         }
     }
@@ -266,9 +272,10 @@ fn the_first_screen_of_photos_draws_while_the_sync_engine_writes() {
         library_took.as_secs_f64() * 1000.0,
     );
     println!(
-        "PHOTOS run ms={:.0} scrolled_screens={MORE_SCREENS} scrolled_ms={:.0} thumbs_served={} inflight_max={} read_write_opens={opens} writer_rows={rows_written} ({:.0}/s)",
+        "PHOTOS run ms={:.0} scrolled_screens={MORE_SCREENS} scrolled_ms={:.0} slowest_screen_ms={:.0} thumbs_served={} inflight_max={} read_write_opens={opens} writer_rows={rows_written} ({:.0}/s)",
         run.as_secs_f64() * 1000.0,
         scrolled.as_secs_f64() * 1000.0,
+        slowest_screen.as_secs_f64() * 1000.0,
         served.load(Ordering::SeqCst),
         most_at_once.load(Ordering::SeqCst),
         rows_written as f64 / run.as_secs_f64(),
