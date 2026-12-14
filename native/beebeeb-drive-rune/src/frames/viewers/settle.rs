@@ -238,8 +238,10 @@ mod tests {
     fn an_online_save_says_uploading_keeps_the_document_and_the_landing_flips_it_in_place() {
         use crate::frames::viewers::source::Body;
         let (mut ui, settled) = live();
+        let mut doc = crate::frames::office::docs::DocBody::new(crate::frames::office::docs_fixture::view(), "English (UK)");
+        doc.view.zoom = 146;
+        ui.file.body = Body::Doc(doc);
         let before = ui.file.body.clone();
-        assert!(matches!(before, Body::Doc(_)), "the fixture is a Word document");
         ui.office_save();
         settled.borrow_mut().push_back(Settled::Uploading {
             body: Body::OfficeState(crate::frames::office::states::StateBody::new(
@@ -250,7 +252,7 @@ mod tests {
         });
         assert!(ui.pump());
         assert!(ui.office_settle_save());
-        assert!(matches!(ui.file.body, Body::Doc(_)), "no Opening state: the live body stays");
+        assert!(ui.file.body == before, "no Opening state: the live body stays, zoom 146");
         let edit = ui.office.edit.as_ref().expect("edit");
         assert!(edit.uploading && edit.queued.is_some());
         let words = crate::frames::office::edit::save::kept_words(edit, ui.file.version);
@@ -258,7 +260,7 @@ mod tests {
         assert!(ui.toast.as_deref().is_some_and(|t| t.ends_with("uploading\u{2026}")));
         settled.borrow_mut().push_back(Settled::Landed { version: 9 });
         assert!(ui.pump());
-        assert!(matches!(ui.file.body, Body::Doc(_)));
+        assert!(ui.file.body == before);
         let edit = ui.office.edit.as_ref().expect("edit");
         assert!(edit.queued.is_none() && !edit.uploading);
         assert_eq!(ui.file.version, 9);
