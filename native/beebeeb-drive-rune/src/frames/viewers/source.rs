@@ -431,6 +431,9 @@ pub enum Settled {
     /// A change begun before the file was opened again (Show it, Try again): what it came to, said. Nothing on
     /// screen changes.
     Said(String),
+    /// mac-263 (M77): the upload of an earlier `Queued`/`Uploading` save landed as version `version`: the status
+    /// line and toast say "saved as version N" in place; nothing reloads.
+    Landed { version: u32 },
 }
 
 /// Which it is, with its version and the kind of its body: never the file's name, a device's name or the words
@@ -449,6 +452,7 @@ impl fmt::Debug for Settled {
             Settled::Refused(_) => f.write_str("Refused"),
             Settled::SavedRevision(revision) => write!(f, "SavedRevision({}, {})", revision.revision, revision.content),
             Settled::Said(_) => f.write_str("Said"),
+            Settled::Landed { version } => write!(f, "Landed(version {version})"),
         }
     }
 }

@@ -70,7 +70,10 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
-                self.show(file);
+                // mac-263: a live document stays as it is (page, zoom, caret); only the version changes.
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
                 self.office_answer(Seen::Queued);
                 self.toast = Some(crate::frames::office::edit::save::QUEUED_TOAST.to_string());
             }
@@ -80,7 +83,9 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
-                self.show(file);
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
                 self.office_answer(Seen::Uploading);
                 self.toast = Some(crate::frames::office::edit::save::UPLOADING_TOAST.to_string());
             }
@@ -99,6 +104,9 @@ impl Ui {
                 self.office.save = None;
                 if let Some(edit) = self.office.edit.as_mut() {
                     edit.saving = false;
+                    // The upload that was on its way came back as this conflict: no longer "uploading".
+                    edit.queued = None;
+                    edit.uploading = false;
                 }
                 self.office.over = Some(Over::Conflict(other));
             }
@@ -112,6 +120,19 @@ impl Ui {
             }
             // The version on screen stays until Show it; a second one replaces the first banner's time.
             Settled::Newer(newer) => self.file.newer = Some(newer),
+            // mac-263: the upload landed. The version moves, queued and uploading are cleared, nothing reloads.
+            Settled::Landed { version } => {
+                if version >= self.file.version {
+                    self.file.version = version;
+                }
+                if let Some(edit) = self.office.edit.as_mut() {
+                    if edit.queued.is_some() && !edit.saving {
+                        edit.queued = None;
+                        edit.uploading = false;
+                    }
+                }
+                self.toast = Some(format!("Saved as version {version}"));
+            }
             // A change of an earlier opening: said, nothing on screen changes.
             Settled::Said(words) => self.toast = Some(words),
             Settled::Failed => {

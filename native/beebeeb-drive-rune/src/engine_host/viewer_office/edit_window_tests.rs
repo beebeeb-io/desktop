@@ -547,6 +547,71 @@ fn an_office_file_opens_in_the_editor_and_a_save_is_a_new_version_on_the_server(
     assert!(w.account.stored_frames(DOC).is_some_and(|frames| !frames.is_empty()));
 }
 
+/// mac-263: through the engine's own source. A save answered while the upload is on its way says so, keeps the live
+/// document (zoom, no Opening state), and once the upload landed the same line says "saved as version N" in place.
+#[test]
+fn a_save_says_uploading_keeps_the_document_and_flips_in_place_when_it_landed() {
+    use crate::frames::viewers::source::Body;
+    let mut w = window("landed");
+    w.sign_in();
+    w.open_in_the_editor();
+    let zoom = |w: &Window| match &w.rt.state.viewer.ui.as_ref().expect("ui").file.body {
+        Body::Doc(d) => Some(d.view.zoom),
+        _ => None,
+    };
+    // Zoom in once so a reload (which would put it back to 100) is seen.
+    w.rt.update(|s, _| {
+        if let Body::Doc(d) = &mut viewers::ui(s).expect("ui").file.body {
+            d.zoom_in();
+        }
+    });
+    w.settle();
+    let zoomed = zoom(&w);
+    assert!(zoomed.is_some_and(|z| z != 100), "zoomed in: {zoomed:?}");
+    w.helper.answer(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked for the document's bytes", |w| w.helper.asked_count("save") == 1);
+    w.helper.saved(&edited_version(), 1);
+    w.until("the save answered", |w| w.edit() == Some((false, false, None)));
+    let said = w.toast().unwrap_or_default();
+    assert!(said.contains("uploading"), "online: {said:?}");
+    assert!(!said.contains("uploads when online"), "never the offline words while online: {said:?}");
+    assert!(w.drawn().contains("uploading"), "the status line says it: {}", w.drawn());
+    assert_eq!(zoom(&w), zoomed, "the zoom stays");
+    assert!(w.has("edit-chrome"));
+    // The upload lands: within a few polls the line flips, with no reload.
+    assert_eq!(w.upload(), 1);
+    w.until("the status says the version", |w| w.drawn().contains("saved as version 2"));
+    assert!(!w.drawn().contains("uploading"), "uploading is cleared: {}", w.drawn());
+    assert_eq!(w.toast().as_deref(), Some("Saved as version 2"));
+    assert_eq!(zoom(&w), zoomed, "no reload: the zoom stays");
+    assert_eq!(w.viewed.load(Ordering::SeqCst), 0);
+    assert_eq!(w.edits.lock().unwrap().len(), 1, "the editing session was not opened again");
+}
+
+/// mac-263: the landing is another device's version (a conflict): the status leaves "uploading" for the conflict words.
+#[test]
+fn an_upload_that_landed_as_a_conflict_leaves_uploading_for_the_conflict_words() {
+    let mut w = window("landed-conflict");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.helper.answer(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked for the document's bytes", |w| w.helper.asked_count("save") == 1);
+    w.helper.saved(&edited_version(), 1);
+    w.until("the save answered", |w| w.edit() == Some((false, false, None)));
+    // Another device's version became the head.
+    let db = StateDb::open(&w.state_path).unwrap();
+    let mut contract = db.get_file_contract_state(DOC).unwrap().unwrap();
+    contract.current_version = 5;
+    db.set_file_contract_state(&contract).unwrap();
+    drop(db);
+    w.until("the conflict words", |w| w.drawn().contains("conflict"));
+    assert!(!w.drawn().contains("uploading"), "{}", w.drawn());
+}
+
 /// New document from Files' New menu: DW-1558 opens, Create makes the document from the template's bytes and the
 /// engine stores it as a new file, which the uploader's pass sends to the fake server.
 #[test]
