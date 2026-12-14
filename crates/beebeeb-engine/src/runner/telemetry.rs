@@ -682,20 +682,13 @@ mod fed_tests {
     fn the_watchs_own_answers_count_and_are_never_a_feed() {
         let health = AuthHealth::new();
         health.note_watch_answer(None);
-        health.note_watch_answer(Some(&answered(401)));
         health.note_watch_answer(Some(&answered(503)));
         health.note_watch_answer(Some(&offline()));
         assert!(!health.fed_within(PERIOD), "the watch's answers are not a feed");
+        assert!(!health.is_expired(), "an answer, a 5xx and offline are no refusal");
+        // mac-271: ONE refusal holds the session as ended (it was the third in a row).
         health.note_watch_answer(Some(&answered(401)));
-        assert!(
-            !health.is_expired(),
-            "two refusals, offline and a 5xx between them changed nothing"
-        );
-        health.note_watch_answer(Some(&answered(401)));
-        assert!(
-            health.is_expired(),
-            "the third refusal in a row holds the session as ended"
-        );
+        assert!(health.is_expired(), "one refusal holds the session as ended");
         assert!(!health.fed_within(PERIOD));
     }
 }

@@ -466,6 +466,7 @@ given
 given-up
 go
 goes
+going
 gone
 graceful
 grant
