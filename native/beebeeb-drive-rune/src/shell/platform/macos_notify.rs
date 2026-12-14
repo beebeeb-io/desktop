@@ -75,7 +75,7 @@ pub(crate) trait Center: Send + Sync {
     fn post(&self, words: &Words) -> bool;
 }
 
-/// What the last answer of macOS was, for [`Real::status`].
+/// What the last answer of macOS was, for [`SystemCenter::status`].
 static STATUS: AtomicU8 = AtomicU8::new(0);
 /// Set when [`STATUS`] changed, so the pane draws again ([`take_changed`]).
 static CHANGED: AtomicBool = AtomicBool::new(false);
@@ -108,7 +108,7 @@ fn the_center() -> Arc<dyn Center> {
     }
     #[cfg(not(test))]
     {
-        Arc::new(Real)
+        Arc::new(SystemCenter)
     }
 }
 
@@ -188,7 +188,7 @@ pub(crate) fn show_with(center: Arc<dyn Center>, switches: &Switches, notice: &N
 /// `UNUserNotificationCenter`, through the Objective-C runtime (no new crate: the `UserNotifications` framework is
 /// linked and called with `msg_send!`). Only a signed app bundle has one; anywhere else every call is a no-op.
 #[cfg(not(test))]
-struct Real;
+struct SystemCenter;
 
 #[cfg_attr(test, allow(dead_code))] // a test never calls the real centre: no bundle
 mod real {
@@ -284,7 +284,7 @@ mod real {
 }
 
 #[cfg(not(test))]
-impl Center for Real {
+impl Center for SystemCenter {
     fn status(&self) -> Auth {
         Auth::from_code(STATUS.load(Ordering::SeqCst))
     }
