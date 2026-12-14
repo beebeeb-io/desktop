@@ -70,7 +70,10 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
-                self.show(file);
+                // mac-263: a live document stays as it is (page, zoom, caret); only the version changes.
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
                 self.office_answer(Seen::Queued);
                 self.toast = Some(crate::frames::office::edit::save::QUEUED_TOAST.to_string());
             }
@@ -80,7 +83,9 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
-                self.show(file);
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
                 self.office_answer(Seen::Uploading);
                 self.toast = Some(crate::frames::office::edit::save::UPLOADING_TOAST.to_string());
             }
@@ -99,6 +104,9 @@ impl Ui {
                 self.office.save = None;
                 if let Some(edit) = self.office.edit.as_mut() {
                     edit.saving = false;
+                    // The upload that was on its way came back as this conflict: no longer "uploading".
+                    edit.queued = None;
+                    edit.uploading = false;
                 }
                 self.office.over = Some(Over::Conflict(other));
             }
@@ -112,6 +120,20 @@ impl Ui {
             }
             // The version on screen stays until Show it; a second one replaces the first banner's time.
             Settled::Newer(newer) => self.file.newer = Some(newer),
+            // mac-263: the upload landed. The version moves, queued and uploading are cleared, nothing reloads.
+            Settled::Landed { version } => {
+                if version >= self.file.version {
+                    self.file.version = version;
+                }
+                if let Some(edit) = self.office.edit.as_mut()
+                    && edit.queued.is_some()
+                    && !edit.saving
+                {
+                    edit.queued = None;
+                    edit.uploading = false;
+                }
+                self.toast = Some(format!("Saved as version {version}"));
+            }
             // A change of an earlier opening: said, nothing on screen changes.
             Settled::Said(words) => self.toast = Some(words),
             Settled::Failed => {
@@ -211,6 +233,40 @@ mod tests {
         assert_eq!(edit.saved_revision, 1);
         assert_eq!(edit.saved_content, 1);
         assert!(edit.unsaved(), "revision 3 is still unsaved");
+    }
+
+    #[test]
+    fn an_online_save_says_uploading_keeps_the_document_and_the_landing_flips_it_in_place() {
+        use crate::frames::viewers::source::Body;
+        let (mut ui, settled) = live();
+        let mut doc = crate::frames::office::docs::DocBody::new(crate::frames::office::docs::docs_fixture::view(), "English (UK)");
+        doc.view.zoom = 146;
+        ui.file.body = Body::Doc(doc);
+        let before = ui.file.body.clone();
+        ui.office_save();
+        settled.borrow_mut().push_back(Settled::Uploading {
+            body: Body::OfficeState(crate::frames::office::states::StateBody::new(
+                crate::frames::office::states::OfficeState::Opening,
+                false,
+            )),
+            version: 7,
+        });
+        assert!(ui.pump());
+        assert!(ui.office_settle_save());
+        assert!(ui.file.body == before, "no Opening state: the live body stays, zoom 146");
+        let edit = ui.office.edit.as_ref().expect("edit");
+        assert!(edit.uploading && edit.queued.is_some());
+        let words = crate::frames::office::edit::save::kept_words(edit, ui.file.version);
+        assert!(words.ends_with("uploading\u{2026}"), "{words}");
+        assert!(ui.toast.as_deref().is_some_and(|t| t.ends_with("uploading\u{2026}")));
+        settled.borrow_mut().push_back(Settled::Landed { version: 9 });
+        assert!(ui.pump());
+        assert!(ui.file.body == before);
+        let edit = ui.office.edit.as_ref().expect("edit");
+        assert!(edit.queued.is_none() && !edit.uploading);
+        assert_eq!(ui.file.version, 9);
+        assert_eq!(crate::frames::office::edit::save::kept_words(edit, 9), "saved as version 9");
+        assert_eq!(ui.toast.as_deref(), Some("Saved as version 9"));
     }
 
     #[test]

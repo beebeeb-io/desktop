@@ -66,6 +66,8 @@ struct Pending {
 /// a save confirmed later left Restore/Discard to be offered again).
 struct Unconfirmed {
     file_id: String,
+    /// The version the save was made from: a version past it that is not this opening's own is another's (conflict).
+    base: i64,
     session: SessionGeneration,
     epoch: u64,
     pressed_at: i64,
@@ -216,8 +218,16 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
         ),
         // mac-254: durable here, uploading in the background: the same answer as stored-for-later; the draft stays until
         // the landing (`office_discard_when_landed`).
-        Ok(SaveEnd::Queued { base } | SaveEnd::Uploading { base }) => (
+        Ok(SaveEnd::Queued { base }) => (
             Settled::Queued {
+                body: placeholder(),
+                version: u32::try_from(base).unwrap_or(0),
+            },
+            Some(base),
+        ),
+        // mac-263: online, uploading now: said as uploading, never as the offline words.
+        Ok(SaveEnd::Uploading { base }) => (
+            Settled::Uploading {
                 body: placeholder(),
                 version: u32::try_from(base).unwrap_or(0),
             },
@@ -372,18 +382,33 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return;
         }
         unconfirmed.last_look = Instant::now();
-        let (session, epoch, pressed_at) = (unconfirmed.session, unconfirmed.epoch, unconfirmed.pressed_at);
+        let (session, epoch, pressed_at, base) =
+            (unconfirmed.session, unconfirmed.epoch, unconfirmed.pressed_at, unconfirmed.base);
         if !(self.engine.has_session() && self.engine.session_turn() == session) {
             *slot = None;
             return;
         }
-        if self
-            .engine
-            .edit_facts(session, file_id, epoch)
-            .is_some_and(|facts| facts.own)
-        {
+        let Some(facts) = self.engine.edit_facts(session, file_id, epoch) else {
+            return;
+        };
+        if self.office.work.after_revision.is_some() {
+            return;
+        }
+        // mac-263: the landing settles the window too, for the next `settled` (a landing is one answer at a time).
+        if facts.own {
             discard_blob_before(&*self.engine, session, file_id, pressed_at);
             *slot = None;
+            self.office.work.after_revision = Some(Settled::Landed {
+                version: u32::try_from(facts.version).unwrap_or(0),
+            });
+        } else if facts.version > base {
+            // The head moved past the base and is not this opening's own: the upload landed as a conflict.
+            *slot = None;
+            self.office.work.after_revision = Some(Settled::Conflict(Conflict {
+                from: String::new(),
+                at: hhmm(),
+                version: u32::try_from(facts.version).unwrap_or(0),
+            }));
         }
     }
 
@@ -506,10 +531,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 // Stored here only: the blob stays until the version is known to be in Beebeeb
                 // (`office_discard_when_landed`).
-                Settled::Queued { .. } => {
+                Settled::Queued { .. } | Settled::Uploading { .. } => {
                     if let Ok(mut slot) = unconfirmed.lock() {
                         *slot = Some(Unconfirmed {
                             file_id: id.clone(),
+                            base,
                             session,
                             epoch,
                             pressed_at,
@@ -721,13 +747,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let settled = self.take_settled(file_id)?;
         // A save that landed (or is stored here to be sent) says first which revision it holds: what was typed after
         // the bytes were taken stays unsaved in the window.
-        let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. });
+        let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. });
         let revision = self.office.work.revision.take();
         // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
         if let Some(saved) = &revision {
             let answer = match settled {
                 Settled::Saved { .. } => SaveAnswer::Landed,
-                Settled::Queued { .. } => SaveAnswer::Queued,
+                Settled::Queued { .. } | Settled::Uploading { .. } => SaveAnswer::Queued,
                 _ => SaveAnswer::NotLanded,
             };
             if let Some(view) = self.office_view_mut(file_id) {
@@ -772,6 +798,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 body: Body::OfficeState(_),
                 version,
             } => Settled::Queued {
+                body: view.body_now(),
+                version,
+            },
+            Settled::Uploading {
+                body: Body::OfficeState(_),
+                version,
+            } => Settled::Uploading {
                 body: view.body_now(),
                 version,
             },
