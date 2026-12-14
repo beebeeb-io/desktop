@@ -399,6 +399,20 @@ fn settle_computed(source: &mut Source) {
     until_computed(source, |source| !source.pump().busy);
 }
 
+/// Wait until the engine's own background calls (a late one after sign-in or an unlock) have landed: the route count
+/// holds still for 400 ms. The tests that count routes take their baseline after this.
+fn quiet(server: &Server) {
+    let (began, mut last, mut since) = (Instant::now(), server.fake.routes().len(), Instant::now());
+    while since.elapsed() < Duration::from_millis(400) {
+        assert!(began.elapsed() < Duration::from_secs(10), "the engine's calls never went quiet");
+        std::thread::sleep(Duration::from_millis(20));
+        let now = server.fake.routes().len();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+}
+
 fn opened(source: &mut Source, pane: Pane) {
     source.opened(pane);
     settle(source);
@@ -792,6 +806,7 @@ fn a_session_the_engine_held_as_ended_is_asked_again_once_a_later_call_works() {
         engine.account_session_refused(),
         "precondition: the engine's 401 streak"
     );
+    quiet(&server);
     let asked = server.fake.routes().len();
     source.opened(Pane::Account);
     let pumped = source.pump();
@@ -829,6 +844,7 @@ fn a_session_the_engine_held_as_ended_is_asked_again_once_a_later_call_works() {
     source.reload(Pane::Account);
     source.closed();
     assert!(!source.pump().watch);
+    quiet(&server);
     let asked = server.fake.routes().len();
     engine.note_call_for_test(false);
     source.pump();

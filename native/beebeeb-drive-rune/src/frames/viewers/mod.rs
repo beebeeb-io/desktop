@@ -491,6 +491,8 @@ impl Ui {
     /// mac-247: a save of the Office document being edited changes the version and the name the window holds and
     /// nothing else: the body the answer carries is a copy taken when the save was pressed, and putting it in place
     /// of the live one would reset the page, the zoom, the caret and the scroll. `true`: it was kept that way.
+    // The Err hands the file back to the caller unchanged; boxing it would change the call sites.
+    #[allow(clippy::result_large_err)]
     fn keep_live_office(&mut self, mut file: OpenFile) -> Result<(), OpenFile> {
         let live = self.office.edit.is_some()
             && file.id == self.file.id
