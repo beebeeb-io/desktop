@@ -429,6 +429,10 @@ impl<C: CredentialStores> Engine<C> {
         &self,
         confirmed_at: Option<SessionGeneration>,
     ) -> Option<VaultLocked> {
+        if confirmed_at.is_none() {
+            // A 401 that a feed saw is only a suspicion until `GET /auth/me` says the session itself is refused.
+            self.confirm_suspected_refusal();
+        }
         let may_close = || {
             let ended = match confirmed_at {
                 Some(turn) => self.acct.session_unchanged_since(turn),

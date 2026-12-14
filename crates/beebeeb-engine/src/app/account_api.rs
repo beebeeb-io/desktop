@@ -115,11 +115,13 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Test builds only: record how one of the engine's own calls ended, as its sync loop does. `refused`: Beebeeb
-    /// answered it 401 (three in a row and the session is held as ended); else it worked, which clears that.
+    /// answered it 401 (the server's answer to `GET /auth/me`, so the session is held as ended); else it worked, which clears that.
     #[cfg(any(test, feature = "test-support"))]
     pub fn note_call_for_test(&self, refused: bool) {
-        let refusal = anyhow::anyhow!("401 Unauthorized");
-        self.acct.auth_health.note_result(refused.then_some(&refusal));
+        match refused {
+            true => self.acct.auth_health.note_confirmed_refusal(),
+            false => self.acct.auth_health.note_result(None),
+        }
     }
 
     /// Test builds only: the account's record that an engine stop was never confirmed (its task may still run with
@@ -211,10 +213,7 @@ impl<C: CredentialStores> Engine<C> {
     fn note_account_call(&self, failed_as: Option<AccountCallError>) {
         match failed_as {
             None => self.acct.auth_health.note_result(None),
-            Some(AccountCallError::SessionEnded) => {
-                let refusal = anyhow::anyhow!("401 Unauthorized");
-                self.acct.auth_health.note_result(Some(&refusal));
-            }
+            // Confirmed before it is noted (`note_for_session`).
             Some(_) => {}
         }
     }
@@ -223,6 +222,10 @@ impl<C: CredentialStores> Engine<C> {
     /// change half done): a late answer of an earlier session never counts for, or clears, the next one's run.
     /// `false`: the session moved on, and nothing was noted.
     pub(super) fn note_for_session(&self, session: SessionGeneration, failed_as: Option<AccountCallError>) -> bool {
+        if failed_as == Some(AccountCallError::SessionEnded) {
+            // A 401 is the session's only when `GET /auth/me` says so (see `refusal_confirm`).
+            return self.confirm_account_refusal(session);
+        }
         self.acct
             .while_session_is(&self.writes, session, |_| self.note_account_call(failed_as))
             .is_some()

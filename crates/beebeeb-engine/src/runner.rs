@@ -31,7 +31,9 @@
 //! popover snapshot consume this stream.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -183,6 +185,10 @@ async fn run(
         send_phase,
         resume,
     } = controls;
+
+    // The token this runner sends: a 401 it feeds is held against the session only while this is still the session's
+    // token (`AuthHealth::bind_feed_token`; a password change replaces it while this runner runs on).
+    auth_health.bind_feed_token(&session_token);
 
     // Only consumed inside the `#[cfg(unix)]` IPC block below — Windows has
     // no Unix-socket daemon endpoint (see that block's own doc comment), so
@@ -1392,6 +1398,7 @@ pub use telemetry::device_name;
 #[cfg(target_os = "macos")]
 pub use telemetry::hostname_or_unknown;
 pub(crate) use telemetry::is_session_refusal;
+pub(crate) use telemetry::token_fingerprint;
 use telemetry::*;
 
 mod lifecycle;

@@ -2,17 +2,14 @@
 
 use super::*;
 
-/// After this many CONSECUTIVE auth (401) answers across a session's
-/// device registration, heartbeat, sync-tick and account calls,
-/// [`AuthHealth::expired`] flips true and `sync_status` starts reporting
-/// `auth_expired: true` — the trigger for the persistent "You're signed out on
-/// this device" banner and for the sign-in screen. ONE is enough (task
-/// drive-complete-mac-271): Beebeeb answers 401 for exactly one thing, a session
-/// it deleted (a password change, a sign-out, an expiry), and after one refused
-/// tick the engine waits 30 minutes for the next, so a run of three never came.
-/// A 500 or a dropped connection is not a 401 and never counts. ANY successful
-/// call clears `expired` — a single working request means the session is fine again.
-pub(super) const AUTH_EXPIRED_THRESHOLD: u32 = 1;
+// Whether a session is ended (`AuthHealth::expired`, the trigger for the persistent "You're signed out on this device"
+// banner and for the sign-in screen) is decided by ONE question, never by a 401 alone: Beebeeb answers 401 for more
+// than a deleted session (a locked account at the step-up's first request, a session too old for a confirmation, a
+// passphrase it asks for, a confirmation that does not match). A 401 from a feed (an account call, a step-up start, the
+// device registration, the heartbeat, the sync tick) only makes the session SUSPECT; `Engine::confirm_suspected_refusal`
+// asks `GET /api/v1/auth/me` with the session's CURRENT token: 401 ends the session at once (task
+// drive-complete-mac-271), 200 drops the suspicion, no answer (offline, a 5xx) leaves it to be asked again. ANY
+// successful call clears both `expired` and the suspicion.
 
 /// Shared, per-account auth-health tracker (task 1546 Codex round 2, finding
 /// 5). Fed by BOTH the heartbeat producer's `post_heartbeat` calls and the
@@ -32,7 +29,15 @@ pub(super) const AUTH_EXPIRED_THRESHOLD: u32 = 1;
 /// own answers count through [`AuthHealth::note_watch_answer`], which leaves that time alone.
 #[derive(Default)]
 pub struct AuthHealth {
-    pub(super) consecutive_failures: AtomicU32,
+    /// A 401 was seen and `GET /auth/me` has not said yet whether the session itself is refused.
+    suspect: AtomicBool,
+    /// The fingerprint of the token the suspected feed sent (0: the session's current one, as the engine's own
+    /// account calls are checked against the session generation already).
+    suspect_token: AtomicU64,
+    /// The fingerprint of the token the sync runner (and its heartbeat) sends; 0 = no runner bound.
+    feed_token: AtomicU64,
+    /// When `GET /auth/me` was last asked for a suspicion (see [`monotonic_millis`]), plus one; 0 = never.
+    last_asked: AtomicU64,
     pub(super) expired: AtomicBool,
     /// When a feed last decided something (a clear or a refusal): milliseconds on [`monotonic_millis`]'s clock, plus
     /// one; 0 = never.
@@ -46,6 +51,49 @@ impl AuthHealth {
 
     pub fn is_expired(&self) -> bool {
         self.expired.load(Ordering::Relaxed)
+    }
+
+    /// The session's token as the runner sends it, for the feeds that follow ([`Self::note_api_answer`],
+    /// [`Self::note_tick`]): a 401 of a token that is no longer the session's (a password change replaced it while the
+    /// old runner still ran) is never held against the session. Only a fingerprint is kept.
+    pub(crate) fn bind_feed_token(&self, token: &str) {
+        self.feed_token.store(token_fingerprint(token), Ordering::Relaxed);
+    }
+
+    /// No runner token is bound: a feed's 401 is about the session's current token.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn unbind_feed_token(&self) {
+        self.feed_token.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a 401 is waiting for its confirmation, and the fingerprint of the token it was sent with (0: the
+    /// session's current one).
+    pub(crate) fn suspect(&self) -> Option<u64> {
+        self.suspect
+            .load(Ordering::Relaxed)
+            .then(|| self.suspect_token.load(Ordering::Relaxed))
+    }
+
+    /// The suspicion is over (the session answered, or the token it was about is gone).
+    pub(crate) fn clear_suspect(&self) {
+        self.suspect.store(false, Ordering::Relaxed);
+    }
+
+    /// Beebeeb refused the session itself (a 401 on `GET /auth/me` with its current token): ended now.
+    pub(crate) fn note_confirmed_refusal(&self) {
+        self.suspect.store(false, Ordering::Relaxed);
+        self.expired.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `GET /auth/me` may be asked now for a suspicion: at most once per `gap`. Marks the ask.
+    pub(crate) fn ask_due(&self, gap: Duration) -> bool {
+        let now = monotonic_millis().saturating_add(1);
+        let last = self.last_asked.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < gap.as_millis() as u64 {
+            return false;
+        }
+        self.last_asked.store(now, Ordering::Relaxed);
+        true
     }
 
     /// Record the outcome of one API call. `error` is `None` on success,
@@ -86,8 +134,14 @@ impl AuthHealth {
     /// It does NOT count as a feed: were it one, the watch would find the run fed by its own last answer and check
     /// only every other period, so three refusals would take five periods instead of three.
     pub(crate) fn note_watch_answer(&self, error: Option<&anyhow::Error>) {
-        // Counted, never stamped: what it decided is not a feed.
-        let _decided = self.count_api_answer(error);
+        // Counted, never stamped: what it decided is not a feed. The watch asks `GET /auth/me` itself, so its 401 is
+        // the confirmation.
+        match error {
+            Some(e) if is_session_refusal(e) => self.note_confirmed_refusal(),
+            other => {
+                let _decided = self.count_api_answer(other);
+            }
+        }
     }
 
     /// Task 2535: whether one of the engine's own feeds (the sync tick, the heartbeat, the paused tick's check, or a
@@ -119,7 +173,7 @@ impl AuthHealth {
 
     /// An answer came back: the run is over.
     fn clear(&self) {
-        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.suspect.store(false, Ordering::Relaxed);
         self.expired.store(false, Ordering::Relaxed);
     }
 
@@ -132,11 +186,11 @@ impl AuthHealth {
         }
     }
 
+    /// A 401 from a feed: the session is SUSPECT until `GET /auth/me` says (see the note above). It does not end it.
     fn add_refusal(&self) {
-        let n = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= AUTH_EXPIRED_THRESHOLD {
-            self.expired.store(true, Ordering::Relaxed);
-        }
+        self.suspect_token
+            .store(self.feed_token.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.suspect.store(true, Ordering::Relaxed);
     }
 
     /// Task 2521: record one sync tick that returned `Ok`, as ONE sample (the heartbeat counts on its own). A tick
@@ -161,6 +215,15 @@ impl AuthHealth {
         };
         self.stamp_fed_if(decided);
     }
+}
+
+/// A fingerprint of a token, never 0 (0 names the session's current token). It cannot be turned back into the token and
+/// is compared only with this function's answer for the session's token.
+pub(crate) fn token_fingerprint(token: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    hasher.finish() | 1
 }
 
 /// Milliseconds since the first call in this process, on the monotonic clock (a wall clock that is set back or

@@ -371,10 +371,7 @@ fn a_session_the_server_ended_reads_nothing() {
     let handle = engine.local_state().expect("the owner's handle");
     assert_eq!(handle.with(|_| ()), Ok(()));
 
-    for _ in 0..3 {
-        let refused = anyhow::anyhow!("401 Unauthorized");
-        engine.acct.auth_health.note_result(Some(&refused));
-    }
+    engine.acct.auth_health.note_confirmed_refusal();
     assert!(engine.acct.auth_health.is_expired(), "precondition: the session ended");
     assert_eq!(handle.with(|_| ()), Err(LocalStateRefused::SessionEnded));
     assert_eq!(refusal(&engine), Some(LocalStateRefused::SessionEnded));

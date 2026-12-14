@@ -106,12 +106,16 @@ fn auth_health_starts_not_expired() {
 }
 
 #[test]
-fn auth_health_flips_expired_at_the_first_auth_failure() {
-    // Task drive-complete-mac-271: Beebeeb answers 401 for a session it deleted and nothing else.
+fn auth_health_a_401_makes_the_session_suspect_and_the_confirmation_ends_it() {
+    // Task drive-complete-mac-271: ONE refusal ends the session, once `GET /auth/me` confirmed it (Beebeeb answers 401
+    // for more than a deleted session: a locked account, a session too old for a confirmation).
     let health = AuthHealth::new();
-    assert_eq!(AUTH_EXPIRED_THRESHOLD, 1, "test assumes the documented threshold");
     health.note_result(Some(&auth_error()));
-    assert!(health.is_expired(), "ONE 401 ends the session");
+    assert!(!health.is_expired(), "a 401 alone ends nothing");
+    assert!(health.suspect().is_some(), "it waits for its confirmation");
+    health.note_confirmed_refusal();
+    assert!(health.is_expired(), "ONE confirmed refusal ends the session");
+    assert!(health.suspect().is_none());
 }
 
 #[test]
@@ -120,18 +124,22 @@ fn auth_health_non_auth_failures_never_trip_it_and_never_clear_it() {
     health.note_result(Some(&other_error()));
     assert!(!health.is_expired(), "a 5xx is not a refusal");
     health.note_result(Some(&auth_error()));
-    assert!(health.is_expired());
+    assert!(health.suspect().is_some());
     health.note_result(Some(&other_error()));
-    assert!(health.is_expired(), "an unrelated error does not clear it");
+    assert!(health.suspect().is_some(), "an unrelated error does not clear it");
+    assert!(!health.is_expired());
 }
 
 #[test]
 fn auth_health_any_success_clears_expired() {
     let health = AuthHealth::new();
-    health.note_result(Some(&auth_error()));
+    health.note_confirmed_refusal();
     assert!(health.is_expired());
     health.note_result(None);
     assert!(!health.is_expired(), "a success must clear a tripped flag");
+    health.note_result(Some(&auth_error()));
+    health.note_result(None);
+    assert!(health.suspect().is_none(), "and a suspicion");
 }
 
 // ── Task 2521: one sync tick is one sample of the refusal run ──
@@ -168,22 +176,25 @@ fn failed_tick(why: anyhow::Error) -> crate::engine_bridge::SyncTickOutcome {
 }
 
 #[test]
-fn one_refused_pull_or_beat_ends_the_session() {
+fn one_refused_pull_or_beat_makes_the_session_suspect() {
     let health = AuthHealth::new();
     health.note_tick(&failed_tick(refused()));
-    assert!(health.is_expired(), "one refused tick");
+    assert!(health.suspect().is_some() && !health.is_expired(), "one refused tick");
     let health = AuthHealth::new();
     health.note_api_answer(Some(&refused()));
-    assert!(health.is_expired(), "one refused beat or registration");
+    assert!(
+        health.suspect().is_some() && !health.is_expired(),
+        "one refused beat or registration"
+    );
 }
 
 #[test]
 fn a_tick_whose_pull_came_back_clears_it() {
     let health = AuthHealth::new();
     health.note_tick(&failed_tick(refused()));
-    assert!(health.is_expired());
+    assert!(health.suspect().is_some());
     health.note_tick(&reached_tick());
-    assert!(!health.is_expired(), "an answer that came back clears it");
+    assert!(health.suspect().is_none(), "an answer that came back clears it");
 }
 
 #[test]
@@ -195,7 +206,7 @@ fn an_offline_or_5xx_tick_decides_nothing() {
     assert!(!health.is_expired(), "none of these is a refusal");
     health.note_tick(&failed_tick(refused()));
     health.note_tick(&failed_tick(answered(503, "unavailable")));
-    assert!(health.is_expired(), "and a 5xx after a refusal does not clear it");
+    assert!(health.suspect().is_some(), "and a 5xx after a refusal does not clear it");
 }
 
 #[test]
@@ -225,11 +236,11 @@ fn the_engines_own_calls_count_a_401_answer_and_clear_on_a_working_call() {
     health.note_api_answer(Some(&answered(503, "unavailable")));
     assert!(!health.is_expired(), "a 5xx counts nothing");
     health.note_api_answer(Some(&refused()));
-    assert!(health.is_expired(), "one 401 answer");
+    assert!(health.suspect().is_some(), "one 401 answer");
     health.note_api_answer(Some(&answered(503, "unavailable")));
-    assert!(health.is_expired(), "a 5xx does not clear it");
+    assert!(health.suspect().is_some(), "a 5xx does not clear it");
     health.note_api_answer(None);
-    assert!(!health.is_expired(), "a call that worked clears it");
+    assert!(health.suspect().is_none(), "a call that worked clears it");
 }
 
 #[test]

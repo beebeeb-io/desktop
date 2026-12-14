@@ -204,6 +204,15 @@ fn server() -> Server {
         match route.as_str() {
             // Who is signed in: the accounts' own handler answers it, unless a read is asked to fail.
             "GET /api/v1/auth/me" if authed && failed(read).is_some() => failed(read).expect("checked"),
+            // A session that Beebeeb ended is ended for every call, `GET /auth/me` too: it is the question that
+            // confirms a 401 of any call (review of drive-complete-mac-271).
+            "GET /api/v1/auth/me"
+                if authed
+                    && [name_in.load(Ordering::SeqCst), plan, change]
+                        .contains(&SESSION_ENDED) =>
+            {
+                failed(SESSION_ENDED).expect("checked")
+            }
             "GET /api/v1/auth/me" if authed && two_factor_in.lock().unwrap()[who].is_some() => {
                 let on = two_factor_in.lock().unwrap()[who];
                 std::thread::sleep(Duration::from_millis(read_delay_in.load(Ordering::SeqCst)));

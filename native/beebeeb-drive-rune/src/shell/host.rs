@@ -942,8 +942,15 @@ fn save_phrase(s: &mut State) {
         return;
     };
     let platform = s.shell.platform();
-    if let Err(words) = super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
-        log(&format!("the master key was not saved: {words}"));
+    // The save panel BLOCKS until it is closed: on a worker of its own, as the viewer's save does
+    // (`viewer_save`), never on the window's thread.
+    let worker = std::thread::Builder::new().name("save-secret".into()).spawn(move || {
+        if let Err(words) = super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
+            log(&format!("the master key was not saved: {words}"));
+        }
+    });
+    if worker.is_err() {
+        log("the master key was not saved: the save could not start");
     }
 }
 
