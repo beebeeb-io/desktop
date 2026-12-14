@@ -76,12 +76,17 @@ fn ask(sock: &std::path::Path, request: &serde_json::Value) -> serde_json::Value
     serde_json::from_str(&reply).unwrap()
 }
 
-fn create(sock: &std::path::Path, name: &str, kind: &str) -> (serde_json::Value, Duration) {
+fn create(
+    sock: &std::path::Path,
+    name: &str,
+    kind: &str,
+    contents: Option<&std::path::Path>,
+) -> (serde_json::Value, Duration) {
     let started = Instant::now();
     let reply = ask(
         sock,
         &serde_json::json!({ "QueueFinderCreate": {
-            "parent_id": null, "filename": name, "kind": kind, "contents_path": null, "content_type": null
+            "parent_id": null, "filename": name, "kind": kind, "contents_path": contents, "content_type": null
         }}),
     );
     (reply, started.elapsed())
@@ -149,14 +154,22 @@ fn finder_calls_stay_quick_while_twelve_clients_list() {
         .collect();
     std::thread::sleep(Duration::from_millis(500));
 
+    let source = sock_dir.path().join("source.txt");
+    std::fs::write(&source, b"finder file contents").unwrap();
     let mut failures = Vec::new();
     for run in 0..3 {
         let (folder, file) = (format!("load-folder-{run}"), format!("load-file-{run}.txt"));
-        let (folder_reply, folder_time) = create(&sock, &folder, "folder");
-        let (file_reply, file_time) = create(&sock, &file, "file");
-        let probe = Instant::now();
-        let handle = rt.handle().clone();
-        let started_in = rt.block_on(async move { handle.spawn(async move { probe.elapsed() }).await.unwrap() });
+        let (folder_reply, folder_time) = create(&sock, &folder, "folder", None);
+        let (file_reply, file_time) = create(&sock, &file, "file", Some(&source));
+        // Ten probes, 10 ms apart: the slowest start is the number.
+        let mut started_in = Duration::ZERO;
+        for _ in 0..10 {
+            let probe = Instant::now();
+            let handle = rt.handle().clone();
+            let took = rt.block_on(async move { handle.spawn(async move { probe.elapsed() }).await.unwrap() });
+            started_in = started_in.max(took);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let (items, _) = children_of(&db, None, Sort::default(), 0, usize::MAX).unwrap();
         let both_listed = items.iter().any(|i| i.name == folder) && items.iter().any(|i| i.name == file);
         println!(
