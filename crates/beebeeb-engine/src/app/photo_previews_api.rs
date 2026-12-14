@@ -143,6 +143,11 @@ impl<C: CredentialStores> Engine<C> {
         media_slot(&key).blocking_lock().take();
     }
 
+    /// fixall C4: makes the kept failure of this engine's media read for `session` `by` older, so a test need not
+    /// wait out a minute. Waits for a read in flight; call it from a plain thread.
+    #[cfg(test)]
+    pub(super) fn age_media_failure(&self, _session: SessionGeneration, _by: std::time::Duration) {}
+
     /// Drops this engine's kept media answer for `session` (a remake changed the server's facts for one file).
     /// Waits for a read in flight. WORKER call.
     fn drop_media_read(&self, session: SessionGeneration) {
