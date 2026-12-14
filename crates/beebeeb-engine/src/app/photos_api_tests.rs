@@ -412,7 +412,11 @@ fn fixall_c1_the_thumbnail_path_opens_no_handle_for_changes() {
     let end = start + source[start..].find("\n    pub fn ").expect("the next function");
     let body = &source[start..end];
     assert!(body.contains("self.local_state()"));
-    assert!(!body.contains("local_state_for_changes") && !body.contains("local_state_for_work"));
+    // The one write a shared-folder tile may need (the folder's custody row, once per folder) is the only user of
+    // a handle for changes, and it is asked for only when `custody_write_due` says so.
+    assert!(!body.contains("local_state_for_work"));
+    assert_eq!(body.matches("local_state_for_changes").count(), 1);
+    assert!(body.contains("if writes_custody {"));
 }
 
 #[test]

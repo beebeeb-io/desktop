@@ -55,6 +55,16 @@ impl<'a> AccountScope<'a> {
 
     pub fn remember_custody(&self, folder_id: &str) -> anyhow::Result<()> {
         self.check()?;
+        // Nothing to write when the custody is already remembered and no repair waits for it: a read on a hot
+        // path (a thumbnail) must not start a write transaction per call. A read-only handle that does have
+        // something to write leaves it to the next writer (custody was proven just now; the next hydrate or sync
+        // pass, which has a handle for changes, remembers it).
+        if self.db.has_seen_folder_custody(folder_id)? && !self.db.shared_index_deferred(folder_id)? {
+            return Ok(());
+        }
+        if self.db.is_query_only() {
+            return Ok(());
+        }
         self.db.remember_folder_custody_at_revision(folder_id, self.revision)?;
         // Task 2279 item 1: index work that was deferred because this root had
         // no custody can run now. A custody GET that opens (200 with a record

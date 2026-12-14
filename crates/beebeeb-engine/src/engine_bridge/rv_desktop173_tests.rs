@@ -288,3 +288,59 @@ fn rv173_l7c_stale_inventory_cannot_reenable_legacy_reader() {
         "every dispatch rechecks durable custody, including stale in-flight inventories"
     );
 }
+
+/// fix-all C1 follow-up: a thumbnail of a file in a shared-with-me folder is read through the kept READ-ONLY handle.
+/// The key path remembers the folder's custody; on a read-only handle that write failed ("attempt to write a
+/// readonly database") and every such tile was refused. Fresh DB and custody-row-present, no read-write open.
+#[test]
+fn c1_followup_a_shared_folder_thumbnail_opens_on_the_read_only_handle() {
+    let (server, temp, writer, _root) = rv_folder_fixture(200);
+    let child = FileKey::from_bytes([77; 32]);
+    let folder = FileKey::from_bytes([55; 32]);
+    {
+        let mut w = server.state.lock().unwrap();
+        let wrap = beebeeb_sync::key_resolution::wrap_child_key(&folder, ROOT, ID, 1, &child).unwrap();
+        w.rv_routes.insert(
+            "/api/v1/shares/invites/rv-invite/folder-keys".into(),
+            (
+                200,
+                serde_json::to_vec(&json!({"keys":[{"file_id":ID,
+                "encrypted_file_key":base64::engine::general_purpose::STANDARD.encode(wrap)}]}))
+                .unwrap(),
+            ),
+        );
+        w.rv_routes.insert(
+            format!("/api/v1/files/{ID}/thumbnail/medium"),
+            (
+                200,
+                beebeeb_core::encrypt::encrypt_chunk_raw(&child, b"thumbnail").unwrap(),
+            ),
+        );
+    }
+    let reader = |n: usize| {
+        let db = Arc::new(StateDb::open_read_only(temp.path().join("db")).unwrap());
+        let bridge = EngineBridge::new(&crate::identity::REAL, db, writer.api.clone());
+        for _ in 0..n {
+            let got = runtime().block_on(bridge.fetch_thumbnail_to_memory(ID, "medium"));
+            assert_eq!(
+                &*got.expect("a shared-folder thumbnail on the read handle"),
+                b"thumbnail"
+            );
+        }
+    };
+    assert!(!writer.db.has_seen_folder_custody(ROOT).unwrap());
+    reader(3);
+    // The custody row exists (the change handle's one write), then only reads.
+    writer
+        .db
+        .remember_folder_custody_at_revision(ROOT, writer.db.account_revision())
+        .unwrap();
+    reader(3);
+    // (The handle is opened read-only above: no tile can open a read-write one; the process-wide open counter is
+    // shared by parallel tests, so the budget test in the native crate does that count.)
+    // Which fetch needs the one write: a missing row or a deferred repair; never a remembered folder.
+    writer.db.defer_shared_index_until_custody(ROOT).unwrap();
+    assert!(crate::app::photos_api::custody_write_due(&writer.db, ID));
+    writer.db.revive_deferred_shared_index(ROOT).unwrap();
+    assert!(!crate::app::photos_api::custody_write_due(&writer.db, ID));
+}

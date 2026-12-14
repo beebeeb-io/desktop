@@ -427,11 +427,15 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
         beebeeb_engine::preview_store::cap_range(free)
     }
     fn set_preview_cap(&self, session: SessionGeneration, cap_bytes: u64) -> Result<(), String> {
+        // The background fill may have ended at the old cap: it looks again.
+        super::thumbs::prefetch::forget_finished();
         self.set_preview_store_cap_for(session, cap_bytes)
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))
     }
     fn clear_previews(&self, session: SessionGeneration) -> Result<(), String> {
+        // What a finished pass found stored is gone: the fill starts again at the next library read.
+        super::thumbs::prefetch::forget_finished();
         self.clear_preview_store_for(session);
         Ok(())
     }
