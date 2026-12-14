@@ -1474,7 +1474,7 @@ fn end_process(code: i32) -> ! {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
-        extern "C" {
+        unsafe extern "C" {
             fn _exit(code: i32) -> !;
         }
         // SAFETY: `_exit` takes an int and never returns; no Rust state is touched after it.

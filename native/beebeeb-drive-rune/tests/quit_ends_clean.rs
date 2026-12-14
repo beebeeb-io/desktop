@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::process::Command;
 
-struct Reads;
 thread_local! {
     static FIRST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static SECOND: Reads2 = const { Reads2 };
@@ -19,11 +18,8 @@ impl Drop for Reads2 {
         FIRST.with(|f| f.borrow_mut().push(1));
     }
 }
-impl Drop for Reads {
-    fn drop(&mut self) {}
-}
 
-extern "C" {
+unsafe extern "C" {
     fn _exit(code: i32) -> !;
 }
 
