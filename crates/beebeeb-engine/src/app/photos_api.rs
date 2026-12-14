@@ -51,6 +51,47 @@ mod tests;
 /// How often a thumbnail under way asks whether its session ended.
 const ASK_EVERY: Duration = Duration::from_millis(50);
 
+/// C2: what a "no medium thumbnail" is known at: the row's time, its version, and what its `has_thumbnail` said then.
+/// A new version of the file, or a flag the sync wrote since (another device sent a thumbnail), is another fact.
+type AbsentAt = (i64, i64, Option<bool>);
+
+/// C2: the files whose medium thumbnail the server answered 404 for, in ONE session (0.9.0-mac.46 asked each again at
+/// every look and every pass of the background fill: 55 % of its thumbnail requests). Memory only, ids only; a new
+/// session starts empty. A file that gets a thumbnail is asked again because its row's flag or version changes.
+#[derive(Default)]
+pub(crate) struct NoThumbnailSeen(std::sync::Mutex<(Option<SessionGeneration>, HashMap<String, AbsentAt>)>);
+
+impl NoThumbnailSeen {
+    fn seen(&self, session: SessionGeneration, file_id: &str, at: AbsentAt) -> bool {
+        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.0 == Some(session) && held.1.get(file_id) == Some(&at)
+    }
+
+    fn note(&self, session: SessionGeneration, file_id: &str, at: AbsentAt) {
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.0 != Some(session) {
+            *held = (Some(session), HashMap::new());
+        }
+        held.1.insert(file_id.to_string(), at);
+    }
+}
+
+/// C2: where `file_id`'s row stands for [`AbsentAt`], and whether the server is known to hold no medium thumbnail of
+/// it there: the row's `has_thumbnail` says none (dc-168), or it answered 404 this session and the row did not
+/// change since. `None`: no such row. Reads only.
+fn medium_absent(
+    db: &StateDb,
+    seen: &NoThumbnailSeen,
+    session: SessionGeneration,
+    file_id: &str,
+) -> Option<(AbsentAt, bool)> {
+    let row = db.get_file(file_id).ok().flatten()?;
+    let version = db.get_file_contract_state(file_id).ok().flatten()?.current_version;
+    let flag = db.server_has_thumbnail(file_id, version).ok().flatten();
+    let at = (row.remote_updated_at, version, flag);
+    Some((at, flag == Some(false) || seen.seen(session, file_id, at)))
+}
+
 /// dm-96 (RC19/20): ONE API client per session for the Photos grid's thumbnails and the viewer's opens, so a picture
 /// does not pay a TLS handshake of its own, the direct-transfer discovery is asked once, and a 429 pauses every one
 /// of these requests together (the pause lives in the client). Found by the account, the session's generation and
@@ -523,11 +564,22 @@ impl<C: CredentialStores> Engine<C> {
                 rgba,
             });
         }
+        let mut asked_at: Option<AbsentAt> = None;
         let fetched = state
             .with_shared(|db| {
                 // A file this PC is uploading a change of: the stored picture is the previous version's. Not yet.
                 if matches!(db.get_file(file_id), Ok(Some(row)) if row.status == FileStatus::Uploading) {
                     return Ok(Err(anyhow::Error::new(ThumbnailNotYet)));
+                }
+                // C2: the server is known to have none (the row's flag, or its 404 earlier this session): not asked.
+                // The flag is the medium picture's, so the large one is asked as before.
+                if cut != ThumbCut::Whole
+                    && let Some((at, absent)) = medium_absent(&db, &self.no_thumbnail, session, file_id)
+                {
+                    if absent {
+                        return Err(ThumbRefused::NoThumbnail);
+                    }
+                    asked_at = Some(at);
                 }
                 let api = self.session_api(session, token, &key);
                 let bridge = EngineBridge::new(self.identity, db, api);
@@ -545,7 +597,13 @@ impl<C: CredentialStores> Engine<C> {
                 })
             })
             .map_err(refused)??;
-        let encoded = fetched.map_err(failure)?;
+        let encoded = fetched.map_err(|error| {
+            // C2: a 404 (never a 403, a 429 or a failure) is remembered for this session, at the row as it was asked.
+            if let (Some(at), Some(404)) = (asked_at, error_http_status(&error)) {
+                self.no_thumbnail.note(session, file_id, at);
+            }
+            failure(error)
+        })?;
         let (width, height, rgba) = cut_pixels(&encoded, cut).ok_or(ThumbRefused::Unreadable)?;
         // What the server sent is kept, sealed, for the next look (dm-156). Only a picture that decoded; a refusal
         // of the store loses nothing here.
@@ -579,8 +637,13 @@ impl<C: CredentialStores> Engine<C> {
 
     /// C2: the server is known to hold no medium thumbnail of `file_id` at its version now, FOR `session`: asking
     /// [`Engine::thumbnail_pixels_for`] for it makes no request. A read of the state database only; never the network.
-    pub fn medium_thumbnail_known_absent_for(&self, _session: SessionGeneration, _file_id: &str) -> bool {
-        false
+    pub fn medium_thumbnail_known_absent_for(&self, session: SessionGeneration, file_id: &str) -> bool {
+        match self.local_state() {
+            Ok(state) if state.session() == session => state
+                .with(|db| medium_absent(db, &self.no_thumbnail, session, file_id).is_some_and(|(_, absent)| absent))
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// The length in whole seconds of the video `file_id`, read from the head of the copy ON THIS PC, for `session`.

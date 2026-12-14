@@ -380,6 +380,11 @@ pub fn fill_paced<S: FillSource>(
             progress_line(&out, n);
         }
         let stored = source.medium_stored(session, &photo.id);
+        // C2: the server has none of it: counted as the refusal it would be, with no request and no budget slot.
+        if !stored && source.medium_absent(session, &photo.id) {
+            *out.refused.entry(ThumbRefused::NoThumbnail.kind()).or_insert(0) += 1;
+            continue;
+        }
         if let Step::End(end) = step(
             source,
             session,
