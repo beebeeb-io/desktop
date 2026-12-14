@@ -442,7 +442,11 @@ fn an_unreachable_server_is_offline_within_seconds_and_never_a_wrong_password() 
         let began = Instant::now();
         source.begin_sign_in(&fake.first.email, PASSWORD);
         assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Offline)));
-        assert!(began.elapsed() < Duration::from_secs(5), "mode {mode}: {:?}", began.elapsed());
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "mode {mode}: {:?}",
+            began.elapsed()
+        );
     }
     fake.sign_in.store(SERVER_ERROR, Ordering::SeqCst);
     source.begin_sign_in(&fake.first.email, PASSWORD);
