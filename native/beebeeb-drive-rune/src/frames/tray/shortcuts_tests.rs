@@ -312,5 +312,23 @@ fn os(board: &str) -> String {
     beebeeb_engine::os_words::for_this_os(board)
 }
 fn os_home(home: &str) -> String {
-    os(home)
+    // A Mac says the homes the board gives in Windows' words in its own (MNU-19).
+    if cfg!(target_os = "macos") { shortcuts::os_text(home) } else { os(home) }
+}
+
+/// The dialog told a Mac "Windows has none (Win+D shows the desktop)", "the \u{2013} caption button", "the taskbar, Alt+Tab"
+/// (MNU-19): every home and key of every list, in this Mac's words.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_command_names_a_windows_key_or_place_on_a_mac() {
+    let mut bad = Vec::new();
+    for list in APP.iter().chain(WINDOW).chain(EDITOR) {
+        for (name, home) in list.commands {
+            let said = shortcuts::os_text(home);
+            if ["Windows", "Win+", "taskbar", "caption", "Alt+Tab", "Ctrl+"].iter().any(|w| said.contains(w)) {
+                bad.push(format!("{} > {name}: {said}", list.name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "Windows words on a Mac:\n{}", bad.join("\n"));
 }

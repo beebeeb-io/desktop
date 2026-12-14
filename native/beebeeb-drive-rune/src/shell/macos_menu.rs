@@ -2,7 +2,8 @@
 //! its words, its key and the shell action the Windows tray or Settings already has. Rune's `native_menu` draws it
 //! (`menu_item`, key equivalents); `App::standard_menus` draws Edit and Window; AppKit's default app menu keeps
 //! About, Hide, Hide Others, Show All and Quit (⌘Q, which runs `host::on_quit`). An item whose action is not built
-//! on macOS yet is disabled, never hidden.
+//! on macOS yet is not in the table at all: a dead item is worse than none (Upload Files…, New Folder…, Zoom,
+//! Documentation and Service status come back with the work that builds them).
 
 use rune::{MenuItem, Shortcut, Tx};
 
@@ -18,34 +19,11 @@ pub enum Act {
     PauseResume,
     SignOut,
     OpenInFinder,
-    UploadFiles,
-    NewFolder,
     OpenWebApp,
     Home,
     Back,
-    ZoomIn,
-    ZoomOut,
-    ActualSize,
-    Documentation,
     Shortcuts,
     ReportProblem,
-    ServiceStatus,
-}
-
-impl Act {
-    /// Built on macOS: the item is enabled. Anything else is shown disabled.
-    pub const fn built(self) -> bool {
-        !matches!(
-            self,
-            Act::UploadFiles
-                | Act::NewFolder
-                | Act::ZoomIn
-                | Act::ZoomOut
-                | Act::ActualSize
-                | Act::Documentation
-                | Act::ServiceStatus
-        )
-    }
 }
 
 /// One row of the table.
@@ -100,22 +78,13 @@ pub const TABLE: &[Row] = &[
     SEP,
     r(APP, "quit", "Quit Beebeeb", "cmd+q", Act::Native),
     r("File", "open-in-finder", "Open in Finder", "cmd+o", Act::OpenInFinder),
-    r("File", "upload-files", "Upload Files…", "cmd+u", Act::UploadFiles),
-    r("File", "new-folder", "New Folder…", "shift+cmd+n", Act::NewFolder),
     SEP,
     r("File", "open-web-app", "Open Web App", "shift+cmd+o", Act::OpenWebApp),
     r("View", "home", "Home", "cmd+1", Act::Home),
     SEP,
     r("View", "back", "Back", "cmd+[", Act::Back),
-    SEP,
-    r("View", "zoom-in", "Zoom in", "cmd+=", Act::ZoomIn),
-    r("View", "zoom-out", "Zoom out", "cmd+-", Act::ZoomOut),
-    r("View", "actual-size", "Actual size", "cmd+0", Act::ActualSize),
-    r("Help", "documentation", "Documentation", "", Act::Documentation),
     r("Help", "shortcuts", "Keyboard shortcuts", "cmd+/", Act::Shortcuts),
     r("Help", "report-a-problem", "Report a problem", "", Act::ReportProblem),
-    SEP,
-    r("Help", "service-status", "Service status", "", Act::ServiceStatus),
 ];
 
 /// The pause item's words for the engine's state: what it WILL do (F3).
@@ -178,13 +147,6 @@ pub fn run(act: Act, s: &mut State, tx: &mut Tx) {
             s.shell.open_main();
         }
         Act::ReportProblem => super::intents::open_for_signin(&super::web_pages::support_mailto("Beebeeb problem")),
-        Act::UploadFiles
-        | Act::NewFolder
-        | Act::ZoomIn
-        | Act::ZoomOut
-        | Act::ActualSize
-        | Act::Documentation
-        | Act::ServiceStatus => {}
     }
     let _ = tx;
 }
@@ -209,18 +171,11 @@ actions!(
     PauseResume,
     SignOut,
     OpenInFinder,
-    UploadFiles,
-    NewFolder,
     OpenWebApp,
     Home,
     Back,
-    ZoomIn,
-    ZoomOut,
-    ActualSize,
-    Documentation,
     Shortcuts,
     ReportProblem,
-    ServiceStatus,
 );
 /// The app's own native items, in §1's order, for the engine's pause state. The AppKit-drawn rows (About, Hide…,
 /// Quit) are not here. Items are placed after About in the app menu, in this order; the others in their named menu.
@@ -243,9 +198,7 @@ pub fn items(paused: bool) -> Vec<MenuItem<State>> {
         } else {
             row.label
         };
-        let mut item = MenuItem::<State>::new(label, action_for(row.act))
-            .id(row.id)
-            .enabled(row.act.built());
+        let mut item = MenuItem::<State>::new(label, action_for(row.act)).id(row.id);
         if row.menu != APP {
             item = item.menu(row.menu);
         }
