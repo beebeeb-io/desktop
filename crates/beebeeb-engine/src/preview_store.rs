@@ -7,17 +7,20 @@
 //! - Keyed by file id + slot; the version is authenticated inside the seal. A newer version replaces the entry; an
 //!   older one is refused; a lookup at another version answers nothing (stale).
 //! - The file name is a hash of the account, the file id and the slot: it says nothing about the picture.
-//! - Capped in bytes (a setting of this PC, [`default_cap_bytes`] until chosen): after every keep the least recently
-//!   used entries go until the folder fits, and at once when the cap is lowered ([`PreviewStore::set_cap`]). A read
-//!   touches the entry's modified time.
+//! - Capped in bytes (a setting of this PC, [`default_cap_bytes`] until chosen): a keep that takes the folder past
+//!   the cap evicts the least recently used entries until it fits again, and so does a lowered cap, at once
+//!   ([`PreviewStore::set_cap`]). A read touches the entry's modified time.
+//! - What a folder holds (bytes, entries) is a running total in memory, read from the disk once (one walk) and kept
+//!   by every write: a keep under the cap and a usage read walk nothing. The folder is this process's only.
 //! - Wiped at sign-out and account switch ([`wipe_account`]); kept across quit and lock.
 //!
 //! BLOCKS: the disk. Must not: log a name, an id, a path or a byte.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use beebeeb_core::kdf::MasterKey;
@@ -39,8 +42,26 @@ const MAGIC: &[u8; 4] = b"BPS1";
 const HEAD: usize = 19;
 /// The snapshot kind the seal records (core knows document kinds only; this store is told apart by its magic and folder).
 const SEAL_KIND: u8 = 1;
-/// One writer at a time over every store folder (a write and its eviction move together).
-static WRITE: Mutex<()> = Mutex::new(());
+/// A keep past the cap evicts down to the cap less one part in this many, so a full store walks its folder once per
+/// that much kept, not once per keep.
+const EVICT_SLACK: u64 = 16;
+
+/// What one store folder holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Total {
+    bytes: u64,
+    count: u64,
+}
+
+type Totals = BTreeMap<PathBuf, Total>;
+
+/// One writer at a time over every store folder (a write and its eviction move together), and under the same lock
+/// the running total of each folder: read from the disk the first time it is asked, then kept by every write.
+static WRITE: Mutex<Totals> = Mutex::new(BTreeMap::new());
+
+fn write_lock() -> MutexGuard<'static, Totals> {
+    WRITE.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// Which picture of a file an entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -253,6 +274,11 @@ impl<'a> PreviewStore<'a> {
     /// The entry of `file_id` in `slot`, opened and checked. `None`: no entry, or one that does not open (another
     /// account's, another file's, damaged); a damaged entry is deleted.
     fn open(&self, file_id: &str, slot: PictureSlot) -> Option<StoredPicture> {
+        self.open_under(file_id, slot, None)
+    }
+
+    /// [`Self::open`]; `held` is the write lock when the caller holds it already (a damaged entry is deleted under it).
+    fn open_under(&self, file_id: &str, slot: PictureSlot, held: Option<&mut Totals>) -> Option<StoredPicture> {
         let path = self.entry_path(file_id, slot);
         let sealed = fs::read(&path).ok()?;
         let opened = open_recovery_snapshot(self.master, file_id, &sealed)
@@ -278,7 +304,10 @@ impl<'a> PreviewStore<'a> {
                 })
             });
         let Some(picture) = opened else {
-            let _ = fs::remove_file(&path);
+            match held {
+                Some(totals) => self.delete_entry(totals, &path),
+                None => self.delete_entry(&mut write_lock(), &path),
+            }
             return None;
         };
         // Least recently used: a read counts as a use.
@@ -286,6 +315,30 @@ impl<'a> PreviewStore<'a> {
             let _ = file.set_modified(SystemTime::now());
         }
         Some(picture)
+    }
+
+    /// Delete the entry at `path` and take it off the folder's total. Called under [`WRITE`] (`totals` is its guard).
+    fn delete_entry(&self, totals: &mut Totals, path: &Path) {
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(path).is_ok()
+            && let Some(total) = totals.get_mut(&self.dir)
+        {
+            total.bytes = total.bytes.saturating_sub(len);
+            total.count = total.count.saturating_sub(1);
+        }
+    }
+
+    /// The folder's running total: from memory, read from the disk (one walk) the first time. Called under [`WRITE`].
+    fn total<'t>(&self, totals: &'t mut Totals) -> &'t mut Total {
+        totals
+            .entry(self.dir.clone())
+            .or_insert_with(|| self.evict_to(u64::MAX, None).unwrap_or_default())
+    }
+
+    /// Whether an entry is kept for `file_id` in `slot`: its file is there. Nothing is read, opened or touched, so
+    /// the answer says nothing about the entry's version or whether it opens, and the LRU order stays as it was.
+    pub fn has(&self, file_id: &str, slot: PictureSlot) -> bool {
+        self.entry_path(file_id, slot).is_file()
     }
 
     /// The newest picture kept for `file_id` in `slot`, whatever its version.
@@ -298,19 +351,19 @@ impl<'a> PreviewStore<'a> {
         self.open(file_id, slot).filter(|p| p.version == version)
     }
 
-    /// WRITES (the disk): keep `picture` for `file_id`, replacing an older version's, then evict the least recently used
-    /// entries past the cap.
+    /// WRITES (the disk): keep `picture` for `file_id`, replacing an older version's. Only a keep that takes the folder
+    /// past the cap walks it, to evict the least recently used entries; the picture just kept stays.
     pub fn put(&self, file_id: &str, picture: &StoredPicture) -> Result<(), StoreRefused> {
         if picture.version < 0 || picture.bytes.is_empty() || picture.bytes.len() > MAX_PICTURE_BYTES {
             return Err(StoreRefused::Refused);
         }
-        let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut totals = write_lock();
         // The Preview slot has one version basis for no one: the viewer keeps it at `updated_at`, a remake at the
         // contract's `current_version`. Its entry is judged by size and format against the server's list, so a new
         // preview always replaces the old one. The other slots keep newest-version-wins.
         if picture.slot != PictureSlot::Preview
             && self
-                .open(file_id, picture.slot)
+                .open_under(file_id, picture.slot, Some(&mut *totals))
                 .is_some_and(|held| held.version > picture.version)
         {
             return Err(StoreRefused::Stale);
@@ -334,29 +387,54 @@ impl<'a> PreviewStore<'a> {
         }
         fs::create_dir_all(&self.dir).map_err(|_| StoreRefused::Failed)?;
         let path = self.entry_path(file_id, picture.slot);
+        // Read the folder (if never read) before the write, so the walk and the write do not both count the entry.
+        self.total(&mut totals);
+        let replaced = fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
         replace_file(&path, &sealed).map_err(|_| StoreRefused::Failed)?;
-        self.evict_to(self.cap_bytes, Some(&path));
+        let sealed_len = sealed.len() as u64;
+        let total = self.total(&mut totals);
+        total.bytes = total
+            .bytes
+            .saturating_sub(replaced.unwrap_or(0))
+            .saturating_add(sealed_len);
+        total.count += u64::from(replaced.is_none());
+        if total.bytes > self.cap_bytes {
+            // Past the cap: one walk, down to a little under it (never under the entry just kept).
+            let to = (self.cap_bytes - self.cap_bytes / EVICT_SLACK).max(sealed_len);
+            if let Some(after) = self.evict_to(to, Some(&path)) {
+                *total = after;
+            }
+        }
         Ok(())
     }
 
     /// WRITES (the disk): delete the entry of `file_id` in `slot`.
     pub fn remove(&self, file_id: &str, slot: PictureSlot) {
-        let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = fs::remove_file(self.entry_path(file_id, slot));
+        self.delete_entry(&mut write_lock(), &self.entry_path(file_id, slot));
     }
 
     /// WRITES (the disk): take `cap_bytes` as the cap and evict at once, least recently used first, until the folder fits.
     pub fn set_cap(&mut self, cap_bytes: u64) -> StoreUsage {
-        let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut totals = write_lock();
         self.cap_bytes = cap_bytes;
-        self.evict_to(cap_bytes, None);
-        self.usage()
+        let total = self.evict_to(cap_bytes, None).unwrap_or_default();
+        totals.insert(self.dir.clone(), total);
+        StoreUsage {
+            bytes: total.bytes,
+            count: total.count,
+            cap_bytes,
+        }
     }
 
     /// Delete the least recently used entries until the folder fits `cap`; `keep` (the entry just written) goes last.
-    /// Leftover `.new` files of an interrupted write go first. Called under [`WRITE`].
-    fn evict_to(&self, cap: u64, keep: Option<&Path>) {
-        let Ok(read) = fs::read_dir(&self.dir) else { return };
+    /// Leftover `.new` files of an interrupted write go first. Called under [`WRITE`]. Walks the whole folder; answers
+    /// what it holds afterwards (`None`: the folder could not be listed; a folder that is not there holds nothing).
+    fn evict_to(&self, cap: u64, keep: Option<&Path>) -> Option<Total> {
+        let read = match fs::read_dir(&self.dir) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Total::default()),
+            Err(_) => return None,
+        };
         let mut entries: Vec<(bool, SystemTime, u64, PathBuf)> = Vec::new();
         for entry in read.flatten() {
             let path = entry.path();
@@ -371,32 +449,33 @@ impl<'a> PreviewStore<'a> {
             let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             entries.push((keep == Some(path.as_path()), used, meta.len(), path));
         }
-        let mut total: u64 = entries.iter().map(|e| e.2).sum();
+        let mut total = Total {
+            bytes: entries.iter().map(|e| e.2).sum(),
+            count: entries.len() as u64,
+        };
+        if total.bytes <= cap {
+            return Some(total);
+        }
         // Oldest first; the entry just written sorts after every other.
         entries.sort_by_key(|a| (a.0, a.1));
         for (_, _, len, path) in entries {
-            if total <= cap {
+            if total.bytes <= cap {
                 break;
             }
             if fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(len);
+                total.bytes = total.bytes.saturating_sub(len);
+                total.count -= 1;
             }
         }
+        Some(total)
     }
 
-    /// The bytes and entries the store takes on disk now, and its cap.
+    /// The bytes and entries the store takes on disk now, and its cap: the running total (no walk once it is read).
     pub fn usage(&self) -> StoreUsage {
-        let (bytes, count) = fs::read_dir(&self.dir)
-            .map(|read| {
-                read.flatten()
-                    .filter_map(|e| e.metadata().ok())
-                    .filter(|m| m.is_file())
-                    .fold((0u64, 0u64), |(b, c), m| (b + m.len(), c + 1))
-            })
-            .unwrap_or((0, 0));
+        let total = *self.total(&mut write_lock());
         StoreUsage {
-            bytes,
-            count,
+            bytes: total.bytes,
+            count: total.count,
             cap_bytes: self.cap_bytes,
         }
     }
@@ -404,8 +483,11 @@ impl<'a> PreviewStore<'a> {
 
 /// Delete every entry of the account (and the folder): at sign-out and at account switch. Nothing there is kept.
 pub fn wipe_account(state_dir: &Path, account_id: &str) -> std::io::Result<()> {
-    let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
-    match fs::remove_dir_all(account_dir(state_dir, account_id)) {
+    let mut totals = write_lock();
+    let dir = account_dir(state_dir, account_id);
+    // Read again from the disk next time: a wipe that failed half-way leaves what it leaves.
+    totals.remove(&dir);
+    match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

@@ -268,3 +268,111 @@ fn a_keep_under_the_cap_and_the_usage_do_not_walk_the_folder() {
     let on_disk: u64 = files(&folder).iter().map(|p| fs::metadata(p).unwrap().len()).sum();
     assert_eq!(usage.bytes, on_disk);
 }
+
+fn on_disk(dir: &Path) -> (u64, u64) {
+    let all = files(dir);
+    (
+        all.iter().map(|p| fs::metadata(p).unwrap().len()).sum(),
+        all.len() as u64,
+    )
+}
+
+/// fixall C3: the running total follows every write (a keep, a replaced entry, a removal, a damaged entry dropped by
+/// a read, an eviction, a wipe) and is what a walk of the folder would say.
+#[test]
+fn the_running_total_is_what_the_folder_holds_after_every_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, 1_000_000);
+    let id = |n: usize| format!("0190d8a6-1b2c-7d3e-8f40-0000000000{n:02}");
+    let agrees = |store: &PreviewStore<'_>| {
+        let usage = store.usage();
+        assert_eq!((usage.bytes, usage.count), on_disk(dir.path()));
+        usage
+    };
+    for n in 0..5 {
+        store.put(&id(n), &picture(1, PictureSlot::Medium, 100_000)).unwrap();
+    }
+    assert_eq!(agrees(&store).count, 5);
+    // A newer version of a kept entry replaces it: counted once, at its new size.
+    store.put(&id(0), &picture(2, PictureSlot::Medium, 50_000)).unwrap();
+    assert_eq!(agrees(&store).count, 5);
+    store.remove(&id(1), PictureSlot::Medium);
+    store.remove(&id(1), PictureSlot::Medium);
+    assert_eq!(agrees(&store).count, 4);
+    // A damaged entry is dropped by the read that finds it.
+    let path = store.entry_path(&id(2), PictureSlot::Medium);
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(store.get(&id(2), PictureSlot::Medium).is_none());
+    assert_eq!(agrees(&store).count, 3);
+    // Past the cap: evicted to under it, the one just kept stays.
+    for n in 10..30 {
+        store.put(&id(n), &picture(1, PictureSlot::Medium, 100_000)).unwrap();
+        assert!(agrees(&store).bytes <= 1_000_000);
+        assert!(store.has(&id(n), PictureSlot::Medium));
+    }
+    // Another handle on the same folder (the engine makes one per call) reads the same total.
+    let again = PreviewStore::new(dir.path(), "acct", &k, 1_000_000);
+    assert_eq!(again.usage(), agrees(&store));
+    wipe_account(dir.path(), "acct").unwrap();
+    assert_eq!((store.usage().bytes, store.usage().count), (0, 0));
+    store.put(&id(40), &picture(1, PictureSlot::Medium, 100_000)).unwrap();
+    assert_eq!(agrees(&store).count, 1);
+}
+
+/// fixall C3: a store kept before this process started is read once, and one picture nearly as large as the cap
+/// is kept (the eviction's slack never takes the entry just written).
+#[test]
+fn a_folder_from_an_earlier_run_is_counted_and_a_cap_sized_picture_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    store.put(FILE_A, &picture(1, PictureSlot::Medium, 30_000)).unwrap();
+    store.put(FILE_B, &picture(1, PictureSlot::Medium, 30_000)).unwrap();
+    // What a new process starts from: no total in memory, and a leftover of an interrupted write.
+    let folder = account_dir(dir.path(), "acct");
+    fs::write(folder.join("leftover.new"), [0u8; 10]).unwrap();
+    write_lock().remove(&folder);
+    let usage = store.usage();
+    assert_eq!(usage.count, 2);
+    assert_eq!((usage.bytes, usage.count), on_disk(dir.path()), "the leftover is gone");
+    let one = usage.bytes / 2;
+    let tight = PreviewStore::new(dir.path(), "acct", &k, one + 100);
+    let id = "0190d8a6-1b2c-7d3e-8f40-000000000099";
+    tight.put(id, &picture(1, PictureSlot::Medium, 30_000)).unwrap();
+    assert!(tight.get(id, PictureSlot::Medium).is_some());
+    assert_eq!(tight.usage().count, 1);
+}
+
+/// fixall C3: asking whether an entry is kept reads nothing and touches nothing (the fill asks for every photo).
+#[test]
+fn asking_whether_a_picture_is_kept_does_not_open_or_touch_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    assert!(!store.has(FILE_A, PictureSlot::Medium));
+    store.put(FILE_A, &picture(1, PictureSlot::Medium, 400)).unwrap();
+    let path = store.entry_path(FILE_A, PictureSlot::Medium);
+    let past = SystemTime::now() - std::time::Duration::from_secs(1000);
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(store.has(FILE_A, PictureSlot::Medium));
+    assert!(!store.has(FILE_A, PictureSlot::Large));
+    assert!(!store.has(FILE_B, PictureSlot::Medium));
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before, "not touched");
+    // Not opened either: another key's handle sees the entry and leaves it (a read would drop it).
+    let other = key(2);
+    assert!(PreviewStore::new(dir.path(), "acct", &other, GB).has(FILE_A, PictureSlot::Medium));
+    assert!(path.exists());
+    // A read is a use: it does touch.
+    assert!(store.get(FILE_A, PictureSlot::Medium).is_some());
+    assert!(fs::metadata(&path).unwrap().modified().unwrap() > before);
+}

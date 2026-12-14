@@ -98,16 +98,14 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
         self.session_turn() == session && self.has_session()
     }
     fn held(&self) -> bool {
-        let metered = beebeeb_engine::config::DesktopConfig::load_for(crate::shell::identity::engine_identity())
-            .ok()
-            .and_then(|config| config.metered);
-        self.is_paused() || beebeeb_engine::power::hold_now(metered, &beebeeb_engine::power::SystemPower).is_some()
+        self.is_paused()
+            || beebeeb_engine::power::hold_now(metered_setting(), &beebeeb_engine::power::SystemPower).is_some()
     }
     fn medium_stored(&self, session: SessionGeneration, id: &str) -> bool {
-        self.stored_picture_for(session, id, PictureSlot::Medium).is_some()
+        self.picture_is_stored_for(session, id, PictureSlot::Medium)
     }
     fn preview_stored(&self, session: SessionGeneration, id: &str) -> bool {
-        self.stored_picture_for(session, id, PictureSlot::Preview).is_some()
+        self.picture_is_stored_for(session, id, PictureSlot::Preview)
     }
     fn medium(&self, session: SessionGeneration, id: &str) -> Result<(), ThumbRefused> {
         self.thumbnail_pixels_for(session, id, ThumbCut::Square).map(|_| ())
@@ -121,6 +119,23 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
     fn usage(&self, session: SessionGeneration) -> Option<(u64, u64)> {
         self.preview_store_usage_for(session)
             .map(|usage| (usage.bytes, usage.cap_bytes))
+    }
+}
+
+/// The metered setting of this PC. The fill asks per photo: the settings file is read and parsed at most once per
+/// [`HELD_POLL`], so a change of the setting reaches the fill within that time.
+fn metered_setting() -> Option<bool> {
+    static READ: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
+    match *read {
+        Some((at, metered)) if at.elapsed() < HELD_POLL => metered,
+        _ => {
+            let metered = beebeeb_engine::config::DesktopConfig::load_for(crate::shell::identity::engine_identity())
+                .ok()
+                .and_then(|config| config.metered);
+            *read = Some((Instant::now(), metered));
+            metered
+        }
     }
 }
 
