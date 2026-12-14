@@ -1466,6 +1466,21 @@ pub(crate) fn phases_line(event_to_hook: Option<u128>, hook: u128, loop_end: u12
 fn end_process(code: i32) -> ! {
     #[cfg(test)]
     QUIT_STEPS.with(|steps| steps.borrow_mut().push("exit"));
+    // macOS (mac-262): `std::process::exit` ran the thread-local destructors while AppKit's terminate stack still
+    // borrowed them, and one read another already gone: SIGABRT on every quit. The POSIX immediate exit runs none of
+    // them and no atexit handler. The log file writes unbuffered, so nothing is lost.
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: `_exit` takes an int and never returns; no Rust state is touched after it.
+        unsafe { _exit(code) }
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
     std::process::exit(code)
 }
 
