@@ -185,7 +185,7 @@ pub fn find_file_provider_child(
         .ok()?
         .into_iter()
         .map(|(entry, _pinned)| entry)
-        .filter(|entry| filename_from_path(&entry.path) == filename)
+        .filter(|entry| super::payloads::filename_from_path(&entry.path) == filename)
         .collect();
     if named.is_empty() {
         return None;
