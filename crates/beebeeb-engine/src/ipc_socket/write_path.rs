@@ -217,11 +217,15 @@ pub(super) fn normalize_parent_id(parent_id: Option<ParentId>) -> Option<ParentI
 /// landed is answered with the server file's item under the provisional id (spec §7.2), so
 /// the system's item keeps its identity until it applies the swap; otherwise "not found".
 pub fn file_status_response(db: &crate::state_db::StateDb, file_id: &str) -> IpcResponse {
-    if let Ok(Some(entry)) = db.get_file(file_id) {
+    // A row with no file name is not an item Finder can be given (`payloads::has_file_name`): not found.
+    if let Ok(Some(entry)) = db.get_file(file_id)
+        && super::payloads::has_file_name(&entry.path)
+    {
         return IpcResponse::FileStatus(file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE));
     }
     if let Ok(Some(server_id)) = db.resolve_alias(file_id)
         && let Ok(Some(entry)) = db.get_file(&server_id)
+        && super::payloads::has_file_name(&entry.path)
     {
         crate::engine_bridge::log_alias_resolved("item", file_id, &server_id);
         let mut item = file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE);

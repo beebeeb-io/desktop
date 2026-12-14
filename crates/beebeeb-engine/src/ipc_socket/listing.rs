@@ -18,12 +18,13 @@ pub fn file_provider_change_payloads(
         .map(|change| {
             // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never listed. Its
             // change goes out as a delete, so a Finder that listed one before this build drops it.
+            // A row with no file name is left out the same way (`payloads::has_file_name`).
             let hidden = !matches!(change.kind, crate::state_db::FpChangeKind::Deleted)
                 && db
                     .get_file(&change.file_id)
                     .ok()
                     .flatten()
-                    .is_some_and(|entry| backups.is_hidden(&entry.path));
+                    .is_some_and(|entry| backups.is_hidden(&entry.path) || !super::payloads::has_file_name(&entry.path));
             (change, hidden)
         })
         .map(|(change, hidden)| FileProviderChangePayload {
@@ -105,6 +106,8 @@ pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &st
             FpContainer::Folder(_) => true,
         })
         .filter(|row| !backups.is_hidden(&row.entry.path))
+        // In every container, not only the root: a row with no file name is never a Finder item.
+        .filter(|row| super::payloads::has_file_name(&row.entry.path))
         .map(|row| super::payloads::file_entry_payload_from_listed(db, &row, parent_identifier, &backups))
         .collect()
 }

@@ -362,6 +362,13 @@ pub(super) fn file_status_string(status: &crate::state_db::FileStatus) -> &'stat
     }
 }
 
+/// Whether the row at `path` has a file name at all. A row whose server name never decrypted has an empty path;
+/// Finder is never given such an item: the File Provider framework ends the extension's process on an item with an
+/// empty file name (`__FILEPROVIDER_BAD_ITEM_MISSING_FILENAME__`), failing every call in flight.
+pub(super) fn has_file_name(path: &str) -> bool {
+    !filename_from_path(path).is_empty()
+}
+
 pub(super) fn filename_from_path(path: &str) -> String {
     let trimmed = path.trim_matches('/');
     trimmed
