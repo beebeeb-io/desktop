@@ -1,0 +1,12 @@
+
+running 1 test
+     Running tests/finder_calls_under_listing_load.rs (/home/beebeeb/bb-remote-build/target/desktop/slot-3/release/build/beebeeb-engine/cbcee56370905df5/out/finder_calls_under_listing_load-cbcee56370905df5)
+seeded 300032 rows, big folder 4500
+run 0: create folder 51 ms, create file 76 ms, runtime task started after 15 ms, both in children_of(None): true, listings so far 101
+run 1: create folder 35 ms, create file 84 ms, runtime task started after 7 ms, both in children_of(None): true, listings so far 132
+run 2: create folder 64 ms, create file 50 ms, runtime task started after 9 ms, both in children_of(None): true, listings so far 171
+test finder_calls_stay_quick_while_twelve_clients_list ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.35s
+
+[remote-build] exit 0
