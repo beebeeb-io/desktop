@@ -765,3 +765,46 @@ fn signin_wipe_closing_the_window_while_the_key_is_being_recorded_leaves_it_to_t
     assert_eq!(cancels(&calls), before);
     assert_eq!(at(&mut rt), Step::Phrase);
 }
+
+/// SIN-09: "Save as file" asks the platform's save panel for a place and writes the twelve words to it, and nothing
+/// else lands on disk; closing the panel writes nothing. (Print is not drawn on a Mac.)
+#[cfg(target_os = "macos")]
+#[test]
+fn save_as_file_writes_the_words_to_the_chosen_path_and_nothing_else() {
+    use crate::shell::platform::{SaveAnswer, fake::FakePlatform};
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    let fake = std::sync::Arc::new(FakePlatform::default());
+    rt.update(|s, _| s.shell.use_platform(fake.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("key.txt");
+    assert!(!has(&rt, "btn-2"), "Print is not drawn on a Mac");
+    // The panel closed without a place: nothing is written.
+    tab_to(&mut rt, "btn-1");
+    space(&mut rt);
+    shell_poll(&mut rt);
+    assert_eq!(fake.save_asks.lock().unwrap().len(), 1, "the press ends in a panel ask");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // The panel names a place.
+    fake.saves.lock().unwrap().push_back(SaveAnswer::Chosen(dest.clone()));
+    tab_to(&mut rt, "btn-1");
+    space(&mut rt);
+    shell_poll(&mut rt);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), format!("{}\n", board::WORDS.join(" ")));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no other file on disk");
+}
+
+/// SIN-04: the three exits open their web pages (addresses from `web_pages` only).
+#[test]
+fn the_three_exits_open_their_web_pages() {
+    use crate::engine_host::signin::OPENED;
+    let (mut rt, _) = welcome(SignUpScript::default());
+    OPENED.with(|o| o.borrow_mut().clear());
+    for intent in [Intent::CancelBilling, Intent::EraseAllFiles, Intent::DeleteAccount] {
+        rt.update(|s, _| s.signin.as_mut().unwrap().leave(intent));
+        shell_poll(&mut rt);
+    }
+    let opened = OPENED.with(|o| o.borrow().clone());
+    let plan = crate::shell::web_pages::url("plan").unwrap();
+    let gone = crate::shell::web_pages::url("delete-account").unwrap();
+    assert_eq!(opened, [plan, gone, gone]);
+}

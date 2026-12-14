@@ -204,6 +204,17 @@ impl Shell {
         )
     }
 
+    /// Tests: put a fake OS seam under a shell that was made on the real one.
+    #[cfg(test)]
+    pub(crate) fn use_platform(&mut self, platform: Arc<dyn Platform>) {
+        self.platform = platform;
+    }
+
+    /// The OS seam this shell runs on.
+    pub fn platform(&self) -> Arc<dyn Platform> {
+        self.platform.clone()
+    }
+
     pub fn tray_model(&self) -> &TrayModel {
         &self.tray_model
     }
@@ -909,6 +920,25 @@ fn open_web_page(url: &str) {
     super::intents::open_for_signin(url);
 }
 
+fn open_named_page(name: &str) {
+    match super::web_pages::url(name) {
+        Some(address) => open_web_page(address),
+        None => log("a web page has no address in this build"),
+    }
+}
+
+/// Sign-up's "Save as file": the platform's save panel, then the twelve words to the chosen path, wiped after. The
+/// words and the path are never logged; the screen has no place to say a failure, so only the fact is logged.
+fn save_phrase(s: &mut State) {
+    let Some(text) = s.signin.as_ref().and_then(crate::frames::signin::Ui::phrase_text) else {
+        return;
+    };
+    let platform = s.shell.platform();
+    if let Err(words) = super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
+        log(&format!("the master key was not saved: {words}"));
+    }
+}
+
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished
 /// sign-in is not routed from here: the session's gate is the one authority on which screen shows, and
 /// [`on_gate_change`] runs when it opens. What the shell cannot do yet is logged, never dropped silently.
@@ -932,11 +962,12 @@ pub fn drain_signin_intents(s: &mut State) -> bool {
             SignIn::OpenRecoveryPage => open_web_page(super::web_pages::RECOVERY_PAGE),
             SignIn::OpenTerms => open_web_page(super::web_pages::TERMS_PAGE),
             SignIn::OpenPrivacy => open_web_page(super::web_pages::PRIVACY_PAGE),
-            SignIn::SavePhraseAsFile | SignIn::PrintPhrase => log("NotWired(sign-up: save or print the phrase)"),
+            SignIn::SavePhraseAsFile => save_phrase(s),
+            SignIn::PrintPhrase => log("NotWired(sign-up: print the phrase)"),
             SignIn::WriteToSupport => open_web_page(&super::web_pages::support_mailto("Help signing in")),
-            SignIn::CancelBilling | SignIn::EraseAllFiles | SignIn::DeleteAccount => {
-                log("NotWired(sign-in: an account dialog)")
-            }
+            // The web app holds these three; the addresses are `web_pages`' only.
+            SignIn::CancelBilling => open_named_page("plan"),
+            SignIn::EraseAllFiles | SignIn::DeleteAccount => open_named_page("delete-account"),
         }
     }
     !intents.is_empty()

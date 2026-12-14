@@ -112,7 +112,11 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             false,
             t,
         ))
-        .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).child(print))
+        .child({
+            let r = row().w_full().gap(space::S10).center_y().child(copy).child(save);
+            // A Mac has no print path here: no button that does nothing.
+            if cfg!(target_os = "macos") { r } else { r.child(print) }
+        })
         .child(
             ck::checkbox(k, ui.phrase_saved(), "I have saved my master key offline.", false, t)
                 .on_press_tx(cact(Ui::toggle_saved)),

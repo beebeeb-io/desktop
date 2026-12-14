@@ -8,7 +8,7 @@
 //! - otherwise: downloaded and decrypted in memory (`Engine::open_file_in_memory`), up to [`IN_MEMORY_MAX`]; a larger file
 //!   is refused with words ([`SaveRefused::TooLarge`]), not cut short.
 //!
-//! The copy is written to a part file next to the destination and renamed over it only when it is whole, the session of
+//! The copy is written to a part file in the app's temp folder and put at the destination only when it is whole, the session of
 //! the press is still the session and nobody cancelled. Any other end removes the part file: no partial file is ever
 //! left at the destination, and a session that ended writes nothing at all.
 //!
@@ -188,12 +188,7 @@ fn stopped(still: &dyn Fn() -> bool, cancel: &AtomicBool) -> Result<(), SaveRefu
     Ok(())
 }
 
-fn write_all(
-    out: &mut File,
-    bytes: &[u8],
-    still: &dyn Fn() -> bool,
-    cancel: &AtomicBool,
-) -> Result<(), SaveRefused> {
+fn write_all(out: &mut File, bytes: &[u8], still: &dyn Fn() -> bool, cancel: &AtomicBool) -> Result<(), SaveRefused> {
     for chunk in bytes.chunks(CHUNK) {
         stopped(still, cancel)?;
         out.write_all(chunk).map_err(|_| SaveRefused::Failed)?;
@@ -226,14 +221,45 @@ fn copy_stream(
     Ok(())
 }
 
-/// The part file next to `dest`.
-fn part_of(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".beebeeb-part");
-    dest.with_file_name(name)
+/// A new part file name in the app's own temp folder (inside the container on a sandboxed Mac). It is never put
+/// beside the destination: the save panel grants the chosen path only, not its folder, so a sibling is refused.
+fn part_path() -> PathBuf {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(".beebeeb-part-{}-{nanos}-{n}", std::process::id()))
 }
 
-/// Runs `fill` on a new part file next to `dest` and renames it over `dest` only when `fill` finished, nobody
+/// Puts the whole part file at `dest`: a rename when the volume and the sandbox allow it (atomic), else a copy into
+/// `dest` itself, which the chosen path's grant covers. A copy that fails removes `dest` when it was not there before.
+fn put_in_place(part: &Path, dest: &Path) -> Result<(), SaveRefused> {
+    if std::fs::rename(part, dest).is_ok() {
+        return Ok(());
+    }
+    let existed = dest.exists();
+    let copied = (|| -> std::io::Result<()> {
+        let mut input = File::open(part)?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dest)?;
+        std::io::copy(&mut input, &mut out)?;
+        out.sync_all()
+    })();
+    if copied.is_err() {
+        if !existed {
+            let _ = std::fs::remove_file(dest);
+        }
+        return Err(SaveRefused::Failed);
+    }
+    Ok(())
+}
+
+/// Runs `fill` on a new part file in the temp folder and puts it at `dest` only when `fill` finished, nobody
 /// cancelled and `still` holds. Any other end removes the part file. Nothing is created when `still` fails first.
 fn place(
     dest: &Path,
@@ -242,7 +268,7 @@ fn place(
     fill: impl FnOnce(&mut File) -> Result<(), SaveRefused>,
 ) -> Result<(), SaveRefused> {
     stopped(still, cancel)?;
-    let part = part_of(dest);
+    let part = part_path();
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -252,10 +278,8 @@ fn place(
         .and_then(|()| out.sync_all().map_err(|_| SaveRefused::Failed))
         .and_then(|()| stopped(still, cancel));
     drop(out);
-    let end = end.and_then(|()| std::fs::rename(&part, dest).map_err(|_| SaveRefused::Failed));
-    if end.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
+    let end = end.and_then(|()| put_in_place(&part, dest));
+    let _ = std::fs::remove_file(&part);
     end
 }
 
@@ -304,7 +328,13 @@ mod tests {
         assert!(names(dir.path()).is_empty());
         // A source that is not there fails the same way.
         let end = place(&dest, &|| true, &AtomicBool::new(false), |out| {
-            copy_stream(&dir.path().join("gone"), out, &|| true, &AtomicBool::new(false), &|_, _| {})
+            copy_stream(
+                &dir.path().join("gone"),
+                out,
+                &|| true,
+                &AtomicBool::new(false),
+                &|_, _| {},
+            )
         });
         assert_eq!(end, Err(SaveRefused::Failed));
         assert!(names(dir.path()).is_empty());
@@ -348,7 +378,9 @@ mod tests {
             asked.get() <= 3
         };
         let cancel = AtomicBool::new(false);
-        let end = place(&dest, &still, &cancel, |out| copy_stream(&src, out, &still, &cancel, &|_, _| {}));
+        let end = place(&dest, &still, &cancel, |out| {
+            copy_stream(&src, out, &still, &cancel, &|_, _| {})
+        });
         assert_eq!(end, Err(SaveRefused::NotSignedIn));
         assert_eq!(names(dir.path()), ["a.bin"]);
     }
@@ -361,7 +393,9 @@ mod tests {
         let dest = dir.path().join("copy.bin");
         let cancel = AtomicBool::new(false);
         let progress = |_, _| cancel.store(true, Ordering::SeqCst);
-        let end = place(&dest, &|| true, &cancel, |out| copy_stream(&src, out, &|| true, &cancel, &progress));
+        let end = place(&dest, &|| true, &cancel, |out| {
+            copy_stream(&src, out, &|| true, &cancel, &progress)
+        });
         assert_eq!(end, Err(SaveRefused::Cancelled));
         assert_eq!(names(dir.path()), ["a.bin"]);
     }
@@ -383,5 +417,58 @@ mod tests {
     fn save_copy_words_name_no_file_and_the_cap_in_megabytes() {
         assert!(SaveRefused::TooLarge { limit: IN_MEMORY_MAX }.words().contains("64 MB"));
         assert!(SaveRefused::Failed.words().starts_with("Not saved"));
+    }
+
+    /// Inner half of the sandbox proof: runs only in the child that `sandbox-exec` starts.
+    #[test]
+    fn sandbox_child_save() {
+        let Some(dest) = std::env::var_os("BB_SANDBOX_DEST") else {
+            return;
+        };
+        let dest = PathBuf::from(dest);
+        let end = place(&dest, &|| true, &AtomicBool::new(false), |out| {
+            write_all(out, b"whole", &|| true, &AtomicBool::new(false))
+        });
+        assert_eq!(end, Ok(()), "the save was refused inside the sandbox");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"whole");
+    }
+
+    /// The real save function, in a macOS sandbox that allows writing exactly the chosen file and the temp folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_copy_works_when_only_the_chosen_path_and_temp_may_be_written() {
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        let (out, tmp) = (base_path.join("out"), base_path.join("tmp"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = out.join("saved.txt");
+        let profile = format!(
+            "(version 1)(allow default)(deny file-write* (subpath \"{o}\"))(allow file-write* (literal \"{d}\"))(allow file-write* (subpath \"{t}\"))",
+            o = out.display(),
+            d = dest.display(),
+            t = tmp.display()
+        );
+        let exe = std::env::current_exe().unwrap();
+        let run = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile])
+            .arg(exe)
+            .args([
+                "--exact",
+                "engine_host::save_copy::tests::sandbox_child_save",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BB_SANDBOX_DEST", &dest)
+            .env("TMPDIR", &tmp)
+            .output();
+        let Ok(run) = run else { return };
+        let err = String::from_utf8_lossy(&run.stderr);
+        if err.contains("sandbox_apply") {
+            return; // the sandbox cannot be applied here (already sandboxed)
+        }
+        assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), err);
+        assert_eq!(names(&out), ["saved.txt"]);
+        assert!(names(&tmp).is_empty(), "the part file was left in temp");
     }
 }
