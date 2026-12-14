@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::finder_setup::error::{APP_DOMAIN, FpError, app_code};
+use crate::finder_setup::error::{app_code, FpError, APP_DOMAIN};
 use crate::host::EngineHost;
 
 /// Result of a best-effort working-set signal (task 1697).
@@ -33,6 +33,39 @@ pub trait FileProviderPort: Send + Sync + 'static {
         let _ = (item_id, read);
         false
     }
+
+    /// Mac-269: asks the system to download the whole item into Finder (materialise it), so it stays there as a normal
+    /// downloaded file after an open. May wait for the system: call it from a worker. `false`: not asked.
+    fn request_download(&self, item_id: &str) -> bool {
+        let _ = item_id;
+        false
+    }
+}
+
+/// Mac-269: after an open that downloaded a file from the server, asks Finder to keep it downloaded, so the next
+/// open (also after a relaunch) reads Finder's copy while its version is still the server's. Never waits: the
+/// ask goes out on a thread of its own (inline in a test build). No port installed, or not a Mac: nothing.
+pub(crate) fn request_finder_download(item_id: &str) {
+    if !local_copies_are_finders() {
+        return;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        port.request_download(item_id);
+        return;
+    }
+    let Some(port) = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else {
+        return;
+    };
+    let id = item_id.to_string();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = std::thread::Builder::new()
+        .name("beebeeb-keep-open".into())
+        .spawn(move || {
+            port.request_download(&id);
+        });
+    #[cfg(any(test, feature = "test-support"))]
+    port.request_download(&id);
 }
 
 /// Pure decision core for the runner's signal path: an operation batch that
@@ -118,6 +151,7 @@ thread_local! {
 pub struct FinderCopiesPort {
     copies: Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     signals: std::sync::atomic::AtomicUsize,
+    requested: Mutex<Vec<String>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -130,6 +164,14 @@ impl FinderCopiesPort {
 
     pub fn signals(&self) -> usize {
         self.signals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The item ids asked to be downloaded into Finder, in order.
+    pub fn requested(&self) -> Vec<String> {
+        self.requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -147,6 +189,14 @@ impl FileProviderPort for FinderCopiesPort {
         };
         drop(copies);
         read(&path);
+        true
+    }
+
+    fn request_download(&self, item_id: &str) -> bool {
+        self.requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(item_id.to_string());
         true
     }
 }

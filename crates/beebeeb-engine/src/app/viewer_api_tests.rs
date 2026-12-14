@@ -1359,3 +1359,39 @@ fn a_materialised_finder_copy_is_proved_by_the_first_open_and_read_here_by_the_s
     let contract = db.get_file_contract_state(NOTE).unwrap().unwrap();
     assert_eq!((contract.local_base_version, contract.local_hash.is_some()), (4, true));
 }
+
+/// Mac-269: a server download asks Finder to keep the file downloaded; once it is (Finder's copy holds the bytes at the
+/// version the row holds) the next open, with the memory cache dropped, reads Finder's copy; a newer server version
+/// is not served from the stale copy.
+#[test]
+fn a_second_open_reads_the_finder_copy_after_the_memory_cache_is_dropped_and_a_newer_version_is_fetched() {
+    use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    let fake = fake("second-open");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, None);
+    set_current_version(&db, NOTE, 4);
+    db.mark_content_unknown(NOTE).unwrap();
+    let finder = tempfile::tempdir().unwrap();
+    let finders_copy = finder.path().join("Invented note.txt");
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(NOTE, &finders_copy);
+    with_finder_copies(port.clone(), || {
+        // Online only: Finder has no bytes yet, so open 1 goes to the server.
+        assert!(!matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Opened(_))));
+        engine
+            .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
+            .expect("open 1's download");
+        assert_eq!(port.requested(), vec![NOTE.to_string()], "Finder was asked to keep the file");
+        // Finder downloads it (the system's fetch); a relaunch has no memory cache.
+        std::fs::write(&finders_copy, note_text()).unwrap();
+        db.record_local_baseline(NOTE, 4, &crate::engine_bridge::sha256_hex(&note_text())).unwrap();
+        super::wipe_opened_copies();
+        let second = opened(local(&engine, NOTE, NO_LIMIT));
+        assert_eq!(second.copy, OnThisPc::InSync);
+        assert_eq!(&*second.bytes, &note_text()[..], "served from Finder's copy");
+        // The server moved on: the stale copy is behind, never served.
+        set_current_version(&db, NOTE, 5);
+        assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)));
+    });
+}

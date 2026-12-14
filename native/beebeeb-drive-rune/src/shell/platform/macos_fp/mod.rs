@@ -27,4 +27,8 @@ impl FileProviderPort for FileProviderBridgePort {
     fn with_finder_copy(&self, item_id: &str, read: &mut dyn FnMut(&std::path::Path)) -> bool {
         bridge::with_finder_copy(item_id, read)
     }
+
+    fn request_download(&self, item_id: &str) -> bool {
+        materialise::request_download(item_id).is_ok()
+    }
 }
