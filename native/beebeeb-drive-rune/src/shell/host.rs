@@ -1531,5 +1531,5 @@ mod tests;
 mod rc2_keys_tests;
 
 #[cfg(test)]
-#[path = "host_tests_quit_end.rs"]
+#[path = "host_quit_end_tests.rs"]
 mod quit_end_tests;
