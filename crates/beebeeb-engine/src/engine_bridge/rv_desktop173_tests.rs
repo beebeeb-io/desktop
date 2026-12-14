@@ -319,7 +319,7 @@ fn c1_followup_a_shared_folder_thumbnail_opens_on_the_read_only_handle() {
     }
     let reader = |n: usize| {
         let db = Arc::new(StateDb::open_read_only(temp.path().join("db")).unwrap());
-        let bridge = EngineBridge::new(&crate::identity::REAL, db, writer.api.clone());
+        let bridge = EngineBridge::new(&crate::identity::TEST, db, writer.api.clone());
         for _ in 0..n {
             let got = runtime().block_on(bridge.fetch_thumbnail_to_memory(ID, "medium"));
             assert_eq!(
