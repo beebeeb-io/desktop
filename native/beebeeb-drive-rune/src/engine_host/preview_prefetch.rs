@@ -423,12 +423,14 @@ fn progress_line(out: &Filled, n: usize) {
 }
 
 /// The fill itself, on the calling thread. `photos` newest first; at most `per_minute` fetches a minute on `clock`.
-/// [`fill_paced`] on the real clock at [`FETCHES_PER_MINUTE`].
+/// [`fill_paced`] on the real clock at [`FETCHES_PER_MINUTE`]. Tests only: the app's fill is [`fill_yielding`].
+#[cfg(test)]
 pub fn fill<S: FillSource>(source: &S, session: SessionGeneration, photos: &[FillPhoto], poll: Duration) -> Filled {
     fill_paced(source, session, photos, poll, &SystemClock::new(), FETCHES_PER_MINUTE)
 }
 
-/// The fill with a grid that never asks.
+/// The fill with a grid that never asks. Tests only.
+#[cfg(test)]
 pub fn fill_paced<S: FillSource>(
     source: &S,
     session: SessionGeneration,
