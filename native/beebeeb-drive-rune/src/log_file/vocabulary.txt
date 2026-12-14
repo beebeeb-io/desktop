@@ -308,7 +308,6 @@ detail
 device
 device_folder_id
 device_id
-dialog
 did
 differ
 different
