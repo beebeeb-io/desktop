@@ -36,7 +36,7 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
 
     // The watch's period (`app::session_watch::SESSION_WATCH_PERIOD`) and the run that closes (`AUTH_EXPIRED_THRESHOLD`).
     const PERIOD: Duration = Duration::from_secs(30);
-    const RUN: usize = 3;
+    const RUN: usize = 1;
     const CHECK: &str = "GET /api/v1/auth/me";
 
     let hang_up = Reply::hang_up().status;

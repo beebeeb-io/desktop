@@ -628,10 +628,11 @@ fn a_read_that_fails_keeps_what_was_drawn_says_so_and_is_asked_again() {
     assert_eq!(source.identity().email, FIRST);
 }
 
-/// One 401 on one of the account's own calls is a call that failed (what was drawn stays, Try again). Only
-/// the engine's run of them ends the session, for both panes at once, and its next call that works reads again.
+/// Task drive-complete-mac-271: ONE 401 on one of the account's own calls is the end of the session (Beebeeb answers
+/// 401 for a session it deleted, nothing else): both panes say "Your session ended" at once, never "Loading", nothing
+/// is asked or sent after it, Sign out of Drive is answered Done, and a call of the engine that works reads again.
 #[test]
-fn one_401_is_a_read_that_failed_and_only_a_run_of_them_ends_the_session() {
+fn one_401_ends_the_session_for_every_pane_and_sign_out_still_finishes() {
     let server = server();
     let engine = signed_in(&server);
     let mut source = Source::new(engine.clone());
@@ -639,28 +640,13 @@ fn one_401_is_a_read_that_failed_and_only_a_run_of_them_ends_the_session() {
     opened(&mut source, Pane::Sessions);
     assert_eq!(ids(&source).len(), 3);
     server.read_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    for nth in 1..=2 {
-        source.reload(Pane::Sessions);
-        settle(&mut source);
-        assert_eq!(source.pane_state(Pane::Sessions), PaneState::Ready, "401 number {nth}");
-        assert_eq!(source.pane_state(Pane::Account), PaneState::Ready, "401 number {nth}");
-        assert_eq!(ids(&source).len(), 3, "401 number {nth}: the list stays");
-        assert_eq!(source.notice(), Some(NOT_REFRESHED), "401 number {nth}");
-        assert!(!engine.account_session_refused(), "401 number {nth}");
-    }
-    // The third in a row: the engine holds the session as ended, and so do both panes.
     source.reload(Pane::Sessions);
     settle(&mut source);
-    assert!(
-        engine.account_session_refused(),
-        "the account's calls count in the engine's run"
-    );
-    assert_eq!(source.pane_state(Pane::Sessions), PaneState::SessionEnded);
-    assert_eq!(source.pane_state(Pane::Account), PaneState::SessionEnded);
-    assert!(
-        source.sessions().is_empty(),
-        "nothing of the account for an ended session"
-    );
+    assert!(engine.account_session_refused(), "ONE 401 is the engine's word");
+    for pane in [Pane::Sessions, Pane::Account, Pane::Security, Pane::Name] {
+        assert_eq!(source.pane_state(pane), PaneState::SessionEnded, "{pane:?}: never Loading");
+    }
+    assert!(source.sessions().is_empty(), "nothing of the account for an ended session");
     assert_eq!(source.identity().email, "");
     assert_eq!(source.notice(), None);
     let asked = server.fake.routes().len();
@@ -686,29 +672,22 @@ fn one_401_is_a_read_that_failed_and_only_a_run_of_them_ends_the_session() {
     assert_eq!(source.pane_state(Pane::Sessions), PaneState::Ready);
     assert_eq!(ids(&source).len(), 3);
 
-    // A sign-out answered 401 once: not done, said so, and it can be sent again.
-    server.change_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    assert!(source.sign_out_device("s-phone"));
-    settle(&mut source);
-    assert_eq!(source.pane_state(Pane::Sessions), PaneState::Ready);
-    assert_eq!(source.notice(), Some(NOT_SIGNED_OUT));
-    assert_eq!(source.notice_action(), Some(TRY_AGAIN));
-    assert_eq!(ids(&source).len(), 3);
-    // A 401 is a no for certain: it is "couldn't", with the way back, also when the list cannot be read after it
-    // (never "couldn't confirm").
-    engine.note_call_for_test(false);
-    server.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
-    source.run_notice_action();
-    settle(&mut source);
-    assert_eq!(source.notice(), Some(NOT_SIGNED_OUT));
-    assert_eq!(source.notice_action(), Some(TRY_AGAIN));
-    server.read_mode.store(ANSWER, Ordering::SeqCst);
-    engine.note_call_for_test(false);
-    server.change_mode.store(ANSWER, Ordering::SeqCst);
-    source.run_notice_action();
-    settle(&mut source);
-    assert_eq!(source.notice(), Some(SIGNED_OUT));
-    assert_eq!(ids(&source), ["s-this", "s-web"]);
+    // Ended again: Sign out of Drive on the refused session is answered Done, and the session is gone.
+    engine.note_call_for_test(true);
+    assert!(engine.account_session_refused());
+    assert_eq!(source.sign_out_this_app(), SignOutAnswer::Pending);
+    let began = Instant::now();
+    let answer = loop {
+        source.pump();
+        if let Some(answer) = source.sign_out_result() {
+            break answer;
+        }
+        assert!(began.elapsed() < Duration::from_secs(15), "the sign-out never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(answer, SignOutAnswer::Done);
+    assert!(!engine.has_session());
+    assert_eq!(source.pane_state(Pane::Account), PaneState::SignedOut);
 }
 
 #[test]

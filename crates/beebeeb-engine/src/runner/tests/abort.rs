@@ -106,63 +106,32 @@ fn auth_health_starts_not_expired() {
 }
 
 #[test]
-fn auth_health_flips_expired_only_at_the_threshold_of_consecutive_auth_failures() {
+fn auth_health_flips_expired_at_the_first_auth_failure() {
+    // Task drive-complete-mac-271: Beebeeb answers 401 for a session it deleted and nothing else.
     let health = AuthHealth::new();
-    assert_eq!(AUTH_EXPIRED_THRESHOLD, 3, "test assumes the documented threshold");
-
+    assert_eq!(AUTH_EXPIRED_THRESHOLD, 1, "test assumes the documented threshold");
     health.note_result(Some(&auth_error()));
-    assert!(!health.is_expired(), "1 failure must not trip the banner");
-
-    health.note_result(Some(&auth_error()));
-    assert!(!health.is_expired(), "2 failures must not trip the banner");
-
-    health.note_result(Some(&auth_error()));
-    assert!(health.is_expired(), "the 3rd CONSECUTIVE auth failure must trip it");
+    assert!(health.is_expired(), "ONE 401 ends the session");
 }
 
 #[test]
-fn auth_health_non_auth_failures_neither_advance_nor_reset_the_streak() {
-    // A network blip / 5xx between two real 401s must not erase progress
-    // toward the threshold, and must not itself count as progress.
+fn auth_health_non_auth_failures_never_trip_it_and_never_clear_it() {
     let health = AuthHealth::new();
-
-    health.note_result(Some(&auth_error()));
-    health.note_result(Some(&auth_error()));
-    assert!(!health.is_expired());
-
     health.note_result(Some(&other_error()));
-    assert!(
-        !health.is_expired(),
-        "an unrelated error must not itself trip the banner"
-    );
-
-    // The streak must still be at 2 — one more REAL auth failure trips it.
-    health.note_result(Some(&auth_error()));
-    assert!(
-        health.is_expired(),
-        "the unrelated error must not have reset the streak back to 0"
-    );
-}
-
-#[test]
-fn auth_health_any_success_resets_the_streak_and_clears_expired() {
-    let health = AuthHealth::new();
-    health.note_result(Some(&auth_error()));
-    health.note_result(Some(&auth_error()));
+    assert!(!health.is_expired(), "a 5xx is not a refusal");
     health.note_result(Some(&auth_error()));
     assert!(health.is_expired());
+    health.note_result(Some(&other_error()));
+    assert!(health.is_expired(), "an unrelated error does not clear it");
+}
 
+#[test]
+fn auth_health_any_success_clears_expired() {
+    let health = AuthHealth::new();
+    health.note_result(Some(&auth_error()));
+    assert!(health.is_expired());
     health.note_result(None);
-    assert!(!health.is_expired(), "a success must clear an already-tripped banner");
-
-    // And the streak is genuinely back to 0, not just the flag flipped:
-    // two more failures alone must not re-trip it.
-    health.note_result(Some(&auth_error()));
-    health.note_result(Some(&auth_error()));
-    assert!(
-        !health.is_expired(),
-        "the streak must have been reset to 0, not left at 3"
-    );
+    assert!(!health.is_expired(), "a success must clear a tripped flag");
 }
 
 // ── Task 2521: one sync tick is one sample of the refusal run ──
@@ -199,60 +168,34 @@ fn failed_tick(why: anyhow::Error) -> crate::engine_bridge::SyncTickOutcome {
 }
 
 #[test]
-fn a_refused_pull_counts_once_per_tick_between_heartbeats() {
-    // What a running engine sees after the server ended its session: a refused beat, a tick whose pull was
-    // refused, another refused beat. Three in a row: the session is held as ended.
+fn one_refused_pull_or_beat_ends_the_session() {
+    let health = AuthHealth::new();
+    health.note_tick(&failed_tick(refused()));
+    assert!(health.is_expired(), "one refused tick");
     let health = AuthHealth::new();
     health.note_api_answer(Some(&refused()));
-    health.note_tick(&failed_tick(refused()));
-    assert!(!health.is_expired(), "two refusals are not yet the run");
-    health.note_api_answer(Some(&refused()));
-    assert!(
-        health.is_expired(),
-        "beat, refused tick, beat: the refused tick counted, it did not clear the run"
-    );
-
-    // Without a heartbeat (it never started): three refused ticks alone.
-    let health = AuthHealth::new();
-    for _ in 0..2 {
-        health.note_tick(&failed_tick(refused()));
-    }
-    assert!(!health.is_expired());
-    health.note_tick(&failed_tick(refused()));
-    assert!(health.is_expired(), "the third refused tick in a row");
+    assert!(health.is_expired(), "one refused beat or registration");
 }
 
 #[test]
-fn a_tick_whose_pull_came_back_clears_the_run() {
+fn a_tick_whose_pull_came_back_clears_it() {
     let health = AuthHealth::new();
-    for _ in 0..3 {
-        health.note_tick(&failed_tick(refused()));
-    }
+    health.note_tick(&failed_tick(refused()));
     assert!(health.is_expired());
     health.note_tick(&reached_tick());
-    assert!(!health.is_expired(), "an answer that came back clears the run");
-    health.note_tick(&failed_tick(refused()));
-    health.note_tick(&failed_tick(refused()));
-    assert!(!health.is_expired(), "back to 0, not left at 3");
+    assert!(!health.is_expired(), "an answer that came back clears it");
 }
 
 #[test]
-fn an_offline_or_5xx_tick_keeps_the_count() {
+fn an_offline_or_5xx_tick_decides_nothing() {
     let health = AuthHealth::new();
-    health.note_tick(&failed_tick(refused()));
-    health.note_tick(&failed_tick(refused()));
     health.note_tick(&failed_tick(answered(503, "unavailable")));
-    health.note_tick(&failed_tick(anyhow::anyhow!(
-        "error sending request: connection refused"
-    )));
-    // Not reached and no reason carried: proves nothing either way.
+    health.note_tick(&failed_tick(anyhow::anyhow!("error sending request: connection refused")));
     health.note_tick(&crate::engine_bridge::SyncTickOutcome::default());
     assert!(!health.is_expired(), "none of these is a refusal");
     health.note_tick(&failed_tick(refused()));
-    assert!(
-        health.is_expired(),
-        "and none of them cleared the two refusals before them"
-    );
+    health.note_tick(&failed_tick(answered(503, "unavailable")));
+    assert!(health.is_expired(), "and a 5xx after a refusal does not clear it");
 }
 
 #[test]
@@ -279,14 +222,14 @@ fn a_5xx_whose_body_mentions_401_is_not_a_refusal() {
 #[test]
 fn the_engines_own_calls_count_a_401_answer_and_clear_on_a_working_call() {
     let health = AuthHealth::new();
-    health.note_api_answer(Some(&refused()));
     health.note_api_answer(Some(&answered(503, "unavailable")));
+    assert!(!health.is_expired(), "a 5xx counts nothing");
     health.note_api_answer(Some(&refused()));
-    assert!(!health.is_expired(), "two refusals, a 5xx between them");
-    health.note_api_answer(Some(&refused()));
-    assert!(health.is_expired(), "the 5xx neither counted nor cleared");
+    assert!(health.is_expired(), "one 401 answer");
+    health.note_api_answer(Some(&answered(503, "unavailable")));
+    assert!(health.is_expired(), "a 5xx does not clear it");
     health.note_api_answer(None);
-    assert!(!health.is_expired(), "a call that worked clears the run");
+    assert!(!health.is_expired(), "a call that worked clears it");
 }
 
 #[test]

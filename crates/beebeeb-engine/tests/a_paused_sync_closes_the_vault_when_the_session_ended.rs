@@ -24,7 +24,7 @@ fn a_paused_engine_without_a_heartbeat_closes_the_vault_when_the_session_ended()
 
     // The engine's tick period (`runner::tick_loop::TICK_INTERVAL`) and the run that closes (`AUTH_EXPIRED_THRESHOLD`).
     const TICK: Duration = Duration::from_secs(30);
-    const RUN: usize = 3;
+    const RUN: usize = 1;
     // How long nothing may be sent after the close: more than one tick.
     const QUIET: Duration = Duration::from_secs(35);
 
