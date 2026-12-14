@@ -924,11 +924,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
         }
         // The same library as the pass that finished: no new pass (this read follows every sync check). The mark
         // is read off the rows as they are: no copy and no sort of the library unless a pass is to start.
-        let mark = super::thumbs::prefetch::library_mark(
-            photos
-                .iter()
-                .map(|p| (&p.id, p.modified_at, p.versions, p.bytes)),
-        );
+        let mark = super::thumbs::prefetch::library_mark(photos.iter().map(|p| (&p.id, p.modified_at, p.versions, p.bytes)));
         let fill = super::thumbs::prefetch::wanted(session, mark).then(|| {
             // Newest first: the order the background fill (dm-156) keeps pictures in.
             let mut order: Vec<_> = photos.iter().map(|p| (p.modified_at, p.id.clone(), p.video)).collect();
