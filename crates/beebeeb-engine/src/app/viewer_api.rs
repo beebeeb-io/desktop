@@ -46,6 +46,47 @@ use crate::state_db::FileStatus;
 #[path = "viewer_api_tests.rs"]
 mod tests;
 
+/// mac-252: the bytes `open_file_in_memory` downloaded, kept in memory only (never written anywhere) so the next open of
+/// the same version is served from here while Finder's copy stays dataless. At most [`OPENED_KEEP_FILES`] files and
+/// [`OPENED_KEEP_BYTES`] in all, oldest out first; wiped when the session ends ([`wipe_opened_copies`]).
+struct OpenedKept {
+    session: SessionGeneration,
+    file_id: String,
+    version: i64,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+static OPENED_KEPT: std::sync::Mutex<Vec<OpenedKept>> = std::sync::Mutex::new(Vec::new());
+const OPENED_KEEP_FILES: usize = 4;
+const OPENED_KEEP_BYTES: usize = 64 * 1024 * 1024;
+
+fn keep_opened_copy(session: SessionGeneration, file_id: &str, version: i64, bytes: &[u8]) {
+    if version <= 0 || bytes.len() > OPENED_KEEP_BYTES {
+        return;
+    }
+    let Ok(mut held) = OPENED_KEPT.lock() else { return };
+    held.retain(|k| !(k.file_id == file_id && k.session == session));
+    held.push(OpenedKept { session, file_id: file_id.to_string(), version, bytes: Zeroizing::new(bytes.to_vec()) });
+    // Oldest out first (dropping wipes the bytes).
+    while held.len() > OPENED_KEEP_FILES || held.iter().map(|k| k.bytes.len()).sum::<usize>() > OPENED_KEEP_BYTES {
+        held.remove(0);
+    }
+}
+
+fn opened_copy(session: SessionGeneration, file_id: &str, version: i64) -> Option<Zeroizing<Vec<u8>>> {
+    let held = OPENED_KEPT.lock().ok()?;
+    held.iter()
+        .find(|k| k.session == session && k.file_id == file_id && k.version == version)
+        .map(|k| k.bytes.clone())
+}
+
+/// The session ended (lock, sign-out, account switch): every kept open is wiped.
+pub(super) fn wipe_opened_copies() {
+    if let Ok(mut held) = OPENED_KEPT.lock() {
+        held.clear();
+    }
+}
+
 /// How often a download under way asks whether it was cancelled or its session ended.
 const ASK_EVERY: Duration = Duration::from_millis(50);
 
@@ -463,6 +504,24 @@ impl<C: CredentialStores> Engine<C> {
                 copy: OnThisPc::InSync,
             }));
         }
+        // mac-252: the bytes this run opened from the server at the version the row still holds, for the viewer only.
+        if recorded == OnThisPc::InSync
+            && !proving
+            && finders
+            && let Some(version) = self
+                .local_state()
+                .ok()
+                .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok())
+                .and_then(Result::ok)
+                .flatten()
+                .map(|contract| contract.current_version)
+            && let Some(bytes) = opened_copy(turn, file_id, version)
+            && bytes.len() as u64 <= max_bytes
+            && u64::try_from(entry.size_bytes).ok() == Some(bytes.len() as u64)
+        {
+            eprintln!("open: local copy is the bytes opened earlier this run (version {version})");
+            return Ok(LocalCopy::Opened(OpenedLocalCopy { session: turn, bytes, copy: OnThisPc::InSync }));
+        }
         // A copy of an older version than the one the local state holds is never
         // read: the viewer labels what it shows with that version, and an edit saved from older bytes under it
         // would replace the newer version without the two-versions question. Before the size check below: the
@@ -864,7 +923,44 @@ impl<C: CredentialStores> Engine<C> {
             return Err(OpenFileError::NotSignedIn);
         }
         self.prove_local_copy(file_id, version_before, max_bytes, cancel, &bytes);
+        // mac-252: only where Finder's copy is the local one (a Mac); elsewhere the copy on disk answers.
+        if crate::file_provider_port::local_copies_are_finders() {
+            keep_opened_copy(session, file_id, version_before, &bytes);
+        }
         Ok(OpenedFile { session, bytes })
+    }
+}
+
+#[cfg(test)]
+mod opened_kept_tests {
+    use super::*;
+
+    // One test: the store is process-wide, so parallel tests would wipe each other's entries.
+    #[test]
+    fn serves_same_version_and_session_only_bounded_and_wiped() {
+        wipe_opened_copies();
+        let s = SessionGeneration::for_test(7);
+        keep_opened_copy(s, "f1", 3, b"abc");
+        assert_eq!(opened_copy(s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"abc"[..]));
+        // The row moved on / another file: not served.
+        assert!(opened_copy(s, "f1", 4).is_none());
+        assert!(opened_copy(s, "f2", 3).is_none());
+        // Another session generation: not served.
+        let other = SessionGeneration::for_test(8);
+        assert!(opened_copy(other, "f1", 3).is_none());
+        // No version known: nothing kept.
+        keep_opened_copy(s, "f9", 0, b"x");
+        assert!(opened_copy(s, "f9", 0).is_none());
+        // At most four files, oldest out first.
+        for i in 0..6 {
+            keep_opened_copy(s, &format!("g{i}"), 1, b"z");
+        }
+        assert!(opened_copy(s, "g0", 1).is_none() && opened_copy(s, "g1", 1).is_none());
+        assert!(opened_copy(s, "g2", 1).is_some() && opened_copy(s, "g5", 1).is_some());
+        // The session end wipes it all.
+        wipe_opened_copies();
+        assert!(OPENED_KEPT.lock().unwrap().is_empty());
+        assert!(opened_copy(s, "g5", 1).is_none());
     }
 }
 

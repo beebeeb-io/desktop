@@ -211,6 +211,8 @@ impl<C: CredentialStores> Engine<C> {
         // A lock or a sign-out ends the screen lock's grant (and zeroizes its key copy) before anything else.
         let slot = self.office_slot();
         set_grant(&slot, None);
+        // mac-252: the bytes kept from earlier opens go with the session.
+        super::viewer_api::wipe_opened_copies();
         run_in(&slot, ending);
     }
 }
