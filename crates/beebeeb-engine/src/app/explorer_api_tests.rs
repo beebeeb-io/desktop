@@ -191,10 +191,7 @@ fn locked_the_command_frees_nothing_and_its_binding_is_removed() {
 fn a_session_the_server_ended_frees_nothing() {
     let f = fixture();
     signed_in(&f.engine, "user-a", "a@example.eu");
-    for _ in 0..3 {
-        let refused = anyhow::anyhow!("401 Unauthorized");
-        f.engine.acct.auth_health.note_result(Some(&refused));
-    }
+    f.engine.acct.auth_health.note_confirmed_refusal();
     assert!(
         f.engine.acct.auth_health.is_expired(),
         "precondition: the session ended"

@@ -5,8 +5,10 @@
 //! loopback that answers 401 `{"error":"unauthorized"}` (the fixture's `end-session` switch):
 //!
 //! - guards (e): a 500 and a dropped connection are failed calls and never set the session-ended flag;
-//! - (a): ONE `account_profile` / `account_basics` call answered 401 is `SessionEnded` and sets the flag;
-//! - (b): ONE refused device registration, and ONE refused sync tick, set the same flag;
+//! - (a): ONE `account_profile` / `account_basics` call answered 401 is `SessionEnded` and, `GET /auth/me` confirming, sets
+//!   the flag;
+//! - (b): ONE refused device registration, and ONE refused sync tick, make the session suspect, and `GET /auth/me`
+//!   (401 too) confirms it: the same flag (the session watcher asks; this test asks by hand);
 //! - (c): `sign_out_for` on that refused session, with the engine running, returns `Ok` within 10 s, the credential
 //!   store holds nothing afterwards, and the local files (`state.db`, `pending-uploads.json`) are kept as they were;
 //! - (d): the same while Beebeeb does not answer at all, and a read that does not answer is a failed read (`Offline`)
@@ -49,7 +51,9 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
                 match mode.load(Ordering::SeqCst) {
                     ME_500 if route == "GET /api/v1/auth/me" => Reply::error(500, "boom"),
                     ME_DROPPED if route == "GET /api/v1/auth/me" => Reply::hang_up(),
-                    DEVICE_401 if route == "POST /api/v1/clients/devices" => Reply::error(401, "unauthorized"),
+                    DEVICE_401 if route == "POST /api/v1/clients/devices" || route == "GET /api/v1/auth/me" => {
+                        Reply::error(401, "unauthorized")
+                    }
                     SILENT if req.bearer().is_some() => {
                         let until = Instant::now() + Duration::from_secs(90);
                         while !release.load(Ordering::SeqCst) && Instant::now() < until {
@@ -126,8 +130,12 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
         "the engine starts (its registration is refused)"
     );
     assert!(
-        common::wait_until(30, || s.engine.account_session_refused()),
-        "ONE refused device registration marks the session ended (routes: {:?})",
+        common::wait_until(30, || {
+            // The runner's 401 is a suspicion; `GET /auth/me` (401 here) confirms it, as the session watcher asks.
+            s.engine.confirm_suspected_refusal_for_test();
+            s.engine.account_session_refused()
+        }),
+        "ONE refused device registration, confirmed by /auth/me, marks the session ended (routes: {:?})",
         s.fake.routes()
     );
     let turn = s.engine.session_turn();
@@ -182,8 +190,11 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
     // The tick period is 30 s (`runner::tick_loop::TICK_INTERVAL`): ONE refused tick is enough.
     let ended = Instant::now();
     assert!(
-        common::wait_until(75, || s.engine.account_session_refused()),
-        "ONE refused sync tick marks the session ended (routes: {:?})",
+        common::wait_until(75, || {
+            s.engine.confirm_suspected_refusal_for_test();
+            s.engine.account_session_refused()
+        }),
+        "ONE refused sync tick, confirmed by /auth/me, marks the session ended (routes: {:?})",
         s.fake.routes()
     );
     println!(

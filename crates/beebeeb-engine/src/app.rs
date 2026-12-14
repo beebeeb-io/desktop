@@ -58,6 +58,7 @@ pub mod backup_devices_api;
 pub(crate) mod credential_stores;
 mod owed_online;
 mod session_revoke;
+mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
