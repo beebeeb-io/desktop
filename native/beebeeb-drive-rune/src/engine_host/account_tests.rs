@@ -793,6 +793,7 @@ fn a_session_the_engine_held_as_ended_is_asked_again_once_a_later_call_works() {
         "precondition: the engine's 401 streak"
     );
     let asked = server.fake.routes().len();
+    eprintln!("DBG before {:?}", server.fake.routes());
     source.opened(Pane::Account);
     let pumped = source.pump();
     assert_eq!(source.pane_state(Pane::Account), PaneState::SessionEnded);
@@ -803,6 +804,7 @@ fn a_session_the_engine_held_as_ended_is_asked_again_once_a_later_call_works() {
         "the window looks again: nothing else wakes it when the engine's flag clears"
     );
     source.reload(Pane::Account);
+    eprintln!("DBG after {:?}", server.fake.routes());
     assert_eq!(
         server.fake.routes().len(),
         asked,
