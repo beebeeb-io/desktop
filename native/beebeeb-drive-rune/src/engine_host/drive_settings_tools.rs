@@ -105,6 +105,18 @@ pub struct Os {
 }
 
 impl Os {
+    /// On a Mac the exported file is an ordinary local file and the draft a `mailto:` address: neither is a File Provider
+    /// item, which is all `open_path` and `reveal_in_file_explorer` know there ("macOS reports no location"). They go
+    /// through `NSWorkspace` (`signin::open_web_page`, `macos_open_url::reveal_file`), sandbox-safe.
+    #[cfg(target_os = "macos")]
+    pub fn real() -> Self {
+        Os {
+            reveal: crate::shell::platform::macos_open_url::reveal_file,
+            open_draft: |url| super::super::signin::open_web_page(url).is_ok(),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn real() -> Self {
         Os {
             reveal: |path| super::super::reveal_in_file_explorer(path, &|| true).is_ok(),
@@ -134,4 +146,23 @@ pub fn percent(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_os_tests {
+    use super::*;
+    use crate::shell::platform::macos_open_url::REVEALED;
+
+    /// 12-14: on a Mac the support draft and the reveal of the exported file reached `open.rs`'s File Provider registry,
+    /// which knows no `mailto:` address and no Downloads file: "macOS reports no location", nothing opened.
+    #[test]
+    fn the_real_os_opens_the_draft_and_shows_the_file_through_the_workspace() {
+        let os = Os::real();
+        let draft = draft_for("beebeeb-support-bundle-1.json");
+        assert!((os.open_draft)(&draft), "the draft opens");
+        assert_eq!(crate::engine_host::signin::OPENED.with(|o| o.borrow().clone()), vec![draft]);
+        let file = Path::new("/Users/invented/Downloads/beebeeb-support-bundle-1.json");
+        assert!((os.reveal)(file), "the file is shown");
+        assert_eq!(REVEALED.with(|r| r.borrow().clone()), vec![file.to_path_buf()]);
+    }
 }

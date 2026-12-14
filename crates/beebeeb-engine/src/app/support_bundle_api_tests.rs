@@ -167,3 +167,37 @@ fn sync_root_components_reach_the_name_scan() {
     let text = bundle["queue"]["last_error"].as_str().unwrap().to_string();
     assert_eq!(text, "sync root [name] is not allowed", "{text}");
 }
+
+/// 12-14: the signed Mac app is sandboxed, and `export_support_bundle_for` writes into the person's Downloads folder.
+/// Without this entitlement the sandbox refuses that write ("The bundle could not be saved in your Downloads folder").
+#[test]
+fn the_mac_entitlements_let_the_app_write_the_bundle_to_downloads() {
+    let plist = include_str!("../../../../packaging/macos/entitlements.plist");
+    let body = plist.split("<dict>").nth(1).expect("the plist has a dict");
+    let key = "<key>com.apple.security.files.downloads.read-write</key>";
+    let at = body
+        .find(key)
+        .unwrap_or_else(|| panic!("entitlements.plist lacks {key}"));
+    assert!(
+        body[at + key.len()..].trim_start().starts_with("<true/>"),
+        "the Downloads entitlement must be true"
+    );
+}
+
+/// The export writes the one redacted JSON file into the folder and nothing else beside it.
+#[test]
+fn the_export_writes_one_json_file_and_nothing_else() {
+    let engine = signed_in_engine("an-invented-bundle-slot-9");
+    let state = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let root = Path::new("/Users/alice/Library/CloudStorage/Beebeeb-Drive");
+    seeded(&engine, state.path(), "Tax 2025/aangifte.pdf", "failed", root);
+    let (path, _) = exported(&engine, out.path());
+    let names: Vec<_> = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with("beebeeb-support-bundle-") && names[0].ends_with(".json"));
+    assert_eq!(path.file_name().unwrap().to_string_lossy(), names[0]);
+}
