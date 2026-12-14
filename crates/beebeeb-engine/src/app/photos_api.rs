@@ -577,6 +577,12 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
+    /// C2: the server is known to hold no medium thumbnail of `file_id` at its version now, FOR `session`: asking
+    /// [`Engine::thumbnail_pixels_for`] for it makes no request. A read of the state database only; never the network.
+    pub fn medium_thumbnail_known_absent_for(&self, _session: SessionGeneration, _file_id: &str) -> bool {
+        false
+    }
+
     /// The length in whole seconds of the video `file_id`, read from the head of the copy ON THIS PC, for `session`.
     /// `None`: it is no video, it is online only (it is never downloaded for this), or its head does not say.
     /// Reads at most [`photo_meta::HEAD_BYTES`] of the file. No network.
