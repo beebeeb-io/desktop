@@ -203,6 +203,25 @@ pub trait Platform: Send + Sync {
         #[cfg(not(target_os = "macos"))]
         Err(PlatformError::NotBuilt("the folder picker"))
     }
+    /// Opens the OS's own picker for the Files window's Upload files... (several files) or Upload a folder...
+    /// (`folders`: one folder, everything in it), with `title`. BLOCKS until the person closed it: a worker's call.
+    /// `Ok(None)`: closed without a choice. The paths are the person's own: never logged. A Mac has its NSOpenPanel;
+    /// Windows has a folder picker for the folder case; there is no several-files picker there yet.
+    #[allow(clippy::needless_return)] // the return ends the macOS branch; the other OSes have the tail below
+    fn pick_upload(&self, _title: &str, _folders: bool) -> Result<Option<Vec<std::path::PathBuf>>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            return macos_panels::pick_files(_title, _folders).map_err(PlatformError::Os);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if _folders {
+            return self
+                .pick_folder(_title, std::path::Path::new(""))
+                .map(|folder| folder.map(|folder| vec![folder]));
+        } else {
+            Err(PlatformError::NotBuilt("the files picker"))
+        }
+    }
     /// Opens the OS's own file picker for one picture this PC decodes, in `start` (photo previews' "Choose
     /// photo"). BLOCKS: a worker's call. `Ok(None)`: closed without a file. Never logged.
     fn pick_photo(&self, _title: &str, _start: &std::path::Path) -> Result<Option<std::path::PathBuf>, PlatformError> {

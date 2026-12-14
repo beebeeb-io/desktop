@@ -103,8 +103,8 @@ impl StateDb {
     ) -> Result<String> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Only `handle_rename` (Windows) queues these ops, so other builds skip the query.
-        let held: Option<(String, Option<String>)> = if cfg!(any(target_os = "windows", test, feature = "test-support"))
+        // Only `handle_rename` (Windows) and the Mac window's own rename (`enqueue_app_rename`) queue these ops, so other builds skip the query.
+        let held: Option<(String, Option<String>)> = if cfg!(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))
         {
             tx.prepare_cached(
                 "SELECT path, parent_id FROM files

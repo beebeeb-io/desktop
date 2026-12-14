@@ -771,6 +771,50 @@ impl StateDb {
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
+    /// The window's own rename or move on a Mac (the Files window's changes reach the engine through the Finder-write
+    /// queue, never the folder): `op` queued, the row (and a folder's descendants, by path prefix) moved to `new_path` and
+    /// `new_parent_id`, and the change logged for the working set, all in ONE transaction, so the list shows the row at
+    /// once and Finder is told. A file's op carries `metadata.local_rename`, which holds the row against a stale pull
+    /// until the op is sent. `old_path` is the path as the row stores it.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub fn enqueue_app_rename(
+        &self,
+        op: &PendingOperation,
+        file_id: &str,
+        old_path: &str,
+        new_path: &str,
+        new_parent_id: Option<&str>,
+    ) -> Result<FinderEnqueue> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if finder_accepts_closed_conn(&tx)? {
+            return Ok(FinderEnqueue::AcceptsClosed);
+        }
+        let old_parent: Option<String> = tx
+            .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        insert_operation_conn(&tx, op)?;
+        tx.execute(
+            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+            params![file_id, new_path, new_parent_id],
+        )?;
+        // A folder's descendants keep their folder: only the leading part of their path changes.
+        tx.execute(
+            "UPDATE files SET path = ?3 || substr(path, length(?2) + 1)
+             WHERE substr(path, 1, length(?2) + 1) = ?2 || '/'",
+            params![file_id, old_path, new_path],
+        )?;
+        let kind = if old_parent.as_deref() == new_parent_id {
+            FpChangeKind::Modified
+        } else {
+            FpChangeKind::Reparented
+        };
+        record_file_change_conn(&tx, file_id, kind, old_parent)?;
+        tx.commit()?;
+        Ok(FinderEnqueue::Queued)
+    }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.
     pub fn has_queued_local_rename(&self, file_id: &str) -> Result<bool> {

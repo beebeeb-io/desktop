@@ -88,6 +88,9 @@ pub mod setup_api;
 pub mod speed_test_api;
 // Storage use and quota from the server.
 mod new_file_api;
+// The Files window's changes on a Mac, through the Finder-write queue.
+#[cfg(target_os = "macos")]
+pub mod queued_files_api;
 mod storage_usage_api;
 pub mod support_bundle_api;
 // A link to one of the account's files, for the native Files window's Copy link.

@@ -1,0 +1,239 @@
+//! The Files window's changes on a Mac, on the real engine and the real source (`EngineFilesSource::new_folder`,
+//! `new_file`, `rename`, `move_to`, `duplicate`, `upload`), with the sync folder EMPTY as it is on a Mac (the person's
+//! files are in the system's File Provider storage) and a local state that holds the parent rows. Each change must be
+//! a queued write for the right parent id and name, listed at once (the row is in the state), and NOTHING is written
+//! under the empty sync folder. Every name is invented.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use beebeeb_engine::account_binding::Identity;
+use beebeeb_engine::app::{Engine, EngineConfig};
+use beebeeb_engine::host::ChannelHost;
+use beebeeb_engine::identity::TEST;
+use beebeeb_engine::runner::EngineRunner;
+use beebeeb_engine::signin::memory_store::MemoryCredentials;
+use beebeeb_engine::state_db::{FileEntry, FileStatus, ItemKind, OperationKind, PendingOperation, StateDb};
+use beebeeb_engine::sync_view::Start;
+use beebeeb_engine::test_api::fake_account::{start_fake, FakeAccount, TEST_PHRASE};
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::engine_host::EngineFilesSource;
+use crate::frames::files::source::FilesSource;
+
+const PASSWORD: &str = "an invented password for window edits";
+const DIR: &str = "a0000000-0000-4000-8000-000000000801";
+const OTHER_DIR: &str = "a0000000-0000-4000-8000-000000000802";
+const INSIDE: &str = "a0000000-0000-4000-8000-000000000803";
+const TOP: &str = "a0000000-0000-4000-8000-000000000804";
+const SUB_DIR: &str = "a0000000-0000-4000-8000-000000000805";
+
+struct Set {
+    source: EngineFilesSource<MemoryCredentials>,
+    engine: Arc<Engine<MemoryCredentials>>,
+    root: PathBuf,
+    db_path: PathBuf,
+    _dir: tempfile::TempDir,
+    _sync: tempfile::TempDir,
+    _fake: beebeeb_engine::test_api::FakeApi,
+    _running: tokio::runtime::Runtime,
+}
+
+fn put(db: &StateDb, id: &str, path: &str, kind: ItemKind, parent: Option<&str>) {
+    let entry = FileEntry {
+        file_id: id.to_string(),
+        path: path.to_string(),
+        status: FileStatus::Local,
+        size_bytes: 10,
+        modified_at: 1_794_000_000,
+        content_hash: None,
+        remote_updated_at: 1_794_000_000,
+        parent_id: None,
+        item_kind: kind,
+    };
+    let parent = parent.map(str::to_string);
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.item_kind = entry.item_kind.clone();
+        contract.parent_id = parent;
+    })
+    .unwrap();
+}
+
+/// A signed-in engine, sync "running", the sync folder EMPTY, the state holding `Dir/`, `Other Dir/`, `Dir/inside.txt`,
+/// `top.txt` and `Dir/Sub/`.
+fn set(tag: &str) -> Set {
+    let (account, phrase) = FakeAccount::register(&format!("window-edits-{tag}@example.eu"), PASSWORD, TEST_PHRASE);
+    let account = Arc::new(account);
+    let fake = start_fake(account.clone());
+    let (host, _messages) = ChannelHost::new(|| {});
+    let config = EngineConfig {
+        account_id: format!("window-edits-slot-{tag}"),
+        state_dir: crate::engine_host::tests::process_state_dir(),
+        api_base: fake.base.clone(),
+    };
+    let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the engine opens");
+    engine.restore();
+    let engine = Arc::new(engine);
+    engine
+        .sign_in_password(&account.email, Zeroizing::new(PASSWORD.into()))
+        .expect("the fake accepts the password");
+    engine.unlock_with_phrase(Zeroizing::new(phrase)).expect("the phrase unlocks");
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let db = StateDb::open(&db_path).unwrap();
+    put(&db, DIR, "Invented Dir", ItemKind::Folder, None);
+    put(&db, OTHER_DIR, "Invented Other", ItemKind::Folder, None);
+    put(&db, INSIDE, "Invented Dir/inside.txt", ItemKind::File, Some(DIR));
+    put(&db, TOP, "top.txt", ItemKind::File, None);
+    put(&db, SUB_DIR, "Invented Dir/Sub", ItemKind::Folder, Some(DIR));
+    db.set_owner(&Identity::new(Some(&account.user_id), Some(&account.email))).unwrap();
+    drop(db);
+    engine.use_local_state_for_test(db_path.clone());
+    let sync = tempfile::tempdir().unwrap();
+    engine.use_running_root_for_test(sync.path().to_path_buf());
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let task = runtime.spawn(std::future::pending::<()>());
+    let active = engine.accounts().active_account().expect("the account");
+    *active.engine.try_lock().expect("the engine slot is free") = Some(EngineRunner::for_test_with_task(task));
+    engine.set_view_for_test(|view| view.start = Start::Running);
+    let root = engine.sync_root().expect("a sync folder");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "a Mac's sync folder is empty");
+    Set {
+        source: EngineFilesSource::new(engine.clone()),
+        engine,
+        root,
+        db_path,
+        _dir: dir,
+        _sync: sync,
+        _fake: fake,
+        _running: runtime,
+    }
+}
+
+impl Set {
+    fn db(&self) -> StateDb {
+        StateDb::open(&self.db_path).unwrap()
+    }
+    fn ops(&self) -> Vec<PendingOperation> {
+        self.db().list_due_operations(i64::MAX / 2).unwrap()
+    }
+    fn names_in(&self, parent: Option<&str>) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .db()
+            .children_of(parent)
+            .unwrap()
+            .into_iter()
+            .map(|(e, _)| e.path.trim_matches('/').rsplit('/').next().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+    fn nothing_under_the_root(&self) {
+        assert_eq!(std::fs::read_dir(&self.root).unwrap().count(), 0, "nothing was written under the sync folder");
+    }
+    fn op_of(&self, kind: OperationKind, parent: Option<&str>) -> Option<PendingOperation> {
+        self.ops().into_iter().find(|op| op.kind == kind && op.parent_id.as_deref() == parent)
+    }
+}
+
+fn item(id: &str, name: &str, is_folder: bool) -> DriveItem {
+    DriveItem {
+        id: id.to_string(),
+        parent_id: None,
+        name: name.to_string(),
+        is_folder,
+        size: Some(10),
+        child_count: None,
+        modified_at: String::new(),
+        mime: None,
+        has_thumbnail: false,
+        shared_type: None,
+        shared_badges: Vec::new(),
+        pc_status: None,
+        is_protected: false,
+    }
+}
+
+#[test]
+fn new_folder_in_a_subfolder_is_a_queued_create_under_the_parents_id() {
+    let mut set = set("nf");
+    assert_eq!(set.source.new_folder(Some(DIR), "Invented made"), Ok(()));
+    assert!(set.names_in(Some(DIR)).contains(&"Invented made".to_string()), "the list shows the row");
+    assert!(set.op_of(OperationKind::CreateFolder, Some(DIR)).is_some(), "a queued create under Dir");
+    set.nothing_under_the_root();
+    // At the top, and a taken name (in any case) is refused.
+    assert_eq!(set.source.new_folder(None, "Invented top made"), Ok(()));
+    assert!(set.names_in(None).contains(&"Invented top made".to_string()));
+    assert_eq!(set.source.new_folder(Some(DIR), "INVENTED MADE"), Err(ActionError::NameTaken));
+    set.nothing_under_the_root();
+}
+
+#[test]
+fn new_file_in_a_subfolder_is_a_queued_upload_listed_at_once() {
+    let mut set = set("nfile");
+    assert_eq!(set.source.new_file(Some(DIR), "Invented note.txt"), Ok(()));
+    assert!(set.names_in(Some(DIR)).contains(&"Invented note.txt".to_string()));
+    let op = set.op_of(OperationKind::UploadVersion, Some(DIR)).expect("a queued upload under Dir");
+    assert!(op.payload_path.is_some_and(|p| std::path::Path::new(&p).exists()), "the bytes are staged");
+    set.nothing_under_the_root();
+    assert_eq!(set.source.new_file(Some(DIR), "invented NOTE.txt"), Err(ActionError::NameTaken));
+}
+
+#[test]
+fn rename_is_a_queued_rename_and_the_row_shows_the_new_name_at_once() {
+    let mut set = set("rn");
+    assert_eq!(set.source.rename(&item(INSIDE, "inside.txt", false), "Invented renamed.txt"), Ok(()));
+    assert!(set.names_in(Some(DIR)).contains(&"Invented renamed.txt".to_string()));
+    assert!(!set.names_in(Some(DIR)).contains(&"inside.txt".to_string()));
+    assert!(set.ops().iter().any(|op| op.kind == OperationKind::RenameFile && op.file_id.as_deref() == Some(INSIDE)));
+    // A folder: its row and what is under it.
+    assert_eq!(set.source.rename(&item(DIR, "Invented Dir", true), "Invented Dir 2"), Ok(()));
+    let below = set.db().get_file(SUB_DIR).unwrap().unwrap();
+    assert_eq!(below.path, "Invented Dir 2/Sub", "a folder's rows follow it");
+    set.nothing_under_the_root();
+}
+
+#[test]
+fn move_is_a_queued_move_under_the_new_parent() {
+    let mut set = set("mv");
+    assert_eq!(set.source.move_to(&[item(TOP, "top.txt", false)], Some(OTHER_DIR)), Ok(()));
+    assert!(set.names_in(Some(OTHER_DIR)).contains(&"top.txt".to_string()));
+    assert!(!set.names_in(None).contains(&"top.txt".to_string()));
+    assert!(set.op_of(OperationKind::MoveFile, Some(OTHER_DIR)).is_some(), "a queued move under Other");
+    // A folder never moves into itself.
+    assert_eq!(set.source.move_to(&[item(DIR, "Invented Dir", true)], Some(SUB_DIR)), Err(ActionError::Failed));
+    set.nothing_under_the_root();
+}
+
+#[test]
+fn duplicate_is_a_queued_create_beside_the_item_with_its_bytes() {
+    let set = set("dup");
+    set.engine
+        .queued_duplicate_using(&[INSIDE.to_string()], &|_| Ok(b"invented bytes".to_vec()))
+        .expect("queued");
+    assert!(set.names_in(Some(DIR)).contains(&"inside - Copy.txt".to_string()));
+    let op = set.op_of(OperationKind::UploadVersion, Some(DIR)).expect("a queued upload under Dir");
+    assert_eq!(std::fs::read(op.payload_path.unwrap()).unwrap(), b"invented bytes");
+    set.nothing_under_the_root();
+}
+
+#[test]
+fn files_and_folders_from_this_pc_are_queued_creates_in_the_folder() {
+    let mut set = set("drop");
+    let from = tempfile::tempdir().unwrap();
+    let file = from.path().join("Invented drop.txt");
+    std::fs::write(&file, b"dropped").unwrap();
+    let folder = from.path().join("Invented dropped dir");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("deep.txt"), b"deep").unwrap();
+    assert_eq!(set.source.upload(Some(DIR), &[file.clone(), folder]), Ok(()));
+    assert!(set.names_in(Some(DIR)).contains(&"Invented drop.txt".to_string()));
+    assert!(set.names_in(Some(DIR)).contains(&"Invented dropped dir".to_string()));
+    let made = set.db().children_of(Some(DIR)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Invented dropped dir")).unwrap().0;
+    assert!(set.names_in(Some(&made.file_id)).contains(&"deep.txt".to_string()), "the folder's file is in it");
+    // The same file again gets a numbered name, never the first one's place.
+    assert_eq!(set.source.upload(Some(DIR), &[file]), Ok(()));
+    assert!(set.names_in(Some(DIR)).contains(&"Invented drop (2).txt".to_string()));
+    set.nothing_under_the_root();
+}
