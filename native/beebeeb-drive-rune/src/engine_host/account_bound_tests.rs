@@ -58,6 +58,10 @@ pub(super) fn bound() -> Bound {
         let route = req.route();
         let authed = req.bearer() == Some(account_in.session_token.as_str());
         match route.as_str() {
+            // A session Beebeeb ended refuses every call, the confirmation of a 401 (`GET /auth/me`) too.
+            "GET /api/v1/auth/me" if mode_in.load(Ordering::SeqCst) == SESSION_ENDED => {
+                Reply::error(401, "unauthorized")
+            }
             "GET /api/v1/me/profile" if authed => {
                 Reply::ok(json!({ "username": null, "display_name": *name_in.lock().unwrap() }))
             }
