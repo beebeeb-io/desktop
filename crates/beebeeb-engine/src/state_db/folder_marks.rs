@@ -13,6 +13,14 @@ use std::collections::HashSet;
 const TRIMMED_PATH_INDEX: &str = "idx_files_trimmed_path";
 
 impl StateDb {
+    /// mac-267: run `read` holding the connection lock once. The calls it makes on this thread take the lock again
+    /// at once (it is re-entrant for the thread that holds it), so a folder read waits behind the other threads'
+    /// reads one time, not at each of its steps.
+    pub fn with_lock_held<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _hold = self.0.hold();
+        read()
+    }
+
     /// [`Self::unreadable_name_ids`] for the children of `parent_id` (root when `None`).
     pub fn unreadable_name_ids_in_folder(&self, parent_id: Option<&str>) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");

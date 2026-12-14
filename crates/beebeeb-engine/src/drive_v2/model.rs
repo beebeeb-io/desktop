@@ -563,6 +563,48 @@ pub fn children_of(
     Ok((page, total))
 }
 
+/// What one read of a folder gives the window (mac-267): its rows, the folder itself and its crumbs.
+pub struct FolderRead {
+    pub rows: Vec<DriveItem>,
+    pub folder: Option<FileEntry>,
+    pub crumbs: Vec<Crumb>,
+    /// Milliseconds the rows, the places and the crumbs took (counts only, for the log line).
+    pub children_ms: u128,
+    pub places_ms: u128,
+    pub crumbs_ms: u128,
+}
+
+/// The whole folder, name ascending, as the window shows it: rows, marks, shared places and crumbs in ONE hold of the
+/// state's connection (mac-267). Under Finder listings each separate call waited its turn behind them (RC46: 1.8-3 s
+/// for a folder of 1 row); one hold waits once. The rows are the ones `children_of` and `case_place::mark_shared_places`
+/// give. `sync_root`: `None` skips the shared-places mark.
+pub fn folder_read(
+    db: &StateDb,
+    folder_id: Option<&str>,
+    sync_root: Option<&std::path::Path>,
+) -> Result<FolderRead, DriveError> {
+    db.with_lock_held(|| {
+        let started = std::time::Instant::now();
+        let (mut rows, _total) = children_of(db, folder_id, Sort::default(), 0, usize::MAX)?;
+        let children_ms = started.elapsed().as_millis();
+        if let Some(sync_root) = sync_root {
+            super::case_place::mark_shared_places(db, sync_root, &mut rows);
+        }
+        let places_ms = started.elapsed().as_millis() - children_ms;
+        let folder = resolve_folder(db, folder_id)?;
+        let crumbs = crumbs(db, folder.as_ref())?;
+        let crumbs_ms = started.elapsed().as_millis() - children_ms - places_ms;
+        Ok(FolderRead {
+            rows,
+            folder,
+            crumbs,
+            children_ms,
+            places_ms,
+            crumbs_ms,
+        })
+    })
+}
+
 /// `drive_details`. `versionCount` is the current version number the server recorded (the version
 /// list itself is `drive_versions`); a folder has none.
 pub fn details(db: &StateDb, id: &str) -> Result<ItemDetails, DriveError> {
