@@ -120,11 +120,18 @@ impl Kind {
     }
 }
 
+/// How long a read may be out before the pane stops waiting for it: the engine bounds each call at 20 s (it answers
+/// `Offline` then), so a read still out after this means its worker is stuck, and the pane says "could not load"
+/// with Try again, never "Loading" for good. A stuck worker's late answer is still taken in when it comes.
+const READ_BOUND: Duration = Duration::from_secs(25);
+
 /// Where the reads of one kind stand.
 #[derive(Default)]
 struct Reads {
     /// The read on its way, by number.
     reading: Option<u64>,
+    /// When that read was sent ([`READ_BOUND`]).
+    started: Option<Instant>,
     /// When the last read answered with a value (a failed read never stamps this).
     read_at: Option<Instant>,
     /// The session the last read failed for. With a value still held (and drawn) for that session, the pane
@@ -422,10 +429,12 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                 },
             ),
         };
+        let now = self.now();
         let reads = self.reads_of(kind);
         reads.asked_for = Some(turn);
         if started {
             reads.reading = Some(number);
+            reads.started = Some(now);
             reads.failed_for = None;
         } else {
             log("account: could not start a thread for a read");
@@ -475,6 +484,33 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         reads.read_at = None;
         reads.failed_for = Some(session);
         reads.offline = error == AccountCallError::Offline;
+    }
+
+    /// A read that has been out longer than [`READ_BOUND`] is a failed read (offline, Try again): the pane never
+    /// stays on "Loading" because a worker did not answer. `true`: one was given up on.
+    fn give_up_on_stuck_reads(&mut self) -> bool {
+        let (now, turn) = (self.now(), self.engine.session_turn());
+        let mut any = false;
+        for kind in [Kind::Overview, Kind::Sessions] {
+            let stuck = {
+                let reads = self.reads_of(kind);
+                reads.reading.is_some()
+                    && reads
+                        .started
+                        .is_some_and(|at| now.saturating_duration_since(at) >= READ_BOUND)
+            };
+            if stuck {
+                self.reads_of(kind).reading = None;
+                self.read_failed(
+                    kind,
+                    Some((turn, account_of(&self.engine))),
+                    AccountCallError::Offline,
+                    false,
+                );
+                any = true;
+            }
+        }
+        any
     }
 
     fn take_in(&mut self, answer: Answer) {
@@ -812,6 +848,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             self.take_in(answer);
             changed = true;
         }
+        changed |= self.give_up_on_stuck_reads();
         let turn = self.engine.session_turn();
         let refused = self.refused();
         if refused != self.was_refused {

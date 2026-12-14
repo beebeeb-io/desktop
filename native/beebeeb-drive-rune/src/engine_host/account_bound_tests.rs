@@ -289,15 +289,18 @@ fn a_name_beebeeb_did_not_take_is_said_and_never_drawn() {
     opened(&mut source, Pane::Name);
     for (mode, why) in [
         (SERVER_ERROR, NameWhy::Refused),
-        (SESSION_ENDED, NameWhy::Refused),
         (DROP_CONNECTION, NameWhy::Offline),
+        (SESSION_ENDED, NameWhy::Refused), // last: the 401 ends the session
     ] {
         server.mode.store(mode, Ordering::SeqCst);
         assert_eq!(source.save_name(NEW_NAME), NameAnswer::Pending, "{mode}");
         assert_eq!(name_answer(&mut source), Some(NameAnswer::NotSaved(why)), "{mode}");
         assert_eq!(server.name.lock().unwrap().as_deref(), Some(FIRST_NAME), "{mode}");
-        assert_eq!(source.identity().name, FIRST_NAME, "{mode}");
+        if mode != SESSION_ENDED {
+            assert_eq!(source.identity().name, FIRST_NAME, "{mode}");
+        }
     }
+    assert!(source.engine.account_session_refused(), "the 401 ended the session");
 }
 
 #[test]

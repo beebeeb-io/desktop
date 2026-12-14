@@ -28,7 +28,7 @@ fn refused_sync_ticks_close_the_vault_and_nothing_syncs_after() {
 
     // The engine's tick period (`runner::tick_loop::TICK_INTERVAL`) and the run that closes (`AUTH_EXPIRED_THRESHOLD`).
     const TICK: Duration = Duration::from_secs(30);
-    const RUN: usize = 3;
+    const RUN: usize = 1;
     // How long nothing may sync after the close: more than one tick.
     const QUIET: Duration = Duration::from_secs(35);
 

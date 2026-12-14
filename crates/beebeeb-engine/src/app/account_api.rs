@@ -11,8 +11,9 @@
 //!
 //! One rule for "Beebeeb no longer accepts this session", for the engine's own loop and for these calls: every
 //! call here that was sent notes how it ended in the engine's run of 401s (`AuthHealth`), once per call and only
-//! while the session is still the one it was asked with. One 401 is a call that failed; a run of them makes the
-//! engine hold the session as ended ([`Engine::account_session_refused`]), and then nothing more is asked
+//! while the session is still the one it was asked with. ONE 401 makes the engine hold the session as ended
+//! ([`Engine::account_session_refused`]; Beebeeb answers 401 for a session it deleted and for nothing else, task
+//! drive-complete-mac-271), and then nothing more is asked
 //! ([`AccountCallError::SessionEnded`] without a request); a call that works clears the run. A host draws "your
 //! session ended" from that one flag, never from a single answer.
 //!
@@ -119,6 +120,15 @@ impl<C: CredentialStores> Engine<C> {
     pub fn note_call_for_test(&self, refused: bool) {
         let refusal = anyhow::anyhow!("401 Unauthorized");
         self.acct.auth_health.note_result(refused.then_some(&refusal));
+    }
+
+    /// Test builds only: the account's record that an engine stop was never confirmed (its task may still run with
+    /// the keys), as an engine that did not stop in time leaves it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_unconfirmed_engine_stop_for_test(&self) {
+        self.acct
+            .engine_stop_unconfirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// WRITES: end one session of the account, the one path of [`Engine::revoke_account_session`], with a 404
@@ -242,10 +252,10 @@ impl<C: CredentialStores> Engine<C> {
         // No vault key: these calls decrypt nothing. The token is moved (not copied) into the client, which wipes
         // it when it is dropped.
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = match self.runtime.block_on(call(api)) {
+        let answer = match self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api)) {
             Ok(value) if refused(&value) => Err(AccountCallError::SessionEnded),
             Ok(value) => Ok(value),
-            Err(error) => Err(kind_of(&error)),
+            Err(kind) => Err(kind),
         };
         if !self.note_for_session(session, answer.as_ref().err().copied()) {
             return Err(AccountCallError::NotSignedIn);
@@ -264,7 +274,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AccountCallError::NotSignedIn);
         }
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = self.runtime.block_on(call(api)).map_err(|error| kind_of(&error));
+        let answer = self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api));
         // How the change ended is the caller's whatever the session did since; only the run of 401s is not
         // touched for a session that moved on.
         self.note_for_session(listed_under, answer.as_ref().err().copied());

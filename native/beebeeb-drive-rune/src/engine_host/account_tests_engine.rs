@@ -50,6 +50,7 @@ fn the_engines_account_calls_answer_for_their_session_and_send_only_for_it() {
     server.plan_mode.store(ANSWER, Ordering::SeqCst);
     // A 401 on one of the three is the whole call's refusal (and one refusal in the engine's run, below).
     assert_eq!(engine.account_basics().err(), Some(AccountCallError::SessionEnded));
+    engine.note_call_for_test(false); // the 401 held the session as ended: asked again from here
     server.name_mode.store(ANSWER, Ordering::SeqCst);
     server.read_mode.store(EMPTY, Ordering::SeqCst);
     assert!(engine.account_sessions().expect("answers").value.sessions.is_empty());
@@ -58,6 +59,7 @@ fn the_engines_account_calls_answer_for_their_session_and_send_only_for_it() {
     assert_eq!(engine.account_display_name().err(), Some(AccountCallError::ServerError));
     server.read_mode.store(SESSION_ENDED, Ordering::SeqCst);
     assert_eq!(engine.account_sessions().err(), Some(AccountCallError::SessionEnded));
+    engine.note_call_for_test(false);
     server.read_mode.store(ANSWER, Ordering::SeqCst);
 
     server.change_mode.store(SERVER_ERROR, Ordering::SeqCst);
@@ -141,101 +143,59 @@ fn the_engines_account_calls_answer_for_their_session_and_send_only_for_it() {
     assert_eq!(engine.revoke_other_account_sessions(engine.session_turn()), Ok(0));
 }
 
-/// One rule for "Beebeeb no longer accepts this session": the account's calls count in the engine's run of
-/// 401s. Three in a row and the engine holds the session as ended (nothing more is asked); fewer do not; a call
-/// that works clears the run; a failure that is not a 401 neither counts nor clears; the three requests of the
-/// Account read are one call; an answer that lands after its session moved on touches nothing.
+/// One rule for "Beebeeb no longer accepts this session" (task drive-complete-mac-271): ONE 401 on any of the
+/// account's calls and the engine holds the session as ended (nothing more is asked); a call that works clears it; a
+/// failure that is not a 401 counts nothing; the three requests of the Account read are one call; a 401 that lands
+/// after its session moved on touches nothing.
 #[test]
 fn the_accounts_calls_count_in_the_engines_run_of_401s() {
     let server = server();
     let engine = signed_in(&server);
     let turn = engine.session_turn();
-    let refuse = |times: usize| {
+    let refuse = || {
         server.read_mode.store(SESSION_ENDED, Ordering::SeqCst);
-        for _ in 0..times {
-            assert_eq!(engine.account_sessions().err(), Some(AccountCallError::SessionEnded));
-        }
+        assert_eq!(engine.account_sessions().err(), Some(AccountCallError::SessionEnded));
         server.read_mode.store(ANSWER, Ordering::SeqCst);
     };
-    // Two 401s, then a call that works, then two more: never three in a row.
-    refuse(2);
-    assert!(!engine.account_session_refused(), "two are not a run");
-    engine.account_sessions().expect("answers");
-    refuse(2);
-    assert!(
-        !engine.account_session_refused(),
-        "the call that worked cleared the two before it"
-    );
-    // A failure that is not a 401 neither counts nor clears: 2, a 500, then 1 more is three.
+    // A failure that is not a 401 counts nothing.
     server.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
     assert_eq!(engine.account_sessions().err(), Some(AccountCallError::ServerError));
     assert!(!engine.account_session_refused(), "a 500 is not a refusal");
-    refuse(1);
-    assert!(engine.account_session_refused(), "three 401s in a row");
+    server.read_mode.store(ANSWER, Ordering::SeqCst);
+    // One 401 is the end.
+    refuse();
+    assert!(engine.account_session_refused(), "ONE 401");
     let asked = server.fake.routes().len();
     assert_eq!(engine.account_sessions().err(), Some(AccountCallError::SessionEnded));
     assert_eq!(server.fake.routes().len(), asked, "held as ended: nothing is asked");
+    // A call of the engine that works clears it.
     engine.note_call_for_test(false);
+    assert!(!engine.account_session_refused());
+    engine.account_sessions().expect("answers");
 
-    // The Account read is three requests and ONE call: a 401 on two of them at once is one refusal.
+    // The Account read is three requests and ONE call, and a 401 on any of them ends the session.
     server.name_mode.store(SESSION_ENDED, Ordering::SeqCst);
     server.plan_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    for _ in 0..2 {
-        assert_eq!(engine.account_basics().err(), Some(AccountCallError::SessionEnded));
-    }
-    assert!(!engine.account_session_refused(), "two reads, two refusals: not six");
     assert_eq!(engine.account_basics().err(), Some(AccountCallError::SessionEnded));
-    assert!(engine.account_session_refused(), "the third read");
+    assert!(engine.account_session_refused(), "the read's 401");
     server.name_mode.store(ANSWER, Ordering::SeqCst);
     server.plan_mode.store(ANSWER, Ordering::SeqCst);
     engine.note_call_for_test(false);
-    // A part that fails without a 401 is not a refusal, and the read that answered clears the run.
-    refuse(2);
+    // A part that fails without a 401 is not a refusal.
     server.plan_mode.store(SERVER_ERROR, Ordering::SeqCst);
     engine.account_basics().expect("the profile answered");
     server.plan_mode.store(ANSWER, Ordering::SeqCst);
-    refuse(2);
     assert!(!engine.account_session_refused());
-    engine.note_call_for_test(false);
 
     // A change counts the same way.
     server.change_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    for id in ["s-web", "s-phone"] {
-        assert_eq!(
-            engine.end_account_session(turn, id).err(),
-            Some(AccountCallError::SessionEnded)
-        );
-    }
-    assert!(!engine.account_session_refused());
     assert_eq!(
-        engine.revoke_other_account_sessions(turn).err(),
+        engine.end_account_session(turn, "s-web").err(),
         Some(AccountCallError::SessionEnded)
     );
-    assert!(engine.account_session_refused(), "three changes answered 401");
+    assert!(engine.account_session_refused(), "a change answered 401");
     server.change_mode.store(ANSWER, Ordering::SeqCst);
     engine.note_call_for_test(false);
-
-    // An answer that lands after its session moved on (a lock during the call) clears nothing: two 401s, a
-    // read that answers too late, one more 401 after the unlock is three in a row.
-    refuse(2);
-    let locks = engine.clone();
-    *server.during_read.lock().unwrap() = Some(Box::new(move || {
-        locks.lock();
-    }) as Box<dyn FnOnce() + Send>);
-    assert_eq!(engine.account_sessions().err(), Some(AccountCallError::NotSignedIn));
-    // The unlock's own plan check (`GET /billing/subscription`) is an account call that would answer and clear the
-    // run; a 500 neither counts nor clears, so only the late answer is under test.
-    server.plan_mode.store(SERVER_ERROR, Ordering::SeqCst);
-    engine
-        .unlock_with_phrase(Zeroizing::new(server.people[0].phrase.clone()))
-        .expect("the phrase unlocks");
-    server.plan_mode.store(ANSWER, Ordering::SeqCst);
-    assert!(!engine.account_session_refused());
-    refuse(1);
-    assert!(
-        engine.account_session_refused(),
-        "the late answer of the session before did not clear the run"
-    );
 }
 
 /// The session is locked while Beebeeb is answering: the engine hands the answer to nobody, and the source

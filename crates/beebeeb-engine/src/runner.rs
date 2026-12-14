@@ -429,7 +429,7 @@ async fn run(
     // `session_id` is cloned into the producer task AND kept here so the
     // teardown below can post a final "stopped" beat under the same session.
     let mut heartbeat: Option<(oneshot::Sender<()>, JoinHandle<()>, String)> =
-        match register_session(&api, &sync_root).await {
+        match register_session(&api, &sync_root, &auth_health).await {
             Some((session_id, interval)) => {
                 let (hb_cancel_tx, hb_cancel_rx) = oneshot::channel::<()>();
                 let handle = spawn_heartbeat_producer(

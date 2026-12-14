@@ -2,14 +2,17 @@
 
 use super::*;
 
-/// After this many CONSECUTIVE auth (401) failures across a session's
-/// heartbeat + sync-tick API calls, [`AuthHealth::expired`] flips true and
-/// `sync_status` starts reporting `auth_expired: true` — the trigger for the
-/// persistent "You're signed out on this device" banner (task 1546 Codex
-/// round 2, finding 5 / lead decision). ANY successful call resets the
-/// streak to 0 (and clears `expired`) — a single working request means the
-/// session is fine again.
-pub(super) const AUTH_EXPIRED_THRESHOLD: u32 = 3;
+/// After this many CONSECUTIVE auth (401) answers across a session's
+/// device registration, heartbeat, sync-tick and account calls,
+/// [`AuthHealth::expired`] flips true and `sync_status` starts reporting
+/// `auth_expired: true` — the trigger for the persistent "You're signed out on
+/// this device" banner and for the sign-in screen. ONE is enough (task
+/// drive-complete-mac-271): Beebeeb answers 401 for exactly one thing, a session
+/// it deleted (a password change, a sign-out, an expiry), and after one refused
+/// tick the engine waits 30 minutes for the next, so a run of three never came.
+/// A 500 or a dropped connection is not a 401 and never counts. ANY successful
+/// call clears `expired` — a single working request means the session is fine again.
+pub(super) const AUTH_EXPIRED_THRESHOLD: u32 = 1;
 
 /// Shared, per-account auth-health tracker (task 1546 Codex round 2, finding
 /// 5). Fed by BOTH the heartbeat producer's `post_heartbeat` calls and the
@@ -456,11 +459,20 @@ pub(super) fn normalize_sync_path(sync_root: &Path) -> String {
 /// path logs and returns `None`, and the caller simply runs the engine without
 /// a heartbeat producer. The Bandwidth view degrades to "no live session" — the
 /// sync engine itself is unaffected.
-pub(super) async fn register_session(api: &ApiClient, sync_root: &Path) -> Option<(String, i32)> {
+pub(super) async fn register_session(
+    api: &ApiClient,
+    sync_root: &Path,
+    auth_health: &AuthHealth,
+) -> Option<(String, i32)> {
     let hostname = hostname_or_unknown();
     let device = match api.register_device(&hostname, platform_str(), bb_version()).await {
-        Ok(d) => d,
+        Ok(d) => {
+            auth_health.note_api_answer(None);
+            d
+        }
         Err(e) => {
+            // A 401 here is Beebeeb refusing the session itself (a 5xx or no answer decides nothing).
+            auth_health.note_api_answer(Some(&e));
             tracing::warn!(error = %e, "client device registration failed; running engine without heartbeat telemetry");
             return None;
         }

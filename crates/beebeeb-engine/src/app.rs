@@ -1132,7 +1132,14 @@ impl<C: CredentialStores> Engine<C> {
         {
             let _ = self.stop_proofs().await; // Not ended in time: its seat refuses starts, the sign-out goes on.
             if unfinished_sign_out::a_task_may_hold_the_keys(&self.acct, self.stop_holding_step().await) {
-                return Err(account_binding::ENGINE_STOP_UNCONFIRMED.to_string());
+                // A session Beebeeb already refuses (it answered 401: a password change, a sign-out elsewhere, an
+                // expiry) has nothing a task could still do with it: the stop that was not confirmed in time is
+                // forced, not a refusal (a person must not be stuck on a dead session). Every other session keeps
+                // the rule: an unconfirmed stop deletes nothing.
+                if !self.account_session_refused() {
+                    return Err(account_binding::ENGINE_STOP_UNCONFIRMED.to_string());
+                }
+                tracing::warn!("sign-out: the engine stop was not confirmed, and the session is already refused; going on");
             }
             // Past the gate (a refused sign-out deletes nothing), the session still in memory: its recent searches.
             let _ = self.delete_own_recent_searches_at_session_end(self.acct.session_generation());
