@@ -201,7 +201,7 @@ fn listing_by_parent_equals_the_scan_listing_field_by_field() {
         v
     };
     assert_eq!(ids(FP_ROOT_APPLE), ["a", "bk", "docs", "empty"]);
-    assert_eq!(ids(FP_TRASH_APPLE), ["gone", "gone-root", "old"]);
+    assert_eq!(ids(FP_TRASH_APPLE), ["gone", "gone-root", "old", "orphan-trash"]);
     assert_eq!(ids("docs"), ["n", "sub"]);
     assert_eq!(ids("old"), ["oldc", "oldd"]);
     assert_eq!(ids("dev"), ["pics"]);
