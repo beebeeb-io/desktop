@@ -83,3 +83,27 @@ fn pressing_make_starts_the_upgrade_and_the_notice_says_it_is_being_made() {
     assert!(text(&rt, "ph-older-text").is_some_and(|words| words.contains("being made")));
     assert_eq!(make_words(&rt), None);
 }
+
+/// 2026-12-14: a photo with no stored preview and no thumbnail left an EMPTY grey box on the stage. Its original is
+/// asked for by itself (once), and until a picture is there the box says why.
+#[test]
+fn a_photo_with_no_preview_and_no_thumbnail_opens_its_original_and_never_shows_an_empty_box() {
+    let mut ui = Ui::new(Box::new(FixturePhotos::new().without_pictures()));
+    ui.open_tile(super::super::source::board::HARBOUR.0, super::super::source::board::HARBOUR.1);
+    ui.take_intents();
+    let id = ui.viewer.as_ref().unwrap().id;
+    assert!(ui.open_original_for_empty_stage(), "the original is asked for");
+    assert_eq!(ui.take_intents(), vec![super::super::Intent::DownloadOriginal(id)]);
+    assert!(!ui.open_original_for_empty_stage(), "once per photo");
+    let rt = runtime_of(ui);
+    assert_eq!(text(&rt, "ph-empty-words").as_deref(), Some("Opening the photo\u{2026}"));
+}
+
+#[test]
+fn a_photo_with_no_preview_says_so_in_words_before_its_original_is_asked_for() {
+    let mut ui = Ui::new(Box::new(FixturePhotos::new().without_pictures()));
+    ui.open_tile(super::super::source::board::HARBOUR.0, super::super::source::board::HARBOUR.1);
+    ui.take_intents();
+    let rt = runtime_of(ui);
+    assert!(text(&rt, "ph-empty-words").is_some_and(|words| words.starts_with("No preview")));
+}

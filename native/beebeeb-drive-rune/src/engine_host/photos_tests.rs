@@ -1067,13 +1067,50 @@ fn the_original_reports_its_progress_then_swaps_the_picture_in_and_stop_keeps_no
 /// with words to say; the formats that open are asked for as before.
 #[test]
 fn w31_an_original_no_decoder_here_opens_is_refused_by_name_before_any_download() {
-    for name in ["IMG_0001.HEIC", "a.heic", "b.heif", "c.dng", "d.cr2", "e.arw"] {
+    // A Mac opens a HEIC itself (see the test below); a RAW and every HEIC elsewhere go by the helper.
+    let refused: &[&str] = if cfg!(target_os = "macos") {
+        &["c.dng", "d.cr2", "e.arw"]
+    } else {
+        &["IMG_0001.HEIC", "a.heic", "b.heif", "c.dng", "d.cr2", "e.arw"]
+    };
+    for name in refused {
         assert!(original_refused_for(name).is_some(), "{name}");
     }
+    #[cfg(not(target_os = "macos"))]
     assert!(original_refused_for("a.heic").unwrap().starts_with("HEIC photos can"));
     for name in ["a.jpg", "b.JPEG", "c.png", "d.gif", "e.webp"] {
         assert_eq!(original_refused_for(name), None, "{name}");
     }
+}
+
+/// 2026-12-14 (the owner's Mac): the Original tab of an iPhone HEIC said "HEIC photos can't be shown at full size on
+/// this Mac yet": the name check asked the media helper, which has no HEIC decoder on a Mac. A Mac decodes it with
+/// ImageIO in the Office service, as for thumbnails.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_heic_original_is_not_refused_on_a_mac() {
+    for name in ["IMG_0001.HEIC", "a.heic", "b.heif"] {
+        assert_eq!(original_refused_for(name), None, "{name}");
+    }
+}
+
+/// The real HEIC fixture (64 x 32, left half red, right half blue) through `decode`, the path the Original tab
+/// takes, in the real Office service helper (found beside the test binary, or at `BB_OFFICE_HELPER`).
+/// Ignored in a plain run: outside a bundle the helper's deny-default profile denies macOS's HEVC decoder and it
+/// answers `Damaged` (measured, `beebeeb-office-render/tests/sandbox_macos.rs`; `decode_at` then says `None`, the
+/// same as the Office service not being there). Run it with `--ignored` where the helper is the app's XPC service.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "HEVC decodes only in the app's XPC service, not under a plain test sandbox"]
+fn a_real_heic_original_decodes_to_its_pixels_on_a_mac() {
+    const PHOTO: &[u8] = include_bytes!("../../../beebeeb-office-render/tests/fixtures/photo-64x32.heic");
+    if crate::engine_host::office_host::helper_exe().is_none() {
+        let from = std::env::var_os("BB_OFFICE_HELPER").expect("no Office helper beside the test binary: set BB_OFFICE_HELPER");
+        let beside = std::env::current_exe().unwrap().with_file_name(crate::engine_host::office_host::HELPER_EXE);
+        std::fs::copy(from, beside).unwrap();
+    }
+    let pixels = decode(PHOTO).expect("a Mac decodes a HEIC");
+    assert_eq!(pixels.size(), (64, 32));
 }
 
 // ---------------------------------------------------------------------------
