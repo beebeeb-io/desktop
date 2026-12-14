@@ -1377,8 +1377,8 @@ fn a_second_open_reads_the_finder_copy_after_the_memory_cache_is_dropped_and_a_n
     let port = Arc::new(FinderCopiesPort::default());
     port.put(NOTE, &finders_copy);
     with_finder_copies(port.clone(), || {
-        // Online only: Finder has no bytes yet, so open 1 goes to the server.
-        assert!(!matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Opened(_))));
+        // Online only: Finder has no bytes yet, so open 1 goes to the server (the store is process-wide: start empty).
+        super::wipe_opened_copies();
         engine
             .open_file_in_memory(NOTE, NO_LIMIT, &|_, _| {}, &AtomicBool::new(false))
             .expect("open 1's download");
