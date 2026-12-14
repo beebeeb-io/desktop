@@ -3,6 +3,17 @@
 use super::*;
 
 impl EngineBridge {
+    /// mac-258: one line per File Provider create the engine queued, so a Finder create that never
+    /// reached the engine shows by its absence (mac-255 had none to look for). The kind only: no
+    /// name and no id. An ignored create (a temporary Finder item) queued nothing and logs nothing.
+    /// The IPC create calls it with the engine's answer; the create paths themselves are pinned
+    /// (`refusals_3`).
+    pub fn log_finder_create_queued(outcome: &FinderWriteOutcome, kind: &'static str) {
+        if matches!(outcome, FinderWriteOutcome::Queued { ignored: false, .. }) {
+            tracing::info!(kind = %kind, "finder create: queued");
+        }
+    }
+
     pub fn queue_finder_create(&self, target: FinderWriteTarget) -> anyhow::Result<FinderWriteOutcome> {
         self.queue_finder_create_from(target, None)
     }
@@ -241,20 +252,13 @@ impl EngineBridge {
         target: FinderWriteTarget,
         contents: Option<&std::fs::File>,
     ) -> anyhow::Result<FpWrite> {
-        let kind = match target.kind {
-            FinderWriteItemKind::Folder => "folder",
-            FinderWriteItemKind::File => "file",
-        };
-        let write = if target.kind == FinderWriteItemKind::Folder {
-            self.queue_finder_create_from(target, contents).map(FpWrite::plain)?
-        } else {
-            self.queue_file_provider_create_retiring(target, contents, None)
-                .map_err(land_error_to_anyhow)?
-                .map(|(write, _)| write)
-                .ok_or_else(|| anyhow::anyhow!("a create that retires no parked write is never refused as moved"))?
-        };
-        log_finder_create_queued(&write.outcome, kind);
-        Ok(write)
+        if target.kind == FinderWriteItemKind::Folder {
+            return self.queue_finder_create_from(target, contents).map(FpWrite::plain);
+        }
+        self.queue_file_provider_create_retiring(target, contents, None)
+            .map_err(land_error_to_anyhow)?
+            .map(|(write, _)| write)
+            .ok_or_else(|| anyhow::anyhow!("a create that retires no parked write is never refused as moved"))
     }
 
     /// Task 2190 ("Keep both", review-169 #3): [`Self::queue_file_provider_create_from`], taking the
@@ -564,14 +568,5 @@ impl EngineBridge {
             return Err(anyhow::Error::new(ThumbnailNotYet));
         }
         self.fetch_thumbnail_to_memory(&file_id, variant).await
-    }
-}
-
-/// mac-258: one line per File Provider create the engine queued, so a Finder create that never
-/// reached the engine shows by its absence (mac-255 had none to look for). The kind only: no name
-/// and no id. An ignored create (a temporary Finder item) queued nothing and logs nothing.
-fn log_finder_create_queued(outcome: &FinderWriteOutcome, kind: &'static str) {
-    if matches!(outcome, FinderWriteOutcome::Queued { ignored: false, .. }) {
-        tracing::info!(kind, "finder create: queued");
     }
 }

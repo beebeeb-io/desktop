@@ -508,6 +508,7 @@ impl Connection {
                     parse_write_kind_name(&target.kind)
                 );
                 let (work_db, work_bridge) = (self.db.clone(), self.bridge.clone());
+                let kind_name = parse_write_kind_name(&target.kind);
                 let deletion_conflict = request.deletion_conflict;
                 let template_identifier = request.template_identifier;
                 let template_content_version = request.template_content_version;
@@ -543,6 +544,10 @@ impl Connection {
                                 .queue_finder_create_from(target, opened)
                                 .map(crate::engine_bridge::FpWrite::plain)
                         };
+                        if let Ok(write) = &result {
+                            // mac-258: `finder create: queued kind=..`, the engine's half of the trail.
+                            crate::engine_bridge::EngineBridge::log_finder_create_queued(&write.outcome, kind_name);
+                        }
                         let response = write_outcome_response("create", &work_db, result);
                         drop(staged);
                         response
