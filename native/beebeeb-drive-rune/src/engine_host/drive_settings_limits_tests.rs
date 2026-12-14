@@ -405,3 +405,21 @@ fn bandwidth_pane_shows_the_live_rate_read_from_the_transfer_board() {
     assert_eq!(pane.download.speed, Some(("500".into(), "KB/s".into())));
     assert_eq!(pane.now, "Syncing");
 }
+
+#[test]
+fn app_activity_shows_the_transfers_the_board_counts() {
+    let fake = Fake::new();
+    *fake.board.lock().unwrap() = Some((0, 0));
+    let mut source = source(&fake, Arc::new(FakePlatform::default()));
+    source.opened(Pane::Diagnostics);
+    settle(&mut source);
+    // `settle` may have taken the first sample already; this one is a minute on.
+    let t0 = Instant::now() + Duration::from_secs(60);
+    assert!(source.activity_tick(t0), "a sample is due");
+    // 20 MB up and 5 MB down moved in the 10 seconds since: the next sample shows them, as Bandwidth does.
+    *fake.board.lock().unwrap() = Some((20_000_000, 5_000_000));
+    assert!(source.activity_tick(t0 + Duration::from_secs(10)));
+    let rows = source.activity.rows();
+    assert_eq!(rows[2].now, "2.0 MB/s", "upload");
+    assert_eq!(rows[3].now, "500 KB/s", "download");
+}

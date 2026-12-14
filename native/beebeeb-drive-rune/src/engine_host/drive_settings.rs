@@ -553,6 +553,9 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     rate_at: Option<Instant>,
     /// The board's last totals and when they were read: the next read's difference is the live rate.
     totals: Option<(Instant, u64, u64)>,
+    /// App activity's own reads of the board (the same totals Bandwidth's "Right now" takes, kept apart so the two panes do not
+    /// share a baseline).
+    activity_totals: Option<(Instant, u64, u64)>,
     insights: Insights,
     keep: Keep,
     /// When insights were last answered: `opened(Insights)` re-asks when this is older than [`INSIGHTS_FRESH_FOR`].
@@ -612,6 +615,32 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         }
     }
 
+    /// One App activity tick at `now` (the pump's clock, handed in so a test holds it): a sample when one is due.
+    fn activity_tick(&mut self, now: Instant) -> bool {
+        let engine = &self.engine;
+        let totals = &mut self.activity_totals;
+        // The live rate, as Bandwidth takes it: what the transfer board's running transfers moved since the last sample.
+        // (The heartbeat's 20-second sample in state.db is only the fallback: it is an average of a window that may have
+        // been quiet, and is absent when this PC could not register a sync session.)
+        let rates = || {
+            let board = engine.transfer_totals();
+            let last = totals.take();
+            let Some((up, down)) = board else {
+                return read_rate(&**engine).unwrap_or((0, 0));
+            };
+            *totals = Some((now, up, down));
+            match last {
+                Some((at, last_up, last_down)) if now > at => {
+                    let secs = (now - at).as_secs_f64();
+                    let per_s = |new: u64, old: u64| (new.saturating_sub(old) as f64 / secs) as u64;
+                    (per_s(up, last_up), per_s(down, last_down))
+                }
+                _ => (0, 0),
+            }
+        };
+        self.activity.tick(now, rates)
+    }
+
     /// One look at the live rate at `now`, while Bandwidth is shown: read when the last read is [`RATE_EVERY`] old
     /// (or there is none), over the time since that read. `now` is the pump's clock, handed in so a test holds it.
     /// `true`: the rate drawn changed.
@@ -655,6 +684,7 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             rate: None,
             rate_at: None,
             totals: None,
+            activity_totals: None,
             insights: Insights::Loading,
             keep: Keep::Failed,
             insights_at: None,
@@ -1240,19 +1270,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             changed |= self.pump_rate(Instant::now());
         }
         if sampling {
-            let engine = &self.engine;
-            let rates = || {
-                engine
-                    .local_state(|db| db.latest_bandwidth_sample())
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                    .map_or((0, 0), |s| {
-                        let secs = u64::from(s.period_secs.max(1));
-                        (s.up_bytes / secs, s.down_bytes / secs)
-                    })
-            };
-            changed |= self.activity.tick(Instant::now(), rates);
+            changed |= self.activity_tick(Instant::now());
         }
         (changed, !self.idle() || sampling || rate_wanted)
     }

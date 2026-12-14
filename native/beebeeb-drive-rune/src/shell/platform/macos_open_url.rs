@@ -55,5 +55,31 @@ pub(crate) fn open_url(url: &str) -> Result<(), ()> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The files `reveal_file` was asked to show on this thread (tests only: a test build shows nothing).
+    pub(crate) static REVEALED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Shows an ordinary local file (one the app itself wrote, not a File Provider item) in Finder, selected, through
+/// `NSWorkspace activateFileViewerSelectingURLs:`: one `NSURL`, never a child process. `false`: no usable path.
+pub(crate) fn reveal_file(path: &std::path::Path) -> bool {
+    use objc2_foundation::{NSString, NSURL};
+    let Some(text) = path.to_str() else { return false };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(text));
+    #[cfg(test)]
+    {
+        let _ = url;
+        REVEALED.with(|r| r.borrow_mut().push(path.to_path_buf()));
+    }
+    #[cfg(not(test))]
+    {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSArray;
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+    }
+    true
+}
+
+#[cfg(test)]
 #[path = "macos_open_url_tests.rs"]
 mod tests;
