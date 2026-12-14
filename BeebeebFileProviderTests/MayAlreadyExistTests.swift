@@ -16,19 +16,20 @@ func runMayAlreadyExistChecks() {
     let parent = NSFileProviderItemIdentifier("namespace:my_files")
 
     // Replays one create of report.txt; returns the completion and the items it queued as a new version.
+    // `find` answers as the daemon's FindFileProviderChild does: the child with that name and kind.
     func replay(_ contents: URL?, kind: BeebeebItemKind = .file, listed: [BeebeebProviderItem]) throws
         -> (FileProviderExtension.QueuedWriteCompletion?, [String])
     {
         var queued: [String] = []
-        let completion = try FileProviderExtension.resolveMayAlreadyExist(
+        let answer = try FileProviderExtension.resolveMayAlreadyExist(
             parent: parent, filename: "report.txt", kind: kind, contents: contents,
-            list: { _ in listed },
+            find: { _, name, kind in listed.first { $0.filename == name && $0.kind == kind } },
             queueNewVersion: { existing in
                 queued.append(existing.identifier)
                 return WriteQueueResult(item: item1697Versions(content: "8:local", metadata: "m2"), ignored: false, message: "queued")
             }
         )
-        return (completion, queued)
+        return (answer?.completion, queued)
     }
 
     check("dm89: an offline-edited file replayed with mayAlreadyExist is uploaded as a new version, never dropped") {
@@ -57,6 +58,70 @@ func runMayAlreadyExistChecks() {
         try expect(matched?.item?.itemIdentifier.rawValue == "1697-item" && folderQueued.isEmpty, "a folder matches by name and kind")
         let (none, noneQueued) = try replay(same, listed: [])
         try expect(none == nil && noneQueued.isEmpty, "no server item: the create goes ahead")
+    }
+
+    check("mac258: the check asks the daemon for the one child by parent, name and kind; another item is never used") {
+        var asked: [String] = []
+        func find(_ answer: BeebeebProviderItem?) -> (NSFileProviderItemIdentifier, String, BeebeebItemKind) throws -> BeebeebProviderItem? {
+            { parent, name, kind in
+                asked.append("\(parent.rawValue)|\(name)|\(kind.rawValue)")
+                return answer
+            }
+        }
+        let folder = item1697(capabilities: 0, kind: .folder)
+        let matched = try FileProviderExtension.resolveMayAlreadyExist(
+            parent: parent, filename: folder.filename, kind: .folder, contents: nil, find: find(folder),
+            queueNewVersion: { _ in throw BeebeebIPCError.daemonUnavailable }
+        )
+        try expect(asked == ["namespace:my_files|\(folder.filename)|folder"], "one question, by parent, name and kind: \(asked)")
+        try expect(matched?.action == .returnExisting && matched?.completion.item?.itemIdentifier.rawValue == "1697-item", "the folder is the server's")
+        // An answer under another name or kind is no match: the create goes ahead, nothing is returned in its place.
+        let wrongName = try FileProviderExtension.resolveMayAlreadyExist(
+            parent: parent, filename: "other-\(folder.filename)", kind: .folder, contents: nil, find: find(folder),
+            queueNewVersion: { _ in throw BeebeebIPCError.daemonUnavailable }
+        )
+        let wrongKind = try FileProviderExtension.resolveMayAlreadyExist(
+            parent: parent, filename: folder.filename, kind: .file, contents: nil, find: find(folder),
+            queueNewVersion: { _ in throw BeebeebIPCError.daemonUnavailable }
+        )
+        try expect(wrongName == nil && wrongKind == nil, "another item is not the one being created")
+        // An edited file is answered as a new version, and says so for the log.
+        let edited = try write(Data(repeating: 0x62, count: 120), "edited-258.txt", in: dir)
+        let upload = try FileProviderExtension.resolveMayAlreadyExist(
+            parent: parent, filename: server.filename, kind: .file, contents: edited, find: find(server),
+            queueNewVersion: { _ in WriteQueueResult(item: item1697Versions(content: "8:local", metadata: "m2"), ignored: false, message: "queued") }
+        )
+        try expect(upload?.action == .uploadNewVersion, "an edit is a new version")
+    }
+
+    check("mac258: the create log lines carry closed values only") {
+        try expect(
+            ExtensionLog.createBeginLine(options: 0, kind: .folder) == .init(options: 0, kind: "folder")
+                && ExtensionLog.createBeginLine(options: 1, kind: .file) == .init(options: 1, kind: "file"),
+            "create begin: the options and the kind"
+        )
+        try expect(
+            ExtensionLog.createAnsweredLine(ms: 12, outcome: .queued, error: nil) == .init(ms: 12, outcome: "queued", error: nil),
+            "a queued create"
+        )
+        try expect(ExtensionLog.createAnsweredLine(ms: 3, outcome: .newVersion, error: nil).outcome == "new_version", "new_version")
+        try expect(ExtensionLog.createAnsweredLine(ms: -5, outcome: .existing, error: nil).ms == 0, "a clock step never logs a negative time")
+        let unreachable = NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.serverUnreachable.rawValue)
+        let failed = ExtensionLog.createAnsweredLine(ms: 40, outcome: .queued, error: unreachable)
+        try expect(
+            failed == .init(ms: 40, outcome: "error", error: .init(domain: NSFileProviderErrorDomain, code: -1004)),
+            "an error is outcome=error with its code, whatever the path, got \(failed)"
+        )
+    }
+
+    check("mac258: an item without a name is never handed to the system") {
+        var raw: [String: Any] = [
+            "identifier": "23a2769b-d8c0-490e-bcd6-497cf8410f30", "parent_identifier": "p",
+            "filename": "a.txt", "kind": "file", "status": "local",
+        ]
+        try expect(XPCBridge.decodeItem(raw)?.filename == "a.txt", "a named item decodes")
+        raw["filename"] = ""
+        try expect(XPCBridge.decodeItem(raw) == nil, "a nameless item is left out (the system stops the extension for one)")
     }
 
     check("dm89: the content-version hash parse and the local SHA-256") {

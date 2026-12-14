@@ -328,6 +328,39 @@ final class XPCBridge {
         return rawItems.compactMap(Self.decodeItem)
     }
 
+    /// mac-258: the child of `parent` with this name and kind, or nil: ONE row, read by the daemon
+    /// through the parent index (`FindFileProviderChild`), for the `.mayAlreadyExist` check. Listing
+    /// the whole parent for each replayed create took seconds on a large folder, and a reimport
+    /// replays thousands (mac-255). A daemon from before this request refuses it by name; the
+    /// parent's full list is the answer then, as before.
+    func findChild(
+        parent: NSFileProviderItemIdentifier,
+        filename: String,
+        kind: BeebeebItemKind
+    ) throws -> BeebeebProviderItem? {
+        let response = try sendRequest([
+            "FindFileProviderChild": [
+                "container_id": parent.rawValue,
+                "filename": filename,
+                "kind": kind.rawValue,
+            ],
+        ])
+        if response["Error"] != nil {
+            return try FileProviderExtension.existingItem(
+                parent: parent, filename: filename, kind: kind, list: { try self.enumerate(containerIdentifier: $0) }
+            )
+        }
+        guard let payload = response["FileProviderChild"] as? [String: Any] else {
+            throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderChild")
+        }
+        // `item` is null (NSNull) when the parent has no such child.
+        guard let raw = payload["item"] as? [String: Any] else { return nil }
+        guard let item = Self.decodeItem(raw), item.filename == filename, item.kind == kind else {
+            throw BeebeebIPCError.invalidResponse("daemon answered FindFileProviderChild with another item")
+        }
+        return item
+    }
+
     func item(identifier: NSFileProviderItemIdentifier) throws -> BeebeebProviderItem {
         if identifier == .rootContainer {
             // Task 1701: the single "Beebeeb" root (no synthetic namespaces).
@@ -657,6 +690,10 @@ final class XPCBridge {
         guard let identifier = dictionary["identifier"] as? String,
               let parentIdentifier = dictionary["parent_identifier"] as? String,
               let filename = dictionary["filename"] as? String,
+              // mac-258: a row without a name (it did not decrypt) is never handed to the system:
+              // an item without a filename is a fault there, and the system stops the extension
+              // (mac-255, `__FILEPROVIDER_BAD_ITEM_MISSING_FILENAME__`), failing every call in flight.
+              !filename.isEmpty,
               let kindRaw = dictionary["kind"] as? String,
               let kind = BeebeebItemKind(rawValue: kindRaw),
               let status = dictionary["status"] as? String else {

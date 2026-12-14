@@ -451,6 +451,32 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     // dm-54 `existingItem` and dm-89 `resolveMayAlreadyExist` live in MayAlreadyExist.swift (size ratchet).
 
+    /// mac-258: fresh creates and modifies are answered here, off the File Provider callback
+    /// thread (as `deleteItem` already was), so one slow answer never holds the next call. At most
+    /// six at once: a large Finder copy must not open hundreds of exchanges with the app.
+    private static let writeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "io.beebeeb.fileprovider.writes"
+        queue.maxConcurrentOperationCount = 6
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    /// mac-258: `.mayAlreadyExist` replays are answered here, at most four at once. A reimport
+    /// replays thousands; on their own queue they never hold a fresh Finder create (mac-255: 0 of
+    /// them reached the app in 5.5 h behind 8,769 replays answered one by one).
+    private static let replayQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "io.beebeeb.fileprovider.replays"
+        queue.maxConcurrentOperationCount = 4
+        queue.qualityOfService = .utility
+        return queue
+    }()
+
+    private static func elapsedMs(since start: DispatchTime) -> Int {
+        Int((DispatchTime.now().uptimeNanoseconds &- start.uptimeNanoseconds) / 1_000_000)
+    }
+
     func createItem(
         basedOn itemTemplate: NSFileProviderItem,
         fields: NSFileProviderItemFields,
@@ -465,10 +491,39 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 call: .create, options: UInt(options.rawValue), item: itemTemplate.itemIdentifier.rawValue
             )
         }
+        let contentType = itemTemplate.contentType
+        let kind: BeebeebItemKind = contentType?.conforms(to: .folder) == true ? .folder : .file
+        ExtensionLog.createBegin(options: UInt(options.rawValue), kind: kind)
+        let started = DispatchTime.now()
         let progress = Progress(totalUnitCount: 1)
+        let queue = options.contains(.mayAlreadyExist) ? Self.replayQueue : Self.writeQueue
+        queue.addOperation { [self] in
+            let (completion, outcome) = answerCreate(
+                itemTemplate, contents: url, options: options, kind: kind, contentType: contentType
+            )
+            completionHandler(completion.item, [], completion.shouldFetchContent, completion.error)
+            if let error = completion.error {
+                // Transient: noted like every other, so the next success lifts the throttle.
+                noteFailure(error)
+            } else {
+                signalErrorResolvedIfPending()
+            }
+            ExtensionLog.createAnswered(ms: Self.elapsedMs(since: started), outcome: outcome, error: completion.error)
+            progress.completedUnitCount = 1
+        }
+        return progress
+    }
+
+    /// The work of `createItem`, run on `writeQueue` or `replayQueue`: what the create completes
+    /// with, and how it was answered for the log.
+    private func answerCreate(
+        _ itemTemplate: NSFileProviderItem,
+        contents url: URL?,
+        options: NSFileProviderCreateItemOptions,
+        kind: BeebeebItemKind,
+        contentType: UTType?
+    ) -> (QueuedWriteCompletion, ExtensionLog.CreateOutcome) {
         do {
-            let contentType = itemTemplate.contentType
-            let kind: BeebeebItemKind = contentType?.conforms(to: .folder) == true ? .folder : .file
             // Task 1698: the trash container is a SYSTEM container — creating
             // inside it is not a server operation (an "undelete" would be a
             // reparent back OUT, never a create). Refuse honestly.
@@ -485,11 +540,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let deletionConflicted = options.contains(.deletionConflicted)
             // dm-54/dm-89: a reimport or re-enumeration replays creates for items the server already
             // has. A folder, or a file with the server's bytes, is the server's item; a file that
-            // differs is uploaded as a new version of it, never dropped.
+            // differs is uploaded as a new version of it, never dropped. mac-258: the daemon is
+            // asked for that one child, not the parent's whole list.
             if options.contains(.mayAlreadyExist),
                let replayed = try Self.resolveMayAlreadyExist(
                    parent: itemTemplate.parentItemIdentifier, filename: itemTemplate.filename, kind: kind, contents: url,
-                   list: { try self.ipc.enumerate(containerIdentifier: $0) },
+                   find: { try self.ipc.findChild(parent: $0, filename: $1, kind: $2) },
                    queueNewVersion: { existing in
                        try self.ipc.queueModifyItem(
                            itemIdentifier: NSFileProviderItemIdentifier(existing.identifier),
@@ -500,10 +556,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                        )
                    }
                ) {
-                completionHandler(replayed.item, [], replayed.shouldFetchContent, replayed.error)
-                if let error = replayed.error { noteFailure(error) } else { signalErrorResolvedIfPending() }
-                progress.completedUnitCount = 1
-                return progress
+                return (replayed.completion, replayed.action == .uploadNewVersion ? .newVersion : .existing)
             }
             let result = try ipc.queueCreateItem(
                 parentIdentifier: itemTemplate.parentItemIdentifier,
@@ -515,20 +568,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 templateIdentifier: deletionConflicted ? itemTemplate.itemIdentifier.rawValue : nil,
                 templateContentVersion: deletionConflicted ? itemTemplate.itemVersion.flatMap { Self.versionIdentifier($0) } : nil
             )
-            let completion = Self.queuedWriteCompletion(result)
-            completionHandler(completion.item, [], completion.shouldFetchContent, completion.error)
-            if let error = completion.error {
-                // Transient: noted like every other, so the next success lifts the throttle.
-                noteFailure(error)
-            } else {
-                signalErrorResolvedIfPending()
-            }
+            return (Self.queuedWriteCompletion(result), result.ignored ? .ignored : .queued)
         } catch {
-            noteFailure(error)
-            completionHandler(nil, [], false, error)
+            return (QueuedWriteCompletion(item: nil, shouldFetchContent: false, error: error), .error)
         }
-        progress.completedUnitCount = 1
-        return progress
     }
 
     // `modifyStillPendingFields` lives in ModifyFields.swift (LD-0113: this file's size ratchet).
@@ -549,13 +592,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             )
         }
         let progress = Progress(totalUnitCount: 1)
+        // mac-258: off the callback thread, as `createItem`; a merge's replayed modifies on the replay queue.
+        let queue = options.contains(.mayAlreadyExist) ? Self.replayQueue : Self.writeQueue
+        queue.addOperation { [self] in
+            answerModify(item, baseVersion: version, changedFields: changedFields, contents: newContents, completionHandler: completionHandler)
+            progress.completedUnitCount = 1
+        }
+        return progress
+    }
+
+    /// The work of `modifyItem`, run on `writeQueue` or `replayQueue`.
+    private func answerModify(
+        _ item: NSFileProviderItem,
+        baseVersion version: NSFileProviderItemVersion,
+        changedFields: NSFileProviderItemFields,
+        contents newContents: URL?,
+        completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
+    ) {
         // LD-0113 §6.3, Amendment 7: a rename, move, trash or content edit of a protected item is refused here too.
         if let refusal = BeebeebProviderItem.protectedRefusal(
             changedFields: changedFields, newParent: item.parentItemIdentifier, model: { try? ipc.item(identifier: item.itemIdentifier) }
         ) {
             completionHandler(nil, [], false, refusal)
-            progress.completedUnitCount = 1
-            return progress
+            return
         }
         do {
             // Task 1698 (trash ruling): a reparent INTO the trash container
@@ -577,8 +636,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(nil, [], true, nil)
                     }
                 }
-                progress.completedUnitCount = 1
-                return progress
+                return
             }
             let contentType = item.contentType
             let kind: BeebeebItemKind = contentType?.conforms(to: .folder) == true ? .folder : .file
@@ -610,8 +668,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             noteFailure(error)
             completionHandler(nil, [], false, error)
         }
-        progress.completedUnitCount = 1
-        return progress
     }
 
     /// Async variant of the server-trash queue for the modifyItem path (the

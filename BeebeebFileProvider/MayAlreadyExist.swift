@@ -11,6 +11,8 @@ import Foundation
 // cannot be shown equal, is uploaded as a new version of the server's item: an offline edit
 // replayed as a create reaches the server, and the server's earlier version stays in its history.
 // Must not: return the server's item for a file without comparing the bytes (that dropped the edit).
+// mac-258: the check asks the daemon for the one child with that parent, name and kind
+// (`XPCBridge.findChild`), never the parent's whole list: a reimport replays thousands of creates.
 // Tests: BeebeebFileProviderTests/MayAlreadyExistTests.swift.
 
 extension FileProviderExtension {
@@ -23,7 +25,14 @@ extension FileProviderExtension {
         case uploadNewVersion
     }
 
-    /// dm-54: the item already under `parent` with this name and kind, if any.
+    /// What a replayed create was answered with: the action taken (for the log) and the completion.
+    struct MayAlreadyExistAnswer {
+        let action: MayAlreadyExistAction
+        let completion: QueuedWriteCompletion
+    }
+
+    /// dm-54: the item already under `parent` with this name and kind, if any, from the parent's
+    /// full list. Only the fallback for a daemon that does not answer `FindFileProviderChild`.
     static func existingItem(
         parent: NSFileProviderItemIdentifier,
         filename: String,
@@ -73,26 +82,31 @@ extension FileProviderExtension {
     }
 
     /// What a `.mayAlreadyExist` create completes with, or nil when the server has no such item and
-    /// the create goes ahead as usual. `queueNewVersion` queues the local file as a new version of
+    /// the create goes ahead as usual. `find` is the one child of the parent with that name and
+    /// kind (`XPCBridge.findChild`). `queueNewVersion` queues the local file as a new version of
     /// the server's item (`queueModifyItem` on it, based on the content version it holds now).
     static func resolveMayAlreadyExist(
         parent: NSFileProviderItemIdentifier,
         filename: String,
         kind: BeebeebItemKind,
         contents: URL?,
-        list: (NSFileProviderItemIdentifier) throws -> [BeebeebProviderItem],
+        find: (NSFileProviderItemIdentifier, String, BeebeebItemKind) throws -> BeebeebProviderItem?,
         queueNewVersion: (BeebeebProviderItem) throws -> WriteQueueResult,
         hashFile: (URL) throws -> String = sha256Hex(of:)
-    ) throws -> QueuedWriteCompletion? {
-        let existing = try existingItem(parent: parent, filename: filename, kind: kind, list: list)
-        switch mayAlreadyExistAction(existing: existing, contents: contents, hashFile: hashFile) {
+    ) throws -> MayAlreadyExistAnswer? {
+        let existing = try find(parent, filename, kind).flatMap { $0.filename == filename && $0.kind == kind ? $0 : nil }
+        let action = mayAlreadyExistAction(existing: existing, contents: contents, hashFile: hashFile)
+        switch action {
         case .create:
             return nil
         case .returnExisting:
-            return QueuedWriteCompletion(item: existing.map(FileProviderItem.init(model:)), shouldFetchContent: false, error: nil)
+            let item = existing.map(FileProviderItem.init(model:))
+            return MayAlreadyExistAnswer(
+                action: action, completion: QueuedWriteCompletion(item: item, shouldFetchContent: false, error: nil)
+            )
         case .uploadNewVersion:
             // `existing` is non-nil here: `.create` is the only answer for a missing item.
-            return queuedWriteCompletion(try queueNewVersion(existing!))
+            return MayAlreadyExistAnswer(action: action, completion: queuedWriteCompletion(try queueNewVersion(existing!)))
         }
     }
 }

@@ -57,6 +57,10 @@ mod extension_log {
         "fields.code",
         "cause",
         "XPCBridge.appGroupID",
+        // mac-258: the create lines' closed values (an integer, a fixed word, an enum's raw value).
+        "line.ms",
+        "line.kind",
+        "line.outcome",
     ];
 
     /// Log calls no file may make: the extension logs through `ExtensionLog` only.

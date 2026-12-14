@@ -342,6 +342,11 @@ impl Connection {
         let response = match request {
             IpcRequest::GetFileStatus { file_id } => self.file_status(&ItemId::new(file_id)),
             IpcRequest::ListFileProviderItems { container_id } => self.list_items(&ContainerId::new(container_id)),
+            IpcRequest::FindFileProviderChild {
+                container_id,
+                filename,
+                kind,
+            } => self.find_child(&ContainerId::new(container_id), &filename, &kind),
             IpcRequest::HydrateFile {
                 file_id,
                 dest_path,
@@ -429,6 +434,13 @@ impl Connection {
     fn list_items(&self, container_id: &ContainerId) -> IpcResponse {
         IpcResponse::FileProviderItems {
             items: list_file_provider_items(&self.db, container_id.as_str()),
+        }
+    }
+
+    /// mac-258: one child by name and kind, for the `.mayAlreadyExist` check.
+    fn find_child(&self, container_id: &ContainerId, filename: &str, kind: &str) -> IpcResponse {
+        IpcResponse::FileProviderChild {
+            item: find_file_provider_child(&self.db, container_id.as_str(), filename, kind),
         }
     }
 
