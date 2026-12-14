@@ -7,6 +7,9 @@
 //! - It waits while sync is paused or the connection is metered (the engine's own hold), and goes on after.
 //! - It stops for good at the store's cap: it never evicts a picture to make room for another.
 //! - It reads the store first: a picture kept for the version in hand is not fetched again.
+//! - It yields to the grid: it starts no fetch while a tile's wish waits or is in flight (fixall C4).
+//! - A pass that ended `Done` or `Cap` is not run again for the same session and the same library: a library read
+//!   after every sync check does not walk the store again (fixall C4).
 //!
 //! Included from `thumbs.rs` (`#[path]`, as `thumbs_mac.rs` is). Must not: log an id, a name or a byte (counts only).
 
@@ -42,6 +45,8 @@ const RATE_WAIT_MAX: Duration = Duration::from_secs(600);
 const RATE_RUN: usize = 3;
 /// A log line per this many photos.
 const LOG_EVERY: usize = 1000;
+/// How long the fill waits before it asks again whether the grid still wants something.
+const GRID_POLL: Duration = Duration::from_millis(50);
 
 /// The clock of the fill: a seam so the pacing is tested with no sleep.
 pub trait Clock {
@@ -124,8 +129,48 @@ impl<C: CredentialStores + 'static> FillSource for Engine<C> {
     }
 }
 
-/// The session a worker runs for, if one runs: one worker, whatever the number of library reads.
-static RUNNING: Mutex<Option<SessionGeneration>> = Mutex::new(None);
+/// The passes of the fill: one worker at a time, and no second pass over a library a pass already finished.
+#[derive(Default)]
+struct Passes {
+    /// The session a worker runs for, if one runs: one worker, whatever the number of library reads.
+    running: Option<SessionGeneration>,
+    /// The session and the library ([`library_mark`]) of the last pass that ended with nothing left to do.
+    finished: Option<(SessionGeneration, u64)>,
+}
+
+impl Passes {
+    const fn new() -> Self {
+        Passes {
+            running: None,
+            finished: None,
+        }
+    }
+
+    /// A library read asks for a pass over the library `mark` for `session`. `true`: a worker is to start.
+    /// `false`: one runs for the session, or a pass over this very library ended `Done` or `Cap` in it.
+    fn begin(&mut self, session: SessionGeneration, mark: u64) -> bool {
+        // RED (fixall C4): today's behaviour, only a running worker stops a new pass.
+        let _ = mark;
+        if self.running == Some(session) {
+            return false;
+        }
+        self.running = Some(session);
+        true
+    }
+
+    /// The worker of `session` over the library `mark` ended (`None`: it did not get to an end).
+    fn ended(&mut self, session: SessionGeneration, mark: u64, end: Option<End>) {
+        if self.running == Some(session) {
+            self.running = None;
+        }
+        // Gave and SessionEnded left work: the next library read starts it again.
+        if matches!(end, Some(End::Done | End::Cap)) {
+            self.finished = Some((session, mark));
+        }
+    }
+}
+
+static PASSES: Mutex<Passes> = Mutex::new(Passes::new());
 
 /// A photo of the library as the fill needs it.
 #[derive(Clone, Debug)]
@@ -134,28 +179,53 @@ pub struct FillPhoto {
     pub video: bool,
 }
 
-/// Starts the fill over `photos` (newest first) for `session`, unless one already runs for that session. Never
-/// waits.
-pub fn start<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneration, photos: Vec<FillPhoto>) {
+/// One number for a library: `rows` are what a pass depends on of each photo (its id and what says its version),
+/// in the fill's order. Two reads with the same rows give the same number; it is kept in memory only.
+pub fn library_mark<T: std::hash::Hash>(rows: impl IntoIterator<Item = T>) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut n = 0usize;
+    for row in rows {
+        row.hash(&mut hasher);
+        n += 1;
+    }
+    hasher.write_usize(n);
+    hasher.finish()
+}
+
+/// Starts the fill over `photos` (newest first) for `session`, unless one already runs for that session or a pass
+/// over this library (`mark`, see [`library_mark`]) already ended `Done` or `Cap` in it. `grid`: a tile's wish
+/// waits or is in flight; the fill starts no fetch while it says so. Never waits.
+pub fn start<S: FillSource>(
+    source: std::sync::Arc<S>,
+    session: SessionGeneration,
+    photos: Vec<FillPhoto>,
+    mark: u64,
+    grid: impl Fn() -> bool + Send + 'static,
+) {
     // The Photos source's own tests count the requests of a look: the fill is not started under test.
     if cfg!(test) {
         return;
     }
-    {
-        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-        if *running == Some(session) || photos.is_empty() {
-            return;
-        }
-        *running = Some(session);
+    if photos.is_empty() || !PASSES.lock().unwrap_or_else(PoisonError::into_inner).begin(session, mark) {
+        return;
     }
     let started = std::thread::Builder::new().name("preview-fill".into()).spawn(move || {
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fill(&*source, session, &photos, HELD_POLL)
+            fill_yielding(
+                &*source,
+                session,
+                &photos,
+                HELD_POLL,
+                &SystemClock::new(),
+                FETCHES_PER_MINUTE,
+                &grid,
+            )
         }));
-        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-        if *running == Some(session) {
-            *running = None;
-        }
+        PASSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended(session, mark, done.as_ref().ok().map(|done| done.end));
         if let Ok(done) = done {
             log(format!(
                 "preview fill: {} thumbnails, {} previews, {} already kept, refused [{}], {:?}",
@@ -168,7 +238,10 @@ pub fn start<S: FillSource>(source: std::sync::Arc<S>, session: SessionGeneratio
         }
     });
     if started.is_err() {
-        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        PASSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended(session, mark, None);
         log("preview fill: could not start the worker");
     }
 }
@@ -272,13 +345,27 @@ fn back_off<S: FillSource>(source: &S, session: SessionGeneration, clock: &dyn C
     }
 }
 
-/// Runs one fetch with the budget and the 429 rule. `stored`: it is in the store already: no budget, no request, and
-/// `fetch` is not called (it would open and touch the entry).
+/// Waits (on the clock) while the grid has a wish waiting or a fetch in flight. `false`: the session ended meanwhile.
+fn wait_for_grid<S: FillSource>(
+    source: &S,
+    session: SessionGeneration,
+    clock: &dyn Clock,
+    grid: &dyn Fn() -> bool,
+) -> bool {
+    // RED (fixall C4): today's behaviour, the fill does not look at the grid.
+    let _ = (source, session, clock, grid, GRID_POLL);
+    true
+}
+
+/// Runs one fetch with the budget, the grid's turn and the 429 rule. `stored`: it is in the store already: no budget,
+/// no request, and `fetch` is not called (it would open and touch the entry).
+#[allow(clippy::too_many_arguments)]
 fn step<S: FillSource>(
     source: &S,
     session: SessionGeneration,
     out: &mut Filled,
     budget: &mut Budget<'_>,
+    grid: &dyn Fn() -> bool,
     stored: bool,
     fetch: impl FnOnce() -> Result<(), ThumbRefused>,
     count: fn(&mut Filled),
@@ -289,6 +376,10 @@ fn step<S: FillSource>(
         return Step::Next;
     }
     budget.spend();
+    // The grid first: nothing is fetched here while a tile on screen waits for its picture.
+    if !wait_for_grid(source, session, budget.clock, grid) {
+        return Step::End(End::SessionEnded);
+    }
     match fetch() {
         Ok(()) => {
             budget.rate_run = 0;
@@ -335,7 +426,7 @@ pub fn fill<S: FillSource>(source: &S, session: SessionGeneration, photos: &[Fil
     fill_paced(source, session, photos, poll, &SystemClock::new(), FETCHES_PER_MINUTE)
 }
 
-/// The fill itself.
+/// The fill with a grid that never asks.
 pub fn fill_paced<S: FillSource>(
     source: &S,
     session: SessionGeneration,
@@ -343,6 +434,19 @@ pub fn fill_paced<S: FillSource>(
     poll: Duration,
     clock: &dyn Clock,
     per_minute: usize,
+) -> Filled {
+    fill_yielding(source, session, photos, poll, clock, per_minute, &|| false)
+}
+
+/// The fill itself. `grid`: a tile's wish waits or is in flight; no fetch is started while it says so.
+pub fn fill_yielding<S: FillSource>(
+    source: &S,
+    session: SessionGeneration,
+    photos: &[FillPhoto],
+    poll: Duration,
+    clock: &dyn Clock,
+    per_minute: usize,
+    grid: &dyn Fn() -> bool,
 ) -> Filled {
     let mut out = Filled {
         thumbnails: 0,
@@ -377,6 +481,7 @@ pub fn fill_paced<S: FillSource>(
             session,
             &mut out,
             &mut budget,
+            grid,
             stored,
             || source.medium(session, &photo.id),
             |out| out.thumbnails += 1,
@@ -419,6 +524,7 @@ pub fn fill_paced<S: FillSource>(
             session,
             &mut out,
             &mut budget,
+            grid,
             stored,
             || source.preview(session, &photo.id, state),
             |out| out.previews += 1,
@@ -615,6 +721,113 @@ mod tests {
         assert_eq!(out.refused.get("failed"), Some(&10));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 10);
         assert_eq!(clock.now(), Duration::ZERO);
+    }
+
+    // ---- fixall C4: the grid's turn, and no second pass over a finished library ----
+
+    #[test]
+    fn no_fetch_starts_while_the_grid_asks_and_the_fill_goes_on_after() {
+        let clock = clock();
+        let fake = Fake::new(clock);
+        // A tile's wish waits (or is in flight) for the first three seconds.
+        let busy_until = Duration::from_secs(3);
+        let grid = || clock.now() < busy_until;
+        let out = fill_yielding(&fake, session(), &photos(20), Duration::ZERO, clock, 1000, &grid);
+        assert_eq!((out.thumbnails, out.end), (20, End::Done));
+        let times = fake.times.lock().unwrap();
+        assert_eq!(
+            times.iter().filter(|t| **t < busy_until).count(),
+            0,
+            "fetches started while the grid asked"
+        );
+    }
+
+    #[test]
+    fn the_grid_asking_again_mid_pass_stops_the_fill_until_it_is_served() {
+        let clock = clock();
+        let fake = Fake::new(clock);
+        // The grid asks once five fetches were made, for two seconds from then on.
+        let from: Mutex<Option<Duration>> = Mutex::new(None);
+        let grid = || {
+            if fake.calls.load(Ordering::SeqCst) < 5 {
+                return false;
+            }
+            let from = *from.lock().unwrap().get_or_insert(clock.now());
+            clock.now() < from + Duration::from_secs(2)
+        };
+        let out = fill_yielding(&fake, session(), &photos(10), Duration::ZERO, clock, 1000, &grid);
+        assert_eq!((out.thumbnails, out.end), (10, End::Done));
+        let times = fake.times.lock().unwrap();
+        assert_eq!(times[4], Duration::ZERO);
+        assert!(times[5] >= Duration::from_secs(2), "the sixth fetch waited for the grid");
+    }
+
+    #[test]
+    fn what_is_stored_already_is_counted_while_the_grid_asks() {
+        let clock = clock();
+        let mut fake = Fake::new(clock);
+        fake.stored = (0..50).map(|i| format!("p{i}")).collect();
+        // The grid never stops asking: a pass over a filled store still ends, with no fetch.
+        let out = fill_yielding(&fake, session(), &photos(50), Duration::ZERO, clock, 1000, &|| true);
+        assert_eq!((out.kept, out.end), (50, End::Done));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_wait_for_the_grid_ends_with_the_session() {
+        let clock = clock();
+        let fake = Fake {
+            session_ends_at: 10,
+            ..Fake::new(clock)
+        };
+        let out = fill_yielding(&fake, session(), &photos(10), Duration::ZERO, clock, 1000, &|| true);
+        assert_eq!(out.end, End::SessionEnded);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_pass_that_ended_done_or_at_the_cap_is_not_started_again_for_the_same_library() {
+        for end in [End::Done, End::Cap] {
+            let mut passes = Passes::default();
+            assert!(passes.begin(session(), 7), "the first library read starts the fill");
+            assert!(!passes.begin(session(), 7), "one worker at a time");
+            passes.ended(session(), 7, Some(end));
+            // The library is read again after every finished sync check.
+            for _ in 0..3 {
+                assert!(!passes.begin(session(), 7), "{end:?}: same session, same library: no new pass");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_library_or_another_session_starts_a_pass_again() {
+        let mut passes = Passes::default();
+        assert!(passes.begin(session(), 7));
+        passes.ended(session(), 7, Some(End::Done));
+        assert!(passes.begin(session(), 8), "a photo came, went or changed");
+        passes.ended(session(), 8, Some(End::Done));
+        assert!(!passes.begin(session(), 8));
+        let next = SessionGeneration::for_test(2);
+        assert!(passes.begin(next, 8), "another session has its own store");
+    }
+
+    #[test]
+    fn a_pass_that_gave_up_ended_with_the_session_or_broke_starts_again() {
+        for end in [Some(End::Gave), Some(End::SessionEnded), None] {
+            let mut passes = Passes::default();
+            assert!(passes.begin(session(), 7));
+            passes.ended(session(), 7, end);
+            assert!(passes.begin(session(), 7), "{end:?} left work to do");
+        }
+    }
+
+    #[test]
+    fn the_library_mark_follows_ids_and_versions_and_nothing_else() {
+        let rows = |version: i64| vec![("a", 1i64, 1i64, 10u64), ("b", 2, version, 20)];
+        assert_eq!(library_mark(rows(1)), library_mark(rows(1)));
+        assert_ne!(library_mark(rows(1)), library_mark(rows(2)), "a new version");
+        assert_ne!(library_mark(rows(1)), library_mark(rows(1).into_iter().take(1)), "a photo left");
+        assert_ne!(library_mark([("a", 1i64, 1i64, 10u64)]), library_mark([("c", 1i64, 1i64, 10u64)]));
     }
 
     #[test]

@@ -117,6 +117,23 @@ fn wishes_are_fetched_in_the_order_they_were_drawn_and_one_no_draw_repeats_is_dr
 }
 
 #[test]
+fn the_store_asks_while_a_wish_waits_or_a_fetch_is_in_flight_and_not_for_an_owed_redraw() {
+    let mut inner = Inner::default();
+    let stamp: Stamp = (beebeeb_engine::account::SessionGeneration::for_test(3), None);
+    let now = Instant::now();
+    assert!(!inner.asking(), "nothing on screen wants a picture: the fill may fetch");
+    inner.wishes.push_back((key(0), stamp, now));
+    assert!(inner.asking(), "a wish waits");
+    let (wished, _) = inner.next_wish(now).unwrap();
+    inner.in_flight.push(wished.clone());
+    assert!(inner.asking(), "its fetch is in flight");
+    inner.in_flight.clear();
+    inner.take_in(wished, Err(ThumbRefused::Failed), now);
+    assert!(inner.retry_pending());
+    assert!(!inner.asking(), "a redraw owed in five seconds does not hold the fill");
+}
+
+#[test]
 fn a_look_under_another_stamp_drops_everything() {
     let mut inner = Inner::default();
     let turn = beebeeb_engine::account::SessionGeneration::for_test(7);
