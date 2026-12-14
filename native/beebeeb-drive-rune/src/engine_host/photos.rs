@@ -922,31 +922,30 @@ impl<C: CredentialStores> EnginePhotos<C> {
                 }
             }
         }
-        // Newest first: the order the background fill (dm-156) keeps pictures in.
-        let mut order: Vec<_> = photos
-            .iter()
-            .map(|p| (p.modified_at, p.id.clone(), p.video, p.versions, p.bytes))
-            .collect();
-        order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        self.take_in(session, photos);
-        // The same library as the pass that finished: no new pass (this read follows every sync check).
+        // The same library as the pass that finished: no new pass (this read follows every sync check). The mark
+        // is read off the rows as they are: no copy and no sort of the library unless a pass is to start.
         let mark = super::thumbs::prefetch::library_mark(
-            order
+            photos
                 .iter()
-                .map(|(at, id, _, versions, bytes)| (id, at, versions, bytes)),
+                .map(|p| (&p.id, p.modified_at, p.versions, p.bytes)),
         );
-        // The fill yields to the tiles on screen. Weak: the fill does not keep the store.
-        let thumbs = Arc::downgrade(&self.thumbs);
-        super::thumbs::prefetch::start(
-            self.engine.clone(),
-            session,
+        let fill = super::thumbs::prefetch::wanted(session, mark).then(|| {
+            // Newest first: the order the background fill (dm-156) keeps pictures in.
+            let mut order: Vec<_> = photos.iter().map(|p| (p.modified_at, p.id.clone(), p.video)).collect();
+            order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             order
                 .into_iter()
-                .map(|(_, id, video, _, _)| super::thumbs::prefetch::FillPhoto { id, video })
-                .collect(),
-            mark,
-            move || thumbs.upgrade().is_some_and(|thumbs| thumbs.asking()),
-        );
+                .map(|(_, id, video)| super::thumbs::prefetch::FillPhoto { id, video })
+                .collect::<Vec<_>>()
+        });
+        self.take_in(session, photos);
+        if let Some(fill) = fill {
+            // The fill yields to the tiles on screen. Weak: the fill does not keep the store.
+            let thumbs = Arc::downgrade(&self.thumbs);
+            super::thumbs::prefetch::start(self.engine.clone(), session, fill, mark, move || {
+                thumbs.upgrade().is_some_and(|thumbs| thumbs.asking())
+            });
+        }
     }
 
     /// Takes `photos` in as the library of `session`, and cuts the days once.

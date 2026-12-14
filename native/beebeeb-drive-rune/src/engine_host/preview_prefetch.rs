@@ -152,13 +152,22 @@ fn metered_setting() -> Option<bool> {
     }
 }
 
+/// How long a finished pass over an unchanged library holds off the next one. The mark does not see the server's
+/// preview states (`has_preview`), which phase 2 depends on, so a pass is made again after this long even when no
+/// photo changed (a preview the server made meanwhile is fetched then). Phase 1 of that pass only checks the store.
+const RECHECK_AFTER: Duration = Duration::from_secs(600);
+
 /// The passes of the fill: one worker at a time, and no second pass over a library a pass already finished.
 #[derive(Default)]
 struct Passes {
     /// The session a worker runs for, if one runs: one worker, whatever the number of library reads.
     running: Option<SessionGeneration>,
-    /// The session and the library ([`library_mark`]) of the last pass that ended with nothing left to do.
-    finished: Option<(SessionGeneration, u64)>,
+    /// The session and the library ([`library_mark`]) of the last pass that ended with nothing left to do, and when.
+    finished: Option<(SessionGeneration, u64, Instant)>,
+    /// Counts the resets ([`forget_finished`]): a pass that began before one does not latch when it ends.
+    epoch: u64,
+    /// The epoch the running worker began in.
+    began_in: u64,
 }
 
 impl Passes {
@@ -166,29 +175,59 @@ impl Passes {
         Passes {
             running: None,
             finished: None,
+            epoch: 0,
+            began_in: 0,
         }
     }
 
     /// A library read asks for a pass over the library `mark` for `session`. `true`: a worker is to start.
-    /// `false`: one runs for the session, or a pass over this very library ended `Done` or `Cap` in it.
+    /// `false`: one runs for the session, or a pass over this very library ended `Done` or `Cap` in it lately.
     fn begin(&mut self, session: SessionGeneration, mark: u64) -> bool {
-        if self.running == Some(session) || self.finished == Some((session, mark)) {
+        self.begin_at(session, mark, Instant::now())
+    }
+
+    fn would_begin(&self, session: SessionGeneration, mark: u64, now: Instant) -> bool {
+        let latched = matches!(self.finished, Some((s, m, at))
+            if s == session && m == mark && now.saturating_duration_since(at) < RECHECK_AFTER);
+        self.running != Some(session) && !latched
+    }
+
+    fn begin_at(&mut self, session: SessionGeneration, mark: u64, now: Instant) -> bool {
+        if !self.would_begin(session, mark, now) {
             return false;
         }
         self.running = Some(session);
+        self.began_in = self.epoch;
         true
     }
 
-    /// The worker of `session` over the library `mark` ended (`None`: it did not get to an end).
-    fn ended(&mut self, session: SessionGeneration, mark: u64, end: Option<End>) {
-        if self.running == Some(session) {
+    /// The worker of `session` over the library `mark` ended (`None`: it did not get to an end). `retry`: some of
+    /// its fetches were refused in a way that asking again may mend (`Failed`): the library is not finished.
+    fn ended(&mut self, session: SessionGeneration, mark: u64, end: Option<End>, retry: bool) {
+        self.ended_at(session, mark, end, retry, Instant::now());
+    }
+
+    fn ended_at(&mut self, session: SessionGeneration, mark: u64, end: Option<End>, retry: bool, now: Instant) {
+        let own = self.running == Some(session);
+        if own {
             self.running = None;
         }
         // Gave and SessionEnded left work: the next library read starts it again.
-        if matches!(end, Some(End::Done | End::Cap)) {
-            self.finished = Some((session, mark));
+        if matches!(end, Some(End::Done | End::Cap)) && !retry && own && self.began_in == self.epoch {
+            self.finished = Some((session, mark, now));
         }
     }
+
+    fn forget_finished(&mut self) {
+        self.finished = None;
+        self.epoch += 1;
+    }
+}
+
+/// The previews were cleared or their cap changed: what a finished pass found stored or at the cap is no longer so,
+/// the next library read starts a pass again.
+pub fn forget_finished() {
+    PASSES.lock().unwrap_or_else(PoisonError::into_inner).forget_finished();
 }
 
 static PASSES: Mutex<Passes> = Mutex::new(Passes::new());
@@ -200,18 +239,31 @@ pub struct FillPhoto {
     pub video: bool,
 }
 
-/// One number for a library: `rows` are what a pass depends on of each photo (its id and what says its version),
-/// in the fill's order. Two reads with the same rows give the same number; it is kept in memory only.
+/// One number for a library: `rows` are what a pass depends on of each photo (its id and what says its version).
+/// Two reads with the same rows (in any order) give the same number; it is kept in memory only. The rows are not
+/// collected or sorted: each is hashed alone and the hashes are added, so a read that follows every sync check
+/// computes it with no copy of the library.
 pub fn library_mark<T: std::hash::Hash>(rows: impl IntoIterator<Item = T>) -> u64 {
     use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut sum = 0u64;
     let mut n = 0usize;
     for row in rows {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
         row.hash(&mut hasher);
+        sum = sum.wrapping_add(hasher.finish());
         n += 1;
     }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(sum);
     hasher.write_usize(n);
     hasher.finish()
+}
+
+/// Whether [`start`] would start a worker for the library `mark` now: nothing runs for `session` and no pass over
+/// this library finished lately. A read of the state only; the caller builds the (sorted) list of photos only then.
+pub fn wanted(session: SessionGeneration, mark: u64) -> bool {
+    let passes = PASSES.lock().unwrap_or_else(PoisonError::into_inner);
+    passes.would_begin(session, mark, Instant::now())
 }
 
 /// Starts the fill over `photos` (newest first) for `session`, unless one already runs for that session or a pass
@@ -246,7 +298,12 @@ pub fn start<S: FillSource>(
         PASSES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .ended(session, mark, done.as_ref().ok().map(|done| done.end));
+            .ended(
+                session,
+                mark,
+                done.as_ref().ok().map(|done| done.end),
+                done.as_ref().is_ok_and(|done| done.refused.contains_key(ThumbRefused::Failed.kind())),
+            );
         if let Ok(done) = done {
             log(format!(
                 "preview fill: {} thumbnails, {} previews, {} already kept, refused [{}], {:?}",
@@ -262,7 +319,7 @@ pub fn start<S: FillSource>(
         PASSES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .ended(session, mark, None);
+            .ended(session, mark, None, false);
         log("preview fill: could not start the worker");
     }
 }
@@ -845,7 +902,7 @@ mod tests {
             let mut passes = Passes::default();
             assert!(passes.begin(session(), 7), "the first library read starts the fill");
             assert!(!passes.begin(session(), 7), "one worker at a time");
-            passes.ended(session(), 7, Some(end));
+            passes.ended(session(), 7, Some(end), false);
             // The library is read again after every finished sync check.
             for _ in 0..3 {
                 assert!(!passes.begin(session(), 7), "{end:?}: same session, same library: no new pass");
@@ -857,9 +914,9 @@ mod tests {
     fn a_changed_library_or_another_session_starts_a_pass_again() {
         let mut passes = Passes::default();
         assert!(passes.begin(session(), 7));
-        passes.ended(session(), 7, Some(End::Done));
+        passes.ended(session(), 7, Some(End::Done), false);
         assert!(passes.begin(session(), 8), "a photo came, went or changed");
-        passes.ended(session(), 8, Some(End::Done));
+        passes.ended(session(), 8, Some(End::Done), false);
         assert!(!passes.begin(session(), 8));
         let next = SessionGeneration::for_test(2);
         assert!(passes.begin(next, 8), "another session has its own store");
@@ -870,15 +927,48 @@ mod tests {
         for end in [Some(End::Gave), Some(End::SessionEnded), None] {
             let mut passes = Passes::default();
             assert!(passes.begin(session(), 7));
-            passes.ended(session(), 7, end);
+            passes.ended(session(), 7, end, false);
             assert!(passes.begin(session(), 7), "{end:?} left work to do");
         }
+    }
+
+    #[test]
+    fn a_pass_with_transient_refusals_does_not_latch() {
+        let mut passes = Passes::default();
+        assert!(passes.begin(session(), 7));
+        passes.ended(session(), 7, Some(End::Done), true);
+        assert!(passes.begin(session(), 7), "the holes that failed are retried at the next read");
+    }
+
+    #[test]
+    fn clearing_the_previews_or_a_new_cap_lets_the_fill_start_again() {
+        let mut passes = Passes::default();
+        assert!(passes.begin(session(), 7));
+        passes.ended(session(), 7, Some(End::Cap), false);
+        assert!(!passes.begin(session(), 7));
+        passes.forget_finished();
+        assert!(passes.begin(session(), 7), "reset: a pass runs again on a static library");
+        // A pass that began before a reset does not latch what the reset cleared.
+        passes.forget_finished();
+        passes.ended(session(), 7, Some(End::Done), false);
+        assert!(passes.begin(session(), 7));
+    }
+
+    #[test]
+    fn a_finished_library_is_looked_at_again_after_a_while_for_the_servers_previews() {
+        let mut passes = Passes::default();
+        let t0 = Instant::now();
+        assert!(passes.begin_at(session(), 7, t0));
+        passes.ended_at(session(), 7, Some(End::Done), false, t0);
+        assert!(!passes.begin_at(session(), 7, t0 + RECHECK_AFTER - Duration::from_secs(1)));
+        assert!(passes.begin_at(session(), 7, t0 + RECHECK_AFTER), "has_preview may have changed");
     }
 
     #[test]
     fn the_library_mark_follows_ids_and_versions_and_nothing_else() {
         let rows = |version: i64| vec![("a", 1i64, 1i64, 10u64), ("b", 2, version, 20)];
         assert_eq!(library_mark(rows(1)), library_mark(rows(1)));
+        assert_eq!(library_mark(rows(1)), library_mark(rows(1).into_iter().rev()), "order does not matter");
         assert_ne!(library_mark(rows(1)), library_mark(rows(2)), "a new version");
         assert_ne!(library_mark(rows(1)), library_mark(rows(1).into_iter().take(1)), "a photo left");
         assert_ne!(library_mark([("a", 1i64, 1i64, 10u64)]), library_mark([("c", 1i64, 1i64, 10u64)]));
