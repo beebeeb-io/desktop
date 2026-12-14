@@ -3,11 +3,11 @@
 //! data and its sync folder is gone), so no tick, heartbeat or paused check runs: only the session watch asks
 //! Beebeeb whether it still accepts the session (`GET /api/v1/auth/me`), once per period.
 //!
-//! The server ends the session (the fake's `end-session` switch: every call with the session token is answered 401).
-//! After two refused checks the PC goes offline for one check (the fake hangs up), then comes back. The vault is still
-//! open after the offline check, and the next refusal is the third in a row: the session is held as ended and the
-//! session watcher closes the vault (the key dropped, the closed mark stored, the stored session kept). The checks are
-//! the pins: exactly three refusals at the close, one offline check between the second and the third.
+//! The PC goes offline for one check (the fake hangs up): the vault stays open. Then it comes back and the server ends
+//! the session (the fake's `end-session` switch: every call with the session token is answered 401). ONE refusal is
+//! enough (task drive-complete-mac-271): the session is held as ended and the session watcher closes the vault (the
+//! key dropped, the closed mark stored, the stored session kept). The checks are the pins: exactly one refusal at the
+//! close, right after the offline check.
 //!
 //! The watch runs at the engine's own 30 s period (`app::session_watch::SESSION_WATCH_PERIOD`): an integration test
 //! has no way to set it, so this test takes about two and a half minutes of wall clock.
@@ -92,30 +92,12 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
     assert_eq!(s.engine.lock_state(), LockState::Open);
     let started_at = s.fake.requests().len();
 
-    // The server ends the session. The sign-in asked `auth/me` for the profile itself: the log of checks starts here.
+    // The sign-in asked `auth/me` for the profile itself: the log of checks starts here.
     checks.lock().unwrap().clear();
-    switches.session_ended.store(true, Ordering::SeqCst);
-    let ended = Instant::now();
-
-    // Two refused checks. The first watch step after the sign-in may find the sign-in's own answer within the period
-    // and ask nothing, so the second refusal comes at most three periods after the end.
-    let two = common::wait_until(4 * PERIOD.as_secs() + 15, || answered(401) >= 2);
-    assert!(
-        two,
-        "two refused checks within four periods of the end ({:?}): {:?}",
-        ended.elapsed(),
-        seen()
-    );
-    assert!(!s.engine.account_session_refused(), "two refusals are not yet the run");
-    assert_eq!(
-        s.engine.lock_state(),
-        LockState::Open,
-        "two refusals keep the vault open"
-    );
 
     // Offline for one check: the fake hangs up. The vault stays open.
     offline.store(true, Ordering::SeqCst);
-    let hung_up = common::wait_until(2 * PERIOD.as_secs() + 15, || answered(hang_up) >= 1);
+    let hung_up = common::wait_until(3 * PERIOD.as_secs() + 15, || answered(hang_up) >= 1);
     assert!(hung_up, "one check while offline: {:?}", seen());
     // The step notes its answer within milliseconds of the hang-up; a second is plenty on a loaded rig.
     std::thread::sleep(Duration::from_secs(1));
@@ -131,11 +113,13 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
         seen()
     );
     assert_eq!(s.engine.gate(), GateState::Ready);
+    // Back online, and now the server ends the session.
     offline.store(false, Ordering::SeqCst);
+    switches.session_ended.store(true, Ordering::SeqCst);
     let back = Instant::now();
 
-    // Back online: the next check is refused, the third in a row, and the session watcher closes the vault. Within one
-    // period plus a margin: had the offline check cleared the run, three more periods would be needed.
+    // The next check is refused, ONE refusal ends it, and the session watcher closes the vault. Within one period plus
+    // a margin.
     let closed = common::wait_until(PERIOD.as_secs() + 15, || {
         s.engine.lock_state() == LockState::VaultClosed
     });
@@ -171,7 +155,7 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
         );
     }
 
-    // The pins: exactly three refusals at the close, and the offline check between the second and the third.
+    // The pins: exactly one refusal at the close, right after the offline check (which counted nothing).
     assert!(
         closed,
         "the vault closed within one period of coming back ({took:?}; checks {at_close:?}; session held as ended: {})",
@@ -180,7 +164,7 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
     assert_eq!(
         at_close.iter().filter(|status| **status == 401).count(),
         RUN,
-        "the close came with the third refusal, not later: the offline check neither counted nor cleared: {at_close:?}"
+        "the close came with the first refusal, not later: {at_close:?}"
     );
     let last_two = at_close
         .iter()
@@ -192,7 +176,7 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
     assert_eq!(
         last_two,
         vec![401, hang_up],
-        "the offline check came right before the third refusal: {at_close:?}"
+        "the offline check came right before the refusal: {at_close:?}"
     );
 
     // The close, as core says: no key in memory, the gate locked, the closed mark stored, the stored session kept.
@@ -210,8 +194,7 @@ fn with_no_runner_the_watch_closes_the_vault_and_an_offline_check_keeps_it_open(
         "the stored session stays (no sign-out)"
     );
     println!(
-        "closed {took:?} after coming back, {:?} after the end; checks {at_close:?}; lines served {}",
-        ended.elapsed(),
+        "closed {took:?} after coming back; checks {at_close:?}; lines served {}",
         lines.lock().unwrap().len()
     );
 }
