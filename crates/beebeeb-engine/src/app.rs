@@ -301,6 +301,8 @@ pub struct Engine<C: CredentialStores> {
     plan: Arc<Mutex<PlanKnown>>,
     /// Items moved to or from Trash through this handle (`trash_api`), for a window that keeps a Trash count.
     trash_moves: AtomicU64,
+    /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
+    no_thumbnail: photos_api::NoThumbnailSeen,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
     lock_flow: Mutex<beebeeb_api::flows::LockFlow>,
     /// What a window reads without waiting ([`Engine::view`]); `host` writes the engine's reports into it.
@@ -413,6 +415,7 @@ impl<C: CredentialStores> Engine<C> {
             session_watch_started: AtomicBool::new(false),
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
+            no_thumbnail: photos_api::NoThumbnailSeen::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
             view,
             session_user_id: Mutex::new(None),

@@ -923,16 +923,29 @@ impl<C: CredentialStores> EnginePhotos<C> {
             }
         }
         // Newest first: the order the background fill (dm-156) keeps pictures in.
-        let mut order: Vec<_> = photos.iter().map(|p| (p.modified_at, p.id.clone(), p.video)).collect();
+        let mut order: Vec<_> = photos
+            .iter()
+            .map(|p| (p.modified_at, p.id.clone(), p.video, p.versions, p.bytes))
+            .collect();
         order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         self.take_in(session, photos);
+        // The same library as the pass that finished: no new pass (this read follows every sync check).
+        let mark = super::thumbs::prefetch::library_mark(
+            order
+                .iter()
+                .map(|(at, id, _, versions, bytes)| (id, at, versions, bytes)),
+        );
+        // The fill yields to the tiles on screen. Weak: the fill does not keep the store.
+        let thumbs = Arc::downgrade(&self.thumbs);
         super::thumbs::prefetch::start(
             self.engine.clone(),
             session,
             order
                 .into_iter()
-                .map(|(_, id, video)| super::thumbs::prefetch::FillPhoto { id, video })
+                .map(|(_, id, video, _, _)| super::thumbs::prefetch::FillPhoto { id, video })
                 .collect(),
+            mark,
+            move || thumbs.upgrade().is_some_and(|thumbs| thumbs.asking()),
         );
     }
 

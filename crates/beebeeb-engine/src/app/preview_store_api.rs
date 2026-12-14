@@ -4,10 +4,15 @@
 //! - Every call is FOR a session: the account key is copied only while that session is the one in memory, and a
 //!   picture is handed over only while it still is.
 //! - The cap is this PC's, in the settings file ([`DesktopConfig::preview_store_cap_bytes`]); absent, it is
-//!   [`default_cap_bytes`] of this disk.
+//!   [`default_cap_bytes`] of this disk. It is read once for a session, not on every picture;
+//!   [`Engine::set_preview_store_cap_for`] is the setting's one writer and replaces the value read.
 //! - Sign-out and account switch call [`Engine::wipe_preview_store_at_session_end`]; quit and lock keep the store.
 //!
 //! BLOCKS: the disk. Must not: log a name, an id, a path or a byte.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 use beebeeb_core::kdf::MasterKey;
 use zeroize::Zeroizing;
@@ -20,9 +25,27 @@ use crate::preview_store::{
     StoredPicture,
 };
 
+/// The cap read for a session, by store (state folder, account): the settings file is read and parsed once for a
+/// session, not on every picture read and kept.
+static CAPS: Mutex<BTreeMap<(PathBuf, String), (SessionGeneration, u64)>> = Mutex::new(BTreeMap::new());
+
 impl<C: CredentialStores> Engine<C> {
-    /// The cap in force: the setting of this PC, else the default of this disk.
-    fn preview_store_cap(&self) -> u64 {
+    /// The cap in force for `session`: read once ([`Self::read_preview_store_cap`]), then from memory.
+    fn preview_store_cap(&self, session: SessionGeneration) -> u64 {
+        let store = (self.config.state_dir.clone(), self.config.account_id.clone());
+        let mut caps = CAPS.lock().unwrap_or_else(|p| p.into_inner());
+        match caps.get(&store) {
+            Some((read_for, cap)) if *read_for == session => *cap,
+            _ => {
+                let cap = self.read_preview_store_cap();
+                caps.insert(store, (session, cap));
+                cap
+            }
+        }
+    }
+
+    /// The cap as the disk has it: the setting of this PC, else the default of this disk.
+    fn read_preview_store_cap(&self) -> u64 {
         if let Some(cap) = DesktopConfig::load_for(self.identity)
             .ok()
             .and_then(|c| c.preview_store_cap_bytes)
@@ -48,7 +71,7 @@ impl<C: CredentialStores> Engine<C> {
             &self.config.state_dir,
             &self.config.account_id,
             &master,
-            self.preview_store_cap(),
+            self.preview_store_cap(session),
         );
         Some((with(&mut store), key))
     }
@@ -63,6 +86,13 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Option<StoredPicture> {
         let (found, key) = self.with_preview_store(session, |store| store.get(file_id, slot))?;
         self.session_is_still(session, &key).then_some(found).flatten()
+    }
+
+    /// Whether a picture is kept for `file_id` in `slot`, FOR `session`: its entry is there. Nothing is read, decrypted
+    /// or touched (the LRU order stays), so it says nothing about the entry's version or whether it opens.
+    pub fn picture_is_stored_for(&self, session: SessionGeneration, file_id: &str, slot: PictureSlot) -> bool {
+        self.with_preview_store(session, |store| store.has(file_id, slot))
+            .is_some_and(|(has, key)| has && self.session_is_still(session, &key))
     }
 
     /// [`Self::stored_picture_for`], only if it was made from `version` (another version's is stale).
@@ -122,6 +152,10 @@ impl<C: CredentialStores> Engine<C> {
             (true, ())
         })
         .map_err(|_| StoreRefused::Failed)?;
+        CAPS.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            (self.config.state_dir.clone(), self.config.account_id.clone()),
+            (session, cap_bytes),
+        );
         let (usage, _) = self
             .with_preview_store(session, |store| store.set_cap(cap_bytes))
             .ok_or(StoreRefused::NotSignedIn)?;

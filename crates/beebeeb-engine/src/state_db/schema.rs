@@ -2,7 +2,18 @@
 
 use super::*;
 
+/// Tests only: how many read-write opens ([`StateDb::open`]) this process has started.
+#[cfg(any(test, feature = "test-support"))]
+static READ_WRITE_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl StateDb {
+    /// Tests only: how many read-write opens this process has started (each is the journal mode, a write lock and the
+    /// schema migration). A proof counts them around a path that must only read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_write_opens() -> u64 {
+        READ_WRITE_OPENS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Open or create the state database at `path`. Idempotent — the
     /// schema migration uses `CREATE TABLE IF NOT EXISTS` so re-opens
     /// are cheap.
@@ -18,6 +29,8 @@ impl StateDb {
         Self::open_at(path.as_ref())
     }
     fn open_at(path: &Path) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        READ_WRITE_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.

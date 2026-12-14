@@ -76,3 +76,30 @@ fn a_session_end_wipes_the_store_of_the_account_the_session_belonged_to() {
     engine.wipe_preview_store_at_session_end();
     assert!(!owner_dir.exists() || std::fs::read_dir(&owner_dir).unwrap().count() == 0);
 }
+
+/// fixall C3: the fill's "is it kept" does not open or touch the entry, and the usage follows the keeps.
+#[test]
+fn asking_whether_a_picture_is_kept_leaves_its_lru_time() {
+    let engine = engine_with_a_session("an-invented-slot-preview-kept");
+    let session = engine.acct.session_generation();
+    assert!(!engine.picture_is_stored_for(session, FILE, PictureSlot::Medium));
+    engine.keep_picture_for(session, FILE, picture()).expect("kept");
+    let dir = crate::preview_store::account_dir(&engine.config.state_dir, &engine.config.account_id);
+    let path = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(engine.picture_is_stored_for(session, FILE, PictureSlot::Medium));
+    assert!(!engine.picture_is_stored_for(session, FILE, PictureSlot::Preview));
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+    let usage = engine.preview_store_usage_for(session).expect("a session");
+    assert_eq!((usage.count, usage.bytes), (1, std::fs::metadata(&path).unwrap().len()));
+    // Not for a session that is not the one in memory.
+    engine.sign_out_keeping_local_data().expect("signed out");
+    assert!(!engine.picture_is_stored_for(session, FILE, PictureSlot::Medium));
+}
