@@ -540,10 +540,16 @@ fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_c
     assert!(ui(&mut rt).create.phrase_copy.is_some(), "Copy copied");
     tab_to(&mut rt, "btn-1");
     space(&mut rt);
-    tab_to(&mut rt, "btn-2");
-    space(&mut rt);
+    // A Mac draws no Print (it has no print path there, and a button that does nothing is not drawn).
+    let expected = if cfg!(target_os = "macos") {
+        vec![Intent::SavePhraseAsFile]
+    } else {
+        tab_to(&mut rt, "btn-2");
+        space(&mut rt);
+        vec![Intent::SavePhraseAsFile, Intent::PrintPhrase]
+    };
     let intents = ui(&mut rt).take_intents();
-    assert_eq!(intents, vec![Intent::SavePhraseAsFile, Intent::PrintPhrase]);
+    assert_eq!(intents, expected);
     let said = format!("{intents:?}");
     assert!(board::WORDS.iter().all(|w| !said.contains(w)));
     // Back out of sign-up altogether: the clipboard's copy is cleared with it.
