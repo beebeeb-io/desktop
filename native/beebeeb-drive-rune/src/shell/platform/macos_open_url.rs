@@ -1,7 +1,7 @@
 //! Opens a web address (or a `mailto:` draft) in the default app on a Mac through `NSWorkspace openURL`. Sandbox-safe: no
 //! child `open`, no `osascript`, no path registry (the Finder-location opener `macos_fp::open` is for files and
 //! cannot open a web address, which is why Settings' web rows did nothing). The address is one `NSURL`, never a command
-//! line. Only `https://` and `mailto:` open; `http://`, `file:` and the rest are refused. Logs a refusal in words,
+//! line. Only `https://`, `mailto:` and `x-apple.systempreferences:` open; `http://`, `file:` and the rest are refused. Logs a refusal in words,
 //! never the address.
 
 /// The seam: what the opener asks of the system. The real one is `NSWorkspace`; a test counts the asks.
@@ -26,11 +26,19 @@ impl Workspace for NsWorkspace {
     }
 }
 
-/// Whether the macOS opener takes this address: `https://` (with a host) or `mailto:`.
+/// Whether the macOS opener takes this address: the schemes `signin::is_allowed_address` allows that mean something
+/// on a Mac: `https://` (with a host), `mailto:` and `x-apple.systempreferences:` (System Settings: the Finder,
+/// Notifications and Open at login rows). `http://` and `ms-settings:` stay refused here: no web page of the app
+/// is plain `http`, and `ms-settings:` is Windows'.
 pub(crate) fn is_openable(url: &str) -> bool {
     match url.strip_prefix("https://") {
         Some(rest) => !rest.is_empty() && !rest.starts_with('/'),
-        None => url.starts_with("mailto:"),
+        None => {
+            url.starts_with("mailto:")
+                || url
+                    .strip_prefix("x-apple.systempreferences:")
+                    .is_some_and(|rest| !rest.is_empty())
+        }
     }
 }
 
