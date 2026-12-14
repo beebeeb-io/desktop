@@ -553,11 +553,16 @@ struct Measure {
     start: Instant,
     /// Key to the helper's `Edited` having been applied (ms).
     edited_ms: u64,
+    /// Keys typed over this one before it was drawn: they are on screen with it (their start, their edited_ms).
+    carried: Vec<(Instant, u64)>,
     waiting: HashSet<OfficePicture>,
 }
 
 /// Stats are asked once typing pauses this long.
 const STATS_PAUSE: Duration = Duration::from_millis(300);
+
+/// A key whose pictures are not on screen this long after its edit is lost (counted, never dropped silently).
+const LOST_AFTER: Duration = Duration::from_secs(1);
 
 /// When the words are next asked, and whether a timer thread waits for it.
 #[derive(Default)]
@@ -719,6 +724,9 @@ pub(crate) struct OfficeView {
     measures: Vec<Measure>,
     /// Key-to-pixels times of this document, in ms (logged as p50/p95 when it closes).
     samples: Vec<u64>,
+    /// Key-to-pixels times since the last stderr line, and the keys lost since then.
+    since: Vec<u64>,
+    lost: u64,
     /// The open's clock until its first page is drawn (then None).
     open_times: Option<OpenTimes>,
 }
@@ -904,6 +912,8 @@ impl OfficeView {
             keys: VecDeque::new(),
             measures: Vec::new(),
             samples: Vec::new(),
+            since: Vec::new(),
+            lost: 0,
             open_times: if host_live { OpenTimes::take() } else { None },
         };
         let state = match view.host.get_mut() {
@@ -1136,6 +1146,7 @@ impl OfficeView {
     /// End the renderer and drop every picture and the text the body holds.
     pub(crate) fn close(&mut self, why: CloseWhy) {
         crate::office_log::typing_closed(&mut self.samples);
+        self.typing_line();
         if let Some(tap) = &mut self.tap {
             tap.closing();
         }
@@ -1494,9 +1505,15 @@ impl OfficeView {
         }
         // Ask the redrawn pictures now, in this turn, not at the next draw: one wake and one frame fewer between the
         // helper's answer and its render (the window draws what is held, stale, meanwhile).
+        // A key waits only for pictures that are on their way: one the host will not draw never lands.
+        let mut unasked = Vec::new();
         for key in &waiting {
             let pictures = self.pictures.get_mut();
-            if pictures.asking.contains_key(key) || pictures.refused.contains(key) {
+            if pictures.asking.contains_key(key) {
+                continue;
+            }
+            if pictures.refused.contains(key) {
+                unasked.push(*key);
                 continue;
             }
             let turn = pictures.turn;
@@ -1511,21 +1528,39 @@ impl OfficeView {
                     },
                 );
                 pictures.asking.insert(*key, id);
+            } else {
+                unasked.push(*key);
             }
+        }
+        let mut waiting = waiting;
+        for key in &unasked {
+            waiting.remove(key);
         }
         // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
         let start = self.keys.pop_front().unwrap_or_else(Instant::now);
         let edited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut carried = Vec::new();
         for older in &mut self.measures {
             older.waiting.retain(|key| !waiting.contains(key));
         }
-        self.measures.retain(|older| !older.waiting.is_empty());
+        self.measures.retain_mut(|older| {
+            let keep = !older.waiting.is_empty();
+            if !keep {
+                carried.push((older.start, older.edited_ms));
+                carried.append(&mut older.carried);
+            }
+            keep
+        });
         if waiting.is_empty() {
+            for (start, edited_ms) in carried {
+                self.record(start, edited_ms);
+            }
             self.record(start, edited_ms);
         } else {
             self.measures.push(Measure {
                 start,
                 edited_ms,
+                carried,
                 waiting,
             });
         }
@@ -1538,6 +1573,7 @@ impl OfficeView {
             measure.waiting.remove(&key);
             if measure.waiting.is_empty() {
                 done.push((measure.start, measure.edited_ms));
+                done.append(&mut measure.carried);
             }
         }
         self.measures.retain(|measure| !measure.waiting.is_empty());
@@ -1550,6 +1586,9 @@ impl OfficeView {
         let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         if self.samples.len() < 10_000 {
             self.samples.push(ms);
+        }
+        if self.since.len() < 10_000 {
+            self.since.push(ms);
         }
         crate::office_log::typing_key(ms, edited_ms);
     }
@@ -1603,6 +1642,26 @@ impl OfficeView {
         if due && let Some(host) = self.host.get_mut() {
             host.request_stats();
         }
+        if due {
+            self.typing_line();
+        }
+    }
+
+    /// The typing line on stderr for the keys since the last one; a key still waiting [`LOST_AFTER`] after its edit
+    /// is lost.
+    fn typing_line(&mut self) {
+        let mut lost = 0;
+        self.measures.retain_mut(|measure| {
+            let late = measure.start.elapsed() >= LOST_AFTER;
+            if late {
+                lost += 1 + measure.carried.len() as u64;
+            }
+            !late
+        });
+        self.lost += lost;
+        crate::office_log::typing_stderr(&mut self.since, self.lost);
+        self.since.clear();
+        self.lost = 0;
     }
 
     /// The host's pages changed under an editing session (the count or a size): the held body is updated in place
@@ -1954,9 +2013,11 @@ impl OfficeView {
                 }
             }
         }
+        let mut cancelled = Vec::new();
         for id in gone {
             if let Some(ask) = out.remove(&id) {
                 asking.remove(&ask.key);
+                cancelled.push(ask.key);
             }
             if let Some(host) = self.host.get_mut() {
                 host.cancel(id);
@@ -1964,6 +2025,10 @@ impl OfficeView {
         }
         wanted.clear();
         pictures.turn += 1;
+        // A picture nobody wants any more is never drawn: no key waits for it.
+        for key in cancelled {
+            self.drawn(key);
+        }
     }
 }
 
