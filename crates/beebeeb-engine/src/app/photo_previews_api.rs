@@ -220,7 +220,7 @@ impl<C: CredentialStores> Engine<C> {
     /// kept answer, still waits for a read in flight, and keeps what it read.
     ///
     /// fixall C4: a read that failed is kept too. Until its wait is over ([`media_failed_wait`]) every asker gets that
-    /// failure and the server is not asked; a `fresh` read asks anyway. A 401 is never kept: it is the session's news.
+    /// failure and the server is not asked; a `fresh` read asks anyway. A 401 and an Offline (the call never reached the server) are never kept.
     pub(super) async fn shared_media_read(
         &self,
         session: SessionGeneration,
@@ -255,7 +255,12 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) => {
                 let error = anyhow::Error::from(error);
                 log_read_failure("media", &error);
-                if super::settings_api::kind_of(&error) == AccountCallError::SessionEnded {
+                // A 401 is the session's news; Offline never reached the server, so there is nothing to damp and the
+                // link may be back at the next ask. Neither is kept (an answered failure is).
+                if matches!(
+                    super::settings_api::kind_of(&error),
+                    AccountCallError::SessionEnded | AccountCallError::Offline
+                ) {
                     slot.failed = None;
                     return Err(error);
                 }

@@ -428,3 +428,30 @@ fn c4_a_refused_session_is_not_kept_as_a_failed_media_read() {
     assert_eq!(read().unwrap_err(), AccountCallError::SessionEnded);
     assert_eq!(hits.load(Ordering::SeqCst), 2, "each ask reaches the server: its 401 is the session's news");
 }
+
+/// fixall C4 follow-up: a media read that never reached the server (Offline) is not a failure to wait out: when the
+/// network is back the next asker reads again, not ten minutes later.
+#[test]
+fn c4_an_offline_media_read_is_not_kept_after_the_link_is_back() {
+    use std::io::{Read, Write};
+    // Nothing listens on the port first (connection refused: the call never reached a server).
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let engine = engine_at(&format!("http://{addr}"), "an-invented-media-offline");
+    let session = engine.acct.session_generation();
+    let first = engine.preview_states_for(session).unwrap_err();
+    assert_eq!(first, PreviewsRefused::Offline);
+    // The link is back: a server answers on the same address.
+    let listener = std::net::TcpListener::bind(addr).expect("the port is free again");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = [0u8; 4096];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"files\":[]}",
+            );
+        }
+    });
+    let states = engine.preview_states_for(session).expect("asked again at once: Offline was not kept");
+    assert!(states.is_empty());
+}
