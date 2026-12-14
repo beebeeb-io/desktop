@@ -10,7 +10,6 @@ use serde_json::json;
 
 use super::{SESSION_WATCH_PERIOD, SessionWatch, Step};
 use crate::account::{AccountId, AccountRuntime, SessionTransition};
-use crate::api_client::DesktopApiError;
 use crate::session::Session;
 use crate::test_api::{FakeApi, Handler, Reply, Request};
 
@@ -138,6 +137,12 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        if done() {
+            return true;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     done()
