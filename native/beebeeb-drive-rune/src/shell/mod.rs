@@ -457,6 +457,8 @@ pub fn run() {
     if !tooling {
         // The app outlives its window: closing it leaves the b running (DW-1231).
         main_app = main_app.keep_running().on_close(host::on_close).on_quit(host::on_quit);
+        // mac-256: the real app ends its process once a quit's durable steps are done.
+        host::arm_fast_exit();
         // The macOS menu bar (§1): Edit and Window from rune, the app's own items from one table.
         #[cfg(target_os = "macos")]
         {
@@ -582,6 +584,8 @@ pub fn run() {
                 .boxed(),
         ]
     });
+    // The loop has really ended: a quit ends the process now (Windows: never inside `on_quit`).
+    host::quit_finished();
 }
 
 /// The main window's app on `spec`, with the hooks that need nothing of this run: a `beebeeb://` link, a reopen, the

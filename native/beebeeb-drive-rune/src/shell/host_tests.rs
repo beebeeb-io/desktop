@@ -555,6 +555,29 @@ fn a_control_request_shows_navigates_or_quits_and_nothing_else() {
     assert_eq!(engine.calls(), vec![FixtureCall::StopForQuit]);
 }
 
+/// mac-256: the quit hook seals office drafts before anything that could end the process, and a headless run
+/// (tests, tooling) never ends it.
+#[test]
+fn the_quit_hook_flushes_office_drafts_before_the_process_may_end() {
+    let engine = Arc::new(FixtureEngine::ready());
+    let mut rt = runtime(state::init_with(Shell::fixture_on(engine.clone(), Arc::new(FakePlatform::default()))));
+    super::QUIT_STEPS.with(|steps| steps.borrow_mut().clear());
+    rt.update(on_quit);
+    let steps = super::QUIT_STEPS.with(|steps| steps.borrow().clone());
+    assert_eq!(steps, vec!["flush"], "flushed, and no exit in a run that is not the real app");
+    assert_eq!(engine.calls(), vec![FixtureCall::StopForQuit]);
+}
+
+/// mac-256: the phases line names every phase, numbers only; a quit that began in AppKit has no event stamp (-1).
+#[test]
+fn the_quit_phases_line_names_each_phase_with_numbers_only() {
+    assert_eq!(
+        super::phases_line(Some(12), 310, 4, 0, 330),
+        "beebeeb shell: quit phases event_to_hook_ms=12 hook_ms=310 loop_end_ms=4 teardown_ms=0 total_ms=330"
+    );
+    assert!(super::phases_line(None, 1, 2, 3, 4).contains("event_to_hook_ms=-1 "));
+}
+
 /// The first-run window: signed out and the first-run gate belong to it; the one window takes
 /// its size when the kind changes, and its place is never saved as the main window's.
 #[test]
