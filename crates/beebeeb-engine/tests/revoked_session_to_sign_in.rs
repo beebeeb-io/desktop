@@ -224,6 +224,37 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
         "pending uploads kept byte for byte"
     );
     assert!(s.state_db().exists(), "state.db kept");
+
+    // ---- (d) an engine stop that was not confirmed: forced on a refused session, still a refusal on a healthy one ----
+    switches.session_ended.store(false, Ordering::SeqCst);
+    switches.heartbeat_off.store(false, Ordering::SeqCst);
+    mode.store(NORMAL, Ordering::SeqCst);
+    s.sign_in();
+    s.unlock();
+    clear_the_flag();
+    s.engine.record_unconfirmed_engine_stop_for_test();
+    let turn = s.engine.session_turn();
+    assert_eq!(
+        s.engine.sign_out_for(turn),
+        Err(beebeeb_engine::app::account_actions_api::ActionError::Failed),
+        "guard: a healthy session with an unconfirmed stop is still refused (the task may hold the keys)"
+    );
+    assert!(s.engine.has_session(), "and nothing was cleared");
+    s.engine.note_call_for_test(true);
+    assert!(s.engine.account_session_refused());
+    let started = Instant::now();
+    assert_eq!(
+        s.engine.sign_out_for(turn),
+        Ok(()),
+        "a refused session signs out although the stop was not confirmed"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(
+        s.entries().is_empty(),
+        "nothing is left in the credential store: {:?}",
+        s.entries()
+    );
+    assert!(!s.engine.has_session());
 }
 
 #[cfg(target_os = "macos")]

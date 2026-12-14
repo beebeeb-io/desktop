@@ -122,6 +122,15 @@ impl<C: CredentialStores> Engine<C> {
         self.acct.auth_health.note_result(refused.then_some(&refusal));
     }
 
+    /// Test builds only: the account's record that an engine stop was never confirmed (its task may still run with
+    /// the keys), as an engine that did not stop in time leaves it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_unconfirmed_engine_stop_for_test(&self) {
+        self.acct
+            .engine_stop_unconfirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// WRITES: end one session of the account, the one path of [`Engine::revoke_account_session`], with a 404
     /// told apart: the session had ended before, so there is nothing left to end ([`SessionEnd::AlreadyGone`]).
     pub fn end_account_session(
