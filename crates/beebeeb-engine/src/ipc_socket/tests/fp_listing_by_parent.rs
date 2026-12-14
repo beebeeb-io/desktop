@@ -77,6 +77,7 @@ fn seed(db: &StateDb, id: &str, path: &str, parent: Option<&str>, kind: ItemKind
     .unwrap();
     let mut contract: FileContractState = db.get_file_contract_state(id).unwrap().unwrap();
     contract.item_kind = kind;
+    contract.parent_id = parent.map(str::to_string);
     db.set_file_contract_state(&contract).unwrap();
 }
 
