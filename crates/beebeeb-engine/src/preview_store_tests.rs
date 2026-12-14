@@ -233,3 +233,38 @@ fn the_disk_is_read_for_the_folder_it_lives_on() {
         "a path that is not there reads as unknown, not as zero"
     );
 }
+
+/// fixall C3: a keep under the cap and a usage read answer from the running total of the folder, not from a walk of
+/// it. The folder is made unlistable (write and search only): a keep still lands, and the total still counts it.
+#[cfg(unix)]
+#[test]
+fn a_keep_under_the_cap_and_the_usage_do_not_walk_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let store = PreviewStore::new(dir.path(), "acct", &k, GB);
+    let id = |n: usize| format!("0190d8a6-1b2c-7d3e-8f40-00000000002{n}");
+    for n in 0..3 {
+        store.put(&id(n), &picture(1, PictureSlot::Medium, 10_000)).unwrap();
+    }
+    let seeded = store.usage();
+    assert_eq!(seeded.count, 3);
+    let folder = account_dir(dir.path(), "acct");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+    // Root lists any folder: nothing is proven there.
+    let listable = fs::read_dir(&folder).is_ok();
+    let kept: Vec<_> = (3..5)
+        .map(|n| store.put(&id(n), &picture(1, PictureSlot::Medium, 10_000)))
+        .collect();
+    let usage = store.usage();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(kept.iter().all(Result::is_ok));
+    if listable {
+        return;
+    }
+    assert_eq!(usage.count, 5, "the total counts the keeps with no walk");
+    assert_eq!(usage.bytes, seeded.bytes / 3 * 5);
+    // The total is the folder's: a walk now agrees.
+    let on_disk: u64 = files(&folder).iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+    assert_eq!(usage.bytes, on_disk);
+}
