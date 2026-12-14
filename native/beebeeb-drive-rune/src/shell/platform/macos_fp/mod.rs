@@ -29,6 +29,14 @@ impl FileProviderPort for FileProviderBridgePort {
     }
 
     fn request_download(&self, item_id: &str) -> bool {
-        materialise::request_download(item_id).is_ok()
+        #[cfg(test)]
+        {
+            let _ = item_id;
+            false
+        }
+        #[cfg(not(test))]
+        {
+            materialise::request_download(item_id).is_ok()
+        }
     }
 }
