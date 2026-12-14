@@ -49,6 +49,7 @@ mod settings_open_places;
 mod settings_show_in_files;
 pub(crate) mod viewer_intents;
 pub(crate) mod viewer_save;
+pub(crate) mod secret_save;
 pub mod placeholder;
 pub mod platform;
 pub(crate) mod redraw;

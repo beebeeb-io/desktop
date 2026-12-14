@@ -145,22 +145,38 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
         f.copied = Some(tx.copy_secret(text, CLIPBOARD_CLEARS));
     });
     let save = set::button("btn-1", "Save as text…", None, Look::Plain, Size::Small, false, t).on_press_tx(
-        |_: &mut State, tx: &mut Tx| {
-            let options = rune::FileDialogOptions {
-                title: "Save your backup codes".into(),
-                file_name: Some("beebeeb-backup-codes.txt".into()),
-                ..Default::default()
-            }
-            .filter("Text", &["txt"]);
-            tx.save_file(options, |s: &mut State, answer, _: &mut Tx| {
-                let f = &mut s.account.form;
-                if let Ok(Some(path)) = answer {
-                    f.saved = Some(match std::fs::write(&path, codes_text(f)) {
-                        Ok(()) => Ok(path.display().to_string()),
-                        Err(e) => Err(e.to_string()),
-                    });
+        |s: &mut State, tx: &mut Tx| {
+            let _ = (&s, &tx);
+            // A Mac's sandbox is opened by the app's own save panel (Rune's file dialogs are not built in).
+            #[cfg(target_os = "macos")]
+            {
+                let text = zeroize::Zeroizing::new(codes_text(&s.account.form));
+                let platform = s.shell.platform();
+                match crate::shell::secret_save::save_text(&*platform, "beebeeb-backup-codes.txt", text) {
+                    Ok(Some(path)) => s.account.form.saved = Some(Ok(path.display().to_string())),
+                    Ok(None) => {}
+                    Err(why) => s.account.form.saved = Some(Err(why)),
                 }
-            });
+                return;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let options = rune::FileDialogOptions {
+                    title: "Save your backup codes".into(),
+                    file_name: Some("beebeeb-backup-codes.txt".into()),
+                    ..Default::default()
+                }
+                .filter("Text", &["txt"]);
+                tx.save_file(options, |s: &mut State, answer, _: &mut Tx| {
+                    let f = &mut s.account.form;
+                    if let Ok(Some(path)) = answer {
+                        f.saved = Some(match std::fs::write(&path, codes_text(f)) {
+                            Ok(()) => Ok(path.display().to_string()),
+                            Err(e) => Err(e.to_string()),
+                        });
+                    }
+                });
+            }
         },
     );
     let (done, done_b) = button(2, "I've saved them", Look::Primary, false, t);
@@ -172,7 +188,12 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
             t,
         ),
         fm::codes(&shown, t),
-        row().key("codes-actions").w_full().gap(crate::theme::scale::space::S8).child(copy).child(save),
+        row()
+            .key("codes-actions")
+            .w_full()
+            .gap(crate::theme::scale::space::S8)
+            .child(copy)
+            .child(save),
     ];
     if let Some(saved) = &f.saved {
         let (words, ink) = match saved {
@@ -184,7 +205,11 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
     children.push(
         kit::label(
             "note-0",
-            concat!("Keep them apart from ", beebeeb_engine::device_word!(), ": in a password manager or printed."),
+            concat!(
+                "Keep them apart from ",
+                beebeeb_engine::device_word!(),
+                ": in a password manager or printed."
+            ),
             fm::CAP,
             t.text_tertiary,
         )
