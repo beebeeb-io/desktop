@@ -238,7 +238,7 @@ mod tests {
     fn an_online_save_says_uploading_keeps_the_document_and_the_landing_flips_it_in_place() {
         use crate::frames::viewers::source::Body;
         let (mut ui, settled) = live();
-        let mut doc = crate::frames::office::docs::DocBody::new(crate::frames::office::docs_fixture::view(), "English (UK)");
+        let mut doc = crate::frames::office::docs::DocBody::new(crate::frames::office::docs::docs_fixture::view(), "English (UK)");
         doc.view.zoom = 146;
         ui.file.body = Body::Doc(doc);
         let before = ui.file.body.clone();
