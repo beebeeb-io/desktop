@@ -1,0 +1,22 @@
+
+test result: ok. 136 passed; 0 failed; 0 ignored; 0 measured; 3352 filtered out; finished in 18.28s
+
+    Finished `release` profile [optimized] target(s) in 2.77s
+
+running 1 test
+     Running tests/finder_calls_under_listing_load.rs (/home/beebeeb/bb-remote-build/target/desktop/slot-1/release/build/beebeeb-engine/cbcee56370905df5/out/finder_calls_under_listing_load-cbcee56370905df5)
+seeded 300032 rows, big folder 4500
+finder: create answered outcome=queued ms=27
+finder: create answered outcome=queued ms=46
+run 0: create folder 27 ms, create file 46 ms, runtime task started after 0 ms, both in children_of(None): true, listings so far 108
+finder: create answered outcome=queued ms=24
+finder: create answered outcome=queued ms=57
+run 1: create folder 25 ms, create file 58 ms, runtime task started after 0 ms, both in children_of(None): true, listings so far 133
+finder: create answered outcome=queued ms=32
+finder: create answered outcome=queued ms=27
+run 2: create folder 32 ms, create file 28 ms, runtime task started after 0 ms, both in children_of(None): true, listings so far 155
+test finder_calls_stay_quick_while_twelve_clients_list ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.91s
+
+[remote-build] exit 0
