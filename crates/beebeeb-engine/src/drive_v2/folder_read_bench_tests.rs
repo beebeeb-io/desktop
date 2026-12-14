@@ -10,7 +10,7 @@ use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
 fn db_with(n: usize) -> (tempfile::TempDir, StateDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
-    let mut put = |id: String, path: String, parent: Option<&str>, folder: bool, status: FileStatus| {
+    let put = |id: String, path: String, parent: Option<&str>, folder: bool, status: FileStatus| {
         let entry = FileEntry {
             file_id: id,
             path,
