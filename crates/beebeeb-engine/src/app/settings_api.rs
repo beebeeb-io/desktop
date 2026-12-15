@@ -188,7 +188,10 @@ impl<C: CredentialStores> Engine<C> {
         // No vault key: these calls decrypt nothing, so the client is given none.
         let api = ApiClient::new(self.config.api_base.clone(), token.to_string(), [0; 32]);
         drop(token);
-        let answer = self.run_bounded(ACCOUNT_CALL_WITHIN, call(api));
+        let mut answer = self.run_bounded(ACCOUNT_CALL_WITHIN, call(api));
+        if let Err(kind) = answer.as_mut() {
+            *kind = self.truth_of_failure(session, *kind)?;
+        }
         self.note_for_session(session, answer.as_ref().err().copied());
         answer
     }
@@ -230,7 +233,10 @@ impl<C: CredentialStores> Engine<C> {
             .flatten()
             .ok_or(AccountCallError::NotSignedIn)?;
         let api = ApiClient::new(self.config.api_base.clone(), token, [0; 32]);
-        let answer = self.run_bounded(within, call(api));
+        let mut answer = self.run_bounded(within, call(api));
+        if let Err(kind) = answer.as_mut() {
+            *kind = self.truth_of_failure(session, *kind)?;
+        }
         // Only while the session in memory is still `session`: a late answer never counts for the next one.
         self.note_for_session(session, answer.as_ref().err().copied());
         answer

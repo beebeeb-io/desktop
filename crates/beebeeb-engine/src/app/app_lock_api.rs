@@ -40,18 +40,24 @@ use std::time::Duration;
 
 pub use beebeeb_api::flows::AppLockDevice;
 use beebeeb_api::flows::{
-    FlowError, LockState, ScreenProof, app_lock_default, app_lock_may_change, away_locks_screen, mac_app_lock_device,
+    app_lock_default, app_lock_may_change, away_locks_screen, mac_app_lock_device, FlowError, LockState, ScreenProof,
 };
 use zeroize::Zeroizing;
 
 use super::super::{CredentialStores, Engine};
-use super::{Judgement, LOCAL_CHECK_OFF_AT, now_ms, wait_after_ms};
+use super::{now_ms, wait_after_ms, Judgement, LOCAL_CHECK_OFF_AT};
 use crate::account::{SessionGeneration, SessionTransition};
 use crate::keychain::{AuthVault, LockFlag};
 
 /// How the handle asks a Mac's host whether Touch ID can confirm the person right now
 /// ([`Engine::ask_mac_touch_with`]).
-pub(in crate::app) type MacTouchProbe = Box<dyn Fn() -> bool + Send + Sync>;
+pub(in crate::app) struct MacTouchProbe {
+    /// Touch ID can confirm the person right now.
+    now: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The Mac HAS biometrics hardware, whether or not it can confirm now (a closed lid, a keyboard switched off). A
+    /// host that cannot say leaves it out: then only `now` and the mark speak.
+    hardware: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
 
 /// The proof for turning app lock off (core's `AppLockProof`): given by the person for this change, right before it,
 /// and used once. The unlock that opened the app earlier is not one.
@@ -227,18 +233,39 @@ impl<C: CredentialStores> Engine<C> {
     /// says it: a handle nobody told asks nothing, reads no store for it and is every other device, where absent is
     /// on.
     pub fn ask_mac_touch_with(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
-        *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(probe));
+        *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(MacTouchProbe {
+            now: Box::new(probe),
+            hardware: None,
+        });
+    }
+
+    /// [`Engine::ask_mac_touch_with`], and `hardware`: whether this Mac has biometrics hardware at all, also while it
+    /// cannot confirm now. A Mac that has it never reads as one without Touch ID, so a person who never chose keeps
+    /// the default (on) on a first start with the lid closed. Only a Mac that has none reads as one without.
+    pub fn ask_mac_touch_and_hardware_with(
+        &self,
+        probe: impl Fn() -> bool + Send + Sync + 'static,
+        hardware: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(MacTouchProbe {
+            now: Box::new(probe),
+            hardware: Some(Box::new(hardware)),
+        });
     }
 
     /// What this computer is for the app lock's default (core's `AppLockDevice`), read with `vault`: every other
     /// device unless a Mac's host said how to ask; then core's rule for a Mac, from whether Touch ID confirms now
     /// and whether it ever could ([`Self::touch_confirmed_before`]).
     pub(in crate::app) fn app_lock_device_of(&self, vault: &AuthVault<C::Store>) -> AppLockDevice {
-        let touch_now = match self.mac_touch.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            Some(probe) => probe(),
+        let (touch_now, has_hardware) = match self.mac_touch.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(probe) => (
+                (probe.now)(),
+                probe.hardware.as_ref().is_some_and(|hardware| hardware()),
+            ),
             None => return AppLockDevice::Other,
         };
-        mac_app_lock_device(touch_now, self.touch_confirmed_before(vault, touch_now))
+        let before = self.touch_confirmed_before(vault, touch_now);
+        mac_app_lock_device(touch_now, before || has_hardware)
     }
 
     /// Whether Touch ID could confirm the person on this Mac at some time: now, earlier in this run of the app (also
