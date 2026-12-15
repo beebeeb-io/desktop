@@ -1440,7 +1440,7 @@ fn renaming_one_of_two_same_named_folders_leaves_the_twins_children() {
     seed_child_under(&db, "deep-1", "a/sub/g.txt", ItemKind::File, Some("kid-1"));
     db.enqueue_app_rename(&app_move_op("op-1", "folder-1", None, "b"), "folder-1", "a", "b", None)
         .unwrap();
-    let path = |id: &str| db.get_file_contract_state(id).unwrap().unwrap().path;
+    let path = |id: &str| db.get_file(id).unwrap().unwrap().path;
     assert_eq!(path("kid-1"), "b/f.txt");
     assert_eq!(path("deep-1"), "b/sub/g.txt");
     assert_eq!(path("kid-2"), "a/f.txt", "the twin's child is untouched");
