@@ -481,17 +481,31 @@ pub(super) fn apply_metadata_file_row(
     };
     // Task 2204 S0.3: while a Windows rename of this file is queued (parked included), the row's
     // path and parent are where the file is on disk; the server's are still the old ones.
+    // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
+    // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
+    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back. A
+    // Windows folder rename queues no such op (its row is re-keyed by the pull), so for it nothing is held.
     let held = match existing.as_ref() {
-        // Only `handle_rename` (Windows) queues these ops, so other builds skip the query.
+        // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
-            if cfg!(any(target_os = "windows", any(test, feature = "test-support")))
-                && !entry.is_dir()
-                && db.has_queued_local_rename(file_id)? =>
+            if cfg!(any(
+                target_os = "windows",
+                target_os = "macos",
+                any(test, feature = "test-support")
+            )) && db.has_queued_local_rename(file_id)? =>
         {
             Some(entry.clone())
         }
         _ => None,
     };
+    // Fix-all 2, item 17: one line, once for each row a queued rename or move holds against a different word of the server's
+    // (the id only, never a name): a pull that began before the op, or an op of the log older than it, was held back.
+    if let Some(entry) = held.as_ref()
+        && (entry.path.trim_matches('/') != path.trim_matches('/')
+            || entry.parent_id.as_deref() != f["parent_id"].as_str())
+    {
+        tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
+    }
     let path = held.as_ref().map_or(path, |entry| entry.path.clone());
     // P1-2 (task 2445): never overwrite a non-empty stored path with an empty one.
     // A blocked record must not blank a name the previous sync already resolved.
@@ -531,6 +545,15 @@ pub(super) fn apply_metadata_file_row(
         Some(entry) => entry.parent_id.clone(),
         None => f["parent_id"].as_str().map(str::to_string),
     };
+
+    // Fix-all 2, item 12: a row this PC held at the top level that the server now places in a folder was MOVED (a new row
+    // is logged before its parent is written, and reads the same). The move is logged once more with the top named as
+    // the parent it left, so Finder, which holds the top, is told it went even when that folder was never listed.
+    let moved_from_the_top = held.is_none()
+        && server_parent_id.is_some()
+        && existing
+            .as_ref()
+            .is_some_and(|entry| entry.parent_id.is_none() && !entry.path.is_empty());
 
     let mut entry = FileEntry {
         file_id: file_id.to_string(),
@@ -578,6 +601,9 @@ pub(super) fn apply_metadata_file_row(
         // version. 0 stays unknown; an edit on an unknown base is held, not sent (task 2229).
         contract.last_sync_at = now;
     })?;
+    if moved_from_the_top {
+        db.record_move_from_the_top(file_id)?;
+    }
     apply_system_role_field(db, file_id, f)?;
     record_name_readability(db, file_id, name_unreadable, &entry.path)?;
     // Task 1640 (review F1): a move changes no byte, but the candidate is never promoted at the

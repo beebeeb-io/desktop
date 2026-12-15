@@ -35,6 +35,8 @@ fn the_macos_items_have_the_words_keys_and_targets_of_f1_to_f11() {
         ("open-web-app", "Open Web App", "shift+cmd+o", Act::OpenWebApp),
         ("home", "Home", "cmd+1", Act::Home),
         ("back", "Back", "cmd+[", Act::Back),
+        ("forward", "Forward", "cmd+]", Act::Forward),
+        ("enclosing-folder", "Enclosing Folder", "cmd+up", Act::EnclosingFolder),
         ("shortcuts", "Keyboard shortcuts", "cmd+/", Act::Shortcuts),
     ];
     for (id, label, key, act) in expect {
@@ -80,12 +82,9 @@ fn the_menu_is_the_order_of_section_1() {
     let file: Vec<_> = rows().filter(|r| r.menu == "File").map(|r| r.label).collect();
     assert_eq!(file, ["Open in Finder", "Open Web App"]);
     let view: Vec<_> = rows().filter(|r| r.menu == "View").map(|r| r.label).collect();
-    assert_eq!(view, ["Home", "Back"]);
+    assert_eq!(view, ["Home", "Back", "Forward", "Enclosing Folder"]);
     let help: Vec<_> = rows().filter(|r| r.menu == "Help").map(|r| r.label).collect();
-    assert_eq!(
-        help,
-["Keyboard shortcuts", "Report a problem"]
-    );
+    assert_eq!(help, ["Keyboard shortcuts", "Report a problem"]);
     // Menus come in the order App, File, View, Help (Edit and Window are rune's).
     let mut menus: Vec<&str> = Vec::new();
     for r in rows() {
@@ -105,7 +104,7 @@ fn the_pause_label_follows_the_pause_state() {
 
 #[test]
 fn every_item_is_installed_once() {
-    let installed = items(false);
+    let installed = items(Shown::default());
     let own = rows().filter(|r| r.act != Act::Native).count();
     let lines = TABLE.iter().filter(|r| r.id.is_empty()).count();
     assert_eq!(installed.len(), own + lines);
@@ -125,5 +124,59 @@ fn no_item_is_a_stub_that_does_nothing() {
         "service-status",
     ] {
         assert!(row(id).is_none(), "{id} is a stub: it is not in the menu");
+    }
+}
+
+/// Fix-all 2, item 10: View › Back, Forward and Enclosing Folder carry Finder's own keys, set as Finder sets them: a
+/// character and ⌘ (`[`, `]`, and the up arrow), not the key where a US keyboard has the character. AppKit matches a
+/// menu item by what the key types, so these match on every layout as Finder's items do; on a layout that types `[` with
+/// Option, Finder's ⌘[ is that key too.
+#[test]
+fn back_forward_and_the_enclosing_folder_have_finders_keys() {
+    use rune::PhysicalKeyCode;
+    for (id, key, caps) in [
+        ("back", PhysicalKeyCode::BracketLeft, "["),
+        ("forward", PhysicalKeyCode::BracketRight, "]"),
+        ("enclosing-folder", PhysicalKeyCode::ArrowUp, "\u{2191}"),
+    ] {
+        let row = row(id).unwrap_or_else(|| panic!("{id} is in the table"));
+        let shortcut: Shortcut = row.key.parse().unwrap_or_else(|_| panic!("{} parses", row.key));
+        assert_eq!(shortcut.physical_key(), key, "{id}");
+        let mods = shortcut.modifiers();
+        assert!(
+            mods.cmd && !mods.shift && !mods.alt && !mods.ctrl,
+            "{id} is ⌘ and nothing else"
+        );
+        assert_eq!(shortcut.menu_keycaps().last().map(String::as_str), Some(caps), "{id}");
+    }
+}
+
+/// The three items follow the window in front (`history::nav`), each its own step; every other item is always on. An
+/// item that is off takes no key (AppKit skips a disabled item), so ⌘↑ is the text field's own where nothing is above,
+/// and ⌘[ never leaves a dialog.
+#[test]
+fn the_steps_follow_the_window_in_front_and_every_other_item_stays_on() {
+    let none = Nav::OFF;
+    for act in [
+        Act::Settings,
+        Act::PauseResume,
+        Act::SignOut,
+        Act::OpenInFinder,
+        Act::Home,
+        Act::Shortcuts,
+    ] {
+        assert!(is_on(act, none), "{act:?} does not depend on the window's history");
+    }
+    assert!(!is_on(Act::Back, none) && !is_on(Act::Forward, none) && !is_on(Act::EnclosingFolder, none));
+    let only = |back, forward, up| Nav { back, forward, up };
+    assert!(is_on(Act::Back, only(true, false, false)));
+    assert!(!is_on(Act::Forward, only(true, false, false)) && !is_on(Act::EnclosingFolder, only(true, false, false)));
+    assert!(is_on(Act::Forward, only(false, true, false)) && !is_on(Act::Back, only(false, true, false)));
+    assert!(is_on(Act::EnclosingFolder, only(false, false, true)) && !is_on(Act::Back, only(false, false, true)));
+    // The pause state and the steps are one state, and every combination builds the same items.
+    for paused in [false, true] {
+        for nav in [none, only(true, true, true)] {
+            assert_eq!(items(Shown { paused, nav }).len(), items(Shown::default()).len());
+        }
     }
 }

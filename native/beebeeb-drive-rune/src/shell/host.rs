@@ -656,7 +656,18 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     (s.shell.media_pump)();
     // what the views read from the engine while they draw (the status line's words), after a ring only.
     changed |= super::redraw::follow_engine(s, changed);
+    #[cfg(target_os = "macos")]
+    follow_menu(s);
     changed
+}
+
+/// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
+/// (`history::nav`): the menu is told only when the answer changes.
+#[cfg(target_os = "macos")]
+fn follow_menu(s: &State) {
+    if let Some(main) = &s.shell.wiring.main {
+        super::macos_menu::set_nav(main, super::history::nav(s));
+    }
 }
 
 /// Everything a poll does but the capture decision.
@@ -1266,7 +1277,7 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Something modal of the Files window is in front: its dialog, a name typed in a row, an open menu, a message.
-fn files_modal(s: &State) -> bool {
+pub(crate) fn files_modal(s: &State) -> bool {
     let a = &s.actions;
     a.dialog.is_some() || a.rename.is_some() || a.menu.is_some() || a.protected.alert.is_some()
 }

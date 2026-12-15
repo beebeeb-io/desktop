@@ -12,16 +12,20 @@ pub(crate) mod open;
 pub(crate) mod ports;
 pub(crate) mod removal;
 
-use beebeeb_engine::file_provider_port::{FileProviderPort, WorkingSetSignalOutcome};
+use beebeeb_engine::file_provider_port::{Container, FileProviderPort, WorkingSetSignalOutcome};
 use beebeeb_engine::finder_setup::error::FpError;
 
-/// The engine's port over the bridge: one working-set signal, through the one bridge gate, and (dm-72) the read of
-/// Finder's copy of an item.
+/// The engine's port over the bridge: one working-set signal, a signal for one folder's listing (fix-all 2, item 12),
+/// both through the one bridge gate, and (dm-72) the read of Finder's copy of an item.
 pub struct FileProviderBridgePort;
 
 impl FileProviderPort for FileProviderBridgePort {
     fn signal_working_set(&self) -> Result<WorkingSetSignalOutcome, FpError> {
         bridge::signal_working_set()
+    }
+
+    fn signal_container(&self, container: &Container) -> Result<(), FpError> {
+        bridge::signal_container(container)
     }
 
     fn with_finder_copy(&self, item_id: &str, read: &mut dyn FnMut(&std::path::Path)) -> bool {

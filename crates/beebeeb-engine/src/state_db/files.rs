@@ -93,9 +93,10 @@ impl StateDb {
         tx.commit()
     }
     /// Task 2204 S0.3 (review-155): the pull's write of a server row, as
-    /// [`Self::upsert_file_with_contract`], with the Windows-rename hold decided in the same
-    /// transaction: while a `local_rename` op of the file is queued, the row keeps its current path
-    /// and parent whatever `entry` and `update` say. Returns the path written.
+    /// [`Self::upsert_file_with_contract`], with the rename hold decided in the same
+    /// transaction: while a `local_rename` op of the item (a file or a folder) is queued, the row keeps its current
+    /// path and parent whatever `entry` and `update` say (fix-all 2, item 17: a folder too, as the Mac window's
+    /// `enqueue_app_rename` moves one; a Windows folder queues no such op). Returns the path written.
     pub fn upsert_server_file_row(
         &self,
         entry: &FileEntry,
@@ -108,7 +109,7 @@ impl StateDb {
         {
             tx.prepare_cached(
                 "SELECT path, parent_id FROM files
-                 WHERE file_id = ?1 AND item_kind = 'file'
+                 WHERE file_id = ?1
                    AND EXISTS(SELECT 1 FROM operation_queue
                      WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file')
                        AND CASE WHEN json_valid(metadata_json)
@@ -785,6 +786,13 @@ impl StateDb {
     pub fn record_file_change(&self, file_id: &str, kind: FpChangeKind, old_parent_id: Option<String>) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         record_file_change_conn(&conn, file_id, kind, old_parent_id)
+    }
+    /// Fix-all 2, item 12: `file_id`, held at the top level, was placed in a folder by the server (a move made on
+    /// another device). Logged as a move out of the top ([`FP_LOG_TOP`]), because the change the write itself logs
+    /// reads the same as a new row's and names no parent it left.
+    pub(crate) fn record_move_from_the_top(&self, file_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        record_file_change_conn(&conn, file_id, FpChangeKind::Reparented, Some(FP_LOG_TOP.to_string()))
     }
     /// Number of live rows whose contract parent is `folder_id` (task 1697:
     /// the File Provider `childItemCount`). Counts every row regardless of

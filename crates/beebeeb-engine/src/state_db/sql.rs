@@ -519,18 +519,23 @@ pub(super) fn record_file_change_conn<C: std::ops::Deref<Target = Connection>>(
 ) -> Result<()> {
     // The NEW parent is whatever the row says NOW. `parent_id` lives in the
     // files column (written by set_file_contract_state).
-    let new_parent_id: Option<String> = conn
+    let new_parent_id: Option<String> = match conn
         .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
         .query_row(
             params![file_id],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
-        .flatten()
+    {
+        // The row is there: its parent now. `None` is the top level, also for an item that just MOVED there (fix-all 2,
+        // item 12: it used to read as the folder it left, and the extension's filter then looked at that folder's
+        // materialized state for a change that landed in the root, which is always materialized).
+        Some(parent) => parent,
         // Deleted rows no longer exist: the change must still carry the
         // parent it was deleted FROM (the materialized-set filter reads it),
         // which the caller passes as old_parent_id.
-        .or_else(|| old_parent_id.clone());
+        None => old_parent_id.clone(),
+    };
     // Task 1697 review fix: stamp the REAL insertion time. The old
     // `recorded_at = 0` sentinel made the signal path's 7-day sweep
     // (`sweep_file_changes(now - 7d)`) delete the ENTIRE fresh log right

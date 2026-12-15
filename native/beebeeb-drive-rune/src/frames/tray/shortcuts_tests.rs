@@ -136,7 +136,11 @@ fn page_down_and_the_arrows_turn_the_page_and_page_up_turns_back() {
         press(&mut rt, forward);
         assert_eq!(rt.state.shortcuts.page, Page::Window);
         assert_eq!(drawn(&rt), capitals(WINDOW));
-        assert_eq!(info(&rt, "sc-1-0-home").text.as_deref(), Some("Alt+\u{2190}"));
+        // The Go list's Back: Alt+Left on Windows, the View menu's key on a Mac (fix-all 2, item 10).
+        assert_eq!(
+            info(&rt, "sc-1-0-home").text.as_deref(),
+            Some(os_home("Alt+\u{2190}").as_str())
+        );
         press(&mut rt, back);
         assert_eq!(rt.state.shortcuts.page, Page::App);
         assert_eq!(drawn(&rt), capitals(APP));
@@ -331,4 +335,21 @@ fn no_command_names_a_windows_key_or_place_on_a_mac() {
         }
     }
     assert!(bad.is_empty(), "Windows words on a Mac:\n{}", bad.join("\n"));
+}
+
+/// Fix-all 2, item 10: the Go list names the keys the View menu has, not the Windows keys (Alt+Left is word-left on a Mac).
+#[cfg(target_os = "macos")]
+#[test]
+fn the_go_list_names_the_keys_the_view_menu_has_on_a_mac() {
+    let said = |name: &str| {
+        WINDOW
+            .iter()
+            .flat_map(|list| list.commands)
+            .find(|(command, _)| *command == name)
+            .map(|(_, home)| shortcuts::os_text(home))
+            .unwrap_or_else(|| panic!("{name} is in the Go list"))
+    };
+    assert_eq!(said("Back"), "\u{2318}[");
+    assert_eq!(said("Forward"), "\u{2318}]");
+    assert_eq!(said("Enclosing folder"), "\u{2318}\u{2191}");
 }

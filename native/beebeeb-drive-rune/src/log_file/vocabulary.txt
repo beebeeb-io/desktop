@@ -238,6 +238,7 @@ conflict
 connect
 connected
 connection
+containers
 content
 content_unknown
 contents_checked
@@ -454,6 +455,7 @@ force-aborting
 forced
 forgotten
 form
+forward
 found
 frame
 frame_ms
@@ -918,6 +920,7 @@ prune
 prune_absent
 prune_ms
 pruned
+pull
 pulling
 pump
 purge
@@ -1127,6 +1130,7 @@ sign-up
 signal
 signaled
 signaling
+signalled
 signed
 signed_out
 since
@@ -1220,6 +1224,7 @@ target
 task
 telemetry
 tell
+tells
 temp
 ten
 terminal
@@ -1393,6 +1398,7 @@ work
 worker
 working
 working-set
+working_set
 write
 writes
 written

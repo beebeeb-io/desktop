@@ -726,6 +726,48 @@ int beebeeb_fp_signal_working_set(BeebeebFpError *out_error) {
     }
 }
 
+// Fix-all 2, item 12: signal ONE container's enumerator after an edit of the app's own (a folder's listing, the top's, the
+// trash's), beside the working set. `identifier` NULL is the root container; the trash container's identifier is named
+// as the system names it; any other string is a folder's item identifier. A replicated extension's system may honour only
+// the working set and answer with an error for the rest: the caller counts that as nothing (best effort, never a failure
+// of sync). Returns: 0 = signaled (or domain not registered yet), -1 = error.
+int beebeeb_fp_signal_container(const char *identifier, BeebeebFpError *out_error) {
+    @autoreleasepool {
+        NSFileProviderManager *manager = [NSFileProviderManager managerForDomain:BeebeebDomain()];
+        if (manager == nil) {
+            return 0;
+        }
+        NSFileProviderItemIdentifier container = NSFileProviderRootContainerItemIdentifier;
+        if (identifier != NULL) {
+            NSString *named = [NSString stringWithUTF8String:identifier];
+            if (named == nil || named.length == 0) {
+                BeebeebFillBridgeError(BeebeebBridgeNoIdentifier, @"No container identifier to signal", out_error);
+                return -1;
+            }
+            container = [named isEqualToString:@"NSFileProviderTrashContainerItemIdentifier"]
+                ? NSFileProviderTrashContainerItemIdentifier
+                : named;
+        }
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSError *found_error = nil;
+        [manager signalEnumeratorForContainerItemIdentifier:container
+                                          completionHandler:^(NSError *error) {
+            found_error = error;
+            dispatch_semaphore_signal(semaphore);
+        }];
+        long wait_result = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        if (wait_result != 0) {
+            BeebeebFillBridgeError(BeebeebBridgeSignalTimeout, @"Timed out signaling a Beebeeb File Provider container", out_error);
+            return -1;
+        }
+        if (found_error != nil) {
+            BeebeebFillError(found_error, out_error);
+            return -1;
+        }
+        return 0;
+    }
+}
+
 // dm-41: ask the system to forget what it knows below the root and list the whole tree again
 // (reimportItemsBelowItemWithIdentifier: root). Called once when the db identity or app generation
 // changes. Returns: 0 = asked (or domain not registered: nothing to reimport), -1 = error.

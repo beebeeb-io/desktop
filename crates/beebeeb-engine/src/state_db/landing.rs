@@ -815,9 +815,85 @@ impl StateDb {
         } else {
             FpChangeKind::Reparented
         };
-        record_file_change_conn(&tx, file_id, kind, old_parent)?;
+        // A move OUT of the top level names it ([`FP_LOG_TOP`]): a plain `None` reads "no parent known", and the
+        // extension's filter then drops the change of an item moved from the top into a folder Finder never listed
+        // (fix-all 2, item 12: the move showed in Finder only once that folder was opened).
+        let left = match kind {
+            FpChangeKind::Reparented => old_parent.or_else(|| Some(FP_LOG_TOP.to_string())),
+            _ => old_parent,
+        };
+        record_file_change_conn(&tx, file_id, kind, left)?;
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
+    }
+    /// Fix-all 2, item 17: the server refused the Files window's rename or move for good, or it was given up. The row
+    /// (and a folder's descendants, by path prefix, each in the form it is stored in) goes back where `op` found it
+    /// (`vacated_path`, `vacated_parent_id`), the change is logged for the working set, and the op stops holding the
+    /// row against the server's rows (`local_rename` off). The op itself stays in the queue, paused or out of attempts,
+    /// for the words the window already has for a change that was not sent. The row goes back only while it is still
+    /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
+    /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
+    /// `true`: the row was put back. A Windows rename is never put back by this (its file is renamed on disk); the
+    /// caller is the Mac's.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
+        let Some(file_id) = op.file_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(metadata) = op
+            .metadata_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        else {
+            return Ok(false);
+        };
+        if metadata["local_rename"] != serde_json::Value::Bool(true) {
+            return Ok(false);
+        }
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The op no longer holds the row: whatever the server says next about the item is read as any row.
+        tx.execute(
+            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
+             WHERE op_id = ?1 AND json_valid(metadata_json)",
+            params![op.op_id],
+        )?;
+        let vacated_parent = metadata["vacated_parent_id"].as_str();
+        let row: Option<(String, Option<String>)> = tx
+            .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (Some(vacated_path), Some((current_path, current_parent))) = (metadata["vacated_path"].as_str(), row)
+        else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let leaf = current_path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+        if current_parent != op.parent_id || op.target_path.as_deref() != Some(leaf) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+            params![file_id, vacated_path, vacated_parent],
+        )?;
+        // Descendants take the old leading part back, as `enqueue_app_rename` gave them the new one: on the trimmed path,
+        // each row rebuilt in its own stored form.
+        let (current_trim, vacated_trim) = (current_path.trim_matches('/'), vacated_path.trim_matches('/'));
+        tx.execute(
+            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+             WHERE substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+            params![file_id, current_trim, vacated_trim],
+        )?;
+        let kind = if current_parent.as_deref() == vacated_parent {
+            FpChangeKind::Modified
+        } else {
+            FpChangeKind::Reparented
+        };
+        record_file_change_conn(&tx, file_id, kind, current_parent)?;
+        tx.commit()?;
+        Ok(true)
     }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.

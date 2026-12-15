@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-EXPECTED_TESTS=118
+EXPECTED_TESTS=119
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
