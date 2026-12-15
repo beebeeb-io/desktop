@@ -115,7 +115,9 @@ fn every_person_accessor_goes_through_the_choke_point() {
                 ("guide_mark.rs", 2),
                 ("trash_api.rs", 1),
                 ("photos_api.rs", 1),
-                ("account_api.rs", 2),
+                // account_api.rs: the 401 run's note, the read's own check, and `truth_of_failure`'s token copy for
+                // `GET /auth/me` (a person call that is already past `person_session`; the session is re-checked after).
+                ("account_api.rs", 3),
                 // Generation re-checks of the merged v2-native files (a settings write, a versions list and
                 // restore, the viewer's token and key hand-over): each is asked after, or beside, a call that
                 // `local_state()` / `account_call_for` already refuses under a lock.
