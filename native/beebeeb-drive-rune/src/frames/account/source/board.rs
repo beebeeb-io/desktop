@@ -29,6 +29,8 @@ pub struct BoardAccount {
     /// A set-up that waits for its first code.
     setting_up: bool,
     passkeys: Vec<Passkey>,
+    /// `true`: this PC has no passkey dialog (`can_add_passkey` is false), as a Mac has none.
+    no_passkey_dialog: bool,
     activity: bool,
     deletion: Deletion,
     wait: u32,
@@ -232,6 +234,7 @@ impl BoardAccount {
                     unlock_known: true,
                 },
             ],
+            no_passkey_dialog: false,
             activity: true,
             deletion: Deletion::None,
             wait: 42,
@@ -272,6 +275,13 @@ impl BoardAccount {
     /// A source that answers for the three sections and for no page under them.
     pub fn sections_only(mut self) -> Self {
         self.sections_only = true;
+        self
+    }
+
+    /// A PC that cannot add a passkey (a Mac): the page offers no "Add" for it.
+    #[cfg(test)]
+    pub fn without_passkey_dialog(mut self) -> Self {
+        self.no_passkey_dialog = true;
         self
     }
 
@@ -387,6 +397,7 @@ fn all_known(board: &BoardAccount) -> SecurityFacts {
                 .map(|periods| periods.into_iter().flat_map(|(_, events)| events).collect()),
         ),
         factors: Some(board.factors()),
+        reading: false,
         can_sign_out: true,
         can_sign_out_all: true,
     }
@@ -763,6 +774,9 @@ impl AccountSource for BoardAccount {
     }
     fn two_factor(&self) -> TwoFactor {
         self.two_factor.clone()
+    }
+    fn can_add_passkey(&self) -> bool {
+        !self.no_passkey_dialog
     }
     fn passkeys(&self) -> Vec<Passkey> {
         self.passkeys.clone()

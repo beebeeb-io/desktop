@@ -130,7 +130,8 @@ pub struct SecurityFacts {
     pub app_lock: Option<(bool, String)>,
     /// "Use your password" on App lock's row (no board frame: D-2). `None`: not offered.
     pub app_lock_password: Option<super::app_lock_password::PasswordOffer>,
-    /// "3 weeks ago".
+    /// When the password was last changed, in the words that follow "Changed": "3 weeks ago" on the board, "today",
+    /// "yesterday" or "on 14 Dec 2026" from Beebeeb's own day. `None`: no day is known (the row says so).
     pub password_changed: Option<String>,
     pub two_factor: Option<bool>,
     /// Backup codes left, of how many.
@@ -143,6 +144,10 @@ pub struct SecurityFacts {
     pub activity: Option<Option<Vec<Event>>>,
     /// The checkup's factors. `None` or empty: there is no score, and the page says so.
     pub factors: Option<Vec<Factor>>,
+    /// The source is reading the score, the password's last change and the passkeys from Beebeeb right now: a part
+    /// of those that is not known yet says "Loading", never "Not known". Everything the page already knows is drawn
+    /// whatever this says.
+    pub reading: bool,
     /// This source can sign this app out (`sign_out_this_app`).
     pub can_sign_out: bool,
     /// This source can also sign every Beebeeb app on this PC out (`sign_out_all_apps`). A source whose app is
@@ -207,6 +212,7 @@ impl SecurityFacts {
             sessions: Count::NotKnown,
             activity: None,
             factors: None,
+            reading: false,
             can_sign_out: false,
             can_sign_out_all: false,
         }
@@ -268,7 +274,8 @@ impl FactorKind {
     }
 }
 
-/// One security factor, as the server computes it (`GET /api/v1/account/security-score`).
+/// One step of the security score: the board's own seven, or what Beebeeb said (`GET /api/v1/account/security-score`
+/// and `GET /api/v1/account/security`): the steps it can say yes or no to, and nothing it cannot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Factor {
     pub kind: FactorKind,
@@ -690,9 +697,9 @@ pub trait AccountSource {
     /// Engine: the plan summary (`GET /api/v1/billing/plan`); `None` hides the card.
     fn plan(&self) -> Option<Plan>;
     /// What the Security page draws. This body knows nothing, so a source that forgets it draws no score, no
-    /// mark and no control: a source says here what it really read (the board's fixture knows every part).
-    /// (Seam: Beebeeb's `GET /api/v1/account/security` and the score's own "can this be said" mark fill more of it
-    /// once the engine reads them.)
+    /// mark and no control: a source says here what it really read (the board's fixture knows every part). The
+    /// engine's source says what Beebeeb answered to `GET /api/v1/account/security-score` and
+    /// `GET /api/v1/account/security`, and [`SecurityFacts::reading`] while those are out.
     fn security_facts(&self) -> SecurityFacts {
         SecurityFacts::unknown()
     }

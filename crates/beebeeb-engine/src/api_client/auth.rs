@@ -89,9 +89,17 @@ impl ApiClient {
         Ok(self.get_typed("/api/v1/account/activity").await?)
     }
 
-    /// `GET /api/v1/account/security-score` — numeric score + factors.
+    /// `GET /api/v1/account/security-score` — numeric score + factors, and the server's `honest` block (what it really
+    /// knows: an enabled authenticator, how many passkeys, whether the master key was confirmed, whether every
+    /// device is recognized).
     pub async fn security_score(&self) -> anyhow::Result<crate::account_dto::SecurityScore> {
         Ok(self.get_typed("/api/v1/account/security-score").await?)
+    }
+
+    /// `GET /api/v1/account/security` — the Security page's values in one read: when the password was last changed,
+    /// whether an authenticator is on, how many passkeys, how many sessions are signed in.
+    pub async fn account_security(&self) -> anyhow::Result<crate::account_dto::AccountSecurity> {
+        Ok(self.get_typed("/api/v1/account/security").await?)
     }
 
     /// `GET /api/v1/account/sessions` — active account sessions.

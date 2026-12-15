@@ -4,8 +4,9 @@
 //!
 //! **Honest states.** Everything drawn comes from [`SecurityFacts`], where each part is known or not. A part
 //! nobody read says "Not known"; a function this build has not bound says "Not available yet" and is not a
-//! link, a switch or a button. No check mark and no score is ever drawn from a value that was not read: with
-//! no factors there is no ring fill, no count and no "Nothing to do".
+//! link, a switch or a button. A part the source is reading right now says "Loading" ([`SecurityFacts::reading`]),
+//! never "Not known". No check mark and no score is ever drawn from a value that was not read: with no factors
+//! there is no ring fill, no count and no "Nothing to do".
 //!
 //! Its two sign-out confirms are the board's (DW-A57, DW-A57a), and App lock's delay menu is DW-0716.
 
@@ -25,6 +26,8 @@ const SCORE_HEAD: TextStyle = TextStyle::new(20.0, 650.0).lh(24.0).tracking(-0.3
 
 /// What a part says when nobody read it.
 pub(super) const NOT_KNOWN: &str = "Not known";
+/// What a part says while Beebeeb is being asked for it ([`SecurityFacts::reading`], [`Count::Reading`]).
+pub(super) const LOADING: &str = "Loading";
 /// What a part read from Beebeeb says when Beebeeb could not be reached to read it (`AccountSource::offline`).
 pub(super) const OFFLINE: &str = "Offline";
 
@@ -156,10 +159,24 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
         .box_shadow(kit::drop(1.0, 2.0, rune::Color::BLACK.alpha(0.04)));
     let line = row().key("score").w_full().center_y().gap(crate::theme::scale::space::S14);
     let Some(factors) = scored(facts) else {
-        return card.child(line.child(ring(1.0, "?".into(), t.separator)).child(words(
-            "Security score not known yet".into(),
-            "Beebeeb can't say yet which steps are done. Nothing on this page is a guess.".into(),
-        )));
+        // No score: on its way, or not known. Either way no fill, no count and nothing counted as done.
+        let (inside, head, sub) = if facts.reading {
+            (
+                "\u{2026}",
+                "Loading your security score",
+                "Asking Beebeeb which steps are done. Nothing on this page is a guess.",
+            )
+        } else {
+            (
+                "?",
+                "Security score not known yet",
+                "Beebeeb can't say yet which steps are done. Nothing on this page is a guess.",
+            )
+        };
+        return card.child(
+            line.child(ring(1.0, inside.into(), t.separator))
+                .child(words(head.into(), sub.into())),
+        );
     };
     let (ok, of) = score(factors);
     let says = match of - ok {
@@ -208,9 +225,10 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
                             .w_full(),
                     ),
             );
-        // The button only where something answers for the page that fixes it. The first is the page's one
-        // primary action; the others are plain.
-        if answered(source, frame) {
+        // The button only where something answers for the page that fixes it, and where it can be done here: a
+        // passkey that this PC cannot add has no button (the step stays, said as it is). The first is the page's
+        // one primary action; the others are plain.
+        if answered(source, frame) && (f.kind != FactorKind::Passkeys || source.can_add_passkey()) {
             let look = if i == 0 { Look::Primary } else { Look::Plain };
             todo = todo.child(
                 set::button(
@@ -244,6 +262,9 @@ fn checked(known: bool, good: bool) -> State_ {
 fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Option<El> {
     let password = Row::new(Lead::Icon(&icons::PADLOCK), "Password").sub(match &facts.password_changed {
         Some(when) => format!("Changed {when}"),
+        // Beebeeb gives no day for a password set before it recorded days: that is "not known", and true.
+        None if facts.reading => LOADING.into(),
+        None if source.offline() => OFFLINE.into(),
         None => "Last change not known".into(),
     });
     let password_ok = checked(
@@ -255,6 +276,7 @@ fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Opti
             (Some(true), Some((left, of))) => format!("On · {left} of {of} backup codes left"),
             (Some(true), None) => "On".into(),
             (Some(false), _) => "Off: your password alone signs you in".into(),
+            (None, _) if facts.reading => LOADING.into(),
             (None, _) => unread(source).into(),
         },
     );
@@ -263,7 +285,8 @@ fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Opti
         Some(0) => "None added".into(),
         Some(1) => "1 passkey".into(),
         Some(n) => format!("{n} passkeys"),
-        None => NOT_KNOWN.into(),
+        None if facts.reading => LOADING.into(),
+        None => unread(source).into(),
     });
     let passkeys_ok = checked(facts.passkeys.is_some(), facts.passkeys.is_some_and(|n| n > 0));
     list_of(
@@ -378,7 +401,7 @@ fn devices(facts: &SecurityFacts, source: &dyn AccountSource, hide_capture: bool
         Row::new(Lead::Icon(&icons::DEVICE_PHONE), "Devices and sessions").sub("Where your account is signed in");
     let signed_in = Tail::Value(match facts.sessions {
         Count::Known(n) => format!("{n} signed in"),
-        Count::Reading => "Loading".into(),
+        Count::Reading => LOADING.into(),
         Count::NotKnown => unread(source).into(),
     });
     list_of(
