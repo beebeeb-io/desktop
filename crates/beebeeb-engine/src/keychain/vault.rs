@@ -27,11 +27,12 @@ pub enum LockFlag {
     /// bytes ([`AuthVault::lock_entry`]). Absent is the default; bytes that are not one of the set, or a failed read,
     /// count as the strictest choice. Not a secret.
     LockAfter,
-    /// Not a setting: Touch ID could confirm the person on this Mac at some time under this sign-in (`1`), for core's
-    /// `flows::mac_app_lock_device`: a Mac that has had Touch ID never becomes one without it (`app::lock_password_api`,
-    /// the app lock's default). An engine entry beside `lock.app_lock`, `lock.touch_seen`; the engine writes `1` when
-    /// Touch ID confirms, a person never writes it. Absent: it never could. Bytes that are not a flag value, or a
-    /// failed read, count as "it could" (the default stays on). Not a secret.
+    /// Not a setting: this Mac has had Touch ID (`1`), for core's `flows::mac_app_lock_device`: a Mac that has had
+    /// Touch ID never becomes one without it (`app::lock_password_api`, the app lock's default). An engine entry
+    /// beside `lock.app_lock`, `lock.touch_seen`; the engine writes `1` for the stored session once Touch ID has
+    /// confirmed in a run of the app, a person never writes it and nothing writes `0`. Absent: it never could, as
+    /// far as this session knows. Bytes that are not a flag value, or a failed read, count as "it could" (the
+    /// default stays on). Not a secret.
     TouchSeen,
 }
 

@@ -337,7 +337,8 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
         false
     }
     /// What app lock is on this computer while the person never chose (`Engine::app_lock_when_never_chosen`: core's
-    /// default, off on a Mac without Touch ID). Reads no store.
+    /// default, off on a Mac without Touch ID). Reads no store where the first run shows (Windows: nobody is asked
+    /// about Touch ID there); on a Mac it would ask the system and read the credential store.
     fn app_lock_defaults_on(&self) -> bool {
         true
     }

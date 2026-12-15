@@ -733,6 +733,11 @@ mod contract {
     fn open_vault(credentials: &MemoryCredentials, email: &str) -> Host {
         let host = open(credentials);
         assert_eq!(host.engine.restore(), GateState::SignedOut);
+        sign_in_and_unlock(host, email)
+    }
+
+    /// The sign-in of [`open_vault`], on a handle that started signed out.
+    fn sign_in_and_unlock(host: Host, email: &str) -> Host {
         match host.engine.sign_in_password(email, secret(PASSWORD)) {
             Ok(NextAfterSignIn::TwoFactor) => {
                 assert_eq!(
@@ -1390,6 +1395,50 @@ mod contract {
         assert_eq!(signed_out.engine.restore(), GateState::SignedOut);
         assert_eq!(signed_out.engine.app_lock_device(), AppLockDevice::Other);
         assert!(credentials.is_empty(), "nothing is written with nobody signed in");
+    }
+
+    /// Item 7a, the second review read: what this run of the app saw of Touch ID is kept for the session that is
+    /// stored. Touch ID seen with nobody signed in (the sign-in form), the sensor then out of reach, the sign-in
+    /// after that: app lock is on in this run and after a restart, not on now and off then.
+    #[test]
+    fn touch_id_seen_before_the_sign_in_is_kept_for_the_session_that_signs_in() {
+        let _serial = serial();
+        let credentials = MemoryCredentials::default();
+        let touch_id = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = touch_id.clone();
+        let host = open(&credentials);
+        host.engine.ask_mac_touch_with(move || seen.load(Ordering::SeqCst));
+        assert_eq!(host.engine.restore(), GateState::SignedOut);
+        assert!(
+            credentials.is_empty(),
+            "seen, and nothing written with nobody signed in"
+        );
+
+        // The lid closes, and then the person signs in.
+        touch_id.store(false, Ordering::SeqCst);
+        let host = sign_in_and_unlock(host, EMAIL);
+        let turn = host.engine.session_turn();
+        assert_eq!(
+            host.engine.app_lock_for(turn),
+            Ok(true),
+            "this Mac showed Touch ID in this run"
+        );
+        assert_eq!(
+            flag(&credentials, LockFlag::TouchSeen).as_deref(),
+            Some(&b"1"[..]),
+            "kept for the session that is stored now"
+        );
+        assert_eq!(flag(&credentials, LockFlag::AppLock), None, "nobody chose");
+        drop(host);
+
+        // The restart, the sensor still out of reach: screen-locked, as in the run before.
+        let again = open(&credentials);
+        again.engine.ask_mac_touch_with(|| false);
+        assert_eq!(again.engine.restore(), GateState::ScreenLocked);
+        let asked = again.engine.session_turn();
+        assert_eq!(again.engine.unlock_screen_platform_verified(asked), Ok(()));
+        assert_eq!(again.engine.sign_out_keeping_local_data(), Ok(()));
+        assert!(credentials.is_empty());
     }
 
     /// A sign-out cut short may leave `lock.app_lock = 0` behind; an account's first sign-in on this computer carries
