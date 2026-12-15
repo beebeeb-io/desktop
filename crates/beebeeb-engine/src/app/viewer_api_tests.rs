@@ -1169,6 +1169,9 @@ fn a_trashed_file_this_computer_never_synced_opens_in_memory_and_nothing_about_i
 #[path = "viewer_chain_tests.rs"]
 mod chain;
 
+#[path = "viewer_staged_tests.rs"]
+mod staged_copy;
+
 /// Dm-72: on a Mac a kept file's one copy is Finder's (the engine's own folder holds none since dm-71): the viewer
 /// reads it from there, with Beebeeb out of reach. A copy whose length is not the synced size is not read as the
 /// file, and the media stream's lookup (it reads by the place in the engine's own folder) never answers Finder's.
