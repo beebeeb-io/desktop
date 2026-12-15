@@ -329,6 +329,11 @@ pub trait SetupSource {
     fn sets_lock_after(&self) -> bool {
         true
     }
+    /// Whether step 2 draws its switch on at first: what app lock is on this computer while the person never chose
+    /// (core's default: on; off on a Mac without Touch ID, item 7a). The fixture draws the board's (on).
+    fn app_lock_starts_on(&self) -> bool {
+        true
+    }
     /// The changes that were answered since the last call, oldest first.
     fn take_outcomes(&mut self) -> Vec<Outcome> {
         Vec::new()
@@ -414,6 +419,8 @@ pub struct Script {
     pub not_available: &'static [super::Step],
     /// Another folder can be chosen after a start that was refused (the board has no such state).
     pub choose_again: bool,
+    /// App lock is off on this computer while the person never chose (a Mac without Touch ID; the board's is on).
+    pub app_lock_off_at_first: bool,
 }
 
 impl Default for Script {
@@ -426,6 +433,7 @@ impl Default for Script {
             folder: FolderAsk::Settled,
             not_available: &[],
             choose_again: false,
+            app_lock_off_at_first: false,
         }
     }
 }
@@ -464,6 +472,10 @@ impl FixtureSetupSource {
 impl SetupSource for FixtureSetupSource {
     fn available(&self, step: super::Step) -> bool {
         !self.script.not_available.contains(&step)
+    }
+
+    fn app_lock_starts_on(&self) -> bool {
+        !self.script.app_lock_off_at_first
     }
 
     fn folder_ask(&self) -> FolderAsk {

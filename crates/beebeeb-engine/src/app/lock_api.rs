@@ -8,9 +8,9 @@
 //! store), step for step in that service's order:
 //!
 //! - the flags a start reads are stored beside the session under core's entry names, as `1` / `0`; a vault flag that
-//!   cannot be read starts the vault closed, and a start that is closed writes the mark; app lock (absent or
-//!   unreadable is on) is the screen level's alone: off, a start that would be screen-locked starts open
-//!   (`app_lock_api.rs`);
+//!   cannot be read starts the vault closed, and a start that is closed writes the mark; app lock (absent is core's
+//!   default for this computer, unreadable is on) is the screen level's alone: off, a start that would be
+//!   screen-locked starts open (`app_lock_api.rs`);
 //! - a vault lock writes the mark BEFORE the key leaves memory, and reads it back after;
 //! - only a strong proof (the password accepted by the server, or the twelve words) clears the mark;
 //! - while the vault is marked closed the key entry is not read at all, not even to ask whether it is there;
@@ -225,8 +225,9 @@ impl<C: CredentialStores> Engine<C> {
             session_stored,
             ask_password_at_start: vault.lock_flag(LockFlag::AskPasswordAtStart),
             vault_closed: vault.lock_flag(LockFlag::VaultClosed),
-            // Absent is ON, and so is an entry that cannot be read (core's `read_lock_setting(.., true)`).
-            app_lock: vault.lock_setting(LockFlag::AppLock, true),
+            // Absent is core's default for this computer (on; off on a Mac without Touch ID), and an entry that
+            // cannot be read is on (core's `read_lock_setting`, `flows::app_lock_default`).
+            app_lock: self.app_lock_fact_of(vault),
         };
         let flow = LockFlow::at_start(facts);
         if flow.state() == LockState::VaultClosed && facts.vault_closed != Some(true) {

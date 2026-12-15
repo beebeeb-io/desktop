@@ -445,3 +445,65 @@ fn not_now_stays_on_the_lock_step_until_windows_hello_answers() {
         });
     }
 }
+
+/// Fix-all 2, item 7a (the owner, 2026-12-15): on a computer whose default is off (a Mac without Touch ID) step 2
+/// starts off, and "Continue" with it off lowers nothing: no prompt, no write, and "You're set up" says off.
+#[test]
+fn where_the_default_is_off_continue_with_off_asks_nothing_and_writes_nothing() {
+    let mut set = set();
+    let prompts = Prompts::default();
+    set.source.hello = Box::new(prompts.clone());
+    assert!(set.source.app_lock_starts_on(), "Touch ID is there: on, as before");
+    set.engine.lock_off_by_default.store(true, Ordering::SeqCst);
+    assert!(!set.source.app_lock_starts_on());
+    set.source.set_app_lock(false, LockAfter::Min5);
+    assert!(
+        set.source.take_outcomes().is_empty(),
+        "nothing is said before the engine answered"
+    );
+    settle(&mut set, 1);
+    assert_eq!(set.source.take_outcomes(), app_lock(true, Some(false)));
+    assert_eq!(prompts.asked.load(Ordering::SeqCst), 0, "nothing is lowered: no prompt");
+    assert!(set.engine.app_lock.lock().unwrap().is_empty(), "and nothing is written");
+    assert!(set.engine.lock_after.lock().unwrap().is_empty());
+    assert_eq!(set.engine.lock_reads.load(Ordering::SeqCst), 1);
+}
+
+/// Item 7a: the same computer, but the person turned app lock on in this first run and now asks for off (step 2
+/// again from "You're set up"): that is a weaker lock, so the prompt comes first, as everywhere.
+#[test]
+fn where_the_default_is_off_turning_it_off_after_turning_it_on_asks_the_prompt_first() {
+    let mut set = set();
+    let prompts = Prompts::default();
+    set.source.hello = Box::new(prompts.clone());
+    set.engine.lock_off_by_default.store(true, Ordering::SeqCst);
+    set.source.set_app_lock(true, LockAfter::Min5);
+    settle(&mut set, 2);
+    while set.source.take_outcomes().len() == 1 {
+        set.source.poll();
+    }
+    assert_eq!(set.engine.app_lock.lock().unwrap().clone(), [(session(1), true, false)]);
+    set.source.set_app_lock(false, LockAfter::Min5);
+    assert_eq!(prompts.asked.load(Ordering::SeqCst), 0, "the engine is read first");
+    settle(&mut set, 3);
+    assert_eq!(prompts.asked.load(Ordering::SeqCst), 1, "on now: off needs its proof");
+    prompts.answer(HelloResult::Unavailable);
+    settle(&mut set, 4);
+    assert_eq!(set.source.take_outcomes(), app_lock(false, None));
+    assert_eq!(
+        set.engine.app_lock.lock().unwrap().len(),
+        1,
+        "nothing was written without the proof"
+    );
+}
+
+/// Where the default is on (every PC, a Mac with Touch ID) off asks the prompt at once, without a read: as before.
+#[test]
+fn where_the_default_is_on_off_asks_the_prompt_at_once_as_before() {
+    let mut set = set();
+    let prompts = Prompts::default();
+    set.source.hello = Box::new(prompts.clone());
+    set.source.set_app_lock(false, LockAfter::Min5);
+    assert_eq!(prompts.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(set.engine.lock_reads.load(Ordering::SeqCst), 0);
+}

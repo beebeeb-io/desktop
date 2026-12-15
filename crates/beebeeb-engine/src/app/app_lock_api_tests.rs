@@ -178,3 +178,76 @@ fn the_setting_says_whether_it_is_the_default_or_the_persons_own_choice() {
     assert_eq!(AppLockSource::Default.word(), "default");
     assert_eq!(AppLockSource::Person.word(), "person");
 }
+
+/// Fix-all 2, item 7a (the owner, 2026-12-15): on a Mac without Touch ID a person who never chose has app lock off
+/// (core's default for that computer), nothing is written for it, and Settings still offers the switch: on asks
+/// nothing and is theirs from then on; off again needs its proof, as everywhere.
+#[test]
+fn on_a_mac_without_touch_id_app_lock_is_off_until_the_person_turns_it_on() {
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    engine.ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+    let turn = engine.session_turn();
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "never chosen: off on this Mac");
+    assert_eq!(engine.lock_after_away(), LockState::Open, "nothing locks by itself");
+    assert_eq!(stored(&credentials), None, "the default writes nothing");
+    // The switch in Settings: on asks nothing.
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
+    assert_eq!(engine.app_lock_source(), AppLockSource::Person);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    // Off again is a weaker lock the person asks for: the proof comes first, here too.
+    assert_eq!(
+        engine.set_app_lock_for_at(turn, false, None, T0),
+        Err(AppLockRefused::ProofNeeded)
+    );
+    assert_eq!(
+        engine.lock_after_away(),
+        LockState::ScreenLocked,
+        "their own choice locks"
+    );
+}
+
+/// Item 7a: only the absent entry follows the computer. With Touch ID (and on every other computer) never chosen is
+/// on, as before; an entry that does not read is on, also on a Mac without Touch ID; and the host is asked at every
+/// read, so a finger added while the app runs counts at once.
+#[test]
+fn the_default_follows_the_computer_and_nothing_else_does() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    let turn = engine.session_turn();
+    assert_eq!(
+        engine.app_lock_device(),
+        AppLockDevice::Other,
+        "nobody said: every other computer"
+    );
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    let touch_id = Arc::new(AtomicBool::new(false));
+    let seen = touch_id.clone();
+    engine.ask_app_lock_device_with(move || {
+        if seen.load(Ordering::SeqCst) {
+            AppLockDevice::Other
+        } else {
+            AppLockDevice::MacWithoutTouchId
+        }
+    });
+    assert_eq!(engine.app_lock_for(turn), Ok(false));
+    // A finger was added in System Settings: the same absent entry is on again, with no restart.
+    touch_id.store(true, Ordering::SeqCst);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    touch_id.store(false, Ordering::SeqCst);
+    assert_eq!(engine.app_lock_for(turn), Ok(false));
+    // An entry that is neither value is not a default: it counts as on on this Mac too.
+    credentials
+        .store_for(SLOT)
+        .save_lock_flag(LockFlag::AppLock, b"maybe")
+        .unwrap();
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
+}

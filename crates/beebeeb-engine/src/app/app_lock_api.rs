@@ -1,5 +1,10 @@
 //! App lock, the screen level's per-device switch (core #117: off, the app never
-//! locks by itself and opens directly for anyone signed in to this PC; on, the default, it opens screen-locked).
+//! locks by itself and opens directly for anyone signed in to this PC; on, it opens screen-locked).
+//!
+//! The default, for a person who never chose, is core's (`flows::app_lock_default`, fix-all 2, item 7a): on, and off
+//! on a Mac without Touch ID, where the lock opens with the typed account password alone. The host says what this
+//! computer is when asked ([`Engine::ask_app_lock_device_with`]); every read of the setting here goes through
+//! [`Engine::app_lock_fact_of`], which is the one place an absent entry gets its meaning.
 //!
 //! As its parent (`lock_password_api.rs`, DECISION 2509) copies the order of core's password path, this file copies
 //! the ORDER of core's `Client::app_lock`, `Client::set_app_lock` and `Client::lock_after_away`
@@ -9,8 +14,9 @@
 //! `LockFlow::lock_after_away` (what the automatic lock does), and `LockFlow::at_start` with `StartFacts::app_lock`
 //! (how a start reads it: `lock_api::lock_start_rule`).
 //!
-//! Stored as core's entry `lock.app_lock` beside the session (`1` / `0`; absent, or unreadable, is ON), removed first
-//! at a sign-out and at an account's first sign-in (`keychain::LockFlag::AppLock`). Not a secret.
+//! Stored as core's entry `lock.app_lock` beside the session (`1` / `0`; absent is core's default for this computer;
+//! unreadable is ON everywhere), removed first at a sign-out and at an account's first sign-in
+//! (`keychain::LockFlag::AppLock`). Not a secret.
 //!
 //! "Locks again after" (decision 2519): core holds no clock and no delay ("the host says when"), so the delay the
 //! person chose is this engine's entry `lock.after` beside it ([`LockAfter`]; absent is five minutes, unreadable or
@@ -26,13 +32,18 @@
 
 use std::time::Duration;
 
-use beebeeb_api::flows::{FlowError, LockState, ScreenProof, app_lock_may_change, away_locks_screen};
+pub use beebeeb_api::flows::AppLockDevice;
+use beebeeb_api::flows::{FlowError, LockState, ScreenProof, app_lock_default, app_lock_may_change, away_locks_screen};
 use zeroize::Zeroizing;
 
 use super::super::{CredentialStores, Engine};
 use super::{Judgement, LOCAL_CHECK_OFF_AT, now_ms, wait_after_ms};
 use crate::account::{SessionGeneration, SessionTransition};
-use crate::keychain::LockFlag;
+use crate::keychain::{AuthVault, LockFlag};
+
+/// How the handle asks its host what this computer is for the app lock of a person who never chose
+/// ([`Engine::ask_app_lock_device_with`]).
+pub(in crate::app) type AppLockDeviceProbe = Box<dyn Fn() -> AppLockDevice + Send + Sync>;
 
 /// The proof for turning app lock off (core's `AppLockProof`): given by the person for this change, right before it,
 /// and used once. The unlock that opened the app earlier is not one.
@@ -87,7 +98,8 @@ pub enum AppLockRefused {
 /// Where this PC's app lock setting comes from (for the app's log, fix-all 2, item 7a): nothing is decided by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppLockSource {
-    /// Nothing is stored: core's rule says what an absent entry is (on). The person never chose.
+    /// Nothing is stored: core's rule says what an absent entry is on this computer (on; off on a Mac without Touch
+    /// ID). The person never chose.
     Default,
     /// The person's own choice is stored (a switch they made, on or off).
     Person,
@@ -198,10 +210,48 @@ fn screen_proof(proof: &AppLockProof) -> ScreenProof {
 }
 
 impl<C: CredentialStores> Engine<C> {
+    /// The host says how to ask what this computer is for the app lock of a person who never chose (core's
+    /// `AppLockDevice`; core's `Client::set_app_lock_device`): on a Mac, whether Touch ID can confirm the person.
+    /// Asked at every read of the setting, so a finger added later counts without a restart: `probe` must be cheap
+    /// and must not block. Say it before [`Engine::restore`]. A handle nobody told asks nothing and is every other
+    /// device: absent is on.
+    pub fn ask_app_lock_device_with(&self, probe: impl Fn() -> AppLockDevice + Send + Sync + 'static) {
+        *self.app_lock_device.write().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(probe));
+    }
+
+    /// What this computer is for the app lock's default, now: the host's statement, which core's rule takes.
+    pub fn app_lock_device(&self) -> AppLockDevice {
+        self.app_lock_device
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(AppLockDevice::Other, |probe| probe())
+    }
+
+    /// What app lock is on this computer while the person never chose: core's default for it. Reads no store (a
+    /// first run draws its switch from it).
+    pub fn app_lock_when_never_chosen(&self) -> bool {
+        app_lock_default(self.app_lock_device())
+    }
+
+    /// The app lock as core's rules take it (`StartFacts::app_lock`, `away_locks_screen`), read from `vault`: the
+    /// person's stored choice; with nothing stored, core's default for this computer (`flows::app_lock_default`);
+    /// `None` for an entry that is neither value or cannot be read, which counts as on everywhere. The one place an
+    /// absent entry gets its meaning: the start, the automatic lock and the switch all read it here.
+    pub(in crate::app) fn app_lock_fact_of(&self, vault: &AuthVault<C::Store>) -> Option<bool> {
+        vault.lock_setting(LockFlag::AppLock, app_lock_default(self.app_lock_device()))
+    }
+
+    /// [`Self::app_lock_fact_of`] this handle's own store.
+    fn app_lock_fact(&self) -> Option<bool> {
+        self.app_lock_fact_of(&self.vault())
+    }
+
     /// The app lock switch of this PC for the session `session` (core's `Client::app_lock`): on unless it was read
-    /// as off. `Err(Overtaken)`: the session moved on, and the answer is not for the window that asked.
+    /// as off, or nothing is stored on a computer whose default is off. `Err(Overtaken)`: the session moved on, and
+    /// the answer is not for the window that asked.
     pub fn app_lock_for(&self, session: SessionGeneration) -> Result<bool, AppLockRefused> {
-        let on = away_locks_screen(self.vault().lock_setting(LockFlag::AppLock, true));
+        let on = away_locks_screen(self.app_lock_fact());
         if !self.acct.session_unchanged_since(session) {
             return Err(AppLockRefused::Overtaken);
         }
@@ -269,7 +319,7 @@ impl<C: CredentialStores> Engine<C> {
     /// [`Self::lock_after_away`]; with `measured_for`, only while the session is still that turn (checked in the
     /// write hold, where every other lock move waits).
     fn lock_after_away_of(&self, measured_for: Option<SessionGeneration>) -> LockState {
-        let app_lock = self.vault().lock_setting(LockFlag::AppLock, true);
+        let app_lock = self.app_lock_fact();
         if !away_locks_screen(app_lock) {
             return self.lock_state();
         }
@@ -365,7 +415,7 @@ impl<C: CredentialStores> Engine<C> {
             state,
             check_again_in: None,
         };
-        if state != LockState::Open || !away_locks_screen(self.vault().lock_setting(LockFlag::AppLock, true)) {
+        if state != LockState::Open || !away_locks_screen(self.app_lock_fact()) {
             return nothing;
         }
         let after = self.lock_after_in_force();
