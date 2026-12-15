@@ -279,6 +279,7 @@ daily
 data
 database
 dated
+dates
 db
 db_ms
 debt
@@ -678,6 +679,7 @@ mismatch
 missing
 mixed
 mode
+modified
 modifier
 modify
 more
@@ -839,6 +841,7 @@ persisted
 phase
 phases
 photo
+photos
 phrase
 picked
 picker

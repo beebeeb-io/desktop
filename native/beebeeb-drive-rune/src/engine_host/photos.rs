@@ -3,8 +3,10 @@
 //! Where each thing comes from:
 //! - the library (days, photos, totals, the open photo, details, kept): [`Engine::photos_library`], the photos and
 //!   videos of the signed-in account's LOCAL STATE (what this PC knows of the account, as Files shows it), read
-//!   through the account-bound handle. A day is the local date of a file's modified time: the capture time is
-//!   inside the encrypted file.
+//!   through the account-bound handle. A day is the local date of when the photo was taken, as Beebeeb keeps it (the
+//!   creation time the uploading device gave, stored with the row: [`LibraryPhoto::date`]); a photo no list gave one
+//!   for stands in with its row's modified time. A thumbnail replaced or any other server operation moves neither.
+//!   The capture time inside the encrypted file is not read: nothing is decrypted to date a photo.
 //! - devices: the device folders under the Backups root that hold a photo (`LibraryPhoto::device`). Whether one
 //!   shows is kept here, in memory, for the session (the engine has no setting for it).
 //! - thumbnails: the shared store (`engine_host/thumbs.rs`), in memory only.
@@ -131,8 +133,8 @@ enum Answer {
     Kept(String, bool, Stamp, Result<(), ()>),
     /// The original with this job number has this many bytes of this many.
     OriginalProgress(u64, u64, u64),
-    /// The original with this job number: decoded, or not.
-    OriginalDone(u64, Result<Pixels, ()>),
+    /// The original with this job number: decoded, or what failed.
+    OriginalDone(u64, Box<OriginalOutcome>),
     /// dm-159: the look at the stored preview of this file, with this number, is done.
     Preview(u64, String, Box<Looked>),
 }
@@ -375,11 +377,21 @@ fn decode_stored(picture: &StoredPicture) -> Option<Pixels> {
 
 #[cfg(target_os = "macos")]
 fn decode_heic(bytes: &[u8], px: u32) -> Option<Pixels> {
+    decode_heic_why(bytes, px).ok()
+}
+
+/// [`decode_heic`] with the reason there is no picture (the Office service's, in words).
+#[cfg(target_os = "macos")]
+fn decode_heic_why(bytes: &[u8], px: u32) -> Result<Pixels, Unshowable> {
     use beebeeb_office_protocol::office::PictureKind;
-    let thumbs = super::thumbs::mac::decode_at(bytes, PictureKind::Heic, px.clamp(1, 3840))?;
+    let thumbs =
+        super::thumbs::mac::decode_at_why(bytes, PictureKind::Heic, px.clamp(1, 3840)).map_err(|why| Unshowable {
+            word: why.word(),
+            always: !why.may_pass(),
+        })?;
     let pixels = Pixels::new();
     pixels.set(thumbs.width, thumbs.height, thumbs.rgba.to_vec());
-    Some(pixels)
+    Ok(pixels)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -398,8 +410,69 @@ struct OriginalJob {
     file_id: String,
     pressed: Stamp,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// `Some` once it is decoded.
+    /// `Some` once it is decoded. Pressing Original again for the same photo shows these at once: nothing is read or
+    /// downloaded a second time.
     pixels: Option<Pixels>,
+}
+
+/// Where the bytes of an original came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BytesFrom {
+    /// The copy this Mac already holds (Finder's, or what this run opened): nothing was downloaded.
+    ThisMac,
+    /// Downloaded and decrypted in memory.
+    Download,
+    /// The picture was already decoded and held for this photo: nothing was read at all.
+    Held,
+}
+
+impl BytesFrom {
+    /// The word of the log line.
+    fn word(self) -> &'static str {
+        match self {
+            BytesFrom::ThisMac => "copy",
+            BytesFrom::Download => "download",
+            BytesFrom::Held => "held",
+        }
+    }
+}
+
+/// Why bytes that are here were not made into a picture: a word for the log, and whether asking again is no use (the
+/// same on every ask: this photo is not tried again in this session).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unshowable {
+    word: &'static str,
+    always: bool,
+}
+
+/// What failed when the Original did not come: the download (the bytes did not arrive) or the show (they are here and
+/// this Mac made no picture of them). The person is told which: the words of the two are not the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginalFailed {
+    /// The bytes did not come; the word is the log's.
+    Download(&'static str),
+    /// The bytes are here and no picture was made of them.
+    CannotShow(Unshowable),
+}
+
+/// What one run of the Original's worker came to, and what is said of it in the log: where the bytes came from, how many
+/// there were and how long it took. Counts and words only.
+struct OriginalOutcome {
+    result: Result<Pixels, OriginalFailed>,
+    from: Option<BytesFrom>,
+    bytes: usize,
+    ms: u64,
+}
+
+impl OriginalOutcome {
+    fn failed(failed: OriginalFailed, from: Option<BytesFrom>, bytes: usize, began: Instant) -> Self {
+        Self {
+            result: Err(failed),
+            from,
+            bytes,
+            ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 /// w31: why the original of the photo `name` is never downloaded for the Original tab: the decoder in this process
@@ -454,17 +527,56 @@ fn decoders() -> &'static rune::ImageCache {
 /// The bytes as pixels, on this (a worker's) thread. What the file declares is held to the viewer's limits first.
 /// The decoder reads a copy of the bytes; it is overwritten once the decoder let go of it.
 fn decode(bytes: &[u8]) -> Option<Pixels> {
+    decode_why(bytes).ok()
+}
+
+/// [`decode`] with the reason there is no picture: the bytes are here, and this says why nothing was made of them.
+fn decode_why(bytes: &[u8]) -> Result<Pixels, Unshowable> {
     use zeroize::Zeroize;
     // A HEIC or a RAW is decoded by a confined helper, never in this process.
     #[cfg(target_os = "macos")]
     if HelperPicture::of_bytes(bytes) == Some(HelperPicture::Heif) {
         // The media helper reads neither on a Mac: ImageIO in the Office service does (at most 3,840 a side).
-        return decode_heic(bytes, 3840);
+        return decode_heic_why(bytes, 3840);
     }
     if HelperPicture::of_bytes(bytes).is_some() {
-        return super::media::helper_pixels(bytes).ok();
+        return super::media::helper_pixels(bytes).map_err(|why| {
+            use super::media::ImageRefusal;
+            match why {
+                ImageRefusal::NoDecoder => Unshowable {
+                    word: "service",
+                    always: true,
+                },
+                ImageRefusal::TooLarge => Unshowable {
+                    word: "large",
+                    always: true,
+                },
+                ImageRefusal::Unsupported => Unshowable {
+                    word: "unsupported",
+                    always: true,
+                },
+                ImageRefusal::Damaged => Unshowable {
+                    word: "unreadable",
+                    always: true,
+                },
+            }
+        });
     }
-    viewer_picture::check(bytes).ok()?;
+    match viewer_picture::check(bytes) {
+        Ok(_) => {}
+        Err(viewer_picture::Refused::NotAPicture) => {
+            return Err(Unshowable {
+                word: "unsupported",
+                always: true,
+            });
+        }
+        Err(viewer_picture::Refused::TooBig(_)) => {
+            return Err(Unshowable {
+                word: "large",
+                always: true,
+            });
+        }
+    }
     let mut encoded: Arc<[u8]> = Arc::from(bytes);
     let image = decoders().load(encoded.clone());
     let decoded = image.wait().ok().map(|[width, height]| {
@@ -480,12 +592,139 @@ fn decode(bytes: &[u8]) -> Option<Pixels> {
     for _ in 0..2_000 {
         if let Some(copy) = Arc::get_mut(&mut encoded) {
             copy.zeroize();
-            return decoded;
+            return decoded.ok_or(Unshowable {
+                word: "unreadable",
+                always: true,
+            });
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     log("photos: a decoder kept the original's bytes");
-    decoded
+    decoded.ok_or(Unshowable {
+        word: "unreadable",
+        always: true,
+    })
+}
+
+/// The words on the stage of a photo whose original this Mac downloaded and made no picture of: the HEIC and RAW
+/// sentences where the format is one of those (they name the format and say what is shown instead), else the one of any
+/// other format.
+fn original_refused_for_unshowable(name: &str) -> &'static str {
+    match HelperPicture::of_name(name) {
+        Some(HelperPicture::Heif) => crate::frames::viewers::refusal_text::HEIC_WORDS,
+        Some(HelperPicture::Raw) => crate::frames::viewers::refusal_text::RAW_WORDS,
+        None => concat!(
+            "This photo can\u{2019}t be shown at full size on ",
+            beebeeb_engine::device_word!(),
+            ". This is the preview."
+        ),
+    }
+}
+
+/// The word of the log for a download that did not come: what the engine said, in the few words a person's trouble comes to.
+fn download_word(error: beebeeb_engine::app::viewer_api::OpenFileError) -> &'static str {
+    use beebeeb_engine::app::viewer_api::OpenFileError as E;
+    match error {
+        E::Offline => "offline",
+        E::NotSignedIn | E::SessionEnded | E::NotYours => "session",
+        E::NotFound | E::NoAccess | E::NothingSynced => "refused",
+        E::TooLarge { .. } | E::OverLimit => "large",
+        E::ChangedWhileOpening => "changed",
+        E::Cancelled => "cancelled",
+        E::CopyNotReadable | E::Failed => "failed",
+    }
+}
+
+/// The original's bytes: the copy this Mac holds when it is wholly here and is the version Beebeeb has (Finder's, or what
+/// this run opened: nothing is downloaded for it), else downloaded and decrypted in memory. A worker's.
+fn original_bytes<C: CredentialStores>(
+    engine: &Engine<C>,
+    session: SessionGeneration,
+    file_id: &str,
+    progress: &(dyn Fn(u64, u64) + Send + Sync + 'static),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, BytesFrom), OriginalFailed> {
+    use beebeeb_engine::app::viewer_api::LocalCopy;
+    match engine.open_local_copy_in_memory(file_id, ORIGINAL_MAX, cancel) {
+        Ok(LocalCopy::Opened(copy)) if copy.session == session => return Ok((copy.bytes, BytesFrom::ThisMac)),
+        // Another session's: nothing of it is shown.
+        Ok(LocalCopy::Opened(_)) => return Err(OriginalFailed::Download("session")),
+        // Not wholly here (or not the version Beebeeb has): the download is the way.
+        Ok(LocalCopy::NotHere | LocalCopy::Behind) => {}
+        Err(error) => return Err(OriginalFailed::Download(download_word(error))),
+    }
+    let opened = engine
+        .open_file_in_memory(file_id, ORIGINAL_MAX, progress, cancel)
+        .map_err(|error| OriginalFailed::Download(download_word(error)))?;
+    if opened.session != session {
+        return Err(OriginalFailed::Download("session"));
+    }
+    Ok((opened.bytes, BytesFrom::Download))
+}
+
+/// What the original's worker came to once the bytes are in hand (or are not): the picture made of them, or what failed.
+/// The bytes are wiped when this returns.
+fn show_original_bytes(
+    got: Result<(zeroize::Zeroizing<Vec<u8>>, BytesFrom), OriginalFailed>,
+    cancel: &std::sync::atomic::AtomicBool,
+    began: Instant,
+) -> OriginalOutcome {
+    let (bytes, from) = match got {
+        Ok(got) => got,
+        Err(failed) => return OriginalOutcome::failed(failed, None, 0, began),
+    };
+    let count = bytes.len();
+    if cancel.load(Ordering::SeqCst) {
+        return OriginalOutcome::failed(OriginalFailed::Download("cancelled"), Some(from), count, began);
+    }
+    match decode_why(&bytes) {
+        Ok(pixels) => OriginalOutcome {
+            result: Ok(pixels),
+            from: Some(from),
+            bytes: count,
+            ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
+        Err(why) => OriginalOutcome::failed(OriginalFailed::CannotShow(why), Some(from), count, began),
+    }
+}
+
+/// The one line of an Original's outcome, on stderr and in the log file: shown (from where, how many bytes, how long) or
+/// failed (the stage: the download, or the show of bytes that are here; and the word of why). Words and counts only:
+/// never a name, an id or a path.
+fn say_original(result: &Result<Pixels, OriginalFailed>, from: Option<BytesFrom>, bytes: usize, ms: u64) {
+    match result {
+        Ok(_) => {
+            let source = from.map_or("download", BytesFrom::word);
+            log(format!("photos: original: shown source={source} bytes={bytes} ms={ms}"));
+            tracing::info!(source, bytes, ms, "photos: original shown");
+        }
+        Err(OriginalFailed::Download(why)) => {
+            log(format!("photos: original: failed stage=download why={why} ms={ms}"));
+            tracing::warn!(why = *why, ms, "photos: original failed in the download");
+        }
+        Err(OriginalFailed::CannotShow(Unshowable { word, always })) => {
+            let source = from.map_or("download", BytesFrom::word);
+            log(format!(
+                "photos: original: failed stage=show why={word} source={source} bytes={bytes} ms={ms} again={}",
+                if *always { "no" } else { "maybe" }
+            ));
+            tracing::warn!(why = *word, source, bytes, ms, "photos: original failed in the show");
+        }
+    }
+}
+
+/// The line of an original that was already decoded and held: shown again with nothing read.
+fn say_original_held() {
+    log(format!(
+        "photos: original: shown source={} bytes=0 ms=0",
+        BytesFrom::Held.word()
+    ));
+    tracing::info!(
+        source = BytesFrom::Held.word(),
+        bytes = 0,
+        ms = 0,
+        "photos: original shown"
+    );
 }
 
 /// One Keep for the worker: the file, what was asked and the stamp of the press.
@@ -568,6 +807,11 @@ pub struct EnginePhotos<C: CredentialStores> {
     keep_says: Option<Result<(), ()>>,
     /// `photos_folders.rs`: what it keeps between a press and its answer: the held folder list and the calls on their way.
     photos_folders: photos_folders::PhotoFolderCalls,
+    /// The counts the last "dates" line said (taken, modified): the line is written again only when they change.
+    dates_logged: Option<(usize, usize)>,
+    /// The photos whose original this Mac downloaded and made no picture of, in a way that is the same on every ask
+    /// (this session): `original_refused` says so for them before anything is downloaded or decoded again.
+    unshowable: HashSet<String>,
 }
 
 impl<C: CredentialStores> EnginePhotos<C> {
@@ -621,6 +865,20 @@ impl<C: CredentialStores> EnginePhotos<C> {
             #[cfg(test)]
             keep_says: None,
             photos_folders: Default::default(),
+            dates_logged: None,
+            unshowable: HashSet::new(),
+        }
+    }
+
+    /// The one line about the dates: how many photos are dated by when they were taken and how many by their modified
+    /// time standing in. Counts only, and again only when they change (this runs at every library read).
+    fn log_date_sources(&mut self, photos: &[LibraryPhoto]) {
+        let taken = photos.iter().filter(|photo| photo.date_is_taken()).count();
+        let counts = (taken, photos.len() - taken);
+        if self.dates_logged != Some(counts) {
+            self.dates_logged = Some(counts);
+            log(format!("photos: dates: taken={} modified={}", counts.0, counts.1));
+            tracing::info!(taken = counts.0, modified = counts.1, "photos: dates");
         }
     }
 
@@ -825,6 +1083,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
         *self.preview.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
         *self.states.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.end_original();
+        self.unshowable.clear();
         self.original_answers.clear();
         self.offered.clear();
         self.answered.clear();
@@ -927,7 +1186,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
         let mark = super::thumbs::prefetch::library_mark(photos.iter().map(|p| (&p.id, p.modified_at, p.versions, p.bytes)));
         let fill = super::thumbs::prefetch::wanted(session, mark).then(|| {
             // Newest first: the order the background fill (dm-156) keeps pictures in.
-            let mut order: Vec<_> = photos.iter().map(|p| (p.modified_at, p.id.clone(), p.video)).collect();
+            let mut order: Vec<_> = photos.iter().map(|p| (p.date(), p.id.clone(), p.video)).collect();
             order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             order
                 .into_iter()
@@ -947,10 +1206,11 @@ impl<C: CredentialStores> EnginePhotos<C> {
     /// Takes `photos` in as the library of `session`, and cuts the days once.
     fn take_in(&mut self, session: SessionGeneration, mut photos: Vec<LibraryPhoto>) {
         photos.sort_by(|a, b| {
-            b.modified_at
-                .cmp(&a.modified_at)
+            b.date()
+                .cmp(&a.date())
                 .then_with(|| (&a.folders, &a.name).cmp(&(&b.folders, &b.name)))
         });
+        self.log_date_sources(&photos);
         for photo in &photos {
             if let Some(device) = &photo.device
                 && !self.devices.iter().any(|(name, _)| name == device)
@@ -1310,7 +1570,7 @@ pub(super) fn day_title(day: NaiveDate, today: NaiveDate) -> String {
 fn days(photos: &[LibraryPhoto], places: impl Iterator<Item = usize>, today: NaiveDate) -> Vec<DayOf> {
     let mut out: Vec<(NaiveDate, DayOf)> = Vec::new();
     for place in places {
-        let day = local(photos[place].modified_at).date_naive();
+        let day = local(photos[place].date()).date_naive();
         match out.last_mut() {
             Some((last, of)) if *last == day => of.items.push(place),
             _ => out.push((
@@ -1437,21 +1697,39 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                     }
                 }
                 Answer::Preview(number, file_id, looked) => preview_arrived.push((number, file_id, looked)),
-                Answer::OriginalDone(number, decoded) => {
+                Answer::OriginalDone(number, outcome) => {
                     let Some(job) = self.original.as_mut().filter(|job| job.number == number) else {
                         continue;
                     };
                     let id = self.numbers.get(&job.file_id).copied();
-                    match (decoded, id) {
+                    let OriginalOutcome {
+                        result,
+                        from,
+                        bytes,
+                        ms,
+                    } = *outcome;
+                    // The one line of the outcome: what the person saw, and why. Words and counts only.
+                    say_original(&result, from, bytes, ms);
+                    match (result, id) {
                         (Ok(pixels), Some(id)) => {
                             job.pixels = Some(pixels);
                             progress = None;
                             self.original_answers.push(OriginalAnswer::Done(id));
                         }
-                        (_, id) => {
+                        (Ok(_), None) => self.original = None,
+                        (Err(failed), id) => {
+                            let file_id = job.file_id.clone();
                             self.original = None;
+                            if let OriginalFailed::CannotShow(Unshowable { always: true, .. }) = failed {
+                                // The same on every ask: this photo is not downloaded and decoded again in this session. The stage
+                                // says so, with the system's app for it (the notice a format this Mac cannot show has).
+                                self.unshowable.insert(file_id);
+                            }
                             if let Some(id) = id {
-                                self.original_answers.push(OriginalAnswer::Failed(id));
+                                self.original_answers.push(match failed {
+                                    OriginalFailed::Download(_) => OriginalAnswer::Failed(id),
+                                    OriginalFailed::CannotShow(_) => OriginalAnswer::CannotShow(id),
+                                });
                             }
                         }
                     }
@@ -1763,7 +2041,9 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let library = self.current()?;
         let place = *library.place.get(&id)?;
         let photo = &library.photos[place];
-        let taken = local(photo.modified_at);
+        // The title is the date the photo is grouped under (taken, else the modified time standing in): the same day
+        // the grid put it in, never the time a thumbnail or a metadata row was touched.
+        let taken = local(photo.date());
         let today = Local::now().date_naive();
         // Its place among what shows; a photo of a hidden device is shown alone.
         let at = library.shown.iter().position(|shown| *shown == place);
@@ -1819,16 +2099,18 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             // Version history is not bound from Photos: the line says the number and opens nothing.
             opens: false,
         };
-        let taken = local(photo.modified_at);
-        let mut lines = vec![line(
-            "Changed",
-            format!(
-                "{}, {}",
-                day_title(taken.date_naive(), Local::now().date_naive()),
-                taken.format("%H:%M")
-            ),
-            true,
-        )];
+        let today = Local::now().date_naive();
+        let when = |at: i64| {
+            let at = local(at);
+            format!("{}, {}", day_title(at.date_naive(), today), at.format("%H:%M"))
+        };
+        let mut lines = Vec::new();
+        // When it was taken, when Beebeeb knows: the date the grid and the title use. A photo no list gave a taken date
+        // for has no such line (its modified time dates it, and says so as "Changed").
+        if photo.date_is_taken() {
+            lines.push(line("Taken", when(photo.date()), true));
+        }
+        lines.push(line("Changed", when(photo.modified_at), true));
         if let Some(device) = &photo.device {
             lines.push(line("From", device.clone(), false));
         }
@@ -1912,11 +2194,27 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             return false;
         }
         let Some(photo) = self.file_of(id) else { return false };
-        if photo.video || photo.bytes > ORIGINAL_MAX || original_refused_for(&photo.name).is_some() {
+        if photo.video || photo.bytes > ORIGINAL_MAX || self.original_refused(id).is_some() {
             return false;
         }
         let file_id = photo.id.clone();
-        let (name, session) = (photo.name.clone(), pressed.0);
+        let session = pressed.0;
+        // Pressed again for the photo whose original is already here: shown at once, with nothing read and nothing
+        // downloaded a second time (the person went back to the preview and came back). While it is still on its way
+        // the press has nothing to add either.
+        if let Some(job) = self
+            .original
+            .as_ref()
+            .filter(|job| job.file_id == file_id && job.pressed == pressed)
+        {
+            if job.pixels.is_some() {
+                say_original_held();
+                self.original_answers.push(OriginalAnswer::Done(id));
+                self.dirty = true;
+                self.engine.wake_host();
+            }
+            return true;
+        }
         // One original at a time: the earlier one is stopped and wiped.
         self.end_original();
         self.originals += 1;
@@ -1933,6 +2231,7 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let started = std::thread::Builder::new()
             .name("photos-original".into())
             .spawn(move || {
+                let began = Instant::now();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let reply = answers.clone();
                     let progress = move |done: u64, total: u64| {
@@ -1940,26 +2239,29 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
                         // Not the window's wake on every chunk: the poll takes the latest.
                     };
                     #[cfg(test)]
-                    if let Some(fake) = fake {
-                        return fake(&progress, &flag).ok().and_then(|bytes| decode(&bytes)).ok_or(());
-                    }
-                    // A HEIC or a RAW whose copy is on this PC is read from there: nothing is downloaded for it.
-                    if HelperPicture::of_name(&name).is_some()
-                        && let Ok(Some(copy)) = engine.local_picture_copy_for(session, &wanted, ORIGINAL_MAX)
-                        && let Some(bytes) = copy.read()
-                    {
-                        return decode(&bytes).ok_or(());
-                    }
-                    let opened = engine
-                        .open_file_in_memory(&wanted, ORIGINAL_MAX, &progress, &flag)
-                        .map_err(|_| ())?;
-                    if flag.load(Ordering::SeqCst) {
-                        return Err(());
-                    }
-                    decode(&opened.bytes).ok_or(())
+                    let got = match fake {
+                        Some(fake) => fake(&progress, &flag)
+                            .map(|bytes| (zeroize::Zeroizing::new(bytes), BytesFrom::Download))
+                            .map_err(|()| OriginalFailed::Download("failed")),
+                        None => original_bytes(&engine, session, &wanted, &progress, &flag),
+                    };
+                    #[cfg(not(test))]
+                    let got = original_bytes(&engine, session, &wanted, &progress, &flag);
+                    show_original_bytes(got, &flag, began)
                 }))
-                .unwrap_or(Err(()));
-                let _ = answers.send(Answer::OriginalDone(number, outcome));
+                .unwrap_or_else(|_| {
+                    // The worker panicked: the bytes, if they came, are gone with it. Asked again, it may pass.
+                    OriginalOutcome::failed(
+                        OriginalFailed::CannotShow(Unshowable {
+                            word: "stopped",
+                            always: false,
+                        }),
+                        None,
+                        0,
+                        began,
+                    )
+                });
+                let _ = answers.send(Answer::OriginalDone(number, Box::new(outcome)));
                 engine.wake_host();
             });
         if started.is_err() {
@@ -1978,7 +2280,16 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
 
     fn original_refused(&self, id: PhotoId) -> Option<&'static str> {
         let photo = self.file_of(id)?;
-        (!photo.video).then(|| original_refused_for(&photo.name)).flatten()
+        if photo.video {
+            return None;
+        }
+        original_refused_for(&photo.name).or_else(|| {
+            // This Mac downloaded it and made no picture of it, the same on every ask: said before anything is downloaded
+            // or decoded again, as for a format it has no decoder for.
+            self.unshowable
+                .contains(&photo.id)
+                .then(|| original_refused_for_unshowable(&photo.name))
+        })
     }
 
     fn holds_unshowable(&self) -> bool {

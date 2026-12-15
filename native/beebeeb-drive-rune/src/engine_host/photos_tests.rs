@@ -1054,11 +1054,11 @@ fn the_original_reports_its_progress_then_swaps_the_picture_in_and_stop_keeps_no
     assert_eq!(late.originals, [], "nothing of a stopped download arrives");
     assert!(source.original(harbour).is_none());
 
-    // Bytes that are not a picture: said as failed, nothing held.
+    // Bytes that came and are not a picture: said as cannot be shown (not as a failed download), nothing held.
     source.fetch_says = Some(Box::new(|_, _| Ok(b"not a picture".to_vec())));
     assert!(source.download_original(harbour));
     let answered = originals_until(&mut source, |answered| !answered.is_empty());
-    assert_eq!(answered, [OriginalAnswer::Failed(harbour)]);
+    assert_eq!(answered, [OriginalAnswer::CannotShow(harbour)]);
     assert!(source.original(harbour).is_none());
 }
 
@@ -1611,4 +1611,377 @@ fn dm_232_original_only_photo_with_no_server_preview_is_not_loading() {
     assert_eq!(chip_label(None, false, true, false), "Loading preview");
     assert_eq!(chip_label(Some(Shown::Large), false, true, true), "Loading preview");
     assert_eq!(chip_label(None, true, false, true), "Loading preview");
+}
+
+// ---------------------------------------------------------------------------
+// fa2-photos: a photo is dated by when it was taken, not by when its row last changed
+// ---------------------------------------------------------------------------
+
+/// A local state of the given photos, each with its modified time and, where a list carried it, the date the uploading
+/// device gave (the server's `created_at`: for an iPhone's backup the capture time).
+fn taken_state(
+    engine: &Engine<MemoryCredentials>,
+    owner: &FakeAccount,
+    photos: &[(&str, &str, i64, Option<i64>)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    for (id, name, modified, taken) in photos {
+        row(
+            &db,
+            id,
+            &format!("Backups/Invented phone/Camera/{name}"),
+            *modified,
+            false,
+        );
+        if let Some(taken) = taken {
+            db.set_server_created_at(id, *taken).unwrap();
+        }
+    }
+    db.set_owner(&Identity::new(Some(&owner.user_id), Some(&owner.email)))
+        .unwrap();
+    drop(db);
+    engine.use_local_state_for_test(path);
+    dir
+}
+
+/// Run 2 of the VM lane (2026-12-14): after the lane replaced the thumbnails of 580 photos they all sat under "Today", and
+/// the viewer said "Today 21:25" for pictures taken years earlier. Every row here changed today; the photos were taken
+/// 40 and 400 days ago, one has no taken date. The days are the days they were taken (that one, dated by its modified
+/// time, is today), and the counts of what dated them are the one log line's.
+#[test]
+fn fa2_the_days_are_the_days_the_photos_were_taken_whatever_their_rows_changed() {
+    let fake = fake("taken-days");
+    let engine = engine_at(&fake.fake.base);
+    sign_in(&engine, &fake.first, &fake.first_phrase);
+    let _dir = taken_state(
+        &engine,
+        &fake.first,
+        &[
+            (HARBOUR, "harbour.jpg", noon(0, 0), Some(noon(40, 0))),
+            (SHOT, "shot.heic", noon(0, 60), Some(noon(40, 3_600))),
+            (OLD, "old.png", noon(0, 30), Some(noon(400, 0))),
+            (TRAM, "tram.mov", noon(0, 120), None),
+        ],
+    );
+    let store = EngineThumbStore::new(engine.clone());
+    let mut source = EnginePhotos::new(engine.clone(), store);
+    open(&mut source);
+
+    let today = Local::now().date_naive();
+    let day_of = |days: i64| local(noon(days, 0)).date_naive();
+    let titles: Vec<String> = source.days(None).into_iter().map(|day| day.title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Today".to_string(),
+            day_title(day_of(40), today),
+            day_title(day_of(400), today)
+        ],
+        "the tram has no taken date and stands in with its modified time (today); the others are dated by when they were taken"
+    );
+    let counts: Vec<usize> = source.days(None).into_iter().map(|day| day.len).collect();
+    assert_eq!(counts, [1, 2, 1]);
+    assert_eq!(
+        source.dates_logged,
+        Some((3, 1)),
+        "three dated by when they were taken, one by its modified time"
+    );
+}
+
+/// The open photo's title and Details say when it was taken; "Changed" stays what the row says. A photo no list gave a
+/// taken date for has no "Taken" line: nothing is said that is not known.
+#[test]
+fn fa2_the_open_photo_says_when_it_was_taken_and_when_it_changed() {
+    let fake = fake("taken-open");
+    let engine = engine_at(&fake.fake.base);
+    sign_in(&engine, &fake.first, &fake.first_phrase);
+    let taken_at = noon(40, 0) + 3 * 3_600 + 25 * 60;
+    let _dir = taken_state(
+        &engine,
+        &fake.first,
+        &[
+            (HARBOUR, "harbour.jpg", noon(0, 0), Some(taken_at)),
+            (TRAM, "tram.mov", noon(0, 120), None),
+        ],
+    );
+    let store = EngineThumbStore::new(engine.clone());
+    let mut source = EnginePhotos::new(engine.clone(), store);
+    open(&mut source);
+    let (harbour, tram) = (shown(&source)[1][0], shown(&source)[0][0]);
+
+    let today = Local::now().date_naive();
+    let taken = local(taken_at);
+    let title = format!("{} {}", day_title(taken.date_naive(), today), taken.format("%H:%M"));
+    assert_eq!(source.viewing(harbour).unwrap().taken, title);
+    assert!(!title.starts_with("Today"), "{title}");
+
+    let lines: Vec<(&str, String)> = source
+        .details(harbour)
+        .into_iter()
+        .map(|line| (line.label, line.value))
+        .collect();
+    assert_eq!(
+        lines[0],
+        (
+            "Taken",
+            format!("{}, {}", day_title(taken.date_naive(), today), taken.format("%H:%M"))
+        )
+    );
+    assert_eq!(
+        lines[1],
+        ("Changed", "Today, 12:00".to_string()),
+        "what the row says stays"
+    );
+
+    // No taken date: dated by its modified time (said as Changed), and no Taken line.
+    assert_eq!(source.viewing(tram).unwrap().taken, "Today 11:58");
+    let lines: Vec<(&str, String)> = source
+        .details(tram)
+        .into_iter()
+        .map(|line| (line.label, line.value))
+        .collect();
+    assert_eq!(lines[0], ("Changed", "Today, 11:58".to_string()));
+    assert!(lines.iter().all(|(label, _)| *label != "Taken"), "{lines:?}");
+}
+
+/// A thumbnail replaced, a metadata row touched: the row's modified time moves to "now", the photo stays under the day it
+/// was taken.
+#[test]
+fn fa2_a_row_touched_after_the_read_does_not_move_its_photo() {
+    let fake = fake("taken-touched");
+    let engine = engine_at(&fake.fake.base);
+    sign_in(&engine, &fake.first, &fake.first_phrase);
+    let dir = taken_state(
+        &engine,
+        &fake.first,
+        &[
+            (HARBOUR, "harbour.jpg", noon(30, 0), Some(noon(30, 0))),
+            (SHOT, "shot.heic", noon(31, 0), Some(noon(31, 0))),
+        ],
+    );
+    let store = EngineThumbStore::new(engine.clone());
+    let mut source = EnginePhotos::new(engine.clone(), store);
+    open(&mut source);
+    let before = shown(&source);
+    assert_eq!(before.len(), 2, "two days");
+    let titles_before: Vec<String> = source.days(None).into_iter().map(|day| day.title).collect();
+
+    // Everything is touched "now" (what the thumbnails' ops did before the sync kept the row's time).
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    row(
+        &db,
+        HARBOUR,
+        "Backups/Invented phone/Camera/harbour.jpg",
+        noon(0, 0),
+        false,
+    );
+    row(&db, SHOT, "Backups/Invented phone/Camera/shot.heic", noon(0, 0), false);
+    drop(db);
+    source.refresh();
+    settle(&mut source);
+    assert_eq!(shown(&source), before, "the photos did not move");
+    let titles_after: Vec<String> = source.days(None).into_iter().map(|day| day.title).collect();
+    assert_eq!(titles_after, titles_before);
+}
+
+// ---------------------------------------------------------------------------
+// fa2-photos: the Original. Said apart when the bytes came and cannot be shown; never downloaded twice
+// ---------------------------------------------------------------------------
+
+/// Run 2 and 3 of the VM lane: a 1.2 MB HEIC's bytes arrived (the file log said "download finished" and "Finder hydrate
+/// ok=true") and the toast said "Couldn't download the original". A download that fails and bytes that came and cannot
+/// be shown are two answers; only the first says the download failed.
+#[test]
+fn fa2_a_failed_download_and_bytes_that_cannot_be_shown_are_two_answers() {
+    let fake = fake("original-two-answers");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+
+    source.fetch_says = Some(Box::new(|_, _| Err(())));
+    assert!(source.download_original(harbour));
+    let answered = originals_until(&mut source, |answered| !answered.is_empty());
+    assert_eq!(answered, [OriginalAnswer::Failed(harbour)], "the bytes did not come");
+    assert_eq!(
+        source.original_refused(harbour),
+        None,
+        "a download that failed is asked again"
+    );
+
+    source.fetch_says = Some(Box::new(|_, _| Ok(b"not a picture".to_vec())));
+    assert!(source.download_original(harbour));
+    let answered = originals_until(&mut source, |answered| !answered.is_empty());
+    assert_eq!(
+        answered,
+        [OriginalAnswer::CannotShow(harbour)],
+        "the bytes came and no picture could be made of them"
+    );
+}
+
+/// Bytes that came and are not a picture are the same on every ask: the next press says so (the stage's words and the
+/// system's app) without a download or a decode, and the library's note of what this Mac cannot show counts it.
+#[test]
+fn fa2_bytes_that_cannot_be_shown_are_not_downloaded_again() {
+    let fake = fake("original-not-again");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    assert_eq!(source.original_refused(harbour), None);
+
+    source.fetch_says = Some(Box::new(|_, _| Ok(b"not a picture".to_vec())));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::CannotShow(harbour))
+    });
+    let words = source
+        .original_refused(harbour)
+        .expect("the next press is refused with words");
+    assert!(words.contains("can\u{2019}t be shown at full size"), "{words}");
+    assert!(words.contains(beebeeb_engine::device_word!()), "{words}");
+
+    // A second press downloads nothing: no worker starts, and the fetch waiting is not used.
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(!source.download_original(harbour));
+    assert!(source.fetch_says.is_some(), "nothing was downloaded a second time");
+    assert!(source.pump().originals.is_empty());
+}
+
+/// Pressing Original again for the photo whose original is already decoded and held (back to the preview, and again)
+/// shows it at once: nothing is downloaded or read a second time.
+#[test]
+fn fa2_a_second_press_shows_the_held_original_and_downloads_nothing() {
+    let fake = fake("original-held");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+
+    source.fetch_says = Some(Box::new(|progress, _| {
+        progress(0, 4_000);
+        progress(4_000, 4_000);
+        Ok(png())
+    }));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(source.original(harbour).is_some());
+
+    // The second press: a download would use the fetch waiting here.
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(harbour));
+    let again = originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert_eq!(
+        again,
+        [OriginalAnswer::Done(harbour)],
+        "shown at once, no progress to wait for"
+    );
+    assert!(source.fetch_says.is_some(), "nothing was downloaded a second time");
+    assert!(source.original(harbour).is_some(), "the original is still held");
+
+    // Another photo's press is another original: the earlier one is wiped (the old png, on the day of ten days ago).
+    let other = shown(&source)[1][0];
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(other));
+    originals_until(&mut source, |answered| answered.contains(&OriginalAnswer::Done(other)));
+    assert!(source.original(harbour).is_none() && source.original(other).is_some());
+}
+
+/// The late-answer variant: what the system (Finder's copy, the download) delivers a moment late is shown when it comes,
+/// with no failure on the way and the bar moving until then.
+#[test]
+fn fa2_an_original_that_arrives_late_is_still_shown_without_a_failure() {
+    let fake = fake("original-late");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+
+    source.fetch_says = Some(Box::new(|progress, _| {
+        progress(0, 4_000);
+        std::thread::sleep(Duration::from_millis(700));
+        progress(4_000, 4_000);
+        Ok(png())
+    }));
+    assert!(source.download_original(harbour));
+    let answered = originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(
+        answered
+            .iter()
+            .all(|a| !matches!(a, OriginalAnswer::Failed(_) | OriginalAnswer::CannotShow(_))),
+        "{answered:?}"
+    );
+    assert!(
+        answered.iter().any(|a| matches!(
+            a,
+            OriginalAnswer::Progress {
+                done: 0,
+                total: 4_000,
+                ..
+            }
+        )),
+        "the bar was at the start while it waited: {answered:?}"
+    );
+    assert!(source.original(harbour).is_some());
+}
+
+/// The copy this Mac already holds (Finder's, delivered by the File Provider) is the original's bytes: nothing is asked of
+/// Beebeeb for it. A photo whose copy is not here yet (online only, or the system has not delivered it) is downloaded, and
+/// the bytes come the same way whenever they arrive.
+#[test]
+fn fa2_the_copy_the_file_provider_delivered_is_read_and_a_photo_not_yet_here_is_downloaded() {
+    use beebeeb_engine::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    use std::sync::atomic::AtomicBool;
+    let fake = fake("original-finder-copy");
+    let (engine, _source, _store, dir) = signed_in(&fake);
+    let session = engine.session_turn();
+    let cancel = AtomicBool::new(false);
+    let progress = |_: u64, _: u64| {};
+    let bytes = png();
+
+    // The photo is on this Mac: Finder holds its whole copy, at the version Beebeeb has.
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let mut entry = db.get_file(HARBOUR).unwrap().unwrap();
+    entry.status = FileStatus::Local;
+    entry.size_bytes = i64::try_from(bytes.len()).unwrap();
+    db.upsert_file(&entry).unwrap();
+    let mut contract = db.get_file_contract_state(HARBOUR).unwrap().unwrap();
+    (
+        contract.current_version,
+        contract.local_base_version,
+        contract.local_hash,
+    ) = (1, 1, Some("a-hash".into()));
+    db.set_file_contract_state(&contract).unwrap();
+    let finder = tempfile::tempdir().unwrap();
+    let copy = finder.path().join("harbour.png");
+    std::fs::write(&copy, &bytes).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(HARBOUR, &copy);
+
+    let got = with_finder_copies(port.clone(), || {
+        original_bytes(&engine, session, HARBOUR, &progress, &cancel)
+    });
+    let (read, from) = got.expect("the copy Finder holds is read");
+    assert_eq!(from, BytesFrom::ThisMac);
+    assert_eq!(read.as_slice(), bytes.as_slice());
+    let chunks = |fake: &Fake| {
+        fake.fake
+            .requests()
+            .iter()
+            .filter(|r| r.path.contains("/chunk"))
+            .count()
+    };
+    assert_eq!(chunks(&fake), 0, "nothing was downloaded for a copy this Mac holds");
+
+    // The system has not delivered the copy yet (Finder's place holds none): the download is the way, whenever it comes.
+    let late = Arc::new(FinderCopiesPort::default());
+    let got = with_finder_copies(late, || original_bytes(&engine, session, HARBOUR, &progress, &cancel));
+    let (read, from) = got.expect("the download brings the bytes");
+    assert_eq!(from, BytesFrom::Download);
+    assert_eq!(read.as_slice(), b"not read here");
+    assert!(chunks(&fake) > 0, "the bytes came from Beebeeb");
 }

@@ -305,6 +305,15 @@ impl Ui {
                     self.toast = Some(Toast::Words(WORDS_ORIGINAL));
                 }
             }
+            OriginalAnswer::CannotShow(id) => {
+                if let Some(viewer) = &mut self.viewer
+                    && viewer.id == id
+                {
+                    // It came down; no picture could be made of it. The preview stays, and the words say so.
+                    viewer.original = Original::Preview;
+                    self.toast = Some(Toast::Words(WORDS_ORIGINAL_SHOW));
+                }
+            }
         }
     }
 
@@ -556,6 +565,8 @@ impl Ui {
 /// What is said when a folder could not be added, and when photos could not be moved.
 const WORDS_FOLDER: &str = "Couldn\u{2019}t add that folder \u{00B7} not available right now";
 const WORDS_ORIGINAL: &str = "Couldn\u{2019}t download the original";
+/// The original came down and no picture could be made of it: said apart from a download that failed.
+const WORDS_ORIGINAL_SHOW: &str = concat!("Couldn\u{2019}t show the original on ", beebeeb_engine::device_word!());
 const WORDS_CHANGE: &str = "Couldn\u{2019}t change that folder";
 /// Move… while a move to Trash of the photo is on its way: what did not happen, then Files' own sentence.
 const WORDS_MOVE_IN_FLIGHT: &str = "Couldn\u{2019}t move. The last change is still on its way.";
