@@ -808,6 +808,7 @@ fn fa2_a_tick_that_made_no_pull_is_not_handed_to_the_tracker_as_a_good_check() {
         )),
         "the heartbeat does not say idle for a tick that checked nothing"
     );
+}
 
 // ── Fix-all 2, item 12: a move reaches Finder through both of its folders ──────────────────────────────────────────
 
