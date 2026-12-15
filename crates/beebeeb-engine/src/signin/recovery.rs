@@ -50,6 +50,11 @@ pub async fn recovery_check_answer(
         .await
         .map_err(|e| format!("Could not verify your master key (network error: {e}). Try again."))?;
     let status = resp.status();
+    // A gateway or proxy in front of a down API (502, 503, 504): Beebeeb was not reached, which the screens say as
+    // "Beebeeb can't be reached", never as a failed check of the key (item 15b; `password::is_gateway_down`).
+    if crate::signin::password::is_gateway_down(status.as_u16()) {
+        return Err(crate::auth_transport::UNREACHABLE.to_string());
+    }
     if status == reqwest::StatusCode::BAD_REQUEST {
         let body = resp.text().await.unwrap_or_default();
         let code = serde_json::from_str::<serde_json::Value>(&body)

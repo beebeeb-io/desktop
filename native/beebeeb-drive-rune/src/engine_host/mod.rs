@@ -172,6 +172,7 @@ fn map_problem(p: EngineProblem) -> SignInProblem {
         EngineProblem::Invalid => SignInProblem::Invalid,
         EngineProblem::LockedHint => SignInProblem::LockedHint,
         EngineProblem::Offline => SignInProblem::Offline,
+        EngineProblem::Unreachable => SignInProblem::Unreachable,
         EngineProblem::RateLimited { seconds } => SignInProblem::RateLimited { seconds },
         EngineProblem::StaleKey => SignInProblem::StaleKey,
         EngineProblem::Other => SignInProblem::Other,
@@ -188,6 +189,8 @@ fn two_factor_problem(words: &str) -> TwoFactorProblem {
         TwoFactorProblem::Expired
     } else if words == gate::two_factor_error("offline") {
         TwoFactorProblem::Offline
+    } else if words == gate::two_factor_error("unreachable") {
+        TwoFactorProblem::Unreachable
     } else if words == gate::two_factor_error("rate_limited") {
         TwoFactorProblem::RateLimited
     } else {
@@ -205,6 +208,8 @@ fn phrase_problem(words: &str) -> PhraseProblem {
         PhraseProblem::TooManyTries
     } else if words == gate::phrase_error("offline") {
         PhraseProblem::Offline
+    } else if words == gate::phrase_error("unreachable") {
+        PhraseProblem::Unreachable
     } else {
         PhraseProblem::Other
     }

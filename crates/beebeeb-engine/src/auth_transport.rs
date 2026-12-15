@@ -5,6 +5,11 @@ use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method, RequestAuth};
 /// A network failure (no answer at all): the UI's offline message.
 pub const OFFLINE: &str = "offline";
 
+/// The server was reached through a gateway that answered the API behind it is down (502, 503, 504), or a sign-in
+/// stalled behind one: this computer is online and Beebeeb is not reachable. The screens say "Beebeeb can't be reached",
+/// which is not "you're offline" ([`OFFLINE`], a request that got no answer at all).
+pub const UNREACHABLE: &str = "unreachable";
+
 /// [`client_for`] the process's API base ([`crate::runner::api_base_url`]): the client [`send`] goes with.
 pub fn client() -> Result<reqwest::Client, String> {
     client_for(&crate::runner::api_base_url())

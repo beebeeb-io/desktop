@@ -301,6 +301,7 @@ fn map_screen_unlock(answer: Result<ScreenUnlock, LockRefused>) -> ScreenPasswor
         Ok(ScreenUnlock::ServerLimit { wait_ms }) => ScreenPasswordOutcome::ServerLimit { wait_ms },
         Ok(ScreenUnlock::LocalCheckOff) => ScreenPasswordOutcome::LocalCheckOff,
         Ok(ScreenUnlock::OfflineNoRecord) => ScreenPasswordOutcome::OfflineNoRecord,
+        Ok(ScreenUnlock::ServerDown) => ScreenPasswordOutcome::ServerDown,
         Ok(ScreenUnlock::AccountUpgradeNeeded) => ScreenPasswordOutcome::AccountUpgradeNeeded,
         Ok(ScreenUnlock::SessionEnded) => ScreenPasswordOutcome::SessionEnded,
         Err(LockRefused::Overtaken | LockRefused::NotAtThisLevel | LockRefused::NeedsThePassword) => {

@@ -614,7 +614,7 @@ fn to_the_screen_password(script: &Script, rt: &mut Runtime<State>) {
 #[test]
 fn screen_password_each_outcome_draws_its_sentence() {
     use ScreenPasswordOutcome as O;
-    let rows: [(O, &str); 7] = [
+    let rows: [(O, &str); 8] = [
         (O::Wrong { wait_ms: 0 }, "That password isn't right."),
         (
             O::ServerLimit { wait_ms: None },
@@ -633,6 +633,10 @@ fn screen_password_each_outcome_draws_its_sentence() {
             &*Box::leak(beebeeb_engine::os_words::for_this_os("Beebeeb can't be reached, and this PC can't check your password offline yet. Connect to the internet or use Windows Hello.").into_boxed_str()),
         ),
         (O::Failed, "Beebeeb couldn't check that password. Nothing was unlocked."),
+        (
+            O::ServerDown,
+            "Beebeeb can't be reached right now. Nothing was unlocked. Try again in a moment.",
+        ),
         (
             O::Wrong { wait_ms: 30_000 },
             "That password isn't right. Try again in 30 seconds.",

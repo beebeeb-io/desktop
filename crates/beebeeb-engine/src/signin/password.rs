@@ -25,11 +25,12 @@ pub fn sign_in_error(e: &AuthFlowError) -> String {
     }
 }
 
-/// The code `send` failures carry when the server could not be reached (`auth_transport::OFFLINE`).
-const UNREACHABLE: &str = "offline";
+/// The code a gateway's answer carries when the API behind it is down (`auth_transport::UNREACHABLE`).
+const UNREACHABLE: &str = crate::auth_transport::UNREACHABLE;
 
-/// 502, 503 and 504 are a gateway or proxy saying the API behind it is down or restarting: the server was not
-/// reached, which the sign-in screens say as "offline" and never as a wrong password or a failure of the account.
+/// 502, 503 and 504 are a gateway or proxy saying the API behind it is down or restarting: Beebeeb was not reached
+/// though this computer is online, which the sign-in screens say as "Beebeeb can't be reached" ("unreachable"; a
+/// request that got no answer at all stays "offline") and never as a wrong password or a failure of the account.
 /// A 500 (the API's own answer) is not one of these.
 pub fn is_gateway_down(status: u16) -> bool {
     matches!(status, 502..=504)
