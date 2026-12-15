@@ -320,13 +320,16 @@ fn app_lock_row(facts: &SecurityFacts, t: &Theme) -> Option<El> {
             }
         }),
     );
+    // What opens the lock is said as it is on this computer (item 7a): Touch ID where there is one, the account password
+    // where there is not (a Mac without Touch ID asks the password every time).
+    let how = crate::shell::biometrics::unlock_how();
     Some(set::item(
         1,
         0,
         &it.sub(if delay {
-            concat!(beebeeb_engine::unlock_name!(), " · locks again after")
+            format!("{how} \u{b7} locks again after")
         } else if on {
-            concat!(beebeeb_engine::unlock_name!())
+            how.to_string()
         } else {
             concat!("Off: anyone using ", beebeeb_engine::device_word!(), " can open Beebeeb")
         }),

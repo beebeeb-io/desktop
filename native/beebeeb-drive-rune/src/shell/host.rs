@@ -763,6 +763,15 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     if now.0 == super::app::GateState::Ready && seen.as_ref().is_none_or(|(gate, _)| *gate != now.0) {
         crate::engine_host::office_host::prepare();
     }
+    // What the app lock decided for a session that shows up (a start with one, a sign-in): biometrics yes or no, the
+    // lock on or off, the default or the person's own choice. In the stderr and the file log, for the real-app lane.
+    if now.0 != super::app::GateState::SignedOut
+        && seen
+            .as_ref()
+            .is_none_or(|(gate, _)| *gate == super::app::GateState::SignedOut)
+    {
+        s.shell.actions.log_app_lock();
+    }
     if let Some((gate, account)) = seen {
         let left_ready = gate == super::app::GateState::Ready && now.0 != gate;
         let other_account = account.is_some() && now.1 != account;

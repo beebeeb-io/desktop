@@ -39,6 +39,7 @@ address
 adopted
 adoption
 after
+after_seconds
 again
 against
 age-bound
@@ -130,6 +131,7 @@ best-effort
 between
 bind
 binding
+biometrics
 bit
 bitmap
 blobs
@@ -331,6 +333,7 @@ dismissed
 dispatch
 dispatched
 dnxhd
+document
 does
 domain
 done
@@ -836,6 +839,7 @@ pending-mark
 per-scan
 periodic
 persisted
+person
 phase
 phases
 photo
@@ -1388,6 +1392,7 @@ writes
 written
 wrong
 x
+yes
 yet
 your
 yours

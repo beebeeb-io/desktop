@@ -740,3 +740,40 @@ fn closing_the_window_under_a_lock_wipes_the_typed_password_and_leaves_the_code_
     assert!(ui(&rt).password.text.is_empty());
     assert!(ui(&rt).code.text.is_empty());
 }
+
+/// Fix-all 2, item 7a: two sentences of the lock screen offer Touch ID as the way out when the internet is not there.
+/// On a Mac with none that is no way out: they say to connect, and no more.
+#[test]
+fn screen_password_offline_sentences_offer_touch_id_only_where_there_is_one() {
+    use ScreenPasswordOutcome as O;
+    for (outcome, with, without) in [
+        (
+            O::OfflineNoRecord,
+            "Beebeeb can't be reached, and this PC can't check your password offline yet. Connect to the internet or use Windows Hello.",
+            "Beebeeb can't be reached, and this PC can't check your password offline yet. Connect to the internet.",
+        ),
+        (
+            O::LocalCheckOff,
+            "That password isn't right. This PC no longer checks your password offline: connect to the internet or use Windows Hello.",
+            "That password isn't right. This PC no longer checks your password offline: connect to the internet.",
+        ),
+    ] {
+        let (_, script, mut rt) = window(false);
+        to_the_screen_password(&script, &mut rt);
+        screen_password(&mut rt, &script, outcome);
+        assert!(
+            shows(&rt, &beebeeb_engine::os_words::for_this_os(with)),
+            "{outcome:?}: {:?}",
+            texts(&rt)
+        );
+        let _no_touch = crate::shell::biometrics::force(false);
+        let (_, script, mut rt) = window(false);
+        to_the_screen_password(&script, &mut rt);
+        screen_password(&mut rt, &script, outcome);
+        assert!(
+            shows(&rt, &beebeeb_engine::os_words::for_this_os(without)),
+            "{outcome:?} without touch: {:?}",
+            texts(&rt)
+        );
+    }
+}

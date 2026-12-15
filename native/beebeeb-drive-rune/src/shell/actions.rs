@@ -127,6 +127,15 @@ pub trait EngineActions: Send + Sync {
     fn screen_open(&self) -> bool {
         false
     }
+    /// The engine's lock is the SCREEN lock (core's `ScreenLocked`): the account is signed in, its key is in memory and the
+    /// window shows nothing of it. An open document stays held under the lock screen (item 7b); a closed vault is not
+    /// this (its key is gone, and the documents go with it). Asked on every poll: cheap, never a wait.
+    fn screen_lock_holds(&self) -> bool {
+        false
+    }
+    /// A session showed up (a start with one, a sign-in): say what the app lock decided for it in the log (item 7a,
+    /// the real-app lane). Reads, never writes, never waits. Default: nothing.
+    fn log_app_lock(&self) {}
 }
 
 /// Everything a frame, the tray menu or the flyout may ask the shell to do beyond navigation.
@@ -178,6 +187,12 @@ pub trait ShellActions: Send + Sync {
     fn screen_open(&self) -> bool {
         false
     }
+    /// See [`EngineActions::screen_lock_holds`].
+    fn screen_lock_holds(&self) -> bool {
+        false
+    }
+    /// See [`EngineActions::log_app_lock`].
+    fn log_app_lock(&self) {}
 }
 
 /// The real [`ShellActions`]: the engine for what is the engine's, the OS for the rest.
@@ -259,6 +274,12 @@ impl ShellActions for HostActions {
     fn screen_open(&self) -> bool {
         self.engine.screen_open()
     }
+    fn screen_lock_holds(&self) -> bool {
+        self.engine.screen_lock_holds()
+    }
+    fn log_app_lock(&self) {
+        self.engine.log_app_lock();
+    }
 }
 
 /// What a [`FixtureEngine`] was asked to do, for tests.
@@ -280,6 +301,8 @@ struct Fixture {
     inputs: TrayInputs,
     holder: Option<ProfileHolder>,
     calls: Vec<FixtureCall>,
+    /// How many times the shell asked for the app lock's decision to be logged (not a `calls` entry: every start asks).
+    app_lock_logged: usize,
     /// Whether `set_gate_for_scene` updates this engine's gate. True in fixture mode (scenes
     /// set the gate); false simulates a real engine that is the authority and ignores scene gates.
     accepts_scene_gate: bool,
@@ -318,6 +341,7 @@ impl FixtureEngine {
                 inputs,
                 holder: None,
                 calls: Vec::new(),
+                app_lock_logged: 0,
                 accepts_scene_gate: true,
                 refusal: None,
             }),
@@ -350,6 +374,12 @@ impl FixtureEngine {
 
     pub fn set_inputs(&self, inputs: TrayInputs) {
         self.lock().inputs = inputs;
+    }
+
+    /// How many times the app lock's decision was asked to be logged.
+    #[cfg(test)]
+    pub fn app_lock_logged(&self) -> usize {
+        self.lock().app_lock_logged
     }
 
     pub fn set_profile_holder(&self, holder: Option<ProfileHolder>) {
@@ -431,6 +461,9 @@ impl EngineActions for FixtureEngine {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         self.lock().calls.push(FixtureCall::KeepAside);
         Ok(())
+    }
+    fn log_app_lock(&self) {
+        self.lock().app_lock_logged += 1;
     }
 }
 

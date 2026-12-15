@@ -44,6 +44,7 @@ use crate::source::{DriveItem, DriveSource, Listing, SourceError, StorageSummary
 pub mod account;
 mod app_lock;
 mod away;
+pub(crate) mod lock_log;
 pub mod finder_setup;
 mod drive_errors;
 use drive_errors::{map_drive_err, map_new_file_err};
@@ -617,6 +618,7 @@ impl<C: CredentialStores> LiveEngine<C> {
     pub fn wire_first_run(&self) {
         self.first_run.read(&*self.engine);
     }
+
 
     /// macOS: the app's start of the Finder setup (domain reconcile, lifecycle events). Not part of the Windows
     /// first run: `shell::run` calls it on its own, once, for the instance that is the app.
