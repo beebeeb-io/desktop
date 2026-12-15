@@ -228,6 +228,26 @@ fn is_known(word: &str) -> bool {
     word.chars().all(|c| c == '-' || c == '_') || is_number(word) || vocabulary().contains(&word.to_lowercase())
 }
 
+/// Whether the allow-list writes `word` as it is: a word of the log calls, a number, or a version (`0.9.0`). The
+/// support bundle asks it of a line it reads back from the file.
+pub(crate) fn writes_as_is(word: &str) -> bool {
+    is_known(word) || is_version(word)
+}
+
+/// The words of the standard reasons of HTTP statuses (`Bad Gateway`): the log writes them from a fixed table.
+pub(crate) fn is_reason_word(word: &str) -> bool {
+    static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
+    WORDS
+        .get_or_init(|| {
+            REASONS
+                .iter()
+                .flat_map(|(_, reason)| words(reason))
+                .map(str::to_lowercase)
+                .collect()
+        })
+        .contains(&word.to_lowercase())
+}
+
 /// One piece of the first pass's output: a marker, or a word with what is known about it.
 enum Piece<'a> {
     Marker(String),

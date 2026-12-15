@@ -112,8 +112,9 @@ struct Fake {
     /// What each speed step answers (`None`: the step fails offline), and the steps asked.
     speed_answers: Mutex<Vec<Option<SpeedFigure>>>,
     speed_asked: Mutex<Vec<SpeedStep>>,
-    /// What an export answers.
+    /// What an export answers, and what the window handed it to put in the file.
     bundle_answer: Mutex<Result<SavedBundle, BundleRefused>>,
+    bundle_hosts: Mutex<Vec<HostFacts>>,
 }
 
 impl Fake {
@@ -157,6 +158,7 @@ impl Fake {
             speed_answers: Mutex::new(Vec::new()),
             speed_asked: Mutex::new(Vec::new()),
             bundle_answer: Mutex::new(Err(BundleRefused::NoQueue)),
+            bundle_hosts: Mutex::new(Vec::new()),
         })
     }
 
@@ -275,7 +277,8 @@ impl DriveEngine for Fake {
         }
         answers.remove(0).ok_or(AccountCallError::Offline)
     }
-    fn export_bundle(&self, _session: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
+    fn export_bundle(&self, _session: SessionGeneration, host: &HostFacts) -> Result<SavedBundle, BundleRefused> {
+        self.bundle_hosts.lock().unwrap().push(host.clone());
         self.bundle_answer.lock().unwrap().clone()
     }
 }

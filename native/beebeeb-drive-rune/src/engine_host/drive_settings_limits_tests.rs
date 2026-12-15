@@ -201,8 +201,8 @@ impl DriveEngine for Stored {
     ) -> Result<SpeedFigure, AccountCallError> {
         self.fake.speed_step(s, step, progress)
     }
-    fn export_bundle(&self, s: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
-        self.fake.export_bundle(s)
+    fn export_bundle(&self, s: SessionGeneration, host: &HostFacts) -> Result<SavedBundle, BundleRefused> {
+        self.fake.export_bundle(s, host)
     }
     fn preview_store_usage(&self, _s: SessionGeneration) -> Option<(u64, u64)> {
         Some((*self.held.lock().unwrap(), *self.cap.lock().unwrap()))

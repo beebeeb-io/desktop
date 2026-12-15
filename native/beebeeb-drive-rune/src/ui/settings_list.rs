@@ -91,6 +91,8 @@ pub struct Item {
     /// The second line wraps at the row's width (the row grows a line) instead of ending in "…". For a sentence
     /// a person has to read whole, next to a value or a button that leaves it little room.
     pub wrap_sub: bool,
+    /// The row's value can be selected and copied, as an address a person reads out or pastes (a plain row only).
+    pub selectable: bool,
 }
 
 impl Item {
@@ -103,6 +105,7 @@ impl Item {
             role: Role::Plain,
             ruled: false,
             wrap_sub: false,
+            selectable: false,
         }
     }
     pub fn sub(mut self, sub: impl Into<String>) -> Self {
@@ -131,6 +134,11 @@ impl Item {
     }
     pub fn role(mut self, role: Role) -> Self {
         self.role = role;
+        self
+    }
+    /// The row's value (a `Value` or `Mono` piece) can be selected and copied.
+    pub fn selectable(mut self) -> Self {
+        self.selectable = true;
         self
     }
 
@@ -266,8 +274,14 @@ pub fn item_with(list: usize, index: usize, it: &Item, extra: Vec<El>, t: &Theme
     r = r.child(words);
     for piece in &it.trailing {
         r = r.child(match piece {
-            Trailing::Value(v) => kit::label(format!("{key}-value"), v.clone(), VALUE, t.text_tertiary),
-            Trailing::Mono(v) => kit::label(format!("{key}-value"), v.clone(), VALUE_MONO, t.text_tertiary),
+            Trailing::Value(v) => {
+                kit::label(format!("{key}-value"), v.clone(), VALUE, t.text_tertiary).selectable(it.selectable)
+            }
+            // A value a person may select and copy is what the row is for: in the primary ink, not the quiet one.
+            Trailing::Mono(v) => {
+                let ink = if it.selectable { t.text } else { t.text_tertiary };
+                kit::label(format!("{key}-value"), v.clone(), VALUE_MONO, ink).selectable(it.selectable)
+            }
             Trailing::Chevron => kit::glyph(format!("{key}-chev"), &ic::CHEV_RIGHT, 14.0, t.text_quaternary),
             Trailing::External => kit::glyph(format!("{key}-ext"), &ic::EXTERNAL, 14.0, t.text),
             Trailing::Check => kit::glyph(format!("{key}-check"), &ic::CHECK, 16.0, t.text),

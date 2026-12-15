@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::speed_test_api::{SpeedFigure, SpeedStep};
-use beebeeb_engine::app::support_bundle_api::{BundleRefused, SavedBundle};
+use beebeeb_engine::app::support_bundle_api::{BundleRefused, HostFacts, SavedBundle};
 use beebeeb_engine::app::transfer_limits_api::{TransferLimits, TransferLimitsChange};
 use beebeeb_engine::app::{CredentialStores, Engine, ExplorerChangeRefused, LocalStateRefused};
 use beebeeb_engine::backup_protect::BackupsTree;
@@ -311,8 +311,9 @@ pub trait DriveEngine: Send + Sync + 'static {
         step: SpeedStep,
         progress: &(dyn Fn(u32, u32) + Sync),
     ) -> Result<SpeedFigure, AccountCallError>;
-    /// Save the support bundle under `session` (already redacted by the engine). BLOCKS: a worker's.
-    fn export_bundle(&self, session: SessionGeneration) -> Result<SavedBundle, BundleRefused>;
+    /// Save the support bundle under `session` (already redacted by the engine), with what the window adds to it: the
+    /// build, the system, Finder's state and the tail of the log (`host`). BLOCKS: a worker's.
+    fn export_bundle(&self, session: SessionGeneration, host: &HostFacts) -> Result<SavedBundle, BundleRefused>;
     /// The preview store's figures FOR `session`: what it holds and its cap, in bytes (`None`: it does not answer).
     /// A worker's.
     fn preview_store_usage(&self, _session: SessionGeneration) -> Option<(u64, u64)> {
@@ -413,8 +414,8 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
     ) -> Result<SpeedFigure, AccountCallError> {
         Engine::speed_step_for(self, session, step, progress)
     }
-    fn export_bundle(&self, session: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
-        Engine::export_support_bundle_for(self, session)
+    fn export_bundle(&self, session: SessionGeneration, host: &HostFacts) -> Result<SavedBundle, BundleRefused> {
+        Engine::export_support_bundle_for(self, session, host)
     }
     fn preview_store_usage(&self, session: SessionGeneration) -> Option<(u64, u64)> {
         self.preview_store_usage_for(session).map(|u| (u.bytes, u.cap_bytes))
@@ -801,6 +802,18 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         sent
     }
 
+    /// A press of an export: the page and the dialog say "saving" at once, so an earlier export's file is never
+    /// drawn as this one's. One that cannot be asked (no one signed in with the vault open) ends as a failure, said in
+    /// words.
+    fn export(&mut self, crash: Option<crate::log_file::crash::CrashRecord>) {
+        if self.mine() && self.send(Ask::Export(crash)) {
+            self.bundle = Bundle::Saving;
+        } else {
+            self.bundle = Bundle::Failed(BundleRefused::NotSignedIn.words().to_string());
+            self.toast = Some(CHANGE_LOCKED);
+        }
+    }
+
     /// Send a change the person asked for; one that cannot be asked (no one signed in with the vault open) is said.
     fn change(&mut self, ask: Ask) {
         if !self.mine() || !self.send(ask) {
@@ -1072,7 +1085,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
                 refuse(refused.words());
             }
         }
-        Ask::Export(crash) => match engine.export_bundle(session) {
+        Ask::Export(crash) => match engine.export_bundle(session, &tools::host_facts()) {
             Ok(saved) => {
                 // The crash record goes into the saved bundle; its file is deleted only once it is in there.
                 if let Some(record) = crash {
@@ -1082,6 +1095,11 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
                         log("settings: the crash record was not saved with the report");
                     }
                 }
+                // The size and the lines of the log, and nothing else of it: no name, no path.
+                log(format!(
+                    "drive settings: support bundle saved: {} bytes, {} log lines",
+                    saved.bytes, saved.log_lines
+                ));
                 let shown = (os.reveal)(&saved.path);
                 let draft = (os.open_draft)(&tools::draft_for(&saved.file_name));
                 if !shown {
@@ -1539,14 +1557,22 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         }
     }
 
-    /// Save the bundle (queue counts, an error code, the last error message, all redacted by the engine), show it
-    /// in File Explorer and open a draft to support. Called once per press, never by showing a page.
+    /// Save the bundle (the build, the system, what the app was doing, the queue counts, an error code, the last error
+    /// message and the last lines of the log, all redacted by the engine), show it in File Explorer and open a draft to
+    /// support. Called once per press, never by showing a page.
     fn export_bundle(&mut self) {
-        self.change(Ask::Export(None));
+        self.export(None);
     }
 
     fn export_bundle_with_crash(&mut self, record: crate::log_file::crash::CrashRecord) {
-        self.change(Ask::Export(Some(record)));
+        self.export(Some(record));
+    }
+
+    /// An earlier export is not this press's: a dialog that opens fresh starts with none, unless one is still out.
+    fn forget_bundle(&mut self) {
+        if !matches!(self.bundle, Bundle::Saving) {
+            self.bundle = Bundle::None;
+        }
     }
 
     /// The banner's "Show in File Explorer": the saved file of this account's last export, shown by the OS.

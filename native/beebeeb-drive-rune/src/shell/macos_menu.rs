@@ -146,7 +146,17 @@ pub fn run(act: Act, s: &mut State, tx: &mut Tx) {
             let _ = dispatch(s, Event::OpenDialog(super::app::Dialog::Shortcuts));
             s.shell.open_main();
         }
-        Act::ReportProblem => super::intents::open_for_signin(&super::web_pages::support_mailto("Beebeeb problem")),
+        // The dialog of Settings (fa2-support): it saves the bundle, and shows the address of support and the buttons
+        // that copy it, for a Mac with no email account. Signed out or locked there is no Settings to show: an email
+        // app, as before.
+        Act::ReportProblem => {
+            if s.shell.app.gate() == super::app::GateState::Ready {
+                s.shell.open_main();
+                crate::frames::settings::go(s, "DW-0782");
+            } else {
+                super::intents::open_for_signin(&super::web_pages::support_mailto("Beebeeb problem"));
+            }
+        }
     }
     let _ = tx;
 }
