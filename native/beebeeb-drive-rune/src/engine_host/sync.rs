@@ -172,23 +172,34 @@ pub fn refused_of(kind: SyncStartRefused) -> Refused {
 /// DW-0101). Reads the view only.
 pub struct EngineGlobalSource<C: CredentialStores> {
     engine: Arc<Engine<C>>,
+    /// The Finder prompt's last look (`finder_prompt`): a change of it is written once.
+    finder: super::finder_prompt::Watch,
 }
 
 impl<C: CredentialStores> EngineGlobalSource<C> {
     pub fn new(engine: Arc<Engine<C>>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            finder: super::finder_prompt::Watch::default(),
+        }
     }
 }
 
 impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
     fn status(&self) -> GlobalStatus {
+        let view = self.engine.view();
         // w31: the view, and the two in-memory reads of the first file list (the board's); none of them waits.
-        global_status_with(
-            &self.engine.view(),
+        let mut status = global_status_with(
+            &view,
             self.engine.first_list(),
             self.engine.first_listing(),
             chrono::Local::now(),
-        )
+        );
+        // macOS: Beebeeb turned off in Finder, from the reconciler's own published view (read without waiting). The
+        // window shows Files only while the gate is Ready; the prompt follows it, and the engine's rings of the
+        // reconciler's publishes make the window read this again (`shell::redraw`).
+        status.finder_off = self.finder.read(view.gate == EngineGate::Ready);
+        status
     }
 
     /// What the engine says now: a check happens on its own ticks, never from the window's thread.
