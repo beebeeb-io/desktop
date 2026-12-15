@@ -1693,7 +1693,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     }
 
     fn next_check(&self) -> Option<std::time::Duration> {
-        self.next_check_due()
+        // Also the answer of the editor, kept from the window for the pixels of a key: looked at again when the hold ends.
+        match (self.next_check_due(), self.office_hold_left()) {
+            (Some(read), Some(hold)) => Some(read.min(hold)),
+            (read, hold) => read.or(hold),
+        }
     }
 
     fn saving(&self) -> bool {

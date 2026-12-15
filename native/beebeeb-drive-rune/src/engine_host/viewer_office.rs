@@ -551,9 +551,24 @@ struct Out {
     wanted: u64,
     /// A key was typed since it was asked (a backdrop's ask is left to land, not ended): what comes is held stale.
     stale: bool,
-    /// The rows of the held tile this ask paints over, `(x, y, w, h)` in the tile's own pixels: its answer is those
-    /// rows, not the tile.
-    patch: Option<Rect>,
+    /// The rows of held tiles this ask paints over, not a picture of its own: its answer is those rows.
+    patch: Option<Patch>,
+}
+
+/// The rows a key changed, asked as one picture (one request, whatever number of tiles they cross) and painted over
+/// the copy of every held tile they cross.
+struct Patch {
+    /// What was asked, in the page's pixels.
+    region: Rect,
+    tiles: Vec<PatchTile>,
+}
+
+struct PatchTile {
+    key: OfficePicture,
+    /// The tile's corner in the page's pixels.
+    at: (u32, u32),
+    /// The rows of the tile that are painted, `(x, y, w, h)` in the tile's own pixels.
+    rows: Rect,
 }
 
 impl Out {
@@ -564,6 +579,14 @@ impl Out {
             wanted,
             stale: false,
             patch: None,
+        }
+    }
+
+    /// The pictures this ask is for: its key, or the tiles its rows are painted over.
+    fn keys(&self) -> Vec<OfficePicture> {
+        match &self.patch {
+            Some(patch) => patch.tiles.iter().map(|tile| tile.key).collect(),
+            None => vec![self.key],
         }
     }
 }
@@ -578,10 +601,15 @@ struct Pictures {
     refused: HashSet<OfficePicture>,
     /// Wanted since the last poll.
     wanted: HashSet<OfficePicture>,
-    /// The poll turn: one per poll.
+    /// The poll turn: one per poll that followed a build of the view (a poll with none says nothing about what the window
+    /// wants, so the turn it asked in is still the last: a key's answer is taken in with no frame drawn before it).
     turn: u64,
     /// The newest revision an `Edited` reported (0: none yet, a viewer's).
     revision: u64,
+    /// Test: redraw as a key did before fa2-typing (whole tiles, the page held under them with every key), so a
+    /// measurement can set the two side by side in one run.
+    #[cfg(test)]
+    legacy: bool,
 }
 
 /// A key's typing latency being measured: the pictures its edit redrew that the window wants, and when it was typed.
@@ -596,6 +624,11 @@ struct Measure {
 
 /// Stats are asked once typing pauses this long.
 const STATS_PAUSE: Duration = Duration::from_millis(300);
+
+/// How long the editor's answer to a key is kept from the window while the pictures it redrew are on their way: the
+/// window then draws the caret and the new pixels in one frame, instead of the caret in one and the pixels in the next
+/// (each frame waits for the display, and the window's thread with it). A frame's time: 16 ms.
+pub(crate) const HOLD_FOR_PIXELS: Duration = Duration::from_millis(16);
 
 /// The page held under the tiles is drawn at this zoom (the lowest scale a tile scene has): 100 %.
 const BACKDROP_ZOOM_PCT: u16 = 100;
@@ -630,6 +663,19 @@ struct Stale {
 }
 
 impl Pictures {
+    /// Test: redraw as before fa2-typing ([`Pictures::legacy`]); never outside the tests.
+    fn legacy(&self) -> bool {
+        #[cfg(test)]
+        return self.legacy;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Whether an edit leaves `key` to the pause in typing (the page held under the tiles) instead of asking it at once.
+    fn defers(&self, key: &OfficePicture) -> bool {
+        !self.legacy() && is_backdrop(key)
+    }
+
     /// Drop every held picture (and the refusals) `gone` names. An ask on its way is not touched: an edit sent after
     /// the ask cancelled it already (`OfficeView::sent`), so what comes back was drawn after the last edit sent.
     fn drop_where(&mut self, gone: impl Fn(&OfficePicture) -> bool) {
@@ -650,6 +696,8 @@ impl Pictures {
         patch_of: impl Fn(&OfficePicture) -> Option<Rect>,
     ) -> Stale {
         let turn = self.turn;
+        let legacy = self.legacy();
+        let deferred = |key: &OfficePicture| !legacy && is_backdrop(key);
         let mut stale = Stale::default();
         for (key, held) in self.held.iter_mut() {
             if !hit(key) {
@@ -657,10 +705,10 @@ impl Pictures {
             }
             let clean = !held.stale;
             held.stale = true;
-            if is_backdrop(key) || held.sought.saturating_add(1) < turn {
+            if deferred(key) || held.sought.saturating_add(1) < turn {
                 continue;
             }
-            match patch_of(key).filter(|_| clean && held.copy.is_some()) {
+            match patch_of(key).filter(|_| !legacy && clean && held.copy.is_some()) {
                 Some(rows) => stale.patches.push((*key, rows)),
                 None => {
                     stale.waiting.insert(*key);
@@ -669,20 +717,24 @@ impl Pictures {
         }
         self.refused.retain(|key| !hit(key));
         for out in self.out.values_mut() {
-            if is_backdrop(&out.key) && hit(&out.key) {
+            if deferred(&out.key) && hit(&out.key) {
                 out.stale = true;
             }
         }
+        // An ask for rows ends when the edit hits any of its tiles: they are all asked whole then (what the rows were to
+        // paint over is not the document any more).
         stale.ended = self
             .out
             .iter()
-            .filter(|(_, out)| hit(&out.key) && !is_backdrop(&out.key))
+            .filter(|(_, out)| !deferred(&out.key) && out.keys().iter().any(&hit))
             .map(|(id, _)| *id)
             .collect();
         for id in &stale.ended {
             if let Some(out) = self.out.remove(id) {
-                self.asking.remove(&out.key);
-                stale.waiting.insert(out.key);
+                for key in out.keys() {
+                    self.asking.remove(&key);
+                    stale.waiting.insert(key);
+                }
             }
         }
         stale
@@ -822,8 +874,14 @@ pub(crate) struct OfficeView {
     asked_px: Cell<u64>,
     /// A key's redraw is being asked now ([`OfficeView::count_ask`]).
     counting: Cell<bool>,
+    /// Test: the asks a key's redraw made, and their pixels, since the view opened (the line's are taken at each pause).
+    #[cfg(test)]
+    asked_total: Cell<(u64, u64)>,
     /// When the last key was sent: a stale backdrop waits for typing to pause ([`OfficeView::picture`]).
     last_key: Cell<Option<Instant>>,
+    /// How long an `Edited` is kept from the window while the pictures it redrew come ([`OfficeView::held_for`]); `None`:
+    /// not at all (a view with no window to wake).
+    hold: Cell<Option<Duration>>,
     /// How long after the last key typing counts as paused (a test makes it long, so that a slow machine does not pause
     /// the typing of a test).
     #[cfg(test)]
@@ -954,7 +1012,10 @@ impl OfficeView {
         let host = Box::new(Live::new(OfficeHost::open_edit_scratch(
             helper, kind, bytes, wake, scratch,
         ))) as Box<dyn Host>;
-        OfficeView::editing_on(host, kind)
+        let view = OfficeView::editing_on(host, kind);
+        // The app's editing session has a window to draw the answer to a key once its pixels are in.
+        view.set_hold(Some(HOLD_FOR_PIXELS));
+        view
     }
 
     /// Start a new document of `kind` from `template`. Returns at once.
@@ -968,7 +1029,9 @@ impl OfficeView {
         let host = Box::new(Live::new(OfficeHost::new_doc_scratch(
             helper, kind, template, wake, scratch,
         ))) as Box<dyn Host>;
-        OfficeView::editing_on(host, kind)
+        let view = OfficeView::editing_on(host, kind);
+        view.set_hold(Some(HOLD_FOR_PIXELS));
+        view
     }
 
     /// An editing view over `host` (the app's through [`OfficeView::open_edit`]; the tests' fake).
@@ -1020,7 +1083,10 @@ impl OfficeView {
             asked_n: Cell::new(0),
             asked_px: Cell::new(0),
             counting: Cell::new(false),
+            #[cfg(test)]
+            asked_total: Cell::new((0, 0)),
             last_key: Cell::new(None),
+            hold: Cell::new(None),
             #[cfg(test)]
             pause: Cell::new(STATS_PAUSE),
             open_times: if host_live { OpenTimes::take() } else { None },
@@ -1065,6 +1131,20 @@ impl OfficeView {
     /// The window's wake for this session: rung when typing pauses and the words are due.
     pub(crate) fn set_wake(&mut self, wake: Wake) {
         self.wake = Some(wake);
+    }
+
+    /// Keep the editor's answers from the window, for at most `hold`, while the pictures a key redrew come (the window asks
+    /// [`OfficeView::held_for`] when to look again). The app's editing session sets it ([`HOLD_FOR_PIXELS`]).
+    pub(crate) fn set_hold(&self, hold: Option<Duration>) {
+        self.hold.set(hold);
+    }
+
+    /// How much longer the editor's answers are kept from the window: while a key's pictures are on their way and the
+    /// oldest such key is younger than the hold. The window is woken then (`next_check`), so no answer waits longer.
+    pub(crate) fn held_for(&self) -> Option<Duration> {
+        let hold = self.hold.get()?;
+        let oldest = self.measures.iter().map(|measure| measure.start).min()?;
+        hold.checked_sub(oldest.elapsed()).filter(|left| !left.is_zero())
     }
 
     /// Queue an answer for the editor (the source's restore).
@@ -1121,9 +1201,15 @@ impl OfficeView {
         self.pump_edit();
         self.stats_if_due();
         self.end_turn();
+        let held = self.held_for().is_some();
         let model = self.model.get_mut();
         if let Some(closing) = model.closing.take() {
             return Some(closing);
+        }
+        if held {
+            // The answer to a key waits for its pixels: nothing is drawn yet, and what is to be drawn is kept for then.
+            model.dirty |= redraw;
+            return None;
         }
         (std::mem::take(&mut model.dirty) || redraw).then(|| model.body.clone())
     }
@@ -1145,7 +1231,7 @@ impl OfficeView {
         // The page held under the tiles, stale, while keys are being typed: it stays up, and is asked again when typing
         // pauses ([`OfficeView::refresh_backdrops`]), not for every key.
         if let Some((pixels, _)) = &kept
-            && is_backdrop(&which)
+            && pictures.defers(&which)
             && self.typing()
         {
             return Some(pixels.clone());
@@ -1245,6 +1331,11 @@ impl OfficeView {
         if self.counting.get() {
             self.asked_n.set(self.asked_n.get().saturating_add(1));
             self.asked_px.set(self.asked_px.get().saturating_add(px));
+            #[cfg(test)]
+            self.asked_total.set({
+                let (n, total) = self.asked_total.get();
+                (n + 1, total + px)
+            });
         }
     }
 
@@ -1416,6 +1507,12 @@ impl OfficeView {
         self.pause.set(pause);
     }
 
+    /// Test: redraw as a key did before fa2-typing, or as it does now ([`Pictures::legacy`]).
+    #[cfg(test)]
+    pub(crate) fn set_legacy_redraw(&mut self, on: bool) {
+        self.pictures.get_mut().legacy = on;
+    }
+
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
         self.send(|host| host.hit(page, x_pt, y_pt, mode)).is_some()
     }
@@ -1493,9 +1590,12 @@ impl OfficeView {
         }
     }
 
-    /// The editor's next answer, if any arrived.
+    /// The editor's next answer, if any arrived (and none is being kept for the pixels of its key: [`OfficeView::held_for`]).
     pub(crate) fn next_answer(&mut self) -> Option<EditAnswer> {
         self.pump_edit();
+        if self.held_for().is_some() {
+            return None;
+        }
         self.edit_out.pop_front()
     }
 
@@ -1711,16 +1811,11 @@ impl OfficeView {
         // A key waits only for pictures that are on their way: one the host will not draw never lands.
         self.counting.set(true);
         let mut waiting = stale.waiting;
-        // A tile that was as the document showed it is redrawn by the rows the key changed, not whole: a few rows of
-        // pixels instead of a tile of them. One that cannot be (the host refuses the rows) is asked whole below.
-        let mut patched = Vec::new();
-        for (key, rows) in stale.patches {
-            if self.ask_patch(key, rows) {
-                patched.push(key);
-            } else {
-                waiting.insert(key);
-            }
-        }
+        // Tiles that were as the document showed them are redrawn by the rows the key changed, not whole: one request
+        // for the rows across all of them (a request costs the helper and this process more than the pixels of a few
+        // rows do). Tiles the host will not take the rows for are asked whole below.
+        let (patched, refused) = self.ask_patches(stale.patches);
+        waiting.extend(refused);
         let mut unasked = Vec::new();
         for key in &waiting {
             let pictures = self.pictures.get_mut();
@@ -1775,35 +1870,71 @@ impl OfficeView {
         }
     }
 
-    /// Ask the helper for `rows` (`(x, y, w, h)` in the tile's own pixels) of the held tile `key`, to be painted over
-    /// the copy of it this view keeps. `false`: not asked (the host would not take it); the caller asks the tile whole.
-    fn ask_patch(&mut self, key: OfficePicture, rows: Rect) -> bool {
-        let OfficePicture::Tile {
-            page,
-            zoom_pct,
-            dpi,
-            col,
-            row,
-        } = key
-        else {
+    /// Ask the helper for the rows `patches` name (`(x, y, w, h)` in the tile's own pixels) of the held tiles they are
+    /// for, to be painted over the copies this view keeps: one request for each page at each scale, for all the tiles of
+    /// it. Returns the tiles whose rows are on their way, and those the host would not take the rows of (asked whole by
+    /// the caller).
+    fn ask_patches(&mut self, patches: Vec<(OfficePicture, Rect)>) -> (Vec<OfficePicture>, Vec<OfficePicture>) {
+        let mut groups: Vec<((u32, u16, u16), Vec<(OfficePicture, Rect)>)> = Vec::new();
+        for (key, rows) in patches {
+            let OfficePicture::Tile {
+                page, zoom_pct, dpi, ..
+            } = key
+            else {
+                continue;
+            };
+            match groups.iter_mut().find(|(group, _)| *group == (page, zoom_pct, dpi)) {
+                Some((_, members)) => members.push((key, rows)),
+                None => groups.push(((page, zoom_pct, dpi), vec![(key, rows)])),
+            }
+        }
+        let (mut patched, mut refused) = (Vec::new(), Vec::new());
+        for ((page, zoom_pct, dpi), members) in groups {
+            let keys: Vec<OfficePicture> = members.iter().map(|(key, _)| *key).collect();
+            if self.ask_patch_group(page, scale_of(zoom_pct, dpi), members) {
+                patched.extend(keys);
+            } else {
+                refused.extend(keys);
+            }
+        }
+        (patched, refused)
+    }
+
+    /// One request for the rows of `members` (tiles of page `page` at `scale`, each with its rows in its own pixels): the
+    /// rectangle that holds them all. `false`: not asked.
+    fn ask_patch_group(&mut self, page: u32, scale: f32, members: Vec<(OfficePicture, Rect)>) -> bool {
+        let turn = self.pictures.get_mut().turn;
+        let Some(size) = self.model.get_mut().sizes.get(page as usize).copied() else {
             return false;
         };
-        let scale = scale_of(zoom_pct, dpi);
-        let turn = self.pictures.get_mut().turn;
-        let Some(tile) = self
-            .model
-            .get_mut()
-            .sizes
-            .get(page as usize)
-            .and_then(|size| tile_region(size, scale, col, row))
-        else {
+        let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        let mut tiles = Vec::with_capacity(members.len());
+        for (key, rows) in members {
+            let OfficePicture::Tile { col, row, .. } = key else {
+                return false;
+            };
+            let Some(tile) = tile_region(&size, scale, col, row) else {
+                return false;
+            };
+            let (x, y) = (tile.x + rows.x, tile.y + rows.y);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + rows.w);
+            bottom = bottom.max(y + rows.h);
+            tiles.push(PatchTile {
+                key,
+                at: (tile.x, tile.y),
+                rows,
+            });
+        }
+        let Some(first) = tiles.first().map(|tile| tile.key) else {
             return false;
         };
         let region = Rect {
-            x: tile.x + rows.x,
-            y: tile.y + rows.y,
-            w: rows.w,
-            h: rows.h,
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
         };
         let Some(id) = self
             .host
@@ -1813,12 +1944,14 @@ impl OfficeView {
         else {
             return false;
         };
-        self.count_ask(u64::from(rows.w) * u64::from(rows.h));
-        let mut out = Out::new(key, turn);
-        out.patch = Some(rows);
+        self.count_ask(u64::from(region.w) * u64::from(region.h));
         let pictures = self.pictures.get_mut();
+        for tile in &tiles {
+            pictures.asking.insert(tile.key, id);
+        }
+        let mut out = Out::new(first, turn);
+        out.patch = Some(Patch { region, tiles });
         pictures.out.insert(id, out);
-        pictures.asking.insert(key, id);
         true
     }
 
@@ -2214,11 +2347,14 @@ impl OfficeView {
             wipe_rgba(rgba);
             return false;
         };
-        pictures.asking.remove(&out.key);
+        let keys = out.keys();
+        for key in &keys {
+            pictures.asking.remove(key);
+        }
         let bytes = u64::from(w) * u64::from(h) * 4;
-        if let Some(rows) = out.patch {
-            // Rows of a tile held: painted over its copy. Whatever does not fit leaves the tile stale (asked whole later).
-            self.paint_rows(out.key, rows, (w, h), rgba);
+        if let Some(patch) = out.patch {
+            // Rows of tiles held: painted over their copies. Whatever does not fit leaves a tile stale (asked whole later).
+            self.paint_patch(patch, (w, h), rgba);
         } else {
             if w == 0 || h == 0 || rgba.len() as u64 != bytes {
                 wipe_rgba(rgba);
@@ -2245,7 +2381,9 @@ impl OfficeView {
                 },
             );
         }
-        self.drawn(out.key);
+        for key in keys {
+            self.drawn(key);
+        }
         if let Some(times) = self.open_times.take() {
             times.finish();
         }
@@ -2266,26 +2404,45 @@ impl OfficeView {
         true
     }
 
-    /// The rows `rows` of the held tile `key` came (`got`: their size): painted over the copy the view keeps, and the
-    /// tile's pixels set again from it. A tile that is gone, or has no copy, or rows that do not fit it, are dropped:
-    /// the tile stays stale and the window asks it whole at its next build.
-    fn paint_rows(&mut self, key: OfficePicture, rows: Rect, got: (u32, u32), rgba: Vec<u8>) {
+    /// The rows `patch` asked came (`got`: the size of the answer): painted over the copy each of its tiles keeps, and the
+    /// tile's pixels set again from it. A tile that is gone, or has no copy, or rows that do not fit it or the answer, are
+    /// left as they are: the tile stays stale and the window asks it whole at its next build.
+    fn paint_patch(&mut self, patch: Patch, got: (u32, u32), rgba: Vec<u8>) {
         let pictures = self.pictures.get_mut();
         #[cfg(test)]
         let revision = pictures.revision;
-        let _painted = pictures.held.get_mut(&key).and_then(|held| {
+        let Patch { region, tiles } = patch;
+        let sound = got == (region.w, region.h)
+            && got.0 > 0
+            && got.1 > 0
+            && rgba.len() as u64 == u64::from(got.0) * u64::from(got.1) * 4;
+        for tile in tiles.iter().filter(|_| sound) {
+            let Some(held) = pictures.held.get_mut(&tile.key) else {
+                continue;
+            };
             let (tile_w, tile_h) = held.size;
-            let fits = got == (rows.w, rows.h)
-                && rows.w > 0
+            let rows = tile.rows;
+            // Where the tile's rows are in the answer.
+            let place = (tile.at.0 + rows.x)
+                .checked_sub(region.x)
+                .zip((tile.at.1 + rows.y).checked_sub(region.y));
+            let Some((from_x, from_y)) = place else {
+                continue;
+            };
+            let fits = rows.w > 0
                 && rows.h > 0
-                && rgba.len() as u64 == u64::from(rows.w) * u64::from(rows.h) * 4
-                && rows.x.checked_add(rows.w)? <= tile_w
-                && rows.y.checked_add(rows.h)? <= tile_h;
-            let copy = held.copy.as_mut().filter(|_| fits)?;
+                && rows.x.saturating_add(rows.w) <= tile_w
+                && rows.y.saturating_add(rows.h) <= tile_h
+                && from_x.saturating_add(rows.w) <= region.w
+                && from_y.saturating_add(rows.h) <= region.h;
+            let Some(copy) = held.copy.as_mut().filter(|_| fits) else {
+                continue;
+            };
             let row_bytes = rows.w as usize * 4;
             for line in 0..rows.h as usize {
                 let to = ((rows.y as usize + line) * tile_w as usize + rows.x as usize) * 4;
-                copy[to..to + row_bytes].copy_from_slice(&rgba[line * row_bytes..(line + 1) * row_bytes]);
+                let at = ((from_y as usize + line) * region.w as usize + from_x as usize) * 4;
+                copy[to..to + row_bytes].copy_from_slice(&rgba[at..at + row_bytes]);
             }
             held.pixels.set(tile_w, tile_h, copy.to_vec());
             held.stale = false;
@@ -2293,8 +2450,7 @@ impl OfficeView {
             {
                 held.revision = revision;
             }
-            Some(())
-        });
+        }
         wipe_rgba(rgba);
     }
 
@@ -2356,7 +2512,7 @@ impl OfficeView {
         let built = !wanted.is_empty();
         let mut gone = Vec::new();
         for (id, ask) in out.iter_mut() {
-            if wanted.contains(&ask.key) {
+            if ask.keys().iter().any(|key| wanted.contains(key)) {
                 ask.misses = 0;
             } else if built {
                 ask.misses = ask.misses.saturating_add(1);
@@ -2368,15 +2524,17 @@ impl OfficeView {
         let mut cancelled = Vec::new();
         for id in gone {
             if let Some(ask) = out.remove(&id) {
-                asking.remove(&ask.key);
-                cancelled.push(ask.key);
+                for key in ask.keys() {
+                    asking.remove(&key);
+                    cancelled.push(key);
+                }
             }
             if let Some(host) = self.host.get_mut() {
                 host.cancel(id);
             }
         }
         wanted.clear();
-        pictures.turn += 1;
+        pictures.turn += u64::from(built);
         // A picture nobody wants any more is never drawn: no key waits for it.
         for key in cancelled {
             self.drawn(key);

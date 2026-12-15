@@ -464,6 +464,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             .flatten()
     }
 
+    /// How much longer the open editor's answers are kept from the window for the pixels of a key
+    /// ([`OfficeView::held_for`]): the window is woken then, so no answer waits longer than the hold.
+    pub(in crate::engine_host::viewer) fn office_hold_left(&self) -> Option<std::time::Duration> {
+        self.office
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.view.as_ref())
+            .and_then(OfficeView::held_for)
+    }
+
     /// As [`Self::office_view`], to change it.
     pub(super) fn office_view_mut(&mut self, file_id: &str) -> Option<&mut OfficeView> {
         let current = self.engine.has_session()

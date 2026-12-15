@@ -219,8 +219,9 @@ fn fifty_keys_redraw_only_the_dirty_rows_of_the_tiles_and_never_blank_the_page()
     assert_eq!(build(&view), 21);
 
     // The strip's tiles: columns 0 and 1 of row 0 (x 20..270 pt is 53..720 px at scale 2.667; y 20..38 pt is 53..101 px).
-    // What is asked of them is the strip and 6 pt round it, 37..118 down: 81 rows, not the 512 of a tile.
-    let tile_0 = tile(0, 0);
+    // What is asked of them is the strip and 6 pt round it (x 37..736, y 37..118 down: 81 rows, not the 512 of a tile),
+    // in one request for both.
+    let (tile_0, tile_1) = (tile(0, 0), tile(1, 0));
 
     // The words the opening asked for are not the typing's.
     let opened = helper.log().stats;
@@ -236,22 +237,15 @@ fn fifty_keys_redraw_only_the_dirty_rows_of_the_tiles_and_never_blank_the_page()
         // The window builds again: no tile, and not the page, goes blank between the edit and its new pixels.
         assert_eq!(build(&view), 21, "key {key}: the page stays on screen");
         assert_eq!(view.is_stale(tile_0), Some(true), "the rows are on their way");
+        assert_eq!(view.is_stale(tile_1), Some(true), "the rows are on their way");
         let log = helper.log();
         let new = &log.asked[before..];
-        assert_eq!(new.len(), 2, "key {key}: the rows of two dirty tiles, nothing else");
-        let mut columns: Vec<u32> = new
-            .iter()
-            .map(|(_, _, region)| {
-                let region = region.expect("a key asks for rows, never for a page");
-                assert!(
-                    region.y == 37 && region.h == 81 && region.w <= 512,
-                    "key {key}: rows of the strip only, not a tile or a page: {region:?}"
-                );
-                region.x / 512
-            })
-            .collect();
-        columns.sort_unstable();
-        assert_eq!(columns, vec![0, 1], "a tile outside the strip was asked");
+        assert_eq!(new.len(), 1, "key {key}: one request, for the rows across two tiles");
+        let region = new[0].2.expect("a key asks for rows, never for a page");
+        assert!(
+            region.x == 37 && region.y == 37 && region.h == 81 && region.w > 600 && region.w < 720,
+            "key {key}: the rows of the strip only, across the two tiles, not a tile or a page: {region:?}"
+        );
         drop(log);
         helper.log().fill = key as u8;
         answer_from(&helper, &mut view, before);
@@ -261,17 +255,25 @@ fn fifty_keys_redraw_only_the_dirty_rows_of_the_tiles_and_never_blank_the_page()
             Some(false),
             "the rows landed: the tile is the document again"
         );
+        assert_eq!(view.is_stale(tile_1), Some(false));
         assert_eq!(
             helper.log().asked.len(),
-            before + 2,
-            "an answered tile is not asked again"
+            before + 1,
+            "an answered request is not asked again"
         );
-        // The copy of the tile has the new rows and the old pixels everywhere else.
+        // The copies of the tiles have the new rows and the old pixels everywhere else.
         let copy = view.held_copy(tile_0).expect("a tile of an editor keeps its pixels");
         assert_eq!(at(&copy, 100, 60), key as u8, "key {key}: the rows are the key's");
         assert_eq!(at(&copy, 100, 36), 0, "the row above the rows is as it was");
         assert_eq!(at(&copy, 100, 118), 0, "the row under the rows is as it was");
         assert_eq!(at(&copy, 20, 60), 0, "the columns left of the strip are as they were");
+        let copy = view.held_copy(tile_1).expect("a copy");
+        assert_eq!(
+            at(&copy, 100, 60),
+            key as u8,
+            "the second tile is painted from the same answer"
+        );
+        assert_eq!(at(&copy, 300, 60), 0, "right of the strip (x 736) it is as it was");
     }
     assert_eq!(view.samples.len(), 50, "one key-to-pixels time per key");
     assert_eq!(helper.log().stats, opened, "no stats per key");
@@ -350,7 +352,7 @@ fn a_key_over_a_tile_with_rows_on_their_way_asks_the_tile_whole() {
     view.poll();
     build(&view);
     let first: Vec<Ask> = helper.log().asked[21..].to_vec();
-    assert_eq!(first.len(), 2);
+    assert_eq!(first.len(), 1);
     assert!(
         first.iter().all(|(_, _, region)| region.is_some_and(|r| r.h == 81)),
         "rows, not tiles: {first:?}"
@@ -363,7 +365,7 @@ fn a_key_over_a_tile_with_rows_on_their_way_asks_the_tile_whole() {
         .push(HostEdit::Edited(Box::new(edited(2, strip()))));
     view.poll();
     let log = helper.log();
-    let second = &log.asked[23..];
+    let second = &log.asked[22..];
     assert_eq!(second.len(), 2, "the two tiles again");
     assert!(
         second
@@ -379,7 +381,7 @@ fn a_key_over_a_tile_with_rows_on_their_way_asks_the_tile_whole() {
     assert_eq!(view.is_stale(tile_0), Some(true));
     helper.log().fill = 9;
     // The two whole tiles come (the rows that ended are not answered: nobody waits for them).
-    answer_from(&helper, &mut view, 23);
+    answer_from(&helper, &mut view, 22);
     assert_eq!(view.is_stale(tile_0), Some(false));
     let copy = view.held_copy(tile_0).expect("a copy");
     assert_eq!(
@@ -415,12 +417,12 @@ fn a_tall_strip_asks_the_tile_whole() {
     );
 }
 
-/// Rows that do not fit the tile they were asked for leave it stale, and the window asks it whole.
+/// Rows that do not come as asked leave the tiles stale, and the window asks them whole.
 #[test]
-fn rows_that_do_not_fit_leave_the_tile_stale_and_it_is_asked_whole() {
+fn rows_that_do_not_come_as_asked_leave_the_tiles_stale_and_they_are_asked_whole() {
     let (helper, mut view) = open();
     settled(&helper, &mut view);
-    let tile_0 = tile(0, 0);
+    let (tile_0, tile_1) = (tile(0, 0), tile(1, 0));
     assert!(view.edit(EditOp::InsertText("x".into())));
     helper
         .log()
@@ -428,10 +430,7 @@ fn rows_that_do_not_fit_leave_the_tile_stale_and_it_is_asked_whole() {
         .push(HostEdit::Edited(Box::new(edited(1, strip()))));
     view.poll();
     build(&view);
-    let (id, _, region) = *helper.log().asked[21..]
-        .iter()
-        .find(|(_, _, region)| region.is_some_and(|r| r.x < 512))
-        .expect("the rows of the first column");
+    let (id, _, region) = helper.log().asked[21];
     // The helper answers with the wrong size.
     let region = region.expect("rows");
     helper.deliver(
@@ -448,21 +447,21 @@ fn rows_that_do_not_fit_leave_the_tile_stale_and_it_is_asked_whole() {
         Some(true),
         "nothing was painted: the tile is still stale"
     );
-    // The next build asks it whole, not by rows.
+    assert_eq!(view.is_stale(tile_1), Some(true));
+    // The next build asks them whole, not by rows.
     let before = helper.log().asked.len();
     build(&view);
     let log = helper.log();
-    assert!(log.asked.len() > before, "the stale tile is asked again");
-    assert!(
+    let whole = |col: u32| {
         log.asked[before..]
             .iter()
-            .any(|(_, _, region)| region.is_some_and(|r| r.x == 0 && r.y == 0 && r.w == 512 && r.h == 512)),
-        "whole"
-    );
+            .any(|(_, _, region)| region.is_some_and(|r| r.x == col * 512 && r.y == 0 && r.w == 512 && r.h == 512))
+    };
+    assert!(whole(0) && whole(1), "both tiles, whole: {:?}", &log.asked[before..]);
 }
 
 /// A rect on a tile's edge, within the margin of the next: that tile is redrawn too (the ink of a glyph reaches past
-/// the line's box).
+/// the line's box), by the same request.
 #[test]
 fn a_dirty_strip_within_the_margin_of_the_next_tile_redraws_it_too() {
     let (helper, mut view) = open();
@@ -480,12 +479,24 @@ fn a_dirty_strip_within_the_margin_of_the_next_tile_redraws_it_too() {
     assert!(view.edit(EditOp::InsertText("x".into())));
     helper.log().answers.push(HostEdit::Edited(Box::new(edited(1, edge))));
     view.poll();
-    let log = helper.log();
-    let rows: Vec<u32> = log.asked[21..]
-        .iter()
-        .map(|(_, _, region)| region.expect("rows").y / 512)
-        .collect();
-    assert!(rows.contains(&0) && rows.contains(&1), "tile rows 0 and 1: {rows:?}");
+    let asked: Vec<Ask> = helper.log().asked[21..].to_vec();
+    assert_eq!(asked.len(), 1, "one request for the two tiles: {asked:?}");
+    let region = asked[0].2.expect("rows");
+    assert!(
+        region.y < 512 && region.y + region.h > 512,
+        "the rows cross the edge of tile row 0: {region:?}"
+    );
+    build(&view);
+    helper.log().fill = 5;
+    answer_from(&helper, &mut view, 21);
+    // The same answer painted rows of the tile above the edge and rows of the tile below it.
+    assert_eq!(at(&view.held_copy(tile(0, 0)).expect("a copy"), 100, 500), 5);
+    assert_eq!(at(&view.held_copy(tile(0, 1)).expect("a copy"), 100, 5), 5);
+    assert_eq!(
+        at(&view.held_copy(tile(0, 1)).expect("a copy"), 100, 30),
+        0,
+        "below the rows it is as it was"
+    );
 }
 
 /// A page held under the tiles whose ask was still on its way when a key was typed lands stale: it is asked again
@@ -767,6 +778,49 @@ impl Window {
     }
 }
 
+/// The key of the test, step by step: the key pressed (and the frame it asks for), the editor's answer to it, the
+/// pictures that come.
+impl Window {
+    /// A key typed: whether the frame it asked for drew anything.
+    fn press(&mut self) -> bool {
+        self.revision += 1;
+        self.helper.log().fill = self.revision as u8;
+        self.rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        });
+        self.rt.frame(0.016)
+    }
+
+    /// The editor answers the key (the strip's rows redrawn): whether the frame that takes it in drew anything.
+    fn answered(&mut self, dirty: Dirty) -> bool {
+        self.helper
+            .log()
+            .answers
+            .push(HostEdit::Edited(Box::new(edited(self.revision, dirty))));
+        self.rt.frame(0.016)
+    }
+
+    /// The pictures asked since `from`, delivered: whether the frame that takes the last in drew anything.
+    fn delivered(&mut self, from: usize) -> bool {
+        let asked: Vec<Ask> = self.helper.log().asked[from..].to_vec();
+        self.answered = self.answered.max(from + asked.len());
+        let mut drew = false;
+        for (id, _, region) in asked {
+            self.helper.deliver(id, region);
+            drew = self.rt.frame(0.016);
+        }
+        drew
+    }
+
+    /// The revision of the editor's last answer the window took in.
+    fn shown_revision(&mut self) -> u64 {
+        viewers::ui(&mut self.rt.state)
+            .and_then(|ui| ui.office.edit.as_ref())
+            .map_or(0, |edit| edit.revision)
+    }
+}
+
 /// The pixels an ask is for: its region, or the whole page at 100 % on this screen.
 fn pixels_of(ask: &Ask) -> u64 {
     match ask.2 {
@@ -794,6 +848,7 @@ fn a_typed_key_asks_for_the_rows_it_changed_and_never_a_page() {
             asked.iter().all(|(_, _, region)| region.is_some()),
             "key {key} asked for a whole page: {asked:?}"
         );
+        assert!(asked.len() <= 2, "key {key} made {} requests: {asked:?}", asked.len());
         let pixels: u64 = asked.iter().map(pixels_of).sum();
         assert!(
             pixels <= KEY_BUDGET_PX,
@@ -823,4 +878,313 @@ fn the_page_held_under_the_tiles_is_redrawn_once_when_typing_pauses() {
     window.rt.frame(0.016);
     assert_eq!(window.whole_pages_since(from), 1, "and not again");
     let _ = &window.view;
+}
+
+/// A key that only goes to the editor changes nothing the window shows: no frame is committed for it, so none is waited
+/// for (on the display) when its answer comes.
+#[test]
+fn a_key_that_only_goes_to_the_editor_commits_no_frame() {
+    let mut window = window();
+    window.answer_all();
+    window.rt.frame(0.016);
+    let before = window.rt.stats.commits;
+    window.press();
+    assert_eq!(window.rt.stats.commits, before, "the key committed a frame");
+}
+
+/// The editor's answer to a key is kept from the window while the pictures it redrew are on their way, and drawn with
+/// them: the caret and the new pixels come in one frame, and no frame is drawn between the key and its pixels.
+#[test]
+fn the_answer_to_a_key_is_drawn_with_its_pixels_in_one_frame() {
+    let mut window = window();
+    window.view.borrow().set_hold(Some(Duration::from_secs(30)));
+    window.answer_all();
+    window.rt.frame(0.016);
+    let before = window.shown_revision();
+    let commits = window.rt.stats.commits;
+    assert!(!window.press());
+    let from = window.helper.log().asked.len();
+    assert!(!window.answered(strip()), "the answer was drawn before its pixels");
+    assert_eq!(
+        window.shown_revision(),
+        before,
+        "the window has not taken the answer in yet"
+    );
+    assert!(window.view.borrow().held_for().is_some(), "the answer is being kept");
+    assert!(window.helper.log().asked.len() > from, "the pixels were asked at once");
+    assert!(window.delivered(from), "the pixels' frame drew");
+    assert_eq!(window.shown_revision(), window.revision, "the answer came with them");
+    assert!(window.view.borrow().held_for().is_none());
+    // From the key to its pixels, one frame was committed (before: the key's, the answer's, and then the pixels').
+    assert_eq!(
+        window.rt.stats.commits - commits,
+        1,
+        "frames committed from the key to its pixels"
+    );
+}
+
+/// The pixels may never come: the answer is kept for the hold and no longer, and the window is told when (the source's
+/// `next_check` says how long is left).
+#[test]
+fn the_answer_to_a_key_waits_for_its_pixels_for_the_hold_and_no_longer() {
+    let mut window = window();
+    window.view.borrow().set_hold(Some(Duration::from_millis(60)));
+    window.answer_all();
+    window.rt.frame(0.016);
+    let before = window.shown_revision();
+    window.press();
+    assert!(!window.answered(strip()));
+    let left = window.view.borrow().held_for().expect("kept");
+    assert!(left <= Duration::from_millis(60), "{left:?}");
+    assert_eq!(window.shown_revision(), before);
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(window.view.borrow().held_for().is_none(), "the hold ran out");
+    assert!(
+        window.rt.frame(0.016),
+        "the answer is drawn with the pixels that were not drawn yet"
+    );
+    assert_eq!(window.shown_revision(), window.revision);
+}
+
+/// An answer that redraws nothing (a caret that moved on its line, a selection) is not kept: its pixels are not coming.
+#[test]
+fn an_answer_that_redraws_nothing_is_not_kept() {
+    let mut window = window();
+    window.view.borrow().set_hold(Some(Duration::from_secs(30)));
+    window.answer_all();
+    window.rt.frame(0.016);
+    window.press();
+    assert!(window.answered(Dirty::Rects(Vec::new())), "drawn in its own frame");
+    assert_eq!(window.shown_revision(), window.revision);
+    assert!(window.view.borrow().held_for().is_none());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Where a key's time goes, measured: the view over the real helper (fa2-typing)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What one typing session through the real helper came to.
+#[cfg(target_os = "macos")]
+struct Session {
+    /// Each key's key-to-pixels time, in ms.
+    times: Vec<u64>,
+    /// The pictures the keys asked of the helper, and their pixels.
+    asks: u64,
+    px: u64,
+    /// The CPU time of the keys (ms): this process (the view, the host's threads), and the helper's.
+    app_cpu: f64,
+    helper_cpu: f64,
+}
+
+/// This process's CPU time (user and system), in ms.
+#[cfg(target_os = "macos")]
+fn own_cpu_ms() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `usage` is a writable `rusage`; `RUSAGE_SELF` takes no other argument.
+    let read = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(read, 0, "getrusage");
+    // SAFETY: filled by the call above.
+    let usage = unsafe { usage.assume_init() };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    ms(usage.ru_utime) + ms(usage.ru_stime)
+}
+
+/// The CPU time of this process's child `helper` (ms), from `ps` (10 ms steps).
+#[cfg(target_os = "macos")]
+fn child_cpu_ms(name: &str) -> f64 {
+    let me = std::process::id().to_string();
+    let listed = std::process::Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid=,cputime=,command="])
+        .output()
+        .expect("ps");
+    let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (_pid, ppid, cpu) = (words.next()?, words.next()?, words.next()?);
+            let command: Vec<&str> = words.collect();
+            (ppid == me && command.iter().any(|word| word.ends_with(name))).then(|| {
+                // [[dd-]hh:]mm:ss.cc
+                let clock = cpu.rsplit('-').next().unwrap_or(cpu);
+                clock
+                    .split(':')
+                    .fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or(0.0))
+                    * 1000.0
+            })
+        })
+        .sum()
+}
+
+/// One typing session through the real helper: `keys` keys typed 35 ms apart at the end of the text of a page drawn in
+/// tiles at DPI 192, the view polled and asked what the window asks as the window's loop does (no frame is drawn).
+/// `legacy`: the redraw of before fa2-typing (whole tiles, and the page held under them, with every key).
+#[cfg(target_os = "macos")]
+fn real_session(helper: &std::path::Path, bytes: &[u8], legacy: bool, keys: usize) -> Session {
+    use crate::frames::viewers::source::Body;
+    let mut view = OfficeView::open_edit(
+        helper,
+        EditKind::Docx,
+        Zeroizing::new(bytes.to_vec()),
+        Arc::new(|| {}),
+        None,
+    );
+    view.set_pause(Duration::from_secs(3600));
+    view.set_legacy_redraw(legacy);
+    let began = std::time::Instant::now();
+    loop {
+        if matches!(view.poll(), Some(Body::Doc(_))) {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the helper did not open the document"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // What the window holds of the page when typing starts: its 20 tiles and the page under them.
+    let began = std::time::Instant::now();
+    while view.held_pictures().0 < 21 {
+        view.poll();
+        build(&view);
+        assert!(began.elapsed() < Duration::from_secs(60), "the page did not come");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The caret at the end of the text: what is typed there changes the last line, as at the end of a line.
+    assert!(view.edit(EditOp::Move {
+        to: beebeeb_office_protocol::office::Motion::DocEnd,
+        extend: false
+    }));
+    let settle = std::time::Instant::now();
+    while settle.elapsed() < Duration::from_millis(300) {
+        view.poll();
+        build(&view);
+        while view.next_answer().is_some() {}
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let skip = view.samples.len();
+    let (app0, helper0) = (own_cpu_ms(), child_cpu_ms(crate::engine_host::office_host::HELPER_EXE));
+    let asked0 = view.asked_total.get();
+    let letters = b"abcdefghijklmnopqrstuvwxyz";
+    for key in 0..keys {
+        let (sent, done) = (std::time::Instant::now(), view.samples.len());
+        assert!(
+            view.edit(EditOp::InsertText((letters[key % 26] as char).to_string())),
+            "a key is taken"
+        );
+        while view.samples.len() == done && sent.elapsed() < Duration::from_secs(3) {
+            view.poll();
+            build(&view);
+            while view.next_answer().is_some() {}
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // The next key, 35 ms after this one (the lane's driver), the window going on meanwhile.
+        while sent.elapsed() < Duration::from_millis(35) {
+            view.poll();
+            build(&view);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let (app1, helper1) = (own_cpu_ms(), child_cpu_ms(crate::engine_host::office_host::HELPER_EXE));
+    let asked1 = view.asked_total.get();
+    let times = view.samples[skip..].to_vec();
+    view.close(CloseWhy::Closed);
+    Session {
+        times,
+        asks: asked1.0 - asked0.0,
+        px: asked1.1 - asked0.1,
+        app_cpu: app1 - app0,
+        helper_cpu: helper1 - helper0,
+    }
+}
+
+/// The same typing, before and after, alternately, through the real helper: `BB_OFFICE_HELPER` names the helper (the
+/// release build of `native/beebeeb-office-render`). Run niced and alone, and read with the host's load:
+/// `BB_OFFICE_HELPER=... cargo test typing_through_the_real_helper -- --ignored --nocapture --test-threads=1`.
+/// Wall times follow the load; the CPU of the keys (this process's and the helper's) and the work they asked for do not.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement, not a check: the real helper (BB_OFFICE_HELPER) on a Retina page"]
+fn typing_through_the_real_helper_before_and_after() {
+    let helper = std::path::PathBuf::from(
+        std::env::var_os("BB_OFFICE_HELPER").expect("BB_OFFICE_HELPER names the real helper (release build)"),
+    );
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../beebeeb-office-render/tests/fixtures");
+    let bytes = std::fs::read(fixtures.join("letter-1.docx")).expect("a fixture of the helper's tests");
+    let keys = 40;
+    let rank = |times: &mut Vec<u64>, per_cent: usize| {
+        times.sort_unstable();
+        times[((times.len() - 1) * per_cent).div_ceil(100)]
+    };
+    for round in 1..=4 {
+        for legacy in [true, false] {
+            let mut run = real_session(&helper, &bytes, legacy, keys);
+            let done = run.times.len().max(1);
+            let (p50, p95) = (rank(&mut run.times, 50), rank(&mut run.times, 95));
+            println!(
+                "typing_real round {round} {}: keys {done}/{keys} wall p50 {p50} ms p95 {p95} ms | per key: asks {:.1}, {} kpx, \
+                 cpu app {:.2} ms + helper {:.2} ms = {:.2} ms",
+                if legacy { "before" } else { "after " },
+                run.asks as f64 / done as f64,
+                run.px / done as u64 / 1000,
+                run.app_cpu / done as f64,
+                run.helper_cpu / done as f64,
+                (run.app_cpu + run.helper_cpu) / done as f64,
+            );
+        }
+    }
+}
+
+/// What one render request costs the helper and this process whatever its size, and what a pixel adds: `BB_OFFICE_HELPER`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement, not a check: the real helper (BB_OFFICE_HELPER)"]
+fn what_a_render_request_costs_through_the_real_helper() {
+    use crate::engine_host::office_host::{Event, OfficeHost, OfficeState};
+    let helper = std::path::PathBuf::from(std::env::var_os("BB_OFFICE_HELPER").expect("BB_OFFICE_HELPER"));
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../beebeeb-office-render/tests/fixtures");
+    let bytes = std::fs::read(fixtures.join("letter-1.docx")).expect("a fixture");
+    let mut host = OfficeHost::open_edit(&helper, EditKind::Docx, Zeroizing::new(bytes), Arc::new(|| {}));
+    let began = std::time::Instant::now();
+    while !matches!(host.state(), OfficeState::Pages { .. }) {
+        host.poll();
+        assert!(began.elapsed() < Duration::from_secs(60), "open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let scale = scale_of(100, DPI);
+    for (w, h) in [(16u32, 16u32), (512, 40), (1632, 80), (512, 512)] {
+        for _ in 0..3 {
+            let n = 150;
+            let (app0, helper0, wall0) = (
+                own_cpu_ms(),
+                child_cpu_ms(crate::engine_host::office_host::HELPER_EXE),
+                std::time::Instant::now(),
+            );
+            for _ in 0..n {
+                let id = host
+                    .request_page(0, scale, Some(Rect { x: 0, y: 100, w, h }))
+                    .expect("asked");
+                let mut got = false;
+                while !got {
+                    for event in host.poll() {
+                        if let Event::Page { id: answered, .. } = event {
+                            got = got || answered == id;
+                        }
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            let (app1, helper1, wall1) = (
+                own_cpu_ms(),
+                child_cpu_ms(crate::engine_host::office_host::HELPER_EXE),
+                wall0.elapsed(),
+            );
+            println!(
+                "request {w}x{h} ({} kpx): wall {:.2} ms, app cpu {:.3} ms, helper cpu {:.3} ms (per request, {n} in a row)",
+                w * h / 1000,
+                wall1.as_secs_f64() * 1000.0 / n as f64,
+                (app1 - app0) / n as f64,
+                (helper1 - helper0) / n as f64,
+            );
+        }
+    }
 }
