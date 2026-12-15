@@ -386,6 +386,34 @@ pub fn pick_files(title: &str, folders: bool) -> Result<Option<Vec<PathBuf>>, St
     })
 }
 
+/// `NSAlertFirstButtonReturn`: the answer of the first button added; the second is one more, and so on.
+const ALERT_FIRST_BUTTON: c_long = 1000;
+
+/// A question the system draws, for where the app's own window may show no dialog (signed out, locked): NSAlert with
+/// `title`, `text` and `buttons` in the order given (the first answers Return, one titled "Cancel" answers Esc).
+/// BLOCKS until answered. `Ok(Some(i))`: button `i` was pressed; `Ok(None)`: it ended with no button of the list.
+pub fn ask(title: &str, text: &str, buttons: &[&str]) -> Result<Option<usize>, String> {
+    let (title, text) = (title.to_string(), text.to_string());
+    let buttons: Vec<String> = buttons.iter().map(|b| b.to_string()).collect();
+    on_main(move || {
+        let fresh = send!(Id; class("NSAlert"), "alloc");
+        let alert = send!(Id; fresh, "init");
+        if alert.is_null() {
+            return Err("the question could not be shown".to_string());
+        }
+        send!((); alert, "setMessageText:", nsstring(&title) => Id);
+        send!((); alert, "setInformativeText:", nsstring(&text) => Id);
+        for button in &buttons {
+            send!(Id; alert, "addButtonWithTitle:", nsstring(button) => Id);
+        }
+        let answer = send!(c_long; alert, "runModal");
+        send!((); alert, "release");
+        Ok(usize::try_from(answer - ALERT_FIRST_BUTTON)
+            .ok()
+            .filter(|index| *index < buttons.len()))
+    })
+}
+
 /// The app chooser: NSOpenPanel on `/Applications`, application bundles only (dm-63, "Open with another app").
 /// BLOCKS until closed. `None`: cancelled.
 #[allow(dead_code)] // no caller yet in every build; kept with its tests

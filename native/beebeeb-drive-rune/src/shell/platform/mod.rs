@@ -224,6 +224,19 @@ pub trait Platform: Send + Sync {
             Err(PlatformError::NotBuilt("the files picker"))
         }
     }
+    /// Asks the person a question the OS draws (a Mac's alert), for where the app's own window may show no dialog
+    /// (signed out, locked): `title`, `text`, and `buttons` in the order given, the first the default. BLOCKS until
+    /// answered: a worker's call, never the window's thread. `Ok(Some(i))`: button `i` was pressed; `Ok(None)`: it
+    /// ended with none of them. Only a Mac has it (the only caller is its menu bar).
+    #[allow(clippy::needless_return)] // the return ends the macOS branch; the other OSes have the tail below
+    fn ask(&self, _title: &str, _text: &str, _buttons: &[&str]) -> Result<Option<usize>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            return macos_panels::ask(_title, _text, _buttons).map_err(PlatformError::Os);
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(PlatformError::NotBuilt("the question"))
+    }
     /// Opens the OS's own file picker for one picture this PC decodes, in `start` (photo previews' "Choose
     /// photo"). BLOCKS: a worker's call. `Ok(None)`: closed without a file. Never logged.
     fn pick_photo(&self, _title: &str, _start: &std::path::Path) -> Result<Option<std::path::PathBuf>, PlatformError> {

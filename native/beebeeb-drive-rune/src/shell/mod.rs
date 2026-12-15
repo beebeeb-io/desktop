@@ -45,6 +45,7 @@ pub mod instance;
 pub mod macos_menu;
 pub mod intents;
 pub(crate) mod files_picker;
+pub(crate) mod support_ask;
 mod settings_open;
 mod settings_open_finder;
 mod settings_open_pages;

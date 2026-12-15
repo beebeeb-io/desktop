@@ -1,6 +1,7 @@
 //! Writing to support with no email app set up (fa2-support, item 14), through the shell: Copy address and Copy message
 //! put their text on the clipboard, Write email opens the draft with the versions in it, and the Help menu's Report a
-//! problem opens the dialog that has both.
+//! problem opens the dialog that has both. With nobody signed in, or locked, the window may show no dialog: the menu
+//! item asks the system's own question, which says the address and copies it (`shell::support_ask`).
 
 use std::sync::Arc;
 
@@ -11,10 +12,13 @@ use crate::engine_host::drive_settings::tools::{Topic, support_message};
 use crate::engine_host::signin::OPENED;
 use crate::frames::settings::{Dialog, go};
 use crate::shell::actions::FixtureEngine;
+use crate::shell::app::GateState;
 use crate::shell::host::{Shell, poll};
 use crate::shell::macos_menu::{Act, run};
+use crate::shell::platform::PlatformError;
 use crate::shell::platform::fake::FakePlatform;
-use crate::shell::{registry, state};
+use crate::shell::tray::TrayInputs;
+use crate::shell::{registry, state, support_ask};
 
 const ENV: Env = Env {
     system_dark: false,
@@ -22,7 +26,11 @@ const ENV: Env = Env {
 };
 
 fn runtime(engine: FixtureEngine) -> Runtime<State> {
-    let state = state::init_with(Shell::fixture_on(Arc::new(engine), Arc::new(FakePlatform::default())));
+    runtime_on(engine, Arc::new(FakePlatform::default()))
+}
+
+fn runtime_on(engine: FixtureEngine, platform: Arc<FakePlatform>) -> Runtime<State> {
+    let state = state::init_with(Shell::fixture_on(Arc::new(engine), platform));
     let mut rt = Runtime::new(state, registry::view, (1280.0, 800.0), ENV);
     rt.poll = Some(poll);
     super::poll_drains_for_this_test();
@@ -123,7 +131,7 @@ fn write_email_in_get_help_opens_the_draft_with_the_versions_in_it() {
 }
 
 #[test]
-fn the_help_menus_report_a_problem_opens_the_dialog_and_with_no_one_signed_in_the_email_app() {
+fn signed_in_the_help_menus_report_a_problem_opens_the_dialog() {
     OPENED.with(|o| o.borrow_mut().clear());
     let mut rt = runtime(FixtureEngine::ready());
     rt.update(|s, tx| run(Act::ReportProblem, s, tx));
@@ -134,15 +142,137 @@ fn the_help_menus_report_a_problem_opens_the_dialog_and_with_no_one_signed_in_th
         "no email app is opened by the menu any more: the dialog does it on its press"
     );
 
+}
+
+/// A platform whose question answers `answer` once.
+fn answering(answer: Result<Option<usize>, PlatformError>) -> Arc<FakePlatform> {
+    let platform = Arc::new(FakePlatform::default());
+    platform.ask_answers.lock().unwrap().push_back(answer);
+    platform
+}
+
+/// The menu item pressed at a gate that is not open, and the frames until the question was answered and taken.
+fn report_a_problem_at(gate: FixtureEngine, platform: &Arc<FakePlatform>) -> Runtime<State> {
     OPENED.with(|o| o.borrow_mut().clear());
-    let mut rt = runtime(FixtureEngine::signed_out());
+    let mut rt = runtime_on(gate, platform.clone());
     rt.update(|s, tx| run(Act::ReportProblem, s, tx));
+    for _ in 0..400 {
+        if !support_ask::is_open() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(0.3);
+    }
+    assert!(!support_ask::is_open(), "the question was answered and taken");
+    rt
+}
+
+const DRAFT: &str = "mailto:support@beebeeb.io?subject=Beebeeb%20problem";
+
+/// Item 14, run 5 of the real-app lane: with nobody signed in the menu item opened the email app and nothing else, so a
+/// Mac with no mail account showed "Add Account" and never the address.
+#[test]
+fn with_no_one_signed_in_report_a_problem_asks_with_the_address_and_copy_address_copies_it() {
+    let platform = answering(Ok(Some(1)));
+    let mut rt = runtime_on(FixtureEngine::signed_out(), platform.clone());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    OPENED.with(|o| o.borrow_mut().clear());
+    rt.update(|s, tx| run(Act::ReportProblem, s, tx));
+    for _ in 0..400 {
+        if !support_ask::is_open() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(0.3);
+    }
+    let asks = platform.asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 1, "one question");
+    let (title, text, buttons) = &asks[0];
+    assert_eq!(title, "Report a problem");
+    assert!(text.contains("support@beebeeb.io"), "the address is said: {text}");
+    assert_eq!(buttons, &["Write email", "Copy address", "Cancel"]);
+    assert_eq!(clipboard_text(&clipboard).as_deref(), Some("support@beebeeb.io"));
+    assert!(
+        opened().is_empty(),
+        "no email app unless the person asks for one: {:?}",
+        opened()
+    );
     assert_eq!(
         rt.state.settings.dialog, None,
         "no settings to show: the dialog is not left waiting"
     );
-    assert_eq!(
-        opened(),
-        vec!["mailto:support@beebeeb.io?subject=Beebeeb%20problem".to_string()]
+}
+
+#[test]
+fn write_email_in_the_question_opens_the_draft_as_the_menu_item_did_before() {
+    let platform = answering(Ok(Some(0)));
+    let _rt = report_a_problem_at(FixtureEngine::signed_out(), &platform);
+    assert_eq!(opened(), vec![DRAFT.to_string()]);
+}
+
+#[test]
+fn cancel_and_a_question_that_ends_with_no_button_do_nothing() {
+    for answer in [Ok(Some(2)), Ok(None)] {
+        let platform = answering(answer);
+        let mut rt = runtime_on(FixtureEngine::signed_out(), platform.clone());
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        OPENED.with(|o| o.borrow_mut().clear());
+        rt.update(|s, tx| run(Act::ReportProblem, s, tx));
+        for _ in 0..400 {
+            if !support_ask::is_open() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rt.frame(0.3);
+        }
+        assert_eq!(platform.asks.lock().unwrap().len(), 1);
+        assert!(opened().is_empty());
+        assert_eq!(clipboard_text(&clipboard), None);
+    }
+}
+
+/// Locked is the same: the lock screen shows no dialog either.
+#[test]
+fn locked_report_a_problem_asks_the_same_question() {
+    let platform = answering(Ok(Some(0)));
+    let locked = FixtureEngine::with(
+        GateState::Locked,
+        TrayInputs {
+            signed_in: true,
+            ..TrayInputs::default()
+        },
     );
+    let _rt = report_a_problem_at(locked, &platform);
+    assert_eq!(platform.asks.lock().unwrap().len(), 1);
+    assert_eq!(opened(), vec![DRAFT.to_string()]);
+}
+
+/// A system that cannot ask (no caller has one today: only a Mac has the menu bar) falls back to what the item did
+/// before, so the item is never dead.
+#[test]
+fn where_the_system_cannot_ask_the_email_app_opens_as_before() {
+    let platform = Arc::new(FakePlatform::unbuilt());
+    let _rt = report_a_problem_at(FixtureEngine::signed_out(), &platform);
+    assert_eq!(opened(), vec![DRAFT.to_string()]);
+}
+
+/// One question at a time: the item pressed again while the first is up asks no second one.
+#[test]
+fn a_second_press_while_the_question_is_up_asks_no_second_one() {
+    let platform = answering(Ok(Some(2)));
+    let mut rt = runtime_on(FixtureEngine::signed_out(), platform.clone());
+    rt.update(|s, tx| {
+        run(Act::ReportProblem, s, tx);
+        run(Act::ReportProblem, s, tx);
+    });
+    for _ in 0..400 {
+        if !support_ask::is_open() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(0.3);
+    }
+    assert_eq!(platform.asks.lock().unwrap().len(), 1);
 }

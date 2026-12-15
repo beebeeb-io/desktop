@@ -66,7 +66,8 @@ pub fn drain_in_poll(s: &mut State, tx: &mut Tx) -> bool {
     let saved = super::viewer_save::poll(s, tx);
     let document = open_new_document(s, tx);
     let unlocked = say_what_was_kept(s, tx);
-    settings | frames | viewer | backups | picked | uploads | saved | document | unlocked
+    let support = super::support_ask::poll(s, tx);
+    settings | frames | viewer | backups | picked | uploads | saved | document | unlocked | support
 }
 
 /// Files' "New document…" (`frames::files::Intent::Frame("DW-1558")`, the New menu): the office editor's dialog
