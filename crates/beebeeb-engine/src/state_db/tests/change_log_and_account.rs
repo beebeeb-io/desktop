@@ -1260,7 +1260,10 @@ fn dm41_anchor_ahead_of_the_tip_is_expired() {
     // The current anchor is still fine, and so is a swept log.
     assert!(db.list_file_changes_paged(Some(&tip), 100).is_ok());
     db.sweep_file_changes(i64::MAX).unwrap();
-    assert!(db.list_file_changes_paged(Some(&tip), 100).is_ok(), "a swept log must not expire it");
+    assert!(
+        db.list_file_changes_paged(Some(&tip), 100).is_ok(),
+        "a swept log must not expire it"
+    );
 }
 
 #[test]
@@ -1423,4 +1426,36 @@ fn a_row_moved_to_the_top_logs_the_top_as_its_new_parent() {
         vec![None, Some("folder-1".to_string())],
         "the top (where it is) and the folder it left"
     );
+}
+
+/// mac-276: two folders with the same name: renaming one rewrites only ITS children, found by parent_id, never the
+/// twin's whose path happens to share the prefix.
+#[test]
+fn renaming_one_of_two_same_named_folders_leaves_the_twins_children() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "folder-1", "a", ItemKind::Folder);
+    seed_child(&db, "folder-2", "a", ItemKind::Folder);
+    seed_child_under(&db, "kid-1", "a/f.txt", ItemKind::File, Some("folder-1"));
+    seed_child_under(&db, "kid-2", "a/f.txt", ItemKind::File, Some("folder-2"));
+    seed_child_under(&db, "deep-1", "a/sub/g.txt", ItemKind::File, Some("kid-1"));
+    db.enqueue_app_rename(&app_move_op("op-1", "folder-1", None, "b"), "folder-1", "a", "b", None)
+        .unwrap();
+    let path = |id: &str| db.get_file_contract_state(id).unwrap().unwrap().path;
+    assert_eq!(path("kid-1"), "b/f.txt");
+    assert_eq!(path("deep-1"), "b/sub/g.txt");
+    assert_eq!(path("kid-2"), "a/f.txt", "the twin's child is untouched");
+}
+
+/// mac-276: a create still queued for the item or its folder is what makes a 404 on its rename "not yet".
+#[test]
+fn a_queued_create_is_seen_for_the_item_and_its_folder() {
+    let db = StateDb::open(":memory:").unwrap();
+    assert!(!db.has_queued_create_for("f-1", Some("p-1")).unwrap());
+    let mut create = app_move_op("op-c", "p-1", None, "p");
+    create.kind = OperationKind::CreateFolder;
+    create.metadata_json = None;
+    db.enqueue_operation(&create).unwrap();
+    assert!(db.has_queued_create_for("f-1", Some("p-1")).unwrap());
+    assert!(db.has_queued_create_for("p-1", None).unwrap());
+    assert!(!db.has_queued_create_for("f-1", None).unwrap());
 }
