@@ -42,29 +42,29 @@ use crate::sync_view::{Explorer, Start};
 pub const FORMAT: u32 = 2;
 
 /// What the file holds, one row per section, in the file's order: the section's key and the words a page says for it.
-/// A test pins that these are exactly the sections the writer writes (`format` apart).
+/// A test pins that these are exactly the sections the writer writes (`format` apart). Each is short enough for one
+/// row of a dialog (about fifty characters).
 pub const HOLDS: [(&str, &str); 5] = [
     ("app", "Beebeeb's version and build"),
-    (
-        "system",
-        concat!("The system version and processor type of ", device_word!()),
-    ),
+    ("system", concat!("System version and processor of ", device_word!())),
     (
         "state",
-        "Signed in or not, sync, Finder, lock setting and free disk space in round numbers",
+        concat!("Signed in or not, sync, ", file_manager!(), ", lock, free space"),
     ),
     ("queue", "Queue counts, an error code and the last error message"),
     ("log", "The last lines of Beebeeb's own log"),
 ];
 
 /// What is taken out before anything is written.
-pub const REMOVED: [&str; 2] = [
+pub const REMOVED: [&str; 3] = [
     "Paths, file and folder names",
-    "Sign-in tokens, keys, email addresses and web address details",
+    "Sign-in tokens, keys and recovery words",
+    "Email addresses and web address details",
 ];
 
 /// What stays in the words that are left.
-pub const KEPT: &str = "Words the app knows, numbers, opaque ids and the server address stay. Any other word is hidden, so a name the app does not know cannot stay.";
+pub const KEPT: &str =
+    "Words the app knows, numbers, opaque ids and the server address stay; any other word is hidden.";
 
 /// The build the app is, as its host says it. Plain words only (checked on the way in).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
