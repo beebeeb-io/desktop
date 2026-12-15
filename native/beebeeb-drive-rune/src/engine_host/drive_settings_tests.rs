@@ -512,6 +512,35 @@ fn the_sync_pane_reads_the_view_and_changes_go_to_the_engine_and_the_platform() 
     assert!(source.sync().open_at_login);
 }
 
+/// Fix-all 2 (04-first-sync): the Sync pane, and the Finder page that shows the same words, never say "Up to date"
+/// for a first list that did not come or a pull that failed: they say what the engine's tracker said ("Sync stopped"),
+/// and "Up to date" only after the pull that came back.
+#[test]
+fn the_sync_pane_never_says_up_to_date_for_a_first_list_that_failed() {
+    let fake = account();
+    let source = source(&fake, Arc::default());
+    let (before, good) = crate::engine_host::sync::tests::first_list_reports();
+    let states = |status: &beebeeb_engine::engine_status::StatusPayload| {
+        let mut view = fake.view.lock().unwrap();
+        view.reported = Some(status.state);
+        view.last_check_at = status.last_tick_ok_at;
+    };
+    for (what, status) in &before {
+        states(status);
+        assert_eq!(
+            source.sync().status,
+            SyncStatus::Running(crate::ui::status_line::SYNC_STOPPED.to_string()),
+            "after {what}"
+        );
+    }
+    states(&good);
+    assert_eq!(
+        source.sync().status,
+        SyncStatus::Running(crate::ui::status_line::UP_TO_DATE.to_string()),
+        "after the pull came back"
+    );
+}
+
 /// Free up space reaches the engine for downloaded copies only; previews have no engine call.
 #[test]
 fn free_up_space_reaches_the_engine_for_downloaded_copies_only() {
