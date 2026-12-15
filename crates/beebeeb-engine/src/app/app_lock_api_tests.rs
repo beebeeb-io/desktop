@@ -187,12 +187,18 @@ fn on_a_mac_without_touch_id_app_lock_is_off_until_the_person_turns_it_on() {
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
-    engine.ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+    engine.ask_mac_touch_with(|| false);
     let turn = engine.session_turn();
+    assert_eq!(engine.app_lock_device(), AppLockDevice::MacWithoutTouchId);
     assert_eq!(engine.app_lock_source(), AppLockSource::Default);
     assert_eq!(engine.app_lock_for(turn), Ok(false), "never chosen: off on this Mac");
     assert_eq!(engine.lock_after_away(), LockState::Open, "nothing locks by itself");
     assert_eq!(stored(&credentials), None, "the default writes nothing");
+    assert_eq!(
+        entry(&credentials, LockFlag::TouchSeen),
+        None,
+        "nor a mark: Touch ID never confirmed"
+    );
     // The switch in Settings: on asks nothing.
     assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
     assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
@@ -210,9 +216,9 @@ fn on_a_mac_without_touch_id_app_lock_is_off_until_the_person_turns_it_on() {
     );
 }
 
-/// Item 7a: only the absent entry follows the computer. With Touch ID (and on every other computer) never chosen is
-/// on, as before; an entry that does not read is on, also on a Mac without Touch ID; and the host is asked at every
-/// read, so a finger added while the app runs counts at once.
+/// Item 7a: only the absent entry follows the computer. On every other computer (nobody said) never chosen is on, as
+/// before; an entry that does not read is on, also on a Mac without Touch ID; and the host is asked at every read,
+/// so a finger added while the app runs counts at once.
 #[test]
 fn the_default_follows_the_computer_and_nothing_else_does() {
     use std::sync::Arc;
@@ -230,18 +236,7 @@ fn the_default_follows_the_computer_and_nothing_else_does() {
     assert_eq!(engine.app_lock_for(turn), Ok(true));
     let touch_id = Arc::new(AtomicBool::new(false));
     let seen = touch_id.clone();
-    engine.ask_app_lock_device_with(move || {
-        if seen.load(Ordering::SeqCst) {
-            AppLockDevice::Other
-        } else {
-            AppLockDevice::MacWithoutTouchId
-        }
-    });
-    assert_eq!(engine.app_lock_for(turn), Ok(false));
-    // A finger was added in System Settings: the same absent entry is on again, with no restart.
-    touch_id.store(true, Ordering::SeqCst);
-    assert_eq!(engine.app_lock_for(turn), Ok(true));
-    touch_id.store(false, Ordering::SeqCst);
+    engine.ask_mac_touch_with(move || seen.load(Ordering::SeqCst));
     assert_eq!(engine.app_lock_for(turn), Ok(false));
     // An entry that is neither value is not a default: it counts as on on this Mac too.
     credentials
@@ -249,5 +244,76 @@ fn the_default_follows_the_computer_and_nothing_else_does() {
         .save_lock_flag(LockFlag::AppLock, b"maybe")
         .unwrap();
     assert_eq!(engine.app_lock_for(turn), Ok(true));
+    credentials.store_for(SLOT).delete_lock_flag(LockFlag::AppLock).unwrap();
+    assert_eq!(engine.app_lock_for(turn), Ok(false));
+    // A finger was added in System Settings: the same absent entry is on, with no restart.
+    touch_id.store(true, Ordering::SeqCst);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    assert_eq!(stored(&credentials), None, "still nobody's choice");
+
+    // The automatic lock takes an entry that does not read the same way on a Mac without Touch ID: it locks.
+    let (engine, credentials) = open_engine(&api.base);
+    engine.ask_mac_touch_with(|| false);
+    assert_eq!(engine.lock_after_away(), LockState::Open, "never chosen: nothing locks");
+    credentials
+        .store_for(SLOT)
+        .save_lock_flag(LockFlag::AppLock, b"maybe")
+        .unwrap();
     assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
+}
+
+/// Item 7a, the review of 2026-12-15 ("with Touch ID unchanged"): a Mac that has had Touch ID never becomes one
+/// without it. Its sensor going out of reach while the app runs (the lid closed on a dock, the keyboard switched off)
+/// leaves the default on: nothing may turn off, with no proof, a lock that was on.
+#[test]
+fn a_mac_that_has_had_touch_id_keeps_its_lock_when_its_sensor_goes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    let turn = engine.session_turn();
+    let touch_id = Arc::new(AtomicBool::new(true));
+    let seen = touch_id.clone();
+    engine.ask_mac_touch_with(move || seen.load(Ordering::SeqCst));
+    assert_eq!(engine.app_lock_for(turn), Ok(true), "with Touch ID: on, as before");
+    assert_eq!(
+        entry(&credentials, LockFlag::TouchSeen).as_deref(),
+        Some(&b"1"[..]),
+        "the engine keeps that Touch ID could confirm"
+    );
+    // The sensor is out of reach.
+    touch_id.store(false, Ordering::SeqCst);
+    assert_eq!(engine.app_lock_device(), AppLockDevice::Other);
+    assert_eq!(engine.app_lock_for(turn), Ok(true), "still on");
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(stored(&credentials), None, "and still nobody's choice");
+    assert_eq!(
+        engine.lock_after_away(),
+        LockState::ScreenLocked,
+        "the automatic lock still locks"
+    );
+}
+
+/// The mark alone decides after a restart, and a store that will not say counts as "it could": the safe side is the
+/// lock that stays on.
+#[test]
+fn the_touch_id_mark_keeps_the_default_on_and_one_that_cannot_be_read_does_too() {
+    let _serial = serial();
+    let api = server();
+    for mark in [&b"1"[..], &b"maybe"[..]] {
+        let (engine, credentials) = open_engine(&api.base);
+        let turn = engine.session_turn();
+        engine.ask_mac_touch_with(|| false);
+        assert_eq!(engine.app_lock_for(turn), Ok(false), "never could: off");
+        credentials
+            .store_for(SLOT)
+            .save_lock_flag(LockFlag::TouchSeen, mark)
+            .unwrap();
+        assert_eq!(engine.app_lock_device(), AppLockDevice::Other, "{mark:?}");
+        assert_eq!(engine.app_lock_for(turn), Ok(true), "{mark:?}");
+    }
+    // It is one of the lock entries: removed with them at a sign-out and at an account's first sign-in.
+    assert!(LockFlag::ALL.contains(&LockFlag::TouchSeen));
 }

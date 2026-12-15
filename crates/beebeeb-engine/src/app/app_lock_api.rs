@@ -2,9 +2,13 @@
 //! locks by itself and opens directly for anyone signed in to this PC; on, it opens screen-locked).
 //!
 //! The default, for a person who never chose, is core's (`flows::app_lock_default`, fix-all 2, item 7a): on, and off
-//! on a Mac without Touch ID, where the lock opens with the typed account password alone. The host says what this
-//! computer is when asked ([`Engine::ask_app_lock_device_with`]); every read of the setting here goes through
-//! [`Engine::app_lock_fact_of`], which is the one place an absent entry gets its meaning.
+//! on a Mac without Touch ID, where the lock opens with the typed account password alone. Which Mac that is, is core's
+//! rule too (`flows::mac_app_lock_device`): one on which Touch ID cannot confirm the person now AND never could under
+//! this sign-in. A Mac's host says the first when asked ([`Engine::ask_mac_touch_with`]); the second is this engine's
+//! entry `lock.touch_seen` beside the lock entries, written when Touch ID confirms. So a closed lid, a keyboard
+//! switched off or an answer of the system nobody knows never turns off, with no proof, a lock that was on. Every
+//! read of the setting here goes through [`Engine::app_lock_fact_of`], which is the one place an absent entry gets
+//! its meaning.
 //!
 //! As its parent (`lock_password_api.rs`, DECISION 2509) copies the order of core's password path, this file copies
 //! the ORDER of core's `Client::app_lock`, `Client::set_app_lock` and `Client::lock_after_away`
@@ -33,7 +37,9 @@
 use std::time::Duration;
 
 pub use beebeeb_api::flows::AppLockDevice;
-use beebeeb_api::flows::{FlowError, LockState, ScreenProof, app_lock_default, app_lock_may_change, away_locks_screen};
+use beebeeb_api::flows::{
+    FlowError, LockState, ScreenProof, app_lock_default, app_lock_may_change, away_locks_screen, mac_app_lock_device,
+};
 use zeroize::Zeroizing;
 
 use super::super::{CredentialStores, Engine};
@@ -41,9 +47,9 @@ use super::{Judgement, LOCAL_CHECK_OFF_AT, now_ms, wait_after_ms};
 use crate::account::{SessionGeneration, SessionTransition};
 use crate::keychain::{AuthVault, LockFlag};
 
-/// How the handle asks its host what this computer is for the app lock of a person who never chose
-/// ([`Engine::ask_app_lock_device_with`]).
-pub(in crate::app) type AppLockDeviceProbe = Box<dyn Fn() -> AppLockDevice + Send + Sync>;
+/// How the handle asks a Mac's host whether Touch ID can confirm the person right now
+/// ([`Engine::ask_mac_touch_with`]).
+pub(in crate::app) type MacTouchProbe = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// The proof for turning app lock off (core's `AppLockProof`): given by the person for this change, right before it,
 /// and used once. The unlock that opened the app earlier is not one.
@@ -210,26 +216,66 @@ fn screen_proof(proof: &AppLockProof) -> ScreenProof {
 }
 
 impl<C: CredentialStores> Engine<C> {
-    /// The host says how to ask what this computer is for the app lock of a person who never chose (core's
-    /// `AppLockDevice`; core's `Client::set_app_lock_device`): on a Mac, whether Touch ID can confirm the person.
-    /// Asked at every read of the setting, so a finger added later counts without a restart: `probe` must be cheap
-    /// and must not block. Say it before [`Engine::restore`]. A handle nobody told asks nothing and is every other
-    /// device: absent is on.
-    pub fn ask_app_lock_device_with(&self, probe: impl Fn() -> AppLockDevice + Send + Sync + 'static) {
-        *self.app_lock_device.write().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(probe));
+    /// A Mac's host says how to ask whether Touch ID can confirm the person right now. Core's rules make this
+    /// computer's kind of it (`flows::mac_app_lock_device`) and, of that, the app lock of a person who never chose
+    /// (`flows::app_lock_default`; core's `Client::set_app_lock_device`). Asked at every read of the setting, on the
+    /// worker that reads it, so a finger added later counts without a restart: `probe` answers from what it holds or
+    /// asks the system briefly, and never waits for a person. Say it before [`Engine::restore`]. Only a Mac's host
+    /// says it: a handle nobody told asks nothing and is every other device, where absent is on.
+    pub fn ask_mac_touch_with(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(probe));
     }
 
-    /// What this computer is for the app lock's default, now: the host's statement, which core's rule takes.
+    /// What this computer is for the app lock's default (core's `AppLockDevice`), read with `vault`: every other
+    /// device unless a Mac's host said how to ask; then core's rule for a Mac, from whether Touch ID confirms now
+    /// and whether it ever could ([`Self::touch_confirmed_before`]).
+    pub(in crate::app) fn app_lock_device_of(&self, vault: &AuthVault<C::Store>) -> AppLockDevice {
+        let touch_now = match self.mac_touch.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(probe) => probe(),
+            None => return AppLockDevice::Other,
+        };
+        mac_app_lock_device(touch_now, self.touch_confirmed_before(vault, touch_now))
+    }
+
+    /// Whether Touch ID could confirm the person on this Mac at some time: now (then it is kept,
+    /// [`Self::keep_touch_seen`]), earlier in this run of the app, or by the mark `lock.touch_seen` beside the lock
+    /// entries. A mark that cannot be read counts as "it could": the safe side is the lock that stays on.
+    fn touch_confirmed_before(&self, vault: &AuthVault<C::Store>, touch_now: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if touch_now {
+            self.touch_seen.store(true, Ordering::SeqCst);
+            self.keep_touch_seen(vault);
+            return true;
+        }
+        self.touch_seen.load(Ordering::SeqCst) || vault.lock_setting(LockFlag::TouchSeen, false) != Some(false)
+    }
+
+    /// WRITES the mark `lock.touch_seen` beside the lock entries of the session stored on this Mac, unless it is
+    /// there. The lock entries are a session's: with nobody signed in nothing is written, and a mark that a sign-out
+    /// overtook is taken away again (the token goes before the lock entries, `AuthVault::clear_session`), so a
+    /// sign-out still leaves nothing behind. A store that refuses is asked again at the next read; this run remembers
+    /// by itself.
+    fn keep_touch_seen(&self, vault: &AuthVault<C::Store>) {
+        if vault.lock_setting(LockFlag::TouchSeen, false) == Some(true) {
+            return;
+        }
+        let session_stored = || matches!(vault.session_token(), Ok(Some(_)));
+        if !session_stored() {
+            return;
+        }
+        let _ = vault.set_lock_flag(LockFlag::TouchSeen, true);
+        if !session_stored() {
+            let _ = vault.clear_lock_flag(LockFlag::TouchSeen);
+        }
+    }
+
+    /// [`Self::app_lock_device_of`] this handle's own store.
     pub fn app_lock_device(&self) -> AppLockDevice {
-        self.app_lock_device
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map_or(AppLockDevice::Other, |probe| probe())
+        self.app_lock_device_of(&self.vault())
     }
 
-    /// What app lock is on this computer while the person never chose: core's default for it. Reads no store (a
-    /// first run draws its switch from it).
+    /// What app lock is on this computer while the person never chose: core's default for it (a first run draws its
+    /// switch from it). Reads the mark of [`Self::app_lock_device_of`], never the setting.
     pub fn app_lock_when_never_chosen(&self) -> bool {
         app_lock_default(self.app_lock_device())
     }
@@ -239,7 +285,7 @@ impl<C: CredentialStores> Engine<C> {
     /// `None` for an entry that is neither value or cannot be read, which counts as on everywhere. The one place an
     /// absent entry gets its meaning: the start, the automatic lock and the switch all read it here.
     pub(in crate::app) fn app_lock_fact_of(&self, vault: &AuthVault<C::Store>) -> Option<bool> {
-        vault.lock_setting(LockFlag::AppLock, app_lock_default(self.app_lock_device()))
+        vault.lock_setting(LockFlag::AppLock, app_lock_default(self.app_lock_device_of(vault)))
     }
 
     /// [`Self::app_lock_fact_of`] this handle's own store.

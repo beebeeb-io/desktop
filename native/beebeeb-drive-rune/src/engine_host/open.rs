@@ -453,9 +453,12 @@ pub fn open<C: CredentialStores>(
     let engine = Arc::new(Engine::open(identity, config, host, stores)?);
     // Explorer's "Free up space" command asks this handle, and is Disabled unless it proves the signed-in owner.
     engine.serve_explorer_command();
-    // Before the start reads the lock: core's default for the app lock takes what this computer is (a Mac without
-    // Touch ID starts open while the person never chose; item 7a).
-    engine.ask_app_lock_device_with(crate::shell::biometrics::app_lock_device);
+    // Before the start reads the lock: core's default for the app lock takes what this computer is (a Mac on which
+    // Touch ID cannot confirm, and never could, starts open while the person never chose; item 7a). Only a Mac says
+    // it: everywhere else nobody is asked and nothing changes.
+    if cfg!(target_os = "macos") {
+        engine.ask_mac_touch_with(crate::shell::biometrics::available);
+    }
     let gate = engine.restore();
     Ok((Opened { engine, identity, gate }, messages))
 }
