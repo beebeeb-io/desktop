@@ -651,7 +651,7 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
                     // Windows verified the person, for this change: the engine asks core and writes.
                     HelloResult::Verified => self.write(made_for, change, Some(AppLockProof::PlatformVerified)),
                     // Not confirmed, or no prompt on this PC: nothing changes, and the password is offered instead.
-                    HelloResult::Cancelled | HelloResult::Failed => {
+                    HelloResult::Cancelled | HelloResult::Failed | HelloResult::Fallback => {
                         self.changing = None;
                         self.offer = Some(Offer::new(made_for, change));
                         self.say(not_proved(change, false));

@@ -418,7 +418,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                     calls.say(made_for, &id, Approval::Offline);
                 }
             }
-            HelloResult::Cancelled | HelloResult::Failed => {
+            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Fallback => {
                 calls.begun = None;
                 calls.say(made_for, &id, Approval::Cancelled);
             }

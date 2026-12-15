@@ -5,8 +5,12 @@
 //! the system (the lock screen's own password field is the other way in). The reason line is the caller's. The
 //! answers are mapped to the same [`Seen`] the Windows half produces, so the one-prompt rule, the cancel contract
 //! and the dropped-answer rule stay `windows_hello.rs`'s. A cancel or a newer prompt `invalidate`s the context
-//! from the prompt's own thread; the reply that follows is ignored. Nothing is logged, and no error text is read:
-//! only the code of the `LAError`.
+//! from the prompt's own thread; the reply that follows is ignored. No error text is read: only the code of the
+//! `LAError`, which is logged on every attempt ("touch id: asked" with the availability code, "touch id: ended"
+//! with the code of the reply).
+//!
+//! "Use Password" in the sheet (`userFallback`) is NOT the system's password: core's lock is Touch ID or the
+//! ACCOUNT password, so it ends as [`HelloResult::Fallback`] and the lock screen opens its own password screen.
 
 use std::sync::{Arc, Mutex};
 
@@ -33,8 +37,8 @@ mod la {
 /// How a prompt that did not succeed ended, from its `LAError` code (`None`: no error was handed over).
 fn result_of_code(code: Option<isize>) -> HelloResult {
     match code {
-        // A person who chose the fallback wants the password field: the same as closing the prompt.
-        Some(la::USER_CANCEL | la::APP_CANCEL | la::SYSTEM_CANCEL | la::USER_FALLBACK) => HelloResult::Cancelled,
+        Some(la::USER_FALLBACK) => HelloResult::Fallback,
+        Some(la::USER_CANCEL | la::APP_CANCEL | la::SYSTEM_CANCEL) => HelloResult::Cancelled,
         Some(la::BIOMETRY_NOT_AVAILABLE | la::BIOMETRY_NOT_ENROLLED | la::PASSCODE_NOT_SET) => HelloResult::Unavailable,
         Some(la::AUTHENTICATION_FAILED | la::BIOMETRY_LOCKOUT) => HelloResult::Failed,
         Some(_) | None => HelloResult::Failed,
@@ -66,6 +70,7 @@ fn seen_of(verified: bool, code: Option<isize>) -> Seen {
             result: None,
         },
         HelloResult::Unavailable => Seen::NoPrompt,
+        HelloResult::Fallback => Seen::Fallback,
         HelloResult::Verified | HelloResult::Failed => Seen::Refused,
     }
 }
@@ -90,7 +95,9 @@ pub(super) fn availability() -> Option<i32> {
 }
 
 pub(super) fn verify(_window: HelloWindow, reason: &str, control: &Arc<Control>) -> Seen {
-    if availability_of_code(availability_code()) != HelloAvailability::Available {
+    let can = availability_code();
+    tracing::info!(code = can.unwrap_or(0) as i64, "touch id: asked");
+    if availability_of_code(can) != HelloAvailability::Available {
         return Seen::NoPrompt;
     }
     // Whoever asked has already left, or a newer prompt took this one's place: no prompt for them.
@@ -104,6 +111,11 @@ pub(super) fn verify(_window: HelloWindow, reason: &str, control: &Arc<Control>)
     let reply = RcBlock::new(move |verified: Bool, error: *mut NSError| {
         // SAFETY: the system hands over null or a live error for the duration of the call.
         let code = unsafe { error.as_ref() }.map(NSError::code);
+        tracing::info!(
+            code = code.unwrap_or(0) as i64,
+            verified = verified.as_bool(),
+            "touch id: ended"
+        );
         *super::lock(&slot) = Some(seen_of(verified.as_bool(), code));
         ended.prompt_ended(raw::STATUS_COMPLETED);
     });
@@ -135,6 +147,7 @@ mod tests {
     #[test]
     fn every_la_error_maps_to_its_own_result() {
         let table = [
+            (Some(la::USER_FALLBACK), HelloResult::Fallback),
             (Some(la::USER_CANCEL), HelloResult::Cancelled),
             (Some(la::APP_CANCEL), HelloResult::Cancelled),
             (Some(la::SYSTEM_CANCEL), HelloResult::Cancelled),

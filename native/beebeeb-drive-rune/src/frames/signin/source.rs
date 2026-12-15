@@ -101,6 +101,8 @@ pub enum HelloOutcome {
     /// Added by the lock lane: no prompt could be shown (Windows Hello is not set up, not present, or turned off
     /// on this PC). The lock screen then offers the password.
     Unavailable,
+    /// The person chose the prompt's own "Use Password": the lock screen opens its account-password screen.
+    UsePassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

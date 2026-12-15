@@ -556,6 +556,7 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
                     }
                 }
                 HelloResult::Cancelled => HelloOutcome::Cancelled,
+                HelloResult::Fallback => HelloOutcome::UsePassword,
                 HelloResult::Failed => HelloOutcome::NotRecognized,
                 HelloResult::Unavailable => HelloOutcome::Unavailable,
             };
@@ -571,6 +572,7 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
                 })
             }
             Err(()) => {
+                tracing::warn!("unlock: touch id failed to start");
                 let _ = self.answers.send(answer(HelloOutcome::Unavailable));
             }
         }

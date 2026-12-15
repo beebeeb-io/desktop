@@ -156,6 +156,7 @@ impl Ui {
         if self.lock.level != Some(Level::Screen) || !self.lock.password {
             return false;
         }
+        tracing::info!("unlock: password sent");
         self.unlocking = true;
         self.unlock_problem = None;
         self.lock.password_said = None;
@@ -168,6 +169,17 @@ impl Ui {
     /// the two answers that send the person to the vault level leave their sentence for its screen.
     pub(super) fn lock_screen_password_answered(&mut self, outcome: ScreenPasswordOutcome) {
         self.unlocking = false;
+        tracing::info!(
+            "unlock: password answered {}",
+            match outcome {
+                ScreenPasswordOutcome::Opened => "opened",
+                ScreenPasswordOutcome::Wrong { .. } => "wrong",
+                ScreenPasswordOutcome::Wait { .. } => "wait",
+                ScreenPasswordOutcome::ServerLimit { .. } => "limited",
+                ScreenPasswordOutcome::Failed => "failed",
+                _ => "other",
+            }
+        );
         self.lock_notice = match outcome {
             ScreenPasswordOutcome::SessionEnded => {
                 Some("Your session ended. Enter your password to unlock and resume sync.")
@@ -252,6 +264,13 @@ impl Ui {
         if self.lock.level != Some(Level::Screen) || self.lock.password || self.lock.hello_waiting {
             return;
         }
+        // No Touch ID on this computer (or none that works now): the password is offered at once, nothing is asked.
+        if !crate::shell::biometrics::available() {
+            tracing::info!("unlock: no touch id, password offered");
+            self.lock_use_password();
+            return;
+        }
+        tracing::info!("unlock: touch id asked");
         self.lock.hello_waiting = true;
         self.lock.said = None;
         self.source.begin_hello();
@@ -279,6 +298,7 @@ impl Ui {
         if self.lock.level != Some(Level::Screen) || self.lock.password {
             return;
         }
+        tracing::info!("unlock: password asked");
         if std::mem::take(&mut self.lock.hello_waiting) {
             self.source.cancel_hello();
         }
@@ -321,8 +341,23 @@ impl Ui {
     /// lock, and the gate says so.
     pub(super) fn lock_hello_answered(&mut self, outcome: HelloOutcome) {
         self.lock.hello_waiting = false;
+        tracing::info!(
+            "unlock: touch id answered {}",
+            match outcome {
+                HelloOutcome::Succeeded(_) => "verified",
+                HelloOutcome::Cancelled => "cancelled",
+                HelloOutcome::NotRecognized => "not recognised",
+                HelloOutcome::Unavailable => "unavailable",
+                HelloOutcome::UsePassword => "use password",
+            }
+        );
+        if outcome == HelloOutcome::UsePassword {
+            self.lock.said = None;
+            self.lock_use_password();
+            return;
+        }
         self.lock.said = match outcome {
-            HelloOutcome::Succeeded(_) | HelloOutcome::Cancelled => None,
+            HelloOutcome::Succeeded(_) | HelloOutcome::Cancelled | HelloOutcome::UsePassword => None,
             HelloOutcome::NotRecognized => Some(Said::NotRecognized),
             HelloOutcome::Unavailable => Some(Said::Unavailable),
         };

@@ -62,6 +62,12 @@ fn measured() -> bool {
     const KEPT_FOR: Duration = Duration::from_secs(30);
     static KEPT: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
+    // Test hook for machines with no Touch ID (the VM lane): `BB_FORCE_BIOMETRICS=1` says "Touch ID is there", so the
+    // lock screen draws and asks as on a Touch ID Mac. It changes only what is drawn and asked: the prompt itself
+    // still reports the machine's real answer, and every rule stays core's. Safe in a release build.
+    if std::env::var_os("BB_FORCE_BIOMETRICS").is_some_and(|v| v == "1") {
+        return true;
+    }
     // Only a Mac's answer is read; Windows says what it said before this existed.
     if !cfg!(target_os = "macos") {
         return true;

@@ -169,10 +169,7 @@ fn unlock_asks_windows_hello_once_and_each_answer_is_a_sentence_or_nothing() {
     let (_, script, mut rt) = window(false);
     assert_eq!(ui(&rt).lock_level(), Some(lock::Level::Screen));
     assert!(find(&rt, "gate-title").is_some(), "the lock screen");
-    assert!(
-        find(&rt, "gate-btn-1").is_none(),
-        "one button until Windows Hello could not answer"
-    );
+    assert!(find(&rt, "gate-btn-1").is_some(), "Use your password is always drawn");
     assert!(find(&rt, "gate-notice").is_none());
 
     // One prompt at a time: a second press while it is up asks nothing.
@@ -184,7 +181,6 @@ fn unlock_asks_windows_hello_once_and_each_answer_is_a_sentence_or_nothing() {
     // The person closed the prompt: nothing is said, and Unlock asks again.
     answer(&mut rt, &script, SignInEvent::Hello(HelloOutcome::Cancelled));
     assert!(find(&rt, "gate-notice").is_none());
-    assert!(find(&rt, "gate-btn-1").is_none());
     click(&mut rt, lock::UNLOCK_KEY);
     assert_eq!(script.count("hello"), 2);
 
@@ -261,7 +257,6 @@ fn an_answer_of_windows_hello_nobody_waits_for_changes_nothing() {
         find(&rt, "gate-notice").is_none(),
         "nothing of the earlier lock is left"
     );
-    assert!(find(&rt, "gate-btn-1").is_none());
     assert!(!ui(&rt).lock_hello_waiting());
 }
 
@@ -284,7 +279,6 @@ fn a_sentence_and_a_typed_password_do_not_outlive_their_lock() {
     assert!(find(&rt, "gate-title").is_some());
     assert!(find(&rt, PASSWORD_KEY).is_none());
     assert!(find(&rt, "gate-notice").is_none());
-    assert!(find(&rt, "gate-btn-1").is_none());
     assert!(ui(&rt).password.text.is_empty(), "what was typed is gone");
     assert!(!ui(&rt).lock_shows_password());
 }
@@ -775,5 +769,60 @@ fn screen_password_offline_sentences_offer_touch_id_only_where_there_is_one() {
             "{outcome:?} without touch: {:?}",
             texts(&rt)
         );
+    }
+}
+
+/// DW-mac-279: a Touch ID Mac's lock screen draws "Use your password" beside Unlock from the start, before any answer.
+#[test]
+fn the_lock_screen_offers_the_password_beside_unlock_with_biometrics_on() {
+    let _touch = crate::shell::biometrics::force(true);
+    let (_, script, mut rt) = window(false);
+    assert!(find(&rt, lock::UNLOCK_KEY).is_some());
+    assert!(
+        find(&rt, super::before_files::USE_PASSWORD_KEY).is_some(),
+        "drawn before Unlock is pressed"
+    );
+    click(&mut rt, lock::UNLOCK_KEY);
+    assert!(ui(&rt).lock_hello_waiting());
+    assert!(
+        find(&rt, super::before_files::USE_PASSWORD_KEY).is_some(),
+        "drawn while the prompt is up"
+    );
+    // The sheet's own "Use Password": our account-password screen, not a silent nothing.
+    answer(&mut rt, &script, SignInEvent::Hello(HelloOutcome::UsePassword));
+    assert!(ui(&rt).lock_shows_password());
+    assert!(!ui(&rt).lock_hello_waiting());
+    assert_eq!(script.calls(), ["hello"]);
+}
+
+/// Without Touch ID nothing is asked: the password screen comes at once.
+#[test]
+fn without_biometrics_unlock_goes_to_the_password_at_once() {
+    let _touch = crate::shell::biometrics::force(false);
+    let (_, script, mut rt) = window(false);
+    click(&mut rt, lock::UNLOCK_KEY);
+    assert!(ui(&rt).lock_shows_password());
+    assert_eq!(script.count("hello"), 0);
+}
+
+/// Pressing Unlock and its answer leave lines in the log (`log_file` as its own tests read it).
+#[test]
+fn unlock_and_its_answer_are_logged() {
+    let _touch = crate::shell::biometrics::force(true);
+    let dir = tempfile::tempdir().unwrap();
+    let log = crate::log_file::AppLog::open(dir.path(), crate::log_file::MAX_FILE_BYTES).expect("the log opens");
+    tracing::subscriber::with_default(log, || {
+        let (_, script, mut rt) = window(false);
+        click(&mut rt, lock::UNLOCK_KEY);
+        answer(&mut rt, &script, SignInEvent::Hello(HelloOutcome::Cancelled));
+        click(&mut rt, super::before_files::USE_PASSWORD_KEY);
+    });
+    let text = std::fs::read_to_string(dir.path().join(crate::log_file::FILE_NAME)).unwrap_or_default();
+    for line in [
+        "unlock: touch id asked",
+        "unlock: touch id answered cancelled",
+        "unlock: password asked",
+    ] {
+        assert!(text.contains(line), "{line} missing from {text}");
     }
 }

@@ -186,7 +186,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
     pub(super) fn app_lock_proved(&mut self, result: HelloResult) {
         match result {
             HelloResult::Verified => self.write_app_lock(false, Some(AppLockProof::PlatformVerified)),
-            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable => {
+            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable | HelloResult::Fallback => {
                 log("first run: app lock was not turned off (Windows Hello did not confirm)");
                 self.outcomes.push(NOT_DONE);
             }
@@ -224,7 +224,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
     pub(super) fn lock_after_proved(&mut self, after: EngineLockAfter, result: HelloResult) {
         match result {
             HelloResult::Verified => self.write_lock_after(after, Some(AppLockProof::PlatformVerified)),
-            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable => {
+            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable | HelloResult::Fallback => {
                 log("first run: the lock delay was not changed (Windows Hello did not confirm)");
                 self.outcomes.push(AFTER_NOT_DONE);
             }
