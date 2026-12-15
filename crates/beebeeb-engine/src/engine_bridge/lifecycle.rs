@@ -965,7 +965,8 @@ impl EngineBridge {
 #[cfg(target_os = "macos")]
 fn is_final_refusal(class: OperationFailureClass, error: &anyhow::Error) -> bool {
     class == OperationFailureClass::Permission
-        || error_http_status(error).is_some_and(|status| (400..500).contains(&status) && !matches!(status, 401 | 408 | 425 | 429))
+        || error_http_status(error)
+            .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 401 | 408 | 425 | 429))
 }
 
 /// LD-0113: the server's words when `error` is its refusal of a change of a protected folder

@@ -15,7 +15,7 @@ use crate::api_client::ApiClient;
 use crate::drive_v2::DriveError;
 use crate::engine_bridge::EngineBridge;
 use crate::file_ops::{self, queued};
-use crate::file_provider_port::{containers_of, tell_finder, FinderTell};
+use crate::file_provider_port::{FinderTell, containers_of, tell_finder};
 
 /// The most bytes of one file a Duplicate holds in memory (the viewer's limit).
 pub const DUPLICATE_MAX: u64 = 64 * 1024 * 1024;

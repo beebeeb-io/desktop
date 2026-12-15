@@ -111,7 +111,7 @@ fn a_trash_the_server_refused_leaves_the_local_row_in_files() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_trash_and_a_restore_tell_finder_at_once() {
-    use crate::file_provider_port::{with_port, Container, FinderCopiesPort};
+    use crate::file_provider_port::{Container, FinderCopiesPort, with_port};
     let (_api, engine, db, _dir, turn) = setup();
     // `GONE` lives in a folder, as a person's file does.
     let folder = "b0000000-0000-4000-8000-000000000810";
@@ -126,16 +126,21 @@ fn a_trash_and_a_restore_tell_finder_at_once() {
         parent_id: None,
         item_kind: ItemKind::Folder,
     };
-    db.upsert_file_with_contract(&entry, |c| c.item_kind = ItemKind::Folder).unwrap();
+    db.upsert_file_with_contract(&entry, |c| c.item_kind = ItemKind::Folder)
+        .unwrap();
     let mut gone = db.get_file(GONE).unwrap().unwrap();
     gone.path = "docs/gone.txt".into();
-    db.upsert_file_with_contract(&gone, |c| c.parent_id = Some(folder.into())).unwrap();
+    db.upsert_file_with_contract(&gone, |c| c.parent_id = Some(folder.into()))
+        .unwrap();
 
     let port = std::sync::Arc::new(FinderCopiesPort::default());
     with_port(port.clone(), || engine.trash_items_for(turn, &[GONE]).unwrap());
     assert_eq!(db.get_file(GONE).unwrap().unwrap().status, FileStatus::Trashing);
     assert_eq!(port.signals(), 1, "the working set, told from the call");
-    assert_eq!(port.containers(), vec![Container::Folder(folder.into()), Container::Trash]);
+    assert_eq!(
+        port.containers(),
+        vec![Container::Folder(folder.into()), Container::Trash]
+    );
 
     let port = std::sync::Arc::new(FinderCopiesPort::default());
     with_port(port.clone(), || engine.restore_items_for(turn, &[GONE]).unwrap());
@@ -145,5 +150,8 @@ fn a_trash_and_a_restore_tell_finder_at_once() {
         "out of the trash view at once"
     );
     assert_eq!(port.signals(), 1);
-    assert_eq!(port.containers(), vec![Container::Folder(folder.into()), Container::Trash]);
+    assert_eq!(
+        port.containers(),
+        vec![Container::Folder(folder.into()), Container::Trash]
+    );
 }

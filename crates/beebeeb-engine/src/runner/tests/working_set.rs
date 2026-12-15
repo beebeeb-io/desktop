@@ -644,7 +644,7 @@ async fn w31_a_pull_asked_while_the_runner_waits_wakes_it_for_a_whole_tick_at_on
 #[cfg(target_os = "macos")]
 #[test]
 fn a_move_from_the_top_into_a_folder_finder_never_listed_is_signalled_through_the_top() {
-    use crate::file_provider_port::{with_port, Container, FinderCopiesPort};
+    use crate::file_provider_port::{Container, FinderCopiesPort, with_port};
     use crate::state_db::{FileEntry, ItemKind, OperationKind, PendingOperation};
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
@@ -660,7 +660,8 @@ fn a_move_from_the_top_into_a_folder_finder_never_listed_is_signalled_through_th
             parent_id: None,
             item_kind: kind.clone(),
         };
-        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = kind).unwrap();
+        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = kind)
+            .unwrap();
     };
     put("listed", "listed", ItemKind::Folder);
     put("unlisted", "unlisted", ItemKind::Folder);
@@ -705,7 +706,7 @@ fn a_move_from_the_top_into_a_folder_finder_never_listed_is_signalled_through_th
 #[cfg(target_os = "macos")]
 #[test]
 fn a_new_row_in_a_folder_finder_never_listed_is_still_not_signalled() {
-    use crate::file_provider_port::{with_port, FinderCopiesPort};
+    use crate::file_provider_port::{FinderCopiesPort, with_port};
     use crate::state_db::{FileEntry, ItemKind};
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
@@ -734,7 +735,11 @@ fn a_new_row_in_a_folder_finder_never_listed_is_still_not_signalled() {
     db.set_materialized_containers(&["listed".to_string()]).unwrap();
     let port = Arc::new(FinderCopiesPort::default());
     with_port(port.clone(), || {
-        assert!(!signal_file_provider_working_set(&db, "remote_changes_applied", &["new-1".to_string()]));
+        assert!(!signal_file_provider_working_set(
+            &db,
+            "remote_changes_applied",
+            &["new-1".to_string()]
+        ));
     });
     assert_eq!(port.signals(), 0, "nothing Finder holds changed");
     assert!(port.containers().is_empty());

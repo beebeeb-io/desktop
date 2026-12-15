@@ -116,7 +116,7 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
 /// batch is the working set's alone.
 #[cfg(target_os = "macos")]
 fn tell_the_folders(items: usize, parents: &[Option<String>], materialized: &[String]) {
-    use crate::file_provider_port::{tell_finder, Container, FinderTell};
+    use crate::file_provider_port::{Container, FinderTell, tell_finder};
     /// The most items a tick's signal names folders for.
     const MOST_ITEMS: usize = 64;
     if items > MOST_ITEMS {

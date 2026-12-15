@@ -716,7 +716,9 @@ impl StateDb {
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn fp_change_tip(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row("SELECT COALESCE((SELECT MAX(seq) FROM fp_changes), 0)", [], |row| row.get(0))
+        conn.query_row("SELECT COALESCE((SELECT MAX(seq) FROM fp_changes), 0)", [], |row| {
+            row.get(0)
+        })
     }
     /// Fix-all 2, item 12: the folders a working-set signal for `ids` concerns, each as the parent column names it
     /// (`None`: the top level, which Finder always holds): where each item is now, and the folder each of its latest
@@ -742,7 +744,11 @@ impl StateDb {
         )?;
         let mut parents: Vec<Option<String>> = Vec::with_capacity(ids.len());
         for id in ids {
-            parents.push(row.query_row(params![id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten());
+            parents.push(
+                row.query_row(params![id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten(),
+            );
             for left in log.query_map(params![id, LATEST_PER_ITEM, since], |r| r.get::<_, String>(0))? {
                 parents.push(Some(left?));
             }

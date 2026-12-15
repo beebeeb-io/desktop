@@ -228,7 +228,7 @@ impl<C: CredentialStores> Engine<C> {
     /// in (its listing shows it, or no longer does) and the trash.
     #[cfg(target_os = "macos")]
     fn tell_finder_of_the_trash(&self, ids: Vec<String>) {
-        use crate::file_provider_port::{containers_of, tell_finder, Container, FinderTell};
+        use crate::file_provider_port::{Container, FinderTell, containers_of, tell_finder};
         if ids.is_empty() {
             return;
         }

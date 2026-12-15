@@ -488,13 +488,24 @@ pub(super) fn apply_metadata_file_row(
     let held = match existing.as_ref() {
         // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
-            if cfg!(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))
-                && db.has_queued_local_rename(file_id)? =>
+            if cfg!(any(
+                target_os = "windows",
+                target_os = "macos",
+                any(test, feature = "test-support")
+            )) && db.has_queued_local_rename(file_id)? =>
         {
             Some(entry.clone())
         }
         _ => None,
     };
+    // Fix-all 2, item 17: one line, once for each row a queued rename or move holds against a different word of the server's
+    // (the id only, never a name): a pull that began before the op, or an op of the log older than it, was held back.
+    if let Some(entry) = held.as_ref()
+        && (entry.path.trim_matches('/') != path.trim_matches('/')
+            || entry.parent_id.as_deref() != f["parent_id"].as_str())
+    {
+        tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
+    }
     let path = held.as_ref().map_or(path, |entry| entry.path.clone());
     // P1-2 (task 2445): never overwrite a non-empty stored path with an empty one.
     // A blocked record must not blank a name the previous sync already resolved.

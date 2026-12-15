@@ -70,9 +70,17 @@ fn seeded(dir: &tempfile::TempDir, base_url: &str) -> EngineBridge {
 fn folder_renamed(dir: &tempfile::TempDir, base_url: &str) -> EngineBridge {
     let bridge = seeded(dir, base_url);
     bridge
-        .queue_app_rename(target(FOLDER, None, "Renamed", FinderWriteItemKind::Folder), "Docs", "Renamed")
+        .queue_app_rename(
+            target(FOLDER, None, "Renamed", FinderWriteItemKind::Folder),
+            "Docs",
+            "Renamed",
+        )
         .unwrap();
-    assert_eq!(path(&bridge, FOLDER), "Renamed", "the window shows the new name at once");
+    assert_eq!(
+        path(&bridge, FOLDER),
+        "Renamed",
+        "the window shows the new name at once"
+    );
     assert_eq!(path(&bridge, CHILD), "Renamed/notes.txt", "and what is under it");
     bridge
 }
@@ -85,8 +93,16 @@ fn a_pull_that_still_lists_the_old_name_does_not_flip_an_app_renamed_folder_back
     let bridge = folder_renamed(&dir, "http://127.0.0.1:9");
     for updated in [100, 300] {
         pull(&bridge, &dir, &list("Docs", updated));
-        assert_eq!(path(&bridge, FOLDER), "Renamed", "a list from before the rename ({updated})");
-        assert_eq!(path(&bridge, CHILD), "Renamed/notes.txt", "its file stays under it ({updated})");
+        assert_eq!(
+            path(&bridge, FOLDER),
+            "Renamed",
+            "a list from before the rename ({updated})"
+        );
+        assert_eq!(
+            path(&bridge, CHILD),
+            "Renamed/notes.txt",
+            "its file stays under it ({updated})"
+        );
         assert_eq!(parent(&bridge, CHILD).as_deref(), Some(FOLDER));
     }
     // The list that has the rename: nothing changes.
@@ -127,13 +143,21 @@ fn a_pull_that_still_lists_the_old_parent_does_not_move_an_app_moved_folder_back
     let dir = tempfile::tempdir().unwrap();
     let bridge = seeded(&dir, "http://127.0.0.1:9");
     bridge
-        .queue_app_rename(target(FOLDER, Some(OTHER), "Docs", FinderWriteItemKind::Folder), "Docs", "Other/Docs")
+        .queue_app_rename(
+            target(FOLDER, Some(OTHER), "Docs", FinderWriteItemKind::Folder),
+            "Docs",
+            "Other/Docs",
+        )
         .unwrap();
     assert_eq!(path(&bridge, FOLDER), "Other/Docs");
     assert_eq!(parent(&bridge, FOLDER).as_deref(), Some(OTHER));
     pull(&bridge, &dir, &list("Docs", 300));
     assert_eq!(path(&bridge, FOLDER), "Other/Docs", "still where the window put it");
-    assert_eq!(parent(&bridge, FOLDER).as_deref(), Some(OTHER), "under the folder it was moved into");
+    assert_eq!(
+        parent(&bridge, FOLDER).as_deref(),
+        Some(OTHER),
+        "under the folder it was moved into"
+    );
     assert_eq!(path(&bridge, CHILD), "Other/Docs/notes.txt", "with its file");
     // The move op of the old place, applied late.
     let old = crate::api_client::SyncOp {
@@ -170,7 +194,11 @@ fn without_a_queued_rename_the_server_still_decides_the_name() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = seeded(&dir, "http://127.0.0.1:9");
     pull(&bridge, &dir, &list("Renamed elsewhere", 300));
-    assert_eq!(path(&bridge, FOLDER), "Renamed elsewhere", "another device's rename arrives");
+    assert_eq!(
+        path(&bridge, FOLDER),
+        "Renamed elsewhere",
+        "another device's rename arrives"
+    );
     assert_eq!(path(&bridge, CHILD), "Renamed elsewhere/notes.txt");
 }
 
@@ -181,7 +209,10 @@ fn without_a_queued_rename_the_server_still_decides_the_name() {
 #[tokio::test]
 async fn a_refused_app_rename_puts_the_old_name_back_and_lets_go_of_the_folder() {
     let dir = tempfile::tempdir().unwrap();
-    let server = SyncMockServer::start(vec![("403 Forbidden".into(), serde_json::json!({ "error": "forbidden" }))]);
+    let server = SyncMockServer::start(vec![(
+        "403 Forbidden".into(),
+        serde_json::json!({ "error": "forbidden" }),
+    )]);
     let bridge = folder_renamed(&dir, &server.base_url);
     // Held against the stale list while the op waits.
     pull(&bridge, &dir, &list("Docs", 300));
@@ -211,10 +242,17 @@ async fn a_refused_app_rename_puts_the_old_name_back_and_lets_go_of_the_folder()
 #[tokio::test]
 async fn a_refused_app_move_puts_the_item_back_in_its_folder() {
     let dir = tempfile::tempdir().unwrap();
-    let server = SyncMockServer::start(vec![("403 Forbidden".into(), serde_json::json!({ "error": "forbidden" }))]);
+    let server = SyncMockServer::start(vec![(
+        "403 Forbidden".into(),
+        serde_json::json!({ "error": "forbidden" }),
+    )]);
     let bridge = seeded(&dir, &server.base_url);
     bridge
-        .queue_app_rename(target(CHILD, Some(OTHER), "notes.txt", FinderWriteItemKind::File), "Docs/notes.txt", "Other/notes.txt")
+        .queue_app_rename(
+            target(CHILD, Some(OTHER), "notes.txt", FinderWriteItemKind::File),
+            "Docs/notes.txt",
+            "Other/notes.txt",
+        )
         .unwrap();
     assert_eq!(parent(&bridge, CHILD).as_deref(), Some(OTHER));
     bridge.process_due_operations(dir.path(), now_secs()).await.unwrap();
@@ -240,7 +278,11 @@ fn reverting_a_refused_folder_rename_follows_each_stored_form() {
     seed_bridge_row(&bridge, b, "/Docs/b.txt", Some(folder), FileStatus::Local, 0);
     seed_bridge_row(&bridge, c, "Docs2/c.txt", None, FileStatus::Local, 0);
     bridge
-        .queue_app_rename(target(folder, None, "Renamed", FinderWriteItemKind::Folder), "/Docs", "/Renamed")
+        .queue_app_rename(
+            target(folder, None, "Renamed", FinderWriteItemKind::Folder),
+            "/Docs",
+            "/Renamed",
+        )
         .unwrap();
     assert_eq!(path(&bridge, b), "/Renamed/b.txt");
     let op = bridge
@@ -267,7 +309,11 @@ fn the_revert_of_an_earlier_rename_leaves_a_later_one_alone() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = seeded(&dir, "http://127.0.0.1:9");
     bridge
-        .queue_app_rename(target(FOLDER, None, "Second", FinderWriteItemKind::Folder), "Docs", "Second")
+        .queue_app_rename(
+            target(FOLDER, None, "Second", FinderWriteItemKind::Folder),
+            "Docs",
+            "Second",
+        )
         .unwrap();
     let first = bridge
         .db()
@@ -277,9 +323,16 @@ fn the_revert_of_an_earlier_rename_leaves_a_later_one_alone() {
         .find(|op| op.file_id.as_deref() == Some(FOLDER))
         .expect("the first op");
     bridge
-        .queue_app_rename(target(FOLDER, None, "Third", FinderWriteItemKind::Folder), "Second", "Third")
+        .queue_app_rename(
+            target(FOLDER, None, "Third", FinderWriteItemKind::Folder),
+            "Second",
+            "Third",
+        )
         .unwrap();
-    assert!(!bridge.db().revert_app_rename(&first).unwrap(), "the row is no longer where the first op put it");
+    assert!(
+        !bridge.db().revert_app_rename(&first).unwrap(),
+        "the row is no longer where the first op put it"
+    );
     assert_eq!(path(&bridge, FOLDER), "Third");
     assert_eq!(path(&bridge, CHILD), "Third/notes.txt");
 }

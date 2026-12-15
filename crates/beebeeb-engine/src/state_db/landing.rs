@@ -830,10 +830,11 @@ impl StateDb {
     /// (and a folder's descendants, by path prefix, each in the form it is stored in) goes back where `op` found it
     /// (`vacated_path`, `vacated_parent_id`), the change is logged for the working set, and the op stops holding the
     /// row against the server's rows (`local_rename` off). The op itself stays in the queue, paused or out of attempts,
-    /// for the words the window already has for a change that was not sent. Only while the row is still where this op
-    /// put it (its parent and the name it ends in are the op's): a later rename of the item is the person's, and is
-    /// left alone. `false`: nothing was changed. A Windows rename is never put back by this (its file is renamed on
-    /// disk); the caller is the Mac's.
+    /// for the words the window already has for a change that was not sent. The row goes back only while it is still
+    /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
+    /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
+    /// `true`: the row was put back. A Windows rename is never put back by this (its file is renamed on disk); the
+    /// caller is the Mac's.
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
         let Some(file_id) = op.file_id.as_deref() else {
@@ -849,21 +850,27 @@ impl StateDb {
         if metadata["local_rename"] != serde_json::Value::Bool(true) {
             return Ok(false);
         }
-        let Some(vacated_path) = metadata["vacated_path"].as_str() else {
-            return Ok(false);
-        };
-        let vacated_parent = metadata["vacated_parent_id"].as_str();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The op no longer holds the row: whatever the server says next about the item is read as any row.
+        tx.execute(
+            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
+             WHERE op_id = ?1 AND json_valid(metadata_json)",
+            params![op.op_id],
+        )?;
+        let vacated_parent = metadata["vacated_parent_id"].as_str();
         let row: Option<(String, Option<String>)> = tx
             .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
             .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((current_path, current_parent)) = row else {
+        let (Some(vacated_path), Some((current_path, current_parent))) = (metadata["vacated_path"].as_str(), row)
+        else {
+            tx.commit()?;
             return Ok(false);
         };
         let leaf = current_path.trim_matches('/').rsplit('/').next().unwrap_or_default();
         if current_parent != op.parent_id || op.target_path.as_deref() != Some(leaf) {
+            tx.commit()?;
             return Ok(false);
         }
         tx.execute(
@@ -885,12 +892,6 @@ impl StateDb {
             FpChangeKind::Reparented
         };
         record_file_change_conn(&tx, file_id, kind, current_parent)?;
-        // The op no longer holds the row: whatever the server says next about the item is read as any row.
-        tx.execute(
-            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
-             WHERE op_id = ?1 AND json_valid(metadata_json)",
-            params![op.op_id],
-        )?;
         tx.commit()?;
         Ok(true)
     }

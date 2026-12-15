@@ -182,11 +182,15 @@ pub struct FinderTell {
 const MAX_CONTAINERS: usize = 8;
 
 /// How many times a busy bridge gate is asked, and how long before asking again: an edit's signal is not a tick's, it is
-/// waited for by a person who looks at Finder. (A test build never sleeps.)
+/// waited for by a person who looks at Finder, and the gate is held for the 2 s a call may wait on the system. The working
+/// set is asked for about 3 s; a folder's listing, which the system may not honour at all, only a few times. (A test
+/// build never sleeps.)
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
-const BUSY_TRIES: usize = 4;
+const WORKING_SET_TRIES: usize = 10;
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+const CONTAINER_TRIES: usize = 3;
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
-const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 impl FinderTell {
@@ -224,13 +228,14 @@ pub(crate) fn containers_of(db: &crate::state_db::StateDb, ids: &[String], since
     containers
 }
 
-/// `call` until the gate is free, a few times: a busy gate is another bridge call in flight, which ends in seconds.
+/// `call` until the gate is free, at most `most` times: a busy gate is another bridge call in flight, which ends in
+/// seconds.
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
-fn until_not_busy<T>(mut call: impl FnMut() -> Result<T, FpError>) -> Result<T, FpError> {
+fn until_not_busy<T>(most: usize, mut call: impl FnMut() -> Result<T, FpError>) -> Result<T, FpError> {
     let mut tries = 1;
     loop {
         match call() {
-            Err(error) if is_gate_busy(&error) && tries < BUSY_TRIES => {
+            Err(error) if is_gate_busy(&error) && tries < most => {
                 tries += 1;
                 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
                 std::thread::sleep(BUSY_PAUSE);
@@ -245,14 +250,14 @@ fn until_not_busy<T>(mut call: impl FnMut() -> Result<T, FpError>) -> Result<T, 
 /// and in the log file, says it was done (never a name).
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 fn send(tell: &FinderTell) {
-    let working_set = !tell.working_set || until_not_busy(signal_working_set).is_ok();
+    let working_set = !tell.working_set || until_not_busy(WORKING_SET_TRIES, signal_working_set).is_ok();
     if !working_set {
         crate::runner::owe_working_set_signal(&tell.ids);
     }
     let mut containers = 0usize;
     for container in tell.containers.iter().take(MAX_CONTAINERS) {
         // Best effort: a system that honours only the working set refuses these, and that is no failure.
-        let _ = until_not_busy(|| signal_container(container));
+        let _ = until_not_busy(CONTAINER_TRIES, || signal_container(container));
         containers += 1;
     }
     // The line is an edit's (the tick's own signal says nothing here): a Finder that shows a change late can be read
@@ -272,7 +277,10 @@ fn send(tell: &FinderTell) {
 /// its own that coalesces what comes in while a call is out; a test build sends here, on the caller's thread, and only
 /// to the port that thread was given ([`with_port`]): a test that opts in sees it, no other test's count moves. Nothing
 /// off a Mac.
-#[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(target_os = "macos", test, feature = "test-support")),
+    allow(unused_variables)
+)]
 pub(crate) fn tell_finder(tell: FinderTell) {
     #[cfg(any(test, feature = "test-support"))]
     if TEST_PORT.with(|port| port.borrow().is_some()) {
@@ -310,20 +318,27 @@ fn signaller() -> &'static Arc<Signaller> {
             wake: std::sync::Condvar::new(),
         });
         let worker = signaller.clone();
-        let started = std::thread::Builder::new().name("beebeeb-tell-finder".into()).spawn(move || loop {
-            let tell = {
-                let mut pending = worker.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let started = std::thread::Builder::new()
+            .name("beebeeb-tell-finder".into())
+            .spawn(move || {
                 loop {
-                    match pending.take() {
-                        Some(tell) => break tell,
-                        None => {
-                            pending = worker.wake.wait(pending).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tell = {
+                        let mut pending = worker.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            match pending.take() {
+                                Some(tell) => break tell,
+                                None => {
+                                    pending = worker
+                                        .wake
+                                        .wait(pending)
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                }
+                            }
                         }
-                    }
+                    };
+                    send(&tell);
                 }
-            };
-            send(&tell);
-        });
+            });
         if started.is_err() {
             tracing::warn!("the thread that tells Finder did not start; the next tick tells it");
         }
@@ -584,7 +599,10 @@ mod tests {
             });
         });
         assert_eq!(port.signals(), 1);
-        assert_eq!(port.containers(), vec![Container::Top, Container::Folder("docs".into())]);
+        assert_eq!(
+            port.containers(),
+            vec![Container::Top, Container::Folder("docs".into())]
+        );
     }
 
     /// A tick's own signal went out already: it asks for the folders only.
@@ -610,7 +628,9 @@ mod tests {
             tell_finder(FinderTell {
                 working_set: true,
                 ids: Vec::new(),
-                containers: (0..MAX_CONTAINERS + 5).map(|n| Container::Folder(format!("f-{n}"))).collect(),
+                containers: (0..MAX_CONTAINERS + 5)
+                    .map(|n| Container::Folder(format!("f-{n}")))
+                    .collect(),
             });
         });
         assert_eq!(port.containers().len(), MAX_CONTAINERS);
@@ -628,7 +648,11 @@ mod tests {
                 containers: vec![Container::Top],
             });
         });
-        assert_eq!(busy.asked(), 2 * BUSY_TRIES, "the working set and the one folder, each asked BUSY_TRIES times");
+        assert_eq!(
+            busy.asked(),
+            WORKING_SET_TRIES + CONTAINER_TRIES,
+            "the working set, then the one folder, each asked again while the gate is busy"
+        );
     }
 
     /// No test port on this thread: nothing is asked of anyone (a test that does not opt in moves no other test's count).
