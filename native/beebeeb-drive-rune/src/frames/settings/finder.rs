@@ -40,6 +40,11 @@ pub const KEPT_WHY: &str = "Files that hadn’t reached your vault yet were kept
 pub const TURN_OFF_FAILED: &str = "Couldn’t turn off Beebeeb in Finder";
 pub const TURNING_OFF: &str = "Turning off…";
 
+/// What "Open System Settings" asks the shell to open: System Settings › General › Login Items & Extensions
+/// (`shell::settings_open_finder`). The Files window's prompt for a Finder that is turned off asks for the same
+/// place, by this name (`frames::global::finder_off`).
+pub const OPEN_SYSTEM_SETTINGS: &str = "login-items-and-extensions";
+
 /// The failed turn-off's line: what macOS said, then the one thing to do.
 pub fn turn_off_failed_why(error: &str) -> String {
     let error = error.trim().trim_end_matches('.');
@@ -369,7 +374,7 @@ pub fn press(s: &mut State, press: Press) {
         Press::TryAgain => {
             crate::engine_host::finder_setup::try_again();
         }
-        Press::OpenSystemSettings => ui.ask(Intent::Open("login-items-and-extensions")),
+        Press::OpenSystemSettings => ui.ask(Intent::Open(OPEN_SYSTEM_SETTINGS)),
         Press::ShowApp => ui.ask(Intent::Open("finder-show-app")),
         Press::OpenInFinder => ui.ask(Intent::Open("finder-open")),
         Press::CopyDetails => {
@@ -453,7 +458,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         };
         buttons.push(button(p, emphasis));
     }
-    let mut status = Item::new(Some(tone_icon), "Finder").sub(page.says());
+    // The second lines wrap: beside three buttons or a value and a button they have little room, and a sentence the
+    // person has to read ("Nothing syncs while Beebeeb is turned off in System Settings.") must not end in "…".
+    let mut status = Item::new(Some(tone_icon), "Finder").sub(page.says()).wrapped();
     if page.view.setup == FinderSetup::Failed && page.view.attempt > 0 && page.view.max_attempts > 0 {
         status = status.trailing(Trailing::Mono(format!(
             "{} of {}",
@@ -481,7 +488,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         (false, true) => ("Paused", Press::ResumeSync),
         (false, false) => (engine_says.as_str(), Press::PauseSync),
     };
-    let mut sync_item = Item::new(Some(&ic::SYNC), "Sync").sub(says);
+    let mut sync_item = Item::new(Some(&ic::SYNC), "Sync").sub(says).wrapped();
     if off {
         sync_item = sync_item.trailing(Trailing::Value(SYNC_PAUSED_OFF.into()));
     }
@@ -498,6 +505,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             1,
             &Item::new(Some(&ic::FOLDER), KEPT_TITLE)
                 .sub(format!("{KEPT_WHY} {folder}"))
+                .wrapped()
                 .ruled(),
             vec![
                 button(Press::KeptShow, Emphasis::Plain),
