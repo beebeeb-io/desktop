@@ -102,7 +102,11 @@ fn email(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head(back, 1, "Email", t)
         .child(au::heading(
             "Create your Beebeeb account",
-            Some(concat!("Start with your email. Everything you store is encrypted on ", beebeeb_engine::device_word!(), " before it leaves it, so we can't read any of it. The same account works in Drive, Pass, VPN, Chat and Mail.")),
+            Some(concat!(
+                "Start with your email. Everything you store is encrypted on ",
+                beebeeb_engine::device_word!(),
+                " before it leaves it, so we can't read any of it. The same account works in Drive and Pass."
+            )),
             false,
             t,
         ))

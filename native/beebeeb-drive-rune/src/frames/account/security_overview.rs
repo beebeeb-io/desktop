@@ -331,7 +331,12 @@ fn app_lock_row(facts: &SecurityFacts, t: &Theme) -> Option<El> {
         } else if on {
             how.to_string()
         } else {
-            concat!("Off: anyone using ", beebeeb_engine::device_word!(), " can open Beebeeb")
+            concat!(
+                "Off: anyone using ",
+                beebeeb_engine::device_word!(),
+                " can open Beebeeb"
+            )
+            .to_string()
         }),
         controls,
         t,
@@ -477,9 +482,17 @@ fn sign_out(facts: &SecurityFacts, t: &Theme) -> Option<El> {
         Some("Sign out"),
         rows,
         Some(if all {
-            concat!("Signing out of Drive signs out Drive on ", beebeeb_engine::device_word!(), " only. The other Beebeeb apps stay signed in.")
+            concat!(
+                "Signing out of Drive signs out ",
+                beebeeb_engine::device_word!(),
+                " only. The other Beebeeb apps stay signed in."
+            )
         } else {
-            concat!("Signing out of Drive signs out Drive on ", beebeeb_engine::device_word!(), " only.")
+            concat!(
+                "Signing out of Drive signs out ",
+                beebeeb_engine::device_word!(),
+                " only."
+            )
         }),
         true,
         t,
@@ -529,6 +542,27 @@ pub fn arrive(ui: &mut super::AccountUi) {
     }
 }
 
+/// What "Sign out of Drive" says it does, word for word what the sign-out does: this computer only (the account's other
+/// devices keep their sessions), the data on it stays, and the key that opens it is asked for again (a sign-out removes
+/// the key this computer kept, so the next sign-in asks for the master key, the 12 words). Drive is the one app here:
+/// no other product is promised. Pinned in `tests_security.rs`.
+pub(super) const SIGN_OUT_THIS_APP_WORDS: &str = concat!(
+    "This signs out ",
+    beebeeb_engine::device_word!(),
+    " only. Your other devices stay signed in. Your data stays encrypted on ",
+    beebeeb_engine::device_word!(),
+    "; to open it again, sign in and enter your master key (12 words)."
+);
+
+/// The same for "Sign out of all Beebeeb apps" (drawn only where a source can do it; the engine's cannot).
+pub(super) const SIGN_OUT_ALL_APPS_WORDS: &str = concat!(
+    "Drive and Pass on ",
+    beebeeb_engine::device_word!(),
+    " are signed out. Their data stays encrypted on ",
+    beebeeb_engine::device_word!(),
+    "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
+);
+
 /// The page, and the confirm or the menu over it when one is open. `signing`: where a sign-out asked from the
 /// confirm stands.
 pub fn pane(
@@ -543,7 +577,7 @@ pub fn pane(
     let over = match dialog {
         Some(Dialog::SignOutApp) if facts.can_sign_out => Some(sign_out_confirm(
             "Sign out of Drive?",
-            concat!("This signs out Drive on ", beebeeb_engine::device_word!(), " only. Drive, VPN, Chat and Mail stay signed in. Your data stays encrypted on ", beebeeb_engine::device_word!(), "; signing in again opens it."),
+            SIGN_OUT_THIS_APP_WORDS,
             "Sign out",
             false,
             signing,
@@ -552,7 +586,7 @@ pub fn pane(
         )),
         Some(Dialog::SignOutAllApps) if facts.can_sign_out_all => Some(sign_out_confirm(
             concat!("Sign out of all Beebeeb apps on ", beebeeb_engine::device_word!(), "?"),
-            concat!("Drive, Pass, VPN, Chat and Mail on ", beebeeb_engine::device_word!(), " are signed out. Their data stays encrypted on ", beebeeb_engine::device_word!(), "; signing in again opens it. Your other devices stay signed in."),
+            SIGN_OUT_ALL_APPS_WORDS,
             "Sign out of all",
             true,
             signing,

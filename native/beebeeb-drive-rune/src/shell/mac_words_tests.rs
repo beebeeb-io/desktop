@@ -141,3 +141,59 @@ fn the_board_words_still_trip_the_check() {
     assert!(windows_word("Your PC's password works").is_some());
     assert!(windows_word("Your Mac's password works if Touch ID doesn't").is_none());
 }
+
+/// Fix-all 2, item 15a: the Mac app is Drive; VPN, Chat and Mail are not apps this person has (they are in design), so no
+/// sentence of the sign-in, create-account and account screens promises them ("Drive, VPN, Chat and Mail stay signed
+/// in"). A scan of the screens' own sources, in the manner of `windows_word`: the list form is what the screens wrote.
+/// What a device's own app list may say ("Drive, Pass") and the names the code reads from the server are not a promise.
+#[test]
+fn no_screen_promises_vpn_chat_or_mail_apps() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources: Vec<std::path::PathBuf> = vec![root.join("ui/au.rs")];
+    for dir in ["frames/signin", "frames/account"] {
+        let mut stack = vec![root.join(dir)];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("a screen folder") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    // Test files hold what the screens must NOT say; the board's fixture is the design's own data.
+                    if !(name.contains("tests") || name == "board.rs") {
+                        sources.push(path);
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for path in sources {
+        let text = std::fs::read_to_string(&path).expect("a screen source");
+        for (n, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            if ["VPN, Chat", "Chat and Mail", "Drive, VPN"]
+                .iter()
+                .any(|w| line.contains(w))
+            {
+                found.push(format!(
+                    "{}:{}",
+                    path.strip_prefix(&root).unwrap_or(&path).display(),
+                    n + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "screens that promise apps this one does not have:\n{}",
+        found.join("\n")
+    );
+}

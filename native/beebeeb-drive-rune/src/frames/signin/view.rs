@@ -15,7 +15,7 @@ use crate::ui::kit;
 use crate::State;
 
 const PRODUCT: &str = "Drive";
-const ONE_ACCOUNT: &str = "One Beebeeb account for Drive, Pass, VPN, Chat and Mail.";
+const ONE_ACCOUNT: &str = "One Beebeeb account for Drive and Pass.";
 pub(super) const GENERIC_FAILURE: &str = "We couldn't sign you in. Nothing was unlocked.";
 
 /// Item 15b (run 2 and run 3, "sign in while the API is unreachable"): a gateway or proxy in front of the API answered

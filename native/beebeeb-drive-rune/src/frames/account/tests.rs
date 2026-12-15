@@ -259,7 +259,9 @@ fn signing_out_is_confirmed_and_enter_is_cancel() {
     assert_eq!(rt.state.account.dialog, Some(Dialog::SignOutApp));
     assert_eq!(info(&rt, "dlg").role, "dialog");
     assert_eq!(name(&rt, "dlg"), "Sign out of Drive?");
-    assert!(says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out Drive on this PC only.")));
+    assert!(
+        says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out this PC only."))
+    );
     // Enter is Cancel (the safe choice): nothing is signed out, nothing is asked of the shell.
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.dialog, None);
