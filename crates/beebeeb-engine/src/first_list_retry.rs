@@ -8,11 +8,12 @@
 //! request at all, was counted as a good check, so the status line said "Up to date" under that banner.
 //!
 //! Now (this module, `engine_bridge::syncflow`, `runner`, `engine_status`):
-//! - A first list that failed because the line or the server did not answer (offline, a timeout, a dropped connection, a
-//!   5xx, a 429 or 503 that says for how long) is asked for again after 2, 5, 10, 20 and 40 s, and then every 60 s
-//!   ([`LADDER_SECS`]), each wait with up to a quarter more (the jitter the 429 pause has), and never shorter than a
-//!   `Retry-After` the server sent. The runner's loop wakes at the end of the wait ([`retry_at`]), not at the next 30 s
-//!   tick. A good list ends it (`StateDb::note_snapshot_ok`), and the ladder starts over.
+//! - A first list that failed because the line or the server did not answer (offline, a timeout, a dropped connection,
+//!   an answer that broke off, a 5xx, a 429 or 503 that says for how long) is asked for again after 2, 5, 10, 20 and
+//!   40 s, and then every 60 s ([`LADDER_SECS`]), each wait with up to a quarter more (the jitter the 429 pause has),
+//!   and never shorter than a `Retry-After` the server sent. The runner's loop wakes at the end of the wait
+//!   ([`retry_at`]), not at the next 30 s tick. A good list ends it (`StateDb::note_snapshot_ok`), and the ladder
+//!   starts over.
 //! - Any other failure (a list that arrived and is not the list's shape, a refused session, a local error) keeps dm-110's
 //!   slow back-off: asking again in seconds would fetch the same ten megabytes again and again for nothing.
 //! - Try again (`TransferBoard::ask_retry_now`) lifts the back-off and the loop pulls at once ([`on_tick_wake`]): one
@@ -70,10 +71,24 @@ pub(crate) fn retry_after_of(error: &anyhow::Error) -> Option<i64> {
 }
 
 /// Is this failure the line's or the server's: nothing answered usefully (offline, a timeout, a dropped connection, a 5xx),
-/// or the server asked to be left alone for a while? Those are cured by waiting, so they take the fast ladder.
+/// an answer that broke off ([`broke_off`]), or the server asked to be left alone for a while? Those are cured by waiting,
+/// so they take the fast ladder.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn is_the_lines_or_the_servers(error: &anyhow::Error) -> bool {
-    crate::link_health::classify_error(error).is_some() || retry_after_of(error).is_some()
+    crate::link_health::classify_error(error).is_some() || retry_after_of(error).is_some() || broke_off(error)
+}
+
+/// An answer that did not come whole: the request went out and the transport failed under it, whatever the error says
+/// of why (a closed connection, a cut stream, a reset: which of them the client names depends on the proxy in between,
+/// and `link_health` recognises only some). Production on 2026-12-14 dropped the connection after every byte of the list:
+/// no status, "error decoding response body". A request that was never built, a redirect loop and a status the server
+/// gave are not this.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn broke_off(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|e| e.status().is_none() && !e.is_builder() && !e.is_redirect())
 }
 
 /// A first list failed with `error` at `now` (unix seconds): keeps when the next try is, says it, and returns the seconds

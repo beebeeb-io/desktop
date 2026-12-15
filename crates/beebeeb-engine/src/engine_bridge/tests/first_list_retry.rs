@@ -11,6 +11,7 @@
 use super::*;
 use crate::test_api::{FakeApi, Handler, Reply};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 const KEY: [u8; 32] = [57u8; 32];
 const SNAPSHOT: &str = "GET /api/v1/sync/snapshot";
@@ -135,6 +136,89 @@ async fn a_failure_that_waiting_a_little_does_not_cure_keeps_the_slow_wait() {
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
     let (least_wait, _) = failed_tick(&bridge, dir.path()).await;
     assert!(least_wait > 30, "the first rung of the slow wait is 60 s: {least_wait}");
+}
+
+/// Ways the answer of a list can break off, as what a server writes before it closes the connection. What production
+/// did on 2026-12-14 (its compression layer polled a streamed body past its end, and the panic dropped the connection) is
+/// the third: every byte of the list, never the end of the body. The client has no status to report then, only a body that
+/// was cut ("error decoding response body"), and what it names as the reason depends on the proxy in between.
+const BROKEN_ANSWERS: [(&str, &str); 5] = [
+    (
+        "a length that is more than comes",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4096\r\nconnection: close\r\n\r\n{\"seq_id\":1,\"nodes\":[",
+    ),
+    (
+        "a chunk cut in the middle",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n40\r\n{\"seq_id\":1,\"nodes\":[",
+    ),
+    (
+        "every byte of the list and never the end of the body",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n17\r\n{\"seq_id\":1,\"nodes\":[]}\r\n",
+    ),
+    (
+        "a chunk that is not the length it says",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n14\r\n{\"seq_id\":1,\"nodes\":[]}\r\n",
+    ),
+    (
+        "the head and nothing of the body",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+    ),
+];
+
+/// A server that writes `answer` to every request and closes the connection; the flag stops it. The count is the
+/// requests it answered.
+fn breaking_server(answer: &'static str) -> (String, Arc<std::sync::atomic::AtomicBool>, Arc<AtomicU32>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits = Arc::new(AtomicU32::new(0));
+    let (stopped, counted) = (stop.clone(), hits.clone());
+    std::thread::spawn(move || {
+        while !stopped.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut head = [0u8; 4096];
+            let _ = stream.read(&mut head);
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    (base, stop, hits)
+}
+
+/// An answer that never comes whole is the line's or the server's failure, not a list that is the wrong shape: waiting
+/// cures it, so it takes the fast ladder, whichever way it broke off. (Without this, the failure that started this row,
+/// a server that dropped the connection under every list, would have waited 60 s for its first retry.)
+#[tokio::test]
+async fn a_list_whose_answer_breaks_off_is_asked_for_again_on_the_fast_ladder() {
+    for (what, answer) in BROKEN_ANSWERS {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, stop, hits) = breaking_server(answer);
+        let bridge = test_bridge_with_api(&dir.path().join("state.db"), base, KEY);
+        let (least_wait, most_wait) = failed_tick(&bridge, dir.path()).await;
+        assert!(
+            most_wait >= 2 && least_wait <= 3,
+            "{what}: the first rung, {least_wait}..={most_wait}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "{what}: the client read the body again twice before it gave up"
+        );
+
+        bridge.db().expire_snapshot_hold_for_test().unwrap();
+        let (least_wait, most_wait) = failed_tick(&bridge, dir.path()).await;
+        assert!(
+            most_wait >= 5 && least_wait <= 7,
+            "{what}: the second rung, {least_wait}..={most_wait}"
+        );
+        stop.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Try again inside a wait: the wait is lifted before the pull, so the tick asks the server at once (one press, one
