@@ -27,6 +27,9 @@ pub mod crash;
 #[cfg(test)]
 mod crash_tests;
 pub(crate) mod redact;
+pub mod report;
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod tests;
 

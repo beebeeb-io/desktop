@@ -337,30 +337,39 @@ pub fn live_rows(db: &StateDb) -> Result<Vec<FileEntry>, DriveError> {
 
 /// [`live_rows`] with each row's effective pinned flag, from the same read.
 pub fn live_rows_pinned(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, DriveError> {
-    let rows = db.file_overview_rows().map_err(DriveError::db)?;
+    Ok(live_rows_dated(db)?
+        .into_iter()
+        .map(|(entry, pinned, _)| (entry, pinned))
+        .collect())
+}
+
+/// [`live_rows_pinned`] with each row's `server_created_at` (the server's creation time, `None` while no list carried
+/// it), from the same read: Photos dates a photo by it.
+pub fn live_rows_dated(db: &StateDb) -> Result<Vec<(FileEntry, bool, Option<i64>)>, DriveError> {
+    let rows = db.file_overview_rows_dated().map_err(DriveError::db)?;
     let mut kept = Vec::new();
     // Per (kind, path): the best row the server has not confirmed, kept only when no server row shares the path.
-    let mut unsent: HashMap<(bool, String), (FileEntry, bool)> = HashMap::new();
+    let mut unsent: HashMap<(bool, String), (FileEntry, bool, Option<i64>)> = HashMap::new();
     let mut served: HashSet<(bool, String)> = HashSet::new();
-    for (entry, pinned) in rows {
+    for (entry, pinned, created) in rows {
         if entry.status == FileStatus::Trashing {
             continue;
         }
         let path = entry.path.trim_matches('/').to_lowercase();
         if path.is_empty() {
-            kept.push((entry, pinned));
+            kept.push((entry, pinned, created));
             continue;
         }
         let key = (entry.is_dir(), path);
         if entry.remote_updated_at > 0 {
             served.insert(key);
-            kept.push((entry, pinned));
+            kept.push((entry, pinned, created));
             continue;
         }
         match unsent.get(&key) {
-            Some((best, _)) if !prefer(&entry, best) => {}
+            Some((best, _, _)) if !prefer(&entry, best) => {}
             _ => {
-                unsent.insert(key, (entry, pinned));
+                unsent.insert(key, (entry, pinned, created));
             }
         }
     }
@@ -645,24 +654,35 @@ pub fn recent(db: &StateDb, limit: usize) -> Result<Vec<DriveItem>, DriveError> 
     Ok(out)
 }
 
+/// The date a photo is listed by: the server's creation time when a list carried it (for a backed-up photo the capture
+/// time its device gave), else the row's own modified time. Never what a later operation (a thumbnail, a rename) did.
+pub fn photo_date(modified_at: i64, server_created_at: Option<i64>) -> i64 {
+    server_created_at.filter(|at| *at > 0).unwrap_or(modified_at)
+}
+
 /// `drive_photos`: images and videos, newest first, a page at a time. The cursor is an offset.
-/// `takenAt` is the modified time: the capture time is inside the encrypted file, not in the mirror.
+/// `takenAt` is the date the mirror holds for the photo ([`photo_date`]): the capture time inside the encrypted file is
+/// not in the mirror, the creation time the uploading device gave is.
 pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveError> {
     let start: usize = match cursor {
         None => 0,
         Some(c) => c.parse().map_err(|_| DriveError::Failed("cursor"))?,
     };
-    let mut rows: Vec<FileEntry> = live_rows(db)?
+    let mut rows: Vec<(FileEntry, i64)> = live_rows_dated(db)?
         .into_iter()
-        .filter(|r| !r.is_dir() && is_photo_or_video(&leaf_name(r)))
+        .filter(|(r, _, _)| !r.is_dir() && is_photo_or_video(&leaf_name(r)))
+        .map(|(r, _, created)| {
+            let date = photo_date(r.modified_at, created);
+            (r, date)
+        })
         .collect();
-    rows.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then_with(|| a.path.cmp(&b.path)));
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)));
     let total = rows.len();
     let mut entries = Vec::new();
-    for entry in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
+    for (entry, date) in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
         let item = item_for_entry(db, &entry)?;
         entries.push(PhotoEntry {
-            taken_at: item.modified_at.clone(),
+            taken_at: iso(date),
             item,
         });
     }

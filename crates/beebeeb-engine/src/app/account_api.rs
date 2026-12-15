@@ -1,5 +1,6 @@
-//! The account as Beebeeb holds it, for a host without a UI toolkit (the native Account and Devices and sessions
-//! panes): who is signed in, the plan, the account's sessions, and ending a session of another device.
+//! The account as Beebeeb holds it, for a host without a UI toolkit (the native Account, Sign-in and security and
+//! Devices and sessions panes): who is signed in, the plan, the account's sessions and sign-in security, and ending a
+//! session of another device.
 //!
 //! Every method BLOCKS on the handle's runtime: call it from a worker thread, never from the UI thread.
 //!
@@ -31,7 +32,7 @@ use zeroize::Zeroizing;
 use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
-use crate::account_dto::{AccountProfile, AccountSessionList, Subscription};
+use crate::account_dto::{AccountProfile, AccountSecurity, AccountSessionList, SecurityScore, Subscription};
 use crate::api_client::{ApiClient, DesktopApiError};
 
 /// An answer, and the session it was made for.
@@ -59,6 +60,16 @@ pub struct AccountBasics {
     /// `Ok(None)`: no name was set.
     pub display_name: Result<Option<String>, AccountCallError>,
     pub subscription: Result<Subscription, AccountCallError>,
+}
+
+/// What Sign-in and security draws from Beebeeb ([`Engine::account_security`]): the two reads that hold it, each with
+/// its own failure, so a host can draw what answered. Dates and counts only: nothing here names a person.
+#[derive(Debug, Clone)]
+pub struct AccountSecurityRead {
+    /// `GET /api/v1/account/security`: when the password was last changed, two-factor, the passkeys.
+    pub security: Result<AccountSecurity, AccountCallError>,
+    /// `GET /api/v1/account/security-score`: the score's steps and the server's `honest` block.
+    pub score: Result<SecurityScore, AccountCallError>,
 }
 
 /// How a sign-out of one session ended ([`Engine::end_account_session`]).
@@ -103,6 +114,29 @@ impl<C: CredentialStores> Engine<C> {
             |basics| {
                 basics.display_name == Err(AccountCallError::SessionEnded)
                     || matches!(basics.subscription, Err(AccountCallError::SessionEnded))
+            },
+        )
+    }
+
+    /// Everything Sign-in and security draws that Beebeeb alone knows, asked at the same time on ONE client under one
+    /// session check: the Security read (`GET /api/v1/account/security`: when the password was last changed,
+    /// two-factor, how many passkeys) and the score (`GET /api/v1/account/security-score`: its steps and the server's
+    /// `honest` block). Each answer carries its own failure, so the page draws what came.
+    ///
+    /// The two requests are ONE call for the run of 401s: a 401 on either is one refusal (and the call answers
+    /// [`AccountCallError::SessionEnded`], with nothing of the account), never two.
+    pub fn account_security(&self) -> Result<Stamped<AccountSecurityRead>, AccountCallError> {
+        self.account_read_noting(
+            |api| async move {
+                let (security, score) = futures_util::future::join(api.account_security(), api.security_score()).await;
+                Ok(AccountSecurityRead {
+                    security: security.map_err(|error| kind_of(&error)),
+                    score: score.map_err(|error| kind_of(&error)),
+                })
+            },
+            |read| {
+                matches!(read.security, Err(AccountCallError::SessionEnded))
+                    || matches!(read.score, Err(AccountCallError::SessionEnded))
             },
         )
     }

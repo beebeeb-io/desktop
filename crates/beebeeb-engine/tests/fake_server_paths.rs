@@ -444,8 +444,13 @@ fn two_factor_turns_on_with_the_first_code_and_off_with_a_current_one() {
     assert_eq!((status, codes["backup_codes"].as_array().unwrap().len()), (200, 3));
     assert_eq!(
         get(&fake, &account, "/api/v1/account/security-score").1["score"],
-        5,
-        "two-factor is the fifth factor"
+        3,
+        "two-factor is the third step of the server's score"
+    );
+    assert_eq!(
+        get(&fake, &account, "/api/v1/account/security").1["two_factor"]["totp"],
+        true,
+        "and the Security read says the authenticator is on"
     );
     assert_eq!(
         post(&fake, &account, "/api/v1/auth/2fa/disable", json!({ "code": "123456" })).0,
@@ -485,7 +490,11 @@ fn the_activity_score_region_and_flag_routes_read_in_the_clients_shapes() {
     assert_eq!(activity.events.len(), 1);
     assert_eq!(activity.summary.active_sessions, 1);
     let score = rt.block_on(client.security_score()).unwrap();
-    assert_eq!((score.score, score.factors.len()), (4, 5));
+    assert_eq!((score.score, score.factors.len()), (2, 3));
+    assert_eq!(score.honest.and_then(|honest| honest.totp_enabled), Some(false));
+    let security = rt.block_on(client.account_security()).unwrap();
+    assert_eq!(security.password_changed_at, None, "this fake records no day");
+    assert_eq!(security.two_factor.and_then(|two| two.passkeys), Some(0));
     let feed = rt.block_on(client.activity_feed(Some(1), Some(1))).unwrap();
     assert_eq!((feed.events.len(), feed.total), (1, 2));
     let page2 = rt.block_on(client.activity_feed(Some(2), Some(1))).unwrap();

@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
-use beebeeb_engine::app::viewer_api::{LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile};
+use beebeeb_engine::app::viewer_api::{LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave};
 use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
@@ -101,7 +101,7 @@ mod lock;
 pub(super) use change::this_pc;
 #[path = "viewer_read.rs"]
 mod where_from;
-use where_from::{Recorded, read};
+use where_from::{Recorded, read, read_for};
 
 #[cfg(test)]
 #[path = "viewer_office_tests.rs"]
@@ -150,6 +150,18 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<OpenedFile, OpenFileError>;
     /// [`Engine::open_local_copy_in_memory`]: the copy on this PC, read into memory. No network. A worker's.
     fn local(&self, file_id: &str, max_bytes: u64, cancel: &AtomicBool) -> Result<LocalCopy, OpenFileError>;
+    /// [`Engine::open_local_copy_for_opening`]: [`ViewerEngine::local`] for the engine's opening `opening`
+    /// ([`ViewerEngine::begin_opening`]), which carries on a save of the file that waits for its upload when that is
+    /// the copy read. Default: `local`.
+    fn local_for(
+        &self,
+        file_id: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        _opening: u64,
+    ) -> Result<LocalCopy, OpenFileError> {
+        self.local(file_id, max_bytes, cancel)
+    }
     /// Sync runs for the account's folder on this PC ([`Engine::is_syncing`]): the system can open a file kept
     /// there.
     fn is_syncing(&self) -> bool;
@@ -208,6 +220,13 @@ pub trait ViewerEngine: Send + Sync + 'static {
         None
     }
     fn edit_facts(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<EditFacts> {
+        None
+    }
+    /// [`Engine::viewer_save_landed`], for the engine's opening `opening`: the version the latest save of the opening
+    /// that was answered queued or uploading became, once its own upload has landed. `None`: not landed (or not known).
+    /// What the window says "saved as version N" from: never [`EditFacts::version`], which after an earlier save of the
+    /// same opening is that save's. Default: not known.
+    fn save_landed(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<i64> {
         None
     }
     /// [`Engine::set_kept_for`]. A worker's.
@@ -514,6 +533,16 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         self.engine.open_local_copy_in_memory(file_id, max_bytes, cancel)
     }
 
+    fn local_for(
+        &self,
+        file_id: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        opening: u64,
+    ) -> Result<LocalCopy, OpenFileError> {
+        self.engine.open_local_copy_for_opening(file_id, max_bytes, cancel, opening)
+    }
+
     fn is_syncing(&self) -> bool {
         self.engine.is_syncing()
     }
@@ -607,6 +636,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn edit_facts(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<EditFacts> {
         self.engine.edit_facts_for(session, file_id, opening).ok()
+    }
+
+    fn save_landed(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<i64> {
+        self.engine.viewer_save_landed(session, file_id, opening).ok().flatten()
     }
 
     fn set_kept(&self, session: SessionGeneration, file_id: &str, kept: bool) -> Result<(), ()> {
@@ -1256,6 +1289,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     ) -> bool {
         let (engine, file_id) = (self.engine.clone(), opening.file_id.clone());
         let (cancel, progress) = (opening.cancel.clone(), opening.progress.clone());
+        let epoch = opening.epoch;
         std::thread::Builder::new()
             .name("viewer-open".into())
             .spawn(move || {
@@ -1272,9 +1306,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 // A panic in this worker must not leave the view on "Decrypting" for good: it answers Failed.
                 let (answer, document): (Answer, Option<viewer_pdf::Session>) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // This opening carries on a save of the file that waits for its upload, when that is what
+                        // it reads.
                         let (session, bytes, origin) =
-                            match read(&*engine, &file_id, recorded, IN_MEMORY_MAX, &report, &cancel) {
-                                Ok(read) => read,
+                            match read_for(&*engine, &file_id, recorded, Some(epoch), IN_MEMORY_MAX, &report, &cancel) {
+                                Ok(read) => (read.session, read.bytes, read.origin),
                                 Err(error) => return (Err(error), None),
                             };
                         // A picture with no server thumbnail gets one made from these bytes (on a worker of its own).
@@ -1688,6 +1724,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_create(folder, name, kind, template)
     }
 
+    fn unsent_save(&self, file_id: &str) -> Option<crate::frames::viewers::source::UnsentSave> {
+        self.office_unsent_save(file_id)
+    }
+
     fn recovery(&self, file_id: &str) -> Option<crate::frames::viewers::source::RecoveryOffer> {
         self.office_recovery(file_id)
     }
@@ -1698,6 +1738,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn discard_recovery(&mut self, file_id: &str) {
         self.office_discard_recovery(file_id)
+    }
+
+    fn discard_unsaved(&mut self, file_id: &str, how: &str) {
+        self.office_discard_unsaved(file_id, how)
     }
 
     fn recovery_pending(&self) -> Vec<(String, String)> {
@@ -1718,7 +1762,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     }
 
     fn next_check(&self) -> Option<std::time::Duration> {
-        self.next_check_due()
+        // Also the answer of the editor, kept from the window for the pixels of a key: looked at again when the hold ends.
+        match (self.next_check_due(), self.office_hold_left()) {
+            (Some(read), Some(hold)) => Some(read.min(hold)),
+            (read, hold) => read.or(hold),
+        }
     }
 
     fn saving(&self) -> bool {

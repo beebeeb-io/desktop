@@ -356,11 +356,11 @@ async fn sync_tick_pull(
                 Ok(applied) => applied,
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
-                    bridge
-                        .db()
-                        .note_snapshot_failed(unix_now_secs(), None)
-                        .map_err(anyhow::Error::from)?;
-                    return Err(e.into());
+                    // Fix-all 2 (04-first-sync): the line's and the server's failures are asked again on a fast
+                    // ladder (2, 5, 10, 20, 40, then 60 s), any other on dm-110's slow back-off.
+                    let e: anyhow::Error = e.into();
+                    crate::first_list_retry::failed(bridge.db(), &e, unix_now_secs()).map_err(anyhow::Error::from)?;
+                    return Err(e);
                 }
             };
             #[cfg(not(target_os = "macos"))]
@@ -768,6 +768,20 @@ pub(super) async fn prepare_owned_sync_op(
     };
     let mut result = op.clone();
     result.payload = prepared.row;
+    // fa2-photos: an op that names neither a version nor a size (a thumbnail flag, a preview flag, a rename, a move)
+    // made no version. The row it was prepared from carries the version and size of this PC's own row (or of the
+    // server's canonical one), and `apply_sync_op` reads "names a version" off the payload it is handed: with those in
+    // it a thumbnail the server stored looked like a new version, stamped this PC's clock as the photo's time and moved
+    // it to "Today" (run 2 of the VM lane). They are taken out again; the apply takes them from the row as it does for
+    // any op that names none.
+    if op.payload["version_number"].as_i64().is_none()
+        && op.payload["size_bytes"].as_i64().is_none()
+        && !op.op_type.ends_with("_create")
+        && let Some(row) = result.payload.as_object_mut()
+    {
+        row.remove("version_number");
+        row.remove("size_bytes");
+    }
     if matches!(op.op_type.as_str(), "file_move" | "folder_move") {
         result.payload["new_parent_id"] = result.payload["parent_id"].clone();
     }

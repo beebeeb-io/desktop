@@ -172,6 +172,26 @@ pub fn version_words() -> String {
     }
 }
 
+/// The release channel this build was cut on (`BEEBEEB_RELEASE_CHANNEL`, set by the release workflow): `stable`, `beta`
+/// or `alpha`; `none` for a build nobody cut on a channel (a test build).
+pub fn channel_words() -> &'static str {
+    match option_env!("BEEBEEB_RELEASE_CHANNEL").map(str::trim) {
+        Some("stable") => "stable",
+        Some("beta") => "beta",
+        Some("alpha") => "alpha",
+        _ => "none",
+    }
+}
+
+/// The commit this build was made from, as About shows it (seven characters), with `-dirty` when the tree had changes.
+/// `None` when the build knows none.
+pub fn commit_words() -> Option<String> {
+    let full = option_env!("BEEBEEB_BUILD_COMMIT").filter(|c| !c.is_empty())?;
+    let dirty = full.ends_with("-dirty");
+    let sha = full.trim_end_matches("-dirty");
+    Some(format!("{}{}", sha.get(..7).unwrap_or(sha), if dirty { "-dirty" } else { "" }))
+}
+
 /// About, from the build itself: the version (a release's number, else "test build"), the commit it was built from,
 /// and the revision of core this engine links. Nothing here is read from a file or the network, and none of it is a
 /// sample. The update check and the channel are left at their rest values here: the updater fills them where this

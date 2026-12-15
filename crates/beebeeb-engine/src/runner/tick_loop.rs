@@ -137,8 +137,44 @@ pub(super) fn finish_tick_payload(
     transfers: &crate::transfer_progress::TransferBoard,
 ) -> crate::engine_status::StatusPayload {
     let outcome = tick_outcome(result, &link.snapshot(), tick_started_at);
+    finish_with(tracker, &outcome, db, transfers)
+}
+
+/// How the pull of a tick that returned `Ok` ended (fix-all 2, 04-first-sync): it came back, it went out and failed (the
+/// tick still returns `Ok`: `sync_tick` swallows a failed `GET /sync/ops`), or none was made (a wait holds the first
+/// list, macOS).
+pub(super) fn pull_of(tick: &crate::engine_bridge::SyncTickOutcome) -> Pull<'_> {
+    if tick.reached_server {
+        Pull::Reached
+    } else if let Some(why) = tick.pull_failure.as_ref() {
+        Pull::Failed(why)
+    } else {
+        Pull::Held
+    }
+}
+
+/// [`finish_tick_payload`] for a tick that returned `Ok`, with how its pull ended: only a pull that came back is a good
+/// check, so no surface says "Up to date" for a first list that has not come or a pull that failed.
+pub(super) fn finish_pulled_tick_payload(
+    tracker: &StatusTracker,
+    pull: Pull<'_>,
+    link: &crate::link_health::LinkMonitor,
+    tick_started_at: i64,
+    db: &StateDb,
+    transfers: &crate::transfer_progress::TransferBoard,
+) -> crate::engine_status::StatusPayload {
+    let outcome = pulled_outcome(&link.snapshot(), tick_started_at, pull);
+    finish_with(tracker, &outcome, db, transfers)
+}
+
+fn finish_with(
+    tracker: &StatusTracker,
+    outcome: &crate::engine_status::Outcome,
+    db: &StateDb,
+    transfers: &crate::transfer_progress::TransferBoard,
+) -> crate::engine_status::StatusPayload {
     let activity = current_activity(db, transfers);
-    let payload = tracker.finish_tick(&outcome, now_secs(), activity);
+    let payload = tracker.finish_tick(outcome, now_secs(), activity);
     if activity.files_remaining == 0 {
         // Nothing left: the batch is over, the next burst starts its bar at 0.
         transfers.reset_batch();

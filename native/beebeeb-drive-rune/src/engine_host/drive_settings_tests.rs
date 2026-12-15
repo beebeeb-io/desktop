@@ -112,8 +112,9 @@ struct Fake {
     /// What each speed step answers (`None`: the step fails offline), and the steps asked.
     speed_answers: Mutex<Vec<Option<SpeedFigure>>>,
     speed_asked: Mutex<Vec<SpeedStep>>,
-    /// What an export answers.
+    /// What an export answers, and what the window handed it to put in the file.
     bundle_answer: Mutex<Result<SavedBundle, BundleRefused>>,
+    bundle_hosts: Mutex<Vec<HostFacts>>,
 }
 
 impl Fake {
@@ -157,6 +158,7 @@ impl Fake {
             speed_answers: Mutex::new(Vec::new()),
             speed_asked: Mutex::new(Vec::new()),
             bundle_answer: Mutex::new(Err(BundleRefused::NoQueue)),
+            bundle_hosts: Mutex::new(Vec::new()),
         })
     }
 
@@ -275,7 +277,8 @@ impl DriveEngine for Fake {
         }
         answers.remove(0).ok_or(AccountCallError::Offline)
     }
-    fn export_bundle(&self, _session: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
+    fn export_bundle(&self, _session: SessionGeneration, host: &HostFacts) -> Result<SavedBundle, BundleRefused> {
+        self.bundle_hosts.lock().unwrap().push(host.clone());
         self.bundle_answer.lock().unwrap().clone()
     }
 }
@@ -510,6 +513,35 @@ fn the_sync_pane_reads_the_view_and_changes_go_to_the_engine_and_the_platform() 
     settle(&mut source);
     assert!(platform.autostart_enabled().unwrap());
     assert!(source.sync().open_at_login);
+}
+
+/// Fix-all 2 (04-first-sync): the Sync pane, and the Finder page that shows the same words, never say "Up to date"
+/// for a first list that did not come or a pull that failed: they say what the engine's tracker said ("Sync stopped"),
+/// and "Up to date" only after the pull that came back.
+#[test]
+fn the_sync_pane_never_says_up_to_date_for_a_first_list_that_failed() {
+    let fake = account();
+    let source = source(&fake, Arc::default());
+    let (before, good) = crate::engine_host::sync::tests::first_list_reports();
+    let states = |status: &beebeeb_engine::engine_status::StatusPayload| {
+        let mut view = fake.view.lock().unwrap();
+        view.reported = Some(status.state);
+        view.last_check_at = status.last_tick_ok_at;
+    };
+    for (what, status) in &before {
+        states(status);
+        assert_eq!(
+            source.sync().status,
+            SyncStatus::Running(crate::ui::status_line::SYNC_STOPPED.to_string()),
+            "after {what}"
+        );
+    }
+    states(&good);
+    assert_eq!(
+        source.sync().status,
+        SyncStatus::Running(crate::ui::status_line::UP_TO_DATE.to_string()),
+        "after the pull came back"
+    );
 }
 
 /// Free up space reaches the engine for downloaded copies only; previews have no engine call.

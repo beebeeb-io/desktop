@@ -30,6 +30,7 @@ pub mod recent;
 pub mod source;
 pub mod storage;
 pub mod storage_location;
+pub mod support;
 pub mod sync;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,8 @@ mod tests_keys;
 mod tests_more;
 #[cfg(test)]
 mod tests_previews;
+#[cfg(test)]
+mod tests_support;
 #[cfg(test)]
 mod tests_truth;
 #[cfg(test)]
@@ -143,6 +146,8 @@ pub struct Menu {
 pub enum Dialog {
     /// General › Help and report a problem (DW-0782).
     ReportProblem,
+    /// Diagnostics › Get help: write to support, or copy its address and a message (fa2-support).
+    GetHelp,
     /// About › Release notes (DW-0789b).
     ReleaseNotes,
     /// Storage › Change limit (DW-0713, DW-0714).
@@ -178,6 +183,8 @@ pub enum Intent {
     RestartToUpdate,
     /// Save the support bundle and open an email to support in the person's email app (DW-0782).
     SaveBundleAndWriteEmail,
+    /// Open an email to support (Get help) in the person's email app: a draft with the app's and the system's version.
+    WriteToSupport,
     /// Put this text on the clipboard (About › Copy: the version lines).
     Copy(String),
     /// Ask the updater whether a newer version exists, now (About › Check now).
@@ -255,6 +262,7 @@ impl SettingsUi {
         self.menu = None;
         self.dialog = None;
         self.toast = None;
+        self.more.help = support::HelpUi::default();
     }
 
     /// Open a limit dialog on the stored limit (DW-0713, DW-0714).
@@ -434,6 +442,12 @@ pub const FRAMES: &[(&str, fn(&mut State))] = &[
         open_on(s, "DW-0701");
     }),
     ("DW-0782", |s| open_on(s, "DW-0782")),
+    // Two states of this app's own (no board frame): the bundle was saved, and Get help.
+    ("DW-0782b", |s| {
+        open_on(s, "DW-0782");
+        s.settings.drive = Box::new(drive::BoardDrive::new().with_bundle_saved());
+    }),
+    ("DW-0782c", |s| open_on(s, "DW-0782c")),
     ("DW-0787", |s| open_on(s, "DW-0787")),
     ("DW-0751", |s| open_on(s, "DW-0751")),
     ("DW-0789", |s| {
@@ -587,6 +601,7 @@ fn local(frame: &str) -> Option<(Pane, Option<Dialog>, Option<MenuKind>)> {
     Some(match frame {
         "DW-0701" | "DW-0781" => (Pane::General, None, None),
         "DW-0782" => (Pane::General, Some(Dialog::ReportProblem), None),
+        "DW-0782c" => (Pane::Diagnostics, Some(Dialog::GetHelp), None),
         "DW-0787" => (Pane::General, None, Some(MenuKind::Theme)),
         "DW-0751" => (Pane::About, None, None),
         "DW-0789" => (Pane::About, None, Some(MenuKind::Channel)),
@@ -783,6 +798,11 @@ pub fn go(s: &mut State, frame: &'static str) {
         Some(Dialog::Limit(which)) => ui.open_limit(which),
         Some(Dialog::Keep) => keep::open(ui),
         Some(Dialog::KeepConfirm) => keep::open_question(ui),
+        // A report starts on no export's answer: one from earlier is not this dialog's.
+        Some(Dialog::ReportProblem) => {
+            ui.drive.forget_bundle();
+            ui.dialog = Some(Dialog::ReportProblem);
+        }
         other => ui.dialog = other,
     }
     if let Some(kind) = menu {

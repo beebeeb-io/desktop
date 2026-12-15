@@ -744,7 +744,30 @@ const STAMPED_NOW_GAP_SECS: i64 = 86_400;
 /// success returns `Some((resolved_rel_path, item_kind))` so the BFS can
 /// recurse into folders using the row's full nested path; returns `None` only
 /// when the row is unusable (empty id / undecryptable name).
+///
+/// fa2-photos: a row that carries the server's `created_at` (a snapshot node, a canonical row) has it kept
+/// ([`StateDb::set_server_created_at`]) whatever the decision above was, even for a row it skips: it is the one date of
+/// a photo that no later operation changes, so Photos dates a photo by it. A row an op made carries none and leaves
+/// the stored one as it is.
 pub(super) fn process_metadata_row(
+    bridge: &EngineBridge,
+    f: &serde_json::Value,
+    parent_rel_path: &str,
+    now_secs: i64,
+    source: RowSource,
+    _conflicts: &mut Vec<ConflictDetected>,
+) -> Result<Option<(String, ItemKind)>, EngineError> {
+    let placed = process_metadata_row_decided(bridge, f, parent_rel_path, now_secs, source, _conflicts)?;
+    if placed.is_some()
+        && let Some(id) = f["id"].as_str()
+        && let Some(created) = json_timestamp_secs(f, &["created_at"]).filter(|at| *at > 0)
+    {
+        bridge.db().set_server_created_at(id, created)?;
+    }
+    Ok(placed)
+}
+
+fn process_metadata_row_decided(
     bridge: &EngineBridge,
     f: &serde_json::Value,
     parent_rel_path: &str,
@@ -938,3 +961,8 @@ mod just_now_dates_tests;
 #[cfg(test)]
 #[path = "name_unreadable_tests.rs"]
 mod name_unreadable_tests;
+
+// fa2-photos: the server's creation time is kept from every list; a thumbnail op moves no photo's times.
+#[cfg(test)]
+#[path = "photo_dates_tests.rs"]
+mod photo_dates_tests;

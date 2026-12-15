@@ -56,6 +56,16 @@ const TAKEN_BEHIND_A_502: u8 = 6;
 /// A sign-out only: something in front of Beebeeb answers 404, and the session stands.
 const A_404_THAT_ENDED_NOTHING: u8 = 7;
 
+/// What Beebeeb answers to the Security page's two reads, as the server's own tests pin them
+/// (`beebeeb-api/tests/it/account_device_security_shapes.rs`, C1 and C3): the engine's contract fixtures, so the page's
+/// values here come from the same bodies the engine's contract tests decode.
+const SCORE_BODY: &str = include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-score-api.json");
+const SECURITY_BODY: &str = include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-api.json");
+const SCORE_BODY_EVERYTHING: &str =
+    include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-score-api-everything.json");
+const SECURITY_BODY_NO_DATE: &str =
+    include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-api-no-date.json");
+
 struct Person {
     account: Arc<FakeAccount>,
     phrase: String,
@@ -96,6 +106,14 @@ struct Server {
     during_failed_read: Hook,
     /// The PC is offline: every request is dropped unanswered (counted in `routes`, answered for nothing).
     offline: Arc<std::sync::atomic::AtomicBool>,
+    /// How `GET /account/security-score` and `GET /account/security` answer (the Security page's own read).
+    score_mode: Arc<AtomicU8>,
+    security_mode: Arc<AtomicU8>,
+    /// The bodies they answer with, one per person: the fixtures of the engine's contract tests.
+    score_body: Arc<Mutex<[Value; 2]>>,
+    security_body: Arc<Mutex<[Value; 2]>>,
+    /// How long both wait before they answer.
+    security_delay_ms: Arc<AtomicU64>,
 }
 
 fn sessions_of_the_first() -> Vec<Value> {
@@ -179,6 +197,14 @@ fn server() -> Server {
     let two_factor_in = two_factor.clone();
     let offline: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     let offline_in = offline.clone();
+    let (score_mode, security_mode) = (Arc::new(AtomicU8::new(ANSWER)), Arc::new(AtomicU8::new(ANSWER)));
+    let (score_mode_in, security_mode_in) = (score_mode.clone(), security_mode.clone());
+    let body = |text: &str| serde_json::from_str::<Value>(text).expect("a fixture is JSON");
+    let score_body = Arc::new(Mutex::new([body(SCORE_BODY), body(SCORE_BODY)]));
+    let security_body = Arc::new(Mutex::new([body(SECURITY_BODY), body(SECURITY_BODY)]));
+    let (score_body_in, security_body_in) = (score_body.clone(), security_body.clone());
+    let security_delay_ms = Arc::new(AtomicU64::new(0));
+    let security_delay_in = security_delay_ms.clone();
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
         if offline_in.load(Ordering::SeqCst) {
             return failed(DROP_CONNECTION).expect("a dropped connection");
@@ -208,8 +234,14 @@ fn server() -> Server {
             // confirms a 401 of any call (review of drive-complete-mac-271).
             "GET /api/v1/auth/me"
                 if authed
-                    && [name_in.load(Ordering::SeqCst), plan, change]
-                        .contains(&SESSION_ENDED) =>
+                    && [
+                        name_in.load(Ordering::SeqCst),
+                        plan,
+                        change,
+                        score_mode_in.load(Ordering::SeqCst),
+                        security_mode_in.load(Ordering::SeqCst),
+                    ]
+                    .contains(&SESSION_ENDED) =>
             {
                 failed(SESSION_ENDED).expect("checked")
             }
@@ -243,6 +275,21 @@ fn server() -> Server {
                     "quota_bytes": if plan == EMPTY { 0 } else { 1_000_000_000_000_i64 },
                     "used_bytes": if first { 240_000_000_000_i64 } else { 1_500_000_000 },
                 }))
+            }),
+            // The Security page's own read: the score with the server's honest block, and the Security read.
+            "GET /api/v1/account/security-score" => failed(score_mode_in.load(Ordering::SeqCst)).unwrap_or_else(|| {
+                if !authed {
+                    return Reply::json(401, json!({}));
+                }
+                std::thread::sleep(Duration::from_millis(security_delay_in.load(Ordering::SeqCst)));
+                Reply::ok(score_body_in.lock().unwrap()[who].clone())
+            }),
+            "GET /api/v1/account/security" => failed(security_mode_in.load(Ordering::SeqCst)).unwrap_or_else(|| {
+                if !authed {
+                    return Reply::json(401, json!({}));
+                }
+                std::thread::sleep(Duration::from_millis(security_delay_in.load(Ordering::SeqCst)));
+                Reply::ok(security_body_in.lock().unwrap()[who].clone())
             }),
             "GET /api/v1/account/sessions" if failed(read).is_some() => {
                 let hook = during_failed_in.lock().unwrap().take();
@@ -328,12 +375,30 @@ fn server() -> Server {
         two_factor,
         during_failed_read,
         offline,
+        score_mode,
+        security_mode,
+        score_body,
+        security_body,
+        security_delay_ms,
     }
 }
 
 impl Server {
     fn asked(&self, route: &str) -> usize {
         self.fake.routes().iter().filter(|r| r.as_str() == route).count()
+    }
+
+    /// What Beebeeb answers person `who`'s two Security reads with, from the text of a fixture each.
+    fn security_says(&self, who: usize, score: &str, security: &str) {
+        let body = |text: &str| serde_json::from_str::<Value>(text).expect("a fixture is JSON");
+        self.score_body.lock().unwrap()[who] = body(score);
+        self.security_body.lock().unwrap()[who] = body(security);
+    }
+
+    /// Both Security reads answer in `mode` (`ANSWER`, `SERVER_ERROR`, ...).
+    fn security_answers(&self, mode: u8) {
+        self.score_mode.store(mode, Ordering::SeqCst);
+        self.security_mode.store(mode, Ordering::SeqCst);
     }
 }
 

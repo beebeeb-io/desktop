@@ -617,6 +617,108 @@ fn an_upload_that_landed_as_a_conflict_leaves_uploading_for_the_conflict_words()
     assert!(!w.drawn().contains("uploading"), "{}", w.drawn());
 }
 
+impl Window {
+    /// Frames for `time`: the window's poll looks at what a save waits for once a second.
+    fn run_for(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            self.settle();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// mac-269 (docx save 3 of 5): the file is at the first save's version, which is the opening's own, while the second
+/// save waits for its upload. The window says "saved as version N" only for the version the server gave THAT save.
+#[test]
+fn a_second_save_waits_for_its_own_upload_and_then_says_the_version_it_was_given() {
+    let mut w = window("second-save");
+    w.sign_in();
+    w.open_in_the_editor();
+
+    // Save 1 lands as version 2.
+    w.helper.answer(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked for the document's bytes", |w| {
+        w.helper.asked_count("save") == 1
+    });
+    w.helper.saved(&edited_version(), 1);
+    w.until("the first save answered", |w| w.edit() == Some((false, false, None)));
+    assert_eq!(w.upload(), 1);
+    w.until("the status says version 2", |w| {
+        w.drawn().contains("saved as version 2")
+    });
+
+    // Save 2: typed again and saved; its upload is not sent. The file stays at 2.
+    w.helper.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    w.until("the second edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked again", |w| w.helper.asked_count("save") == 2);
+    w.helper.saved(&edited_version(), 2);
+    w.until("the second save answered", |w| w.edit() == Some((false, false, None)));
+    assert_eq!(w.local_version(), 2, "the second save has not landed");
+    w.run_for(Duration::from_millis(2_500));
+    assert!(
+        !w.drawn().contains("saved as version 2"),
+        "the second save did not land as 2: {}",
+        w.drawn()
+    );
+    assert!(
+        w.drawn().contains("uploads when online"),
+        "it still says where it is: {}",
+        w.drawn()
+    );
+
+    // Its upload lands as 3: that is what the line and the toast say.
+    assert_eq!(w.upload(), 1);
+    w.until("the status says version 3", |w| {
+        w.drawn().contains("saved as version 3")
+    });
+    assert_eq!(w.toast().as_deref(), Some("Saved as version 3"));
+    assert_eq!(w.local_version(), 3);
+}
+
+/// Two saves pressed before either upload was sent (the second chains behind the first on this PC): the line says "kept
+/// on this PC" for both, never a version, and once both uploads landed it says the second one's version.
+#[test]
+fn two_saves_pressed_before_either_upload_was_sent_end_on_the_second_ones_version() {
+    let mut w = window("two-saves-chained");
+    w.sign_in();
+    w.open_in_the_editor();
+    for revision in 1..=2u64 {
+        w.helper
+            .answer(HostEdit::Edited(Box::new(edited(revision, Dirty::All))));
+        w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+        w.ctrl('s');
+        w.until("the helper is asked for the document's bytes", |w| {
+            w.helper.asked_count("save") == revision as usize
+        });
+        w.helper.saved(&edited_version(), revision);
+        w.until("the save answered", |w| w.edit() == Some((false, false, None)));
+    }
+    assert_eq!(w.local_version(), 1, "neither upload was sent");
+    w.run_for(Duration::from_millis(2_500));
+    assert!(w.drawn().contains("uploads when online"), "{}", w.drawn());
+    assert!(
+        !w.drawn().contains("saved as version"),
+        "no version is said before one landed: {}",
+        w.drawn()
+    );
+    assert!(!w.has("dlg"), "no question about the person's own saves");
+
+    assert_eq!(w.upload(), 2, "both saves were sent");
+    w.until("the status says version 3", |w| {
+        w.drawn().contains("saved as version 3")
+    });
+    assert_eq!(w.toast().as_deref(), Some("Saved as version 3"));
+    assert_eq!(w.local_version(), 3);
+    assert!(!matches!(
+        w.rt.state.viewer.ui.as_ref().map(|ui| &ui.office.over),
+        Some(Some(Over::Conflict(_)))
+    ));
+}
+
 /// New document from Files' New menu: DW-1558 opens, Create makes the document from the template's bytes and the
 /// engine stores it as a new file, which the uploader's pass sends to the fake server.
 #[test]
@@ -1052,3 +1154,219 @@ fn windows_on_the_shared_state_folder_are_one_at_a_time() {
         .expect("the second window is made once the first is gone");
     second.join().unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// mac-268: a discard leaves no draft. The recovery banner and the zoom under it.
+// ---------------------------------------------------------------------------------------------------------------
+
+impl Window {
+    /// The drafts this PC keeps for the account's documents (the window's own source reads the engine's store).
+    fn drafts(&self) -> usize {
+        viewers::office_over::recovery_pending(&self.rt.state).len()
+    }
+
+    /// The document is on screen as the live page of a Word editor: its zoom.
+    fn zoom(&self) -> u16 {
+        use crate::frames::viewers::source::Body;
+        match &self.rt.state.viewer.ui.as_ref().expect("a document is open").file.body {
+            Body::Doc(d) => d.view.zoom,
+            other => panic!("not a live document: {other:?}"),
+        }
+    }
+
+    /// Typing: an edit the helper answered (nothing holds the document now), then the snapshot it hands over once the
+    /// typing paused (the host asks for one after 2 s): this PC keeps the text as a draft.
+    #[track_caller]
+    fn type_and_keep_a_draft(&mut self) {
+        self.helper.answer(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+        self.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+        self.helper.answer(HostEdit::Saved {
+            id: 9_999,
+            purpose: Purpose::Snapshot,
+            revision: 1,
+            content: 1,
+            bytes: Zeroizing::new(edited_version()),
+        });
+        self.until("the snapshot is kept as a draft", |w| w.drafts() == 1);
+    }
+
+    /// The leave question is up over the document (the editor's own: Save, Discard changes, Keep editing).
+    fn leave_question_is_up(&self) -> bool {
+        matches!(
+            self.rt.state.viewer.ui.as_ref().map(|ui| &ui.office.over),
+            Some(Some(Over::Leave))
+        )
+    }
+
+    /// The document is opened again and the offer is looked at: `true` when it offers a kept editing.
+    #[track_caller]
+    fn reopened_offers_a_draft(&mut self) -> bool {
+        self.open_in_the_editor();
+        self.settle();
+        let offered = self
+            .rt
+            .state
+            .viewer
+            .ui
+            .as_ref()
+            .is_some_and(|ui| ui.office.recovery.is_some());
+        assert_eq!(
+            offered,
+            self.has("recovery"),
+            "the banner is drawn exactly when it is offered:\n{}",
+            self.drawn()
+        );
+        offered
+    }
+}
+
+/// mac-268, the real app (47rt2): type, Back, "Discard changes" in the question, open the document again 30 s later: the
+/// banner "Unsaved changes ... from 21:59" was there. Closing the document left the draft the snapshot timer had written.
+#[test]
+fn discard_changes_in_the_leave_question_leaves_no_draft_on_the_back_arrow() {
+    let mut w = window("discard-back");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.type_and_keep_a_draft();
+
+    w.click("back");
+    assert!(
+        w.leave_question_is_up(),
+        "Back with unsaved changes asks first:\n{}",
+        w.drawn()
+    );
+    assert_eq!(w.drafts(), 1, "asking keeps the draft: the person has not answered");
+    w.click("btn-1");
+    assert!(w.rt.state.viewer.ui.is_none(), "Discard changes closes the document");
+    assert_eq!(w.drafts(), 0, "what was discarded is not kept on this PC");
+
+    assert!(!w.reopened_offers_a_draft(), "the document opens again with no banner");
+}
+
+/// The same answer given where the question was raised by leaving through the sidebar (the route moved off the file and
+/// came back to ask), and by the Escape key.
+#[test]
+fn discard_changes_leaves_no_draft_when_the_question_was_raised_by_the_sidebar_or_escape() {
+    let mut w = window("discard-route");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.type_and_keep_a_draft();
+
+    w.click("Photos-row");
+    assert!(w.leave_question_is_up(), "another section asks first:\n{}", w.drawn());
+    w.click("btn-1");
+    assert!(w.rt.state.viewer.ui.is_none());
+    assert_eq!(w.drafts(), 0, "discarded through the sidebar's question");
+    assert!(!w.reopened_offers_a_draft());
+
+    // Escape asks as Back does, and the answer is the same.
+    w.type_and_keep_a_draft();
+    w.rt.update(|s, _| {
+        host::dispatch(s, crate::shell::app::Event::Escape);
+    });
+    w.settle();
+    assert!(w.leave_question_is_up(), "Escape asks first:\n{}", w.drawn());
+    w.click("btn-1");
+    assert_eq!(w.drafts(), 0, "discarded through Escape's question");
+    assert!(!w.reopened_offers_a_draft());
+}
+
+/// Keep editing is not a discard: the draft stays, and so does the editor's way to keep writing it (a crash or a
+/// force-quit with unsaved typing still offers it).
+#[test]
+fn keep_editing_keeps_the_draft_and_a_force_quit_still_offers_it() {
+    let mut w = window("keep-editing");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.type_and_keep_a_draft();
+    w.click("back");
+    assert!(w.leave_question_is_up());
+    w.click("btn-2");
+    assert!(!w.leave_question_is_up(), "Keep editing: back to the document");
+    assert!(w.rt.state.viewer.ui.is_some());
+    assert_eq!(w.drafts(), 1, "Keep editing keeps the draft");
+
+    // The quit's flush seals the last text through the door the editor registered: it still writes.
+    let sink = w
+        .helper
+        .flush_sink()
+        .expect("the editor registered the door the quit seals through");
+    sink(&Zeroizing::new(edited_version()), Some(1));
+    assert_eq!(w.drafts(), 1, "the door is open: Keep editing shut nothing");
+
+    // A force-quit with the document still unsaved: the process just ends, nobody answered anything. What the
+    // snapshot timer and the flush kept is what the next start offers.
+    w.rt.update(|s, _| s.viewer.ui = None);
+    w.settle();
+    assert!(
+        w.reopened_offers_a_draft(),
+        "a crash or a force-quit with unsaved typing still offers recovery"
+    );
+}
+
+/// Closing the window with no b quits, and a quit with unsaved changes asks first. "Discard and quit" drops what was
+/// typed: the quit's own flush (which seals every open editor's unsaved work) must not put its draft back.
+#[test]
+fn discard_and_quit_leaves_no_draft_even_when_the_quit_flush_runs_after() {
+    let mut w = window("discard-quit");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.type_and_keep_a_draft();
+    let sink = w
+        .helper
+        .flush_sink()
+        .expect("the editor registered the door the quit seals through");
+
+    w.rt.update(crate::shell::host::on_close);
+    w.settle();
+    assert!(
+        w.rt.state.viewer.leave.is_some(),
+        "closing with unsaved changes asks first:\n{}",
+        w.drawn()
+    );
+    assert_eq!(w.drafts(), 1, "not answered yet");
+    w.click("btn-2");
+    assert_eq!(w.drafts(), 0, "Discard and quit drops the draft");
+    // The quit hook's flush: the host's worker seals the document's last text through the editor's door.
+    sink(&Zeroizing::new(edited_version()), Some(1));
+    assert_eq!(w.drafts(), 0, "a flush that runs after the answer writes nothing");
+}
+
+/// The zoom a document opens at is the fit-page one: the same with the recovery banner above the page and without it,
+/// and Restore or Discard never moves it (47rt2: 84 % without the banner, 77 % under it, 84 % again once it was gone).
+#[test]
+fn the_page_zoom_is_the_same_with_and_without_the_recovery_banner() {
+    let mut w = window("zoom-banner");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.settle();
+    let plain = w.zoom();
+    assert!(plain > 0, "the page has a zoom");
+
+    // A draft is kept; the document (nothing unsaved in it) closes with it.
+    w.helper.answer(HostEdit::Saved {
+        id: 9_999,
+        purpose: Purpose::Snapshot,
+        revision: 1,
+        content: 1,
+        bytes: Zeroizing::new(edited_version()),
+    });
+    w.until("the snapshot is kept", |w| w.drafts() == 1);
+    w.rt.update(|s, _| viewers::close(s));
+    w.settle();
+    assert!(w.rt.state.viewer.ui.is_none());
+
+    assert!(w.reopened_offers_a_draft(), "the kept editing is offered");
+    assert!(w.has("recovery"));
+    assert_eq!(
+        w.zoom(),
+        plain,
+        "the same zoom with the banner above the page as without it"
+    );
+    w.click("recovery-discard");
+    assert!(!w.has("recovery"), "the banner is gone");
+    assert_eq!(w.zoom(), plain, "and the zoom did not move when it went");
+}
+
+#[path = "unsent_window_tests.rs"]
+mod unsent;

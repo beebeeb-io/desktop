@@ -284,6 +284,10 @@ pub fn office_route_with(name: &str, on: bool, ships: OfficeShips) -> Option<Off
 pub enum OfficePicture {
     /// A whole page or slide, from 0.
     Page { page: u32, zoom_pct: u16, dpi: u16 },
+    /// The page as held at the lowest scale (100 %) under its tiles, drawn only while a tile is still on its way. Its
+    /// own key, not a [`OfficePicture::Page`]: a key typed into the document redraws the tiles at once and this one only
+    /// when typing pauses (`engine_host::viewer_office`), so a whole page is never raster work of a key.
+    Backdrop { page: u32, dpi: u16 },
     /// A [`TILE_PX`] square of that page at that scale.
     Tile {
         page: u32,

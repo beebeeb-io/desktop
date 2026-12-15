@@ -103,12 +103,20 @@ fn the_running_apps_account_draws_loading_then_the_account_and_never_a_sample() 
 }
 
 /// Sign-in and security in the running app: the page with what Beebeeb said for THIS account (two-factor, the
-/// number of devices), and for everything else "not known" or "not available yet": no score, no mark, no
-/// sample value, and nothing to press that is not bound.
+/// number of devices, the score's steps, the password's day and the passkeys), and for everything else "not known"
+/// or "not available yet": no mark and no count from a value that was not read, no sample value, and nothing to
+/// press that is not bound.
 #[test]
 fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     let server = server();
     server.two_factor.lock().unwrap()[0] = Some(true);
+    // An account with an authenticator, two passkeys and a master key Beebeeb vouches for; its password has a day.
+    let security = json!({
+        "password_changed_at": "2026-05-04T10:00:00+00:00",
+        "two_factor": { "totp": true, "passkeys": 2 },
+        "sessions_count": 3,
+    });
+    server.security_says(0, SCORE_BODY_EVERYTHING, &security.to_string());
     let mut rt = window_on(signed_in(&server), SettingsPane::Security);
     let text = |rt: &Runtime<State>, key: &str| {
         rt.elements()
@@ -117,16 +125,19 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
             .and_then(|e| e.text)
             .unwrap_or_default()
     };
-    // The device count and two-factor are two reads, each drawn when it lands (the page never waits on a read):
-    // the test waits on both, not on the count alone (that raced the account read: RC5-3).
+    // The device count, two-factor and the page's own read are separate reads, each drawn when it lands (the page
+    // never waits on a read): the test waits on all of them, not on the count alone (that raced the account read:
+    // RC5-3).
     wait_for(&mut rt, "the page", |rt| {
-        shows(rt, "3 signed in") && text(rt, "item-0-1-sub") == "On"
+        shows(rt, "3 signed in") && text(rt, "item-0-1-sub") == "On" && text(rt, "item-0-2-sub") == "2 passkeys"
     });
     assert!(!has(&rt, "not-built"));
-    assert!(shows(&rt, "Security score not known yet") && shows(&rt, "On"));
-    assert_eq!(text(&rt, "item-0-0-sub"), "Last change not known");
-    assert_eq!(text(&rt, "item-0-2-sub"), "Not known");
-    // The one mark on the page is two-factor's: it is the one state that was read as good.
+    // What Beebeeb said: five steps, all done; the day of the password; the passkeys.
+    assert_eq!(text(&rt, "ring-head"), "5 of 5 security steps done");
+    assert_eq!(text(&rt, "item-0-0-sub"), "Changed on 4 May 2026");
+    assert!(!shows(&rt, "Security score not known yet") && !says_anywhere(&rt, "Last change not known"));
+    // The marks are for what was read as good: two-factor's and the passkeys'. The password's needs its strength,
+    // which Beebeeb never sees: no mark.
     let marks: Vec<String> = rt
         .elements()
         .into_iter()
@@ -134,7 +145,7 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
         .filter_map(|e| e.key)
         .filter(|k| k.ends_with("-check"))
         .collect();
-    assert_eq!(marks, ["item-0-1-check"]);
+    assert_eq!(marks, ["item-0-1-check", "item-0-2-check"]);
     // A state that was read is not also called unavailable.
     assert!(shows(&rt, "Two-factor authentication, On, done"));
     assert!(!shows(&rt, "Two-factor authentication, On, done, Not available yet"));
@@ -143,7 +154,6 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
         "northwind",
         "3 weeks",
         "backup codes",
-        "Nothing to do",
         " of 7",
         &beebeeb_engine::os_words::for_this_os("anyone using this PC"),
     ] {
@@ -164,6 +174,56 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     // Devices and sessions is bound: its row opens it.
     click(&mut rt, "item-1-1");
     wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
+}
+
+/// The page's own read failed, in the running window: the page says it could not read everything, with Try again
+/// (the failure toast and its button), the score stays "not known", and the button asks again and fills the page.
+/// "Not known" never stands with no way out.
+#[test]
+fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it() {
+    let server = server();
+    server.security_answers(SERVER_ERROR);
+    let mut rt = window_on(signed_in(&server), SettingsPane::Security);
+    wait_for(&mut rt, "the words and the button", |rt| {
+        shows(rt, "Couldn't read everything. Some of this is missing.") && has(rt, "toast-action")
+    });
+    assert!(
+        shows(&rt, TRY_AGAIN) && toast_is_failure(&rt),
+        "said as a failure, with the button"
+    );
+    assert!(
+        shows(&rt, "Security score not known yet"),
+        "no score from a read that failed"
+    );
+    assert!(!has(&rt, "todo-0"), "nothing counted as left to do");
+    // Beebeeb answers now: the button asks again, and the page says what it answered.
+    server.security_answers(ANSWER);
+    click(&mut rt, "toast-action");
+    wait_for(&mut rt, "the page, read", |rt| shows(rt, "1 of 3 security steps done"));
+    assert!(!says_anywhere(&rt, "Couldn't read everything") && !has(&rt, "toast-action"));
+    assert!(shows(&rt, "Changed on 4 May 2026") && shows(&rt, "None added"));
+    assert!(
+        shows(&rt, "Add a second factor") && shows(&rt, "Add a passkey"),
+        "what is left to do"
+    );
+    // The second factor can be added here. A passkey can only where this PC has the system's passkey dialog
+    // (Windows): the step is said either way, and where the PC cannot add one (a Mac) there is no button that would
+    // lead to "not available".
+    assert!(has(&rt, "todo-0-btn"));
+    let can_add = rt
+        .state
+        .account
+        .source
+        .as_ref()
+        .is_some_and(|source| source.can_add_passkey());
+    assert_eq!(
+        has(&rt, "todo-1-btn"),
+        can_add,
+        "the passkey's button is for a PC that can add one"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(!can_add, "a Mac has no passkey dialog");
+    }
 }
 
 #[test]
@@ -220,9 +280,7 @@ fn no_route_from_a_live_pane_ends_on_the_not_built_frame() {
     wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
     // Security itself answers: its page, inside settings, with the sidebar.
     rt.update(|s, _| crate::frames::account::go(s, "DW-A52"));
-    wait_for(&mut rt, "the Security page", |rt| {
-        shows(rt, "Security score not known yet")
-    });
+    wait_for(&mut rt, "the Security page", |rt| shows(rt, "Sign-in and security"));
     // (Each page has a scroller of its own, so the page that was left leaves the tree over a frame or two.)
     rt.frame(0.016);
     rt.frame(0.4);

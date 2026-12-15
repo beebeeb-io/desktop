@@ -6,6 +6,7 @@ use std::path::Path;
 
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::speed_test_api::{PINGS, ROUNDS, SpeedFigure, SpeedStep};
+use beebeeb_engine::app::support_bundle_api::{AppFacts, FinderFacts, HostFacts, SystemFacts};
 
 use crate::frames::settings::bandwidth_data::{SpeedTest, Step};
 
@@ -128,11 +129,118 @@ impl Os {
 /// The address of Beebeeb's support.
 pub const SUPPORT: &str = "support@beebeeb.io";
 
+/// What a person writes to support about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Topic {
+    /// Something went wrong: a support bundle goes with it.
+    Problem,
+    /// A question: nothing goes with it.
+    Help,
+}
+
+/// The message a person sends to support: the subject and the body, as the draft in their email app holds them and as
+/// "Copy message" puts them on the clipboard, so a person with no email app set up (or with webmail) writes the same
+/// email. It holds the app's version, the system's version, and a line that asks for the saved bundle to be attached;
+/// never a path, a name, an email address or a secret.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SupportMessage {
+    pub subject: String,
+    /// With `\n` line ends (the draft's own line ends are made from them).
+    pub body: String,
+}
+
+impl SupportMessage {
+    /// The draft: a `mailto:` address with the subject and the body.
+    pub fn mailto(&self) -> String {
+        let body = self.body.replace('\n', "\r\n");
+        format!("mailto:{SUPPORT}?subject={}&body={}", percent(&self.subject), percent(&body))
+    }
+
+    /// What "Copy message" puts on the clipboard: the subject on a line of its own, then the body.
+    pub fn plain(&self) -> String {
+        format!("Subject: {}\n\n{}", self.subject, self.body)
+    }
+}
+
+/// The message about `topic`. `file`: the name of the saved bundle (its file name only, never its folder).
+pub fn support_message(topic: Topic, file: Option<&str>) -> SupportMessage {
+    let system = system_facts();
+    let build = format!(
+        "Beebeeb Drive {} on {} {}, {}",
+        crate::engine_host::settings::version_words(),
+        system.os,
+        system.os_version,
+        system.arch
+    );
+    match topic {
+        Topic::Problem => {
+            let attach = match file {
+                Some(file) => format!("[Attach the file {file} from your Downloads folder, then delete this line.]"),
+                None => {
+                    "[Attach the support bundle file from your Downloads folder, then delete this line.]".to_string()
+                }
+            };
+            SupportMessage {
+                subject: "Problem with Beebeeb".into(),
+                body: format!("What happened:\n\n\n\n{attach}\n\n{build}\n"),
+            }
+        }
+        Topic::Help => SupportMessage {
+            subject: "Help with Beebeeb".into(),
+            body: format!("How can we help?\n\n\n\n{build}\n"),
+        },
+    }
+}
+
 /// A draft to support that names the file and nothing else of the person's (never its folder).
 pub fn draft_for(file_name: &str) -> String {
-    let subject = "Support bundle";
-    let body = format!("I attached the support bundle file {file_name}. What happened:\r\n");
-    format!("mailto:{SUPPORT}?subject={}&body={}", percent(subject), percent(&body))
+    support_message(Topic::Problem, Some(file_name)).mailto()
+}
+
+/// The system this app runs on, as the bundle and the message say it: the operating system's name and version and the
+/// processor type this build is for. Never a host name, a user name or a path.
+pub fn system_facts() -> SystemFacts {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    SystemFacts {
+        os: os.to_string(),
+        os_version: sysinfo::System::os_version().unwrap_or_else(|| "unknown".to_string()),
+        arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
+/// Where Finder's setup stands (a Mac); `None` where there is no Finder setup.
+#[cfg(target_os = "macos")]
+fn finder_facts() -> Option<FinderFacts> {
+    let view = crate::engine_host::finder_setup::view();
+    Some(FinderFacts {
+        setup: view.setup.as_str().to_string(),
+        reason: view.reason.map(|reason| reason.as_str().to_string()),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn finder_facts() -> Option<FinderFacts> {
+    None
+}
+
+/// What the window adds to the support bundle: this build, this system, Finder's state and the tail of the log (read
+/// through the app's allow-list; the engine cleans it once more). A worker's: it reads the log file.
+pub fn host_facts() -> HostFacts {
+    HostFacts {
+        app: AppFacts {
+            version: crate::engine_host::settings::version_words(),
+            channel: crate::engine_host::settings::channel_words().to_string(),
+            commit: crate::engine_host::settings::commit_words(),
+        },
+        system: system_facts(),
+        finder: finder_facts(),
+        log: crate::log_file::report::tail_for_report(),
+    }
 }
 
 /// Percent-encoding for a `mailto:` field: everything but the unreserved characters.

@@ -10,6 +10,9 @@ use super::keep::{Folder, Keep, KeepDraft};
 pub struct MoreUi {
     /// The choices of Keep on this PC that are not applied yet (DW-0784).
     pub keep: KeepDraft,
+    /// What Report a problem, Get help and the Diagnostics page hold about writing to support: which copy button says
+    /// "Copied" (`support`).
+    pub help: super::support::HelpUi,
 }
 
 /// The board's sample content for Diagnostics (DW-0790) and Keep on this PC (DW-0784).

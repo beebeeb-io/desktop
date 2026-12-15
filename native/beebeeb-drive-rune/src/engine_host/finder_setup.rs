@@ -69,6 +69,11 @@ pub(crate) trait Session: Send + Sync + 'static {
     fn clear_domain_gone(&self);
     /// The view changed: wake the window.
     fn changed(&self);
+    /// A Beebeeb window is on screen: the reconciler's slow read of the switch (every few seconds, §7) runs only
+    /// then. The app's answer is [`window_on_screen`]; a test's session says what its test needs.
+    fn window_visible(&self) -> bool {
+        window_on_screen()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -150,9 +155,25 @@ fn current() -> Option<&'static Running> {
     CURRENT.get()
 }
 
-/// A Beebeeb window is on screen: the poll tick runs only then. The shell sets it.
+/// A Beebeeb window is on screen: the poll tick runs only then. Pushed by a caller that knows (a test); the app's
+/// window is asked through [`watch_window`].
 pub fn set_window_visible(visible: bool) {
     WINDOW_VISIBLE.store(visible, Ordering::SeqCst);
+}
+
+/// What the shell answers to "is the main window on screen?" (`AppHandle::is_visible`: shown, not hidden or closed;
+/// minimised and covered windows count as shown). Asked on the reconciler's own thread at each tick, never held.
+static WINDOW_PROBE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// The shell hands over its window's own answer, once (a second call changes nothing). Before the reconciler's slow
+/// read of the switch had one, no window ever counted as on screen, so only bringing the app forward read it.
+pub fn watch_window(probe: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = WINDOW_PROBE.set(Box::new(probe));
+}
+
+/// A Beebeeb window is on screen: pushed by [`set_window_visible`], or what the shell's probe says now.
+pub(crate) fn window_on_screen() -> bool {
+    WINDOW_VISIBLE.load(Ordering::SeqCst) || WINDOW_PROBE.get().is_some_and(|probe| probe())
 }
 
 /// A folder macOS kept on a removal, for Settings › Sync, once.
@@ -330,7 +351,7 @@ pub fn session_changed() {
 
 #[cfg(target_os = "macos")]
 #[cfg(test)]
-pub(crate) use macos::{FinderHost, spawn_with};
+pub(crate) use macos::{FinderHost, spawn_with, spawn_with_policy};
 
 /// dm-215: the item identity / metadata format the system's replica holds. Bump it only when that format really
 /// changes (the replica must then be listed again); an app version bump alone must not reimport.
@@ -414,7 +435,7 @@ mod macos {
             self.session.changed();
         }
         fn window_visible(&self) -> bool {
-            WINDOW_VISIBLE.load(Ordering::SeqCst)
+            self.session.window_visible()
         }
         fn surface_kept_folder(&self, location: Option<String>) {
             note_kept(location);
@@ -443,9 +464,19 @@ mod macos {
         launch: LaunchLocation,
         persisted: Option<FailureRecord>,
     ) -> FinderSetupHandle {
+        spawn_with_policy(session, bridge, launch, persisted, RetryPolicy::default())
+    }
+
+    /// [`spawn_with`] on a retry policy of the caller's (a test shortens the slow poll's few seconds).
+    pub(crate) fn spawn_with_policy<S: Session, B: FpBridge>(
+        session: Arc<S>,
+        bridge: Arc<B>,
+        launch: LaunchLocation,
+        persisted: Option<FailureRecord>,
+        policy: RetryPolicy,
+    ) -> FinderSetupHandle {
         let ports = MacosPorts::with_bridge(Arc::new(FinderHost::new(session)), bridge, BRIDGE_GATE_WAIT);
-        let handle =
-            beebeeb_engine::finder_setup::driver::spawn(ports, SystemClock, launch, persisted, RetryPolicy::default());
+        let handle = beebeeb_engine::finder_setup::driver::spawn(ports, SystemClock, launch, persisted, policy);
         let _ = handle.trigger(Trigger::Launch);
         handle
     }

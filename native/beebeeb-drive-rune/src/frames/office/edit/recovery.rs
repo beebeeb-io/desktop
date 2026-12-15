@@ -109,6 +109,17 @@ pub fn words(banner: &Banner, name: &str) -> String {
     }
 }
 
+/// The gap above the banner's row.
+const BANNER_TOP: f32 = 10.0;
+
+/// The room the banner takes above the stage when one is shown now: its height as last laid out and the gap above it,
+/// else nothing. The fit-page zoom counts it back in (`docs_scroll::viewport`): the page opens at the same zoom with the
+/// banner and without it, and Restore or Discard never moves it (a document that opened at 84 % was 77 % under the
+/// banner, and came back to 84 % when it went).
+pub fn room(ui: &viewers::Ui) -> f32 {
+    banner(ui.office.edit.as_ref(), ui.office.recovery.as_ref()).map_or(0.0, |_| ui.office.banner_room)
+}
+
 /// The banner's row. Keys: `recovery`, `recovery-text`, and the buttons `recovery-keep` / `recovery-restore` /
 /// `recovery-discard`.
 pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
@@ -118,8 +129,15 @@ pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
     let mut b = row()
         .key("recovery")
         .role("status")
+        // Its room is told to the zoom's fit (the layout reads it before the stage's: the ribbon is above the body).
+        .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            if let Some(ui) = viewers::ui(s) {
+                ui.office.banner_room = r[3] + BANNER_TOP;
+            }
+            tx.live_only();
+        })
         .mx(14.0)
-        .mt(10.0)
+        .mt(BANNER_TOP)
         .px(space::S12)
         .py(space::S9)
         .gap(space::S10)
@@ -180,7 +198,7 @@ fn discard_press(s: &mut State) {
     if let Some(ui) = viewers::ui(s) {
         let (source, id) = ui.edit_source();
         let id = id.to_string();
-        source.discard_recovery(&id);
+        source.discard_unsaved(&id, "banner");
         ui.office.recovery = None;
     }
 }

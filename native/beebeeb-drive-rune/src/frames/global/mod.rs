@@ -8,6 +8,9 @@
 //! The toasts of this board group (DW-0107 to DW-0109) are the Files frames' (`ui::toast`,
 //! `frames::files`): an action there shows them.
 
+pub mod finder_off;
+#[cfg(test)]
+mod finder_off_tests;
 pub mod grid;
 pub mod samples;
 pub mod source;
@@ -38,17 +41,21 @@ pub enum BannerKind {
     StorageFull,
     SyncProblem,
     BackupProblem,
+    /// macOS: Beebeeb is turned off in Finder (System Settings). Not on the board; it stands after what is wrong with
+    /// the person's files and before the soft warnings, and stays until it is turned on (nothing dismisses it).
+    FinderOff,
     StorageAlmostFull,
     Offline,
 }
 
 impl BannerKind {
-    pub const ORDER: [BannerKind; 7] = [
+    pub const ORDER: [BannerKind; 8] = [
         BannerKind::SignedOut,
         BannerKind::ListFailed,
         BannerKind::StorageFull,
         BannerKind::SyncProblem,
         BannerKind::BackupProblem,
+        BannerKind::FinderOff,
         BannerKind::StorageAlmostFull,
         BannerKind::Offline,
     ];
@@ -60,7 +67,8 @@ impl BannerKind {
             BannerKind::StorageFull | BannerKind::StorageAlmostFull => Some("DW-0712"),
             BannerKind::SyncProblem => Some("DW-0428"),
             BannerKind::BackupProblem => Some("DW-0741"),
-            BannerKind::Offline | BannerKind::ListFailed => None,
+            // System Settings is not a frame of this app: its button asks the shell for it (`banner_action`).
+            BannerKind::Offline | BannerKind::ListFailed | BannerKind::FinderOff => None,
         }
     }
 
@@ -71,6 +79,7 @@ impl BannerKind {
             BannerKind::StorageFull | BannerKind::StorageAlmostFull => Some("Storage"),
             BannerKind::SyncProblem | BannerKind::BackupProblem => Some("View"),
             BannerKind::ListFailed => Some("Try again"),
+            BannerKind::FinderOff => Some(finder_off::BUTTON),
             BannerKind::Offline => None,
         }
     }
@@ -120,6 +129,8 @@ pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
             "{} couldn't back up. Everything else is backed up.",
             items(status.backup_problems)
         ))],
+        // One run per paragraph: the banner draws them one under another (`ui::banner::banner_paragraphs`).
+        BannerKind::FinderOff => finder_off::paragraphs(),
         BannerKind::StorageAlmostFull => {
             let storage = status.storage.unwrap_or(source::Storage {
                 used_bytes: 0,
@@ -210,6 +221,7 @@ impl Ui {
             BannerKind::StorageFull => level == StorageLevel::Full,
             BannerKind::SyncProblem => status.sync_problems > 0,
             BannerKind::BackupProblem => status.backup_problems > 0,
+            BannerKind::FinderOff => status.finder_off,
             BannerKind::StorageAlmostFull => matches!(level, StorageLevel::AlmostFull(_)),
             BannerKind::Offline => status.offline.is_some(),
         }
@@ -302,6 +314,11 @@ impl State {
         // w31: Try again on a file list that could not be loaded: the engine gets it now.
         if matches!(self.global.banner(), Some((BannerKind::ListFailed, _))) {
             self.global.source.retry_list();
+            return true;
+        }
+        // Beebeeb turned off in Finder: System Settings, where the switch is (the Settings page's own button).
+        if matches!(self.global.banner(), Some((BannerKind::FinderOff, _))) {
+            finder_off::open_system_settings(self);
             return true;
         }
         let Some(frame) = self.global.banner().and_then(|(kind, _)| kind.solved_at()) else {

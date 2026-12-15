@@ -498,6 +498,9 @@ pub struct TransferBoard {
     first_list: std::sync::atomic::AtomicU8,
     /// w31: a window asked for the pull now (Try again on a first list that failed); the runner's loop waits on it.
     pull_now: tokio::sync::Notify,
+    /// Fix-all 2 (04-first-sync): the pull asked for now was a PERSON's Try again: the runner lifts the first list's
+    /// back-off before it pulls ([`Self::take_retry_asked`]).
+    retry_asked: std::sync::atomic::AtomicBool,
 }
 
 /// w31: the account's first file list on this PC, as the running engine last said it. Until it arrived the local
@@ -580,6 +583,19 @@ impl TransferBoard {
     /// w31: ask the running engine for its pull now instead of at its next tick. A permit is kept when it is busy.
     pub fn ask_pull_now(&self) {
         self.pull_now.notify_one();
+    }
+
+    /// Fix-all 2 (04-first-sync): a person pressed Try again. The running engine pulls now ([`Self::ask_pull_now`]) and,
+    /// before it does, lifts the wait a failed first list left, so the pull is a request and not a tick that is held
+    /// ([`Self::take_retry_asked`]). A press while a tick runs is answered by the tick after it.
+    pub fn ask_retry_now(&self) {
+        self.retry_asked.store(true, Ordering::SeqCst);
+        self.ask_pull_now();
+    }
+
+    /// Fix-all 2: whether a person pressed Try again since the last call; the answer is taken (the next call says no).
+    pub fn take_retry_asked(&self) -> bool {
+        self.retry_asked.swap(false, Ordering::SeqCst)
     }
 
     /// w31: the runner's wait for [`Self::ask_pull_now`].

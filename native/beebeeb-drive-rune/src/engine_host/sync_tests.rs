@@ -394,3 +394,131 @@ fn w31_before_the_first_file_list_the_status_says_loading_or_failed_never_nothin
         }
     }
 }
+
+/// What the engine's own tracker says for a first list that did not come: the failed tick (the server answered 500),
+/// the ticks a wait held (they made no request; one more inside the same wait). Each as the engine's report the window
+/// reads (`ViewHost` keeps its `state` and `last_tick_ok_at` in the view). Then the pull that came back. (A pull that
+/// went out and failed without the link monitor seeing it: `engine_status` tests.)
+pub(crate) fn first_list_reports() -> (
+    Vec<(&'static str, beebeeb_engine::engine_status::StatusPayload)>,
+    beebeeb_engine::engine_status::StatusPayload,
+) {
+    use beebeeb_engine::engine_status::{Activity, Down, Outcome, Pull, Reason, StatusTracker, pulled_outcome};
+    use beebeeb_engine::link_health::LinkSnapshot;
+    let tracker = StatusTracker::new(None);
+    let link = LinkSnapshot::default();
+    let nothing = Activity::default();
+    // What a tick that returned `Err` for a 500 becomes (`tick_outcome`): the server did not answer, "HTTP 500".
+    let failed = Outcome::Down {
+        down: Down::NoAnswer(Reason {
+            code: "http_5xx",
+            detail: Some("HTTP 500".into()),
+        }),
+        error: Some("HTTP 500 Internal Server Error".into()),
+    };
+    let held = pulled_outcome(&link, 0, Pull::Held);
+    let before = vec![
+        ("the tick whose list failed", tracker.finish_tick(&failed, 100, nothing)),
+        ("a tick inside the wait", tracker.finish_tick(&held, 130, nothing)),
+        ("another tick inside the wait", tracker.finish_tick(&held, 160, nothing)),
+    ];
+    let good = tracker.finish_tick(&pulled_outcome(&link, 0, Pull::Reached), 220, nothing);
+    (before, good)
+}
+
+/// Fix-all 2 (04-first-sync): the window's status line (and Shared, Trash, Photos, the Sync pane and the Finder page,
+/// which all read this word) never says "Up to date" while the first list has not come or the last pull failed: it says
+/// what is true ("Sync stopped"), and "Up to date" only after a pull that came back. Before, a tick that made no
+/// request counted as a good check and put "Up to date" under the banner that said the files could not be loaded.
+#[test]
+fn a_first_list_that_failed_is_never_up_to_date_on_the_status_line_until_a_pull_came_back() {
+    let (before, good) = first_list_reports();
+    let view_after = |status: &beebeeb_engine::engine_status::StatusPayload| SyncView {
+        reported: Some(status.state),
+        last_check_at: status.last_tick_ok_at,
+        ..ready(Start::Running)
+    };
+    for (what, status) in &before {
+        let word = sync_word(&view_after(status)).expect("running: the line says something");
+        assert_eq!(word, words::SYNC_STOPPED, "after {what}");
+    }
+    assert_eq!(
+        sync_word(&view_after(&good)),
+        Some(words::UP_TO_DATE),
+        "after the pull came back"
+    );
+}
+
+/// Fix-all 2: the banner's Try again, through the engine's own source, is a person's retry-now for the engine's loop:
+/// the board it reads says a person asked (the loop then lifts the wait of the failed list before it pulls, so the pull is
+/// a request to Beebeeb and not a tick that is held). Before, the ask only woke a tick that the wait still held.
+#[test]
+fn the_banners_try_again_asks_the_engine_to_retry_now() {
+    use beebeeb_engine::app::{Engine, EngineConfig};
+    use beebeeb_engine::host::ChannelHost;
+    use beebeeb_engine::identity::TEST;
+    use beebeeb_engine::signin::memory_store::MemoryCredentials;
+
+    let (host, _messages) = ChannelHost::new(|| {});
+    let board = host.transfers();
+    let config = EngineConfig {
+        account_id: "retry-now-slot".into(),
+        state_dir: crate::engine_host::tests::process_state_dir(),
+        api_base: "http://127.0.0.1:9".into(),
+    };
+    let engine = Arc::new(Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the engine opens"));
+    // A running engine whose first list failed: what the engine's loop leaves in the view and on the board.
+    engine.set_view_for_test(|view| {
+        view.gate = EngineGate::Ready;
+        view.start = Start::Running;
+    });
+    board.set_first_list(FirstList::Failed);
+
+    let mut state = crate::init();
+    state.global = crate::frames::global::Ui::new(Box::new(EngineGlobalSource::new(engine.clone())));
+    let banner = state.global.banner().map(|(kind, _)| kind);
+    assert_eq!(
+        banner,
+        Some(crate::frames::global::BannerKind::ListFailed),
+        "the failed list is said"
+    );
+
+    assert!(!board.take_retry_asked(), "nobody asked yet");
+    assert!(state.banner_action(), "the banner's button is a Try again");
+    assert!(
+        board.take_retry_asked(),
+        "a person's retry-now reached the engine's board"
+    );
+    assert!(!board.take_retry_asked(), "once");
+
+    // Photos' empty state and the Files list's error ask through the same source.
+    state.global.source.retry_list();
+    assert!(board.take_retry_asked());
+}
+
+/// Fix-all 2: the two lines the VM run reads reach the log file in the file's own words (an unknown word would be
+/// masked as `<…>`): each wait, in seconds, and a person's Try again. Nothing else of the failure.
+#[test]
+fn the_first_lists_waits_and_try_again_reach_the_log_file_in_its_own_words() {
+    use crate::log_file::{AppLog, FILE_NAME, MAX_FILE_BYTES};
+    use beebeeb_engine::state_db::StateDb;
+    use beebeeb_engine::transfer_progress::TransferBoard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = AppLog::open(dir.path(), MAX_FILE_BYTES).expect("the log opens");
+    let state = tempfile::tempdir().unwrap();
+    let db = StateDb::open(state.path().join("state.db")).unwrap();
+    let board = TransferBoard::new();
+    tracing::subscriber::with_default(log, || {
+        beebeeb_engine::first_list_retry::wait_said(2);
+        board.ask_retry_now();
+        beebeeb_engine::first_list_retry::on_tick_wake(&board, &db, true);
+    });
+    let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap_or_default();
+    assert!(text.contains("first list: the next try waits wait_secs=2"), "{text:?}");
+    assert!(text.contains("first list: retry now asked by the person"), "{text:?}");
+    assert!(
+        !text.contains('\u{2026}'),
+        "no word of the file's own was masked: {text:?}"
+    );
+}

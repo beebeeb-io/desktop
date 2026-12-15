@@ -260,6 +260,10 @@ pub fn on_key(s: &mut State, tx: &mut Tx, ev: &KeyEvent) -> bool {
     if !send(s, op) {
         return false;
     }
+    // What a key changes is the editor's answer to it, which draws the caret and the new pixels together: this handler
+    // changed nothing a frame would show, so none is drawn for it (a frame here waits for the display and holds the
+    // window's thread when the answer comes, between the key and its pixels).
+    tx.live_only();
     // A page of the caret's moves is a page of the stage's.
     match ev.key {
         Key::PageDown => tx.scroll_page(scroll::STAGE, 1),

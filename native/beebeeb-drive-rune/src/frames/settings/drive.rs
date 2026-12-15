@@ -290,10 +290,11 @@ pub trait DriveSettings {
     /// per press of Export… or "Save and write email"; never by showing a page.
     ///
     /// **The privacy contract a source must keep** (the page promises it in words, DW-0790):
-    /// - The bundle holds three things only: queue counts, an error code, and the last error
-    ///   message.
-    /// - It never holds: a file or folder name, a path, the account's email address, a device
-    ///   name, a key or any key material, a sign-in or session token, the master key.
+    /// - The bundle holds what the engine's `support_bundle_api::HOLDS` says, and nothing else: the build, the
+    ///   system, what the app was doing in words, the queue counts, an error code, the last error message and the
+    ///   last lines of the app's own log.
+    /// - It never holds: a file or folder name beyond what the log holds, a path, the account's email address, a
+    ///   device name, a key or any key material, a sign-in or session token, the master key, a recovery word.
     /// - Every string goes through the engine's export redaction
     ///   (`beebeeb_engine::diagnostic_redaction`) BEFORE anything is written to disk: the file
     ///   on disk is already the redacted one, there is no unredacted copy to clean up.
@@ -312,6 +313,9 @@ pub trait DriveSettings {
     fn reveal_bundle(&mut self) -> bool {
         false
     }
+    /// A dialog that opens fresh (Report a problem) starts with no export's answer on it: an earlier one is forgotten,
+    /// unless an export is still out.
+    fn forget_bundle(&mut self) {}
     /// "Choose photo" in Thumbnails and previews: the OS's photo picker, then the pick measured on this PC (the
     /// pane's sample follows). A source with no previews does nothing.
     fn choose_photo(&mut self) {}
@@ -668,6 +672,9 @@ impl DriveSettings for BoardDrive {
     }
     fn export_bundle(&mut self) {
         self.more.diagnostics.bundle = super::more::BoardMore::board_bundle();
+    }
+    fn forget_bundle(&mut self) {
+        self.more.diagnostics.bundle = super::diagnostics::Bundle::None;
     }
     fn keep(&self) -> super::keep::Keep {
         self.more.keep.clone()

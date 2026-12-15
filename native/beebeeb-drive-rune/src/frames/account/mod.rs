@@ -729,7 +729,7 @@ pub const FRAMES: &[(&str, SceneFn)] = &[
     // DW-A57a, DW-0716, DW-0716b) are retired as frames and stay as names `go` understands.
     ("DW-S01", |s| open_on(s, "DW-A52")),
     // The page as a source draws it that knows two-factor and how many are signed in and nothing else (the
-    // running app today).
+    // running app before it read the score, the password's day and the passkeys).
     ("DW-S01u", |s| {
         s.account.source = Some(Box::new(
             source::BoardAccount::new()

@@ -618,3 +618,134 @@ fn a_press_on_the_edge_of_the_confirm_its_you_field_puts_the_keyboard_in_it() {
         );
     }
 }
+
+// ---- What the real engine says of an account, and while it is reading (`engine_host/account_security.rs`) ----
+
+use super::source::{Factor, FactorKind};
+
+/// What the engine says of an account with a verified mailbox, no authenticator and no passkey (Beebeeb's own
+/// bodies for it are the engine's fixtures `security-score-api.json` and `security-api.json`): one step done, two left,
+/// and the password's day as Beebeeb gave it.
+fn a_verified_mailbox_and_nothing_else(all: SecurityFacts) -> SecurityFacts {
+    let step = |kind, done, says: &str| Factor {
+        kind,
+        done,
+        says: says.into(),
+    };
+    SecurityFacts {
+        password_changed: Some("on 14 Dec 2026".into()),
+        two_factor: Some(false),
+        backup_codes: None,
+        passkeys: Some(0),
+        factors: Some(vec![
+            step(FactorKind::EmailVerified, true, "Email verified"),
+            step(FactorKind::TwoFactor, false, "Add a second factor"),
+            step(FactorKind::Passkeys, false, "Add a passkey"),
+        ]),
+        reading: false,
+        ..all
+    }
+}
+
+/// Settings > Security said "Security score not known yet", "Last change not known" and "Not known" for an account
+/// whose values Beebeeb had given: with them, the page says the score, which steps are left, the day and the passkeys.
+#[test]
+fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passkeys() {
+    let mut rt = page_knowing(a_verified_mailbox_and_nothing_else, false);
+    assert_eq!(says(&rt, "ring-head"), "1 of 3 security steps done");
+    assert_eq!(says(&rt, "ring-label"), "1");
+    assert_eq!(says(&rt, "ring-sub"), "2 things left to do.");
+    assert_eq!(says(&rt, "todo-0-title"), "Add a second factor");
+    assert_eq!(says(&rt, "todo-0-btn-label"), "Add");
+    assert_eq!(says(&rt, "todo-1-title"), "Add a passkey");
+    assert_eq!(says(&rt, "todo-1-btn-label"), "Add");
+    assert!(find(&rt, "todo-2").is_none(), "two things");
+    assert_eq!(says(&rt, "item-0-0-sub"), "Changed on 14 Dec 2026");
+    assert_eq!(says(&rt, "item-0-1-sub"), "Off: your password alone signs you in");
+    assert_eq!(says(&rt, "item-0-2-sub"), "None added");
+    let text = every_text(&rt);
+    for never in [
+        "not known",
+        "Not known",
+        "Loading",
+        "Nothing to do",
+        "Nothing on this page is a guess",
+    ] {
+        assert!(!text.contains(never), "says {never:?}");
+    }
+    // The marks are for a thing that is done AND was read: none of the three rows is done.
+    for row in ["item-0-0", "item-0-1", "item-0-2"] {
+        assert!(find(&rt, &format!("{row}-check")).is_none(), "{row}: not done");
+    }
+    // The first button is the page's one primary action; it goes where the thing is fixed.
+    tab_to(&mut rt, "todo-0-btn");
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.account.pane, Pane::TwoFactorSetup);
+}
+
+/// A PC that cannot add a passkey (a Mac) still says the step is left, in the page's words, and draws no button
+/// that would lead to "Passkeys are not available": a thing either works or is not offered.
+#[test]
+fn a_pc_that_cannot_add_a_passkey_says_the_step_and_offers_no_button_for_it() {
+    let mut state = init();
+    assert!(super::scene("DW-S01", &mut state));
+    state.account.source = Some(Box::new(
+        BoardAccount::new()
+            .knowing(a_verified_mailbox_and_nothing_else)
+            .without_passkey_dialog(),
+    ));
+    let rt = window(state);
+    assert_eq!(says(&rt, "ring-sub"), "2 things left to do.");
+    assert_eq!(says(&rt, "todo-1-title"), "Add a passkey");
+    assert!(find(&rt, "todo-0-btn").is_some(), "the second factor can be added here");
+    assert!(find(&rt, "todo-1-btn").is_none(), "a passkey cannot");
+}
+
+/// While the source is reading its own values, a part that is not known says it is loading: the card, the day, the
+/// authenticator and the passkeys. Never "not known" for what is on its way, and nothing counted as done.
+#[test]
+fn while_the_source_is_reading_the_parts_that_are_not_known_say_loading() {
+    let rt = page_knowing(
+        |_| SecurityFacts {
+            reading: true,
+            ..SecurityFacts::unknown()
+        },
+        false,
+    );
+    assert_eq!(says(&rt, "ring-head"), "Loading your security score");
+    assert_eq!(says(&rt, "ring-label"), "\u{2026}");
+    assert_eq!(
+        says(&rt, "ring-sub"),
+        "Asking Beebeeb which steps are done. Nothing on this page is a guess."
+    );
+    for row in ["item-0-0-sub", "item-0-1-sub", "item-0-2-sub"] {
+        assert_eq!(says(&rt, row), "Loading", "{row}");
+    }
+    assert!(find(&rt, "todo-0").is_none(), "nothing is counted");
+    let text = every_text(&rt);
+    for never in [
+        "Security score not known yet",
+        "Last change not known",
+        "Nothing to do",
+        " of ",
+    ] {
+        assert!(!text.contains(never), "says {never:?}");
+    }
+    let checks: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|k| k.ends_with("-check"))
+        .collect();
+    assert_eq!(checks, Vec::<String>::new(), "a mark for a state nobody read");
+}
+
+/// "Loading" is for what is not known: a part the source did read is drawn as read, whatever else is out.
+#[test]
+fn what_is_known_is_drawn_as_known_while_the_source_reads_again() {
+    let rt = page_knowing(|all| SecurityFacts { reading: true, ..all }, false);
+    assert_eq!(says(&rt, "ring-head"), "7 of 7 security steps done");
+    assert_eq!(says(&rt, "item-0-0-sub"), "Changed 3 weeks ago");
+    assert_eq!(says(&rt, "item-0-2-sub"), "2 passkeys");
+    assert!(!every_text(&rt).contains("Loading"));
+}

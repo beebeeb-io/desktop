@@ -43,19 +43,46 @@ pub fn typing_closed(samples: &mut [u64]) {
     tracing::info!(presses = samples.len(), p50_ms, p95_ms, "office typing: key to pixels");
 }
 
+/// What the keys of a typing line cost beyond their total, as numbers (fa2-typing): where in the way from the key to
+/// the pixels the time went, and how much work the keys asked of the helper.
+pub struct TypingWork<'a> {
+    /// Each key's time from the key to the helper's `Edited` taken by the view (the edit's round trip and the window's
+    /// wake), in ms.
+    pub edit: &'a mut [u64],
+    /// Each key's time from that to the last of the pictures it redrew being held (the redraw's round trip), in ms.
+    pub pix: &'a mut [u64],
+    /// The pictures the keys asked of the helper, and the pixels of them.
+    pub asks: u64,
+    pub px: u64,
+}
+
 /// mac-264: the typing line on stderr, numbers only, for the keys since the last one: `presses` on screen, `lost` that were
 /// not within a second of their edit. Nothing is written when there was neither.
-pub fn typing_stderr(samples: &mut [u64], lost: u64) {
+///
+/// After the total (`p50_ms`, `p95_ms`, which stay as they were): `edit_*` is the part up to the helper's answer to the
+/// key, `pix_*` the part after it up to the pixels; `asks_per_key` and `kpx_per_key` are the work asked of the helper
+/// per key (pictures, thousands of pixels), so a line says whether a key redraws a few rows or whole tiles and pages.
+pub fn typing_stderr(samples: &mut [u64], lost: u64, work: TypingWork<'_>) {
     if samples.is_empty() && lost == 0 {
         return;
     }
-    let (presses, p50_ms, p95_ms) = if samples.is_empty() {
-        (0, 0, 0)
-    } else {
-        let (p50, p95, _) = spread(samples);
-        (samples.len(), p50, p95)
+    let presses = samples.len();
+    let two = |samples: &mut [u64]| {
+        if samples.is_empty() {
+            (0, 0)
+        } else {
+            let (p50, p95, _) = spread(samples);
+            (p50, p95)
+        }
     };
-    let line = format!("office typing: key to pixels presses={presses} lost={lost} p50_ms={p50_ms} p95_ms={p95_ms}");
+    let (p50_ms, p95_ms) = two(samples);
+    let (edit_p50_ms, edit_p95_ms) = two(work.edit);
+    let (pix_p50_ms, pix_p95_ms) = two(work.pix);
+    let keys = presses.max(1) as u64;
+    let (asks_per_key, kpx_per_key) = (work.asks as f64 / keys as f64, work.px / keys / 1000);
+    let line = format!(
+        "office typing: key to pixels presses={presses} lost={lost} p50_ms={p50_ms} p95_ms={p95_ms} edit_p50_ms={edit_p50_ms} edit_p95_ms={edit_p95_ms} pix_p50_ms={pix_p50_ms} pix_p95_ms={pix_p95_ms} asks_per_key={asks_per_key:.1} kpx_per_key={kpx_per_key}"
+    );
     eprintln!("{line}");
     #[cfg(test)]
     LAST_LINE.with(|last| *last.borrow_mut() = Some(line));
@@ -70,6 +97,33 @@ thread_local! {
 #[cfg(test)]
 pub fn last_typing_line() -> Option<String> {
     LAST_LINE.with(|last| last.borrow_mut().take())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One stderr line of the editor's drafts and saves, kept for the tests of this thread too.
+fn said(line: String) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    SAID.with(|said| said.borrow_mut().push(line));
+}
+
+/// Test: the draft and save lines this thread said since the last call, taken.
+#[cfg(test)]
+pub fn take_said() -> Vec<String> {
+    SAID.with(|said| std::mem::take(&mut *said.borrow_mut()))
+}
+
+/// A save landed and the window says its version: this document's `n`th save of the opening, the version the server
+/// gave it (`version`), and the one the status line names now (`shown`): the same number when the window is right.
+pub fn save_landed(n: u32, version: u32, shown: u32) {
+    said(format!(
+        "office save: save {n} landed as version {version}, shown {shown}"
+    ));
+    tracing::info!(n, version, shown, "office save: landed in the window");
 }
 
 /// Dm-176: the bytes of an Office file are in hand, from the press: `ms` to read them (the copy on this Mac, or download
@@ -111,9 +165,59 @@ pub fn typing_helper(samples: &mut [u64], pages_changed: u64) {
     );
 }
 
+/// mac-268: the person chose to drop what they typed and to leave (`how`: "prompt", "quit prompt", "reopen", "banner"),
+/// and its kept draft was dropped with it: `before` a draft was on this PC, `after` one still is (it must not be: a
+/// "1" there is the banner the next open shows). Fixed words and 0/1, never a name or a path.
+pub fn draft_discarded(how: &str, before: bool, after: bool) {
+    let (before, after) = (u8::from(before), u8::from(after));
+    said(format!(
+        "office draft: draft discarded ({how}) before={before} after={after}"
+    ));
+    tracing::info!(how, before, after, "office draft: discarded");
+}
+
 #[cfg(test)]
 mod tests {
     use crate::log_file::{AppLog, FILE_NAME, MAX_FILE_BYTES};
+
+    /// The typing line on stderr (fa2-typing): the total as it always was, then where the time went (up to the helper's
+    /// answer, after it) and the work the keys asked of the helper, per key. Nothing is written when nothing was typed.
+    #[test]
+    fn the_typing_line_names_the_parts_and_the_work_per_key() {
+        super::last_typing_line();
+        let (mut total, mut edit, mut pix) = ([10, 20, 30, 40], [3, 4, 5, 6], [7, 16, 25, 34]);
+        let work = super::TypingWork {
+            edit: &mut edit,
+            pix: &mut pix,
+            asks: 8,
+            px: 4_000_000,
+        };
+        super::typing_stderr(&mut total, 1, work);
+        let line = super::last_typing_line().expect("a line");
+        assert!(
+            line.starts_with("office typing: key to pixels presses=4 lost=1 p50_ms=30 p95_ms=40 "),
+            "the total keeps its place and its names: {line}"
+        );
+        for field in [
+            "edit_p50_ms=5",
+            "edit_p95_ms=6",
+            "pix_p50_ms=25",
+            "pix_p95_ms=34",
+            "asks_per_key=2.0",
+            "kpx_per_key=1000",
+        ] {
+            assert!(line.contains(field), "{field} in {line}");
+        }
+        // No keys, none lost: no line.
+        let work = super::TypingWork {
+            edit: &mut [],
+            pix: &mut [],
+            asks: 3,
+            px: 9,
+        };
+        super::typing_stderr(&mut [], 0, work);
+        assert_eq!(super::last_typing_line(), None);
+    }
 
     /// The open and typing lines through the REAL log writer: every field's number is in the written line, none masked.
     #[test]

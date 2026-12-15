@@ -82,6 +82,15 @@ only confirms. While `Ready` the same bound applies, and a read of `Disabled` mo
 check, no add and no engine stop. While `Ready` and no window is visible the timer stops, and an app activation reads
 once and sets it again.
 
+"A window is visible" is the app's main window itself (`AppHandle::is_visible`: shown, not hidden or closed), handed to
+the reconciler by `shell::run` (`finder_setup::watch_window`); until that was wired no window ever counted, and only an
+app activation read the switch. The Files window's prompt for a Finder that is turned off (`frames::global::finder_off`,
+`GlobalStatus::finder_off`, rule in `engine_host::finder_prompt`) reads the same published view, so it goes by itself
+once the person turns the switch on: the activation read or the slow poll sees `Enabled`, the check publishes `Adding`,
+and the publish rings the window, which draws again (`shell::redraw`). It shows only for a signed-in, unlocked window
+and only for `UserDisabled` (or a failure with that reason), never while Finder is `Adding` or not known, never on
+another system. It writes one line when it appears and one when it goes (stderr and the log file, state words only).
+
 ```mermaid
 stateDiagram-v2
     [*] --> Missing: start (reason not_in_applications from a disk image or translocated copy)

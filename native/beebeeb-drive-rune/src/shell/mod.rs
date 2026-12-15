@@ -505,6 +505,18 @@ pub fn run() {
         .map(|(opened, live)| (opened.engine.clone(), live.clone()));
     // From here on the engine's reports wake the window (`host::poll` reads what changed).
     *wake_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main.clone());
+    // macOS: the Finder reconciler's slow read of the switch (while Beebeeb is turned off in System Settings, so the
+    // Files window's prompt goes by itself) runs while the main window is on screen. It asks the window itself.
+    if cfg!(target_os = "macos") {
+        let window = wake_target.clone();
+        crate::engine_host::finder_setup::watch_window(move || {
+            window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(rune::AppHandle::is_visible)
+        });
+    }
     let main_app = main_app.init(move || {
         let shell = Shell::new(shell_actions, shell_platform, wiring);
         match (source, init_engine) {

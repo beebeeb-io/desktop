@@ -466,6 +466,16 @@ pub fn drain_settings_intents(s: &mut State, tx: &mut Tx) -> bool {
             Intent::CheckForUpdates | Intent::RestartToUpdate => {}
             // The export already saved the bundle and opened the mail draft (`drive_settings_tools.rs`).
             Intent::SaveBundleAndWriteEmail => {}
+            // Get help: a draft to support with the versions in it (the same message "Copy message" copies).
+            Intent::WriteToSupport => {
+                use crate::engine_host::drive_settings::tools::{Topic, support_message};
+                let opened = crate::engine_host::signin::open_web_page(&support_message(Topic::Help, None).mailto());
+                if opened.is_err() {
+                    log("a web page did not open");
+                }
+                // The dialog is over the pane: it says so itself, with the buttons that copy under it.
+                s.settings.more.help.not_opened = opened.is_err();
+            }
             Intent::ShowInFiles(id) => super::settings_show_in_files::show(s, tx, id),
         }
     }
@@ -497,6 +507,10 @@ mod tests;
 #[cfg(test)]
 #[path = "intents_cover_tests.rs"]
 mod cover_tests;
+
+#[cfg(test)]
+#[path = "support_tests.rs"]
+mod support_tests;
 
 #[cfg(test)]
 #[path = "mac_words_tests.rs"]

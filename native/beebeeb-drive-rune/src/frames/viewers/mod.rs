@@ -510,7 +510,9 @@ impl Ui {
         }
         file.body.wipe();
         self.file.name = file.name;
-        self.file.version = file.version;
+        // Never a number lower than one already shown: a save's answer carries the version it was made from or became,
+        // and an older one that comes after a newer landing must not take the label back.
+        self.file.version = self.file.version.max(file.version);
         self.file.newer = file.newer;
         Ok(())
     }
