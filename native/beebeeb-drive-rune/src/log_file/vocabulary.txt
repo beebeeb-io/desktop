@@ -343,6 +343,7 @@ down
 download
 downloaded
 downloading
+draft
 drained
 drift
 driver
@@ -521,6 +522,7 @@ home
 home_dir
 hook_ms
 host
+how
 hr
 hresult
 hydrate
@@ -701,6 +703,7 @@ mp3
 mpeg2
 mpeg4
 ms
+n
 name
 name_check_errors
 name_conflicts

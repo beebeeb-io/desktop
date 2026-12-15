@@ -67,15 +67,9 @@ impl<C: CredentialStores> Engine<C> {
         if how == StagedUse::Never {
             return Ok(None);
         }
-        // The key of the session the read is for, copied under the session-write lock as every hand-over copies it
-        // (never while a session change is half done): the hand-over below asks whether it is still that session.
-        if self.acct.session.is_poisoned() {
-            return Err(OpenFileError::NotSignedIn);
-        }
-        let key = self
-            .acct
-            .while_session_is(&self.writes, turn, |current| Zeroizing::new(current.master_key))
-            .ok_or(OpenFileError::NotSignedIn)?;
+        // The key of the session the read is for, copied as every hand-over copies it: the hand-over below asks
+        // whether it is still that session.
+        let key = self.key_for_the_hand_over(turn)?;
         let still = || self.acct.session_unchanged_since(turn);
         let mut replaced = false;
         for _ in 0..=REPLACED_TRIES {

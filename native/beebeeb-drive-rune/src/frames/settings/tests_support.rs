@@ -268,8 +268,8 @@ fn the_rows_that_say_whats_in_the_bundle_are_the_engines_words_for_its_sections(
     }
     // The Diagnostics page says it in one sentence made of the same words.
     let page = super::diagnostics::bundle_says();
-    for (_, words) in HOLDS {
-        let lowered = if words.starts_with("Beebeeb") {
+    for (section, words) in HOLDS {
+        let lowered = if section == super::diagnostics::STARTS_WITH_THE_NAME {
             words.to_string()
         } else {
             let mut chars = words.chars();

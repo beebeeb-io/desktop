@@ -1,6 +1,7 @@
-//! A sign-in while the API cannot be reached: a gateway's 502/503/504, a refused connection or a hang-up is said as
-//! "offline" (promptly), never as a wrong password and never as the generic failure. The API's own 500 keeps the
-//! generic answer, a wrong password stays a wrong password. Fake API on loopback; every name is invented.
+//! A sign-in while the API cannot be reached, said promptly and never as a wrong password or the generic failure: a
+//! gateway's 502/503/504 is "Beebeeb can't be reached" (fix-all 2, item 15: this computer is online, the API behind
+//! the gateway is down), a refused connection or a hang-up is "offline" (no answer at all). The API's own 500 keeps
+//! the generic answer, a wrong password stays a wrong password. Fake API on loopback; every name is invented.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,14 +50,14 @@ fn sign_in(slot: &str, password: &str, reply: Option<fn() -> Reply>) -> (Result<
 }
 
 #[test]
-fn a_gateway_answering_502_503_504_is_offline_at_once() {
+fn a_gateway_answering_502_503_504_is_unreachable_at_once() {
     for (slot, reply) in [
         ("g502", (|| Reply::error(502, "bad_gateway")) as fn() -> Reply),
         ("g503", || Reply::error(503, "unavailable")),
         ("g504", || Reply::error(504, "gateway_timeout")),
     ] {
         let (result, took) = sign_in(slot, PASSWORD, Some(reply));
-        assert_eq!(result, Err(SignInProblem::Offline), "{slot}");
+        assert_eq!(result, Err(SignInProblem::Unreachable), "{slot}");
         assert!(took < BOUND, "{slot}: took {took:?}");
     }
 }

@@ -89,12 +89,11 @@ pub struct Diagnostics {
     pub bundle: Bundle,
 }
 
-/// A sentence's first letter in lower case, for a row of the list that goes on after a colon (a brand name keeps its
-/// capital).
+/// The section of the bundle whose words start with the product's name, which keeps its capital in a sentence.
+pub(super) const STARTS_WITH_THE_NAME: &str = "app";
+
+/// A sentence's first letter in lower case, for a row of the list that goes on after a colon.
 fn lower_first(words: &str) -> String {
-    if words.starts_with("Beebeeb") {
-        return words.to_string();
-    }
     let mut chars = words.chars();
     match chars.next() {
         Some(first) => first.to_lowercase().chain(chars).collect(),
@@ -107,7 +106,16 @@ fn lower_first(words: &str) -> String {
 /// the words are the sections the writer writes.
 pub fn bundle_says() -> String {
     use beebeeb_engine::app::support_bundle_api::{HOLDS, KEPT, REMOVED};
-    let holds: Vec<String> = HOLDS.iter().map(|(_, words)| lower_first(words)).collect();
+    let holds: Vec<String> = HOLDS
+        .iter()
+        .map(|(section, words)| {
+            if *section == STARTS_WITH_THE_NAME {
+                words.to_string()
+            } else {
+                lower_first(words)
+            }
+        })
+        .collect();
     format!(
         "Saves a support bundle you can read before you send it: {}. {} are removed. {KEPT}",
         holds.join("; "),

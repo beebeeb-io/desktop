@@ -496,6 +496,20 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
+    /// The key of the session `turn` a read of a local copy is for, copied under the session-write lock as every
+    /// other hand-over copies it (never while a session change is half done). The read's hand-over then asks whether
+    /// it is still that session ([`Self::session_is_still`]). One place for both reads of a local copy (the copies an
+    /// open always read, and a staged save: `viewer_staged.rs`), each asked beside a `local_state()` that a locked
+    /// screen refuses.
+    fn key_for_the_hand_over(&self, turn: SessionGeneration) -> Result<Zeroizing<[u8; 32]>, OpenFileError> {
+        if self.acct.session.is_poisoned() {
+            return Err(OpenFileError::NotSignedIn);
+        }
+        self.acct
+            .while_session_is(&self.writes, turn, |current| Zeroizing::new(current.master_key))
+            .ok_or(OpenFileError::NotSignedIn)
+    }
+
     fn open_local_copy(
         &self,
         file_id: &str,
@@ -598,16 +612,8 @@ impl<C: CredentialStores> Engine<C> {
             eprintln!("open: local copy behind: {why}");
             return Ok(LocalCopy::Behind);
         }
-        // The key of the session the read is for, copied under the session-write lock as every other hand-over
-        // copies it (never while a session change is half done): the hand-over below asks whether it is still
-        // that session.
-        if self.acct.session.is_poisoned() {
-            return Err(OpenFileError::NotSignedIn);
-        }
-        let key = self
-            .acct
-            .while_session_is(&self.writes, turn, |current| Zeroizing::new(current.master_key))
-            .ok_or(OpenFileError::NotSignedIn)?;
+        // The hand-over below asks whether it is still the session the read is for.
+        let key = self.key_for_the_hand_over(turn)?;
         // A copy that is the version Beebeeb has may be downloaded instead; one with a change that is not sent
         // may not.
         let not_read = || match recorded {
