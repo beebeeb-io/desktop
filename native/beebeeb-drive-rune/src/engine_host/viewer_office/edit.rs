@@ -29,6 +29,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use beebeeb_engine::app::viewer_api::LocalCopy;
 use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
 
 use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, this_pc};
@@ -425,6 +426,37 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return;
         }
         unconfirmed.last_look = Instant::now();
+        if !self.engine.has_session() {
+            *slot = None;
+            return;
+        }
+        // mac-274: the screen lock moved the session on while this save waited for its upload. The window's opening is
+        // rebound to the new turn (a new engine epoch, which holds none of the earlier saves), so the save is carried on
+        // under it the way an open of the staged copy does: the next Save goes after it, its landing is this opening's
+        // own (no conflict with the person's own save), and the landing is said as before.
+        let turn = self.engine.session_turn();
+        if unconfirmed.session != turn {
+            let Some(epoch) = self
+                .open
+                .as_ref()
+                .filter(|opening| opening.file_id == file_id && opening.session == turn)
+                .map(|opening| opening.epoch)
+            else {
+                *slot = None;
+                return;
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            match self.engine.local_for(file_id, check::MAX_INPUT_BYTES, &cancel, epoch) {
+                Ok(LocalCopy::Opened(copy)) if copy.staged.is_some_and(|staged| staged.continued) => {
+                    unconfirmed.session = turn;
+                    unconfirmed.epoch = epoch;
+                }
+                _ => {
+                    *slot = None;
+                    return;
+                }
+            }
+        }
         let (session, epoch, pressed_at, base) = (
             unconfirmed.session,
             unconfirmed.epoch,
