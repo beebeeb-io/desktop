@@ -1148,6 +1148,143 @@ mod tests {
         assert_eq!(store.requests().len() - before, 5);
     }
 
+    /// A tenth of `LargeAccount::REFERENCE` as a PC holds it after its sync: ids of the real shape, names of the
+    /// fixture's shape (two words, a number, an extension), over fifty folders. Returns the count of files.
+    fn tenth_of_reference_db() -> (tempfile::TempDir, StateDb, usize) {
+        const WORDS: [&str; 12] = [
+            "Annual report",
+            "Café receipts",
+            "Überweisung",
+            "invoice",
+            "budget",
+            "draft",
+            "meeting",
+            "taxes",
+            "contract",
+            "scan",
+            "notes",
+            "holiday",
+        ];
+        const EXT: [&str; 5] = ["pdf", "docx", "txt", "xlsx", "jpg"];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let n = crate::test_api::large_account::LargeAccount::REFERENCE.files / 10;
+        for i in 0..n {
+            let name = format!("{} {} {i:06}.{}", WORDS[i % 12], WORDS[(i * 7 + 3) % 12], EXT[i % 5]);
+            seed_file(
+                &db,
+                &format!("b0000004-0025-4000-8000-{i:012x}"),
+                &format!("Dir{}/{name}", i % 50),
+                ItemKind::File,
+            );
+        }
+        (dir, db, n)
+    }
+
+    /// The device as it is a window later (its budget is free again) and, for a restart, with nothing in memory.
+    fn a_device_in_a_new_window(cap: usize) -> super::SearchSyncState {
+        super::SearchSyncState::with_budget(super::RequestBudget::new(cap, std::time::Duration::from_secs(600)))
+    }
+
+    fn shard_page_requests(store: &FixtureSearchStore, method: &str) -> usize {
+        store
+            .requests()
+            .iter()
+            .filter(|r| r.method == method && r.path != "/api/v1/search-index/shards")
+            .count()
+    }
+
+    /// Fix-all 2 item 16: on a large account the first push needs more requests than one window allows. Each window
+    /// must carry it further; it used to start again from the manifest and read back every page it had put, so it spent
+    /// the whole cap on reads and the index on the server never got complete. A tenth of the account, a tenth of the
+    /// cap (the production account is about nine times the reference, and its pages are about three cap-windows).
+    #[test]
+    fn a_push_cut_by_the_cap_is_finished_in_the_windows_that_follow() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (_dir, db, files) = tenth_of_reference_db();
+        let store = FixtureSearchStore::new([9u8; 32], "tok");
+        let mut index = super::IncrementalLocalIndex::new();
+        index.refresh(&db).unwrap();
+        let cap = super::MAX_REQUESTS_PER_WINDOW / 10;
+        for _window in 0..12 {
+            let mut device = a_device_in_a_new_window(cap);
+            let _ = rt.block_on(device.sync_if_due(&db, &index, &store));
+        }
+        let on_server = rt
+            .block_on(super::load_remote_index_from_store(&store))
+            .unwrap()
+            .map_or(0, |index| index.file_count());
+        assert_eq!(
+            on_server, files,
+            "twelve windows of {cap} requests later the server's index must hold every file"
+        );
+    }
+
+    /// Fix-all 2 item 16: an app that is started again with nothing changed must not push the index again.
+    #[test]
+    fn a_restart_of_a_settled_device_makes_one_request_at_most() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (_dir, db, _files) = tenth_of_reference_db();
+        let store = FixtureSearchStore::new([9u8; 32], "tok");
+        let mut index = super::IncrementalLocalIndex::new();
+        index.refresh(&db).unwrap();
+        let mut first = super::SearchSyncState::new();
+        rt.block_on(first.sync_if_due(&db, &index, &store)).unwrap().unwrap();
+        let settled = store.requests().len();
+        assert!(settled > 60, "the first start pushes the index: {settled} requests");
+
+        // The app is started again: the local index is built from `state.db`, the sync state has nothing in memory.
+        let mut index = super::IncrementalLocalIndex::new();
+        index.refresh(&db).unwrap();
+        let mut second = super::SearchSyncState::new();
+        let _ = rt.block_on(second.sync_if_due(&db, &index, &store));
+        let after_restart = store.requests().len() - settled;
+        assert!(
+            after_restart <= 1,
+            "a restart with nothing changed made {after_restart} requests (the pages put: {})",
+            shard_page_requests(&store, "PUT")
+        );
+    }
+
+    /// Fix-all 2 item 16: a rename on a settled account reads back only the buckets it touches (none of its pages
+    /// is a page another device wrote), and writes only those.
+    #[test]
+    fn a_rename_on_a_settled_large_account_reads_back_no_page() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (_dir, db, _files) = tenth_of_reference_db();
+        let store = FixtureSearchStore::new([9u8; 32], "tok");
+        let mut index = super::IncrementalLocalIndex::new();
+        let mut device = super::SearchSyncState::new();
+        index.refresh(&db).unwrap();
+        let first = rt.block_on(device.sync_if_due(&db, &index, &store)).unwrap().unwrap();
+        let gets_before = shard_page_requests(&store, "GET");
+
+        seed_file(
+            &db,
+            "b0000004-0025-4000-8000-000000000007",
+            "Dir7/renamed zzz.txt",
+            ItemKind::File,
+        );
+        index.refresh(&db).unwrap();
+        let second = rt.block_on(device.sync_if_due(&db, &index, &store)).unwrap().unwrap();
+        let read_back = shard_page_requests(&store, "GET") - gets_before;
+        assert!(second.put_count >= 1 && second.put_count < first.put_count / 2, "{second:?}");
+        assert_eq!(
+            read_back, 0,
+            "a rename read back {read_back} pages of the {} on the server",
+            second.remote_manifest_count
+        );
+    }
+
     #[derive(Clone, Debug)]
     struct RecordedRequest {
         method: String,
