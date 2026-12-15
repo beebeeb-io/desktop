@@ -403,6 +403,10 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 /// Close a dialog of this group: Done, Close, Cancel and Esc. Nothing says "Copied" the next time, and a toast that
 /// the copy asked for (hidden behind the dialog while it was open) is not left for the page.
 pub fn close(s: &mut State) {
+    // A saved bundle holds the crash record: it is not attached to the next one. Closed after a failure, it stays.
+    if matches!(s.settings.drive.diagnostics().bundle, Bundle::Saved { .. }) {
+        s.settings.crash_record = None;
+    }
     s.settings.dialog = None;
     s.settings.toast = None;
     support::reset(s);
