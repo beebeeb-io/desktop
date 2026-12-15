@@ -1031,3 +1031,6 @@ fn windows_on_the_shared_state_folder_are_one_at_a_time() {
         .expect("the second window is made once the first is gone");
     second.join().unwrap();
 }
+
+#[path = "unsent_window_tests.rs"]
+mod unsent;

@@ -33,7 +33,7 @@ use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
 
 use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, this_pc};
 use super::*;
-use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, SavedAt, Settled};
+use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, SavedAt, Settled, UnsentSave};
 
 /// What a save is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,6 +127,32 @@ impl Work {
     /// A save waits for its bytes or its answer.
     pub(super) fn is_saving(&self) -> bool {
         self.saving.is_some()
+    }
+
+    /// The document was opened from the staged copy of a save that is waiting for its upload, and the opening `epoch`
+    /// carries that save on: its landing is told to the window as the landing of a save made here is
+    /// (`office_discard_when_landed`), and the drafts this PC kept before the save was made go now: the save holds
+    /// what they held, and the editor is on the save, so the banner would offer an older state of the document it
+    /// shows.
+    pub(super) fn note_unsent_save<E: ViewerEngine>(
+        &self,
+        engine: &E,
+        file_id: &str,
+        session: SessionGeneration,
+        epoch: u64,
+        staged: &StagedSave,
+    ) {
+        discard_blob_before(engine, session, file_id, staged.saved_at);
+        if let Ok(mut slot) = self.unconfirmed.lock() {
+            *slot = Some(Unconfirmed {
+                file_id: file_id.to_string(),
+                base: staged.base,
+                session,
+                epoch,
+                pressed_at: staged.saved_at,
+                last_look: Instant::now(),
+            });
+        }
     }
 }
 
@@ -244,6 +270,14 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
         Err(EditRefused::EarlierChangeNotSent) => (Settled::Refused(EARLIER_NOT_SENT.to_string()), None),
         Err(EditRefused::EarlierChangeHeld) => (Settled::Refused(EARLIER_HELD.to_string()), None),
         Err(_) => (Settled::Failed, None),
+    }
+}
+
+/// The upload of the save the document was opened from has settled (landed, or met a newer version): it is no longer a
+/// save waiting for its upload.
+fn forget_unsent(shown: &mut Option<super::glue::Shown>, file_id: &str) {
+    if let Some(shown) = shown.as_mut().filter(|shown| shown.file_id == file_id) {
+        shown.staged = None;
     }
 }
 
@@ -401,6 +435,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             self.office.work.after_revision = Some(Settled::Landed {
                 version: u32::try_from(facts.version).unwrap_or(0),
             });
+            forget_unsent(&mut self.office.shown, file_id);
         } else if facts.version > base {
             // The head moved past the base and is not this opening's own: the upload landed as a conflict.
             *slot = None;
@@ -409,7 +444,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 at: hhmm(),
                 version: u32::try_from(facts.version).unwrap_or(0),
             }));
+            forget_unsent(&mut self.office.shown, file_id);
         }
+    }
+
+    /// The open document was read from a save that this PC keeps and has not sent yet, and the editor says so (the
+    /// frame's `Ui::office_begin_edit`). `None`: it was not, or that save has settled.
+    pub(in crate::engine_host::viewer) fn office_unsent_save(&self, file_id: &str) -> Option<UnsentSave> {
+        self.office_view(file_id)?;
+        let staged = self.office.shown.as_ref()?.staged?;
+        Some(UnsentSave {
+            uploading: staged.uploading,
+        })
     }
 
     /// The save waiting for its bytes: the engine call starts when they are here, the save ends as not done when
@@ -690,7 +736,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let _ = tx.send(Ok((session, bytes)));
+        let _ = tx.send(Ok((session, bytes, None)));
         shown.inbox = Some(rx);
         self.engine.wake();
     }

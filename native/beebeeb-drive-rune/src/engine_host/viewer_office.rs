@@ -29,12 +29,12 @@ use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::office_scratch::ScratchStore;
-use beebeeb_engine::app::viewer_api::{OpenFileError, OpenFileFacts};
+use beebeeb_engine::app::viewer_api::{OpenFileError, OpenFileFacts, StagedSave};
 use beebeeb_office_protocol::check;
 use beebeeb_office_protocol::office::{Align, Dirty};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{EngineViewerSource, OpenError, OpenFile, Opening, Recorded, ViewerEngine, body_of, file_of, log, read};
+use super::{EngineViewerSource, OpenError, OpenFile, Opening, Recorded, ViewerEngine, body_of, file_of, log, read_for};
 use crate::engine_host::office_host::{
     self, CannotOpen, CellData, CellRange, CloseWhy, DocKind, EditEvent, EditKind, EditOp, Edited, Event, HitMode,
     NoPreview as HostNoPreview, OfficeHost, OfficeState as HostState, OutlineEntry, PageSize, Purpose, Rect, RequestId,

@@ -136,6 +136,7 @@ impl ViewerEngine for World {
             session: self.session_turn(),
             bytes: Zeroizing::new(bytes.to_vec()),
             copy: beebeeb_engine::app::viewer_api::OnThisPc::InSync,
+            staged: None,
         }))
     }
 

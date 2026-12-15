@@ -297,7 +297,14 @@ impl Ui {
         if !self.source.can_edit(&self.file.id) {
             return false;
         }
-        self.office.edit = Some(crate::frames::office::edit::EditUi::new(kind));
+        let mut edit = crate::frames::office::edit::EditUi::new(kind);
+        // Opened from a save this PC kept and Beebeeb has not got: the line says so as the save said it, and the
+        // landing (`Settled::Landed`) clears it.
+        if let Some(unsent) = self.source.unsent_save(&self.file.id) {
+            edit.queued = Some(self.file.version);
+            edit.uploading = unsent.uploading;
+        }
+        self.office.edit = Some(edit);
         self.office.recovery = self.source.recovery(&self.file.id);
         if kind == EditKind::Docx {
             crate::frames::office::edit::word::arm_open_focus();

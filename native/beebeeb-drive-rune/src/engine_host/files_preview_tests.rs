@@ -88,6 +88,7 @@ impl ViewerEngine for Fake {
             session: SessionGeneration::for_test(s.turn),
             bytes: Zeroizing::new(s.content.clone()),
             copy: beebeeb_engine::app::viewer_api::OnThisPc::InSync,
+            staged: None,
         }))
     }
     fn is_syncing(&self) -> bool {
