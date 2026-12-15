@@ -481,11 +481,14 @@ pub(super) fn apply_metadata_file_row(
     };
     // Task 2204 S0.3: while a Windows rename of this file is queued (parked included), the row's
     // path and parent are where the file is on disk; the server's are still the old ones.
+    // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
+    // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
+    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back. A
+    // Windows folder rename queues no such op (its row is re-keyed by the pull), so for it nothing is held.
     let held = match existing.as_ref() {
-        // Only `handle_rename` (Windows) queues these ops, so other builds skip the query.
+        // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
-            if cfg!(any(target_os = "windows", any(test, feature = "test-support")))
-                && !entry.is_dir()
+            if cfg!(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))
                 && db.has_queued_local_rename(file_id)? =>
         {
             Some(entry.clone())

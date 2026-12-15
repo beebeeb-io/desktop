@@ -93,9 +93,10 @@ impl StateDb {
         tx.commit()
     }
     /// Task 2204 S0.3 (review-155): the pull's write of a server row, as
-    /// [`Self::upsert_file_with_contract`], with the Windows-rename hold decided in the same
-    /// transaction: while a `local_rename` op of the file is queued, the row keeps its current path
-    /// and parent whatever `entry` and `update` say. Returns the path written.
+    /// [`Self::upsert_file_with_contract`], with the rename hold decided in the same
+    /// transaction: while a `local_rename` op of the item (a file or a folder) is queued, the row keeps its current
+    /// path and parent whatever `entry` and `update` say (fix-all 2, item 17: a folder too, as the Mac window's
+    /// `enqueue_app_rename` moves one; a Windows folder queues no such op). Returns the path written.
     pub fn upsert_server_file_row(
         &self,
         entry: &FileEntry,
@@ -108,7 +109,7 @@ impl StateDb {
         {
             tx.prepare_cached(
                 "SELECT path, parent_id FROM files
-                 WHERE file_id = ?1 AND item_kind = 'file'
+                 WHERE file_id = ?1
                    AND EXISTS(SELECT 1 FROM operation_queue
                      WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file')
                        AND CASE WHEN json_valid(metadata_json)

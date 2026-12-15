@@ -688,6 +688,7 @@ pub use types::{
     AcceptOutcome, BackupEnqueue, BackupLayout, BackupPassMark, BackupPassRecord, BackupStop, BackupStopWrite,
     BackupUploadOp, BackupUploadResume, ClaimOutcome, ClaimedOp, EngineStartRepair, FileChange, FileContractState,
     FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, FinderFolderRow, FinderWrite, FpChangeKind,
+    FP_LOG_TOP,
     ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput, LandingOutcome, LocalActivityEvent,
     LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace, NewBackupUpload, OpOrigin, OperationKind,
     OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ, PERMISSION_SHARE, PERMISSION_WRITE, ParkReason,
