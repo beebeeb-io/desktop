@@ -27,7 +27,7 @@ Modules 33–69, sorted by path.
 | `ipc_socket_framing_tests.rs` | End-to-end framing tests for the daemon IPC socket (task 1670 issue 3). | — |
 | `ipc_write_dedup.rs` | Idempotency table for Finder write-queue requests (task 1684). | — |
 | `ipc_write_dedup_tests.rs` | Unit tests for the write-queue idempotency table (task 1684). | — |
-| `keychain.rs` | Desktop auth, unlock, and secret-storage primitives. | AuthResult, AuthStoreError (4), VaultLockState (2), SessionToken, AuthSecretStore (24), AuthVault (3), LockFlag (6), holds_account_email, holds_session_token, holds_vault_key, legacy_platform_keychain_store, platform_keychain_store_for, … (+2 more) |
+| `keychain.rs` | Desktop auth, unlock, and secret-storage primitives. | AuthResult, AuthStoreError (4), VaultLockState (2), SessionToken, AuthSecretStore (24), AuthVault (3), LockFlag (7), holds_account_email, holds_session_token, holds_vault_key, legacy_platform_keychain_store, platform_keychain_store_for, … (+2 more) |
 | `known_folder.rs` | The known folders a backup can be turned on for (Windows' Desktop, Documents, Pictures, Music, Videos and Downloads), and what is left of th | sanitize_device_segment, resolve_known_folder, resolve_known_folder_current |
 | `known_folder/segment.rs` | The one pure part of the desktop's `known_folder`: a device name as a safe path segment. | — |
 | `lib.rs` | The Beebeeb desktop engine without a UI toolkit. | free_up_space_blocking, free_up_space_windows, is_disposable_cache_path, purge_macos_hydrate_cache, is_contained, reject_unsafe_rel_path |
