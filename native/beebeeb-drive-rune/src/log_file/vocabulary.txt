@@ -553,6 +553,7 @@ initialized
 inside
 inspect
 instance
+instead
 intent
 internal
 interrupted
@@ -783,6 +784,7 @@ openinfiles
 opening
 openinphotos
 openmailfolder
+opens
 operation
 operations
 oplock
@@ -900,6 +902,7 @@ prior_pid
 priority
 proactive
 probe
+problem
 process
 processed
 processing

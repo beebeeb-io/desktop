@@ -269,7 +269,12 @@ fn a_picked_folder_with_names_the_bridge_ignores_still_goes_in_whole() {
     std::fs::write(folder.join("Inner").join(".DS_Store"), b"junk").unwrap();
     std::fs::write(folder.join("Inner").join("b.txt"), b"b").unwrap();
     assert_eq!(set.source.upload(Some(DIR), &[folder]), Ok(()));
-    wait_until(&mut set, |s| child_id(s, DIR, "Invented opened dir").and_then(|d| child_id(s, &d, "Inner")).and_then(|i| child_id(s, &i, "b.txt")).is_some());
+    // The worker makes the names in byte order, so `Inner` and its file come before `a.txt`: wait for the last one too.
+    wait_until(&mut set, |s| {
+        let Some(top) = child_id(s, DIR, "Invented opened dir") else { return false };
+        let inner_file = child_id(s, &top, "Inner").and_then(|i| child_id(s, &i, "b.txt"));
+        inner_file.is_some() && child_id(s, &top, "a.txt").is_some()
+    });
     let made = set.db().children_of(Some(DIR)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Invented opened dir")).unwrap().0;
     assert_eq!(set.names_in(Some(&made.file_id)), vec!["Inner".to_string(), "a.txt".to_string()]);
     let inner = set.db().children_of(Some(&made.file_id)).unwrap().into_iter().find(|(e, _)| e.path.ends_with("Inner")).unwrap().0;
