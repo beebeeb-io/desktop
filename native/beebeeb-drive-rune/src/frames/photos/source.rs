@@ -219,8 +219,11 @@ pub enum OriginalAnswer {
     Progress { id: PhotoId, done: u64, total: u64 },
     /// The original is here, decoded ([`PhotosSource::original`] has it).
     Done(PhotoId),
-    /// The original could not be had; the preview stays.
+    /// The original did not come (offline, refused, the session ended): the download failed; the preview stays.
     Failed(PhotoId),
+    /// The original is here (downloaded, or the copy this PC holds) and no picture could be made of it: the show failed;
+    /// the preview stays. Said apart from [`OriginalAnswer::Failed`]: the words of the two are not the same.
+    CannotShow(PhotoId),
 }
 
 /// What the window draws in the library's place while there is none.

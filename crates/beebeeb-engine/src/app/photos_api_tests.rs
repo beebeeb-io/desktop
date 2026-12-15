@@ -307,6 +307,117 @@ fn the_library_is_the_photos_and_videos_of_the_local_state_newest_first() {
     assert!(!printed.contains("Invented") && !printed.contains("Trip"), "{printed}");
 }
 
+/// fa2-photos: a state whose photos have the given modified times and, where a list carried it, the server's creation
+/// time (the date the uploading device gave: for an iPhone's backup the capture time).
+fn dated_state(
+    engine: &TestEngine,
+    owner: &FakeAccount,
+    photos: &[(&str, &str, i64, Option<i64>)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    for (id, name, modified, created) in photos {
+        row(
+            &db,
+            id,
+            &format!("Backups/Invented phone/Camera/{name}"),
+            *modified,
+            FileStatus::CloudOnly,
+            false,
+        );
+        if let Some(created) = created {
+            db.set_server_created_at(id, *created).unwrap();
+        }
+    }
+    db.set_owner(&Identity::new(Some(&owner.user_id), Some(&owner.email)))
+        .unwrap();
+    engine.use_local_state_for_test(path);
+    dir
+}
+
+/// fa2-photos (run 2 of the VM lane): after the thumbnails of 580 photos were replaced they all sat under "Today",
+/// because the library was dated by the row's modified time. It is dated by when the photo was taken; a row no list
+/// gave a creation time keeps its modified time as the stand-in, never the other way round.
+#[test]
+fn the_library_is_dated_by_when_a_photo_was_taken_not_by_when_its_row_changed() {
+    const A: &str = "b0000000-0000-4000-8000-000000000a01";
+    const B: &str = "b0000000-0000-4000-8000-000000000a02";
+    const C: &str = "b0000000-0000-4000-8000-000000000a03";
+    const D: &str = "b0000000-0000-4000-8000-000000000a04";
+    let fake = fake("library-taken");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    // Every row changed "today" (9_000 and up) but A, B and D were taken long before; C has no taken date.
+    let _state = dated_state(
+        &engine,
+        &fake.first,
+        &[
+            (A, "a.heic", 9_500, Some(100)),
+            (B, "b.heic", 9_400, Some(300)),
+            (C, "c.heic", 7_000, None),
+            (D, "d.heic", 9_900, Some(5_000)),
+        ],
+    );
+    let library = engine.photos_library().expect("the library");
+    let order: Vec<&str> = library.photos.iter().map(|photo| photo.id.as_str()).collect();
+    // C has no taken date: its own 7,000 stands in. D 5,000, then B 300, then A 100: not 9,900, 9,500, 9,400.
+    assert_eq!(order, [C, D, B, A]);
+    let by_id = |id: &str| library.photos.iter().find(|photo| photo.id == id).unwrap();
+    assert_eq!(
+        (by_id(A).date(), by_id(A).taken_at, by_id(A).modified_at),
+        (100, Some(100), 9_500)
+    );
+    assert!(by_id(A).date_is_taken());
+    assert_eq!(
+        (by_id(C).date(), by_id(C).taken_at, by_id(C).modified_at),
+        (7_000, None, 7_000)
+    );
+    assert!(!by_id(C).date_is_taken(), "C's date is its modified time standing in");
+}
+
+/// fa2-photos: a thumbnail replaced or any other server operation changes the row's modified time, never the taken
+/// date: the photo stays where it was.
+#[test]
+fn a_row_touched_after_the_list_stays_where_its_taken_date_puts_it() {
+    const A: &str = "b0000000-0000-4000-8000-000000000b01";
+    const B: &str = "b0000000-0000-4000-8000-000000000b02";
+    let fake = fake("library-touched");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let state = dated_state(
+        &engine,
+        &fake.first,
+        &[(A, "a.heic", 500, Some(1_000)), (B, "b.heic", 600, Some(2_000))],
+    );
+    let before: Vec<String> = engine
+        .photos_library()
+        .unwrap()
+        .photos
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(before, [B, A]);
+    // Everything touched "now": the modified time of A jumps far past B's.
+    let db = StateDb::open(state.path().join("state.db")).unwrap();
+    row(
+        &db,
+        A,
+        "Backups/Invented phone/Camera/a.heic",
+        9_999_999,
+        FileStatus::CloudOnly,
+        false,
+    );
+    let after: Vec<String> = engine
+        .photos_library()
+        .unwrap()
+        .photos
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(after, [B, A], "a touched row did not move");
+}
+
 #[test]
 fn the_library_answers_nothing_signed_out_or_for_another_accounts_state() {
     let fake = fake("library-refused");
