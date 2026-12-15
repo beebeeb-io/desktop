@@ -373,7 +373,7 @@ fn where_app_lock_is_off_by_default_the_lock_step_starts_off_and_still_offers_it
     // The person turns it on: the delay row comes, and "Continue" asks for on.
     click(&mut rt, "item-0-switch");
     assert_eq!(count(&rt, "seg-0-3-tab"), 1);
-    press(&mut rt, Key::Enter);
+    click(&mut rt, "btn-0"); // Continue
     assert_eq!(ui_step(&mut rt), Step::Backup);
     assert_eq!(*log.borrow(), ["set_app_lock true 5 min"]);
 
@@ -383,8 +383,8 @@ fn where_app_lock_is_off_by_default_the_lock_step_starts_off_and_still_offers_it
         ..Script::default()
     });
     let mut rt = runtime_at(ui_, 2.0, false);
-    click(&mut rt, "btn-1");
-    press(&mut rt, Key::Enter);
+    click(&mut rt, "btn-1"); // passkey: Not now
+    click(&mut rt, "btn-0"); // Continue
     assert_eq!(ui_step(&mut rt), Step::Backup);
     assert_eq!(*log.borrow(), ["set_app_lock false 5 min"]);
     // The board's computer (Touch ID is there): on, as before.
