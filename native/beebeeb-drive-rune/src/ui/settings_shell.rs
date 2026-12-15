@@ -72,9 +72,30 @@ pub const PAIR_MIN_RATIO: f32 = 0.6;
 /// Two paired cards split only below this share (between it and [`PAIR_MIN_RATIO`] the last layout stays).
 pub const SPLIT_BELOW_RATIO: f32 = 0.5;
 
+/// What one layout of a pane's flow decided, kept for the next one (the memory of [`full_rows`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Rows {
+    /// How many columns the flow had.
+    columns: usize,
+    /// Which flow children took a full row.
+    full: Vec<bool>,
+    /// For a child that shared its row with the next one until the heights they had there split them: what is known
+    /// of the two since ([`Apart`]). `None` for every other child.
+    apart: Vec<Option<Apart>>,
+}
+
+/// Two neighbours that shared a row and were split by the heights they had there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Apart {
+    /// The heights the two had side by side: the ones that split them.
+    beside: (f32, f32),
+    /// The heights the two have on rows of their own, once a layout has put them there.
+    alone: Option<(f32, f32)>,
+}
+
 thread_local! {
-    /// Which flow children took a full row in the last layout (the hysteresis of [`full_rows`]).
-    static LAST_FULL: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What the last layout decided (the hysteresis of [`full_rows`]).
+    static LAST_ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
 }
 
 /// Which flow children take a full row, from the heights each had in the last layout (`None`: not
@@ -82,27 +103,82 @@ thread_local! {
 /// least [`PAIR_MIN_RATIO`] of the taller, else i takes a full row. A child left without a neighbour
 /// (the last one, or the only one) takes a full row too. With one column nothing needs a full row.
 fn full_rows(heights: &[Option<f32>], columns: usize) -> Vec<bool> {
-    let prev = LAST_FULL.with(|l| l.borrow().clone());
-    let full = full_rows_from(heights, columns, &prev);
-    LAST_FULL.with(|l| *l.borrow_mut() = full.clone());
+    let prev = LAST_ROWS.with(|l| l.borrow().clone());
+    let rows = full_rows_from(heights, columns, &prev);
+    let full = rows.full.clone();
+    LAST_ROWS.with(|l| *l.borrow_mut() = rows);
     full
 }
 
 /// [`full_rows`] with the last layout's answer: a pair splits below [`SPLIT_BELOW_RATIO`] and pairs again only at
 /// [`PAIR_MIN_RATIO`] or more; between the two, what the last layout did stays (no flip per layout).
-fn full_rows_from(heights: &[Option<f32>], columns: usize, prev: &[bool]) -> Vec<bool> {
-    let mut full = vec![false; heights.len()];
+///
+/// The heights are those of the last layout, so they belong to what that layout did: a card of words is higher beside
+/// a neighbour than on a row of its own. Two that were split by their heights side by side are therefore not put back
+/// by their heights apart (those would pair them, the pair's heights would split them, at every layout): they stay
+/// apart until one of the two heights changes, and are then judged afresh.
+fn full_rows_from(heights: &[Option<f32>], columns: usize, prev: &Rows) -> Rows {
+    let mut rows = Rows {
+        columns,
+        full: vec![false; heights.len()],
+        apart: vec![None; heights.len()],
+    };
     if columns < 2 {
-        return full;
+        return rows;
     }
+    // Who shared a row with the child after it in the last layout: the pairs are made in order, as below.
+    let mut shared = vec![false; heights.len()];
+    let mut k = 0;
+    while prev.columns >= 2 && k + 1 < prev.full.len().min(heights.len()) {
+        if prev.full[k] {
+            k += 1;
+        } else {
+            shared[k] = true;
+            k += 2;
+        }
+    }
+    let was_full = |k: usize| prev.columns >= 2 && prev.full.get(k) == Some(&true);
     let mut i = 0;
     while i < heights.len() {
         if i + 1 < heights.len() {
             let close = match (heights[i], heights[i + 1]) {
                 (Some(a), Some(b)) => {
                     let (lo, hi) = (a.min(b), a.max(b));
-                    let paired = |k: usize| prev.get(k) == Some(&false);
-                    lo >= PAIR_MIN_RATIO * hi || (lo >= SPLIT_BELOW_RATIO * hi && paired(i) && paired(i + 1))
+                    let these = |seen: (f32, f32)| (seen.0 - a).abs() < 0.5 && (seen.1 - b).abs() < 0.5;
+                    let split = prev
+                        .apart
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .filter(|_| was_full(i) && was_full(i + 1));
+                    match split {
+                        // No layout since the split: the heights are still the ones that split them.
+                        Some(apart) if these(apart.beside) => {
+                            rows.apart[i] = Some(apart);
+                            false
+                        }
+                        // The first heights on rows of their own, or the same ones again: nothing new is known.
+                        Some(apart) if apart.alone.is_none_or(these) => {
+                            rows.apart[i] = Some(Apart {
+                                alone: Some((a, b)),
+                                ..apart
+                            });
+                            false
+                        }
+                        // One of the two changed, or the two were never split from a shared row.
+                        _ => {
+                            let paired = |k: usize| prev.full.get(k) == Some(&false);
+                            let close = lo >= PAIR_MIN_RATIO * hi
+                                || (lo >= SPLIT_BELOW_RATIO * hi && paired(i) && paired(i + 1));
+                            if !close && shared[i] {
+                                rows.apart[i] = Some(Apart {
+                                    beside: (a, b),
+                                    alone: None,
+                                });
+                            }
+                            close
+                        }
+                    }
                 }
                 _ => true,
             };
@@ -111,10 +187,10 @@ fn full_rows_from(heights: &[Option<f32>], columns: usize, prev: &[bool]) -> Vec
                 continue;
             }
         }
-        full[i] = true;
+        rows.full[i] = true;
         i += 1;
     }
-    full
+    rows
 }
 
 /// The least width of a flow item in a column `column_w` wide: [`CARD_MIN_W`], and in a column
@@ -446,16 +522,69 @@ mod pairing_hysteresis_tests {
 
     #[test]
     fn a_pair_splits_below_half_and_pairs_again_only_at_sixty_percent() {
-        let mut full = full_rows_from(&pair(0.55), 2, &[]);
-        assert_eq!(full, [true, true], "first layout in the band: split");
-        full = full_rows_from(&pair(0.6), 2, &full);
-        assert_eq!(full, [false, false], "paired at 0.6");
-        full = full_rows_from(&pair(0.55), 2, &full);
-        assert_eq!(full, [false, false], "stays paired in the band");
-        full = full_rows_from(&pair(0.49), 2, &full);
-        assert_eq!(full, [true, true], "splits below 0.5");
-        full = full_rows_from(&pair(0.55), 2, &full);
-        assert_eq!(full, [true, true], "stays split in the band");
+        let mut rows = full_rows_from(&pair(0.55), 2, &Rows::default());
+        assert_eq!(rows.full, [true, true], "first layout in the band: split");
+        rows = full_rows_from(&pair(0.6), 2, &rows);
+        assert_eq!(rows.full, [false, false], "paired at 0.6");
+        rows = full_rows_from(&pair(0.55), 2, &rows);
+        assert_eq!(rows.full, [false, false], "stays paired in the band");
+        rows = full_rows_from(&pair(0.49), 2, &rows);
+        assert_eq!(rows.full, [true, true], "splits below 0.5");
+        rows = full_rows_from(&pair(0.55), 2, &rows);
+        assert_eq!(rows.full, [true, true], "stays split in the band");
+    }
+
+    /// Fix-all 2, item 13: the heights that split a pair are the ones the two had side by side; the heights they
+    /// have on rows of their own (a card of words is lower when it is wider) do not put them back, layout after layout.
+    #[test]
+    fn a_pair_split_by_its_heights_side_by_side_is_not_put_back_by_its_heights_apart() {
+        let (beside, alone) = ([Some(167.0), Some(73.6)], [Some(92.0), Some(73.6)]);
+        let mut rows = full_rows_from(&[None, None], 2, &Rows::default());
+        assert_eq!(rows.full, [false, false], "no heights yet: taken as a match");
+        rows = full_rows_from(&beside, 2, &rows);
+        assert_eq!(rows.full, [true, true], "73.6 beside 167: split");
+        // The view can run again before the layout does: the heights are still the ones that split them.
+        rows = full_rows_from(&beside, 2, &rows);
+        assert_eq!(rows.full, [true, true], "the same heights again: still split");
+        for layout in 0..6 {
+            rows = full_rows_from(&alone, 2, &rows);
+            assert_eq!(
+                rows.full,
+                [true, true],
+                "73.6 under 92 would pair, but those are heights apart ({layout})"
+            );
+        }
+    }
+
+    /// The two go back together when one of them changed (its content did, or the window's width): the heights are
+    /// then judged as on any first layout.
+    #[test]
+    fn a_split_pair_is_judged_afresh_when_a_height_changed() {
+        let mut rows = full_rows_from(&[None, None], 2, &Rows::default());
+        for heights in [
+            [Some(167.0), Some(73.6)],
+            [Some(92.0), Some(73.6)],
+            [Some(92.0), Some(73.6)],
+        ] {
+            rows = full_rows_from(&heights, 2, &rows);
+        }
+        assert_eq!(rows.full, [true, true]);
+        rows = full_rows_from(&[Some(92.0), Some(90.0)], 2, &rows);
+        assert_eq!(rows.full, [false, false], "the second card grew: together again");
+        assert_eq!(rows.apart, [None, None], "and nothing is remembered of the split");
+    }
+
+    /// Only a pair that shared a row is held apart: two neighbours that never did (here the last layout had one
+    /// column) pair by their heights at once, as they always have.
+    #[test]
+    fn neighbours_that_never_shared_a_row_pair_by_their_heights() {
+        let one_column = full_rows_from(&pair(0.4), 1, &Rows::default());
+        assert_eq!(one_column.full, [false, false], "one column: nothing needs a full row");
+        let mut rows = full_rows_from(&pair(0.4), 2, &one_column);
+        assert_eq!(rows.full, [true, true], "40 beside 100: rows of their own");
+        assert_eq!(rows.apart, [None, None], "they were not side by side: nothing is held");
+        rows = full_rows_from(&pair(0.7), 2, &rows);
+        assert_eq!(rows.full, [false, false], "70 beside 100: together");
     }
 }
 
@@ -831,6 +960,107 @@ mod settings_flow_tests {
         let top = |i: usize| rect(&rt, &format!("card-{i}"))[1];
         assert!(top(1) > top(0) + 1.0 && top(2) > top(1) + 1.0);
         assert!((top(2) - top(3)).abs() < 0.5, "100 and 90 share a row");
+    }
+
+    /// What a card of [`cards`] holds: words that wrap (so it is lower when it is wider), or a box this high.
+    #[derive(Clone, Copy)]
+    enum Holds {
+        Words,
+        High(f32),
+    }
+
+    thread_local! {
+        /// How often the view of [`cards`] ran on this thread.
+        static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A pane of cards beside the sidebar, in a window with `content` of room beside it.
+    fn cards(holds: Vec<Holds>, content: f32) -> Runtime<Vec<Holds>> {
+        #[allow(clippy::ptr_arg)]
+        fn v(holds: &Vec<Holds>, _: &mut Cx<Vec<Holds>>) -> El {
+            BUILDS.with(|b| b.set(b.get() + 1));
+            let t = theme(false);
+            let mut kids = vec![heading("Title", None, &t)];
+            for (i, holds) in holds.iter().enumerate() {
+                kids.push(
+                    settings_card::card(i, &t).child(match holds {
+                        Holds::Words => kit::label(format!("words-{i}"), "word ".repeat(120), SUB, t.text)
+                            .wrap()
+                            .w_full(),
+                        Holds::High(h) => el().h(*h),
+                    }),
+                );
+            }
+            row()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(el().w(SIDEBAR_W).h_full())
+                .child(pane(kids, &t))
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        Runtime::new(holds, v, (SIDEBAR_W + content, 1400.0), env)
+    }
+
+    /// Fix-all 2, item 13 (seen in the real app: Diagnostics changed its layout every 2 seconds, with the Export
+    /// button under the pointer one moment and gone the next). A card of words is higher beside a neighbour than on
+    /// a row of its own. With a neighbour too low for it side by side and high enough for it alone, the heights of
+    /// each layout said the opposite of the layout they came from. The two split once and then stay as they are.
+    #[test]
+    fn a_card_of_words_and_its_neighbour_do_not_change_places_at_every_layout() {
+        let content = 1280.0 - SIDEBAR_W;
+        let step = |rt: &mut Runtime<Vec<Holds>>| {
+            rt.frame(0.0);
+            rt.settle_all();
+        };
+        let settled = |holds: Vec<Holds>| {
+            let mut rt = cards(holds, content);
+            for _ in 0..4 {
+                step(&mut rt);
+            }
+            rt
+        };
+        // The words beside a card as high as they are, and on a row of their own above a low one.
+        let beside = rect(&settled(vec![Holds::Words, Holds::Words]), "card-0")[3];
+        let apart = settled(vec![Holds::Words, Holds::High(1.0)]);
+        let (alone, around) = (rect(&apart, "card-0")[3], rect(&apart, "card-1")[3] - 1.0);
+        assert!(
+            beside > 1.6 * alone,
+            "the words are much higher in half the width: {beside} beside a card, {alone} alone"
+        );
+        // A neighbour too low for the words side by side, and high enough for them alone.
+        let second = 0.8 * alone;
+        assert!(second < SPLIT_BELOW_RATIO * beside && second >= PAIR_MIN_RATIO * alone);
+
+        let mut rt = cards(vec![Holds::Words, Holds::High(second - around)], content);
+        let (mut together, mut builds) = (Vec::new(), Vec::new());
+        for _ in 0..12 {
+            let before = BUILDS.with(std::cell::Cell::get);
+            step(&mut rt);
+            builds.push(BUILDS.with(std::cell::Cell::get) - before);
+            together.push((rect(&rt, "card-0")[1] - rect(&rt, "card-1")[1]).abs() < 0.5);
+        }
+        let last = &together[4..];
+        assert!(
+            last.iter().all(|t| *t == last[0]),
+            "the two change places from one layout to the next (true: side by side): {together:?}"
+        );
+        assert!(
+            !last[0],
+            "the neighbour is too low for the words side by side: rows of their own"
+        );
+        // And the pane is built no more often than one with nothing to decide (a flip builds it again and again).
+        let mut calm = settled(vec![Holds::Words, Holds::Words]);
+        let before = BUILDS.with(std::cell::Cell::get);
+        step(&mut calm);
+        let calm = BUILDS.with(std::cell::Cell::get) - before;
+        assert!(
+            builds[4..].iter().all(|n| *n == calm),
+            "nothing changes any more, so each frame builds the pane {calm} time(s): {builds:?}"
+        );
     }
 
     #[test]
