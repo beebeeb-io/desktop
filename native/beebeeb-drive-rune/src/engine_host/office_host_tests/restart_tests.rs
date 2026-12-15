@@ -368,14 +368,16 @@ fn a_helper_that_does_not_answer_never_holds_the_lock_past_its_bound() {
     assert!(kept.lock().unwrap().is_empty());
 }
 
-// ---- a screen lock's flush (`screen_lock_begin_in`): the lock is immediate, the seal and the close come after ----
+// ---- a screen lock's flush (`screen_lock_begin_in`): the lock is immediate, the seal comes after, nothing is closed ----
 
 fn leaked_registry() -> &'static Registry {
     Box::leak(Box::new(Registry::new()))
 }
 
+/// Fix-all 2, item 7b: the lock covers the window; it does not close the document. The seal is what a lock still does
+/// (the safety net if the app dies while locked), and the helper stays, answering, for the same lock opening.
 #[test]
-fn a_screen_lock_returns_at_once_then_seals_the_last_text_and_closes_the_helper() {
+fn a_screen_lock_returns_at_once_then_seals_the_last_text_and_keeps_the_helper() {
     let registry = leaked_registry();
     // The helper takes 150 ms to answer the snapshot: the call that follows the lock frame must not wait for it.
     let fake = mortal_slow(150);
@@ -391,7 +393,13 @@ fn a_screen_lock_returns_at_once_then_seals_the_last_text_and_closes_the_helper(
 
     run.finish();
     assert_eq!(kept.lock().unwrap().len(), 1, "one sealed snapshot of the latest text");
-    assert_eq!(host.state(), OfficeState::Closed(CloseWhy::Locked), "then the helper is closed");
+    assert!(
+        !matches!(host.state(), OfficeState::Closed(_)),
+        "the helper stays: {:?}",
+        host.state()
+    );
+    host.edit(EditOp::InsertText("after the lock".to_owned()))
+        .expect("the editor still takes the person's typing after the lock opened");
 }
 
 #[test]

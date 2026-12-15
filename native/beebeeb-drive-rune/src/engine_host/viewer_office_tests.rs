@@ -377,6 +377,10 @@ struct EngineState {
     blobs: std::collections::BTreeMap<String, (i64, i64, Vec<u8>)>,
     /// The version the file is at is one this opening's saves became (`EditFacts::own`): a queued save that landed.
     own: bool,
+    /// The screen is locked: the account is signed in and its key is in memory (`ViewerEngine::screen_locked`).
+    locked: bool,
+    /// The vault is closed: no session in memory at all.
+    vault_closed: bool,
 }
 
 struct TestEngine {
@@ -404,8 +408,30 @@ impl TestEngine {
                 save_says: None,
                 blobs: Default::default(),
                 own: false,
+                locked: false,
+                vault_closed: false,
             }),
         })
+    }
+
+    /// A lock of the screen: the session's turn moves on, the key stays.
+    fn lock_the_screen(&self) {
+        let mut s = self.s();
+        s.turn += 1;
+        s.locked = true;
+    }
+
+    /// The screen opens on the lock that closed it (the turn is the lock's: an unlock moves nothing).
+    fn open_the_screen(&self) {
+        self.s().locked = false;
+    }
+
+    /// The vault closes (the lock screen's "Lock and pause sync", a session the server ended): the key leaves memory.
+    fn close_the_vault(&self) {
+        let mut s = self.s();
+        s.turn += 1;
+        s.locked = false;
+        s.vault_closed = true;
     }
 
     fn s(&self) -> MutexGuard<'_, EngineState> {
@@ -427,7 +453,16 @@ impl ViewerEngine for TestEngine {
     }
 
     fn has_session(&self) -> bool {
-        true
+        !self.s().vault_closed
+    }
+
+    fn screen_open(&self) -> bool {
+        let s = self.s();
+        !s.locked && !s.vault_closed
+    }
+
+    fn screen_locked(&self) -> bool {
+        self.s().locked
     }
 
     fn account(&self) -> Option<String> {
@@ -2490,4 +2525,95 @@ fn a_save_confirmed_later_keeps_a_blob_made_after_the_press() {
         e.engine.s().blobs.contains_key("f1"),
         "what was typed after the press is not in the saved version"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A lock of the screen covers an open document; it does not close it (fix-all 2, item 7b)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Run 1 and 2 of the real-app lane: the app locked itself, closed the open document and read it from the server again
+/// after the unlock, with the typed text, the scroll and the zoom gone. The lock covers the window. The renderer is not
+/// closed, the document is not read again, nothing is handed to the covered window, and when the SAME lock opens the
+/// editor is the session's again: the document is saved from where it stands, under the session after the lock.
+#[test]
+fn a_lock_of_the_screen_holds_the_open_editor_and_the_same_lock_opening_takes_it_up_again() {
+    use crate::frames::viewers::source::{Settled, ViewerSource};
+    let mut e = editor("Invented.docx", false);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(4, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    let (closes, fetches) = (e.fake.log().closes.len(), e.engine.s().fetches);
+    assert!(
+        !e.source.kept_across_lock("f1"),
+        "open: nothing is held across a lock that is not there"
+    );
+    let _ = crate::engine_host::lock_log::take_lines();
+
+    e.engine.lock_the_screen();
+    assert!(e.source.kept_across_lock("f1"), "the editor is held across the lock");
+    for _ in 0..3 {
+        assert_eq!(e.source.poll("f1"), None, "nothing is handed to the covered window");
+    }
+    assert_eq!(e.fake.log().closes.len(), closes, "the renderer is not closed");
+    assert_eq!(
+        crate::engine_host::lock_log::take_lines(),
+        ["locked with an open document: kept"],
+        "said once, not at every poll"
+    );
+
+    e.engine.open_the_screen();
+    // Still held on the poll before the window's first look after the unlock, and then taken up again.
+    assert!(e.source.kept_across_lock("f1"), "the unlock is not the end of the hold");
+    let after = e.source.poll("f1");
+    assert!(
+        after.is_none() || matches!(after, Some(Body::Doc(_))),
+        "nothing stopped: at most the same document again: {after:?}"
+    );
+    assert_eq!(
+        crate::engine_host::lock_log::take_lines(),
+        ["unlocked: the open document is back as it was"]
+    );
+    assert_eq!(e.fake.log().closes.len(), closes, "still the one renderer");
+    assert_eq!(e.engine.s().fetches, fetches, "the document was not read again");
+    // The editor is the session's now: the typed text is saved from where it stands.
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK saved package", 4);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Saved { .. }), "{settled:?}");
+    assert_eq!(e.engine.s().stored.len(), 1, "one version stored");
+}
+
+/// What a lock of the screen does not hold: a closed vault (the key is gone) ends the document as it always did, also
+/// when the screen lock came first; and a document that was still being read when the lock came is not held.
+#[test]
+fn a_closed_vault_ends_the_document_a_screen_lock_was_holding_and_a_read_in_flight_is_not_held() {
+    use crate::frames::viewers::source::ViewerSource;
+    let mut e = editor("Invented.docx", false);
+    e.engine.lock_the_screen();
+    assert_eq!(e.source.poll("f1"), None);
+    assert!(e.source.kept_across_lock("f1"));
+    // The lock screen's "Lock and pause sync": the vault closes under the screen lock.
+    e.engine.close_the_vault();
+    assert!(
+        !e.source.kept_across_lock("f1"),
+        "no key, nothing to hold the document for"
+    );
+    assert_eq!(
+        e.source.poll("f1"),
+        Some(Body::Stopped(Stopped::SessionChanged)),
+        "the old rule: said once, the content is gone"
+    );
+    assert!(
+        e.fake.log().closes.contains(&CloseWhy::SignedOut) || !e.fake.log().closes.is_empty(),
+        "the renderer is closed"
+    );
+
+    // A file still being read when the lock comes: its answer is for the turn before, so it is not held.
+    let engine = TestEngine::new(&[("f2", "Another.docx", 64)]);
+    let fake = Fake::default();
+    let mut source = source_with(engine.clone(), &fake, Opened::default());
+    source.open("f2").unwrap();
+    engine.lock_the_screen();
+    assert!(!source.kept_across_lock("f2"), "it was not up yet");
 }

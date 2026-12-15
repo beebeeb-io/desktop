@@ -131,6 +131,12 @@ impl Tap {
         })
     }
 
+    /// The view was held across a lock of the screen and the same lock opened: the blob calls, and the door a lock seals
+    /// through, are for the session now.
+    pub(crate) fn rebind(&self, session: SessionGeneration) {
+        self.recovery.rebind(session);
+    }
+
     /// Discard was chosen for this file: drop the draft and write none until the content changes.
     pub(crate) fn discarded(&mut self) {
         self.muted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -307,15 +313,31 @@ pub(crate) struct Pending {
     pub(crate) at: String,
 }
 
-/// The recovery store for one session's view.
+/// The recovery store for one session's view. The session is a cell the door a lock seals through
+/// ([`Recovery::sink`]) shares: a view held across a lock of the screen is stamped for the session after it
+/// ([`Recovery::rebind`]), and the next lock still seals under the session that is then current.
 pub(crate) struct Recovery {
     blobs: Arc<dyn Blobs>,
-    session: SessionGeneration,
+    session: Arc<std::sync::Mutex<SessionGeneration>>,
 }
 
 impl Recovery {
     pub(crate) fn new(blobs: Arc<dyn Blobs>, session: SessionGeneration) -> Self {
-        Recovery { blobs, session }
+        Recovery {
+            blobs,
+            session: Arc::new(std::sync::Mutex::new(session)),
+        }
+    }
+
+    /// The session every call of this store is made for.
+    fn session(&self) -> SessionGeneration {
+        *self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The view was held across a lock of the screen and the same lock opened: its calls are for the session now, also
+    /// those of the door a lock seals through, which shares the cell.
+    pub(crate) fn rebind(&self, session: SessionGeneration) {
+        *self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = session;
     }
 
     /// Keep a snapshot of `file_id` (edited from version `base`) as its one blob. `false`: not kept (the disk or the
@@ -330,8 +352,8 @@ impl Recovery {
         match content {
             Some(content) => self
                 .blobs
-                .put(self.session, file_id, base, &stamp_content_id(content, bytes)),
-            None => self.blobs.put(self.session, file_id, base, bytes),
+                .put(self.session(), file_id, base, &stamp_content_id(content, bytes)),
+            None => self.blobs.put(self.session(), file_id, base, bytes),
         }
         .is_ok()
     }
@@ -339,7 +361,7 @@ impl Recovery {
     /// A draft without a content id (written before the id existed) whose package bytes equal `opened`, the bytes
     /// of the version just opened, is the opened document: it is dropped. `true`: dropped.
     pub(crate) fn drop_if_same(&self, file_id: &str, opened: &[u8]) -> bool {
-        let Ok(plain) = self.blobs.take(self.session, file_id) else {
+        let Ok(plain) = self.blobs.take(self.session(), file_id) else {
             return false;
         };
         let (content, package) = split_content_id(&plain);
@@ -356,7 +378,7 @@ impl Recovery {
     pub(crate) fn sink(&self, file_id: &str, base: i64, stamped: bool) -> crate::engine_host::office_host::FlushSink {
         let recovery = Recovery {
             blobs: self.blobs.clone(),
-            session: self.session,
+            session: self.session.clone(),
         };
         let file_id = file_id.to_string();
         Arc::new(move |bytes, content| {
@@ -373,7 +395,7 @@ impl Recovery {
     /// taken at that same content (same base version, same content id) is the opened document, so it is dropped and
     /// nothing is offered. A blob without a content id (an old one) is always offered.
     pub(crate) fn offer_against(&self, file_id: &str, opened: Option<(i64, u64)>) -> Option<RecoveryOffer> {
-        let entries = self.blobs.list(self.session).ok()?;
+        let entries = self.blobs.list(self.session()).ok()?;
         let entry = entries.iter().find(|entry| entry.file_id == file_id)?;
         if let Some((base, content)) = opened
             && entry.base == base
@@ -389,13 +411,13 @@ impl Recovery {
 
     /// The editor content id the file's blob was taken at (`None`: an old blob, or none).
     fn content_of(&self, file_id: &str) -> Option<u64> {
-        let plain = self.blobs.take(self.session, file_id).ok()?;
+        let plain = self.blobs.take(self.session(), file_id).ok()?;
         split_content_id(&plain).0
     }
 
     /// The version the file's blob was edited from.
     pub(crate) fn base_of(&self, file_id: &str) -> Option<i64> {
-        let entries = self.blobs.list(self.session).ok()?;
+        let entries = self.blobs.list(self.session()).ok()?;
         entries
             .iter()
             .find(|entry| entry.file_id == file_id)
@@ -404,7 +426,7 @@ impl Recovery {
 
     /// The bytes of the file's blob. The blob stays until [`Recovery::saved`] or [`Recovery::discard`].
     pub(crate) fn restore(&self, file_id: &str) -> Option<Zeroizing<Vec<u8>>> {
-        let plain = self.blobs.take(self.session, file_id).ok()?;
+        let plain = self.blobs.take(self.session(), file_id).ok()?;
         match split_content_id(&plain) {
             (None, _) => Some(plain),
             (Some(_), package) => Some(Zeroizing::new(package.to_vec())),
@@ -413,7 +435,7 @@ impl Recovery {
 
     /// Delete the file's blob (Discard).
     pub(crate) fn discard(&self, file_id: &str) {
-        let _ = self.blobs.discard(self.session, file_id);
+        let _ = self.blobs.discard(self.session(), file_id);
     }
 
     /// A save landed: the blob is no longer needed.
@@ -424,7 +446,7 @@ impl Recovery {
 
     /// The account's blobs, newest first (empty when the session does not allow it).
     pub(crate) fn pending(&self) -> Vec<Pending> {
-        let mut entries = self.blobs.list(self.session).unwrap_or_default();
+        let mut entries = self.blobs.list(self.session()).unwrap_or_default();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at));
         entries
             .into_iter()

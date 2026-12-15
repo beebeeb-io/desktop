@@ -131,6 +131,10 @@ impl EngineActions for NoStart {
     fn sync_refusal(&self) -> Option<crate::frames::global::sync_off::SyncOff> {
         self.live.sync_refusal()
     }
+    // The real wiring's answer: the shell's edge at a lock of the screen keeps the open file's place (item 7b).
+    fn screen_lock_holds(&self) -> bool {
+        self.live.screen_lock_holds()
+    }
 }
 
 /// What the editing opener was handed, in order: the kind and how many bytes.
@@ -807,10 +811,11 @@ fn text_typed_before_the_snapshot_timer_is_offered_after_a_lock_and_an_unlock() 
 }
 
 /// A SCREEN lock before any snapshot timer fired: the lock comes first (the engine's call returns with the screen
-/// locked and nothing sealed yet), then the seal lands from a background thread through the grant the lock left, and
-/// after the unlock the document offers the last text.
+/// locked and nothing sealed yet), then the seal lands from a background thread through the grant the lock left. The
+/// document is not closed by the lock (item 7b): it is back after the unlock with its own text, and the last text is
+/// kept for it as the session's copy, there for a crash after the lock.
 #[test]
-fn text_typed_before_the_snapshot_timer_is_offered_after_a_screen_lock_and_an_unlock() {
+fn text_typed_before_the_snapshot_timer_is_kept_across_a_screen_lock_and_an_unlock() {
     use beebeeb_engine::app::office_session_end::SessionEnding;
     let mut w = window("screenlockflush");
     w.sign_in();
@@ -859,20 +864,21 @@ fn text_typed_before_the_snapshot_timer_is_offered_after_a_screen_lock_and_an_un
     w.engine
         .unlock_screen_platform_verified(w.engine.session_turn())
         .expect("the platform's yes unlocks the screen");
-    w.settle();
-    let offered = |w: &Window| {
-        w.rt.state
-            .viewer
-            .ui
-            .as_ref()
-            .is_some_and(|ui| ui.office.recovery.is_some())
-            || !viewers::office_over::recovery_pending(&w.rt.state).is_empty()
-    };
-    w.until("the last text is offered", |w| offered(w));
+    w.until("the document is back", |w| w.has("edit-chrome"));
+    w.until("the last text is kept", |w| {
+        !viewers::office_over::recovery_pending(&w.rt.state).is_empty()
+    });
+    assert!(w.rt.state.viewer.ui.is_some(), "the lock did not close the document");
+    assert_eq!(
+        w.rt.state.actions.toast, None,
+        "the document is open with its text: nothing was set aside, nothing is announced"
+    );
 }
 
-/// Bug 8 (the Windows test machine run 7): an edited document open, the screen locked and unlocked; the pane says the file was closed,
-/// and Files and the Settings gear must answer at once (the recording saw ~60 s of nothing).
+/// Bug 8 (the Windows test machine run 7): an edited document open, the screen locked and unlocked; Files and the
+/// Settings gear must answer at once (the recording saw ~60 s of nothing). A lock keeps the open document with its
+/// unsaved edits (item 7b: it never closes it), so what answers at once is the one question every way out of an
+/// edited document asks; once it is answered, Photos and the gear go where they were pressed.
 #[test]
 fn after_a_screen_lock_with_unsaved_edits_files_and_the_settings_gear_answer_at_once() {
     let mut w = window("lockfreeze");
@@ -905,16 +911,31 @@ fn after_a_screen_lock_with_unsaved_edits_files_and_the_settings_gear_answer_at_
     w.engine
         .unlock_screen_platform_verified(w.engine.session_turn())
         .expect("the platform's yes unlocks the screen");
-    w.until("the notice after unlock", |w| {
-        w.rt.state.actions.toast == Some(Toast::KeptEdits(1))
-    });
+    w.until("the document is back", |w| w.has("edit-chrome"));
+    assert_eq!(
+        w.edit().map(|edit| edit.0),
+        Some(true),
+        "the unsaved edits are in the document"
+    );
+    assert_eq!(
+        w.rt.state.actions.toast, None,
+        "the edits never left the editor: nothing was set aside, nothing is announced"
+    );
     let began = Instant::now();
-    w.settle();
     w.click("Photos-row");
-    w.until("Photos left the closed document", |w| {
-        w.rt.state.viewer.ui.is_none() && viewers::route_item(&w.rt.state).is_none()
+    w.until("Photos asks about the unsaved changes", |w| {
+        matches!(
+            w.rt.state.viewer.ui.as_ref().map(|ui| &ui.office.over),
+            Some(Some(Over::Leave))
+        )
     });
     assert!(began.elapsed() < Duration::from_secs(5), "the sidebar answered late");
+    // Discard changes: the document closes, and the next press goes where it was pressed.
+    w.click("btn-1");
+    w.until("Discard changes closed the document", |w| {
+        w.rt.state.viewer.ui.is_none() && viewers::route_item(&w.rt.state).is_none()
+    });
+    w.click("Photos-row");
     w.click("settings-btn");
     let screen = w.rt.state.shell.app.screen();
     eprintln!("after the gear: {screen:?} in {:?}", began.elapsed());

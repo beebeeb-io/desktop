@@ -659,6 +659,13 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+thread_local! {
+    /// The last gate edge was a lock of the screen that keeps the open documents under the lock screen (item 7b): the
+    /// closed vault that may follow it ends them. Set at the edge, read by the polls of the lock (the window's loop runs
+    /// on one thread).
+    static SCREEN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Everything a poll does but the capture decision.
 fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // The open file: the engine's answers, and a route that left it.
@@ -801,8 +808,18 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             crate::frames::viewers::end_session(s, now.1 != account);
             // Playback stops, on a lock too: the helper, the sound, Windows' media controls (`media::stop_all`).
             (s.shell.media_stop)(crate::media::StopReason::at_session_end(now.0, other_account));
-            // An open Office document: its confined renderer is killed and what it rendered is wiped.
-            crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
+            // An open Office document: its confined renderer is killed and what it rendered is wiped. NOT at a lock of the
+            // screen (item 7b): the key stays in memory and so does the document, covered by the lock screen, until
+            // the same lock opens (`engine_host/viewer_lock.rs`); a closed vault, a sign-out and another account end it.
+            let screen_lock =
+                !other_account && now.0 == super::app::GateState::Locked && s.shell.actions.screen_lock_holds();
+            SCREEN_LOCK_HELD.set(screen_lock);
+            if screen_lock {
+                // What the person was looking at is kept for the first frame after the lock screen.
+                crate::frames::viewers::lock_covers(s);
+            } else {
+                crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
+            }
             // An item's Details or Preview: the page and what its read decrypted go too.
             crate::frames::item::end_session(s);
             changed = true;
@@ -814,6 +831,17 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         if (gate, account) != now && !read_by_the_gate {
             crate::frames::files::reset::read_the_root_again(s);
             changed = true;
+        }
+    }
+    // A closed vault under a lock of the screen that was covering open documents (the lock screen's "Lock and pause
+    // sync", or a session the server ended): the gate stays "locked", so no edge says it, and the key has left memory:
+    // the renderers go now.
+    if SCREEN_LOCK_HELD.get() {
+        if s.shell.app.gate() != super::app::GateState::Locked {
+            SCREEN_LOCK_HELD.set(false);
+        } else if !s.shell.actions.screen_lock_holds() {
+            SCREEN_LOCK_HELD.set(false);
+            crate::engine_host::office_host::end_session(true);
         }
     }
     // The session gate closed under the window in any way (the above, or the session ended

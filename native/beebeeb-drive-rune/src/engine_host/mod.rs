@@ -929,6 +929,16 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         away::screen_open(&self.engine)
     }
 
+    fn screen_lock_holds(&self) -> bool {
+        away::holds_across_screen_lock(&self.engine)
+    }
+
+    fn log_app_lock(&self) {
+        // The setting is read from this PC's credential store, which may wait on the system: off the window's thread.
+        let engine = self.engine.clone();
+        on_worker("app-lock-log", move || app_lock::log_decision(&engine));
+    }
+
     /// The wake cover's sign-in path: the vault's lock (key out of memory), whose way back is the password.
     /// Off the UI thread: the lock waits for the engine's writes and its stop (like `signin.rs`'s worker).
     fn lock_vault_now(&self) {

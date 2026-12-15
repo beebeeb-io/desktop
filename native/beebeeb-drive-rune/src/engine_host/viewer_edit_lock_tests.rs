@@ -198,3 +198,106 @@ fn a_press_while_locked_uses_nothing_up_and_save_lands_after_the_unlock() {
     });
     assert_eq!(w.stored_saves(), [Some(3)], "from the version the edit began from");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fix-all 2, item 7b: a lock of the screen covers an open file; it does not close it
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Run 1 and 2 of the real-app lane: the app locked itself after five minutes, closed the open document and read it from
+/// the server again after the unlock. The lock screen is what the window shows (nothing of the file is drawn), the file
+/// stays open under it, and the unlock shows the same file with no second read.
+#[test]
+fn a_lock_of_the_screen_covers_the_open_file_and_the_unlock_shows_the_same_file_without_reading_it_again() {
+    use crate::engine_host::lock_log::take_lines;
+    let mut w = window("screen-cover");
+    sign_in(&w.engine, &w.first, TEST_PHRASE);
+    w.settle();
+    w.until_the_guide_is_on();
+    w.open_row(NOTE_NAME);
+    w.until_drawn(NOTE_WORDS);
+    let reads = w.chunk_requests();
+    assert!(reads >= 2, "the content came chunk by chunk from Beebeeb");
+    let _ = take_lines();
+
+    w.engine.lock_screen().expect("the screen locks");
+    w.settle();
+    let drawn = w.drawn();
+    assert!(
+        !drawn.contains(NOTE_WORDS) && !drawn.contains(NOTE_NAME),
+        "the lock screen draws nothing of the file: {drawn}"
+    );
+    assert!(
+        w.rt.state.viewer.ui.is_some(),
+        "the file is still open under the lock screen"
+    );
+    assert_eq!(take_lines(), ["locked with an open document: kept"]);
+
+    w.engine
+        .unlock_screen_platform_verified(w.engine.session_turn())
+        .expect("the screen opens");
+    w.settle();
+    w.until_the_guide_is_on();
+    w.until_drawn(NOTE_WORDS);
+    assert_eq!(w.route_item().as_deref(), Some(NOTE), "the route is on the file");
+    assert_eq!(w.chunk_requests(), reads, "the file was not read from Beebeeb again");
+    assert_eq!(take_lines(), ["unlocked: the open document is back as it was"]);
+}
+
+/// A text being typed: the lock asks no question about unsaved changes (it used to raise "You have unsaved changes"
+/// over the file), the typed text is there after the unlock, the file is not read again, and Save stores from the
+/// version the edit began from.
+#[test]
+fn a_lock_of_the_screen_asks_nothing_about_unsaved_changes_and_the_typed_text_is_there_after() {
+    let mut w = signed_in_editing("edit-cover");
+    let reads = w.chunk_requests();
+    w.engine.lock_screen().expect("the screen locks");
+    w.settle();
+    let ui =
+        w.rt.state
+            .viewer
+            .ui
+            .as_ref()
+            .expect("the edit is still open under the lock");
+    assert!(ui.dialog.is_none(), "no question is asked while the screen is covered");
+    assert!(ui.dirty());
+    assert!(!w.drawn().contains(TYPED), "and nothing of the typed text is drawn");
+
+    w.unlock();
+    let ui = w.rt.state.viewer.ui.as_ref().expect("the edit is open");
+    assert!(ui.dialog.is_none(), "nothing is asked after the unlock either");
+    assert!(
+        ui.editor
+            .as_ref()
+            .is_some_and(|editor| editor.edit.text.ends_with(TYPED)),
+        "the typed text is there"
+    );
+    assert_eq!(w.chunk_requests(), reads, "the file was not read again");
+    // The field is mounted again from the top: the keyboard goes back into it, where the person was typing.
+    let focused = w.rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(
+        focused.as_deref(),
+        Some(crate::frames::viewers::EDITOR_KEY),
+        "the keyboard is back in the typing field"
+    );
+    w.save();
+    w.frames_until("the save was not stored", |w| !w.stored_saves().is_empty());
+    assert_eq!(w.stored_saves(), [Some(3)], "from the version the edit began from");
+}
+
+/// What the lock does not hold: a closed vault (the key leaves memory) takes the file a screen lock was holding, as it
+/// always took it, and nothing of it is drawn.
+#[test]
+fn a_closed_vault_after_a_lock_of_the_screen_takes_the_open_file_with_it() {
+    let mut w = window("screen-then-vault");
+    sign_in(&w.engine, &w.first, TEST_PHRASE);
+    w.settle();
+    w.until_the_guide_is_on();
+    w.open_row(NOTE_NAME);
+    w.until_drawn(NOTE_WORDS);
+    w.engine.lock_screen().expect("the screen locks");
+    w.settle();
+    assert!(w.rt.state.viewer.ui.is_some(), "held under the screen lock");
+    w.engine.lock();
+    w.settle();
+    w.assert_nothing_of_the_file("the vault closed under the screen lock");
+}

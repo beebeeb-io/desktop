@@ -54,6 +54,14 @@ pub(super) struct Media {
     pub(crate) mac: mac_preview::Native,
 }
 
+impl Media {
+    /// This recording or video is the one on screen: a lock of the screen does not hold it (its playback ends with the
+    /// lock, `media::stop_all`; the old rule closes it).
+    pub(super) fn shows(&self, file_id: &str) -> bool {
+        self.on.as_ref().is_some_and(|shown| shown.file_id == file_id)
+    }
+}
+
 struct Shown {
     file_id: String,
     name: String,
