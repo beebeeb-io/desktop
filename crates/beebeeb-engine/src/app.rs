@@ -306,6 +306,9 @@ pub struct Engine<C: CredentialStores> {
     no_thumbnail: photos_api::NoThumbnailSeen,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
     lock_flow: Mutex<beebeeb_api::flows::LockFlow>,
+    /// How the host is asked what this computer is for the app lock's default (`app_lock_api`); `None`: nobody said,
+    /// and it is every other device.
+    app_lock_device: std::sync::RwLock<Option<lock_password_api::AppLockDeviceProbe>>,
     /// What a window reads without waiting ([`Engine::view`]); `host` writes the engine's reports into it.
     view: Arc<ViewCell>,
     /// The user id the server named for the session: from the profile at a sign-in, from the record beside the stored
@@ -418,6 +421,7 @@ impl<C: CredentialStores> Engine<C> {
             trash_moves: AtomicU64::new(0),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
+            app_lock_device: std::sync::RwLock::new(None),
             view,
             session_user_id: Mutex::new(None),
             recent_searches_due: Mutex::default(),

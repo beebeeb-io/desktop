@@ -356,6 +356,42 @@ fn not_now_on_the_lock_step_asks_the_switch_off_like_continue() {
     assert_eq!(*log.borrow(), ["set_app_lock false 5 min"]);
 }
 
+/// Fix-all 2, item 7a (the owner, 2026-12-15): where app lock is off while the person never chose (a Mac without
+/// Touch ID) step 2 draws its switch off and no delay row; "Continue" asks for what the switch shows; the switch
+/// still turns it on.
+#[test]
+fn where_app_lock_is_off_by_default_the_lock_step_starts_off_and_still_offers_it() {
+    let (ui_, log) = fixture(Script {
+        app_lock_off_at_first: true,
+        ..Script::default()
+    });
+    assert!(!ui_.lock_on, "the switch starts where the default is");
+    let mut rt = runtime_at(ui_, 2.0, false);
+    click(&mut rt, "btn-1"); // passkey: Not now
+    assert_eq!(ui_step(&mut rt), Step::Lock);
+    assert_eq!(count(&rt, "seg-0-3-tab"), 0, "off never locks: no delay row");
+    // The person turns it on: the delay row comes, and "Continue" asks for on.
+    click(&mut rt, "item-0-switch");
+    assert_eq!(count(&rt, "seg-0-3-tab"), 1);
+    press(&mut rt, Key::Enter);
+    assert_eq!(ui_step(&mut rt), Step::Backup);
+    assert_eq!(*log.borrow(), ["set_app_lock true 5 min"]);
+
+    // Left as it is: "Continue" asks for off, which is where it is.
+    let (ui_, log) = fixture(Script {
+        app_lock_off_at_first: true,
+        ..Script::default()
+    });
+    let mut rt = runtime_at(ui_, 2.0, false);
+    click(&mut rt, "btn-1");
+    press(&mut rt, Key::Enter);
+    assert_eq!(ui_step(&mut rt), Step::Backup);
+    assert_eq!(*log.borrow(), ["set_app_lock false 5 min"]);
+    // The board's computer (Touch ID is there): on, as before.
+    let (ui_, _log) = fixture(Script::default());
+    assert!(ui_.lock_on);
+}
+
 #[test]
 fn a_cancelled_passkey_dialog_stays_on_step_one() {
     let (ui_, _) = fixture(Script {

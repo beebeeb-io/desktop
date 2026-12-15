@@ -19,7 +19,7 @@ mod contract {
 
     use base64::Engine as _;
     use beebeeb_engine::app::lock_api::{Call, CallRefused, LockRefused, LockState, LockedAction};
-    use beebeeb_engine::app::lock_password_api::AppLockProof;
+    use beebeeb_engine::app::lock_password_api::{AppLockDevice, AppLockProof};
     use beebeeb_engine::app::owned_state::guide_mark::GuideMark;
     use beebeeb_engine::app::{Engine, EngineConfig, LocalStateRefused, SyncStart, SyncStop};
     use beebeeb_engine::backup_actions::BackupMark;
@@ -1284,6 +1284,60 @@ mod contract {
             credentials.is_empty(),
             "the sign-out removes the setting with the session"
         );
+    }
+
+    /// Fix-all 2, item 7a (the owner, 2026-12-15): on a Mac without Touch ID a start with nothing stored for app lock
+    /// opens directly (core's default for that computer), the window included; the same stored session on a computer
+    /// with Touch ID starts screen-locked, as before; and once the person turned app lock on, this Mac starts
+    /// screen-locked too.
+    #[test]
+    fn on_a_mac_without_touch_id_a_start_opens_directly_until_app_lock_is_turned_on() {
+        let _serial = serial();
+        let credentials = MemoryCredentials::default();
+        let host = open_vault(&credentials, EMAIL);
+        assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
+        drop(host);
+
+        // With Touch ID (the host says nothing, or says "other"): screen-locked, as before.
+        let with_touch_id = open(&credentials);
+        with_touch_id.engine.ask_app_lock_device_with(|| AppLockDevice::Other);
+        assert_eq!(with_touch_id.engine.restore(), GateState::ScreenLocked);
+        drop(with_touch_id);
+
+        // Without it: open, nothing asked, a person's call runs, and nothing was written for it.
+        let again = open(&credentials);
+        again
+            .engine
+            .ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+        assert_eq!(again.engine.restore(), GateState::Ready);
+        assert_eq!(again.engine.lock_state(), LockState::Open);
+        assert_eq!(again.engine.view().gate, GateState::Ready, "the window opens directly");
+        assert_eq!(again.engine.check_call(Call::Person(LockedAction::ViewFiles)), Ok(()));
+        let turn = again.engine.session_turn();
+        assert_eq!(again.engine.app_lock_for(turn), Ok(false));
+        assert_eq!(
+            flag(&credentials, LockFlag::AppLock),
+            None,
+            "the default writes nothing"
+        );
+        // "Lock now" still locks.
+        assert_eq!(again.engine.lock_screen(), Ok(()));
+        assert_eq!(again.engine.view().gate, GateState::ScreenLocked);
+        let asked = again.engine.session_turn();
+        assert_eq!(again.engine.unlock_screen_platform_verified(asked), Ok(()));
+
+        // Settings still offers it: turned on (asks nothing), the next start on this Mac is screen-locked.
+        let turn = again.engine.session_turn();
+        assert_eq!(again.engine.set_app_lock_for(turn, true, None), Ok(()));
+        drop(again);
+        let third = open(&credentials);
+        third
+            .engine
+            .ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+        assert_eq!(third.engine.restore(), GateState::ScreenLocked);
+        let asked = third.engine.session_turn();
+        assert_eq!(third.engine.unlock_screen_platform_verified(asked), Ok(()));
+        assert_eq!(third.engine.sign_out_keeping_local_data(), Ok(()));
     }
 
     /// A sign-out cut short may leave `lock.app_lock = 0` behind; an account's first sign-in on this computer carries

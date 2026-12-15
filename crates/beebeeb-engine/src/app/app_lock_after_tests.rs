@@ -78,6 +78,43 @@ fn with_app_lock_off_nothing_ever_locks() {
     assert_eq!(engine.session_turn(), turn);
 }
 
+/// Fix-all 2, item 7a: on a Mac without Touch ID, with nothing stored, no idle time, no leaving and no lock of the
+/// Mac locks Beebeeb; once the person turned app lock on, the delay locks it as everywhere.
+#[test]
+fn on_a_mac_without_touch_id_nothing_locks_by_itself_until_app_lock_is_turned_on() {
+    let _serial = serial();
+    let api = server();
+    let (engine, _credentials) = open_engine(&api.base);
+    engine.ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+    let turn = engine.session_turn();
+    for seen in [idle(10 * 3_600), Away::LeftTheApp, Away::SessionLocked] {
+        assert_eq!(
+            engine.away_for(turn, seen),
+            AwayAnswer {
+                state: LockState::Open,
+                check_again_in: None,
+            },
+            "{seen:?}"
+        );
+    }
+    assert_eq!(engine.session_turn(), turn);
+    engine.set_app_lock_for_at(turn, true, None, T0).unwrap();
+    assert_eq!(
+        engine.away_for(turn, idle(299)),
+        AwayAnswer {
+            state: LockState::Open,
+            check_again_in: Some(Duration::from_secs(1)),
+        }
+    );
+    assert_eq!(
+        engine.away_for(turn, idle(300)),
+        AwayAnswer {
+            state: LockState::ScreenLocked,
+            check_again_in: None,
+        }
+    );
+}
+
 #[test]
 fn the_operating_systems_lock_locks_with_app_lock_on_whatever_the_delay() {
     let _serial = serial();

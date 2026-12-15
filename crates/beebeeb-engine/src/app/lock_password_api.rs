@@ -33,7 +33,8 @@ use zeroize::Zeroizing;
 
 #[path = "app_lock_api.rs"]
 mod app_lock;
-pub use app_lock::{AppLockProof, AppLockRefused, AppLockSource, Away, AwayAnswer, LockAfter};
+pub(in crate::app) use app_lock::AppLockDeviceProbe;
+pub use app_lock::{AppLockDevice, AppLockProof, AppLockRefused, AppLockSource, Away, AwayAnswer, LockAfter};
 
 use super::lock_api::{LockRefused, LockState};
 use super::{CredentialStores, Engine};

@@ -289,8 +289,9 @@ impl Ui {
             asked: Vec::new(),
             compare: None,
             explorer: source.explorer(),
-            // Step 2 draws the switch on and "5 min" chosen; step 7 draws its switch on.
-            lock_on: true,
+            // Step 2 draws the switch where app lock is while the person never chose (on; off on a Mac without Touch
+            // ID, item 7a) and "5 min" chosen; step 7 draws its switch on.
+            lock_on: source.app_lock_starts_on(),
             lock_after: LockAfter::Min5,
             folders: source.folders(),
             size: PreviewSize::K4,
