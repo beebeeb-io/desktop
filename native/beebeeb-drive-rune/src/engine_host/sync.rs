@@ -197,6 +197,8 @@ impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
     }
 
     /// w31: Try again on a file list that could not be loaded: the running engine pulls now. Never waits.
+    /// Fix-all 2 (04-first-sync): the wait a failed first list left is lifted first, so the pull is a request to
+    /// Beebeeb (the Files window's banner, the Files list's error and Photos' empty state all come here).
     fn retry_list(&mut self) {
         self.engine.retry_first_list();
     }
@@ -264,4 +266,4 @@ fn listed_at(at: i64, now: chrono::DateTime<chrono::Local>) -> Option<ListedAt> 
 
 #[cfg(test)]
 #[path = "sync_tests.rs"]
-mod tests;
+pub(crate) mod tests;
