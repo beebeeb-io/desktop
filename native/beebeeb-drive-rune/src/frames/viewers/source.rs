@@ -637,6 +637,14 @@ pub struct RecoveryOffer {
     pub at: String,
 }
 
+/// The open document was read from a save that this PC keeps and Beebeeb has not got yet: the person saved it while
+/// Beebeeb could not be reached, left it and opened it again. The editor says so as the save said it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsentSave {
+    /// The upload goes on now (as far as this PC knows Beebeeb can be reached); otherwise it waits for the connection.
+    pub uploading: bool,
+}
+
 /// The editor's door to the open file's source (`frames/office/edit`): the `source` field is private to `viewers`.
 impl super::Ui {
     /// The source and the open file's id, for the editor's calls.
@@ -811,6 +819,10 @@ pub trait ViewerSource {
     /// Make a new document of `kind` from `template` in `folder` (`None`: the top). The answer is `settled`.
     fn create_document(&mut self, _folder: Option<&str>, _name: &str, _kind: EditKind, _template: Template) -> bool {
         false
+    }
+    /// Whether the open document was read from a save this PC keeps and Beebeeb has not got yet. Default: no.
+    fn unsent_save(&self, _file_id: &str) -> Option<UnsentSave> {
+        None
     }
     /// An unsaved editing of this file that this PC kept, if any.
     fn recovery(&self, _file_id: &str) -> Option<RecoveryOffer> {

@@ -6,8 +6,9 @@ use super::*;
 use crate::engine_host::office_host::{EditKind, Template};
 use beebeeb_engine::app::office_scratch::ScratchStore;
 
-/// The read's one answer: the decrypted bytes and the session they were read for.
-type Read = Result<(SessionGeneration, Zeroizing<Vec<u8>>), OpenFileError>;
+/// The read's one answer: the decrypted bytes, the session they were read for and, when they are the staged copy of a
+/// save that is waiting for its upload, that save (the file was saved here and Beebeeb has not got it yet).
+type Read = Result<(SessionGeneration, Zeroizing<Vec<u8>>, Option<StagedSave>), OpenFileError>;
 
 /// Starts a renderer for the bytes (the app's: [`OfficeView::open`]; a test's fake).
 pub(crate) type Opener = Box<dyn Fn(&Path, OfficeKind, Zeroizing<Vec<u8>>, Wake) -> OfficeView + Send>;
@@ -130,6 +131,10 @@ pub(super) struct Shown {
     cancel: Arc<AtomicBool>,
     /// What it opens as: an editing session (the account may change the file), or the viewer (`None`).
     pub(super) edit: Option<EditKind>,
+    /// The engine's opening of the file this was opened under (`Opening::epoch`).
+    pub(super) epoch: u64,
+    /// Set when the bytes came: they are the staged copy of a save that waits for its upload (`viewer_staged`).
+    pub(super) staged: Option<StagedSave>,
     /// The version the editor's file was opened from (the recovery blob's base).
     pub(super) base: i64,
     /// Set by a restore of a blob edited from another version: the next Save is sent from it.
@@ -232,10 +237,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let cancel = opening.cancel.clone();
         let (answers, inbox) = mpsc::channel();
         if let Some(made) = made {
-            let _ = answers.send(Ok((opening.session, made.bytes)));
+            let _ = answers.send(Ok((opening.session, made.bytes, None)));
             self.engine.wake();
         } else {
-            let (engine, file_id) = (self.engine.clone(), opening.file_id.clone());
+            let (engine, file_id, epoch) = (self.engine.clone(), opening.file_id.clone(), opening.epoch);
             let worker_cancel = cancel.clone();
             let started = std::thread::Builder::new()
                 .name("viewer-office-open".into())
@@ -243,25 +248,28 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     let cancel = worker_cancel;
                     let pressed = std::time::Instant::now();
                     let answer: Read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        read(
+                        // This opening carries on a save of the file that waits for its upload, when that is what
+                        // it reads.
+                        read_for(
                             &*engine,
                             &file_id,
                             recorded,
+                            Some(epoch),
                             check::MAX_INPUT_BYTES,
                             &|_: u64, _: u64| {},
                             &cancel,
                         )
-                        .map(|(session, bytes, origin)| {
+                        .map(|read| {
                             // Dm-176: bytes in hand, from the press: a number and a yes/no, nothing of the file.
                             let ms = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
                             let here = matches!(
-                                origin,
+                                read.origin,
                                 crate::frames::viewers::source::Origin::ThisPc { .. }
                                     | crate::frames::viewers::source::Origin::ThisPcSyncOff
                             );
-                            crate::office_log::open_bytes(here, ms, bytes.len() as u64 / 1024);
+                            crate::office_log::open_bytes(here, ms, read.bytes.len() as u64 / 1024);
                             super::note_open_read(here, pressed, ms);
-                            (session, bytes)
+                            (read.session, read.bytes, read.staged)
                         })
                     }))
                     .unwrap_or(Err(OpenFileError::Failed));
@@ -290,6 +298,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             helper,
             cancel,
             edit,
+            epoch: opening.epoch,
+            staged: None,
             // A document made here is edited from the version its upload becomes: a new file's first.
             base: opening
                 .edit
@@ -347,8 +357,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
         if let Some(inbox) = &shown.inbox {
             match inbox.try_recv() {
-                Ok(Ok((session, bytes))) if session == shown.session => {
+                Ok(Ok((session, bytes, staged))) if session == shown.session => {
                     shown.inbox = None;
+                    shown.staged = staged;
                     let waker = self.engine.clone();
                     // The editor's own wakes (an `Edited`, a tile of the open document) are asked for at once.
                     let editing = shown.edit.is_some();
@@ -382,6 +393,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     }
                     view.set_kept(shown.kept);
                     shown.view = Some(view);
+                    // The file was saved here and the upload has not gone through: the landing is told to the window as
+                    // a save's is, and the editor's line says what the save said (`Ui::office_begin_edit`).
+                    if let Some(staged) = staged.filter(|staged| staged.continued && shown.edit.is_some()) {
+                        self.office
+                            .work
+                            .note_unsent_save(&**engine, &shown.file_id, shown.session, shown.epoch, &staged);
+                    }
                 }
                 // Read for another session than the one this file was opened for: never shown (dropped, wiped).
                 Ok(Ok(_)) => {

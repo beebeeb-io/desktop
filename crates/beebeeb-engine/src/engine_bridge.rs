@@ -118,6 +118,8 @@ mod chunk_frames;
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
+// An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
+pub(crate) use finder_edit::is_sealed_office;
 mod hydrate;
 mod local_classify;
 mod local_layout;

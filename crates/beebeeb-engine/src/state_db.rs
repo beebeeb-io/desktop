@@ -697,7 +697,7 @@ pub use types::{
 };
 
 mod types_surface;
-pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, TreeRow};
+pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
 
 mod sql;
 use sql::*;

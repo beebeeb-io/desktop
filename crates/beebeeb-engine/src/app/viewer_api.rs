@@ -18,6 +18,11 @@
 //! version the server holds). That read is bounded, never fetches a file that is not wholly here, and its answer
 //! says where the content came from ([`OnThisPc`]).
 //!
+//! A change made here that is not sent yet may be a save that waits for its upload: its copy is staged in the
+//! engine's own place, and neither Finder's copy nor the account's folder holds those bytes. An open of the file
+//! reads the staged copy (`viewer_staged.rs`), so the document can be opened again, whether Beebeeb can be reached
+//! or not.
+//!
 //! The handle is the one for changes: resolving the key of a file in a shared folder may record that folder's
 //! custody (the engine's own ratchet, as every other download of such a file does), and that is the only thing
 //! this module can cause to be written.
@@ -45,6 +50,11 @@ use crate::state_db::FileStatus;
 #[cfg(test)]
 #[path = "viewer_api_tests.rs"]
 mod tests;
+
+// A save of the file that is staged here and waiting for its upload, read for an open (the copy on this computer).
+#[path = "viewer_staged.rs"]
+mod staged;
+use staged::StagedUse;
 
 /// mac-252: the bytes `open_file_in_memory` downloaded, kept in memory only (never written anywhere) so the next open of
 /// the same version is served from here while Finder's copy stays dataless. At most [`OPENED_KEEP_FILES`] files and
@@ -173,6 +183,9 @@ pub struct OpenedLocalCopy {
     pub bytes: Zeroizing<Vec<u8>>,
     /// Whether this copy is what Beebeeb has, by the local state and the copy's own size.
     pub copy: OnThisPc,
+    /// `Some`: the bytes are the staged copy of a save of this file that is waiting for its upload (the newest the
+    /// person saved here), read from where the engine keeps it, never from Finder's copy or the account's folder.
+    pub staged: Option<StagedSave>,
 }
 
 /// How many bytes, never one of them.
@@ -182,8 +195,25 @@ impl std::fmt::Debug for OpenedLocalCopy {
             .field("session", &self.session)
             .field("bytes", &self.bytes.len())
             .field("copy", &self.copy)
+            .field("staged", &self.staged)
             .finish()
     }
+}
+
+/// The copy that was read is the staged copy of a save waiting for its upload: what a host says of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedSave {
+    /// The version the save is made over: the version the local state holds.
+    pub base: i64,
+    /// Unix seconds: when the save was stored on this computer.
+    pub saved_at: i64,
+    /// As far as this computer knows Beebeeb can be reached, so the upload goes on now. `false`: it waits for the
+    /// connection.
+    pub uploading: bool,
+    /// The opening that read it carries the save on: its next save goes after it, and the version the save lands as
+    /// is that opening's own ([`super::viewer_edit_api::EditFacts::own`]). `false`: read for no opening, or the save
+    /// is held back (parked), and a save after it is refused until it is settled.
+    pub continued: bool,
 }
 
 /// What reading the copy on this computer came to.
@@ -365,7 +395,21 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<LocalCopy, OpenFileError> {
-        self.open_local_copy(file_id, max_bytes, cancel, true, false)
+        self.open_local_copy(file_id, max_bytes, cancel, true, false, StagedUse::Read)
+    }
+
+    /// [`Self::open_local_copy_in_memory`] for the viewer's opening `opening` ([`Self::viewer_opening`]). When the
+    /// copy it reads is the staged copy of a save that is waiting for its upload, that opening carries the save on
+    /// ([`StagedSave::continued`]): a save of it goes after the staged one and is never refused as an earlier
+    /// opening's change, and the version the staged save lands as is its own. No other opening's save is touched.
+    pub fn open_local_copy_for_opening(
+        &self,
+        file_id: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        opening: u64,
+    ) -> Result<LocalCopy, OpenFileError> {
+        self.open_local_copy(file_id, max_bytes, cancel, true, false, StagedUse::Continue(opening))
     }
 
     /// [`Self::open_local_copy_in_memory`] of the copy in the engine's own folder only, never Finder's: for a
@@ -376,7 +420,7 @@ impl<C: CredentialStores> Engine<C> {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<LocalCopy, OpenFileError> {
-        self.open_local_copy(file_id, max_bytes, cancel, false, false)
+        self.open_local_copy(file_id, max_bytes, cancel, false, false, StagedUse::Never)
     }
 
     /// Dm-231: proves, once, that the copy on this computer is the version `version` whose bytes `server` are
@@ -388,7 +432,7 @@ impl<C: CredentialStores> Engine<C> {
     /// could not be made is no proof.
     pub(super) fn prove_local_copy(&self, file_id: &str, version: i64, max_bytes: u64, cancel: &AtomicBool, server: &[u8]) {
         // Dm-234: every way out says which check failed (words and numbers only), and the write says ok or its error.
-        let copy = match self.open_local_copy(file_id, max_bytes, cancel, true, true) {
+        let copy = match self.open_local_copy(file_id, max_bytes, cancel, true, true, StagedUse::Never) {
             Ok(LocalCopy::Opened(copy)) => copy,
             Ok(LocalCopy::NotHere) => {
                 eprintln!("open proof: not written: no readable local copy (the reason is the line above)");
@@ -459,6 +503,7 @@ impl<C: CredentialStores> Engine<C> {
         cancel: &AtomicBool,
         finders: bool,
         proving: bool,
+        use_staged: StagedUse,
     ) -> Result<LocalCopy, OpenFileError> {
         let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
@@ -482,6 +527,15 @@ impl<C: CredentialStores> Engine<C> {
         let Some(recorded) = on_this_pc(&entry.status) else {
             return Ok(LocalCopy::NotHere);
         };
+        // A save of this file is staged here and waiting for its upload: its staged copy is the newest the person
+        // saved, whatever the copy in Finder or in the account's folder is (neither holds it). Read before they are
+        // asked, and before the "behind" rule, which is about those copies. Not read: nothing is staged, the staged
+        // copy cannot be read or is not the version the local state holds; the copies below are asked as before.
+        if recorded == OnThisPc::NotSentYet
+            && let Some(copy) = self.open_staged_copy(file_id, max_bytes, cancel, turn, use_staged)?
+        {
+            return Ok(LocalCopy::Opened(copy));
+        }
         // mac-247: the bytes this viewer saved last, when the row is still at the version they became: read from memory
         // (never written anywhere), so the open right after a save is local on a Mac before Finder holds the new copy.
         if recorded == OnThisPc::InSync
@@ -502,6 +556,7 @@ impl<C: CredentialStores> Engine<C> {
                 session: turn,
                 bytes,
                 copy: OnThisPc::InSync,
+                staged: None,
             }));
         }
         // mac-252: the bytes this run opened from the server at the version the row still holds, for the viewer only.
@@ -520,7 +575,12 @@ impl<C: CredentialStores> Engine<C> {
             && u64::try_from(entry.size_bytes).ok() == Some(bytes.len() as u64)
         {
             eprintln!("open: local copy is the bytes opened earlier this run (version {version})");
-            return Ok(LocalCopy::Opened(OpenedLocalCopy { session: turn, bytes, copy: OnThisPc::InSync }));
+            return Ok(LocalCopy::Opened(OpenedLocalCopy {
+                session: turn,
+                bytes,
+                copy: OnThisPc::InSync,
+                staged: None,
+            }));
         }
         // A copy of an older version than the one the local state holds is never
         // read: the viewer labels what it shows with that version, and an edit saved from older bytes under it
@@ -659,6 +719,7 @@ impl<C: CredentialStores> Engine<C> {
             session: turn,
             bytes,
             copy,
+            staged: None,
         }))
     }
 

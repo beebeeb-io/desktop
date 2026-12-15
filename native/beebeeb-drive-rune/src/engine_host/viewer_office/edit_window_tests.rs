@@ -1346,3 +1346,6 @@ fn the_page_zoom_is_the_same_with_and_without_the_recovery_banner() {
     assert!(!w.has("recovery"), "the banner is gone");
     assert_eq!(w.zoom(), plain, "and the zoom did not move when it went");
 }
+
+#[path = "unsent_window_tests.rs"]
+mod unsent;

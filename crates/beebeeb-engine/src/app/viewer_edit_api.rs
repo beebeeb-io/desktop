@@ -462,6 +462,47 @@ impl<C: CredentialStores> Engine<C> {
         open_saves(&self.acct.viewer_saves, file_id, session)
     }
 
+    /// The opening `opening` read the staged copy of `save`, a write of the file that is queued and not sent
+    /// (`viewer_staged`): the text on its screen is that save's. The opening's record takes the save as its own latest
+    /// queued one, so a save of the opening goes after it ([`ChainAfter::Only`]) instead of being refused behind an
+    /// earlier opening's change, and the version it lands as is the opening's own ([`EditFacts::own`]). `false`: the
+    /// record is not this opening's (a later opening replaced it, or the session moved on): nothing is taken.
+    pub(in crate::app) fn continue_unsent_save(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        opening: u64,
+        save: &crate::state_db::StagedSaveSource,
+    ) -> bool {
+        let token = crate::write_token::WriteToken {
+            base: save.token_base,
+            write_id: save.write_id.clone(),
+        }
+        .render();
+        remember_queued(
+            &self.acct.viewer_saves,
+            file_id,
+            QueuedSave {
+                session,
+                epoch: opening,
+                base: save.base,
+                op_id: save.op_id.clone(),
+                token: Some(token),
+            },
+        )
+    }
+
+    /// The upload of a save that waits in the queue goes on now: sync runs and the link monitor has no failure since
+    /// its last good answer. The same question a save asks to say "uploading" (`SaveEnd::Uploading`) and not "stored
+    /// here, sent later" (`SaveEnd::Queued`), asked without waiting: while the runner's slot is busy (the engine is
+    /// starting or stopping) nothing is uploading yet, and an open of the file is never held for it.
+    pub(in crate::app) fn unsent_save_is_uploading(&self) -> bool {
+        self.acct.engine.try_lock().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|runner| runner.is_running() && runner.send_phase().link_failure().is_none())
+        })
+    }
+
     /// See the module's doc. `base` is the version the text was edited from; `opening`, the epoch of the viewer's
     /// opening that saves ([`Self::viewer_opening`]).
     pub fn save_text_for(
