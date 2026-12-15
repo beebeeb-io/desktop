@@ -590,7 +590,10 @@ impl EngineBridge {
                     // the Files window when the op was queued, and it holds against the server's rows until the op is
                     // gone or put back: the old place comes back here, with the file under a folder's new name.
                     #[cfg(target_os = "macos")]
-                    let refused_rename = !completed && is_final_refusal(class, &error);
+                    let refused_rename = !completed
+                        && is_final_refusal(class, &error)
+                        // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
+                        && !(error_http_status(&error) == Some(404) && self.create_not_landed(&op));
                     match failed_attempt_rule(class, stage) {
                         FailedAttemptRule::Pause(reason) => {
                             if !self.db.record_pause_claimed(
@@ -682,6 +685,17 @@ impl EngineBridge {
         }
 
         Ok(outcome)
+    }
+
+    /// mac-276: the item (or its folder) of `op` still has a create waiting in the queue.
+    #[cfg(target_os = "macos")]
+    fn create_not_landed(&self, op: &PendingOperation) -> bool {
+        let Some(file_id) = op.file_id.as_deref() else {
+            return false;
+        };
+        self.db
+            .has_queued_create_for(file_id, op.parent_id.as_deref())
+            .unwrap_or(false)
     }
 
     /// Fix-all 2, item 17 (a Mac): `op` is a rename or move of the Files window that the server will never have (it

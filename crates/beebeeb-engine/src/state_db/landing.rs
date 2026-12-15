@@ -772,7 +772,7 @@ impl StateDb {
         Ok(FinderEnqueue::Queued)
     }
     /// The window's own rename or move on a Mac (the Files window's changes reach the engine through the Finder-write
-    /// queue, never the folder): `op` queued, the row (and a folder's descendants, by path prefix) moved to `new_path` and
+    /// queue, never the folder): `op` queued, the row (and a folder's descendants, found by parent_id and rewritten by path prefix) moved to `new_path` and
     /// `new_parent_id`, and the change logged for the working set, all in ONE transaction, so the list shows the row at
     /// once and Finder is told. A file's op carries `metadata.local_rename`, which holds the row against a stale pull
     /// until the op is sent. `old_path` is the path as the row stores it.
@@ -807,7 +807,11 @@ impl StateDb {
         tx.execute(
             "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
                                      || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
-             WHERE substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+             WHERE file_id IN (WITH RECURSIVE d(id) AS (
+                      SELECT file_id FROM files WHERE parent_id = ?1
+                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+                  SELECT id FROM d)
+               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
             params![file_id, old_trim, new_trim],
         )?;
         let kind = if old_parent.as_deref() == new_parent_id {
@@ -883,7 +887,11 @@ impl StateDb {
         tx.execute(
             "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
                                      || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
-             WHERE substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+             WHERE file_id IN (WITH RECURSIVE d(id) AS (
+                      SELECT file_id FROM files WHERE parent_id = ?1
+                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+                  SELECT id FROM d)
+               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
             params![file_id, current_trim, vacated_trim],
         )?;
         let kind = if current_parent.as_deref() == vacated_parent {
@@ -894,6 +902,18 @@ impl StateDb {
         record_file_change_conn(&tx, file_id, kind, current_parent)?;
         tx.commit()?;
         Ok(true)
+    }
+    /// mac-276: a create (folder, file or upload) for `file_id`, or for `parent_id` the item sits in, is still queued, so
+    /// the server may not know the item yet: a 404 for its rename is "not yet", not a refusal.
+    pub fn has_queued_create_for(&self, file_id: &str, parent_id: Option<&str>) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE kind IN ('create_folder', 'upload_file')
+                 AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
+            params![file_id, parent_id],
+            |r| r.get::<_, bool>(0),
+        )?)
     }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.
