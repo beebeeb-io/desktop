@@ -1288,8 +1288,8 @@ mod contract {
 
     /// Fix-all 2, item 7a (the owner, 2026-12-15): on a Mac without Touch ID a start with nothing stored for app lock
     /// opens directly (core's default for that computer), the window included; the same stored session on a computer
-    /// with Touch ID starts screen-locked, as before; and once the person turned app lock on, this Mac starts
-    /// screen-locked too.
+    /// whose host says nothing starts screen-locked, as before; and once the person turned app lock on, this Mac
+    /// starts screen-locked too.
     #[test]
     fn on_a_mac_without_touch_id_a_start_opens_directly_until_app_lock_is_turned_on() {
         let _serial = serial();
@@ -1298,17 +1298,16 @@ mod contract {
         assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
         drop(host);
 
-        // With Touch ID (the host says nothing, or says "other"): screen-locked, as before.
-        let with_touch_id = open(&credentials);
-        with_touch_id.engine.ask_app_lock_device_with(|| AppLockDevice::Other);
-        assert_eq!(with_touch_id.engine.restore(), GateState::ScreenLocked);
-        drop(with_touch_id);
+        // Every other computer (the host says nothing): screen-locked, as before.
+        let other = open(&credentials);
+        assert_eq!(other.engine.app_lock_device(), AppLockDevice::Other);
+        assert_eq!(other.engine.restore(), GateState::ScreenLocked);
+        drop(other);
 
-        // Without it: open, nothing asked, a person's call runs, and nothing was written for it.
+        // A Mac on which Touch ID cannot confirm and never could: open, nothing asked, a person's call runs, and
+        // nothing was written for it.
         let again = open(&credentials);
-        again
-            .engine
-            .ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+        again.engine.ask_mac_touch_with(|| false);
         assert_eq!(again.engine.restore(), GateState::Ready);
         assert_eq!(again.engine.lock_state(), LockState::Open);
         assert_eq!(again.engine.view().gate, GateState::Ready, "the window opens directly");
@@ -1319,6 +1318,11 @@ mod contract {
             flag(&credentials, LockFlag::AppLock),
             None,
             "the default writes nothing"
+        );
+        assert_eq!(
+            flag(&credentials, LockFlag::TouchSeen),
+            None,
+            "nor a mark: Touch ID never confirmed"
         );
         // "Lock now" still locks.
         assert_eq!(again.engine.lock_screen(), Ok(()));
@@ -1331,13 +1335,61 @@ mod contract {
         assert_eq!(again.engine.set_app_lock_for(turn, true, None), Ok(()));
         drop(again);
         let third = open(&credentials);
-        third
-            .engine
-            .ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+        third.engine.ask_mac_touch_with(|| false);
         assert_eq!(third.engine.restore(), GateState::ScreenLocked);
         let asked = third.engine.session_turn();
         assert_eq!(third.engine.unlock_screen_platform_verified(asked), Ok(()));
         assert_eq!(third.engine.sign_out_keeping_local_data(), Ok(()));
+    }
+
+    /// Item 7a, the review of 2026-12-15 ("with Touch ID unchanged"): a Mac with Touch ID whose person never chose
+    /// starts screen-locked, and still does when its sensor is out of reach at the next start (the lid closed on a
+    /// dock, the keyboard switched off): what the sensor says at that moment must not open, with no proof, a lock
+    /// that was on. The mark that it could confirm goes with the session at a sign-out.
+    #[test]
+    fn a_mac_that_has_had_touch_id_starts_screen_locked_when_its_sensor_is_out_of_reach() {
+        let _serial = serial();
+        let credentials = MemoryCredentials::default();
+        let host = open_vault(&credentials, EMAIL);
+        assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
+        drop(host);
+
+        // Touch ID confirms: screen-locked, as on every computer, and the engine keeps that it could.
+        let with_touch_id = open(&credentials);
+        with_touch_id.engine.ask_mac_touch_with(|| true);
+        assert_eq!(with_touch_id.engine.restore(), GateState::ScreenLocked);
+        assert_eq!(
+            flag(&credentials, LockFlag::TouchSeen).as_deref(),
+            Some(&b"1"[..]),
+            "kept beside the lock entries"
+        );
+        assert_eq!(
+            flag(&credentials, LockFlag::AppLock),
+            None,
+            "the person still never chose"
+        );
+        drop(with_touch_id);
+
+        // The next start finds no sensor within reach: still screen-locked, and nothing locks less by itself.
+        let lid_closed = open(&credentials);
+        lid_closed.engine.ask_mac_touch_with(|| false);
+        assert_eq!(lid_closed.engine.app_lock_device(), AppLockDevice::Other);
+        assert_eq!(lid_closed.engine.restore(), GateState::ScreenLocked);
+        assert_eq!(lid_closed.engine.lock_state(), LockState::ScreenLocked);
+        let asked = lid_closed.engine.session_turn();
+        assert_eq!(lid_closed.engine.unlock_screen_platform_verified(asked), Ok(()));
+        let turn = lid_closed.engine.session_turn();
+        assert_eq!(lid_closed.engine.app_lock_for(turn), Ok(true));
+        assert_eq!(lid_closed.engine.sign_out_keeping_local_data(), Ok(()));
+        assert!(credentials.is_empty(), "the sign-out removes the mark with the session");
+        drop(lid_closed);
+
+        // The lock entries are a session's: a start with nobody signed in keeps nothing, with Touch ID too.
+        let signed_out = open(&credentials);
+        signed_out.engine.ask_mac_touch_with(|| true);
+        assert_eq!(signed_out.engine.restore(), GateState::SignedOut);
+        assert_eq!(signed_out.engine.app_lock_device(), AppLockDevice::Other);
+        assert!(credentials.is_empty(), "nothing is written with nobody signed in");
     }
 
     /// A sign-out cut short may leave `lock.app_lock = 0` behind; an account's first sign-in on this computer carries

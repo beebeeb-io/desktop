@@ -16,9 +16,10 @@ pub enum LockFlag {
     /// Not a flag: the screen lock's local check record (`ScreenCheckRecord::to_bytes`), under core's entry name
     /// `lock.screen_check`. Bytes only; never logged.
     ScreenCheck,
-    /// "App lock", the screen level's per-device switch (core's `lock.app_lock`). ABSENT IS ON: read it only with
-    /// [`AuthVault::lock_setting`]`(.., true)`, never [`AuthVault::lock_flag`]; bytes that are neither value, or a
-    /// failed read, count as on.
+    /// "App lock", the screen level's per-device switch (core's `lock.app_lock`). ABSENT IS THIS COMPUTER'S DEFAULT
+    /// (core's `flows::app_lock_default`: on, and off only on a Mac without Touch ID): read it only through
+    /// `Engine::app_lock_fact_of`, never [`AuthVault::lock_flag`]; bytes that are neither value, or a failed read,
+    /// count as on everywhere.
     AppLock,
     /// Not a flag: "Locks again after", how long the person may be away before an open app locks its screen by
     /// itself while app lock is on (decision 2519: an engine entry beside `lock.app_lock`, `lock.after`). The bytes
@@ -26,6 +27,12 @@ pub enum LockFlag {
     /// bytes ([`AuthVault::lock_entry`]). Absent is the default; bytes that are not one of the set, or a failed read,
     /// count as the strictest choice. Not a secret.
     LockAfter,
+    /// Not a setting: Touch ID could confirm the person on this Mac at some time under this sign-in (`1`), for core's
+    /// `flows::mac_app_lock_device`: a Mac that has had Touch ID never becomes one without it (`app::lock_password_api`,
+    /// the app lock's default). An engine entry beside `lock.app_lock`, `lock.touch_seen`; the engine writes `1` when
+    /// Touch ID confirms, a person never writes it. Absent: it never could. Bytes that are not a flag value, or a
+    /// failed read, count as "it could" (the default stays on). Not a secret.
+    TouchSeen,
 }
 
 impl LockFlag {
@@ -34,13 +41,14 @@ impl LockFlag {
     /// removal that failed fails closed, except `lock.after`: a valid delay left behind stays that delay for the
     /// next account (a long one is weaker than the default) until that account's first sign-in removes the entries
     /// again (review of #452, P3-5).
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::AppLock,
         Self::AskPasswordAtStart,
         Self::VaultClosed,
         Self::Attempts,
         Self::ScreenCheck,
         Self::LockAfter,
+        Self::TouchSeen,
     ];
 
     pub const fn leaf(self) -> &'static str {
@@ -51,6 +59,7 @@ impl LockFlag {
             Self::ScreenCheck => "lock.screen_check",
             Self::AppLock => "lock.app_lock",
             Self::LockAfter => "lock.after",
+            Self::TouchSeen => "lock.touch_seen",
         }
     }
 }

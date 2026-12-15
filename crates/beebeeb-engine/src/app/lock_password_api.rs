@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 #[path = "app_lock_api.rs"]
 mod app_lock;
-pub(in crate::app) use app_lock::AppLockDeviceProbe;
+pub(in crate::app) use app_lock::MacTouchProbe;
 pub use app_lock::{AppLockDevice, AppLockProof, AppLockRefused, AppLockSource, Away, AwayAnswer, LockAfter};
 
 use super::lock_api::{LockRefused, LockState};

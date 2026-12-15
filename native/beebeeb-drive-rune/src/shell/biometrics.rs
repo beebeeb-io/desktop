@@ -8,11 +8,10 @@
 //! "available" wherever the answer is not a Mac's. A test says what it wants ([`force`]); a test that says
 //! nothing gets the board's words (Touch ID is there).
 //!
-//! Nothing here opens a lock or decides a rule: the default of the app lock, and what the lock asks, are core's. Core's
-//! default takes this computer as the host states it ([`app_lock_device`]): on a Mac that cannot confirm by touch the
-//! app lock of a person who never chose is off (the owner, 2026-12-15).
-
-use beebeeb_engine::app::lock_password_api::AppLockDevice;
+//! Nothing here opens a lock or decides a rule: the default of the app lock, and what the lock asks, are core's. On a
+//! Mac the engine asks [`available`] for that default (`Engine::ask_mac_touch_with`, said in `engine_host::open`):
+//! where Touch ID cannot confirm and never could, the app lock of a person who never chose is off (the owner,
+//! 2026-12-15).
 
 /// The Mac this runs on can confirm the person by touch, now.
 pub fn available() -> bool {
@@ -23,18 +22,6 @@ pub fn available() -> bool {
     #[cfg(not(test))]
     {
         measured()
-    }
-}
-
-/// What this computer is for the app lock of a person who never chose: the host's statement to core's rule
-/// (`flows::app_lock_default`, asked through `Engine::ask_app_lock_device_with`). A Mac that cannot confirm the person
-/// by touch now is a Mac without Touch ID; everything else (a Mac with it, every PC) is every other device, so nothing
-/// changes there.
-pub fn app_lock_device() -> AppLockDevice {
-    if cfg!(target_os = "macos") && !available() {
-        AppLockDevice::MacWithoutTouchId
-    } else {
-        AppLockDevice::Other
     }
 }
 
@@ -111,23 +98,5 @@ pub struct Forced;
 impl Drop for Forced {
     fn drop(&mut self) {
         FORCED.with(|forced| forced.set(None));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Item 7a: only a Mac that cannot confirm by touch is stated as one without Touch ID; a PC never is.
-    #[test]
-    fn only_a_mac_that_cannot_confirm_by_touch_is_a_mac_without_touch_id() {
-        assert_eq!(app_lock_device(), AppLockDevice::Other, "Touch ID is there");
-        let _no_touch = force(false);
-        let expected = if cfg!(target_os = "macos") {
-            AppLockDevice::MacWithoutTouchId
-        } else {
-            AppLockDevice::Other
-        };
-        assert_eq!(app_lock_device(), expected);
     }
 }

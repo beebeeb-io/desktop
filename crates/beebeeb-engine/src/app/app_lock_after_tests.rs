@@ -85,7 +85,7 @@ fn on_a_mac_without_touch_id_nothing_locks_by_itself_until_app_lock_is_turned_on
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
-    engine.ask_app_lock_device_with(|| AppLockDevice::MacWithoutTouchId);
+    engine.ask_mac_touch_with(|| false);
     let turn = engine.session_turn();
     for seen in [idle(10 * 3_600), Away::LeftTheApp, Away::SessionLocked] {
         assert_eq!(
