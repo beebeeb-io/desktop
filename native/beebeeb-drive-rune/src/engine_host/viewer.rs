@@ -201,6 +201,13 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn edit_facts(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<EditFacts> {
         None
     }
+    /// [`Engine::viewer_save_landed`], for the engine's opening `opening`: the version the latest save of the opening
+    /// that was answered queued or uploading became, once its own upload has landed. `None`: not landed (or not known).
+    /// What the window says "saved as version N" from: never [`EditFacts::version`], which after an earlier save of the
+    /// same opening is that save's. Default: not known.
+    fn save_landed(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<i64> {
+        None
+    }
     /// [`Engine::set_kept_for`]. A worker's.
     fn set_kept(&self, _session: SessionGeneration, _file_id: &str, _kept: bool) -> Result<(), ()> {
         Err(())
@@ -594,6 +601,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn edit_facts(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<EditFacts> {
         self.engine.edit_facts_for(session, file_id, opening).ok()
+    }
+
+    fn save_landed(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<i64> {
+        self.engine.viewer_save_landed(session, file_id, opening).ok().flatten()
     }
 
     fn set_kept(&self, session: SessionGeneration, file_id: &str, kept: bool) -> Result<(), ()> {
@@ -1673,6 +1684,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn discard_recovery(&mut self, file_id: &str) {
         self.office_discard_recovery(file_id)
+    }
+
+    fn discard_unsaved(&mut self, file_id: &str, how: &str) {
+        self.office_discard_unsaved(file_id, how)
     }
 
     fn recovery_pending(&self) -> Vec<(String, String)> {

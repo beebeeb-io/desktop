@@ -72,6 +72,33 @@ pub fn last_typing_line() -> Option<String> {
     LAST_LINE.with(|last| last.borrow_mut().take())
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One stderr line of the editor's drafts and saves, kept for the tests of this thread too.
+fn said(line: String) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    SAID.with(|said| said.borrow_mut().push(line));
+}
+
+/// Test: the draft and save lines this thread said since the last call, taken.
+#[cfg(test)]
+pub fn take_said() -> Vec<String> {
+    SAID.with(|said| std::mem::take(&mut *said.borrow_mut()))
+}
+
+/// A save landed and the window says its version: this document's `n`th save of the opening, the version the server
+/// gave it (`version`), and the one the status line names now (`shown`): the same number when the window is right.
+pub fn save_landed(n: u32, version: u32, shown: u32) {
+    said(format!(
+        "office save: save {n} landed as version {version}, shown {shown}"
+    ));
+    tracing::info!(n, version, shown, "office save: landed in the window");
+}
+
 /// Dm-176: the bytes of an Office file are in hand, from the press: `ms` to read them (the copy on this Mac, or download
 /// and decrypt), `kb` their size; `here`: they were the copy on this Mac.
 pub fn open_bytes(here: bool, ms: u64, kb: u64) {
@@ -109,6 +136,17 @@ pub fn typing_helper(samples: &mut [u64], pages_changed: u64) {
         pages_changed,
         "office typing: helper"
     );
+}
+
+/// mac-268: the person chose to drop what they typed and to leave (`how`: "prompt", "quit prompt", "reopen", "banner"),
+/// and its kept draft was dropped with it: `before` a draft was on this PC, `after` one still is (it must not be: a
+/// "1" there is the banner the next open shows). Fixed words and 0/1, never a name or a path.
+pub fn draft_discarded(how: &str, before: bool, after: bool) {
+    let (before, after) = (u8::from(before), u8::from(after));
+    said(format!(
+        "office draft: draft discarded ({how}) before={before} after={after}"
+    ));
+    tracing::info!(how, before, after, "office draft: discarded");
 }
 
 #[cfg(test)]

@@ -375,8 +375,11 @@ struct EngineState {
     save_says: Option<Result<SaveEnd, EditRefused>>,
     /// The recovery blobs this PC keeps: file id -> (time, base, bytes). Survives a source (a restart of the app).
     blobs: std::collections::BTreeMap<String, (i64, i64, Vec<u8>)>,
-    /// The version the file is at is one this opening's saves became (`EditFacts::own`): a queued save that landed.
+    /// The version the file is at is one this opening's saves became (`EditFacts::own`): a queued save that landed, or an
+    /// earlier save of the opening that did.
     own: bool,
+    /// The version the opening's latest save became once ITS upload landed (`ViewerEngine::save_landed`); `None` until it has.
+    landed: Option<i64>,
 }
 
 struct TestEngine {
@@ -404,6 +407,7 @@ impl TestEngine {
                 save_says: None,
                 blobs: Default::default(),
                 own: false,
+                landed: None,
             }),
         })
     }
@@ -523,6 +527,10 @@ impl ViewerEngine for TestEngine {
             can_write: !s.read_only.iter().any(|id| id == file_id),
             own: s.own,
         })
+    }
+
+    fn save_landed(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<i64> {
+        self.s().landed
     }
 
     /// The engine's rule in short: a save from a version older than the file's is a conflict and stores nothing.
@@ -2350,6 +2358,89 @@ fn a_landed_save_deletes_the_blob() {
     assert!(e.engine.s().blobs.is_empty(), "the blob is gone with the save");
 }
 
+// mac-269: the label of a save is the version the server gave THAT save.
+
+/// mac-269 (docx save 3 of 5): while the save on its way waits to land, the file is at an EARLIER save's version, which
+/// is the opening's own. Nothing is said of the waiting save until the engine says ITS upload landed, and then it is the
+/// version the engine named.
+#[test]
+fn a_waiting_save_is_not_said_landed_for_an_earlier_saves_version() {
+    use crate::frames::viewers::source::Settled;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().versions.insert("f1".into(), 4);
+    e.engine.s().own = true;
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 4 }));
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(4, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(matches!(e.source.save_document("f1", 4), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK second", 4);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Uploading { version: 4, .. }), "{settled:?}");
+
+    // Two and a half seconds of looks: the file is at 4, which is its own, but THIS save has not landed.
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        e.source.poll("f1");
+        assert!(
+            e.source.settled("f1").is_none(),
+            "nothing is said before the save landed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // It lands as 5.
+    e.engine.s().versions.insert("f1".into(), 5);
+    e.engine.s().landed = Some(5);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Landed { version: 5 }), "{settled:?}");
+}
+
+/// Out of order: the first save's upload has landed (4) while a second save is still being made. The second save's
+/// answer is the window's next word, never the first one's landing over it; the second then lands as 5 and says 5.
+#[test]
+fn an_earlier_saves_landing_does_not_arrive_over_a_newer_save_being_made() {
+    use crate::frames::viewers::source::Settled;
+    let mut e = editor("Invented.docx", false);
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 3 }));
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK first", 2);
+    let first = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(first, Settled::Uploading { version: 3, .. }), "{first:?}");
+
+    // The first upload lands as 4 (the engine knows), and the person presses Save again: the helper has not answered.
+    e.engine.s().versions.insert("f1".into(), 4);
+    e.engine.s().own = true;
+    e.engine.s().landed = Some(4);
+    e.fake.answer(HostEdit::Edited(Box::new(edited(3, Dirty::All))));
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    // The first save's look is due (a second has passed) while the second save waits for its bytes: nothing is said.
+    let end = Instant::now() + Duration::from_millis(1_800);
+    while Instant::now() < end {
+        e.source.poll("f1");
+        assert!(
+            e.source.settled("f1").is_none(),
+            "the first save's landing is not said over the save being made"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The second save is made: the engine moved its base past the first landing.
+    e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 4 }));
+    e.engine.s().landed = None;
+    e.fake.saved(b"PK second", 3);
+    let second = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(second, Settled::Uploading { version: 4, .. }), "{second:?}");
+    e.engine.s().versions.insert("f1".into(), 5);
+    e.engine.s().landed = Some(5);
+    let landed = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(landed, Settled::Landed { version: 5 }), "{landed:?}");
+}
+
 #[test]
 fn a_viewer_and_a_read_only_file_keep_nothing() {
     let mut e = editor("Invented.docx", true);
@@ -2384,8 +2475,9 @@ fn a_queued_save_keeps_the_blob_until_it_landed() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(e.engine.s().blobs.contains_key("f1"), "still queued: the blob stays");
-    // The upload lands.
+    // The upload lands, as version 4.
     e.engine.s().own = true;
+    e.engine.s().landed = Some(4);
     let end = Instant::now() + Duration::from_secs(10);
     while e.engine.s().blobs.contains_key("f1") {
         assert!(Instant::now() < end, "the blob went when the save landed");
@@ -2481,6 +2573,7 @@ fn a_save_confirmed_later_keeps_a_blob_made_after_the_press() {
         .blobs
         .insert("f1".into(), (i64::MAX / 2, 3, b"TYPED-AFTER".to_vec()));
     e.engine.s().own = true;
+    e.engine.s().landed = Some(4);
     let end = Instant::now() + Duration::from_millis(3500);
     while Instant::now() < end {
         e.source.poll("f1");
@@ -2489,5 +2582,88 @@ fn a_save_confirmed_later_keeps_a_blob_made_after_the_press() {
     assert!(
         e.engine.s().blobs.contains_key("f1"),
         "what was typed after the press is not in the saved version"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// mac-268: a discard is final.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The leave question's Discard changes: the draft the snapshot timer kept goes, the editor's door is shut for good (a
+/// snapshot already on its way, the flush a quit asks for, the answer of an edit sent before it), and the log says so.
+#[test]
+fn discard_unsaved_deletes_the_draft_and_nothing_late_writes_it_back() {
+    let mut e = editor("Invented.docx", false);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(
+        e.engine.s().blobs.contains_key("f1"),
+        "the snapshot timer's draft is kept"
+    );
+    let door = e
+        .fake
+        .flush_sink()
+        .expect("the editor registered the door a quit seals through");
+    let _ = crate::office_log::take_said();
+
+    e.source.discard_unsaved("f1", "prompt");
+    assert!(e.engine.s().blobs.is_empty(), "Discard deletes the draft");
+    assert_eq!(
+        crate::office_log::take_said(),
+        ["office draft: draft discarded (prompt) before=1 after=0"],
+        "the log says it once, with a draft before and none after"
+    );
+
+    // Late: a snapshot asked before the answer, the answer of a key pressed before it, and the quit's flush.
+    snapshot(&e.fake, b"SNAP-LATE", 3);
+    e.fake.answer(HostEdit::Edited(Box::new(edited(4, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-AFTER-THAT-ANSWER", 4);
+    let _ = e.source.poll_edit("f1");
+    door(&Zeroizing::new(b"FLUSH".to_vec()), Some(4));
+    assert!(
+        e.engine.s().blobs.is_empty(),
+        "nothing late puts the discarded draft back"
+    );
+}
+
+/// What the person types after a Discard (the banner's, which keeps the editor open) is theirs to keep again.
+#[test]
+fn an_edit_sent_after_a_discard_is_kept_as_a_draft_again() {
+    let mut e = editor("Invented.docx", false);
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    let _ = e.source.poll_edit("f1");
+    e.source.discard_unsaved("f1", "banner");
+    assert!(e.engine.s().blobs.is_empty());
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(3, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-NEW", 3);
+    let _ = e.source.poll_edit("f1");
+    assert!(
+        e.engine.s().blobs.contains_key("f1"),
+        "typing after a Discard is kept as a draft"
+    );
+}
+
+/// "Discard my changes and reopen version N": what the person dropped is not offered back as a banner on the reopened
+/// document.
+#[test]
+fn keep_theirs_drops_the_kept_draft_with_the_edit() {
+    let mut e = editor("Invented.docx", false);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    let _ = e.source.poll_edit("f1");
+    assert!(e.engine.s().blobs.contains_key("f1"));
+    let _ = crate::office_log::take_said();
+    assert!(matches!(
+        e.source.resolve_document("f1", Keep::Theirs),
+        SaveOutcome::Opened(_)
+    ));
+    assert!(e.engine.s().blobs.is_empty(), "the discarded edit leaves no draft");
+    assert_eq!(
+        crate::office_log::take_said(),
+        ["office draft: draft discarded (reopen) before=1 after=0"]
     );
 }

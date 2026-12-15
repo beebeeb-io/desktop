@@ -322,9 +322,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     pub(in crate::engine_host::viewer) fn office_resolve_document(&mut self, file_id: &str, keep: Keep) -> SaveOutcome {
         match keep {
-            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it).
+            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it). Its kept
+            // draft is dropped with it, once it is opened: nothing of what the person discarded is offered back.
             Keep::Theirs => match self.begin(file_id) {
-                Ok(file) => SaveOutcome::Opened(file),
+                Ok(file) => {
+                    self.office_discard_unsaved(file_id, "reopen");
+                    SaveOutcome::Opened(file)
+                }
                 Err(_) => SaveOutcome::Failed,
             },
             Keep::Mine => self.office_ask_save(file_id, 0, How::Mine),
@@ -369,8 +373,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         SaveOutcome::Working
     }
 
-    /// A save stored here and not sent yet: once its upload has landed (the version the file is at is one of this
-    /// opening's own saves), its recovery blob goes. Looked at once a second, on the window's poll.
+    /// A save stored here and not sent yet: once ITS upload has landed (the engine says the version its own write
+    /// became), its recovery blob goes and the window is told that version. Looked at once a second, on the window's
+    /// poll, and not while a save is being made (the newer save's answer is the window's next word, and the version
+    /// the file is at meanwhile may be an earlier save's).
     fn office_discard_when_landed(&mut self, file_id: &str) {
         let Ok(mut slot) = self.office.work.unconfirmed.lock() else {
             return;
@@ -381,9 +387,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if unconfirmed.last_look.elapsed() < Duration::from_secs(1) {
             return;
         }
+        if self.changes.busy || self.office.work.saving.is_some() {
+            return;
+        }
         unconfirmed.last_look = Instant::now();
-        let (session, epoch, pressed_at, base) =
-            (unconfirmed.session, unconfirmed.epoch, unconfirmed.pressed_at, unconfirmed.base);
+        let (session, epoch, pressed_at, base) = (
+            unconfirmed.session,
+            unconfirmed.epoch,
+            unconfirmed.pressed_at,
+            unconfirmed.base,
+        );
         if !(self.engine.has_session() && self.engine.session_turn() == session) {
             *slot = None;
             return;
@@ -394,14 +407,21 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if self.office.work.after_revision.is_some() {
             return;
         }
-        // mac-263: the landing settles the window too, for the next `settled` (a landing is one answer at a time).
-        if facts.own {
+        // mac-263: the landing settles the window too, for the next `settled` (a landing is one answer at a time). The
+        // version is the one THIS save's own upload became (the engine's record of its write), never the version the
+        // file is at: while this save waits, that is the version of an earlier save of this opening, which is `own` too
+        // (docx save 3 of 5 said "saved as version 3" while the server gave it 4).
+        if let Some(version) = self
+            .engine
+            .save_landed(session, file_id, epoch)
+            .filter(|version| *version > base)
+        {
             discard_blob_before(&*self.engine, session, file_id, pressed_at);
             *slot = None;
             self.office.work.after_revision = Some(Settled::Landed {
-                version: u32::try_from(facts.version).unwrap_or(0),
+                version: u32::try_from(version).unwrap_or(0),
             });
-        } else if facts.version > base {
+        } else if !facts.own && facts.version > base {
             // The head moved past the base and is not this opening's own: the upload landed as a conflict.
             *slot = None;
             self.office.work.after_revision = Some(Settled::Conflict(Conflict {

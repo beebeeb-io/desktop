@@ -946,7 +946,7 @@ impl OfficeView {
         self.tap = Some(tap);
     }
 
-    /// Discard was chosen: this session writes no draft until its content changes.
+    /// Discard was chosen: this session writes no draft until an edit is sent after it.
     pub(crate) fn recovery_discarded(&mut self) {
         if let Some(tap) = &mut self.tap {
             tap.discarded();
@@ -1233,7 +1233,11 @@ impl OfficeView {
 
     pub(crate) fn edit(&mut self, op: EditOp) -> bool {
         if self.kind != OfficeKind::Docx {
-            return self.send(|host| host.edit(op)).is_some();
+            let sent = self.send(|host| host.edit(op)).is_some();
+            if sent {
+                self.edit_sent();
+            }
+            return sent;
         }
         // A document's key ends no ask and drops no picture: the `Edited` that answers it names what it redrew, and
         // only those are cancelled and asked again ([`OfficeView::apply_edited`]). Cells in flight are older still.
@@ -1250,7 +1254,16 @@ impl OfficeView {
         if self.keys.len() < 256 {
             self.keys.push_back(Instant::now());
         }
+        self.edit_sent();
         true
+    }
+
+    /// An edit or an image went to the editor: what it changes is the person's own to keep, so a session whose draft
+    /// was discarded writes drafts again ([`recovery::Tap::edit_sent`]).
+    fn edit_sent(&mut self) {
+        if let Some(tap) = &mut self.tap {
+            tap.edit_sent();
+        }
     }
 
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
@@ -1258,7 +1271,11 @@ impl OfficeView {
     }
 
     pub(crate) fn insert_image(&mut self, bytes: Zeroizing<Vec<u8>>, png: bool) -> bool {
-        self.send(|host| host.insert_image(bytes, png)).is_some()
+        let sent = self.send(|host| host.insert_image(bytes, png)).is_some();
+        if sent {
+            self.edit_sent();
+        }
+        sent
     }
 
     pub(crate) fn copy(&mut self) -> bool {

@@ -14,7 +14,7 @@
 //! BLOCKS: the disk, on the window's thread for a blob of a document (small next to a decrypt; the host's snapshot
 //! cadence is seconds). Must not: log a name, a path or a byte.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused, split_content_id, stamp_content_id};
@@ -101,9 +101,28 @@ pub(crate) struct Tap {
     /// A draft of the file may be on disk: this session wrote one, or the file had one when it opened (an older
     /// session's, a crash's). Back at the saved content, any such draft is dropped. Not set for a restored session.
     kept: bool,
-    /// The person chose Discard: no draft is written (by a snapshot or the flush on close) until the editor's
-    /// content changes again, so the discarded draft does not come back as a banner.
-    muted: Arc<std::sync::atomic::AtomicBool>,
+    /// The one lock every writer of this session's draft and a Discard share ([`Gate`]).
+    gate: Arc<Gate>,
+}
+
+/// Whether this session may still write its file's draft, behind ONE lock that is held across every write and across
+/// the Discard's mute-and-delete. A Discard (the leave question's, the quit question's, the banner's) mutes first and
+/// deletes after, both under the lock: a write already in progress on another thread (the flush a lock or a quit asks
+/// for runs on the host's worker) finishes before the delete and is deleted by it, and a write that starts later finds
+/// the gate muted and writes nothing. A flag read and then written (check, then act) left that gap: the write passed
+/// the check, the Discard muted and deleted, and the write then put the draft back (mac-268).
+pub(crate) struct Gate {
+    muted: Mutex<bool>,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate { muted: Mutex::new(false) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.muted.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Tap {
@@ -116,26 +135,38 @@ impl Tap {
             clean: Some(0),
             last: None,
             kept: true,
-            muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gate: Arc::new(Gate::new()),
         }
     }
 
-    /// The flush door for this session (see [`Recovery::sink`]); silent after [`Tap::discarded`].
+    /// The flush door for this session (see [`Recovery::sink`]); silent after [`Tap::discarded`]. The write is made
+    /// under the gate's lock, so a Discard that runs meanwhile waits for it and then deletes what it wrote.
     pub(crate) fn sink(&self, stamped: bool) -> crate::engine_host::office_host::FlushSink {
         let inner = self.recovery.sink(&self.file_id, self.base, stamped);
-        let muted = self.muted.clone();
+        let gate = self.gate.clone();
         Arc::new(move |bytes, content| {
-            if !muted.load(std::sync::atomic::Ordering::SeqCst) {
+            let muted = gate.lock();
+            if !*muted {
                 inner(bytes, content);
             }
         })
     }
 
-    /// Discard was chosen for this file: drop the draft and write none until the content changes.
+    /// Discard was chosen for this file: the gate is muted, then the draft is deleted, under the gate's lock. No
+    /// draft of this session is written until an edit is sent after it ([`Tap::edit_sent`]): a snapshot that was
+    /// already on its way, the flush at a lock or a quit, and the answer of an edit sent before it all find the gate
+    /// muted. The editor that closes with this is never offered its draft again.
     pub(crate) fn discarded(&mut self) {
-        self.muted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut muted = self.gate.lock();
+        *muted = true;
         self.recovery.discard(&self.file_id);
         self.kept = false;
+    }
+
+    /// An edit of the document was sent: what it changes is the person's own to keep, so drafts are written again.
+    /// (The answer of an edit sent BEFORE a Discard does not unmute: it is the same text the person discarded.)
+    pub(crate) fn edit_sent(&mut self) {
+        *self.gate.lock() = false;
     }
 
     /// The session's document is the restored draft: no content id of it is a saved one.
@@ -157,12 +188,16 @@ impl Tap {
     /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on. Nothing is
     /// kept while the editor's content is the saved one (a late snapshot of an earlier state is not a draft).
     pub(crate) fn keep(&mut self, bytes: &Zeroizing<Vec<u8>>) {
-        if self.is_clean() || self.muted.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.is_clean() {
             return;
         }
         // The content id stamps the draft only while the session's document is the opened version's (a restored
         // draft's ids mean nothing against a saved version).
         let content = self.clean.and(self.last);
+        let muted = self.gate.lock();
+        if *muted {
+            return;
+        }
         if self.recovery.keep_at(&self.file_id, self.base, content, bytes) {
             self.kept = true;
         }
@@ -170,9 +205,6 @@ impl Tap {
 
     /// The editor answered content id `content`: back at the saved one, the draft is dropped.
     pub(crate) fn edited(&mut self, content: u64) {
-        if self.last != Some(content) {
-            self.muted.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
         self.last = Some(content);
         if self.is_clean() {
             self.drop_draft();
@@ -236,12 +268,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             .unwrap_or_default()
     }
 
-    /// Drop the kept editing of `file_id`.
+    /// Drop the kept editing of `file_id`. The open editor of the file goes first: its draft door is muted and the
+    /// draft deleted under one lock (`Tap::discarded`), so no write of it (a snapshot on its way, the flush a lock or a
+    /// quit asks for) can come after the delete. Then the store is asked once more, for a draft this editor did not
+    /// write (an older session's, a crash's): the door is already shut, so that delete is the last word.
     pub(in crate::engine_host::viewer) fn office_discard_recovery(&mut self, file_id: &str) {
-        if let Some(store) = self.office_recovery_store() {
-            store.discard(file_id);
-        }
-        // The open editor of the file must not write the draft back (a snapshot, or the flush when it closes).
         if let Some(view) = self
             .office
             .shown
@@ -251,6 +282,21 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         {
             view.recovery_discarded();
         }
+        if let Some(store) = self.office_recovery_store() {
+            store.discard(file_id);
+        }
+    }
+
+    /// The person chose to drop what they typed in `file_id` and to leave (the leave question's Discard changes, the
+    /// quit question's Discard and quit, Discard my changes and reopen): its draft goes with it, durably
+    /// ([`Self::office_discard_recovery`]), and the log says so once, with whether a draft was there and that none is
+    /// left. `how` is a fixed word, never a name.
+    pub(in crate::engine_host::viewer) fn office_discard_unsaved(&mut self, file_id: &str, how: &str) {
+        let store = self.office_recovery_store();
+        let before = store.as_ref().is_some_and(|store| store.has(file_id));
+        self.office_discard_recovery(file_id);
+        let after = store.as_ref().is_some_and(|store| store.has(file_id));
+        crate::office_log::draft_discarded(how, before, after);
     }
 
     /// Open the kept editing of `file_id` in the editor instead of the file's own bytes: a new session starts on the
@@ -362,6 +408,13 @@ impl Recovery {
         Arc::new(move |bytes, content| {
             recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes);
         })
+    }
+
+    /// The file has a blob.
+    pub(crate) fn has(&self, file_id: &str) -> bool {
+        self.blobs
+            .list(self.session)
+            .is_ok_and(|entries| entries.iter().any(|entry| entry.file_id == file_id))
     }
 
     /// When the file's blob is from, if there is one.

@@ -177,7 +177,10 @@ pub fn viewport(pages: El, stage_y: Option<f32>, heights: Rc<[f32]>, t: &Theme) 
         // The fit-page zoom follows the stage's size (the window, the outline pane) until the user picks a zoom; a
         // change runs the view again, so the tiles are asked at the new scale.
         .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
-            if !viewers::doc_mut(s).is_some_and(|d| d.refit(r[2], r[3])) {
+            // The recovery banner above the stage takes room the page was never meant to lose: the fit counts it back
+            // in, so the zoom is the same with the banner and without it (84 % stayed 84 %, not 77 %).
+            let room = viewers::ui(s).map_or(0.0, |ui| super::super::edit::recovery::room(ui));
+            if !viewers::doc_mut(s).is_some_and(|d| d.refit(r[2], r[3] + room)) {
                 tx.live_only();
             } else if let Some(d) = viewers::doc_mut(s) {
                 show_page(d, tx);

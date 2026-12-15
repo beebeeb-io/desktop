@@ -209,15 +209,22 @@ impl Ui {
                 if let Some(edit) = self.office.edit.as_mut() {
                     edit.saving = true;
                     self.office.save = sent;
+                    // The log's "save N": the saves begun on this opening.
+                    self.office.saves = self.office.saves.saturating_add(1);
                 }
             }
         }
     }
 
-    /// The engine's answer for the Office save on its way, kept on it for [`Ui::office_settle_save`].
+    /// The engine's answer for the Office save on its way, kept on it for [`Ui::office_settle_save`]. The save is
+    /// labelled with the version the window holds now: the answer just named it (a stored save's base, which the engine
+    /// moves past an earlier save's landing), so the waiting upload is compared with that and never with the version
+    /// the window showed at the press.
     pub(super) fn office_answer(&mut self, answer: Seen) {
+        let version = self.file.version;
         if let Some(sent) = self.office.save.as_mut() {
             sent.answer = Some(answer);
+            sent.version = version;
         }
     }
 
@@ -303,6 +310,19 @@ impl Ui {
             crate::frames::office::edit::word::arm_open_focus();
         }
         true
+    }
+
+    /// The person chose to drop what they typed in the open document and to leave (the leave question's Discard changes,
+    /// the quit question's Discard and quit): the source drops its kept draft for good and shuts the editor's draft door
+    /// ([`ViewerSource::discard_unsaved`]), and no banner is left to offer it. `how`: the word the log says it with.
+    pub(crate) fn office_discard_draft(&mut self, how: &str) {
+        if self.office.edit.is_none() {
+            return;
+        }
+        let (source, id) = self.edit_source();
+        let id = id.to_string();
+        source.discard_unsaved(&id, how);
+        self.office.recovery = None;
     }
 
     /// Leaving the document was asked for (Back, Esc): `true` while changes no version holds are there, so the
@@ -662,6 +682,22 @@ fn conflict(opened: u32, other: &Conflict, t: &Theme) -> El {
     dialogs::shell_closing(SAVED_FIRST, "alertdialog", 420.0, head, Vec::new(), foot, close, t)
 }
 
+/// The leave question's Discard changes: what is dropped is dropped for good. The kept draft goes first (the source
+/// shuts the editor's draft door and deletes the draft), then the document closes. Closing alone left the draft the
+/// snapshot timer had written, and the next open offered it as "Unsaved changes to ... from 21:59" (mac-268).
+pub(super) fn discard_changes(s: &mut State) {
+    if let Some(ui) = super::ui(s)
+        && ui.office.edit.is_some()
+    {
+        ui.office_discard_draft("prompt");
+        if let Some(edit) = ui.office.edit.as_mut() {
+            save::dropped(edit);
+        }
+        ui.office.over = None;
+    }
+    super::close(s);
+}
+
 /// DW-1525 in the office editor: Back with changes no version holds. Save keeps the document open while it saves.
 fn leave(name: &str, back: &str, t: &Theme) -> El {
     let foot = row()
@@ -677,15 +713,7 @@ fn leave(name: &str, back: &str, t: &Theme) -> El {
             }),
         )
         .child(
-            crate::ui::settings_dialog::button_danger(1, "Discard changes", t).on_press(|s: &mut State| {
-                if let Some(ui) = super::ui(s)
-                    && let Some(edit) = ui.office.edit.as_mut()
-                {
-                    save::dropped(edit);
-                    ui.office.over = None;
-                }
-                super::close(s);
-            }),
+            crate::ui::settings_dialog::button_danger(1, "Discard changes", t).on_press(discard_changes),
         )
         .child(crate::ui::settings_dialog::button(2, "Keep editing", Weight::Quiet, t).on_press(close));
     let words = format!("Your edits to {name} aren't saved. Save them as a new, encrypted version, or discard them.");
@@ -713,6 +741,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let changed = ui.office_begin_edit() | ui.office_image_poll() | ui.office_settle_save();
     if ui.office_image_waiting() || ui.office.save.is_some() {
         tx.wake_after(std::time::Duration::from_millis(100));
+    } else if ui.office.edit.as_ref().is_some_and(|edit| edit.queued.is_some()) {
+        // A save kept on this PC waits for its upload to land. The source looks once a second; the window looks again
+        // in a second, so the line says "saved as version N" soon after the upload landed, whatever else wakes it.
+        tx.wake_after(std::time::Duration::from_secs(1));
     }
     // The editor's own answers (an edit's, a copy's, a restart's), and whether it has the keyboard.
     changed | crate::frames::office::edit::poll(s, tx)
@@ -1315,6 +1347,8 @@ mod tests {
         inner: FixtureViewerSource,
         saves: Rc<RefCell<u32>>,
         settled: Rc<RefCell<VecDeque<Settled>>>,
+        /// What the source was asked to drop for good: "file id, how".
+        discards: Rc<RefCell<Vec<String>>>,
     }
 
     impl ViewerSource for Later {
@@ -1335,6 +1369,9 @@ mod tests {
         fn settled(&mut self, _: &str) -> Option<Settled> {
             self.settled.borrow_mut().pop_front()
         }
+        fn discard_unsaved(&mut self, id: &str, how: &str) {
+            self.discards.borrow_mut().push(format!("{id} {how}"));
+        }
     }
 
     type Saves = Rc<RefCell<u32>>;
@@ -1347,6 +1384,7 @@ mod tests {
             inner: FixtureViewerSource::new(),
             saves: saves.clone(),
             settled: settled.clone(),
+            discards: Default::default(),
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
@@ -1354,6 +1392,31 @@ mod tests {
         edit.content = 1;
         ui.office.edit = Some(edit);
         (ui, saves, settled)
+    }
+
+    /// mac-268: the leave question's Discard changes asks the source to drop the kept draft, and the document closes.
+    #[test]
+    fn discard_changes_asks_the_source_to_drop_the_draft_and_closes_the_document() {
+        let discards = Rc::new(RefCell::new(Vec::new()));
+        let source = Later {
+            inner: FixtureViewerSource::new(),
+            saves: Saves::default(),
+            settled: Answers::default(),
+            discards: discards.clone(),
+        };
+        let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
+        let mut edit = EditUi::new(EditKind::Docx);
+        edit.revision = 1;
+        edit.content = 1;
+        ui.office.edit = Some(edit);
+        ui.office.recovery = Some(super::super::source::RecoveryOffer { at: "14:32".into() });
+        assert!(ui.office_hold_for_changes(), "Back with unsaved changes asks");
+        assert!(discards.borrow().is_empty(), "asking drops nothing");
+        let mut s = crate::init();
+        s.viewer.ui = Some(ui);
+        discard_changes(&mut s);
+        assert_eq!(*discards.borrow(), [format!("{} prompt", board::DOCX)], "dropped for good, said as the prompt's");
+        assert!(s.viewer.ui.is_none(), "the document closed");
     }
 
     fn unsaved(ui: &Ui) -> bool {

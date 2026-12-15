@@ -270,3 +270,149 @@ fn tap_back_at_saved_drops_a_draft_it_did_not_write() {
         "back at the saved content: the older draft goes too"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// mac-268: a Discard is final. The draft goes after every writer of it is muted, and a late write is a no-op.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A store whose write waits for a signal while it is inside, as the engine's does while it seals and syncs the blob:
+/// the write of a snapshot or of the flush on another thread, half done when a Discard comes.
+struct Slow {
+    inner: Fake,
+    entered: std::sync::mpsc::Sender<()>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Blobs for Slow {
+    fn put(
+        &self,
+        session: SessionGeneration,
+        id: &str,
+        base: i64,
+        bytes: &Zeroizing<Vec<u8>>,
+    ) -> Result<(), RecoveryRefused> {
+        let _ = self.entered.send(());
+        let _ = self.go.lock().unwrap().recv();
+        self.inner.put(session, id, base, bytes)
+    }
+    fn list(&self, session: SessionGeneration) -> Result<Vec<RecoveryEntry>, RecoveryRefused> {
+        self.inner.list(session)
+    }
+    fn take(&self, session: SessionGeneration, id: &str) -> Result<Zeroizing<Vec<u8>>, RecoveryRefused> {
+        self.inner.take(session, id)
+    }
+    fn discard(&self, session: SessionGeneration, id: &str) -> Result<(), RecoveryRefused> {
+        self.inner.discard(session, id)
+    }
+}
+
+/// The flush a lock or a quit asks for writes on the host's thread. A Discard that comes while that write is half done
+/// must wait for it and delete what it wrote: muting first and deleting after (not the reverse, and not a flag read
+/// before the write and written after it).
+#[test]
+fn tap_a_write_in_progress_when_discard_comes_is_deleted_by_it() {
+    let (entered, entered_at) = std::sync::mpsc::channel();
+    let (go, go_at) = std::sync::mpsc::channel();
+    let slow = Arc::new(Slow {
+        inner: Fake::default(),
+        entered,
+        go: Mutex::new(go_at),
+    });
+    let tap = Tap::new(Recovery::new(slow.clone(), SessionGeneration::for_test(0)), FILE, 1);
+    let sink = tap.sink(true);
+    let flush = std::thread::spawn(move || sink(&bytes("typed"), Some(3)));
+    entered_at.recv().expect("the write is inside the store");
+
+    // The person answers Discard now, on the window's thread; the write is not done.
+    let discard = std::thread::spawn(move || {
+        let mut tap = tap;
+        tap.discarded();
+        tap
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    go.send(()).expect("the write goes on");
+    flush.join().expect("the flush ends");
+    let mut tap = discard.join().expect("the discard ends");
+
+    assert!(
+        slow.inner.blobs.lock().unwrap().is_empty(),
+        "the draft the flush wrote after the Discard began is deleted by the Discard"
+    );
+    // And one that starts after it finds the door shut.
+    tap.keep(&bytes("a snapshot that was already on its way"));
+    tap.sink(true)(&bytes("a flush that begins after"), Some(4));
+    assert!(
+        slow.inner.blobs.lock().unwrap().is_empty(),
+        "nothing is written after a Discard"
+    );
+}
+
+/// A late snapshot (asked before the Discard, answered after it) and the answer of an edit sent before it write nothing:
+/// the text that was discarded is never put back.
+#[test]
+fn tap_a_late_snapshot_after_discard_writes_nothing() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.keep(&bytes("typed"));
+    assert!(
+        fake.blobs.lock().unwrap().contains_key(FILE),
+        "the draft is kept while typing"
+    );
+
+    tap.discarded();
+    assert!(fake.blobs.lock().unwrap().is_empty(), "Discard deletes it");
+    tap.keep(&bytes("the snapshot that was already on its way"));
+    assert!(
+        fake.blobs.lock().unwrap().is_empty(),
+        "a late snapshot of the same text writes nothing"
+    );
+    // The helper's answer to a key pressed before the Discard comes after it, with a newer content id.
+    tap.edited(6);
+    tap.keep(&bytes("the snapshot after that answer"));
+    assert!(
+        fake.blobs.lock().unwrap().is_empty(),
+        "the answer of an edit sent before the Discard is the same text: still nothing"
+    );
+    tap.sink(true)(&bytes("the quit's flush"), Some(6));
+    assert!(fake.blobs.lock().unwrap().is_empty(), "the flush writes nothing either");
+}
+
+/// Only an edit sent AFTER the Discard opens the door again: what the person types next is theirs to keep.
+#[test]
+fn tap_an_edit_sent_after_a_discard_is_kept_as_a_draft_again() {
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    tap.edited(5);
+    tap.discarded();
+    tap.keep(&bytes("late"));
+    assert!(fake.blobs.lock().unwrap().is_empty());
+    tap.edit_sent();
+    tap.edited(6);
+    tap.keep(&bytes("typed again"));
+    assert!(
+        fake.blobs.lock().unwrap().contains_key(FILE),
+        "a new edit is kept as a draft again"
+    );
+}
+
+/// The fit-page zoom counts the room the recovery banner takes back in, and only while a banner shows (the editor's own
+/// banners after a stop are banners too): a stage that is shorter by a banner is not a smaller page.
+#[test]
+fn the_zooms_fit_counts_the_banners_room_only_while_a_banner_shows() {
+    use crate::frames::viewers::source::{FixtureViewerSource, board};
+    let mut ui = crate::frames::viewers::Ui::open(Box::new(FixtureViewerSource::new()), board::DOCX)
+        .expect("the fixture opens it");
+    ui.office.edit = Some(EditUi::new(beebeeb_office_protocol::office::EditKind::Docx));
+    ui.office.banner_room = 56.0;
+    assert_eq!(words::room(&ui), 0.0, "no banner: no room");
+    ui.office.recovery = Some(RecoveryOffer {
+        at: "14:32".to_string(),
+    });
+    assert_eq!(words::room(&ui), 56.0, "the offer's banner");
+    ui.office.recovery = None;
+    ui.office.edit.as_mut().expect("the editor").stopped = true;
+    assert_eq!(words::room(&ui), 56.0, "the editor's own banner after a stop");
+    ui.office.edit = None;
+    assert_eq!(words::room(&ui), 0.0, "no editor, no banner");
+}
