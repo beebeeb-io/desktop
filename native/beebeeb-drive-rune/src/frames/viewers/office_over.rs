@@ -209,15 +209,22 @@ impl Ui {
                 if let Some(edit) = self.office.edit.as_mut() {
                     edit.saving = true;
                     self.office.save = sent;
+                    // The log's "save N": the saves begun on this opening.
+                    self.office.saves = self.office.saves.saturating_add(1);
                 }
             }
         }
     }
 
-    /// The engine's answer for the Office save on its way, kept on it for [`Ui::office_settle_save`].
+    /// The engine's answer for the Office save on its way, kept on it for [`Ui::office_settle_save`]. The save is
+    /// labelled with the version the window holds now: the answer just named it (a stored save's base, which the engine
+    /// moves past an earlier save's landing), so the waiting upload is compared with that and never with the version
+    /// the window showed at the press.
     pub(super) fn office_answer(&mut self, answer: Seen) {
+        let version = self.file.version;
         if let Some(sent) = self.office.save.as_mut() {
             sent.answer = Some(answer);
+            sent.version = version;
         }
     }
 
@@ -713,6 +720,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let changed = ui.office_begin_edit() | ui.office_image_poll() | ui.office_settle_save();
     if ui.office_image_waiting() || ui.office.save.is_some() {
         tx.wake_after(std::time::Duration::from_millis(100));
+    } else if ui.office.edit.as_ref().is_some_and(|edit| edit.queued.is_some()) {
+        // A save kept on this PC waits for its upload to land. The source looks once a second; the window looks again
+        // in a second, so the line says "saved as version N" soon after the upload landed, whatever else wakes it.
+        tx.wake_after(std::time::Duration::from_secs(1));
     }
     // The editor's own answers (an edit's, a copy's, a restart's), and whether it has the keyboard.
     changed | crate::frames::office::edit::poll(s, tx)

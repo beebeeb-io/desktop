@@ -200,6 +200,8 @@ pub struct OfficeUi {
     pub recovery: Option<super::source::RecoveryOffer>,
     /// The sheet cell editor's grid state (`frames/office/edit/sheet.rs`).
     pub grid: crate::frames::office::edit::sheet::SheetGrid,
+    /// How many saves were begun on this opening of the document: the "save N" of the log's "save N landed as version V".
+    pub saves: u32,
 }
 
 impl Default for OfficeUi {
@@ -213,6 +215,7 @@ impl Default for OfficeUi {
             save: None,
             recovery: None,
             grid: Default::default(),
+            saves: 0,
         }
     }
 }

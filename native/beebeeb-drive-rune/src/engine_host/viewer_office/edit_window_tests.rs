@@ -613,6 +613,68 @@ fn an_upload_that_landed_as_a_conflict_leaves_uploading_for_the_conflict_words()
     assert!(!w.drawn().contains("uploading"), "{}", w.drawn());
 }
 
+impl Window {
+    /// Frames for `time`: the window's poll looks at what a save waits for once a second.
+    fn run_for(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            self.settle();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// mac-269 (docx save 3 of 5): the file is at the first save's version, which is the opening's own, while the second
+/// save waits for its upload. The window says "saved as version N" only for the version the server gave THAT save.
+#[test]
+fn a_second_save_waits_for_its_own_upload_and_then_says_the_version_it_was_given() {
+    let mut w = window("second-save");
+    w.sign_in();
+    w.open_in_the_editor();
+
+    // Save 1 lands as version 2.
+    w.helper.answer(HostEdit::Edited(Box::new(edited(1, Dirty::All))));
+    w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked for the document's bytes", |w| {
+        w.helper.asked_count("save") == 1
+    });
+    w.helper.saved(&edited_version(), 1);
+    w.until("the first save answered", |w| w.edit() == Some((false, false, None)));
+    assert_eq!(w.upload(), 1);
+    w.until("the status says version 2", |w| {
+        w.drawn().contains("saved as version 2")
+    });
+
+    // Save 2: typed again and saved; its upload is not sent. The file stays at 2.
+    w.helper.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    w.until("the second edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked again", |w| w.helper.asked_count("save") == 2);
+    w.helper.saved(&edited_version(), 2);
+    w.until("the second save answered", |w| w.edit() == Some((false, false, None)));
+    assert_eq!(w.local_version(), 2, "the second save has not landed");
+    w.run_for(Duration::from_millis(2_500));
+    assert!(
+        !w.drawn().contains("saved as version 2"),
+        "the second save did not land as 2: {}",
+        w.drawn()
+    );
+    assert!(
+        w.drawn().contains("uploads when online"),
+        "it still says where it is: {}",
+        w.drawn()
+    );
+
+    // Its upload lands as 3: that is what the line and the toast say.
+    assert_eq!(w.upload(), 1);
+    w.until("the status says version 3", |w| {
+        w.drawn().contains("saved as version 3")
+    });
+    assert_eq!(w.toast().as_deref(), Some("Saved as version 3"));
+    assert_eq!(w.local_version(), 3);
+}
+
 /// New document from Files' New menu: DW-1558 opens, Create makes the document from the template's bytes and the
 /// engine stores it as a new file, which the uploader's pass sends to the fake server.
 #[test]
