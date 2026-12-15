@@ -572,7 +572,9 @@ async fn run(
     let mut first_tick_logged = false;
     let mut owed_working_set_signal = OwedWorkingSetSignal::owing(reset_item_ids);
     let mut search_index = crate::desktop_search::IncrementalLocalIndex::new();
-    let mut search_sync = crate::desktop_search::SearchSyncState::new();
+    // Fix-all 2 item 16: the push of the search index keeps its place in `state.db`, so the request cap or a restart
+    // cuts it and the next window or start goes on from there.
+    let mut search_sync = crate::desktop_search::SearchSyncState::resumable();
 
     // LD-0113: the backup passes (they replaced the known-folder mirror of task 0797). The scheduler keeps its own
     // cadence (a full pass every 10 minutes, a debounced one after a change in a backed-up folder).
@@ -1054,8 +1056,10 @@ async fn run(
                         refresh_status_ui_snapshot(&db, RunMode::Running, false);
 
                         match search_index.refresh(&db) {
-                            // RS-g: sync_if_due makes no request unless names changed since the last successful
-                            // push, pauses after a failure and caps the requests per window.
+                            // RS-g: sync_if_due makes no request unless a bucket changed since it was pushed (or the
+                            // server was not asked for hours), pauses after a failure and caps the requests per window.
+                            // A pass that met the cap is not a failure: the budget said so once for the window, and the
+                            // push goes on from where it stopped.
                             Ok(_) => match search_sync.sync_if_due(&db, &search_index, api.as_ref()).await {
                                 Some(Ok(summary)) => {
                                     tracing::debug!(
@@ -1065,6 +1069,7 @@ async fn run(
                                         "desktop search index shards synced"
                                     );
                                 }
+                                Some(Err(error)) if crate::desktop_search::is_cap_reached(&error) => {}
                                 Some(Err(error)) => {
                                     tracing::warn!(
                                         error = %error,

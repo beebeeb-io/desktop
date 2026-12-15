@@ -635,6 +635,8 @@ mod ops;
 mod photo_folders;
 mod removals;
 mod schema;
+// Where the push of the search index to the server keeps its place (fix-all 2, item 16).
+mod search_push;
 mod search_recent;
 mod share_marks;
 pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
