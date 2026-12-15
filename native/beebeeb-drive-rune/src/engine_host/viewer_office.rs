@@ -1531,6 +1531,7 @@ impl OfficeView {
 
     /// Test: redraw as a key did before fa2-typing, or as it does now ([`Pictures::legacy`]).
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_legacy_redraw(&mut self, on: bool) {
         self.pictures.get_mut().legacy = on;
     }
@@ -1901,7 +1902,8 @@ impl OfficeView {
     /// it. Returns the tiles whose rows are on their way, and those the host would not take the rows of (asked whole by
     /// the caller).
     fn ask_patches(&mut self, patches: Vec<(OfficePicture, Rect)>) -> (Vec<OfficePicture>, Vec<OfficePicture>) {
-        let mut groups: Vec<((u32, u16, u16), Vec<(OfficePicture, Rect)>)> = Vec::new();
+        type Group = ((u32, u16, u16), Vec<(OfficePicture, Rect)>);
+        let mut groups: Vec<Group> = Vec::new();
         for (key, rows) in patches {
             let OfficePicture::Tile {
                 page, zoom_pct, dpi, ..

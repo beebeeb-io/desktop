@@ -39,9 +39,9 @@ impl State {
                     if cfg!(target_os = "macos") && crate::shell::viewer_intents::open_failed_later(self, why) => {}
                 Change::Failed(super::source::Action::Upload, why) => {
                     // An upload that stopped after it was accepted: Try again sends what was not copied in.
-                    if let Some(retry) = self.actions.source.upload_retry_later() {
-                        self.actions.retry_upload = Some(retry);
-                    }
+                    // Always replaced, never kept: an older list from an earlier failure is not resent (a source that
+                    // cannot say leaves none).
+                    self.actions.retry_upload = self.actions.source.upload_retry_later();
                     failures.push((super::source::Action::Upload, why));
                 }
                 Change::Failed(action, why) => failures.push((action, why)),

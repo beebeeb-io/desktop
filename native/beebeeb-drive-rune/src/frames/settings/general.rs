@@ -227,7 +227,9 @@ fn report_problem(ui: &SettingsUi, t: &Theme) -> El {
                 // The press exports, once; showing the page (`go`) never does. An attached crash record goes in the
                 // bundle, and its file is deleted once the bundle is saved. The dialog stays: it says where the file
                 // went, and keeps the way to support that needs no email app.
-                match s.settings.crash_record.take() {
+                // The record stays until the bundle is saved and the dialog closed (`diagnostics::close`): a Try again
+                // after a failed save sends the same bundle, crash record included.
+                match s.settings.crash_record.clone() {
                     Some(record) => s.settings.drive.export_bundle_with_crash(record),
                     None => s.settings.drive.export_bundle(),
                 }
