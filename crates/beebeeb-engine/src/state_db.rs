@@ -652,6 +652,8 @@ mod sync;
 mod system_role;
 // dc-168: the server's `has_thumbnail` of a row.
 mod thumbnail_flag;
+// fa2-photos: the server's `created_at` of a row, the one date of a photo no later server operation touches.
+mod server_created;
 // dc-136b: a row whose newest server name could not be read.
 mod name_unreadable;
 // mac-253: the same marks asked for one folder.
