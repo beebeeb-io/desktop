@@ -6,12 +6,14 @@
 //! attaches the file to the draft.
 
 use crate::State;
+use crate::engine_host::drive_settings::tools::Topic;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::{space as sp, text};
 use crate::theme::tokens::Theme;
 use crate::theme::tokens::radius as rad;
 use crate::ui::kit;
 use crate::ui::settings_controls::{self as controls, Emphasis};
+use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_list::{self as lists, Item};
 use crate::ui::settings_notice::{self as notices, NOTE};
 use crate::ui::settings_shell as shell;
@@ -19,7 +21,7 @@ use crate::ui::view_state::{ViewState, view_state};
 use rune::{El, Shape, Span, canvas, el, rich, row};
 
 use super::drive::Control;
-use super::{Intent, SettingsUi};
+use super::{Dialog, Intent, SettingsUi, support};
 
 /// What one row of App activity measures.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +66,8 @@ pub enum Bundle {
     /// Nothing was exported since the page opened.
     #[default]
     None,
+    /// A press asked for the export and the answer is not here yet.
+    Saving,
     /// Saved: the folder as the banner names it (an environment name, never a person's own
     /// path), the file's name, and whether a draft opened in the person's email app.
     Saved {
@@ -85,9 +89,36 @@ pub struct Diagnostics {
     pub bundle: Bundle,
 }
 
-/// The sentences under Export… (the 0.8 desktop app's, `src/diagnosticsCopy.ts`): pinned to
-/// what the export really removes and keeps.
-pub const BUNDLE_SAYS: &str = "Saves a support bundle you can read before you send it: queue counts, an error code and the last error message. Paths, file and folder names and sign-in tokens are removed. Standard error words, numbers, opaque ids and the server address are kept, so a name the app does not recognise can stay only if it is itself a standard word or a number.";
+/// A sentence's first letter in lower case, for a row of the list that goes on after a colon (a brand name keeps its
+/// capital).
+fn lower_first(words: &str) -> String {
+    if words.starts_with("Beebeeb") {
+        return words.to_string();
+    }
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The sentences under Export…: made from the engine's own words for what the bundle holds, what is removed and what
+/// stays (`support_bundle_api::{HOLDS, REMOVED, KEPT}`), so what the page says is what the file is: a test pins that
+/// the words are the sections the writer writes.
+pub fn bundle_says() -> String {
+    use beebeeb_engine::app::support_bundle_api::{HOLDS, KEPT, REMOVED};
+    let holds: Vec<String> = HOLDS.iter().map(|(_, words)| lower_first(words)).collect();
+    format!(
+        "Saves a support bundle you can read before you send it: {}. {} are removed. {KEPT}",
+        holds.join("; "),
+        REMOVED.join("; "),
+    )
+}
+
+/// What a note after an export says next (the page's banner and the dialog's note): the email app, and the way to
+/// write to support without one.
+pub const AFTER_SAVED_OPENED: &str = "Your email app is opening: attach the file to the draft. If it asks you to add an account, or you use webmail, write to support yourself, below.";
+pub const AFTER_SAVED_NOT_OPENED: &str = "Your email app didn't open. Write to support yourself, below, and attach the file.";
 
 /// 12px/400 mono on a 15px line: a measure's value (`.font-mono.t-sub`).
 const VALUE: rune::TextStyle = text::MONO;
@@ -116,11 +147,11 @@ pub fn spark(key: &str, samples: &[f32], t: &Theme) -> El {
     canvas(shape).key(key.to_string()).a11y_hidden().size(W, H)
 }
 
-/// The banner over the page once an export ended (`.mk-banner`): where the file is and what
-/// happens next, or why there is no file. Keys: `note-0`, `note-0-icon`, `note-0-text`, `btn-0`.
-fn banner(bundle: &Bundle, t: &Theme) -> Option<El> {
+/// The note once an export ended (`.mk-banner`): where the file is and what happens next, or why there is no file.
+/// `show`: the number of its "Show in File Explorer" button. Keys: `note-0`, `note-0-icon`, `note-0-text`, `btn-<show>`.
+pub fn note(bundle: &Bundle, show: usize, t: &Theme) -> Option<El> {
     let (icon, strong, rest, mono): (&'static rune::Icon, &str, String, Vec<String>) = match bundle {
-        Bundle::None => return None,
+        Bundle::None | Bundle::Saving => return None,
         Bundle::Saved {
             folder,
             file,
@@ -130,9 +161,9 @@ fn banner(bundle: &Bundle, t: &Theme) -> Option<El> {
             &ic::CHECK,
             "Support bundle saved.",
             if *draft_opened {
-                "A draft to support is opening in your email app; attach the file yourself.".into()
+                AFTER_SAVED_OPENED.into()
             } else {
-                "Your email app didn't open; send the file to support@beebeeb.io yourself.".into()
+                AFTER_SAVED_NOT_OPENED.into()
             },
             vec![folder.clone(), file.clone()],
         ),
@@ -184,11 +215,16 @@ fn banner(bundle: &Bundle, t: &Theme) -> Option<El> {
         );
     if matches!(bundle, Bundle::Saved { .. }) {
         line = line.child(
-            controls::button(0, concat!("Show in ", beebeeb_engine::file_manager!()), None, Emphasis::Plain, t)
+            controls::button(show, concat!("Show in ", beebeeb_engine::file_manager!()), None, Emphasis::Plain, t)
                 .on_press(|s: &mut State| s.settings.ask(Intent::Open("support-bundle"))),
         );
     }
-    Some(el().key("note-0-margin").w_full().pt(10.0).px(sp::S14).child(line))
+    Some(line)
+}
+
+/// The banner over the page once an export ended: [`note`] in its margin. Keys: `note-0-margin`, and the note's.
+fn banner(bundle: &Bundle, t: &Theme) -> Option<El> {
+    note(bundle, 0, t).map(|line| el().key("note-0-margin").w_full().pt(10.0).px(sp::S14).child(line))
 }
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
@@ -205,6 +241,20 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     // Buttons are numbered in the order the page draws them: the banner's comes first.
     let export = usize::from(matches!(d.bundle, Bundle::Saved { .. }));
     children.extend(note);
+    // An export that ended (saved or not) is followed by the way to support that needs no email app: the email app a
+    // press opened may have asked for an account, or a person may use webmail.
+    match &d.bundle {
+        Bundle::Saved { file, .. } => children.push(support::block(
+            8,
+            2,
+            Topic::Problem,
+            Some(file),
+            ui.more.help.copied,
+            t,
+        )),
+        Bundle::Failed(_) => children.push(support::block(8, 2, Topic::Problem, None, ui.more.help.copied, t)),
+        Bundle::None | Bundle::Saving => {}
+    }
 
     if !d.activity.is_empty() {
         let rows = d
@@ -302,7 +352,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             ],
             t,
         )],
-        Some(BUNDLE_SAYS),
+        Some(&bundle_says()),
         t,
     ));
 
@@ -325,15 +375,52 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             2,
             1,
             &Item::new(Some(&ic::CHAT), "Get help")
-                .sub("Opens a draft to support in your email app.")
-                .trailing(lists::Trailing::External)
-                .role(lists::Role::Link),
+                .sub("Write to support, or copy its address")
+                .opens(),
             t,
         )
-        .on_press(|s: &mut State| s.settings.ask(Intent::Web("support"))),
+        .on_press(|s: &mut State| super::go(s, "DW-0782c")),
         lists::item(2, 2, &Item::new(Some(&ic::INFO), "Report a problem").opens(), t)
             .on_press(|s: &mut State| super::go(s, "DW-0782")),
     ]);
     children.push(lists::roving_list(2, Some("Help"), help, None, t));
-    (shell::pane(children, t), ui.toast.map(|words| notices::toast(0, words, t)))
+    let overlay = match ui.dialog {
+        Some(Dialog::GetHelp) => Some(get_help(ui, t)),
+        _ => ui.toast.map(|words| notices::toast(0, words, t)),
+    };
+    (shell::pane(children, t), overlay)
+}
+
+/// Close a dialog of this group: Done, Close, Cancel and Esc. Nothing says "Copied" the next time, and a toast that
+/// the copy asked for (hidden behind the dialog while it was open) is not left for the page.
+pub fn close(s: &mut State) {
+    s.settings.dialog = None;
+    s.settings.toast = None;
+    support::reset(s);
+}
+
+/// Get help's list and its first button: numbers the Diagnostics page under it does not use.
+pub const GET_HELP_LIST: usize = 10;
+pub const GET_HELP_BUTTONS: usize = 5;
+
+/// Get help (fa2-support): the way to write to support. Write email opens a draft in the person's email app; the
+/// address and the message can be copied for an email app that is not set up, or for webmail.
+fn get_help(ui: &SettingsUi, t: &Theme) -> El {
+    const WORDS: &str = "Write to support@beebeeb.io and say what you need. Beebeeb opens a draft in your email app, with the version of Beebeeb and of the system in it. Support sees the address you send it from, as with any email.";
+    let words = WORDS;
+    let at = words.find(support::ADDRESS).unwrap_or(0);
+    let address = at..at + support::ADDRESS.len();
+    let body = vec![
+        dialogs::para_rich(0, words, std::slice::from_ref(&address), t).selectable(true),
+        // Over the page: its own buttons are 0, 1 and 9, and its address block (after an export) is list 8 with 2 and 3.
+        support::block(GET_HELP_LIST, GET_HELP_BUTTONS + 2, Topic::Help, None, ui.more.help.copied, t),
+    ];
+    let foot = vec![
+        dialogs::button(GET_HELP_BUTTONS, "Write email", Weight::Primary, t)
+            .default_button()
+            .autofocus()
+            .on_press(|s: &mut State| s.settings.ask(Intent::WriteToSupport)),
+        dialogs::button(GET_HELP_BUTTONS + 1, "Close", Weight::Quiet, t).on_press(close),
+    ];
+    dialogs::dialog_scrolling("Get help", 460.0, "Get help", None, body, foot, t).modal(false, close)
 }

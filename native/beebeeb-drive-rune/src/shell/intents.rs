@@ -466,6 +466,11 @@ pub fn drain_settings_intents(s: &mut State, tx: &mut Tx) -> bool {
             Intent::CheckForUpdates | Intent::RestartToUpdate => {}
             // The export already saved the bundle and opened the mail draft (`drive_settings_tools.rs`).
             Intent::SaveBundleAndWriteEmail => {}
+            // Get help: a draft to support with the versions in it (the same message "Copy message" copies).
+            Intent::WriteToSupport => {
+                use crate::engine_host::drive_settings::tools::{Topic, support_message};
+                open(s, &support_message(Topic::Help, None).mailto());
+            }
             Intent::ShowInFiles(id) => super::settings_show_in_files::show(s, tx, id),
         }
     }
@@ -497,6 +502,10 @@ mod tests;
 #[cfg(test)]
 #[path = "intents_cover_tests.rs"]
 mod cover_tests;
+
+#[cfg(test)]
+#[path = "support_tests.rs"]
+mod support_tests;
 
 #[cfg(test)]
 #[path = "mac_words_tests.rs"]

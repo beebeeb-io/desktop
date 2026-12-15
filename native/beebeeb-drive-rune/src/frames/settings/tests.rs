@@ -405,8 +405,8 @@ fn an_available_update_is_said_once_with_one_primary_action() {
 fn every_built_frame_renders_and_names_no_city_and_no_provider() {
     assert_eq!(
         super::FRAMES.len(),
-        55,
-        "the frames the settings lanes built (28, Bandwidth's 10, Diagnostics' 2, Keep on this PC's 4, Photo previews' 3), Notifications' 2 own states and Beebeeb in Finder's 6 (dm-18)"
+        57,
+        "the frames the settings lanes built (28, Bandwidth's 10, Diagnostics' 2, Keep on this PC's 4, Photo previews' 3), Notifications' 2 own states, Beebeeb in Finder's 6 (dm-18) and Report a problem's 2 states (the bundle saved, Get help)"
     );
     for (frame, _) in super::FRAMES {
         let rt = runtime(frame);
@@ -1182,7 +1182,8 @@ fn a_dialog_keeps_the_keyboard_inside_and_enter_is_its_primary_button() {
     let mut rt = opened_by_the_shell();
     click(&mut rt, "item-1-1");
     let stops = tab_stops(&mut rt);
-    assert_eq!(stops, ["btn-0", "btn-1"], "Tab stays inside the dialog");
+    // The dialog's four: the way to support (Copy address, Copy message) comes with the two buttons of the foot.
+    assert_eq!(stops, ["btn-1", "btn-2", "btn-3", "btn-0"], "Tab stays inside the dialog");
 
     let mut rt = opened_by_the_shell();
     click(&mut rt, "item-1-1");

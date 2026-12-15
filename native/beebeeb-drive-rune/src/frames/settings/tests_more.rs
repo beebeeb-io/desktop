@@ -147,9 +147,10 @@ fn every_help_row_of_diagnostics_goes_where_it_points() {
     assert_eq!(ui(&rt).pane, Pane::Bandwidth);
     let mut rt = runtime("DW-0790");
     assert_eq!(info(&rt, "item-2-1").role, "link");
-    assert!(named(&rt, "item-2-1").contains("opens in the browser"));
     click(&mut rt, "item-2-1");
-    assert_eq!(ui(&rt).intents, vec![Intent::Web("support")]);
+    // Get help opens its own dialog (the address and the buttons that copy it, then Write email), not an email app.
+    assert_eq!(ui(&rt).intents, Vec::new());
+    assert_eq!(ui(&rt).dialog, Some(Dialog::GetHelp));
     assert_eq!(ui(&rt).pane, Pane::Diagnostics, "the page stays");
     let mut rt = runtime("DW-0790");
     tab_to(&mut rt, "item-2-2");
@@ -177,10 +178,7 @@ fn export_asks_for_the_bundle_and_the_banner_says_where_it_went() {
         "{banner}"
     );
     assert!(banner.contains("beebeeb-diagnostics-1793956320.json"), "{banner}");
-    assert!(
-        banner.ends_with("A draft to support is opening in your email app; attach the file yourself."),
-        "{banner}"
-    );
+    assert!(banner.ends_with(super::diagnostics::AFTER_SAVED_OPENED), "{banner}");
     // The banner's button comes first; Export… is still there, for another one.
     assert_eq!(says(&rt, "btn-0-label"), beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str());
     assert_eq!(says(&rt, "btn-1-label"), "Export…");
@@ -192,11 +190,12 @@ fn export_asks_for_the_bundle_and_the_banner_says_where_it_went() {
 }
 
 #[test]
-fn the_report_dialog_lands_on_diagnostics_with_the_banner() {
+fn the_report_dialog_stays_after_the_save_and_says_where_the_file_went() {
     let mut rt = runtime("DW-0782");
     click(&mut rt, "btn-0");
-    assert_eq!(ui(&rt).pane, Pane::Diagnostics, "DW-0790b");
-    assert_eq!(ui(&rt).dialog, None);
+    // The dialog is not the page: the person who comes back from the email app finds it as it was, with the file named.
+    assert_eq!(ui(&rt).pane, Pane::General);
+    assert_eq!(ui(&rt).dialog, Some(Dialog::ReportProblem));
     assert!(named(&rt, "note-0").starts_with("Support bundle saved."));
 }
 
@@ -215,7 +214,7 @@ fn the_banner_says_so_when_no_email_app_opened_and_when_nothing_was_saved() {
         path: std::path::PathBuf::new(),
     });
     assert!(
-        named(&rt, "note-0").ends_with("Your email app didn't open; send the file to support@beebeeb.io yourself."),
+        named(&rt, "note-0").ends_with(super::diagnostics::AFTER_SAVED_NOT_OPENED),
         "{}",
         named(&rt, "note-0")
     );
@@ -760,7 +759,7 @@ fn showing_the_saved_page_exports_nothing_and_a_press_exports_once() {
     rt.update(|s, _| super::go(s, "DW-0782"));
     settle(&mut rt);
     click(&mut rt, "btn-0");
-    assert_eq!(ui(&rt).pane, Pane::Diagnostics);
+    assert_eq!(ui(&rt).pane, Pane::General, "the dialog stays where it was opened");
     assert_eq!(told.borrow().exports, 1);
 }
 
