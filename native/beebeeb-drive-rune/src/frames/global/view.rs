@@ -14,20 +14,24 @@ fn banner_el(kind: BannerKind, status: &source::GlobalStatus, t: &Theme) -> El {
         BannerKind::ListFailed => (Tone::Red, &global_icons::ALERT),
         BannerKind::StorageFull => (Tone::Red, &global_icons::STORAGE),
         BannerKind::SyncProblem | BannerKind::BackupProblem => (Tone::Red, &global_icons::ALERT),
+        // Nothing stopped or failed: Beebeeb needs the person to turn one switch on.
+        BannerKind::FinderOff => (Tone::Warn, &global_icons::ALERT),
         BannerKind::StorageAlmostFull => (Tone::Warn, &global_icons::STORAGE),
         BannerKind::Offline => (Tone::Neutral, &global_icons::OFFLINE),
     };
     let runs = sentence_of(kind, status);
-    banner::banner(
-        &Banner {
-            tone,
-            icon,
-            runs: &runs,
-            action: kind.action().map(|word| (word, act_banner as banner::Handler)),
-            dismiss: kind.dismissible().then_some(dismiss_banner as banner::Handler),
-        },
-        t,
-    )
+    let b = Banner {
+        tone,
+        icon,
+        runs: &runs,
+        action: kind.action().map(|word| (word, act_banner as banner::Handler)),
+        dismiss: kind.dismissible().then_some(dismiss_banner as banner::Handler),
+    };
+    match kind {
+        // What is wrong, what it means and the steps: paragraphs that wrap, never one cut line.
+        BannerKind::FinderOff => banner::banner_paragraphs(&b, t),
+        _ => banner::banner(&b, t),
+    }
 }
 
 /// 18240 as "18,240".

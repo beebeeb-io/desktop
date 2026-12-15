@@ -231,6 +231,8 @@ mod on_ports {
         changes: AtomicUsize,
         /// Set: the debt is the live session's (`REMOVAL_OWED`, saved in this settings file), not `owed`.
         config: Option<PathBuf>,
+        /// A window is on screen (`Session::window_visible`): the slow poll reads the switch only then.
+        visible: AtomicBool,
     }
 
     impl Session for FakeSession {
@@ -270,6 +272,9 @@ mod on_ports {
         fn clear_domain_gone(&self) {}
         fn changed(&self) {
             self.changes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn window_visible(&self) -> bool {
+            self.visible.load(Ordering::SeqCst)
         }
     }
 
@@ -317,6 +322,7 @@ mod on_ports {
                 hold_start: Mutex::new(None),
                 changes: AtomicUsize::new(0),
                 config: None,
+                visible: AtomicBool::new(false),
             }),
             bridge: Arc::new(FakeBridge {
                 state: Mutex::new(domain),
@@ -545,6 +551,88 @@ mod on_ports {
             !removal_owed_now() && !owed_on_disk(&path),
             "released once the removal worked"
         );
+    }
+
+    /// The reconciler as the app runs it while the Files window prompts: the slow read of the switch every few
+    /// seconds (here every 20 ms), over the fake bridge.
+    fn start_polling(world: &World) -> FinderSetupHandle {
+        use beebeeb_engine::finder_setup::policy::RetryPolicy;
+        spawn_with_policy(
+            world.session.clone(),
+            world.bridge.clone(),
+            LaunchLocation::Applications,
+            None,
+            RetryPolicy {
+                user_disabled_poll: Duration::from_millis(20),
+                ..RetryPolicy::default()
+            },
+        )
+    }
+
+    /// The Files window's prompt stands while Finder is turned off in System Settings and goes by itself once the
+    /// person turned the switch on: no relaunch, no press. A window is on screen, so the slow poll reads the switch;
+    /// the window is rung at each change of the view (the publish), which is how it reads the new state
+    /// (`shell::redraw`).
+    #[test]
+    fn the_prompt_goes_by_itself_while_a_window_shows() {
+        use crate::engine_host::finder_prompt::turned_off;
+        let w = world(SIGNED_IN, DomainState::Disabled, false);
+        w.session.visible.store(true, Ordering::SeqCst);
+        run(async {
+            let handle = start_polling(&w);
+            until("turned off in System Settings", || {
+                handle.view().setup == FinderSetup::UserDisabled
+            })
+            .await;
+            let off = handle.view();
+            let rung = w.session.changes.load(Ordering::SeqCst);
+            assert!(rung >= 1, "the window was rung when the state landed");
+            // The person turns the switch on in System Settings: nothing else happens, no press, no relaunch.
+            *w.bridge.state.lock().unwrap() = DomainState::Enabled;
+            until("the state is not turned off any more", || {
+                handle.view().setup != FinderSetup::UserDisabled
+            })
+            .await;
+            // The Files window prompts for the first state and not for the one that followed.
+            assert!(turned_off(true, &off), "the prompt stood while the switch was off");
+            assert!(!turned_off(true, &handle.view()), "the prompt is gone");
+            ready(&handle).await;
+            assert!(
+                w.session.changes.load(Ordering::SeqCst) > rung,
+                "the window was rung again"
+            );
+            assert!(
+                !w.log.lock().unwrap().contains(&"add"),
+                "turning it on in System Settings adds nothing: the domain was there"
+            );
+        });
+    }
+
+    /// With no window on screen the slow poll does not read (the app would wake every few seconds for nothing);
+    /// bringing the app forward reads once, and the same flip ends the state.
+    #[test]
+    fn without_a_window_only_bringing_the_app_forward_reads_the_switch() {
+        let w = world(SIGNED_IN, DomainState::Disabled, false);
+        run(async {
+            let handle = start_polling(&w);
+            until("turned off in System Settings", || {
+                handle.view().setup == FinderSetup::UserDisabled
+            })
+            .await;
+            *w.bridge.state.lock().unwrap() = DomainState::Enabled;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                handle.view().setup,
+                FinderSetup::UserDisabled,
+                "no window, no poll: still turned off after many poll periods"
+            );
+            handle.app_activated();
+            until("the state is not turned off any more", || {
+                handle.view().setup != FinderSetup::UserDisabled
+            })
+            .await;
+            ready(&handle).await;
+        });
     }
 }
 

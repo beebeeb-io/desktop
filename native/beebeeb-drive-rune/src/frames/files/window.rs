@@ -26,6 +26,11 @@ pub fn pc_summary(s: &State) -> String {
             "Nothing in this folder yet".to_string()
         };
     }
+    // Beebeeb is turned off in Finder (macOS): which files are "on this Mac", "available offline" or "online only" is
+    // Finder's own mark, and Finder is off, so no count of them is a fact; the prompt over the list says why.
+    if s.global.source.status().finder_off {
+        return crate::frames::global::finder_off::STATUS_WORDS.to_string();
+    }
     let count = |status: &str| {
         s.listing
             .items

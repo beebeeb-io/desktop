@@ -129,6 +129,11 @@ pub struct GlobalStatus {
     /// w31: the account's file list has never arrived on this PC and the last try to get it failed. The rows shown
     /// are not the account's files: a banner says so, with Try again.
     pub list_failed: bool,
+    /// macOS: Finder setup says Beebeeb is turned off in System Settings, and the window shows Files (signed in and
+    /// unlocked). Not on the board: the window prompts for it, with what it means, the steps and a button for System
+    /// Settings (`finder_off`). Never while Finder is still being set up or not known, never on another system
+    /// (`engine_host::finder_prompt::turned_off`).
+    pub finder_off: bool,
     /// An update is downloaded and waits for a restart: its version. The window draws nothing
     /// for it (the board puts it in the b's flyout, DW-1210); the shell reads it from here.
     pub update_ready: Option<String>,

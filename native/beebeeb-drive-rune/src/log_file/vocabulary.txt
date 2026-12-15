@@ -895,6 +895,7 @@ progress
 progressive
 promoted
 promotion
+prompt
 proof
 prores
 protected
@@ -944,6 +945,7 @@ readable
 reader
 reading
 reads
+ready
 real
 reaps
 rearmed

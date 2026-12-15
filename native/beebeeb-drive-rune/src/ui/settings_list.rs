@@ -88,6 +88,9 @@ pub struct Item {
     pub role: Role,
     /// A hairline above the row, from 10 pt in (the board draws it between some rows only).
     pub ruled: bool,
+    /// The second line wraps at the row's width (the row grows a line) instead of ending in "…". For a sentence
+    /// a person has to read whole, next to a value or a button that leaves it little room.
+    pub wrap_sub: bool,
 }
 
 impl Item {
@@ -99,6 +102,7 @@ impl Item {
             trailing: Vec::new(),
             role: Role::Plain,
             ruled: false,
+            wrap_sub: false,
         }
     }
     pub fn sub(mut self, sub: impl Into<String>) -> Self {
@@ -118,6 +122,11 @@ impl Item {
     /// A hairline above this row (`.kit-item + .kit-item::before`).
     pub fn ruled(mut self) -> Self {
         self.ruled = true;
+        self
+    }
+    /// The second line wraps instead of being cut (see [`Item::wrap_sub`]).
+    pub fn wrapped(mut self) -> Self {
+        self.wrap_sub = true;
         self
     }
     pub fn role(mut self, role: Role) -> Self {
@@ -246,7 +255,13 @@ pub fn item_with(list: usize, index: usize, it: &Item, extra: Vec<El>, t: &Theme
         .gap(1.0)
         .child(kit::label(format!("{key}-title"), it.title.clone(), type_::ITEM_TITLE, t.text).truncate());
     if let Some(sub) = &it.sub {
-        words = words.child(kit::label(format!("{key}-sub"), sub.clone(), SUB, t.text_tertiary).truncate());
+        let line = kit::label(format!("{key}-sub"), sub.clone(), SUB, t.text_tertiary);
+        // Wrapped, a word longer than the line (a folder's path) is broken rather than pushed out of the card.
+        words = words.child(if it.wrap_sub {
+            line.wrap_anywhere()
+        } else {
+            line.truncate()
+        });
     }
     r = r.child(words);
     for piece in &it.trailing {
