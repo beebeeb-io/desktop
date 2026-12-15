@@ -20,7 +20,7 @@
 //! Must not: build the editor's body (`Body::Word` is the fixture source's only; lock 1), save anything (lock 3: the
 //! source does not override `save_document`, `resolve_document` or `commands`), log a name, a cell or a byte.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -457,6 +457,18 @@ pub(crate) fn thumb_scale(dpi: u16, w_pt: f32) -> f32 {
     THUMB_W_PT * f32::from(dpi) / 96.0 / w_pt
 }
 
+/// The pixels at `scale` an edit's `rect` (page points) covers, and a margin round it ([`PATCH_MARGIN_PT`]):
+/// `[left, top, right, bottom)` as whole numbers.
+fn dirty_box(rect: &beebeeb_office_protocol::office::RectPt, scale: f32) -> [f32; 4] {
+    let m = PATCH_MARGIN_PT;
+    [
+        ((rect.x - m) * scale).floor().max(0.0),
+        ((rect.y - m) * scale).floor().max(0.0),
+        ((rect.x + rect.w + m) * scale).ceil(),
+        ((rect.y + rect.h + m) * scale).ceil(),
+    ]
+}
+
 /// Tile (`col`, `row`) of a page of `size` at `scale`: a [`TILE_PX`] square, the last column and row clipped to the
 /// page's raster. `None`: past the page.
 pub(crate) fn tile_region(size: &PageSize, scale: f32, col: u32, row: u32) -> Option<Rect> {
@@ -510,7 +522,14 @@ struct Model {
 /// One held picture.
 struct Held {
     pixels: rune::Pixels,
+    /// What it costs against the cap: its pixels, and the copy of them a tile of an editor keeps.
     bytes: u64,
+    /// The picture's size, in pixels.
+    size: (u32, u32),
+    /// A tile of an editing session: the pixels as handed to `pixels` (which cannot be read back), so that a key's
+    /// redraw asks only the rows it changed and paints them over this copy, instead of asking every tile it crosses
+    /// whole. Overwritten when dropped.
+    copy: Option<Zeroizing<Vec<u8>>>,
     /// The poll turn it was last wanted in.
     wanted: u64,
     /// The poll turn the window last asked for exactly this picture (a stand-in shown for another scale does not count).
@@ -530,6 +549,23 @@ struct Out {
     /// Polls ended without it being wanted.
     misses: u8,
     wanted: u64,
+    /// A key was typed since it was asked (a backdrop's ask is left to land, not ended): what comes is held stale.
+    stale: bool,
+    /// The rows of the held tile this ask paints over, `(x, y, w, h)` in the tile's own pixels: its answer is those
+    /// rows, not the tile.
+    patch: Option<Rect>,
+}
+
+impl Out {
+    fn new(key: OfficePicture, wanted: u64) -> Out {
+        Out {
+            key,
+            misses: 0,
+            wanted,
+            stale: false,
+            patch: None,
+        }
+    }
 }
 
 /// The pictures of one open file and the asks for them.
@@ -561,6 +597,17 @@ struct Measure {
 /// Stats are asked once typing pauses this long.
 const STATS_PAUSE: Duration = Duration::from_millis(300);
 
+/// The page held under the tiles is drawn at this zoom (the lowest scale a tile scene has): 100 %.
+const BACKDROP_ZOOM_PCT: u16 = 100;
+
+/// A tile is redrawn by its changed rows alone when they are at most this share of its height (in eighths); more
+/// than that, the whole tile is asked as before (the rows would cost almost what the tile does).
+const PATCH_AT_MOST_EIGHTHS: u32 = 4;
+
+/// What is added round the rows an edit changed, in points: a glyph's ink (an accent, a descender) reaches past its
+/// line's box, so the rows painted over are a little more than the ones the engine names.
+const PATCH_MARGIN_PT: f32 = 6.0;
+
 /// A key whose pictures are not on screen this long after its edit is lost (counted, never dropped silently).
 const LOST_AFTER: Duration = Duration::from_secs(1);
 
@@ -569,6 +616,17 @@ const LOST_AFTER: Duration = Duration::from_secs(1);
 struct StatsDue {
     at: Option<Instant>,
     armed: bool,
+}
+
+/// What an edit did to the pictures ([`Pictures::stale_where`]).
+#[derive(Default)]
+struct Stale {
+    /// The asks that ended, to cancel at the host.
+    ended: Vec<u64>,
+    /// The keys to ask again whole.
+    waiting: HashSet<OfficePicture>,
+    /// The held tiles to redraw by their changed rows alone, and those rows in the tile's pixels.
+    patches: Vec<(OfficePicture, Rect)>,
 }
 
 impl Pictures {
@@ -580,33 +638,54 @@ impl Pictures {
     }
 
     /// An edit redrew the pictures `hit` names: what is held of them stays, marked stale, and what is on its way
-    /// for them (asked before the edit's answer) ends; returns those cancelled asks' ids and the keys that will be
-    /// asked again because the window wants them.
-    fn stale_where(&mut self, hit: impl Fn(&OfficePicture) -> bool) -> (Vec<u64>, HashSet<OfficePicture>) {
+    /// for them (asked before the edit's answer) ends; returns those cancelled asks' ids, the keys that will be
+    /// asked again because the window wants them, and the held tiles whose redraw is only the rows `patch_of` gives
+    /// (a tile with nothing else wrong with it, whose copy is kept).
+    ///
+    /// A backdrop is neither ended nor asked again here: it is the page held under the tiles, drawn only while a tile
+    /// is on its way, and its redraw waits for typing to pause (`OfficeView::refresh_backdrops`).
+    fn stale_where(
+        &mut self,
+        hit: impl Fn(&OfficePicture) -> bool,
+        patch_of: impl Fn(&OfficePicture) -> Option<Rect>,
+    ) -> Stale {
         let turn = self.turn;
-        let mut waiting = HashSet::new();
+        let mut stale = Stale::default();
         for (key, held) in self.held.iter_mut() {
-            if hit(key) {
-                held.stale = true;
-                if held.sought.saturating_add(1) >= turn {
-                    waiting.insert(*key);
+            if !hit(key) {
+                continue;
+            }
+            let clean = !held.stale;
+            held.stale = true;
+            if is_backdrop(key) || held.sought.saturating_add(1) < turn {
+                continue;
+            }
+            match patch_of(key).filter(|_| clean && held.copy.is_some()) {
+                Some(rows) => stale.patches.push((*key, rows)),
+                None => {
+                    stale.waiting.insert(*key);
                 }
             }
         }
         self.refused.retain(|key| !hit(key));
-        let ended: Vec<u64> = self
-            .out
-            .iter()
-            .filter(|(_, out)| hit(&out.key))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &ended {
-            if let Some(out) = self.out.remove(id) {
-                self.asking.remove(&out.key);
-                waiting.insert(out.key);
+        for out in self.out.values_mut() {
+            if is_backdrop(&out.key) && hit(&out.key) {
+                out.stale = true;
             }
         }
-        (ended, waiting)
+        stale.ended = self
+            .out
+            .iter()
+            .filter(|(_, out)| hit(&out.key) && !is_backdrop(&out.key))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &stale.ended {
+            if let Some(out) = self.out.remove(id) {
+                self.asking.remove(&out.key);
+                stale.waiting.insert(out.key);
+            }
+        }
+        stale
     }
 
     fn forget(&mut self) {
@@ -656,9 +735,17 @@ impl Pictures {
     }
 }
 
+/// The page held under the tiles: redrawn when typing pauses, not by every key.
+fn is_backdrop(key: &OfficePicture) -> bool {
+    matches!(key, OfficePicture::Backdrop { .. })
+}
+
 fn same_picture(a: &OfficePicture, b: &OfficePicture) -> bool {
     match (a, b) {
-        (OfficePicture::Page { page: x, .. }, OfficePicture::Page { page: y, .. }) => x == y,
+        (
+            OfficePicture::Page { page: x, .. } | OfficePicture::Backdrop { page: x, .. },
+            OfficePicture::Page { page: y, .. } | OfficePicture::Backdrop { page: y, .. },
+        ) => x == y,
         (OfficePicture::Thumb { slide: x, .. }, OfficePicture::Thumb { slide: y, .. }) => x == y,
         (
             OfficePicture::Anchor {
@@ -678,7 +765,7 @@ fn density(which: &OfficePicture) -> u32 {
         OfficePicture::Page { zoom_pct, dpi, .. }
         | OfficePicture::Tile { zoom_pct, dpi, .. }
         | OfficePicture::Anchor { zoom_pct, dpi, .. } => u32::from(zoom_pct) * u32::from(dpi),
-        OfficePicture::Thumb { dpi, .. } => u32::from(dpi) * 100,
+        OfficePicture::Thumb { dpi, .. } | OfficePicture::Backdrop { dpi, .. } => u32::from(dpi) * 100,
     }
 }
 
@@ -727,6 +814,20 @@ pub(crate) struct OfficeView {
     /// Key-to-pixels times since the last stderr line, and the keys lost since then.
     since: Vec<u64>,
     lost: u64,
+    /// The same keys' two parts: key to the helper's `Edited` taken, and that to the last of the pixels it redrew.
+    since_edit: Vec<u64>,
+    since_pix: Vec<u64>,
+    /// The work the window's pictures asked of the helper since the last stderr line: asks, and the pixels of them.
+    asked_n: Cell<u64>,
+    asked_px: Cell<u64>,
+    /// A key's redraw is being asked now ([`OfficeView::count_ask`]).
+    counting: Cell<bool>,
+    /// When the last key was sent: a stale backdrop waits for typing to pause ([`OfficeView::picture`]).
+    last_key: Cell<Option<Instant>>,
+    /// How long after the last key typing counts as paused (a test makes it long, so that a slow machine does not pause
+    /// the typing of a test).
+    #[cfg(test)]
+    pause: Cell<Duration>,
     /// The open's clock until its first page is drawn (then None).
     open_times: Option<OpenTimes>,
 }
@@ -914,6 +1015,14 @@ impl OfficeView {
             samples: Vec::new(),
             since: Vec::new(),
             lost: 0,
+            since_edit: Vec::new(),
+            since_pix: Vec::new(),
+            asked_n: Cell::new(0),
+            asked_px: Cell::new(0),
+            counting: Cell::new(false),
+            last_key: Cell::new(None),
+            #[cfg(test)]
+            pause: Cell::new(STATS_PAUSE),
             open_times: if host_live { OpenTimes::take() } else { None },
         };
         let state = match view.host.get_mut() {
@@ -1033,6 +1142,14 @@ impl OfficeView {
         if let Some((pixels, false)) = &kept {
             return Some(pixels.clone());
         }
+        // The page held under the tiles, stale, while keys are being typed: it stays up, and is asked again when typing
+        // pauses ([`OfficeView::refresh_backdrops`]), not for every key.
+        if let Some((pixels, _)) = &kept
+            && is_backdrop(&which)
+            && self.typing()
+        {
+            return Some(pixels.clone());
+        }
         if let Some(id) = pictures.asking.get(&which).copied() {
             if let Some(out) = pictures.out.get_mut(&id) {
                 out.wanted = turn;
@@ -1040,14 +1157,7 @@ impl OfficeView {
         } else if !pictures.refused.contains(&which) {
             match self.ask(which) {
                 Asked::Id(id) => {
-                    pictures.out.insert(
-                        id,
-                        Out {
-                            key: which,
-                            misses: 0,
-                            wanted: turn,
-                        },
-                    );
+                    pictures.out.insert(id, Out::new(which, turn));
                     pictures.asking.insert(which, id);
                 }
                 Asked::Refused => {
@@ -1070,9 +1180,24 @@ impl OfficeView {
             return Asked::NotNow;
         };
         let pages = matches!(model.phase, Phase::Pages(_));
-        let id = match which {
+        // The pixels a whole page of the document asks for at `scale`.
+        let page_px = |page: u32, scale: f32| {
+            model
+                .sizes
+                .get(page as usize)
+                .and_then(|size| check::page_pixels(size, scale))
+                .map_or(0, |(w, h)| u64::from(w) * u64::from(h))
+        };
+        let (id, px) = match which {
             _ if !pages && !matches!(which, OfficePicture::Anchor { .. }) => return Asked::NotNow,
-            OfficePicture::Page { page, zoom_pct, dpi } => host.request_page(page, scale_of(zoom_pct, dpi), None),
+            OfficePicture::Page { page, zoom_pct, dpi } => {
+                let scale = scale_of(zoom_pct, dpi);
+                (host.request_page(page, scale, None), page_px(page, scale))
+            }
+            OfficePicture::Backdrop { page, dpi } => {
+                let scale = scale_of(BACKDROP_ZOOM_PCT, dpi);
+                (host.request_page(page, scale, None), page_px(page, scale))
+            }
             OfficePicture::Tile {
                 page,
                 zoom_pct,
@@ -1086,13 +1211,19 @@ impl OfficeView {
                     .get(page as usize)
                     .and_then(|size| tile_region(size, scale, col, row))
                 {
-                    Some(region) => host.request_page(page, scale, Some(region)),
-                    None => None,
+                    Some(region) => (
+                        host.request_page(page, scale, Some(region)),
+                        u64::from(region.w) * u64::from(region.h),
+                    ),
+                    None => (None, 0),
                 }
             }
             OfficePicture::Thumb { slide, dpi } => match model.sizes.get(slide as usize) {
-                Some(size) if size.w_pt > 0.0 => host.request_page(slide, thumb_scale(dpi, size.w_pt), None),
-                _ => None,
+                Some(size) if size.w_pt > 0.0 => {
+                    let scale = thumb_scale(dpi, size.w_pt);
+                    (host.request_page(slide, scale, None), page_px(slide, scale))
+                }
+                _ => (None, 0),
             },
             OfficePicture::Anchor { .. } if !matches!(model.phase, Phase::Sheets(_)) => return Asked::NotNow,
             OfficePicture::Anchor {
@@ -1100,9 +1231,21 @@ impl OfficeView {
                 anchor,
                 zoom_pct,
                 dpi,
-            } => host.request_anchor(sheet, anchor, scale_of(zoom_pct, dpi)),
+            } => (host.request_anchor(sheet, anchor, scale_of(zoom_pct, dpi)), 0),
         };
+        if id.is_some() {
+            self.count_ask(px);
+        }
         id.map_or(Asked::Refused, Asked::Id)
+    }
+
+    /// An ask went to the host for a key's redraw: the work the typing line reports per key. Asks the window makes
+    /// for its own reasons (an opening, a scroll) are not a key's.
+    fn count_ask(&self, px: u64) {
+        if self.counting.get() {
+            self.asked_n.set(self.asked_n.get().saturating_add(1));
+            self.asked_px.set(self.asked_px.get().saturating_add(px));
+        }
     }
 
     /// The view shows these cells of `sheet`: asked (on the block grid, cut to `office_host::MAX_ASKED_CELLS`) unless
@@ -1159,6 +1302,8 @@ impl OfficeView {
             tap.closing();
         }
         self.samples.clear();
+        self.since_edit.clear();
+        self.since_pix.clear();
         self.keys.clear();
         self.measures.clear();
         self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).at = None;
@@ -1247,10 +1392,28 @@ impl OfficeView {
             return false;
         }
         self.model.get_mut().stale_inflight();
+        let now = Instant::now();
+        self.last_key.set(Some(now));
         if self.keys.len() < 256 {
-            self.keys.push_back(Instant::now());
+            self.keys.push_back(now);
         }
         true
+    }
+
+    /// A key was typed within [`STATS_PAUSE`]: the page held under the tiles waits for the pause to be redrawn.
+    fn typing(&self) -> bool {
+        #[cfg(test)]
+        let pause = self.pause.get();
+        #[cfg(not(test))]
+        let pause = STATS_PAUSE;
+        self.last_key.get().is_some_and(|at| at.elapsed() < pause)
+    }
+
+    /// Test: typing counts as going on for `pause` after each key (long, so that a loaded machine's stall between two keys
+    /// of a test is not a pause).
+    #[cfg(test)]
+    pub(crate) fn set_pause(&self, pause: Duration) {
+        self.pause.set(pause);
     }
 
     pub(crate) fn hit(&mut self, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
@@ -1434,7 +1597,9 @@ impl OfficeView {
                     Dirty::All => HashSet::new(),
                 };
                 pictures.drop_where(|key| match key {
-                    OfficePicture::Page { page, .. } | OfficePicture::Tile { page, .. } => pages.contains(page),
+                    OfficePicture::Page { page, .. }
+                    | OfficePicture::Backdrop { page, .. }
+                    | OfficePicture::Tile { page, .. } => pages.contains(page),
                     OfficePicture::Thumb { slide, .. } => pages.contains(slide),
                     OfficePicture::Anchor { .. } => false,
                 });
@@ -1475,9 +1640,9 @@ impl OfficeView {
             Dirty::All => Vec::new(),
         };
         let hit = |key: &OfficePicture| match *key {
-            OfficePicture::Page { page, .. } | OfficePicture::Thumb { slide: page, .. } => {
-                everything || rects.iter().any(|rect| rect.page == page)
-            }
+            OfficePicture::Page { page, .. }
+            | OfficePicture::Backdrop { page, .. }
+            | OfficePicture::Thumb { slide: page, .. } => everything || rects.iter().any(|rect| rect.page == page),
             OfficePicture::Tile { .. } => {
                 let Some((page, scale, col, row)) = scales(key) else {
                     return false;
@@ -1492,11 +1657,7 @@ impl OfficeView {
                     return true;
                 };
                 rects.iter().filter(|rect| rect.page == page).any(|rect| {
-                    let (x0, y0) = ((rect.rect.x * scale).floor(), (rect.rect.y * scale).floor());
-                    let (x1, y1) = (
-                        ((rect.rect.x + rect.rect.w) * scale).ceil(),
-                        ((rect.rect.y + rect.rect.h) * scale).ceil(),
-                    );
+                    let [x0, y0, x1, y1] = dirty_box(&rect.rect, scale);
                     x0 < (region.x + region.w) as f32
                         && x1 > region.x as f32
                         && y0 < (region.y + region.h) as f32
@@ -1505,15 +1666,61 @@ impl OfficeView {
             }
             OfficePicture::Anchor { .. } => false,
         };
-        let (ended, waiting) = self.pictures.get_mut().stale_where(hit);
+        // The rows of a held tile that the edit changed, when they are a small part of it: those alone are asked.
+        let patch_of = |key: &OfficePicture| -> Option<Rect> {
+            if everything {
+                return None;
+            }
+            let (page, scale, col, row) = scales(key)?;
+            let region = sizes
+                .get(page as usize)
+                .and_then(|size| tile_region(size, scale, col, row))?;
+            let mut bounds: Option<[f32; 4]> = None;
+            for rect in rects.iter().filter(|rect| rect.page == page) {
+                let b = dirty_box(&rect.rect, scale);
+                bounds = Some(match bounds {
+                    None => b,
+                    Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+                });
+            }
+            let [bx0, by0, bx1, by1] = bounds?;
+            let (x0, y0) = (bx0.max(region.x as f32), by0.max(region.y as f32));
+            let (x1, y1) = (
+                bx1.min((region.x + region.w) as f32),
+                by1.min((region.y + region.h) as f32),
+            );
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            let rows = Rect {
+                x: x0 as u32 - region.x,
+                y: y0 as u32 - region.y,
+                w: (x1 - x0) as u32,
+                h: (y1 - y0) as u32,
+            };
+            (rows.h * 8 <= region.h * PATCH_AT_MOST_EIGHTHS).then_some(rows)
+        };
+        let stale = self.pictures.get_mut().stale_where(hit, patch_of);
         if let Some(host) = self.host.get_mut() {
-            for id in ended {
+            for id in stale.ended {
                 host.cancel(id);
             }
         }
         // Ask the redrawn pictures now, in this turn, not at the next draw: one wake and one frame fewer between the
         // helper's answer and its render (the window draws what is held, stale, meanwhile).
         // A key waits only for pictures that are on their way: one the host will not draw never lands.
+        self.counting.set(true);
+        let mut waiting = stale.waiting;
+        // A tile that was as the document showed it is redrawn by the rows the key changed, not whole: a few rows of
+        // pixels instead of a tile of them. One that cannot be (the host refuses the rows) is asked whole below.
+        let mut patched = Vec::new();
+        for (key, rows) in stale.patches {
+            if self.ask_patch(key, rows) {
+                patched.push(key);
+            } else {
+                waiting.insert(key);
+            }
+        }
         let mut unasked = Vec::new();
         for key in &waiting {
             let pictures = self.pictures.get_mut();
@@ -1527,23 +1734,17 @@ impl OfficeView {
             let turn = pictures.turn;
             if let Asked::Id(id) = self.ask(*key) {
                 let pictures = self.pictures.get_mut();
-                pictures.out.insert(
-                    id,
-                    Out {
-                        key: *key,
-                        misses: 0,
-                        wanted: turn,
-                    },
-                );
+                pictures.out.insert(id, Out::new(*key, turn));
                 pictures.asking.insert(*key, id);
             } else {
                 unasked.push(*key);
             }
         }
-        let mut waiting = waiting;
+        self.counting.set(false);
         for key in &unasked {
             waiting.remove(key);
         }
+        waiting.extend(patched);
         // The key's time runs to the last of those on screen; a key typed over a not yet drawn one takes its place.
         let start = self.keys.pop_front().unwrap_or_else(Instant::now);
         let edited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1574,6 +1775,78 @@ impl OfficeView {
         }
     }
 
+    /// Ask the helper for `rows` (`(x, y, w, h)` in the tile's own pixels) of the held tile `key`, to be painted over
+    /// the copy of it this view keeps. `false`: not asked (the host would not take it); the caller asks the tile whole.
+    fn ask_patch(&mut self, key: OfficePicture, rows: Rect) -> bool {
+        let OfficePicture::Tile {
+            page,
+            zoom_pct,
+            dpi,
+            col,
+            row,
+        } = key
+        else {
+            return false;
+        };
+        let scale = scale_of(zoom_pct, dpi);
+        let turn = self.pictures.get_mut().turn;
+        let Some(tile) = self
+            .model
+            .get_mut()
+            .sizes
+            .get(page as usize)
+            .and_then(|size| tile_region(size, scale, col, row))
+        else {
+            return false;
+        };
+        let region = Rect {
+            x: tile.x + rows.x,
+            y: tile.y + rows.y,
+            w: rows.w,
+            h: rows.h,
+        };
+        let Some(id) = self
+            .host
+            .get_mut()
+            .as_mut()
+            .and_then(|host| host.request_page(page, scale, Some(region)))
+        else {
+            return false;
+        };
+        self.count_ask(u64::from(rows.w) * u64::from(rows.h));
+        let mut out = Out::new(key, turn);
+        out.patch = Some(rows);
+        let pictures = self.pictures.get_mut();
+        pictures.out.insert(id, out);
+        pictures.asking.insert(key, id);
+        true
+    }
+
+    /// Typing paused: the pages held under the tiles that keys left stale, and that the window still wants, are asked
+    /// again (one whole page each, once, not one per key).
+    fn refresh_backdrops(&mut self) {
+        let pictures = self.pictures.get_mut();
+        let turn = pictures.turn;
+        let stale: Vec<OfficePicture> = pictures
+            .held
+            .iter()
+            .filter(|(key, held)| {
+                is_backdrop(key)
+                    && held.stale
+                    && held.sought.saturating_add(2) >= turn
+                    && !pictures.asking.contains_key(*key)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stale {
+            if let Asked::Id(id) = self.ask(key) {
+                let pictures = self.pictures.get_mut();
+                pictures.out.insert(id, Out::new(key, turn));
+                pictures.asking.insert(key, id);
+            }
+        }
+    }
+
     /// A picture of `key` is held: the keys waiting for it may be on screen now.
     fn drawn(&mut self, key: OfficePicture) {
         let mut done = Vec::new();
@@ -1597,6 +1870,8 @@ impl OfficeView {
         }
         if self.since.len() < 10_000 {
             self.since.push(ms);
+            self.since_edit.push(edited_ms.min(ms));
+            self.since_pix.push(ms.saturating_sub(edited_ms));
         }
         crate::office_log::typing_key(ms, edited_ms);
     }
@@ -1652,6 +1927,8 @@ impl OfficeView {
         }
         if due {
             self.typing_line();
+            // Typing paused: the pages held under the tiles that the keys left stale are redrawn now, once.
+            self.refresh_backdrops();
         }
     }
 
@@ -1667,8 +1944,16 @@ impl OfficeView {
             !late
         });
         self.lost += lost;
-        crate::office_log::typing_stderr(&mut self.since, self.lost);
+        let work = crate::office_log::TypingWork {
+            edit: &mut self.since_edit,
+            pix: &mut self.since_pix,
+            asks: self.asked_n.take(),
+            px: self.asked_px.take(),
+        };
+        crate::office_log::typing_stderr(&mut self.since, self.lost, work);
         self.since.clear();
+        self.since_edit.clear();
+        self.since_pix.clear();
         self.lost = 0;
     }
 
@@ -1742,6 +2027,22 @@ impl OfficeView {
     pub(crate) fn held_pictures(&self) -> (usize, u64) {
         let pictures = self.pictures.borrow();
         (pictures.held.len(), pictures.held_bytes())
+    }
+
+    /// The copy of the pixels a held tile keeps for the rows a key paints over it.
+    #[cfg(test)]
+    pub(crate) fn held_copy(&self, which: OfficePicture) -> Option<Vec<u8>> {
+        self.pictures
+            .borrow()
+            .held
+            .get(&which)
+            .and_then(|held| held.copy.as_ref().map(|copy| copy.to_vec()))
+    }
+
+    /// Whether the held `which` is stale (an edit redrew it and its replacement has not landed).
+    #[cfg(test)]
+    pub(crate) fn is_stale(&self, which: OfficePicture) -> Option<bool> {
+        self.pictures.borrow().held.get(&which).map(|held| held.stale)
     }
 
     /// The revision `which` was held under.
@@ -1907,6 +2208,7 @@ impl OfficeView {
 
     /// A picture came: held under the key it was asked for. `true`: the window draws it.
     fn take_picture(&mut self, id: u64, w: u32, h: u32, rgba: Vec<u8>, missing_content: bool) -> bool {
+        let tiles_of_an_editor = self.editing.is_some() && self.kind == OfficeKind::Docx;
         let pictures = self.pictures.get_mut();
         let Some(out) = pictures.out.remove(&id) else {
             wipe_rgba(rgba);
@@ -1914,25 +2216,35 @@ impl OfficeView {
         };
         pictures.asking.remove(&out.key);
         let bytes = u64::from(w) * u64::from(h) * 4;
-        if w == 0 || h == 0 || rgba.len() as u64 != bytes {
-            wipe_rgba(rgba);
-            pictures.refused.insert(out.key);
-            return false;
+        if let Some(rows) = out.patch {
+            // Rows of a tile held: painted over its copy. Whatever does not fit leaves the tile stale (asked whole later).
+            self.paint_rows(out.key, rows, (w, h), rgba);
+        } else {
+            if w == 0 || h == 0 || rgba.len() as u64 != bytes {
+                wipe_rgba(rgba);
+                pictures.refused.insert(out.key);
+                return false;
+            }
+            // An editor's tile keeps a copy of its pixels, for the rows a key will paint over it.
+            let copy = (tiles_of_an_editor && matches!(out.key, OfficePicture::Tile { .. }))
+                .then(|| Zeroizing::new(rgba.clone()));
+            let pixels = rune::Pixels::new();
+            pixels.set(w, h, rgba);
+            pictures.held.insert(
+                out.key,
+                Held {
+                    pixels,
+                    bytes: bytes * (1 + u64::from(copy.is_some())),
+                    size: (w, h),
+                    copy,
+                    wanted: out.wanted,
+                    sought: out.wanted,
+                    #[cfg(test)]
+                    revision: pictures.revision,
+                    stale: out.stale,
+                },
+            );
         }
-        let pixels = rune::Pixels::new();
-        pixels.set(w, h, rgba);
-        pictures.held.insert(
-            out.key,
-            Held {
-                pixels,
-                bytes,
-                wanted: out.wanted,
-                sought: out.wanted,
-                #[cfg(test)]
-                revision: pictures.revision,
-                stale: false,
-            },
-        );
         self.drawn(out.key);
         if let Some(times) = self.open_times.take() {
             times.finish();
@@ -1952,6 +2264,38 @@ impl OfficeView {
             }
         }
         true
+    }
+
+    /// The rows `rows` of the held tile `key` came (`got`: their size): painted over the copy the view keeps, and the
+    /// tile's pixels set again from it. A tile that is gone, or has no copy, or rows that do not fit it, are dropped:
+    /// the tile stays stale and the window asks it whole at its next build.
+    fn paint_rows(&mut self, key: OfficePicture, rows: Rect, got: (u32, u32), rgba: Vec<u8>) {
+        let pictures = self.pictures.get_mut();
+        #[cfg(test)]
+        let revision = pictures.revision;
+        let _painted = pictures.held.get_mut(&key).and_then(|held| {
+            let (tile_w, tile_h) = held.size;
+            let fits = got == (rows.w, rows.h)
+                && rows.w > 0
+                && rows.h > 0
+                && rgba.len() as u64 == u64::from(rows.w) * u64::from(rows.h) * 4
+                && rows.x.checked_add(rows.w)? <= tile_w
+                && rows.y.checked_add(rows.h)? <= tile_h;
+            let copy = held.copy.as_mut().filter(|_| fits)?;
+            let row_bytes = rows.w as usize * 4;
+            for line in 0..rows.h as usize {
+                let to = ((rows.y as usize + line) * tile_w as usize + rows.x as usize) * 4;
+                copy[to..to + row_bytes].copy_from_slice(&rgba[line * row_bytes..(line + 1) * row_bytes]);
+            }
+            held.pixels.set(tile_w, tile_h, copy.to_vec());
+            held.stale = false;
+            #[cfg(test)]
+            {
+                held.revision = revision;
+            }
+            Some(())
+        });
+        wipe_rgba(rgba);
     }
 
     fn take_outline(&mut self, mut entries: Vec<OutlineEntry>) {
