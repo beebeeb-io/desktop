@@ -20,6 +20,8 @@ use crate::state_db::{FileEntry, FileStatus, Namespace, PERMISSION_WRITE, StateD
 use crate::vault_tree;
 
 mod create_file;
+#[cfg(target_os = "macos")]
+pub mod queued;
 pub use create_file::{CREATE_FILE_LIMIT, create_file, list_new_file};
 
 // ---------------------------------------------------------------------------

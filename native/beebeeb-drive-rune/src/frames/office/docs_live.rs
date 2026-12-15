@@ -119,21 +119,22 @@ pub(super) fn paper_live(n: u32, doc: &DocBody, live: &Live, top: f32) -> El {
             ));
         }
     }
-    if tiles.iter().any(|(_, _, p)| p.is_none()) {
-        // No blank while they come: the page as held at the lowest scale, under them.
-        let held = live.asks.get(OfficePicture::Page {
-            page: page0,
-            zoom_pct: 100,
-            dpi: live.dpi,
-        });
-        if let Some(p) = held {
-            page = page.child(
-                el().key(format!("page-held-{n}"))
-                    .absolute(0.0, 0.0)
-                    .size(w, h)
-                    .pixels_fit(&p, SurfaceFit::Fill),
-            );
-        }
+    // The page as held at the lowest scale is asked every frame; it is drawn under the tiles only while one of them is
+    // still on its way. A key typed into the document redraws the tiles at once and this one when typing pauses (its own
+    // key, `OfficePicture::Backdrop`): a stale one stays up meanwhile, and no key waits for it.
+    let held = live.asks.get(OfficePicture::Backdrop {
+        page: page0,
+        dpi: live.dpi,
+    });
+    if tiles.iter().any(|(_, _, p)| p.is_none())
+        && let Some(p) = held
+    {
+        page = page.child(
+            el().key(format!("page-held-{n}"))
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .pixels_fit(&p, SurfaceFit::Fill),
+        );
     }
     for (col_, row_, pixels) in tiles {
         let Some(p) = pixels else { continue };

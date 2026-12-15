@@ -36,22 +36,31 @@ pub fn size_words(bytes: i64) -> String {
     }
 }
 
+/// What names are ordered by, a letter at a time: lower case, accents left out.
+fn sort_chars(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().flat_map(char::to_lowercase).map(|c| match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        other => other,
+    })
+}
+
 /// What names are ordered by: lower case, accents left out.
 pub fn sort_key(name: &str) -> String {
-    name.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            other => other,
-        })
-        .collect()
+    sort_chars(name).collect()
+}
+
+/// Whether `name` starts with `wanted` (a [`sort_key`]), by what [`sort_key`] would say, without building the key of a
+/// name: a key typed in a folder of thousands of rows asks this of each row up to the one it stops at.
+pub(super) fn starts_with_key(name: &str, wanted: &str) -> bool {
+    let mut letters = sort_chars(name);
+    wanted.chars().all(|w| letters.next() == Some(w))
 }
 
 /// The letters typed in the list, and when the last one came.
@@ -83,7 +92,7 @@ impl State {
             .listing
             .items
             .iter()
-            .position(|item| sort_key(&item.name).starts_with(&wanted))
+            .position(|item| starts_with_key(&item.name, &wanted))
         else {
             return true;
         };

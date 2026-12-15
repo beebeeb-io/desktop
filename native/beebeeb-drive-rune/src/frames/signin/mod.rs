@@ -663,7 +663,7 @@ impl Ui {
                         // "Focus returns to Try again" (DW-A05).
                         self.focus = Some(FIRST_BUTTON_KEY);
                     }
-                    HelloOutcome::Cancelled => {
+                    HelloOutcome::Cancelled | HelloOutcome::UsePassword => {
                         self.screen = Screen::ContinueAs(Some(HelloFailure::Cancelled));
                         self.focus = Some(FIRST_BUTTON_KEY);
                     }

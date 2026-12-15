@@ -41,15 +41,30 @@ of DW-A52 (a list of rows) and the security checkup DW-A84 / DW-A84a (a second s
 Every row still opens its existing page. The page is drawn from `SecurityFacts`, where each part is known or not:
 "Not known" for a part nobody read, "Not available yet" (and no link, switch or button) for what a build has not
 bound; a row with a read state says that state alone; no score, no ring fill and no mark from a value that was not
-read. On the real engine today the page knows two-factor (the profile's own mark; absent: not known) and how many
-are signed in (one per session: "N signed in", never "devices"; "Loading" while that list is out; never the length
-of a list read before a sign-out); the rest says so.
+read. On the real engine the page knows (`engine_host/account_security.rs`, `account.rs`):
+
+- the score's steps, the password's last change and the passkeys, from Beebeeb's two reads `GET
+  /api/v1/account/security-score` (with its `honest` block) and `GET /api/v1/account/security`, made every time the
+  page opens: "Loading" (and a "Loading your security score" card) while they are out, the values when they came, and
+  after a read that failed "Offline" or "Not known" with "Couldn't read everything. Some of this is missing." and Try
+  again (or "Couldn't refresh. This is what Beebeeb answered before." over values that were read). The score counts
+  only what Beebeeb can say yes or no to (mailbox verified, an authenticator on, a passkey held; the master key and
+  every device being recognized only when it says yes); the strength of the password and its being in a leak are
+  never counted: Beebeeb never sees the password. The password's day is Beebeeb's own ("Changed today", "yesterday",
+  "on 14 Dec 2026"); a password set before Beebeeb recorded days says "Last change not known", which is true. A
+  passkey step on a PC that cannot add one is said without its Add button;
+- two-factor (the profile's own mark; absent: Beebeeb's Security read; else not known) and its backup codes left (the
+  two-factor status);
+- how many are signed in (one per session: "N signed in", never "devices"; "Loading" while that list is out; never
+  the length of a list read before a sign-out) and the last sign-ins;
+
+the rest says so.
 
 | Frame | What it is | Status |
 | --- | --- | --- |
 | `DW-S01` | The page with everything done (7 of 7). | built (light and dark: 0 failing on all six lines) |
 | `DW-S01a` | One thing left: no passkey yet (6 of 7), with its Add button in the score card. | built (light and dark: 0 failing on all six lines) |
-| `DW-S01u` | The page of a source that knows only two-factor and how many are signed in (the running app today). | built (light and dark: 0 failing on all six lines) |
+| `DW-S01u` | The page of a source that knows only two-factor and how many are signed in (the running app before it read the score, the password's day and the passkeys). | built (light and dark: 0 failing on all six lines) |
 | `DW-S02` | Confirm signing out of this app only (was DW-A57). | built (light and dark: 0 failing on all six lines) |
 | `DW-S02a` | Confirm signing out of all Beebeeb apps on this PC (was DW-A57a). | built (light and dark: 0 failing on all six lines) |
 | `DW-S02w` | The confirm while its sign-out is out: it says so and takes no press. | built (light and dark: 0 failing on all six lines) |

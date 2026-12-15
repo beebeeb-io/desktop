@@ -681,6 +681,8 @@ fn office_sheets_unsaved_changes_are_said_in_the_status_line() {
         if let Some(edit) = viewers::ui(s).and_then(|ui| ui.office.edit.as_mut()) {
             edit.revision = 3;
             edit.saved_revision = 2;
+            edit.content = 3;
+            edit.saved_content = 2;
         }
     });
     rig.settle();

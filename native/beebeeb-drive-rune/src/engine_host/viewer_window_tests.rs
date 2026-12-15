@@ -189,6 +189,10 @@ impl EngineActions for NoStart {
     fn sync_refusal(&self) -> Option<crate::frames::global::sync_off::SyncOff> {
         self.live.sync_refusal()
     }
+    // The real wiring's answer: the shell's edge at a lock of the screen keeps the open file's place (item 7b).
+    fn screen_lock_holds(&self) -> bool {
+        self.live.screen_lock_holds()
+    }
 }
 
 fn put(db: &StateDb, id: &str, name: &str, bytes: i64) {

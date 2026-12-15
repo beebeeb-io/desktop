@@ -15,8 +15,24 @@ use crate::ui::kit;
 use crate::State;
 
 const PRODUCT: &str = "Drive";
-const ONE_ACCOUNT: &str = "One Beebeeb account for Drive, Pass, VPN, Chat and Mail.";
+const ONE_ACCOUNT: &str = "One Beebeeb account for Drive and Pass.";
 pub(super) const GENERIC_FAILURE: &str = "We couldn't sign you in. Nothing was unlocked.";
+
+/// Item 15b (run 2 and run 3, "sign in while the API is unreachable"): a gateway or proxy in front of the API answered
+/// that the API is down (502, 503, 504), or the sign-in stalled behind one. The Mac is online and Beebeeb is not
+/// reachable, which is not "You're offline" (that stays for a request that got no answer at all: no network, a refused
+/// connection, a hang-up, a timeout; the engine cannot tell those from each other cheaply, every flow shares one
+/// transport). So these say what is true: Beebeeb could not be reached, nothing was done, try again. Never the
+/// generic failure above.
+pub(super) const UNREACHABLE_TITLE: &str = "Beebeeb can't be reached";
+pub(super) const UNREACHABLE_SIGN_IN: &str = "Nothing was unlocked. Try again in a moment.";
+pub(super) const UNREACHABLE_CODE: &str = "Nothing was signed in. Try again in a moment.";
+pub(super) const UNREACHABLE_PHRASE: &str = "Nothing was restored. Try again in a moment.";
+pub(super) const UNREACHABLE_RECOVER: &str = "Nothing was changed. Try again in a moment.";
+/// The same on the unlock screen's one line under the field, and on the screen lock's password path when a gateway
+/// answered that the API is down (nothing checked, nothing counted).
+pub(super) const UNREACHABLE_UNLOCK: &str =
+    "Beebeeb can't be reached right now. Nothing was unlocked. Try again in a moment.";
 /// DW-A63, Drive's own words. Shown only after the password was proven right.
 const DELETED: &str = "This account has been deleted. We can't recover it.";
 const LOCK_NOTE: &str =
@@ -164,7 +180,7 @@ fn problem_message(problem: SignInProblem) -> Option<String> {
             if seconds == 1 { "second" } else { "seconds" }
         )),
         SignInProblem::LockedHint | SignInProblem::StaleKey | SignInProblem::Other => Some(GENERIC_FAILURE.into()),
-        SignInProblem::Offline => None,
+        SignInProblem::Offline | SignInProblem::Unreachable => None,
     }
 }
 
@@ -255,6 +271,7 @@ fn other_device_button(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
 
 fn sign_in(ui: &Ui, name: &str, k: &mut Keys, t: &Theme) -> El {
     let offline = ui.problem == Some(SignInProblem::Offline);
+    let unreachable = ui.problem == Some(SignInProblem::Unreachable);
     let message = if ui.deleted() {
         Some(DELETED.to_string())
     } else {
@@ -270,6 +287,16 @@ fn sign_in(ui: &Ui, name: &str, k: &mut Keys, t: &Theme) -> El {
             &icons::OFFLINE,
             Some("You're offline"),
             Some("Connect to sign in. Nothing was sent."),
+            true,
+            t,
+        ));
+    } else if unreachable {
+        c = c.child(au::banner(
+            k,
+            Tone::Neutral,
+            &icons::OFFLINE,
+            Some(UNREACHABLE_TITLE),
+            Some(UNREACHABLE_SIGN_IN),
             true,
             t,
         ));
@@ -370,7 +397,7 @@ fn sign_in(ui: &Ui, name: &str, k: &mut Keys, t: &Theme) -> El {
         // The per-network wait runs (DW-A21): drawn as the board draws it, and it takes no press
         // until the wait is over. The message above counts the seconds.
         ("Sign in", ButtonState::Busy)
-    } else if offline {
+    } else if offline || unreachable {
         // Dimmed but pressable: a press checks the connection again (DW-A20).
         ("Sign in", ButtonState::Dim)
     } else if ui.can_submit() {

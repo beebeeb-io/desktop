@@ -51,6 +51,10 @@ struct Fake {
     trash_mode: Arc<AtomicU8>,
     /// The next move to Trash or restore says on the first that it reached the fake, then waits on the second.
     hold: Hold,
+    /// dm-172: the Large thumbnails are answered 404 while this is set.
+    no_large: Arc<std::sync::atomic::AtomicBool>,
+    /// dm-186: the Medium thumbnails are answered 404 while this is set.
+    no_medium: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn moves(req: &Request) -> bool {
@@ -101,7 +105,7 @@ fn fake(tag: &str) -> Fake {
         (
             first.session_token.clone(),
             format!("{HARBOUR}/thumbnail/large"),
-            first.seal_thumbnail(HARBOUR, &picture(40, 20)),
+            first.seal_thumbnail(HARBOUR, &picture(80, 40)),
         ),
         (
             second.session_token.clone(),
@@ -114,9 +118,19 @@ fn fake(tag: &str) -> Fake {
     let trash_mode = Arc::new(AtomicU8::new(ANSWER));
     let hold = Hold::default();
     let (mode_in, hold_in) = (trash_mode.clone(), hold.clone());
+    let no_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let no_large_in = no_large.clone();
+    let no_medium = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let no_medium_in = no_medium.clone();
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
         let route = req.route();
         if is_thumbnail(req) {
+            if req.path.ends_with("/thumbnail/large") && no_large_in.load(Ordering::SeqCst) {
+                return Reply::json(404, json!({ "error": "a server body" }));
+            }
+            if req.path.contains("/thumbnail/medium") && no_medium_in.load(Ordering::SeqCst) {
+                return Reply::json(404, json!({ "error": "a server body" }));
+            }
             let found = stored
                 .iter()
                 .find(|(token, path, _)| req.bearer() == Some(token.as_str()) && req.path.ends_with(path.as_str()));
@@ -155,13 +169,21 @@ fn fake(tag: &str) -> Fake {
         second_phrase,
         trash_mode,
         hold,
+        no_large,
+        no_medium,
     }
 }
+
+static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn engine_at(base: &str) -> Arc<Engine<MemoryCredentials>> {
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "photos-test-slot".into(),
+        // Its own account directory: the preview store of one test is never another's (dm-156).
+        account_id: format!(
+            "photos-test-slot-{}",
+            NEXT_SLOT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ),
         state_dir: crate::engine_host::tests::process_state_dir(),
         api_base: base.to_string(),
     };
@@ -574,10 +596,10 @@ fn a_thumbnail_arrives_in_memory_once_and_a_file_without_one_is_not_asked_again(
     fetch(&store, HARBOUR, || {
         assert!(source.thumbnail(harbour, Shape::Preview).is_none())
     });
-    assert_eq!(
-        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
-        Some((40, 20))
-    );
+    // dm-172: the viewer asks for the medium picture too, whole, and shows it until the large one is in.
+    draw_until(&mut source, harbour, |_, picture| {
+        picture.is_some_and(|p| p.size() == (80, 40))
+    });
 
     // A file with no stored picture stays a plain tile and is not asked again.
     fetch(&store, OLD, || assert!(source.thumbnail(old, Shape::Square).is_none()));
@@ -612,14 +634,14 @@ fn a_picture_does_not_stay_for_the_session_of_a_file_that_changes() {
     assert!(source.thumbnail(harbour, Shape::Square).is_some());
     assert_eq!(thumbnail_requests(&fake), 1);
 
-    // Held for long: it is still shown, and fetched again.
+    // Held for long: it is still shown, and read again; the preview store answers (dm-156), so no request.
     store.age_pictures(crate::engine_host::thumbs::REFRESH_AFTER);
     fetch(&store, HARBOUR, || {
         assert!(source.thumbnail(harbour, Shape::Square).is_some(), "shown meanwhile")
     });
-    assert_eq!(thumbnail_requests(&fake), 2);
+    assert_eq!(thumbnail_requests(&fake), 1, "the store answered the refresh");
     assert!(source.thumbnail(harbour, Shape::Square).is_some());
-    assert_eq!(thumbnail_requests(&fake), 2, "fresh again: not asked a third time");
+    assert_eq!(thumbnail_requests(&fake), 1, "fresh again: not asked");
 
     // The file changed (a sync check found a new version): its picture goes at the next read of the library.
     let dir = tempfile::tempdir().unwrap();
@@ -641,7 +663,7 @@ fn a_picture_does_not_stay_for_the_session_of_a_file_that_changes() {
     );
     release.send(()).unwrap();
     ended.recv_timeout(WAIT).expect("it is fetched again");
-    assert_eq!(thumbnail_requests(&fake), 3);
+    assert_eq!(thumbnail_requests(&fake), 2, "a new version is not in the store: asked");
 }
 
 #[test]
@@ -989,12 +1011,23 @@ fn the_original_reports_its_progress_then_swaps_the_picture_in_and_stop_keeps_no
     }));
     assert!(source.download_original(harbour));
     let answered = originals_until(&mut source, |answered| {
-        answered.iter().any(|a| matches!(a, OriginalAnswer::Progress { done: 1_000, total: 4_000, .. }))
+        answered.iter().any(|a| {
+            matches!(
+                a,
+                OriginalAnswer::Progress {
+                    done: 1_000,
+                    total: 4_000,
+                    ..
+                }
+            )
+        })
     });
     assert!(answered.iter().all(|a| !matches!(a, OriginalAnswer::Done(_))));
     assert!(source.original(harbour).is_none(), "nothing before the end");
     go_on_tx.send(()).unwrap();
-    let answered = originals_until(&mut source, |answered| answered.contains(&OriginalAnswer::Done(harbour)));
+    let answered = originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
     assert!(answered.contains(&OriginalAnswer::Done(harbour)));
     assert!(source.original(harbour).is_some());
 
@@ -1021,11 +1054,11 @@ fn the_original_reports_its_progress_then_swaps_the_picture_in_and_stop_keeps_no
     assert_eq!(late.originals, [], "nothing of a stopped download arrives");
     assert!(source.original(harbour).is_none());
 
-    // Bytes that are not a picture: said as failed, nothing held.
+    // Bytes that came and are not a picture: said as cannot be shown (not as a failed download), nothing held.
     source.fetch_says = Some(Box::new(|_, _| Ok(b"not a picture".to_vec())));
     assert!(source.download_original(harbour));
     let answered = originals_until(&mut source, |answered| !answered.is_empty());
-    assert_eq!(answered, [OriginalAnswer::Failed(harbour)]);
+    assert_eq!(answered, [OriginalAnswer::CannotShow(harbour)]);
     assert!(source.original(harbour).is_none());
 }
 
@@ -1034,11 +1067,955 @@ fn the_original_reports_its_progress_then_swaps_the_picture_in_and_stop_keeps_no
 /// with words to say; the formats that open are asked for as before.
 #[test]
 fn w31_an_original_no_decoder_here_opens_is_refused_by_name_before_any_download() {
-    for name in ["IMG_0001.HEIC", "a.heic", "b.heif", "c.dng", "d.cr2", "e.arw"] {
+    // A Mac opens a HEIC itself (see the test below); a RAW and every HEIC elsewhere go by the helper.
+    let refused: &[&str] = if cfg!(target_os = "macos") {
+        &["c.dng", "d.cr2", "e.arw"]
+    } else {
+        &["IMG_0001.HEIC", "a.heic", "b.heif", "c.dng", "d.cr2", "e.arw"]
+    };
+    for name in refused {
         assert!(original_refused_for(name).is_some(), "{name}");
     }
+    #[cfg(not(target_os = "macos"))]
     assert!(original_refused_for("a.heic").unwrap().starts_with("HEIC photos can"));
     for name in ["a.jpg", "b.JPEG", "c.png", "d.gif", "e.webp"] {
         assert_eq!(original_refused_for(name), None, "{name}");
     }
+}
+
+/// 2026-12-14 (the owner's Mac): the Original tab of an iPhone HEIC said "HEIC photos can't be shown at full size on
+/// this Mac yet": the name check asked the media helper, which has no HEIC decoder on a Mac. A Mac decodes it with
+/// ImageIO in the Office service, as for thumbnails.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_heic_original_is_not_refused_on_a_mac() {
+    for name in ["IMG_0001.HEIC", "a.heic", "b.heif"] {
+        assert_eq!(original_refused_for(name), None, "{name}");
+    }
+}
+
+/// The real HEIC fixture (64 x 32, left half red, right half blue) through `decode`, the path the Original tab
+/// takes, in the real Office service helper (found beside the test binary, or at `BB_OFFICE_HELPER`).
+/// Ignored in a plain run: outside a bundle the helper's deny-default profile denies macOS's HEVC decoder and it
+/// answers `Damaged` (measured, `beebeeb-office-render/tests/sandbox_macos.rs`; `decode_at` then says `None`, the
+/// same as the Office service not being there). Run it with `--ignored` where the helper is the app's XPC service.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "HEVC decodes only in the app's XPC service, not under a plain test sandbox"]
+fn a_real_heic_original_decodes_to_its_pixels_on_a_mac() {
+    const PHOTO: &[u8] = include_bytes!("../../../beebeeb-office-render/tests/fixtures/photo-64x32.heic");
+    if crate::engine_host::office_host::helper_exe().is_none() {
+        let from = std::env::var_os("BB_OFFICE_HELPER").expect("no Office helper beside the test binary: set BB_OFFICE_HELPER");
+        let beside = std::env::current_exe().unwrap().with_file_name(crate::engine_host::office_host::HELPER_EXE);
+        std::fs::copy(from, beside).unwrap();
+    }
+    let pixels = decode(PHOTO).expect("a Mac decodes a HEIC");
+    assert_eq!(pixels.size(), (64, 32));
+}
+
+// ---------------------------------------------------------------------------
+// dm-159: the viewer's stored preview, and the upgrade of a lower one
+// ---------------------------------------------------------------------------
+
+use crate::engine_host::preview_upgrade::{PreviewUpgrades, UpgradeFrom, UpgradeState};
+use beebeeb_engine::photo_previews::{PreviewFormat, PreviewSetting};
+
+/// Upgrades that record what they were asked and answer the state a test sets.
+#[derive(Default)]
+struct Upgrades {
+    starts: Mutex<Vec<(String, UpgradeFrom, u32)>>,
+    state: Mutex<Option<UpgradeState>>,
+}
+
+impl PreviewUpgrades for Upgrades {
+    fn start(&self, file_id: &str, setting: PreviewSetting, from: UpgradeFrom) -> bool {
+        self.starts
+            .lock()
+            .unwrap()
+            .push((file_id.to_string(), from, setting.px));
+        true
+    }
+    fn state(&self, _file_id: &str) -> UpgradeState {
+        (*self.state.lock().unwrap()).unwrap_or(UpgradeState::Running { done: 1, total: 2 })
+    }
+}
+
+fn pixels_of(width: u32, height: u32) -> Pixels {
+    let pixels = Pixels::new();
+    pixels.set(width, height, vec![200; (width * height * 4) as usize]);
+    pixels
+}
+
+fn setting(px: u32) -> PreviewSetting {
+    PreviewSetting {
+        enabled: true,
+        format: PreviewFormat::Heic,
+        px,
+    }
+}
+
+fn looked(verdict: Verdict, stored: Option<(u32, &str)>, px: u32) -> Looked {
+    Looked {
+        verdict,
+        stored: stored.map(|(side, words)| (pixels_of(side, side), words.to_string())),
+        setting: Some(setting(px)),
+        failed: false,
+    }
+}
+
+/// Opens the first photo as the viewer does (it draws the preview) and pumps until its look is answered.
+fn view_with(source: &mut Source, says: Looked, id: PhotoId) {
+    *source.look_says.lock().unwrap() = Some(says);
+    // The large thumbnail first: the draw only asks.
+    let _ = source.thumbnail(id, Shape::Preview);
+    let deadline = Instant::now() + WAIT;
+    while source
+        .preview
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_none_or(|view| view.loading.is_some())
+    {
+        source.pump();
+        assert!(Instant::now() < deadline, "the look never answered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.pump();
+}
+
+#[test]
+fn dm_159_the_chip_says_the_stored_previews_real_size_and_format_and_the_picture_is_its() {
+    let fake = fake("preview-chip");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    view_with(&mut source, looked(Verdict::Fine, Some((6, "4K HEIC")), 3840), harbour);
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((6, 6)),
+        "the stored preview is the picture"
+    );
+    assert_eq!(source.older_preview(harbour), None, "current: nothing is said");
+}
+
+#[test]
+fn dm_159_a_lower_preview_of_an_own_photo_here_is_upgraded_once_by_itself_and_done_swaps_the_picture() {
+    let fake = fake("preview-local");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let upgrades = Arc::new(Upgrades::default());
+    source.upgrades = upgrades.clone();
+    view_with(
+        &mut source,
+        looked(Verdict::Lower { local: true }, Some((4, "2K JPEG")), 3840),
+        harbour,
+    );
+    assert_eq!(
+        upgrades.starts.lock().unwrap().as_slice(),
+        [(HARBOUR.to_string(), UpgradeFrom::LocalCopy, 3840)]
+    );
+    assert_eq!(source.older_preview(harbour), Some(OlderPreview::Making));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "2K JPEG");
+    for _ in 0..5 {
+        source.pump();
+    }
+    assert_eq!(
+        upgrades.starts.lock().unwrap().len(),
+        1,
+        "one upgrade, not one per pump"
+    );
+    assert!(!source.make_preview(harbour), "no second one by a press");
+
+    // Done: the old picture stays until the new one is decoded, then it is replaced.
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, Some((8, "4K JPEG")), 3840));
+    *upgrades.state.lock().unwrap() = Some(UpgradeState::Done);
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((4, 4))
+    );
+    let deadline = Instant::now() + WAIT;
+    while source.viewing(harbour).unwrap().preview_format != "4K JPEG" {
+        source.pump();
+        assert!(Instant::now() < deadline, "the new preview never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((8, 8))
+    );
+    assert_eq!(source.older_preview(harbour), None);
+    assert_eq!(upgrades.starts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn dm_159_a_lower_preview_of_an_online_only_photo_offers_make_in_the_settings_size_and_starts_with_a_download() {
+    for (px, size) in [(2560, "2K"), (3840, "4K")] {
+        let fake = fake("preview-online");
+        let (_engine, mut source, _store, _dir) = signed_in(&fake);
+        open(&mut source);
+        let harbour = shown(&source)[0][0];
+        let upgrades = Arc::new(Upgrades::default());
+        source.upgrades = upgrades.clone();
+        view_with(
+            &mut source,
+            looked(Verdict::Lower { local: false }, Some((4, "2K JPEG")), px),
+            harbour,
+        );
+        assert_eq!(source.older_preview(harbour), Some(OlderPreview::Make { size }));
+        assert!(
+            upgrades.starts.lock().unwrap().is_empty(),
+            "nothing starts before the press"
+        );
+        assert!(source.make_preview(harbour));
+        assert_eq!(
+            upgrades.starts.lock().unwrap().as_slice(),
+            [(HARBOUR.to_string(), UpgradeFrom::Download, px)]
+        );
+        assert_eq!(source.older_preview(harbour), Some(OlderPreview::Making));
+    }
+}
+
+#[test]
+fn dm_159_another_persons_photo_shows_the_notice_only() {
+    let fake = fake("preview-other");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let upgrades = Arc::new(Upgrades::default());
+    source.upgrades = upgrades.clone();
+    view_with(&mut source, looked(Verdict::Another, None, 3840), harbour);
+    assert_eq!(source.older_preview(harbour), Some(OlderPreview::Notice));
+    assert!(!source.make_preview(harbour));
+    assert!(upgrades.starts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dm_159_sizes_and_verdicts() {
+    assert_eq!([3840, 2560, 1920, 1280].map(px_label), ["4K", "2K", "1080p", "720p"]);
+    let state = |has_preview, px| PreviewState {
+        id: "x".into(),
+        has_preview,
+        format: has_preview.then_some(PreviewFormat::Jpeg),
+        px,
+        bytes: None,
+        updated_at: None,
+        size: None,
+    };
+    let at4k = setting(3840);
+    // 0…8 as v8 (foreign: shared by another), an owner id otherwise.
+    let foreign = "c0000000-0000-8000-8000-000000000801";
+    assert!(!is_own(foreign) && is_own(HARBOUR));
+    assert_eq!(verdict_of(None, at4k, true, false), Verdict::Another);
+    assert_eq!(
+        verdict_of(None, at4k, true, true),
+        Verdict::Unknown,
+        "an own file the list lacks says nothing"
+    );
+    assert_eq!(
+        verdict_of(Some(&state(true, Some(3840))), at4k, true, true),
+        Verdict::Fine
+    );
+    assert_eq!(
+        verdict_of(Some(&state(true, Some(2560))), at4k, false, true),
+        Verdict::Lower { local: false }
+    );
+    assert_eq!(
+        verdict_of(Some(&state(false, None)), at4k, true, true),
+        Verdict::Lower { local: true }
+    );
+}
+
+/// Draws the viewer's picture until `done` says so (pumping, as the window does).
+fn draw_until(source: &mut Source, id: PhotoId, mut done: impl FnMut(&Source, Option<Pixels>) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        source.pump();
+        let picture = source.thumbnail(id, Shape::Preview);
+        if done(source, picture) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "it never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn dm_172_no_large_and_no_stored_preview_shows_the_medium_picture_whole_and_says_thumbnail() {
+    let fake = fake("viewer-never-blank");
+    fake.no_large.store(true, Ordering::SeqCst);
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "Loading preview",
+        "nothing is in yet"
+    );
+    // The first draw after the medium picture is in shows it, at its own proportions (40 by 20, not a square).
+    let mut size = None;
+    draw_until(&mut source, harbour, |source, picture| {
+        size = picture.map(|p| p.size());
+        size.is_some()
+            && !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
+    });
+    assert_eq!(size, Some((40, 20)));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Thumbnail");
+    {
+        let hold = source.preview.lock().unwrap();
+        let view = hold.as_ref().unwrap();
+        assert_eq!(
+            (view.first, view.last, view.logged),
+            (Some(Shown::Medium), Some(Shown::Medium), true)
+        );
+    }
+
+    // The large one is refused until it is asked again: a reopen is not blank, and still says "Thumbnail".
+    source.preview.lock().unwrap().as_mut().unwrap().last_seen -= Duration::from_secs(5);
+    assert_eq!(
+        source.thumbnail(harbour, Shape::Preview).map(|p| p.size()),
+        Some((40, 20))
+    );
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Thumbnail");
+
+    // The large one comes later and replaces it.
+    fake.no_large.store(false, Ordering::SeqCst);
+    store.drop_file(HARBOUR);
+    let mut size = None;
+    draw_until(&mut source, harbour, |_, picture| {
+        size = picture.map(|p| p.size());
+        size == Some((80, 40))
+    });
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "",
+        "the large thumbnail alone: the chip's \"Preview\""
+    );
+}
+
+#[test]
+fn dm_172_a_refused_look_is_asked_again_at_the_next_open_not_never() {
+    let fake = fake("viewer-look-again");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let mut refused = looked(Verdict::Unknown, None, 3840);
+    refused.failed = true;
+    view_with(&mut source, refused, harbour);
+    assert!(source.preview.lock().unwrap().as_ref().unwrap().failed);
+    // Drawn again at once (the answer's own redraw): not asked again.
+    let _ = source.thumbnail(harbour, Shape::Preview);
+    assert!(source.preview.lock().unwrap().as_ref().unwrap().loading.is_none());
+    // Opened again after a while: asked again, and the stored preview is shown when it comes.
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, Some((6, "4K HEIC")), 3840));
+    source.preview.lock().unwrap().as_mut().unwrap().last_seen -= Duration::from_secs(5);
+    let _ = source.thumbnail(harbour, Shape::Preview);
+    assert!(
+        source.preview.lock().unwrap().as_ref().unwrap().loading.is_some(),
+        "asked again"
+    );
+    draw_until(&mut source, harbour, |_, picture| {
+        picture.is_some_and(|p| p.size() == (6, 6))
+    });
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "4K HEIC");
+}
+
+#[test]
+fn dm_186_previews_off_judges_nothing() {
+    let off = PreviewSetting {
+        enabled: false,
+        ..setting(3840)
+    };
+    let state = PreviewState {
+        id: "x".into(),
+        has_preview: false,
+        format: None,
+        px: None,
+        bytes: None,
+        updated_at: None,
+        size: None,
+    };
+    assert_eq!(verdict_of(Some(&state), off, true, true), Verdict::Unknown);
+    assert_eq!(verdict_of(None, off, true, false), Verdict::Unknown, "no notice either");
+}
+
+#[test]
+fn dm_186_previews_off_starts_no_remake_and_offers_no_make() {
+    let off = PreviewSetting {
+        enabled: false,
+        ..setting(3840)
+    };
+    let fake = fake("previews-off");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    let upgrades = Arc::new(Upgrades::default());
+    source.upgrades = upgrades.clone();
+    // Even a look that (wrongly) calls the photo lower with a local original starts nothing while the setting is off.
+    let mut says = looked(Verdict::Lower { local: true }, Some((4, "2K JPEG")), 3840);
+    says.setting = Some(off);
+    view_with(&mut source, says, harbour);
+    assert!(upgrades.starts.lock().unwrap().is_empty(), "no remake by itself");
+    // An online-only lower verdict: a press is refused.
+    source.preview.lock().unwrap().as_mut().unwrap().verdict = Verdict::Lower { local: false };
+    assert!(!source.make_preview(harbour));
+    assert!(upgrades.starts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dm_186_no_source_at_all_says_no_preview_once_the_lookups_end() {
+    let fake = fake("no-preview");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "Loading preview",
+        "nothing is in yet"
+    );
+    draw_until(&mut source, harbour, |source, _| {
+        !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
+    });
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
+}
+
+#[test]
+fn dm_225_other_photos_in_the_queue_do_not_keep_the_chip_on_loading() {
+    let fake = fake("chip-per-photo");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let ids = shown(&source);
+    let (harbour, old) = (ids[0][0], ids[1][0]);
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview");
+    draw_until(&mut source, harbour, |source, _| {
+        !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
+    });
+    // Another photo's tile is on its way (held on its worker): the queue is busy, this photo's asks are not.
+    let (release, ended) = store.hold_next_fetch(OLD);
+    assert!(source.thumbnail(old, Shape::Square).is_none());
+    assert!(store.busy(), "the queue is busy for another photo");
+    assert!(!store.busy_for(HARBOUR));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
+    release.send(()).unwrap();
+    ended.recv_timeout(WAIT).expect("the fetch ended");
+}
+
+#[test]
+fn dm_225_this_photos_own_ask_in_flight_says_loading_preview() {
+    let fake = fake("chip-own-ask");
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    let (release, ended) = store.hold_next_fetch(HARBOUR);
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview");
+    assert!(store.busy_for(HARBOUR), "its own ask is in flight");
+    release.send(()).unwrap();
+    ended.recv_timeout(WAIT).expect("the fetch ended");
+}
+
+#[test]
+fn dm_223_a_look_that_never_answers_stops_saying_loading_preview() {
+    let fake = fake("look-never-answers");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Loading preview");
+    // The look is lost: its number is one no worker will answer, and it started long ago.
+    {
+        let mut hold = source.preview.lock().unwrap();
+        let view = hold.as_mut().unwrap();
+        view.loading = Some(u64::MAX);
+        view.look_started = Instant::now() - LOOK_WAIT - Duration::from_secs(1);
+    }
+    draw_until(&mut source, harbour, |source, _| !source.thumbs.busy());
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "No preview");
+}
+
+#[test]
+fn dm_220_a_held_original_with_no_preview_and_no_thumbnail_says_original_not_loading() {
+    let fake = fake("no-preview-original");
+    fake.no_large.store(true, Ordering::SeqCst);
+    fake.no_medium.store(true, Ordering::SeqCst);
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    *source.look_says.lock().unwrap() = Some(looked(Verdict::Fine, None, 3840));
+    assert_eq!(
+        source.viewing(harbour).unwrap().preview_format,
+        "Loading preview",
+        "the look is still out"
+    );
+    // One answer: the look ends. Other tiles may still be on their way; the chip does not wait for them.
+    let (go_on_tx, go_on_rx) = mpsc::channel::<()>();
+    source.fetch_says = Some(Box::new(move |_progress, _cancel| {
+        let _ = go_on_rx.recv();
+        Ok(png())
+    }));
+    assert!(source.download_original(harbour));
+    go_on_tx.send(()).unwrap();
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    draw_until(&mut source, harbour, |source, _| {
+        source
+            .preview
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| v.loading.is_none())
+    });
+    assert_eq!(source.viewing(harbour).unwrap().preview_format, "Original");
+}
+
+/// dm-232: the inputs the chip line prints for an original-only small PNG whose server preview is absent: no look
+/// in flight, no stored preview, no thumbnail, this photo's own ask gone past its wait. Never Loading.
+#[test]
+fn dm_232_original_only_photo_with_no_server_preview_is_not_loading() {
+    assert_eq!(chip_label(None, false, false, true), "Original");
+    assert_eq!(chip_label(None, false, false, false), "No preview");
+    // A busy_for that outlives its wait (a hung fetch) no longer counts: the caller passes waiting=false.
+    assert_eq!(chip_label(Some(Shown::Medium), false, false, true), "Thumbnail");
+    assert_eq!(chip_label(Some(Shown::Large), false, false, true), "");
+    // Still really waiting: Loading.
+    assert_eq!(chip_label(None, false, true, true), "Original");
+    assert_eq!(chip_label(None, false, true, false), "Loading preview");
+    assert_eq!(chip_label(Some(Shown::Large), false, true, true), "Loading preview");
+    assert_eq!(chip_label(None, true, false, true), "Loading preview");
+}
+
+// ---------------------------------------------------------------------------
+// fa2-photos: a photo is dated by when it was taken, not by when its row last changed
+// ---------------------------------------------------------------------------
+
+/// A local state of the given photos, each with its modified time and, where a list carried it, the date the uploading
+/// device gave (the server's `created_at`: for an iPhone's backup the capture time).
+fn taken_state(
+    engine: &Engine<MemoryCredentials>,
+    owner: &FakeAccount,
+    photos: &[(&str, &str, i64, Option<i64>)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    for (id, name, modified, taken) in photos {
+        row(
+            &db,
+            id,
+            &format!("Backups/Invented phone/Camera/{name}"),
+            *modified,
+            false,
+        );
+        if let Some(taken) = taken {
+            db.set_server_created_at(id, *taken).unwrap();
+        }
+    }
+    db.set_owner(&Identity::new(Some(&owner.user_id), Some(&owner.email)))
+        .unwrap();
+    drop(db);
+    engine.use_local_state_for_test(path);
+    dir
+}
+
+/// Run 2 of the VM lane (2026-12-14): after the lane replaced the thumbnails of 580 photos they all sat under "Today", and
+/// the viewer said "Today 21:25" for pictures taken years earlier. Every row here changed today; the photos were taken
+/// 40 and 400 days ago, one has no taken date. The days are the days they were taken (that one, dated by its modified
+/// time, is today), and the counts of what dated them are the one log line's.
+#[test]
+fn fa2_the_days_are_the_days_the_photos_were_taken_whatever_their_rows_changed() {
+    let fake = fake("taken-days");
+    let engine = engine_at(&fake.fake.base);
+    sign_in(&engine, &fake.first, &fake.first_phrase);
+    let _dir = taken_state(
+        &engine,
+        &fake.first,
+        &[
+            (HARBOUR, "harbour.jpg", noon(0, 0), Some(noon(40, 0))),
+            (SHOT, "shot.heic", noon(0, 60), Some(noon(40, 3_600))),
+            (OLD, "old.png", noon(0, 30), Some(noon(400, 0))),
+            (TRAM, "tram.mov", noon(0, 120), None),
+        ],
+    );
+    let store = EngineThumbStore::new(engine.clone());
+    let mut source = EnginePhotos::new(engine.clone(), store);
+    open(&mut source);
+
+    let today = Local::now().date_naive();
+    let day_of = |days: i64| local(noon(days, 0)).date_naive();
+    let titles: Vec<String> = source.days(None).into_iter().map(|day| day.title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Today".to_string(),
+            day_title(day_of(40), today),
+            day_title(day_of(400), today)
+        ],
+        "the tram has no taken date and stands in with its modified time (today); the others are dated by when they were taken"
+    );
+    let counts: Vec<usize> = source.days(None).into_iter().map(|day| day.len).collect();
+    assert_eq!(counts, [1, 2, 1]);
+    assert_eq!(
+        source.dates_logged,
+        Some((3, 1)),
+        "three dated by when they were taken, one by its modified time"
+    );
+}
+
+/// The open photo's title and Details say when it was taken; "Changed" stays what the row says. A photo no list gave a
+/// taken date for has no "Taken" line: nothing is said that is not known.
+#[test]
+fn fa2_the_open_photo_says_when_it_was_taken_and_when_it_changed() {
+    let fake = fake("taken-open");
+    let engine = engine_at(&fake.fake.base);
+    sign_in(&engine, &fake.first, &fake.first_phrase);
+    let taken_at = noon(40, 0) + 3 * 3_600 + 25 * 60;
+    let _dir = taken_state(
+        &engine,
+        &fake.first,
+        &[
+            (HARBOUR, "harbour.jpg", noon(0, 0), Some(taken_at)),
+            (TRAM, "tram.mov", noon(0, 120), None),
+        ],
+    );
+    let store = EngineThumbStore::new(engine.clone());
+    let mut source = EnginePhotos::new(engine.clone(), store);
+    open(&mut source);
+    let (harbour, tram) = (shown(&source)[1][0], shown(&source)[0][0]);
+
+    let today = Local::now().date_naive();
+    let taken = local(taken_at);
+    let title = format!("{} {}", day_title(taken.date_naive(), today), taken.format("%H:%M"));
+    assert_eq!(source.viewing(harbour).unwrap().taken, title);
+    assert!(!title.starts_with("Today"), "{title}");
+
+    let lines: Vec<(&str, String)> = source
+        .details(harbour)
+        .into_iter()
+        .map(|line| (line.label, line.value))
+        .collect();
+    assert_eq!(
+        lines[0],
+        (
+            "Taken",
+            format!("{}, {}", day_title(taken.date_naive(), today), taken.format("%H:%M"))
+        )
+    );
+    assert_eq!(
+        lines[1],
+        ("Changed", "Today, 12:00".to_string()),
+        "what the row says stays"
+    );
+
+    // No taken date: dated by its modified time (said as Changed), and no Taken line.
+    assert_eq!(source.viewing(tram).unwrap().taken, "Today 11:58");
+    let lines: Vec<(&str, String)> = source
+        .details(tram)
+        .into_iter()
+        .map(|line| (line.label, line.value))
+        .collect();
+    assert_eq!(lines[0], ("Changed", "Today, 11:58".to_string()));
+    assert!(lines.iter().all(|(label, _)| *label != "Taken"), "{lines:?}");
+}
+
+/// A thumbnail replaced, a metadata row touched: the row's modified time moves to "now", the photo stays under the day it
+/// was taken.
+#[test]
+fn fa2_a_row_touched_after_the_read_does_not_move_its_photo() {
+    let fake = fake("taken-touched");
+    let engine = engine_at(&fake.fake.base);
+    sign_in(&engine, &fake.first, &fake.first_phrase);
+    let dir = taken_state(
+        &engine,
+        &fake.first,
+        &[
+            (HARBOUR, "harbour.jpg", noon(30, 0), Some(noon(30, 0))),
+            (SHOT, "shot.heic", noon(31, 0), Some(noon(31, 0))),
+        ],
+    );
+    let store = EngineThumbStore::new(engine.clone());
+    let mut source = EnginePhotos::new(engine.clone(), store);
+    open(&mut source);
+    let before = shown(&source);
+    assert_eq!(before.len(), 2, "two days");
+    let titles_before: Vec<String> = source.days(None).into_iter().map(|day| day.title).collect();
+
+    // Everything is touched "now" (what the thumbnails' ops did before the sync kept the row's time).
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    row(
+        &db,
+        HARBOUR,
+        "Backups/Invented phone/Camera/harbour.jpg",
+        noon(0, 0),
+        false,
+    );
+    row(&db, SHOT, "Backups/Invented phone/Camera/shot.heic", noon(0, 0), false);
+    drop(db);
+    source.refresh();
+    settle(&mut source);
+    assert_eq!(shown(&source), before, "the photos did not move");
+    let titles_after: Vec<String> = source.days(None).into_iter().map(|day| day.title).collect();
+    assert_eq!(titles_after, titles_before);
+}
+
+// ---------------------------------------------------------------------------
+// fa2-photos: the Original. Said apart when the bytes came and cannot be shown; never downloaded twice
+// ---------------------------------------------------------------------------
+
+/// Run 2 and 3 of the VM lane: a 1.2 MB HEIC's bytes arrived (the file log said "download finished" and "Finder hydrate
+/// ok=true") and the toast said "Couldn't download the original". A download that fails and bytes that came and cannot
+/// be shown are two answers; only the first says the download failed.
+#[test]
+fn fa2_a_failed_download_and_bytes_that_cannot_be_shown_are_two_answers() {
+    let fake = fake("original-two-answers");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+
+    source.fetch_says = Some(Box::new(|_, _| Err(())));
+    assert!(source.download_original(harbour));
+    let answered = originals_until(&mut source, |answered| !answered.is_empty());
+    assert_eq!(answered, [OriginalAnswer::Failed(harbour)], "the bytes did not come");
+    assert_eq!(
+        source.original_refused(harbour),
+        None,
+        "a download that failed is asked again"
+    );
+
+    source.fetch_says = Some(Box::new(|_, _| Ok(b"not a picture".to_vec())));
+    assert!(source.download_original(harbour));
+    let answered = originals_until(&mut source, |answered| !answered.is_empty());
+    assert_eq!(
+        answered,
+        [OriginalAnswer::CannotShow(harbour)],
+        "the bytes came and no picture could be made of them"
+    );
+}
+
+/// Bytes that came and are not a picture are the same on every ask: the next press says so (the stage's words and the
+/// system's app) without a download or a decode, and the library's note of what this Mac cannot show counts it.
+#[test]
+fn fa2_bytes_that_cannot_be_shown_are_not_downloaded_again() {
+    let fake = fake("original-not-again");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    assert_eq!(source.original_refused(harbour), None);
+
+    source.fetch_says = Some(Box::new(|_, _| Ok(b"not a picture".to_vec())));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::CannotShow(harbour))
+    });
+    let words = source
+        .original_refused(harbour)
+        .expect("the next press is refused with words");
+    assert!(words.contains("can\u{2019}t be shown at full size"), "{words}");
+    assert!(words.contains(beebeeb_engine::device_word!()), "{words}");
+
+    // A second press downloads nothing: no worker starts, and the fetch waiting is not used.
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(!source.download_original(harbour));
+    assert!(source.fetch_says.is_some(), "nothing was downloaded a second time");
+    assert!(source.pump().originals.is_empty());
+}
+
+/// Pressing Original again for the photo whose original is already decoded and held (back to the preview, and again)
+/// shows it at once: nothing is downloaded or read a second time.
+#[test]
+fn fa2_a_second_press_shows_the_held_original_and_downloads_nothing() {
+    let fake = fake("original-held");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+
+    source.fetch_says = Some(Box::new(|progress, _| {
+        progress(0, 4_000);
+        progress(4_000, 4_000);
+        Ok(png())
+    }));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(source.original(harbour).is_some());
+
+    // The second press: a download would use the fetch waiting here.
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(harbour));
+    let again = originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert_eq!(
+        again,
+        [OriginalAnswer::Done(harbour)],
+        "shown at once, no progress to wait for"
+    );
+    assert!(source.fetch_says.is_some(), "nothing was downloaded a second time");
+    assert!(source.original(harbour).is_some(), "the original is still held");
+
+    // Another photo's press is another original: the earlier one is wiped (the old png, on the day of ten days ago).
+    let other = shown(&source)[1][0];
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(other));
+    originals_until(&mut source, |answered| answered.contains(&OriginalAnswer::Done(other)));
+    assert!(source.original(harbour).is_none() && source.original(other).is_some());
+}
+
+/// The late-answer variant: what the system (Finder's copy, the download) delivers a moment late is shown when it comes,
+/// with no failure on the way and the bar moving until then.
+#[test]
+fn fa2_an_original_that_arrives_late_is_still_shown_without_a_failure() {
+    let fake = fake("original-late");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+
+    source.fetch_says = Some(Box::new(|progress, _| {
+        progress(0, 4_000);
+        std::thread::sleep(Duration::from_millis(700));
+        progress(4_000, 4_000);
+        Ok(png())
+    }));
+    assert!(source.download_original(harbour));
+    let answered = originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(
+        answered
+            .iter()
+            .all(|a| !matches!(a, OriginalAnswer::Failed(_) | OriginalAnswer::CannotShow(_))),
+        "{answered:?}"
+    );
+    assert!(
+        answered.iter().any(|a| matches!(
+            a,
+            OriginalAnswer::Progress {
+                done: 0,
+                total: 4_000,
+                ..
+            }
+        )),
+        "the bar was at the start while it waited: {answered:?}"
+    );
+    assert!(source.original(harbour).is_some());
+}
+
+/// The copy this Mac already holds (Finder's, delivered by the File Provider) is the original's bytes: nothing is asked of
+/// Beebeeb for it. A photo whose copy is not here yet (online only, or the system has not delivered it) is downloaded, and
+/// the bytes come the same way whenever they arrive.
+#[test]
+fn fa2_the_copy_the_file_provider_delivered_is_read_and_a_photo_not_yet_here_is_downloaded() {
+    use beebeeb_engine::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    use std::sync::atomic::AtomicBool;
+    let fake = fake("original-finder-copy");
+    let (engine, _source, _store, dir) = signed_in(&fake);
+    let session = engine.session_turn();
+    let cancel = AtomicBool::new(false);
+    let progress = |_: u64, _: u64| {};
+    let bytes = png();
+
+    // The photo is on this Mac: Finder holds its whole copy, at the version Beebeeb has.
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let mut entry = db.get_file(HARBOUR).unwrap().unwrap();
+    entry.status = FileStatus::Local;
+    entry.size_bytes = i64::try_from(bytes.len()).unwrap();
+    db.upsert_file(&entry).unwrap();
+    let mut contract = db.get_file_contract_state(HARBOUR).unwrap().unwrap();
+    (
+        contract.current_version,
+        contract.local_base_version,
+        contract.local_hash,
+    ) = (1, 1, Some("a-hash".into()));
+    db.set_file_contract_state(&contract).unwrap();
+    let finder = tempfile::tempdir().unwrap();
+    let copy = finder.path().join("harbour.png");
+    std::fs::write(&copy, &bytes).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(HARBOUR, &copy);
+
+    let got = with_finder_copies(port.clone(), || {
+        original_bytes(&engine, session, HARBOUR, &progress, &cancel)
+    });
+    let (read, from) = got.expect("the copy Finder holds is read");
+    assert_eq!(from, BytesFrom::ThisMac);
+    assert_eq!(read.as_slice(), bytes.as_slice());
+    let chunks = |fake: &Fake| {
+        fake.fake
+            .requests()
+            .iter()
+            .filter(|r| r.path.contains("/chunk"))
+            .count()
+    };
+    assert_eq!(chunks(&fake), 0, "nothing was downloaded for a copy this Mac holds");
+
+    // The system has not delivered the copy yet (Finder's place holds none): the download is the way, whenever it comes.
+    let late = Arc::new(FinderCopiesPort::default());
+    let got = with_finder_copies(late, || original_bytes(&engine, session, HARBOUR, &progress, &cancel));
+    let (read, from) = got.expect("the download brings the bytes");
+    assert_eq!(from, BytesFrom::Download);
+    assert_eq!(read.as_slice(), b"not read here");
+    assert!(chunks(&fake) > 0, "the bytes came from Beebeeb");
+}
+
+/// A held original is the version it was read at: when a library read finds the file changed (another device saved a new
+/// version), pressing Original reads it anew instead of showing the earlier picture.
+#[test]
+fn fa2_a_held_original_of_a_file_that_changed_is_read_anew() {
+    let fake = fake("original-changed");
+    let (_engine, mut source, _store, dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(source.original(harbour).is_some());
+
+    // The file's row moves on (a new version came in): the next read of the library sees it.
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", noon(0, 0) + 600, false);
+    drop(db);
+    source.refresh();
+    settle(&mut source);
+    assert!(
+        source.original(harbour).is_none(),
+        "the earlier version's picture is not held any more"
+    );
+
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(source.fetch_says.is_none(), "the new version was read anew");
 }

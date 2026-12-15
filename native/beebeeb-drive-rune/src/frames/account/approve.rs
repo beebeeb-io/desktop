@@ -835,7 +835,7 @@ fn hello(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
             &icons::PADLOCK,
             Some("Approving shares your keys with that device"),
             Some(
-                "It receives the keys that unlock your Drive, Pass, VPN, Chat and Mail data, encrypted for it alone. Beebeeb can't read them.",
+                "It receives the keys that unlock your Drive and Pass data, encrypted for it alone. Beebeeb can't read them.",
             ),
             false,
             t,

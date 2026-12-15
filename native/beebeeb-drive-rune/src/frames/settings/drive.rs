@@ -164,6 +164,9 @@ pub enum Repair {
 pub struct SyncPane {
     /// Beebeeb has its location in File Explorer's navigation pane.
     pub in_explorer: bool,
+    /// A Mac: Beebeeb's Finder location is set up and ready (`finder_setup`). `in_explorer` is Windows' fact and
+    /// never true on a Mac: reading it there said "Off" while Beebeeb was in Finder (SYN-01).
+    pub finder_ready: bool,
     pub status_on_files: bool,
     pub repair: Repair,
     pub status: SyncStatus,
@@ -188,6 +191,9 @@ pub enum Control {
     SyncOnMetered,
     /// Bandwidth: the speed test, and the link to it in Diagnostics.
     SpeedTest,
+    /// Sync and Finder: the "Limit" row of "Space on this PC" and its dialog. Hidden where nothing evicts to a
+    /// limit (a Mac: its downloaded copies are the system's, `macos_downloaded.rs`).
+    DownloadLimit,
     /// Storage: the "Thumbnails and previews" row of "On this PC". Hidden until a source can say what previews hold
     /// and what limit they have.
     PreviewsRow,
@@ -284,10 +290,11 @@ pub trait DriveSettings {
     /// per press of Export… or "Save and write email"; never by showing a page.
     ///
     /// **The privacy contract a source must keep** (the page promises it in words, DW-0790):
-    /// - The bundle holds three things only: queue counts, an error code, and the last error
-    ///   message.
-    /// - It never holds: a file or folder name, a path, the account's email address, a device
-    ///   name, a key or any key material, a sign-in or session token, the master key.
+    /// - The bundle holds what the engine's `support_bundle_api::HOLDS` says, and nothing else: the build, the
+    ///   system, what the app was doing in words, the queue counts, an error code, the last error message and the
+    ///   last lines of the app's own log.
+    /// - It never holds: a file or folder name beyond what the log holds, a path, the account's email address, a
+    ///   device name, a key or any key material, a sign-in or session token, the master key, a recovery word.
     /// - Every string goes through the engine's export redaction
     ///   (`beebeeb_engine::diagnostic_redaction`) BEFORE anything is written to disk: the file
     ///   on disk is already the redacted one, there is no unredacted copy to clean up.
@@ -306,6 +313,9 @@ pub trait DriveSettings {
     fn reveal_bundle(&mut self) -> bool {
         false
     }
+    /// A dialog that opens fresh (Report a problem) starts with no export's answer on it: an earlier one is forgotten,
+    /// unless an export is still out.
+    fn forget_bundle(&mut self) {}
     /// "Choose photo" in Thumbnails and previews: the OS's photo picker, then the pick measured on this PC (the
     /// pane's sample follows). A source with no previews does nothing.
     fn choose_photo(&mut self) {}
@@ -372,6 +382,8 @@ pub struct BoardDrive {
     insights: Insights,
     sync: SyncPane,
     bandwidth: BoardBandwidth,
+    /// Controls this board source does not draw (tests: the engine source's choices on a Mac).
+    hidden: Vec<Control>,
 }
 
 impl Default for BoardDrive {
@@ -428,6 +440,7 @@ impl BoardDrive {
             },
             sync: SyncPane {
                 in_explorer: true,
+                finder_ready: false,
                 status_on_files: true,
                 repair: Repair::Idle,
                 status: SyncStatus::Running("Up to date · last change 2 min ago".into()),
@@ -485,12 +498,27 @@ impl BoardDrive {
                 more: Some(("And 43 more, down to ".into(), "48 MB".into())),
             })),
             bandwidth: BoardBandwidth::default(),
+            hidden: Vec::new(),
         }
     }
 
     /// The last repair did not finish (DW-0746d).
     pub fn with_repair_failed(mut self) -> Self {
         self.sync.repair = Repair::Failed;
+        self
+    }
+
+    /// The source does not draw `control` (as the engine source on a Mac).
+    #[cfg(test)]
+    pub fn without(mut self, control: Control) -> Self {
+        self.hidden.push(control);
+        self
+    }
+
+    /// Sync stands as `status` says.
+    #[cfg(test)]
+    pub fn with_sync_status(mut self, status: SyncStatus) -> Self {
+        self.sync.status = status;
         self
     }
 
@@ -554,7 +582,10 @@ impl BoardDrive {
 
 impl DriveSettings for BoardDrive {
     fn metered_control(&self) -> bool {
-        true
+        !self.hidden.contains(&Control::SyncOnMetered)
+    }
+    fn shows(&self, control: Control) -> bool {
+        !self.hidden.contains(&control)
     }
     fn storage(&self) -> Storage {
         self.storage.clone()
@@ -641,6 +672,9 @@ impl DriveSettings for BoardDrive {
     }
     fn export_bundle(&mut self) {
         self.more.diagnostics.bundle = super::more::BoardMore::board_bundle();
+    }
+    fn forget_bundle(&mut self) {
+        self.more.diagnostics.bundle = super::diagnostics::Bundle::None;
     }
     fn keep(&self) -> super::keep::Keep {
         self.more.keep.clone()

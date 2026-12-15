@@ -251,6 +251,12 @@ pub struct Ui {
     pub office: office::OfficeUi,
     /// The element that takes keyboard focus once this change is on screen.
     focus: Option<&'static str>,
+    /// A lock of the screen covered the window and held this file (item 7b): the editor's caret is shown once it is mounted
+    /// again (the text field starts from the top).
+    caret_to_show: bool,
+    /// The screen locked and this file was held across the lock ([`lock_covers`]); read once by the notice after the
+    /// unlock, which says nothing of a document that never left its editor ([`Ui::take_kept_over_lock`]).
+    kept_over_lock: bool,
     /// The toolbar's "…" menu, while it is open (`more_menu.rs`).
     pub more: Option<more_menu::Open>,
     /// The "…" menu's Open with is under way, and the words the message last said of it (`more_menu.rs`).
@@ -295,6 +301,8 @@ impl Ui {
             toast: None,
             saved_at: None,
             focus: None,
+            caret_to_show: false,
+            kept_over_lock: false,
             more: None,
             more_open_with: None,
             intents: Vec::new(),
@@ -488,6 +496,27 @@ impl Ui {
         self.focus = Some("tb-btn-0");
     }
 
+    /// mac-247: a save of the Office document being edited changes the version and the name the window holds and
+    /// nothing else: the body the answer carries is a copy taken when the save was pressed, and putting it in place
+    /// of the live one would reset the page, the zoom, the caret and the scroll. `true`: it was kept that way.
+    // The Err hands the file back to the caller unchanged; boxing it would change the call sites.
+    #[allow(clippy::result_large_err)]
+    fn keep_live_office(&mut self, mut file: OpenFile) -> Result<(), OpenFile> {
+        let live = self.office.edit.is_some()
+            && file.id == self.file.id
+            && matches!(self.file.body, Body::Doc(_) | Body::Sheet(_) | Body::Deck(_));
+        if !live {
+            return Err(file);
+        }
+        file.body.wipe();
+        self.file.name = file.name;
+        // Never a number lower than one already shown: a save's answer carries the version it was made from or became,
+        // and an older one that comes after a newer landing must not take the label back.
+        self.file.version = self.file.version.max(file.version);
+        self.file.newer = file.newer;
+        Ok(())
+    }
+
     /// Save (Ctrl+S): encrypted on this PC, a new version (DW-1524); or the two-versions
     /// question when someone saved it elsewhere meanwhile (DW-1526).
     pub fn save(&mut self) {
@@ -542,6 +571,12 @@ impl Ui {
             // The version on screen stays, still open; the press says why the newer one did not open.
             Err(why) => self.toast = Some(not_shown(why)),
         }
+    }
+
+    /// Whether a lock of the screen held this file open since the last time this was asked (once: the notice after the
+    /// unlock asks). `false`: it was not held, so what the engine kept for it was set aside when the lock closed it.
+    pub fn take_kept_over_lock(&mut self) -> bool {
+        std::mem::take(&mut self.kept_over_lock)
     }
 
     /// Leaving the file was asked for. `true`: there are unsaved changes, so the question is
@@ -782,6 +817,33 @@ pub fn close(s: &mut State) {
     }
 }
 
+/// A lock of the screen covers the window and the source holds the open file across it (item 7b): the route left the
+/// file only because the lock screen is what the window shows, so the file stays as it is. It is not closed and it
+/// asks no question about unsaved changes; its typed text, its scroll and its zoom are there when the screen opens.
+fn covered_by_the_lock(s: &State) -> bool {
+    matches!(s.shell.app.screen(), Screen::Gate(crate::shell::app::GateState::Locked))
+        && s.viewer
+            .ui
+            .as_ref()
+            .is_some_and(|ui| ui.source.kept_across_lock(&ui.file.id))
+}
+
+/// A lock of the screen covers the window and the open file is held across it (item 7b; the shell calls this at the lock's
+/// edge): where the person was in it is kept, to go back to when the lock screen goes.
+pub fn lock_covers(s: &mut State) {
+    let Some(ui) = s.viewer.ui.as_mut() else {
+        return;
+    };
+    if !ui.source.kept_across_lock(&ui.file.id) {
+        return;
+    }
+    if let Body::Doc(doc) = &mut ui.file.body {
+        doc.keep_place();
+    }
+    ui.caret_to_show = ui.editor.is_some();
+    ui.kept_over_lock = true;
+}
+
 /// Drop the open file once the route left it (the shell's Esc and Back run before this group's
 /// keys): a stopped decryption is cancelled, decrypted content leaves memory.
 pub fn sync(s: &mut State) {
@@ -791,6 +853,9 @@ pub fn sync(s: &mut State) {
         .as_ref()
         .is_some_and(|ui| here.as_deref() != Some(ui.file.id.as_str()))
     {
+        if covered_by_the_lock(s) {
+            return;
+        }
         // Unsaved changes: the route comes back to the file and the question is asked
         // (DW-1525). An open question is answered first: Esc there is "keep editing".
         let still_drive = matches!(s.shell.app.screen(), Screen::Drive(_));
@@ -1008,6 +1073,15 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     let Some(ui) = ui(s) else { return had || new_file };
     let changed = ui.pump() | ui.refind() | ui.say_open_with();
+    // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
+    // mounted again from the top, and the caret's line is shown.
+    if gate_open && ui.caret_to_show {
+        ui.caret_to_show = false;
+        if let Some(editor) = ui.editor.as_ref() {
+            tx.focus(EDITOR_KEY, false);
+            tx.scroll_into_view(format!("caret-{}", editor.caret_line()));
+        }
+    }
     // An open text or note whose version is read: woken when the next read is due, not only by a press.
     if let Some(after) = ui.source.next_check() {
         tx.wake_after(after);

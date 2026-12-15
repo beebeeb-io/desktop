@@ -1,6 +1,8 @@
 //! What a change that left the window's thread became, applied to the open file.
 
 use super::source::{OpenFile, SaveOutcome, Settled};
+#[cfg(test)]
+use super::source::SavedAt;
 use super::office_over::Over;
 use super::{Dialog, Ui};
 use crate::frames::office::edit::save::Seen;
@@ -12,7 +14,9 @@ impl Ui {
             SaveOutcome::Saved { file, at } => {
                 self.toast = Some(format!("Saved \u{00B7} encrypted \u{00B7} version {}", file.version));
                 self.saved_at = Some(at);
-                self.show(file);
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
             }
             SaveOutcome::Opened(file) => self.show(file),
             SaveOutcome::Conflict(other) => self.ask(Dialog::Conflict(other)),
@@ -66,9 +70,24 @@ impl Ui {
                     version,
                     ..self.file.clone()
                 };
-                self.show(file);
+                // mac-263: a live document stays as it is (page, zoom, caret); only the version changes.
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
                 self.office_answer(Seen::Queued);
                 self.toast = Some(crate::frames::office::edit::save::QUEUED_TOAST.to_string());
+            }
+            Settled::Uploading { body, version } => {
+                let file = OpenFile {
+                    body,
+                    version,
+                    ..self.file.clone()
+                };
+                if let Err(file) = self.keep_live_office(file) {
+                    self.show(file);
+                }
+                self.office_answer(Seen::Uploading);
+                self.toast = Some(crate::frames::office::edit::save::UPLOADING_TOAST.to_string());
             }
             Settled::Opened { body, version } => {
                 let file = OpenFile {
@@ -85,18 +104,49 @@ impl Ui {
                 self.office.save = None;
                 if let Some(edit) = self.office.edit.as_mut() {
                     edit.saving = false;
+                    // The upload that was on its way came back as this conflict: no longer "uploading".
+                    edit.queued = None;
+                    edit.uploading = false;
                 }
                 self.office.over = Some(Over::Conflict(other));
             }
             Settled::Conflict(other) => self.outcome(SaveOutcome::Conflict(other)),
             // The save on its way was made from this revision: that is what it lands as.
-            Settled::SavedRevision(revision) => {
+            Settled::SavedRevision(at) => {
                 if let Some(sent) = self.office.save.as_mut() {
-                    sent.revision = revision;
+                    sent.revision = at.revision;
+                    sent.content = at.content;
                 }
             }
             // The version on screen stays until Show it; a second one replaces the first banner's time.
             Settled::Newer(newer) => self.file.newer = Some(newer),
+            // mac-263: the upload landed. The version moves, queued and uploading are cleared, nothing reloads. The
+            // number is the one the server gave THAT save, said as it is: never lower than one already shown (an older
+            // landing that comes late is a stale answer, not news, and says nothing), and while a newer save is being
+            // made its own answer is the next word, not this landing.
+            Settled::Landed { version } => {
+                if version >= self.file.version {
+                    self.file.version = version;
+                    let mut making = false;
+                    if let Some(sent) = self.office.save.as_mut().filter(|sent| sent.answer.is_none()) {
+                        // The save on its way is labelled with the version the window holds, so this landing is not
+                        // taken for its own answer (`Ui::office_settle_save`).
+                        sent.version = version;
+                        making = true;
+                    }
+                    if let Some(edit) = self.office.edit.as_mut()
+                        && edit.queued.is_some()
+                        && !edit.saving
+                    {
+                        edit.queued = None;
+                        edit.uploading = false;
+                    }
+                    if !making {
+                        self.toast = Some(format!("Saved as version {version}"));
+                    }
+                }
+                crate::office_log::save_landed(self.office.saves, version, self.file.version);
+            }
             // A change of an earlier opening: said, nothing on screen changes.
             Settled::Said(words) => self.toast = Some(words),
             Settled::Failed => {
@@ -169,6 +219,7 @@ mod tests {
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
         edit.revision = 1;
+        edit.content = 1;
         ui.office.edit = Some(edit);
         (ui, settled)
     }
@@ -179,7 +230,8 @@ mod tests {
         ui.office_save();
         // Typed during the save, and the helper had serialised revision 1.
         ui.office.edit.as_mut().expect("edit").revision = 3;
-        settled.borrow_mut().push_back(Settled::SavedRevision(1));
+        ui.office.edit.as_mut().expect("edit").content = 3;
+        settled.borrow_mut().push_back(Settled::SavedRevision(SavedAt { revision: 1, content: 1 }));
         settled.borrow_mut().push_back(Settled::Saved {
             id: ui.file.id.clone(),
             name: ui.file.name.clone(),
@@ -192,7 +244,136 @@ mod tests {
         assert!(ui.office_settle_save());
         let edit = ui.office.edit.as_ref().expect("edit");
         assert_eq!(edit.saved_revision, 1);
+        assert_eq!(edit.saved_content, 1);
         assert!(edit.unsaved(), "revision 3 is still unsaved");
+    }
+
+    #[test]
+    fn an_online_save_says_uploading_keeps_the_document_and_the_landing_flips_it_in_place() {
+        use crate::frames::viewers::source::Body;
+        let (mut ui, settled) = live();
+        let mut doc = crate::frames::office::docs::DocBody::new(crate::frames::office::docs::docs_fixture::view(), "English (UK)");
+        doc.view.zoom = 146;
+        ui.file.body = Body::Doc(doc);
+        let before = ui.file.body.clone();
+        ui.office_save();
+        settled.borrow_mut().push_back(Settled::Uploading {
+            body: Body::OfficeState(crate::frames::office::states::StateBody::new(
+                crate::frames::office::states::OfficeState::Opening,
+                false,
+            )),
+            version: 7,
+        });
+        assert!(ui.pump());
+        assert!(ui.office_settle_save());
+        assert!(ui.file.body == before, "no Opening state: the live body stays, zoom 146");
+        let edit = ui.office.edit.as_ref().expect("edit");
+        assert!(edit.uploading && edit.queued.is_some());
+        let words = crate::frames::office::edit::save::kept_words(edit, ui.file.version);
+        assert!(words.ends_with("uploading\u{2026}"), "{words}");
+        assert!(ui.toast.as_deref().is_some_and(|t| t.ends_with("uploading\u{2026}")));
+        settled.borrow_mut().push_back(Settled::Landed { version: 9 });
+        assert!(ui.pump());
+        assert!(ui.file.body == before);
+        let edit = ui.office.edit.as_ref().expect("edit");
+        assert!(edit.queued.is_none() && !edit.uploading);
+        assert_eq!(ui.file.version, 9);
+        assert_eq!(crate::frames::office::edit::save::kept_words(edit, 9), "saved as version 9");
+        assert_eq!(ui.toast.as_deref(), Some("Saved as version 9"));
+    }
+
+    /// [`live`] with the live Word document as the window's body: what a save keeps in place.
+    fn live_doc() -> (Ui, Answers) {
+        let (mut ui, settled) = live();
+        let doc = crate::frames::office::docs::DocBody::new(
+            crate::frames::office::docs::docs_fixture::view(),
+            "English (UK)",
+        );
+        ui.file.body = Body::Doc(doc);
+        (ui, settled)
+    }
+
+    /// The answer of a stored save, as the engine words it: made from `version`.
+    fn stored(version: u32) -> Settled {
+        Settled::Uploading {
+            body: Body::OfficeState(crate::frames::office::states::StateBody::new(
+                crate::frames::office::states::OfficeState::Opening,
+                false,
+            )),
+            version,
+        }
+    }
+
+    /// mac-269: a landing older than the version on screen is a stale answer: it says nothing and moves nothing, and the
+    /// log says what the server gave and what the line still names.
+    #[test]
+    fn a_landing_older_than_the_version_shown_says_nothing() {
+        let (mut ui, settled) = live();
+        ui.file.version = 5;
+        ui.toast = None;
+        let _ = crate::office_log::take_said();
+        settled.borrow_mut().push_back(Settled::Landed { version: 4 });
+        assert!(ui.pump());
+        assert_eq!(ui.file.version, 5, "never a number lower than one already shown");
+        assert_eq!(ui.toast, None, "no toast for a stale landing");
+        assert_eq!(crate::office_log::take_said(), ["office save: save 0 landed as version 4, shown 5"]);
+    }
+
+    /// mac-269: a landing of an earlier save arrives while a newer save is being made. It moves the version; it is not the
+    /// newer save's answer (the window would have said that save landed while it was still on its way).
+    #[test]
+    fn a_landing_while_a_newer_save_is_being_made_is_not_that_saves_answer() {
+        let (mut ui, settled) = live_doc();
+        ui.file.version = 3;
+        ui.office_save();
+        assert!(ui.office.edit.as_ref().is_some_and(|e| e.saving));
+        settled.borrow_mut().push_back(Settled::Landed { version: 4 });
+        assert!(ui.pump());
+        assert_eq!(ui.file.version, 4);
+        assert!(!ui.office_settle_save(), "the save on its way is still on its way");
+        assert!(ui.office.edit.as_ref().is_some_and(|e| e.saving), "still saving");
+        assert_eq!(ui.toast.as_deref(), Some("Saving\u{2026}"), "its own answer is the next word");
+        // Its own answer: stored from 4, then landed as 5.
+        settled.borrow_mut().push_back(stored(4));
+        assert!(ui.pump() && ui.office_settle_save());
+        let edit = ui.office.edit.as_ref().expect("edit");
+        assert!(edit.uploading && edit.queued == Some(4), "labelled with the version the engine named");
+        settled.borrow_mut().push_back(Settled::Landed { version: 5 });
+        assert!(ui.pump());
+        assert_eq!(ui.file.version, 5);
+        assert_eq!(ui.toast.as_deref(), Some("Saved as version 5"));
+        assert_eq!(
+            crate::frames::office::edit::save::kept_words(ui.office.edit.as_ref().expect("edit"), ui.file.version),
+            "saved as version 5"
+        );
+    }
+
+    /// mac-269: a stored answer that names an older version than the one shown (it comes after a newer landing) does not
+    /// take the label back.
+    #[test]
+    fn a_stored_answer_that_comes_after_a_newer_landing_does_not_take_the_label_back() {
+        let (mut ui, settled) = live_doc();
+        ui.file.version = 4;
+        ui.office_save();
+        settled.borrow_mut().push_back(stored(3));
+        assert!(ui.pump());
+        assert_eq!(ui.file.version, 4, "never a number lower than one already shown");
+    }
+
+    /// mac-269: the log's line for the VM run: the save's number in this opening, the version the server gave it, and the
+    /// version the status line names, which are the same number when the window is right.
+    #[test]
+    fn the_landing_says_in_the_log_what_the_server_gave_and_what_is_shown() {
+        let (mut ui, settled) = live_doc();
+        ui.file.version = 3;
+        ui.office_save();
+        settled.borrow_mut().push_back(stored(3));
+        assert!(ui.pump() && ui.office_settle_save());
+        let _ = crate::office_log::take_said();
+        settled.borrow_mut().push_back(Settled::Landed { version: 4 });
+        assert!(ui.pump());
+        assert_eq!(crate::office_log::take_said(), ["office save: save 1 landed as version 4, shown 4"]);
+        assert_eq!(ui.toast.as_deref(), Some("Saved as version 4"));
     }
 
     #[test]

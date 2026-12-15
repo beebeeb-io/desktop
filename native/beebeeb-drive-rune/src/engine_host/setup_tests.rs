@@ -76,6 +76,10 @@ struct Fake {
     choices_fail: AtomicBool,
     /// Every app lock write: its session, its value, and whether a proof came with it.
     app_lock: Mutex<Vec<(SessionGeneration, bool, bool)>>,
+    /// Item 7a: app lock is off on this computer while the person never chose (a Mac without Touch ID), and what a
+    /// read of the setting answers there (`None`: follows the writes, off while there is none).
+    lock_off_by_default: AtomicBool,
+    lock_reads: AtomicUsize,
     /// Step 4: what the read of the preview setting answers (`None`: this double binds no previews), a read that
     /// waits here until released, every setting written, and whether a photo of the account is measured.
     previews: Mutex<Option<Result<PreviewsFacts, PreviewsRefused>>>,
@@ -134,6 +138,8 @@ fn fake() -> Arc<Fake> {
         choices_held: Mutex::new(()),
         choices_fail: AtomicBool::new(false),
         app_lock: Mutex::default(),
+        lock_off_by_default: AtomicBool::new(false),
+        lock_reads: AtomicUsize::new(0),
         previews: Mutex::new(None),
         previews_held: Mutex::new(()),
         previews_sets: Mutex::default(),
@@ -174,6 +180,18 @@ impl SetupEngine for Fake {
         _: Option<PathBuf>,
     ) -> Result<SampleFacts, PreviewsRefused> {
         previews_tests::fake_sample(self, session)
+    }
+    fn app_lock_defaults_on(&self) -> bool {
+        !self.lock_off_by_default.load(Ordering::SeqCst)
+    }
+    // As the engine: the last write, and while there is none the computer's default.
+    fn app_lock_now(&self, session: SessionGeneration) -> Option<bool> {
+        self.lock_reads.fetch_add(1, Ordering::SeqCst);
+        if session != self.stamp().0 {
+            return None;
+        }
+        let written = self.app_lock.lock().unwrap().last().map(|(_, on, _)| *on);
+        Some(written.unwrap_or_else(|| self.app_lock_defaults_on()))
     }
     // As the engine: a write for a session that is not the one in memory writes nothing, and off needs a proof.
     fn set_app_lock_for(

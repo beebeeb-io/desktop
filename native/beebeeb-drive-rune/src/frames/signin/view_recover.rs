@@ -6,7 +6,7 @@ use rune::{El, col, el, row};
 
 use super::source::{NewPasswordProblem, PhraseProblem};
 use super::steps::{CONFIRM_KEY, Pictured};
-use super::view::{GENERIC_FAILURE, actions};
+use super::view::{GENERIC_FAILURE, UNREACHABLE_RECOVER, UNREACHABLE_TITLE, actions};
 use super::view_steps::{escape_first, open, primary, then, word_grid};
 use super::{EMAIL_KEY, PASSWORD_KEY, Ui, act, icons};
 use crate::State;
@@ -57,6 +57,15 @@ fn problem_banner(k: &mut Keys, problem: &PhraseProblem, t: &Theme) -> El {
             &icons::OFFLINE,
             Some("You're offline"),
             Some("Connect to sign in. Nothing was sent."),
+            true,
+            t,
+        ),
+        PhraseProblem::Unreachable => au::banner(
+            k,
+            Tone::Neutral,
+            &icons::OFFLINE,
+            Some(UNREACHABLE_TITLE),
+            Some(UNREACHABLE_RECOVER),
             true,
             t,
         ),

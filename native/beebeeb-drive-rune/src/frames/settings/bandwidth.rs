@@ -7,24 +7,24 @@
 //! The pane is ONE page that scrolls. Seven board frames draw a part of it only (`Crop`);
 //! the app never sets a crop, a scene does.
 
-use crate::State;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::{radius as sc_radius, space as sp, text};
 use crate::theme::tokens::radius as rad;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{type_, Theme};
 use crate::ui::kit;
 use crate::ui::settings_card as cards;
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
 use crate::ui::settings_meter as meters;
-use crate::ui::settings_notice::{self as notices, PILL, Tone};
+use crate::ui::settings_notice::{self as notices, Tone, PILL};
 use crate::ui::settings_shell::{self as shell, SUB};
+use crate::State;
 use rune::tok::Family;
-use rune::{Align, Color, El, LineCap, Shape, Side, Span, TextStyle, canvas, col, el, oklch, rich, row};
+use rune::{canvas, col, el, oklch, rich, row, Align, Color, El, LineCap, Shape, Side, Span, TextStyle};
 
 use super::bandwidth_data::{
-    Bandwidth, Device, DeviceKind, DeviceState, Direction, Flow, History, PRESET_LABELS, PRESETS, STEP_SECONDS,
-    SpeedTest, Step, limit_label,
+    limit_label, Bandwidth, Device, DeviceKind, DeviceState, Direction, Flow, History, SpeedTest, Step, PRESETS,
+    PRESET_LABELS, STEP_SECONDS,
 };
 use super::drive::{BoardDrive, Control};
 use super::{Menu, MenuKind, SettingsUi};
@@ -157,29 +157,37 @@ pub fn chosen(ui: &SettingsUi, direction: Direction) -> Option<usize> {
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let bw = ui.drive.bandwidth();
     let crop = ui.bandwidth.crop;
+    // Every card of the page goes in ONE flow item, stacked: the cards differ a lot in height (Right now
+    // is about half the chart, the devices card about half the stack), and any pairing left an empty
+    // area beside the shorter one. Each takes a full row; the heading stays above, a lead piece.
     let mut children = Vec::new();
+    let mut stack = Vec::new();
     if crop != Crop::FromDevices {
         children.push(shell::heading(
             "Bandwidth",
-            Some(
-                concat!("What Beebeeb sends and receives on ", beebeeb_engine::device_word!(), ", how fast it may go, and how fast ", beebeeb_engine::device_word!(), " reaches Beebeeb."),
-            ),
+            Some(concat!(
+                "What Beebeeb sends and receives on ",
+                beebeeb_engine::device_word!(),
+                ", how fast it may go, and how fast ",
+                beebeeb_engine::device_word!(),
+                " reaches Beebeeb."
+            )),
             t,
         ));
-        children.push(right_now(&bw, t));
-        children.push(last_20_hours(&bw.history, ui.bandwidth.tip, t));
+        stack.push(right_now(&bw, t));
+        stack.push(last_20_hours(&bw.history, ui.bandwidth.tip, t));
     }
     // Lists are numbered in the order the pane draws them.
     let mut list = 0;
     if matches!(crop, Crop::Whole | Crop::FromDevices) {
         // No source of other devices' reports: no card, never one with zero rows.
         if !bw.devices.is_empty() {
-            children.push(devices(list, &bw.devices, t));
+            stack.push(devices(list, &bw.devices, t));
             list += 1;
         }
     }
     if crop != Crop::Head {
-        children.push(limits(
+        stack.push(limits(
             list,
             &bw,
             ui.menu,
@@ -189,8 +197,13 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         list += 1;
     }
     if matches!(crop, Crop::Whole | Crop::FromDevices) && ui.drive.shows(Control::SpeedTest) {
-        children.push(speed_test(list, &bw.test, t));
+        stack.push(speed_test(list, &bw.test, t));
     }
+    let mut live = col().key("live-stack").w_full().gap(shell::FLOW_GAP);
+    for card in stack {
+        live = live.child(card);
+    }
+    children.push(live);
     let overlay = [Direction::Upload, Direction::Download]
         .into_iter()
         .find_map(|direction| limit_menu(ui, direction, t));
@@ -262,7 +275,9 @@ fn right_now(bw: &Bandwidth, t: &Theme) -> El {
             .key(format!("fig-{i}-tile"))
             .role("group")
             .label(said)
-            .w(248.0)
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
             .gap(GAP_3)
             .py(sp::S12)
             .px(sp::S14)
@@ -358,7 +373,11 @@ fn last_20_hours(h: &History, tip: Option<usize>, t: &Theme) -> El {
             .child(kit::label("card-1-sub", "Nothing recorded yet.", SUB, t.text_tertiary))
             .child(kit::label(
                 "card-1-empty",
-                concat!("Beebeeb records traffic from when it starts syncing on ", beebeeb_engine::device_word!(), "."),
+                concat!(
+                    "Beebeeb records traffic from when it starts syncing on ",
+                    beebeeb_engine::device_word!(),
+                    "."
+                ),
                 type_::CAPTION,
                 t.text_tertiary,
             ))
@@ -482,7 +501,12 @@ fn chart(h: &History, tip: Option<usize>, t: &Theme) -> El {
                 .radius(sc_radius::PILL)
                 .fill(t.card)
                 .center()
-                .child(el().key(format!("{key}-ink")).size(6.0, 6.0).radius(sc_radius::PILL).fill(ink))
+                .child(
+                    el().key(format!("{key}-ink"))
+                        .size(6.0, 6.0)
+                        .radius(sc_radius::PILL)
+                        .fill(ink),
+                )
         };
         plot = plot
             .child(dot("chart-dot-up", h.up_mb[i], t.accent))
@@ -673,9 +697,15 @@ fn limits(list: usize, bw: &Bandwidth, menu: Option<Menu>, metered_control: bool
     let on = bw.sync_on_metered;
     let metered = Item::new(Some(&ic::WIFI), "Sync on metered connections")
         .sub(if on {
-            format!("A network {} marks as metered, such as a phone's hotspot", super::source::os_name())
+            format!(
+                "A network {} marks as metered, such as a phone's hotspot",
+                super::source::os_name()
+            )
         } else {
-            format!("Off: sync waits on networks {} marks as metered", super::source::os_name())
+            format!(
+                "Off: sync waits on networks {} marks as metered",
+                super::source::os_name()
+            )
         })
         .ruled();
     let mut rows = vec![
@@ -688,18 +718,16 @@ fn limits(list: usize, bw: &Bandwidth, menu: Option<Menu>, metered_control: bool
             list,
             2,
             &metered,
-            vec![
-                crate::ui::switch::switch_sized(
-                    &format!("{}-switch", &format!("item-{list}-2")),
-                    "",
-                    on,
-                    true,
-                    crate::ui::button::Size::Md,
-                    t,
-                )
-                .label("Sync on metered connections")
-                .on_press(move |s: &mut State| s.settings.drive.set_sync_on_metered(!on)),
-            ],
+            vec![crate::ui::switch::switch_sized(
+                &format!("{}-switch", &format!("item-{list}-2")),
+                "",
+                on,
+                true,
+                crate::ui::button::Size::Md,
+                t,
+            )
+            .label("Sync on metered connections")
+            .on_press(move |s: &mut State| s.settings.drive.set_sync_on_metered(!on))],
             t,
         ));
     }
@@ -707,7 +735,11 @@ fn limits(list: usize, bw: &Bandwidth, menu: Option<Menu>, metered_control: bool
         list,
         Some("Limits"),
         rows,
-        Some(concat!("For ", beebeeb_engine::device_word!(), " only. Each device keeps its own limits.")),
+        Some(concat!(
+            "For ",
+            beebeeb_engine::device_word!(),
+            " only. Each device keeps its own limits."
+        )),
         t,
     )
 }
@@ -797,7 +829,11 @@ fn speed_test(list: usize, test: &SpeedTest, t: &Theme) -> El {
         }
         line
     };
-    let mut foot = concat!("Measures how fast ", beebeeb_engine::device_word!(), " reaches Beebeeb's own servers in Europe: the same test as the bb command line and the iPhone.");
+    let mut foot = concat!(
+        "Measures how fast ",
+        beebeeb_engine::device_word!(),
+        " reaches Beebeeb's own servers in Europe: the same test as the bb command line and the iPhone."
+    );
     match test {
         SpeedTest::Idle => {}
         SpeedTest::Running(now) => rows.push(steps(now)),

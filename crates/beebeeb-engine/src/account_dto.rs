@@ -29,7 +29,7 @@
 //!
 //! - `profile` — account profile, subscription, billing usage
 //! - `region` — region choices and storage location
-//! - `activity` — account activity and security score
+//! - `activity` — account activity, security score and the Security read
 //! - `sessions` — account sessions, devices, client sync sessions
 //! - `notifications` — audit-log feed and notification preferences
 //! - `storage` — local storage breakdown by extension
@@ -49,7 +49,9 @@ mod region;
 pub use region::{SetPreferredRegionResponse, UserRegionResponse};
 
 mod activity;
-pub use activity::{AccountActivity, SecurityScore};
+pub use activity::{
+    AccountActivity, AccountSecurity, AccountSecurityTwoFactor, SecurityFactor, SecurityHonest, SecurityScore,
+};
 
 mod sessions;
 pub use sessions::{AccountSession, AccountSessionList, ClientDeviceList, ClientSyncSessionList, RevokeAllResult};
@@ -81,6 +83,8 @@ mod tests {
     mod region_tests;
 
     mod account_tests;
+
+    mod security_tests;
 
     mod notifications_tests;
 

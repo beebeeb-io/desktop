@@ -25,6 +25,17 @@ pub fn sign_in_error(e: &AuthFlowError) -> String {
     }
 }
 
+/// The code a gateway's answer carries when the API behind it is down (`auth_transport::UNREACHABLE`).
+const UNREACHABLE: &str = crate::auth_transport::UNREACHABLE;
+
+/// 502, 503 and 504 are a gateway or proxy saying the API behind it is down or restarting: Beebeeb was not reached
+/// though this computer is online, which the sign-in screens say as "Beebeeb can't be reached" ("unreachable"; a
+/// request that got no answer at all stays "offline") and never as a wrong password or a failure of the account.
+/// A 500 (the API's own answer) is not one of these.
+pub fn is_gateway_down(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
 /// Run the login-start and login-finish legs over `send`.
 pub async fn password_legs<F, Fut>(mut send: F, email: &str, password: &str) -> Result<PasswordLegs, String>
 where
@@ -34,6 +45,9 @@ where
     let (mut flow, mut req) = SignIn::start(email, password.as_bytes()).map_err(|e| sign_in_error(&e))?;
     loop {
         let resp = send(req).await?;
+        if is_gateway_down(resp.status) {
+            return Err(UNREACHABLE.to_string());
+        }
         match flow.on_response(resp).map_err(|e| sign_in_error(&e))? {
             SignInStep::Send(next) => req = next,
             SignInStep::SignedIn { session_token } => return Ok(PasswordLegs::SignedIn(session_token)),
@@ -52,6 +66,9 @@ pub fn second_factor_request(pending: &PendingSecondFactor, code: &str) -> Resul
 
 /// The answer to [`second_factor_request`]: the session token. A wrong code keeps `pending` usable.
 pub fn second_factor_answer(pending: &PendingSecondFactor, resp: HttpResponse) -> Result<Zeroizing<String>, String> {
+    if is_gateway_down(resp.status) {
+        return Err(UNREACHABLE.to_string());
+    }
     pending.on_verify_response(resp).map_err(|e| sign_in_error(&e))
 }
 

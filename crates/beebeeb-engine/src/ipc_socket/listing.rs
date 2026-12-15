@@ -18,12 +18,13 @@ pub fn file_provider_change_payloads(
         .map(|change| {
             // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never listed. Its
             // change goes out as a delete, so a Finder that listed one before this build drops it.
+            // A row with no file name is left out the same way (`payloads::has_file_name`).
             let hidden = !matches!(change.kind, crate::state_db::FpChangeKind::Deleted)
                 && db
                     .get_file(&change.file_id)
                     .ok()
                     .flatten()
-                    .is_some_and(|entry| backups.is_hidden(&entry.path));
+                    .is_some_and(|entry| backups.is_hidden(&entry.path) || !super::payloads::has_file_name(&entry.path));
             (change, hidden)
         })
         .map(|(change, hidden)| FileProviderChangePayload {
@@ -68,55 +69,87 @@ pub fn file_provider_change_payloads(
 }
 
 pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &str) -> Vec<FileProviderItemPayload> {
+    use crate::state_db::fp_listing::FpContainer;
     // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never listed, in a folder
     // or in the trash.
     let backups = crate::backup_protect::BackupsTree::read(db);
-    // Task 1698: the SYSTEM trash container lists the trash view — the
-    // Trashing rows that are TOP of trash (their parent row is not itself
-    // Trashing; the children of a trashed folder enumerate INSIDE that
+    // mac-261: one read of the state for the container, through the parent index (the rows, their
+    // presentation, child counts and parent status together), never a scan of every row.
+    //
+    // Task 1698: the SYSTEM trash container lists the trash view: the Trashing rows that are TOP of trash
+    // (their parent row is not itself Trashing; the children of a trashed folder enumerate INSIDE that
     // folder, mirroring the server trash's shape).
-    if is_trash_container(container_id) {
-        return db
-            .list_files()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| entry.status == crate::state_db::FileStatus::Trashing && !parent_row_is_trashing(db, entry))
-            .filter(|entry| !backups.is_hidden(&entry.path))
-            .map(|entry| file_entry_payload_for_db(db, &entry, FP_TRASH_APPLE))
-            .collect();
+    //
+    // Task 1701 (ruling: `.claude/tasks/decisions/finder-sidebar-single-root.md`): Finder shows ONE root
+    // folder, "Beebeeb", the user's own files. The root lists the rows with no parent (the contract's parent
+    // is the `files.parent_id` column), with a name, in My files, not trashing (a trashed item left "Beebeeb").
+    // A row naming a parent this Mac has no row for stays in that parent's container (spec 2026-10-09 §7.2).
+    // Empty folders count; shared items are not a Finder surface.
+    //
+    // A real folder: its children; Task 1698: Trashing children are listed only when the CONTAINER itself is
+    // trashed (the read tells).
+    let (kind, parent_identifier) = if is_trash_container(container_id) {
+        (FpContainer::Trash, FP_TRASH_APPLE)
+    } else if is_file_provider_root(container_id) {
+        (FpContainer::Root, FP_ROOT_APPLE)
+    } else {
+        (FpContainer::Folder(container_id), container_id)
+    };
+    let rows = db.fp_container_rows(kind).unwrap_or_default();
+    rows.into_iter()
+        .filter(|row| match kind {
+            FpContainer::Trash => row.entry.status == crate::state_db::FileStatus::Trashing && !row.parent_trashing,
+            FpContainer::Root => {
+                !row.entry.path.trim_matches('/').is_empty()
+                    && row.presentation.contract.namespace == crate::state_db::Namespace::MyFiles
+            }
+            FpContainer::Folder(_) => true,
+        })
+        .filter(|row| !backups.is_hidden(&row.entry.path))
+        // In every container, not only the root: a row with no file name is never a Finder item.
+        .filter(|row| super::payloads::has_file_name(&row.entry.path))
+        .map(|row| super::payloads::file_entry_payload_from_listed(db, &row, parent_identifier, &backups))
+        .collect()
+}
+
+/// mac-258: the child of `container_id` named `filename` of `kind` ("folder" | "file"), the item
+/// [`list_file_provider_items`] lists under that name and kind, found through the parent index
+/// (`StateDb::children_of`) instead of a scan of every row. The extension's `.mayAlreadyExist`
+/// check asks this once per replayed create; a reimport replays thousands (mac-255).
+///
+/// The same rules as the listing: the root lists the rows with no contract parent in My files, a
+/// folder the rows whose contract parent it is, a device folder's manifest is never one, and the
+/// trash container has no child to match (a create there is refused). A trashed folder's children
+/// are not looked up: `children_of` leaves `Trashing` rows out, and nothing is created there.
+pub fn find_file_provider_child(
+    db: &crate::state_db::StateDb,
+    container_id: &str,
+    filename: &str,
+    kind: &str,
+) -> Option<FileProviderItemPayload> {
+    if filename.is_empty() || is_trash_container(container_id) {
+        return None;
     }
-    if is_file_provider_root(container_id) {
-        // Task 1701 (ruling: `.claude/tasks/decisions/finder-sidebar-single-root.md`):
-        // Finder shows ONE root folder — "Beebeeb", the user's own files,
-        // matching the Windows app. The root container's children are the
-        // user's REAL top-level tree; the synthetic `My files` /
-        // `Shared with me` / `Offline` / `Conflicts` namespace containers are
-        // no longer enumerated. Shared items are not a Finder surface for
-        // now (webapp only); Offline/Conflicts data is untouched — it simply
-        // stops being a synthetic Finder folder (native offline affordances
-        // are task 1698, conflicts the dialog design pass).
-        //
-        // Task 1698: Trashing rows are excluded — a trashed item left "Beebeeb"
-        // (the system reparented it into the trash container); surfacing it at
-        // the root would duplicate it in Finder.
-        //
-        // Spec 2026-10-09 §7.2 (final review): the root lists the rows with no
-        // parent, as a folder lists the rows whose parent it is, and as every
-        // reply names the parent. A path with no folder in it decided this
-        // before, so a Finder create or save that wrote its name alone as the
-        // path was listed at the top level whatever its parent. A row with no
-        // name (it did not decrypt) is still left out.
-        return db
-            .list_files()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| entry.status != crate::state_db::FileStatus::Trashing)
-            .filter(|entry| {
-                // RC6 (dm-58): a folder lists its children by the CONTRACT's parent, so the root lists the rows
-                // whose contract parent is none too (a row the files table says has a parent but the contract does
-                // not, was in neither list). A row naming a parent this Mac has no row for stays in that parent's
-                // container (spec 2026-10-09 §7.2). Empty folders count.
-                let contract = db.get_file_contract_state(&entry.file_id).ok().flatten();
+    let root = is_file_provider_root(container_id);
+    let parent = if root { None } else { Some(container_id) };
+    let named: Vec<_> = db
+        .children_of(parent)
+        .ok()?
+        .into_iter()
+        .map(|(entry, _pinned)| entry)
+        .filter(|entry| super::payloads::filename_from_path(&entry.path) == filename)
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    let backups = crate::backup_protect::BackupsTree::read(db);
+    named
+        .into_iter()
+        .filter(|entry| entry.status != crate::state_db::FileStatus::Trashing)
+        .filter(|entry| {
+            let contract = db.get_file_contract_state(&entry.file_id).ok().flatten();
+            if root {
+                // As the root arm of the listing: no contract parent, a name, My files.
                 let parent = match &contract {
                     Some(contract) => contract.parent_id.clone(),
                     None => entry.parent_id.clone(),
@@ -126,38 +159,14 @@ pub fn list_file_provider_items(db: &crate::state_db::StateDb, container_id: &st
                     && contract
                         .map(|contract| contract.namespace == crate::state_db::Namespace::MyFiles)
                         .unwrap_or(true)
-            })
-            .map(|entry| file_entry_payload_for_db(db, &entry, FP_ROOT_APPLE))
-            .collect();
-    }
-
-    // Real folders: children by the contract's parent (the server's parent
-    // UUID, which is what `files.parent_id` stores).
-    //
-    // Task 1698: Trashing children are listed only when the CONTAINER itself
-    // is trashed (they are the trash view's folder contents); a live folder
-    // stops listing children the moment they move to the trash container.
-    let container_is_trashed = db
-        .get_file(container_id)
-        .ok()
-        .flatten()
-        .map(|entry| entry.status == crate::state_db::FileStatus::Trashing)
-        .unwrap_or(false);
-    db.list_files()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| {
-            db.get_file_contract_state(&entry.file_id)
-                .ok()
-                .flatten()
-                .and_then(|contract| contract.parent_id)
-                .as_deref()
-                == Some(container_id)
+            } else {
+                // As the folder arm: the contract's parent is this container, and no manifest.
+                contract.and_then(|contract| contract.parent_id).as_deref() == Some(container_id)
+                    && !backups.is_hidden(&entry.path)
+            }
         })
-        .filter(move |entry| container_is_trashed || entry.status != crate::state_db::FileStatus::Trashing)
-        .filter(|entry| !backups.is_hidden(&entry.path))
-        .map(|entry| file_entry_payload_for_db(db, &entry, container_id))
-        .collect()
+        .map(|entry| file_entry_payload_for_db(db, &entry, if root { FP_ROOT_APPLE } else { container_id }))
+        .find(|payload| payload.kind == kind)
 }
 
 /// Task 1698: is `entry`'s PARENT row itself in `Trashing`? A child inside a

@@ -586,6 +586,7 @@ mod live_ribbon {
 
     pub fn edited(revision: u64, marks: Marks, selection: Vec<PageRect>) -> Edited {
         Edited {
+            content: revision,
             revision,
             caret: None,
             selection,

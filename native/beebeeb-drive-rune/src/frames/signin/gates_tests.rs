@@ -5,15 +5,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::super::Ui;
 use super::super::source::{CodeKind, GateState as SourceGate, SharedSession, SignInEvent, SignInSource};
-use crate::State;
+use super::super::Ui;
 use crate::engine_host::signin::OPENED;
 use crate::shell::actions::FixtureEngine;
 use crate::shell::app::{GateState, Screen};
 use crate::shell::host::{self, Shell};
 use crate::shell::platform::fake::FakePlatform;
 use crate::shell::{registry, state, web_pages};
+use crate::State;
 use rune::{Env, Runtime};
 
 #[derive(Clone, Default)]

@@ -771,6 +771,150 @@ impl StateDb {
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
+    /// The window's own rename or move on a Mac (the Files window's changes reach the engine through the Finder-write
+    /// queue, never the folder): `op` queued, the row (and a folder's descendants, found by parent_id and rewritten by path prefix) moved to `new_path` and
+    /// `new_parent_id`, and the change logged for the working set, all in ONE transaction, so the list shows the row at
+    /// once and Finder is told. A file's op carries `metadata.local_rename`, which holds the row against a stale pull
+    /// until the op is sent. `old_path` is the path as the row stores it.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub fn enqueue_app_rename(
+        &self,
+        op: &PendingOperation,
+        file_id: &str,
+        old_path: &str,
+        new_path: &str,
+        new_parent_id: Option<&str>,
+    ) -> Result<FinderEnqueue> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if finder_accepts_closed_conn(&tx)? {
+            return Ok(FinderEnqueue::AcceptsClosed);
+        }
+        let old_parent: Option<String> = tx
+            .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        insert_operation_conn(&tx, op)?;
+        tx.execute(
+            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+            params![file_id, new_path, new_parent_id],
+        )?;
+        // A folder's descendants keep their folder: only the leading part of their path changes. Both stored forms
+        // ("/Docs/a.txt" and "Docs/a.txt") exist (`idx_files_trimmed_path`), so the match is on the trimmed path and
+        // each row is rebuilt in its own form.
+        let (old_trim, new_trim) = (old_path.trim_matches('/'), new_path.trim_matches('/'));
+        tx.execute(
+            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+             WHERE file_id IN (WITH RECURSIVE d(id) AS (
+                      SELECT file_id FROM files WHERE parent_id = ?1
+                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+                  SELECT id FROM d)
+               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+            params![file_id, old_trim, new_trim],
+        )?;
+        let kind = if old_parent.as_deref() == new_parent_id {
+            FpChangeKind::Modified
+        } else {
+            FpChangeKind::Reparented
+        };
+        // A move OUT of the top level names it ([`FP_LOG_TOP`]): a plain `None` reads "no parent known", and the
+        // extension's filter then drops the change of an item moved from the top into a folder Finder never listed
+        // (fix-all 2, item 12: the move showed in Finder only once that folder was opened).
+        let left = match kind {
+            FpChangeKind::Reparented => old_parent.or_else(|| Some(FP_LOG_TOP.to_string())),
+            _ => old_parent,
+        };
+        record_file_change_conn(&tx, file_id, kind, left)?;
+        tx.commit()?;
+        Ok(FinderEnqueue::Queued)
+    }
+    /// Fix-all 2, item 17: the server refused the Files window's rename or move for good, or it was given up. The row
+    /// (and a folder's descendants, by path prefix, each in the form it is stored in) goes back where `op` found it
+    /// (`vacated_path`, `vacated_parent_id`), the change is logged for the working set, and the op stops holding the
+    /// row against the server's rows (`local_rename` off). The op itself stays in the queue, paused or out of attempts,
+    /// for the words the window already has for a change that was not sent. The row goes back only while it is still
+    /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
+    /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
+    /// `true`: the row was put back. A Windows rename is never put back by this (its file is renamed on disk); the
+    /// caller is the Mac's.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
+        let Some(file_id) = op.file_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(metadata) = op
+            .metadata_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        else {
+            return Ok(false);
+        };
+        if metadata["local_rename"] != serde_json::Value::Bool(true) {
+            return Ok(false);
+        }
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The op no longer holds the row: whatever the server says next about the item is read as any row.
+        tx.execute(
+            "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
+             WHERE op_id = ?1 AND json_valid(metadata_json)",
+            params![op.op_id],
+        )?;
+        let vacated_parent = metadata["vacated_parent_id"].as_str();
+        let row: Option<(String, Option<String>)> = tx
+            .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (Some(vacated_path), Some((current_path, current_parent))) = (metadata["vacated_path"].as_str(), row)
+        else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let leaf = current_path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+        if current_parent != op.parent_id || op.target_path.as_deref() != Some(leaf) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+            params![file_id, vacated_path, vacated_parent],
+        )?;
+        // Descendants take the old leading part back, as `enqueue_app_rename` gave them the new one: on the trimmed path,
+        // each row rebuilt in its own stored form.
+        let (current_trim, vacated_trim) = (current_path.trim_matches('/'), vacated_path.trim_matches('/'));
+        tx.execute(
+            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+             WHERE file_id IN (WITH RECURSIVE d(id) AS (
+                      SELECT file_id FROM files WHERE parent_id = ?1
+                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+                  SELECT id FROM d)
+               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+            params![file_id, current_trim, vacated_trim],
+        )?;
+        let kind = if current_parent.as_deref() == vacated_parent {
+            FpChangeKind::Modified
+        } else {
+            FpChangeKind::Reparented
+        };
+        record_file_change_conn(&tx, file_id, kind, current_parent)?;
+        tx.commit()?;
+        Ok(true)
+    }
+    /// mac-276: a create (folder, file or upload) for `file_id`, or for `parent_id` the item sits in, is still queued, so
+    /// the server may not know the item yet: a 404 for its rename is "not yet", not a refusal.
+    pub fn has_queued_create_for(&self, file_id: &str, parent_id: Option<&str>) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE kind IN ('create_folder', 'upload_file')
+                 AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
+            params![file_id, parent_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.
     pub fn has_queued_local_rename(&self, file_id: &str) -> Result<bool> {

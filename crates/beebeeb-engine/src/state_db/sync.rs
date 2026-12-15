@@ -22,6 +22,10 @@ impl StateDb {
     // rows; the ops path applies trash/delete ops).
     const SYNC_CURSOR_KEY: &'static str = "sync_ops_cursor";
     const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
+    /// mac-250: the key tag the unreadable names were last tried under.
+    pub(super) const UNREADABLE_TRIED_KEY: &'static str = "unreadable_names_tried_key";
+    /// mac-250: who first asked for the pending re-snapshot (call site), kept across a restart so the log names why.
+    const RESNAPSHOT_REASON_KEY: &'static str = "sync_resnapshot_reason";
     /// Read the persisted `/sync/ops` cursor (highest applied `seq_id`).
     /// `Ok(None)` when unset (fresh DB / never bootstrapped) — the caller treats
     /// that as "needs a full snapshot". A stored-but-unparseable value is also
@@ -95,6 +99,7 @@ impl StateDb {
             tracing::debug!(%at, "re-snapshot requested");
         } else {
             tracing::info!(%at, "re-snapshot requested");
+            Self::note_resnapshot_reason(conn, at)?;
         }
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, '1')
@@ -114,12 +119,41 @@ impl StateDb {
             return Ok(());
         }
         tracing::info!(%at, "re-snapshot requested");
+        Self::note_resnapshot_reason(conn, at)?;
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, '1')
              ON CONFLICT(key) DO UPDATE SET value = '1'",
             params![Self::NEEDS_RESNAPSHOT_KEY],
         )?;
         Ok(())
+    }
+    /// mac-250: keep the call site of the request that starts a pending re-snapshot, so the tick that serves it
+    /// (maybe after a restart) can say why a gap was declared. The first asker stays until the request is served.
+    fn note_resnapshot_reason(conn: &Connection, at: &std::panic::Location<'_>) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![Self::RESNAPSHOT_REASON_KEY, format!("{}:{}", at.file(), at.line())],
+        )?;
+        Ok(())
+    }
+    /// Test helper: drop the pending request, whatever the platform.
+    #[cfg(test)]
+    pub fn take_needs_resnapshot_for_test(&self) -> Result<()> {
+        if let Some(seen) = self.peek_resnapshot_request()? {
+            self.clear_resnapshot_request(seen)?;
+        }
+        Ok(())
+    }
+    /// mac-250: who asked for the pending re-snapshot (a call site), or `None` for a request from before this was kept.
+    pub fn resnapshot_reason(&self) -> Result<Option<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            params![Self::RESNAPSHOT_REASON_KEY],
+            |row| row.get(0),
+        )
+        .optional()
     }
     /// Atomically read-and-clear the "needs re-snapshot" flag. Returns `true`
     /// exactly once per [`Self::request_resnapshot`] call, so the bootstrap runs
@@ -165,7 +199,18 @@ impl StateDb {
             "DELETE FROM sync_state WHERE key = ?1 AND CAST(value AS INTEGER) = ?2",
             params![Self::NEEDS_RESNAPSHOT_KEY, seen],
         )?;
+        if n == 1 {
+            conn.execute(
+                "DELETE FROM sync_state WHERE key = ?1",
+                params![Self::RESNAPSHOT_REASON_KEY],
+            )?;
+        }
         Ok(n == 1)
+    }
+    /// A File Provider write (an upload with a write id) of this file is queued or parked.
+    pub fn has_finder_write(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        super::conn::has_finder_write_conn(&conn, file_id)
     }
     /// Task 1640: a sync-folder upload of this file's content (no write id: Windows) is
     /// queued, in any state, parked included. Its bytes are not sent until it lands.
@@ -178,6 +223,16 @@ impl StateDb {
             params![file_id],
             |row| row.get(0),
         )
+    }
+    /// The ids of every file with a Beebeeb-queued upload that has not parked, in one read: what
+    /// [`Self::sync_folder_upload_queued`] answers per id (a folder's listing asks once, not once per row).
+    pub fn sync_folder_upload_queued_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT file_id FROM operation_queue
+              WHERE file_id IS NOT NULL AND write_id IS NULL AND kind IN ('upload_version', 'upload_file')",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
     }
     /// Clear transient transfer states left behind by a previous process.
     ///
@@ -378,6 +433,134 @@ impl StateDb {
         tx.commit()?;
         Ok(outcome)
     }
+    fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+    fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+    /// dm-110: seconds a failed snapshot keeps the next one away: 1 min, doubling to 30 min.
+    pub const SNAPSHOT_BACKOFF_MIN_SECS: i64 = 60;
+    pub const SNAPSHOT_BACKOFF_MAX_SECS: i64 = 1800;
+    /// dm-110: at most one snapshot per this many seconds for uploads waiting on their base.
+    pub const BASE_PENDING_SNAPSHOT_EVERY_SECS: i64 = 600;
+    /// dm-110: is a snapshot allowed at `now` (no failure back-off running)?
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn snapshot_backoff_until(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(Self::sync_state_i64(&conn, "snapshot_backoff_until")?.unwrap_or(0))
+    }
+    /// dm-110: a snapshot failed at `now`: back off (doubling, from `retry_after` at least).
+    /// Returns the seconds the next one waits.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_snapshot_failed(&self, now: i64, retry_after_secs: Option<i64>) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
+        // Never below the first step: a step the first list's fast ladder left (2 s, 5 s) is not doubled from.
+        let doubled = prev.saturating_mul(2).max(Self::SNAPSHOT_BACKOFF_MIN_SECS);
+        let step = doubled.min(Self::SNAPSHOT_BACKOFF_MAX_SECS);
+        let wait = step.max(retry_after_secs.unwrap_or(0));
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
+        Ok(wait)
+    }
+    /// Fix-all 2 (row 04-first-sync): the account's FIRST list failed at `now` because the line or the server did not
+    /// answer. The next try waits the next rung of [`crate::first_list_retry::LADDER_SECS`] (2 s, 5 s, 10 s, 20 s, 40 s,
+    /// then 60 s), with the jitter `jitter_permille` (0..=1000) picks, and never less than the server's `retry_after_secs`.
+    /// The back-off is the one every snapshot honours (`snapshot_backoff_until`); a good snapshot clears it
+    /// ([`Self::note_snapshot_ok`]). Returns the seconds the next try waits.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_first_list_failed(&self, now: i64, retry_after_secs: Option<i64>, jitter_permille: u32) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
+        let step = crate::first_list_retry::next_step(prev);
+        let wait = crate::first_list_retry::wait_secs(step, retry_after_secs, jitter_permille);
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
+        Ok(wait)
+    }
+    /// Nothing is waited for any more and the steps start over: a person pressed Try again, or a new engine run
+    /// starts with no list. The time of the last good snapshot stays (it spaces the base-pending uploads' requests).
+    pub fn reset_snapshot_backoff(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until')",
+            [],
+        )?;
+        Ok(())
+    }
+    /// dm-110: a snapshot landed at `now`: clears the back-off, stamps the time.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_snapshot_ok(&self, now: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until')",
+            [],
+        )?;
+        Self::set_sync_state_i64(&conn, "snapshot_last_ok_at", now)
+    }
+    /// Tests only: move the snapshot clock past the back-off and the 10-minute spacing (as if the time had passed).
+    #[cfg(test)]
+    pub fn rewind_snapshot_clock(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until', 'snapshot_last_ok_at')",
+            [],
+        )?;
+        Ok(())
+    }
+    /// Tests only: the wait of a failed snapshot is over (as if its time had passed), and the step it was on stays: the
+    /// next failure is the next rung of the ladder, not the first.
+    #[cfg(test)]
+    pub fn expire_snapshot_hold_for_test(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", 0)
+    }
+    /// dm-110: may an upload waiting for its base ask for a snapshot at `now`? Once per 10 minutes.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn base_pending_snapshot_due(&self, now: i64) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let last = Self::sync_state_i64(&conn, "snapshot_last_ok_at")?.unwrap_or(0);
+        Ok(now.saturating_sub(last) >= Self::BASE_PENDING_SNAPSHOT_EVERY_SECS)
+    }
+    /// dm-111: the account's own tree as the local mirror holds it, with the op cursor it is current to:
+    /// `(cursor, rows)`, a row being `(file_id, path, parent_id, is_folder, size_bytes, remote_updated_at_secs)`.
+    /// `None` when the mirror was never bootstrapped (no cursor): it says nothing about the tree then.
+    /// Rows of other namespaces and a delete still pending (`trashing`) are left out.
+    #[allow(clippy::type_complexity)]
+    pub fn backup_tree_rows(&self) -> Result<Option<(i64, Vec<(String, String, Option<String>, bool, i64, i64)>)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(cursor) = Self::sync_state_i64(&conn, Self::SYNC_CURSOR_KEY)? else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT file_id, path, parent_id, item_kind, size_bytes, remote_updated_at FROM files
+             WHERE namespace = 'my_files' AND status != 'trashing' AND parent_id IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)? == "folder",
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((cursor, rows)))
+    }
     /// An upload waits for a snapshot to learn its base (spec §6.3.3).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn has_base_pending_uploads(&self) -> Result<bool> {
@@ -496,11 +679,7 @@ impl StateDb {
     /// consumes the same monotonic cursor, so a client that stops mid-window
     /// resumes exactly where it stopped, and a client that never resumes
     /// cannot lose data (the anchor only advances when it re-polls from nil).
-    pub fn list_file_changes_paged(
-        &self,
-        since_anchor: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Option<ChangePage>> {
+    pub fn list_file_changes_paged(&self, since_anchor: Option<&[u8]>, limit: usize) -> Result<Option<ChangePage>> {
         let limit = limit.max(1);
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let since: i64 = match since_anchor {
@@ -560,6 +739,50 @@ impl StateDb {
         // Full page: there may be more — resume from the last delivered seq.
         let next = changes.last().map(|change| change.seq).unwrap_or(since);
         Ok(Some((changes, Some(anchor_bytes(next)))))
+    }
+    /// Fix-all 2, item 12: the newest change in the working-set log (0: none). An edit that tells Finder takes it before
+    /// it writes, and reads only what it logged after ([`Self::fp_signal_parents`]).
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    pub fn fp_change_tip(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row("SELECT COALESCE((SELECT MAX(seq) FROM fp_changes), 0)", [], |row| {
+            row.get(0)
+        })
+    }
+    /// Fix-all 2, item 12: the folders a working-set signal for `ids` concerns, each as the parent column names it
+    /// (`None`: the top level, which Finder always holds): where each item is now, and the folder each of its latest
+    /// MOVES (and deletes) left. A move names BOTH ends: the old parent is the folder whose listing shows the item
+    /// until Finder is told, and a signal read from the new parent alone (what this used to read) was skipped for a
+    /// move into a folder Finder never listed. Only a parent a writer KNEW is read from the log (a folder's id, or
+    /// [`FP_LOG_TOP`] for the top level): the log's `None` also means "no parent known" (a new row is logged before its
+    /// parent is written), and reading it as the top would tell Finder of every new row in a folder it never listed.
+    /// An id with no row (a delete) names `None`: its change is always told.
+    ///
+    /// `since` is the log position the reading starts after: an edit passes the tip it took before it wrote (only its
+    /// own moves are read), a tick passes 0 (the latest few of each item).
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    pub fn fp_signal_parents(&self, ids: &[String], since: i64) -> Result<Vec<Option<String>>> {
+        /// The latest changes of one item that are read: enough to hold a move and what followed it.
+        const LATEST_PER_ITEM: i64 = 4;
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut row = conn.prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?;
+        let mut log = conn.prepare_cached(
+            "SELECT old_parent_id FROM fp_changes
+             WHERE file_id = ?1 AND seq > ?3 AND kind IN ('reparented', 'deleted') AND old_parent_id IS NOT NULL
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let mut parents: Vec<Option<String>> = Vec::with_capacity(ids.len());
+        for id in ids {
+            parents.push(
+                row.query_row(params![id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten(),
+            );
+            for left in log.query_map(params![id, LATEST_PER_ITEM, since], |r| r.get::<_, String>(0))? {
+                parents.push(Some(left?));
+            }
+        }
+        Ok(parents)
     }
     /// dm-41: one `Modified` change for every cloud-only row that has no change in the log yet, so a
     /// replica that re-lists (or a fresh state.db) hears about the whole remote tree, not just what changed
@@ -852,5 +1075,94 @@ mod resnapshot_served_tests {
         let served = db2.peek_resnapshot_request().unwrap().unwrap();
         db2.clear_resnapshot_request(served).unwrap();
         assert_eq!(db2.peek_resnapshot_request().unwrap(), None);
+    }
+}
+
+/// dm-110/dm-111: the rules that keep the engine from fetching the whole `/sync/snapshot` again and again.
+#[cfg(test)]
+mod resnapshot_rules_tests {
+    use super::super::*;
+
+    fn db() -> (tempfile::TempDir, StateDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        (dir, db)
+    }
+
+    /// A base-pending upload asks for at most one snapshot per 10 minutes: due at first, not for 10 minutes after
+    /// one landed, due again at the 10th.
+    #[test]
+    fn resnapshot_base_pending_asks_at_most_once_per_ten_minutes() {
+        let (_d, db) = db();
+        assert!(db.base_pending_snapshot_due(1_000).unwrap(), "never snapshotted: due");
+        db.note_snapshot_ok(1_000).unwrap();
+        assert!(!db.base_pending_snapshot_due(1_001).unwrap());
+        assert!(!db.base_pending_snapshot_due(1_000 + 599).unwrap());
+        assert!(db.base_pending_snapshot_due(1_000 + 600).unwrap());
+    }
+
+    /// A failed snapshot backs the next one off, doubling from 1 minute to 30 minutes; a good one clears it.
+    #[test]
+    fn resnapshot_failure_backs_off_doubling_from_one_to_thirty_minutes() {
+        let (_d, db) = db();
+        let mut waits = Vec::new();
+        for i in 0..7 {
+            let now = 10_000 + i;
+            let wait = db.note_snapshot_failed(now, None).unwrap();
+            assert_eq!(db.snapshot_backoff_until().unwrap(), now + wait);
+            waits.push(wait);
+        }
+        assert_eq!(waits, vec![60, 120, 240, 480, 960, 1800, 1800]);
+        db.note_snapshot_ok(20_000).unwrap();
+        assert_eq!(
+            db.snapshot_backoff_until().unwrap(),
+            0,
+            "a good snapshot clears the back-off"
+        );
+        assert_eq!(
+            db.note_snapshot_failed(30_000, None).unwrap(),
+            60,
+            "and the steps start over"
+        );
+    }
+
+    /// A 429's Retry-After is honoured: the wait is never shorter than it (even when longer than the step).
+    #[test]
+    fn resnapshot_429_retry_after_is_honoured() {
+        let (_d, db) = db();
+        assert_eq!(db.note_snapshot_failed(5_000, Some(900)).unwrap(), 900);
+        assert_eq!(db.snapshot_backoff_until().unwrap(), 5_900);
+        // A short Retry-After does not shorten the doubled step (120 s next).
+        assert_eq!(db.note_snapshot_failed(6_000, Some(30)).unwrap(), 120);
+    }
+
+    /// dm-111: the backup pass's tree comes from the mirror: nothing before the first bootstrap, then the rows with
+    /// the cursor they are current to.
+    #[test]
+    fn resnapshot_backup_tree_rows_come_from_the_local_mirror() {
+        let (_d, db) = db();
+        assert!(db.backup_tree_rows().unwrap().is_none(), "never bootstrapped: no tree");
+        db.set_sync_cursor(42).unwrap();
+        let folder = FileEntry {
+            file_id: "f0000000-0000-4000-8000-000000000001".into(),
+            path: "Backups/dev".into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 0,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 7,
+            parent_id: Some("f0000000-0000-4000-8000-000000000000".into()),
+            item_kind: ItemKind::Folder,
+        };
+        db.upsert_file_with_contract(&folder, |c| {
+            c.parent_id = folder.parent_id.clone();
+            c.item_kind = ItemKind::Folder;
+        })
+        .unwrap();
+        let (cursor, rows) = db.backup_tree_rows().unwrap().unwrap();
+        assert_eq!(cursor, 42);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "Backups/dev");
+        assert!(rows[0].3, "a folder");
     }
 }

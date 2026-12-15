@@ -21,6 +21,7 @@ Modules 1–40, sorted by path.
 | `details.rs` | The details panel of the selected item (`.mk-det`), its facts from `FilesSource::details`. | — |
 | `dialogs.rs` | The two dialogs of the Files frames: New folder (DW-0417) and Move to (DW-0409). | — |
 | `facts.rs` | Details (DW-0411) and Version history (DW-0413): two dialogs about one file. | — |
+| `folder_open_tests.rs` | dm-149: a folder opens on the press (the route, then skeleton rows), the worker wakes the window when its answer is in, a folder read earlie | — |
 | `folder_told_tests.rs` | The source is told which folder the window shows, once per folder, and again after the session changed (`protected::poll`, the top of it): e | — |
 | `keeping.rs` | A file being kept on this PC (DW-0412): while its copy comes down, its row says how far ("Downloading, 0.7 of 1.2 MB") with a bar, its PC ma | — |
 | `keys.rs` | The Files frames' keyboard. | — |
@@ -29,20 +30,19 @@ Modules 1–40, sorted by path.
 | `list.rs` | The list of the Files frames (`.mk-listwrap`): the design system's headers and row, with what these frames add: several selected rows, Ctrl | — |
 | `local.rs` | What this PC holds of the selection: Keep on this PC, Remove from this PC, Free up space. | — |
 | `local_tests.rs` | A source that answers later (as the engine's does), and what the window draws and says of its answers: per item, from what the engine report | — |
-| `long_list.rs` | Long content and thumbnails in the Files list (DW-0420b, DW-0421): a folder of 212 items, names longer than a row, the letters that jump to | — |
+| `long_list.rs` | Long content and thumbnails in the Files list (DW-0420b, DW-0421): a folder of 212 items, names longer than a row, the letters that jump to | NAME_MAX, shortened |
 | `long_list_tests.rs` | Tests of long content and thumbnails (DW-0420b, DW-0421), on the real 212-row virtual list: the scroll, the letters that jump, the names sho | — |
+| `look_scenes.rs` | dm-193: snap scenes for the RC32 states the look review could not render. | — |
 | `menus.rs` | What the Files menus hold: the file menu (DW-0402, DW-1104), Sort (DW-0404), New (DW-0414). | — |
 | `mod.rs` | The Files frames: the list with its menus, selection, toasts and details (`FRAMES.md` is the checklist). | has_in_front, view |
 | `names.rs` | The rules for a file's or a folder's name (DW-0410, DW-0410b), the same for Rename, New folder and a move into a folder that already has the | — |
+| `nav.rs` | Back, Forward and the enclosing folder of the Files window, as the toolbar's arrows and the keys take them: one place for the steps and for | — |
+| `offline_progress_tests.rs` | Make available offline: the status bar names the running download, and the row shows its progress. | — |
+| `open_in_app_tests.rs` | w29: every open from inside the app goes to the app's own viewer first. | — |
 | `open_with_menu.rs` | DW-1562: Open With, for a Word, Excel or PowerPoint file the Office viewer shows (decision D-OV-14). | — |
 | `open_with_menu_tests.rs` | DW-1562's Open With in the Files window (`open_with_menu.rs`), over the board's fixture: when it is offered, what its submenu lists, what ea | — |
 | `outcomes.rs` | What a source says of each item of an action it answered later: one entry per item asked. | — |
+| `pins.rs` | Pinned folders in the Files window: "Pin to sidebar" / "Unpin from sidebar" in the file menu and the Details pane, and a pinned folder opene | MAX_PINS |
+| `pins_tests.rs` | Pinned folders: Pin to sidebar / Unpin from sidebar in the file menu, the sidebar's Pinned list, the limit. | — |
 | `preview.rs` | Preview in the window (DW-0408), and what it says of a file it cannot show (DW-0408b). | — |
 | `preview_panel_tests.rs` | The Preview panel over a source that answers later (as the engine's does): the panel says it is getting the preview, then shows the page or | — |
-| `protected.rs` | Protected folders in the Files window (DW-0422 to DW-0425, DW-1110): Backups as a section of its own, what one device backed up, the folder | — |
-| `protected_fixture.rs` | The board's protected folder (DW-0422 to DW-0425, DW-1110): Backups, what one device backed up, and the folder a service manages. | — |
-| `protected_tests.rs` | Tests of the protected folders (DW-0422 to DW-0425, DW-1110): the ways into Backups, and that the WINDOW refuses to move, rename or delete t | — |
-| `rename.rs` | Rename where the name is, as File Explorer does (DW-0410), and the name that is already used (DW-0410b). | — |
-| `reread.rs` | The folder the Files window shows, read again after the engine finished a check (`shell::host`, `read_again_after_a_check`), and merged into | — |
-| `reset.rs` | What the Files window forgets, and when. | — |
-| `reset_tests.rs` | What a session end forgets of the Files window's starts (review of #467, P3-1): on a lock, a sign-out and another account (`end_session`), a | — |

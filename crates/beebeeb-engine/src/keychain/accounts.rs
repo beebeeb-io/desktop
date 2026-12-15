@@ -122,7 +122,7 @@ pub(super) fn flag_path(prefix: Option<&AccountId>, flag: LockFlag) -> String {
 /// The whole name of one stored item: `<the identity's credential service>/<account path>`. On Windows it is
 /// the credential's target name; on macOS the Keychain item's service and account. The one place the two halves
 /// are joined, so a store cannot name an item outside its identity's service.
-#[cfg(any(any(test, feature = "test-support"), target_os = "macos", target_os = "windows"))]
+#[cfg(any(test, feature = "test-support", target_os = "windows"))]
 pub(super) fn item_name(service: &str, path: &str) -> String {
     format!("{service}/{path}")
 }

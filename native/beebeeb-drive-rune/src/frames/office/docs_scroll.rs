@@ -93,7 +93,12 @@ impl DocBody {
     pub fn page_rect(&self, r: &PageRect) -> [f32; 4] {
         let n = r.page.saturating_add(1).clamp(1, self.view.pages.max(1));
         let k = self.page_scale(n);
-        [r.rect.x * k, self.page_top(n) + r.rect.y * k, r.rect.w * k, r.rect.h * k]
+        [
+            r.rect.x * k,
+            self.page_top(n) + r.rect.y * k,
+            r.rect.w * k,
+            r.rect.h * k,
+        ]
     }
 
     /// The offset the asks band reads: where the stage was last seen scrolled to, or, when that is not where the page in
@@ -107,9 +112,25 @@ impl DocBody {
         }
     }
 
+    /// A lock of the screen covers the window and holds this document (item 7b): the stage is mounted again from the top
+    /// when the lock screen goes, so where it stands is kept to go back to, once.
+    pub fn keep_place(&mut self) {
+        self.restore = (self.scroll_y > 0.0).then_some(self.scroll_y);
+    }
+
+    /// The place to go back to, once (`viewport`).
+    pub fn take_restore(&mut self) -> Option<f32> {
+        self.restore.take()
+    }
+
     /// The stage was scrolled to `y` (points from the content's top). `true`: the page in view or the band moved, and
     /// the view runs again; `false`: nothing the view draws changed.
     pub fn scrolled_to(&mut self, y: f32, heights: &[f32]) -> bool {
+        // The stage just mounted again at the top, and the place it is to go back to is not set yet: that is not where
+        // the person scrolled to.
+        if self.restore.is_some() {
+            return false;
+        }
         let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
         let page = page_at(heights, y);
         if page == self.page && (y - self.scroll_y).abs() < SCROLL_STEP {
@@ -169,6 +190,24 @@ pub fn viewport(pages: El, stage_y: Option<f32>, heights: Rc<[f32]>, t: &Theme) 
     }
     col()
         .key(STAGE)
+        // The fit-page zoom follows the stage's size (the window, the outline pane) until the user picks a zoom; a
+        // change runs the view again, so the tiles are asked at the new scale.
+        .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            // The recovery banner above the stage takes room the page was never meant to lose: the fit counts it back
+            // in, so the zoom is the same with the banner and without it (84 % stayed 84 %, not 77 %).
+            let room = viewers::ui(s).map_or(0.0, |ui| super::super::edit::recovery::room(ui));
+            if !viewers::doc_mut(s).is_some_and(|d| d.refit(r[2], r[3] + room)) {
+                // The stage came back after a lock of the screen: it goes where it stood (the zoom is the document's
+                // own and was not touched; a fit zoom that changed with the window shows the page from its top, below).
+                match viewers::doc_mut(s).and_then(DocBody::take_restore) {
+                    Some(y) => tx.scroll_to_instant(STAGE, 0.0, y),
+                    None => tx.live_only(),
+                }
+            } else if let Some(d) = viewers::doc_mut(s) {
+                d.restore = None;
+                show_page(d, tx);
+            }
+        })
         .role("group")
         .label("Document")
         .grow(1.0)

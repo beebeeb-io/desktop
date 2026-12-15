@@ -33,7 +33,6 @@ impl EngineBridge {
             transfers: crate::transfer_progress::TransferBoard::new(),
             stopping,
             thumbnails_pending: std::sync::Mutex::new(HashSet::new()),
-            ops_in_flight: std::sync::Mutex::new(HashSet::new()),
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
@@ -274,7 +273,10 @@ impl EngineBridge {
             resume.done.fetch_max(asked, Ordering::SeqCst);
             // dc-136d: a sign-in or an unlock put a key in memory (also a rotated one, which reaches this PC only
             // this way): the names no earlier key opened are tried again. Best effort: a failure keeps the marks.
-            if let Err(error) = self.db.retry_unreadable_names() {
+            // mac-250: only when the key is not the one the marks were last tried under; asking at every launch made a
+            // whole-tree re-snapshot at every launch for names no key opens.
+            let key_tag = crate::state_db::unlock_key_tag(self.api.master_key());
+            if let Err(error) = self.db.retry_unreadable_names_for_key(&key_tag) {
                 tracing::warn!(%error, "could not ask to read the unreadable names again after the unlock");
             }
         }
@@ -343,10 +345,12 @@ impl EngineBridge {
 
     /// w36: `op_id` is this step's to send until the guard drops, or `None`: another step is sending it.
     pub(super) fn begin_op(&self, op_id: &str) -> Option<OpInFlight<'_>> {
-        let mut in_flight = self.ops_in_flight.lock().unwrap_or_else(|p| p.into_inner());
-        in_flight.insert(op_id.to_string()).then(|| OpInFlight {
-            ops: &self.ops_in_flight,
-            op_id: op_id.to_string(),
+        // Keyed by the database too: two engines (tests) can hold the same op id.
+        let key = format!("{}\u{0}{op_id}", self.db.file_key());
+        let mut in_flight = OPS_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        in_flight.insert(key.clone()).then(|| OpInFlight {
+            ops: &OPS_IN_FLIGHT,
+            op_id: key,
         })
     }
 
@@ -554,6 +558,9 @@ impl EngineBridge {
                     }
                     let words = protected_folder_refusal(&error).unwrap_or_default();
                     self.restore_after_protected_refusal(&op, sync_root, &words);
+                    // The Files window moved the row when it queued the op; the server will never have the change.
+                    #[cfg(target_os = "macos")]
+                    self.put_back_a_refused_rename(&op, &mut outcome);
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                 }
                 Err(error) => {
@@ -579,6 +586,14 @@ impl EngineBridge {
                     } else {
                         AttemptState::FinderWriteFinal
                     };
+                    // Fix-all 2, item 17 (a Mac): a rename or move the server refused for good. Its row was moved by
+                    // the Files window when the op was queued, and it holds against the server's rows until the op is
+                    // gone or put back: the old place comes back here, with the file under a folder's new name.
+                    #[cfg(target_os = "macos")]
+                    let refused_rename = !completed
+                        && is_final_refusal(class, &error)
+                        // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
+                        && !(error_http_status(&error) == Some(404) && self.create_not_landed(&op));
                     match failed_attempt_rule(class, stage) {
                         FailedAttemptRule::Pause(reason) => {
                             if !self.db.record_pause_claimed(
@@ -590,6 +605,10 @@ impl EngineBridge {
                             )? {
                                 log_queue_state_moved(&op.op_id, "pause");
                                 continue;
+                            }
+                            #[cfg(target_os = "macos")]
+                            if refused_rename {
+                                self.put_back_a_refused_rename(&op, &mut outcome);
                             }
                             outcome.paused_op_ids.push(op.op_id);
                         }
@@ -652,6 +671,12 @@ impl EngineBridge {
                                 // and the attempt's transaction settled the row (spec §9.2).
                                 outcome.invalidated_item_ids.extend(op.file_id.clone());
                             }
+                            // A rename or move the server answered for good (a 403 never gets here: it pauses), or one
+                            // given up, is not coming: the old place is the server's.
+                            #[cfg(target_os = "macos")]
+                            if refused_rename || (uses_up_attempts && attempts >= op.max_attempts) {
+                                self.put_back_a_refused_rename(&op, &mut outcome);
+                            }
                             outcome.retried_op_ids.push(op.op_id);
                         }
                     }
@@ -660,6 +685,46 @@ impl EngineBridge {
         }
 
         Ok(outcome)
+    }
+
+    /// mac-276: the item (or its folder) of `op` still has a create waiting in the queue.
+    #[cfg(target_os = "macos")]
+    fn create_not_landed(&self, op: &PendingOperation) -> bool {
+        let Some(file_id) = op.file_id.as_deref() else {
+            return false;
+        };
+        self.db
+            .has_queued_create_for(file_id, op.parent_id.as_deref())
+            .unwrap_or(false)
+    }
+
+    /// Fix-all 2, item 17 (a Mac): `op` is a rename or move of the Files window that the server will never have (it
+    /// refused it for good, or the attempts are used up). The window moved the row when it queued the op, so the old
+    /// place is put back here (`StateDb::revert_app_rename`: the row and a folder's descendants, the change logged
+    /// for Finder, the hold on the row let go), and the item is signalled by the caller's `invalidated_item_ids`.
+    /// The op stays in the queue for the words the window has for a change that was not sent. Never a Windows rename.
+    #[cfg(target_os = "macos")]
+    fn put_back_a_refused_rename(&self, op: &PendingOperation, outcome: &mut TransferLoopOutcome) {
+        if !matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
+            return;
+        }
+        match self.db.revert_app_rename(op) {
+            Ok(true) => {
+                // Zero-knowledge: the op and the item by id only.
+                tracing::warn!(
+                    op_id = %op.op_id,
+                    file_id = op.file_id.as_deref().unwrap_or_default(),
+                    "a refused rename or move was put back"
+                );
+                outcome.invalidated_item_ids.extend(op.file_id.clone());
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                op_id = %op.op_id,
+                error = %error,
+                "a refused rename or move could not be put back"
+            ),
+        }
     }
 
     /// LD-0113 §6.3: after the server refused `op` as a change of a protected folder. A trash put the
@@ -908,6 +973,16 @@ impl EngineBridge {
     }
 }
 
+/// Fix-all 2, item 17 (a Mac): the server answered the Files window's rename or move for good, so asking again does not
+/// change it: a refusal of permission (403), or any other 4xx but the ones that wait or sign in again (401, 408, 425,
+/// 429). A network failure, a 5xx and a lock are not: they are retried, and the row keeps the name the window gave it.
+#[cfg(target_os = "macos")]
+fn is_final_refusal(class: OperationFailureClass, error: &anyhow::Error) -> bool {
+    class == OperationFailureClass::Permission
+        || error_http_status(error)
+            .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 401 | 408 | 425 | 429))
+}
+
 /// LD-0113: the server's words when `error` is its refusal of a change of a protected folder
 /// (`409 protected_folder`); `None` for any other error.
 fn protected_folder_refusal(error: &anyhow::Error) -> Option<String> {
@@ -915,6 +990,11 @@ fn protected_folder_refusal(error: &anyhow::Error) -> Option<String> {
 }
 
 /// w36: one op a queue step is sending ([`EngineBridge::begin_op`]); dropping it lets the next step take the op again.
+/// mac-247: the ops a step is sending, process-wide: a save sends its own upload at once from its own bridge while the
+/// runner's loop has another, and the two must never both send one op.
+static OPS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
 pub(super) struct OpInFlight<'a> {
     ops: &'a std::sync::Mutex<HashSet<String>>,
     op_id: String,

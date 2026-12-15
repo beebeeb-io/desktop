@@ -2,19 +2,29 @@
 //! query, and push/pull the encrypted shards. Must not touch the UI or decide Finder revealability.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use beebeeb_core::kdf::MasterKey;
 use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, EncryptedShard, SearchIndex, tokenize};
-use beebeeb_core::search_sync::{self, ShardCoord, ShardRef};
 use serde::Serialize;
 
 use crate::api_client::{ApiClient, SearchShardRef};
 use crate::state_db::{Namespace, StateDb};
+
+mod digest;
+mod push;
+#[cfg(test)]
+mod push_tests;
+
+use digest::BucketDigests;
+use push::sync_local_index_to_store;
+pub use push::{
+    CapReached, MAX_REQUESTS_PER_WINDOW, REQUEST_WINDOW, RequestBudget, SearchClock, SearchSyncState, SystemClock,
+    is_cap_reached,
+};
 
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
@@ -143,6 +153,10 @@ pub struct SearchIndexSyncSummary {
     pub get_count: usize,
     pub delete_count: usize,
     pub num_shards: u32,
+    /// Pages still to put when the pass ended (0 when it finished).
+    pub pages_left: usize,
+    /// Requests the pass made, the manifest's included.
+    pub requests: usize,
 }
 
 pub fn syncing_response(query: String) -> DesktopSearchResponse {
@@ -213,6 +227,8 @@ pub struct IncrementalLocalIndex {
     local: Option<LocalSearchIndex>,
     /// Bumped when a name was added, renamed or removed: what the shard sync needs to run for.
     generation: u64,
+    /// What each bucket holds, kept in step with `local` (see [`BucketDigests`]): what the push compares.
+    digests: BucketDigests,
 }
 
 impl IncrementalLocalIndex {
@@ -222,38 +238,46 @@ impl IncrementalLocalIndex {
 
     /// Bring the index up to date with `state.db`; returns how many names changed (0 = nothing to sync).
     pub fn refresh(&mut self, db: &StateDb) -> anyhow::Result<usize> {
-        let fresh = collect_records(db)?;
+        Ok(self.apply(collect_records(db)?))
+    }
+
+    /// The part of [`refresh`](Self::refresh) that needs no database: bring the index to the rows `fresh`.
+    fn apply(&mut self, fresh: BTreeMap<String, LocalSearchRecord>) -> usize {
         let Some(local) = self.local.as_mut() else {
             let changed = fresh.len();
             let pairs: Vec<(String, String)> = fresh.iter().map(|(id, r)| (id.clone(), r.name.clone())).collect();
-            self.local = Some(LocalSearchIndex {
+            let local = LocalSearchIndex {
                 index: SearchIndex::build(&pairs, DEFAULT_NUM_SHARDS),
                 records: fresh,
-            });
+            };
+            self.digests = BucketDigests::scan(&local);
+            self.local = Some(local);
             self.generation += 1;
-            return Ok(changed);
+            return changed;
         };
+        let LocalSearchIndex { index, records } = local;
         let mut changed = 0usize;
-        let gone: Vec<String> = local
-            .records
-            .keys()
-            .filter(|id| !fresh.contains_key(*id))
-            .cloned()
-            .collect();
+        let gone: Vec<String> = records.keys().filter(|id| !fresh.contains_key(*id)).cloned().collect();
         for id in gone {
-            local.index.remove(&id);
-            local.records.remove(&id);
+            index.remove(&id);
+            if let Some(old) = records.remove(&id) {
+                self.digests.toggle(index, &id, &old.name);
+            }
             changed += 1;
         }
         for (id, record) in fresh {
-            match local.records.get(&id) {
+            match records.get(&id) {
                 Some(old) if *old == record => {}
                 Some(old) if old.name == record.name => {
-                    local.records.insert(id, record);
+                    records.insert(id, record);
                 }
-                _ => {
-                    local.index.upsert(&id, &record.name);
-                    local.records.insert(id, record);
+                old => {
+                    if let Some(old) = old {
+                        self.digests.toggle(index, &id, &old.name);
+                    }
+                    index.upsert(&id, &record.name);
+                    self.digests.toggle(index, &id, &record.name);
+                    records.insert(id, record);
                     changed += 1;
                 }
             }
@@ -261,7 +285,7 @@ impl IncrementalLocalIndex {
         if changed > 0 {
             self.generation += 1;
         }
-        Ok(changed)
+        changed
     }
 
     pub fn local(&self) -> Option<&LocalSearchIndex> {
@@ -270,6 +294,10 @@ impl IncrementalLocalIndex {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn digests(&self) -> &BucketDigests {
+        &self.digests
     }
 }
 
@@ -342,309 +370,14 @@ async fn load_remote_index_from_store(store: &impl SearchShardStore) -> anyhow::
     )?))
 }
 
-/// Hard cap on search-index requests one device may make in [`REQUEST_WINDOW`]. A full first push of a large
-/// account is two requests per shard page (about 130 for 64 buckets), so the cap leaves room for that once and
-/// for a few incremental passes, but stops any loop long before it can hold the account's rate tier at its ceiling.
-pub const MAX_REQUESTS_PER_WINDOW: usize = 400;
-pub const REQUEST_WINDOW: Duration = Duration::from_secs(600);
-const RETRY_BACKOFF_FIRST: Duration = Duration::from_secs(60);
-const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
-
-/// A sliding-window request budget shared by every call a device makes to the search-index endpoints.
-#[derive(Debug)]
-pub struct RequestBudget {
-    cap: usize,
-    window: Duration,
-    stamps: Mutex<VecDeque<Instant>>,
-}
-
-impl RequestBudget {
-    pub fn new(cap: usize, window: Duration) -> Self {
-        Self {
-            cap,
-            window,
-            stamps: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    /// Count one request, or refuse it (and log) when the window is full.
-    fn take(&self) -> anyhow::Result<()> {
-        let now = Instant::now();
-        let mut stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
-        while stamps.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
-            stamps.pop_front();
-        }
-        if stamps.len() >= self.cap {
-            tracing::warn!(
-                cap = self.cap,
-                window_secs = self.window.as_secs(),
-                "search-index request cap reached; no further shard requests until the window slides"
-            );
-            anyhow::bail!("search-index request cap reached");
-        }
-        stamps.push_back(now);
-        Ok(())
-    }
-}
-
-/// A store that counts every request against a [`RequestBudget`] before it is made.
-struct BudgetedStore<'a, S> {
-    inner: &'a S,
-    budget: &'a RequestBudget,
-}
-
-impl<S: SearchShardStore> SearchShardStore for BudgetedStore<'_, S> {
-    fn master_key_bytes(&self) -> [u8; 32] {
-        self.inner.master_key_bytes()
-    }
-    fn fetch_manifest<'a>(&'a self) -> StoreFuture<'a, Vec<SearchShardRef>> {
-        Box::pin(async move {
-            self.budget.take()?;
-            self.inner.fetch_manifest().await
-        })
-    }
-    fn get_shard<'a>(&'a self, bucket: u32, page: u32) -> StoreFuture<'a, Option<Vec<u8>>> {
-        Box::pin(async move {
-            self.budget.take()?;
-            self.inner.get_shard(bucket, page).await
-        })
-    }
-    fn put_shard<'a>(&'a self, shard: EncryptedShard) -> StoreFuture<'a, SearchShardRef> {
-        Box::pin(async move {
-            self.budget.take()?;
-            self.inner.put_shard(shard).await
-        })
-    }
-    fn delete_shard<'a>(&'a self, bucket: u32, page: u32) -> StoreFuture<'a, ()> {
-        Box::pin(async move {
-            self.budget.take()?;
-            self.inner.delete_shard(bucket, page).await
-        })
-    }
-}
-
-/// What one device keeps between ticks to decide whether the shard sync has anything to do.
-///
-/// A sync runs only when the local names changed since the last SUCCESSFUL push (`pushed`), and only the buckets
-/// those names touch are written. A failed sync is retried after a growing pause, never on the next tick, and
-/// every request counts against a per-device budget.
-pub struct SearchSyncState {
-    /// id -> name as last pushed; `None` until the first successful push.
-    pushed: Option<BTreeMap<String, String>>,
-    failures: u32,
-    retry_after: Option<Instant>,
-    budget: RequestBudget,
-}
-
-impl Default for SearchSyncState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SearchSyncState {
-    pub fn new() -> Self {
-        Self::with_budget(RequestBudget::new(MAX_REQUESTS_PER_WINDOW, REQUEST_WINDOW))
-    }
-
-    pub fn with_budget(budget: RequestBudget) -> Self {
-        Self {
-            pushed: None,
-            failures: 0,
-            retry_after: None,
-            budget,
-        }
-    }
-
-    fn up_to_date(&self, local: &LocalSearchIndex) -> bool {
-        self.pushed.as_ref().is_some_and(|pushed| {
-            pushed.len() == local.records.len()
-                && local
-                    .records
-                    .iter()
-                    .all(|(id, r)| pushed.get(id).is_some_and(|name| *name == r.name))
-        })
-    }
-
-    /// Sync the local index to the server if names changed since the last successful push and no backoff is
-    /// running. Makes no request at all otherwise.
-    pub async fn sync_if_due(
-        &mut self,
-        db: &StateDb,
-        index: &IncrementalLocalIndex,
-        store: &impl SearchShardStore,
-    ) -> Option<anyhow::Result<SearchIndexSyncSummary>> {
-        let local = index.local()?;
-        if self.up_to_date(local) {
-            return None;
-        }
-        if self.retry_after.is_some_and(|t| Instant::now() < t) {
-            return None;
-        }
-        let budgeted = BudgetedStore {
-            inner: store,
-            budget: &self.budget,
-        };
-        let result = sync_local_index_to_store(db, local, &budgeted, self.pushed.as_ref()).await;
-        match &result {
-            Ok(_) => {
-                self.pushed = Some(
-                    local
-                        .records
-                        .iter()
-                        .map(|(id, r)| (id.clone(), r.name.clone()))
-                        .collect(),
-                );
-                self.failures = 0;
-                self.retry_after = None;
-            }
-            Err(_) => {
-                self.failures = self.failures.saturating_add(1);
-                let pause = RETRY_BACKOFF_FIRST
-                    .saturating_mul(1u32 << self.failures.saturating_sub(1).min(10))
-                    .min(RETRY_BACKOFF_MAX);
-                self.retry_after = Some(Instant::now() + pause);
-            }
-        }
-        Some(result)
-    }
-}
-
+/// Push the local names once, now, whatever the request cap: the whole index as this device has it, merged with what
+/// other devices put on the server. The engine's own push is [`SearchSyncState`].
 pub async fn sync_local_index_to_remote(
     db: &StateDb,
     local: &LocalSearchIndex,
     api: &ApiClient,
 ) -> anyhow::Result<SearchIndexSyncSummary> {
-    sync_local_index_to_store(db, local, api, None).await
-}
-
-/// Push the local names. `pushed` is what this device last pushed: with it only the names that differ are applied
-/// and only the buckets they touch are written (first push: every bucket, remote-only stale pages deleted).
-async fn sync_local_index_to_store(
-    db: &StateDb,
-    local: &LocalSearchIndex,
-    store: &impl SearchShardStore,
-    pushed: Option<&BTreeMap<String, String>>,
-) -> anyhow::Result<SearchIndexSyncSummary> {
-    let master_key = MasterKey::from_bytes(store.master_key_bytes());
-    let remote_manifest = store.fetch_manifest().await?;
-    let partial = db
-        .list_owned_key_records()?
-        .iter()
-        .any(|r| r.blocked_fingerprint.is_some());
-    let mut remote_shards = Vec::new();
-    for coord in &remote_manifest {
-        if let Some(blob) = store.get_shard(coord.bucket, coord.page).await? {
-            let shard = EncryptedShard {
-                bucket: coord.bucket,
-                page: coord.page,
-                blob,
-            };
-            if SearchIndex::from_encrypted_shards(&master_key, std::slice::from_ref(&shard), DEFAULT_NUM_SHARDS).is_ok()
-            {
-                remote_shards.push(shard);
-            } else if partial {
-                anyhow::bail!("owner index rebuild deferred until listing is complete");
-            }
-        } else if partial {
-            anyhow::bail!("owner index rebuild deferred until listing is complete");
-        }
-    }
-    let mut index = SearchIndex::from_encrypted_shards(&master_key, &remote_shards, DEFAULT_NUM_SHARDS)?;
-    // Buckets whose content really changes. A name this device already pushed is not applied again.
-    let mut dirty: BTreeSet<u32> = BTreeSet::new();
-    // Preserve readable entries from concurrent devices, and replay only known
-    // local names/removals. Unavailable rows are not deletion instructions.
-    for entry in db.list_owned_key_records()? {
-        if !partial && db.get_file(&entry.file_id)?.is_none() {
-            dirty.extend(index.remove(&entry.file_id));
-        }
-    }
-    if let Some(pushed) = pushed {
-        if !partial {
-            for id in pushed.keys().filter(|id| !local.records.contains_key(*id)) {
-                dirty.extend(index.remove(id));
-            }
-        }
-        for (id, entry) in &local.records {
-            if pushed.get(id) != Some(&entry.name) {
-                dirty.extend(index.upsert(id, &entry.name));
-            }
-        }
-    } else {
-        for (id, entry) in &local.records {
-            dirty.extend(index.upsert(id, &entry.name));
-        }
-        dirty.extend(remote_manifest.iter().map(|r| r.bucket));
-    }
-    let encrypted = index.encrypt_buckets(&master_key, &dirty)?;
-
-    let remote_versions: BTreeMap<(u32, u32), i64> = remote_manifest
-        .iter()
-        .map(|r| ((r.bucket, r.page), r.version))
-        .collect();
-    let local_refs: Vec<ShardRef> = encrypted
-        .iter()
-        .map(|s| ShardRef {
-            bucket: s.bucket,
-            page: s.page,
-            version: remote_versions
-                .get(&(s.bucket, s.page))
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1),
-        })
-        .collect();
-    // Only the dirty buckets are authoritative: remote pages of other buckets are not ours to delete.
-    let remote_refs: Vec<ShardRef> = remote_manifest
-        .iter()
-        .filter(|r| dirty.contains(&r.bucket))
-        .map(to_core_shard_ref)
-        .collect();
-    let plan = search_sync::diff_manifest(&local_refs, &remote_refs, true);
-
-    let shard_map: BTreeMap<ShardCoord, EncryptedShard> = encrypted
-        .into_iter()
-        .map(|s| {
-            (
-                ShardCoord {
-                    bucket: s.bucket,
-                    page: s.page,
-                },
-                s,
-            )
-        })
-        .collect();
-
-    let mut put_count = 0usize;
-    for coord in &plan.to_put {
-        if let Some(shard) = shard_map.get(coord) {
-            store.put_shard(shard.clone()).await?;
-            put_count += 1;
-        }
-    }
-    let mut delete_count = 0usize;
-    for coord in &plan.to_delete {
-        store.delete_shard(coord.bucket, coord.page).await?;
-        delete_count += 1;
-    }
-
-    Ok(SearchIndexSyncSummary {
-        indexed_file_count: local.index.file_count(),
-        remote_manifest_count: remote_manifest.len(),
-        put_count,
-        get_count: remote_manifest.len(),
-        delete_count,
-        num_shards: DEFAULT_NUM_SHARDS,
-    })
-}
-
-fn to_core_shard_ref(r: &SearchShardRef) -> ShardRef {
-    ShardRef {
-        bucket: r.bucket,
-        page: r.page,
-        version: r.version,
-    }
+    sync_local_index_to_store(db, local, api).await
 }
 
 fn compare_records_for_query(a: &LocalSearchRecord, b: &LocalSearchRecord, query: &str) -> Ordering {
@@ -970,7 +703,6 @@ mod tests {
                 &db,
                 &super::build_local_index(&db).unwrap(),
                 &store,
-                None,
             ))
             .expect("sync local index");
 
@@ -1146,6 +878,128 @@ mod tests {
         let result = rt.block_on(capped.sync_if_due(&db, &index, &store)).unwrap();
         assert!(result.is_err());
         assert_eq!(store.requests().len() - before, 5);
+    }
+
+    /// A tenth of `LargeAccount::REFERENCE` as a PC holds it after its sync: ids of the real shape, names of the
+    /// fixture's shape (two words, a number, an extension), over fifty folders. Returns the count of files.
+    fn tenth_of_reference_db() -> (tempfile::TempDir, StateDb, usize) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let n = crate::test_api::large_account::LargeAccount::REFERENCE.files / 10;
+        for (i, (id, name)) in super::push_tests::reference_names(n).iter().enumerate() {
+            seed_file(&db, id, &format!("Dir{}/{name}", i % 50), ItemKind::File);
+        }
+        (dir, db, n)
+    }
+
+    /// The device as it is a window later (its budget is free again) and, for a restart, with nothing in memory.
+    fn a_device_in_a_new_window(cap: usize) -> super::SearchSyncState {
+        super::SearchSyncState::resumable_with_budget(super::RequestBudget::new(
+            cap,
+            std::time::Duration::from_secs(600),
+        ))
+    }
+
+    fn shard_page_requests(store: &FixtureSearchStore, method: &str) -> usize {
+        store
+            .requests()
+            .iter()
+            .filter(|r| r.method == method && r.path != "/api/v1/search-index/shards")
+            .count()
+    }
+
+    /// Fix-all 2 item 16: on a large account the first push needs more requests than one window allows. Each window
+    /// must carry it further; it used to start again from the manifest and read back every page it had put, so it spent
+    /// the whole cap on reads and the index on the server never got complete. A tenth of the account, a tenth of the
+    /// cap (the production account is about nine times the reference, and its pages are about three cap-windows).
+    #[test]
+    fn a_push_cut_by_the_cap_is_finished_in_the_windows_that_follow() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (_dir, db, files) = tenth_of_reference_db();
+        let store = FixtureSearchStore::new([9u8; 32], "tok");
+        let mut index = super::IncrementalLocalIndex::new();
+        index.refresh(&db).unwrap();
+        let cap = super::MAX_REQUESTS_PER_WINDOW / 10;
+        for _window in 0..12 {
+            let mut device = a_device_in_a_new_window(cap);
+            let _ = rt.block_on(device.sync_if_due(&db, &index, &store));
+        }
+        let on_server = rt
+            .block_on(super::load_remote_index_from_store(&store))
+            .unwrap()
+            .map_or(0, |index| index.file_count());
+        assert_eq!(
+            on_server, files,
+            "twelve windows of {cap} requests later the server's index must hold every file"
+        );
+    }
+
+    /// Fix-all 2 item 16: an app that is started again with nothing changed must not push the index again.
+    #[test]
+    fn a_restart_of_a_settled_device_makes_one_request_at_most() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (_dir, db, _files) = tenth_of_reference_db();
+        let store = FixtureSearchStore::new([9u8; 32], "tok");
+        let mut index = super::IncrementalLocalIndex::new();
+        index.refresh(&db).unwrap();
+        let mut first = super::SearchSyncState::resumable();
+        rt.block_on(first.sync_if_due(&db, &index, &store)).unwrap().unwrap();
+        let settled = store.requests().len();
+        assert!(settled > 60, "the first start pushes the index: {settled} requests");
+
+        // The app is started again: the local index is built from `state.db`, the sync state has nothing in memory.
+        let mut index = super::IncrementalLocalIndex::new();
+        index.refresh(&db).unwrap();
+        let mut second = super::SearchSyncState::resumable();
+        let _ = rt.block_on(second.sync_if_due(&db, &index, &store));
+        let after_restart = store.requests().len() - settled;
+        assert!(
+            after_restart <= 1,
+            "a restart with nothing changed made {after_restart} requests (the pages put: {})",
+            shard_page_requests(&store, "PUT")
+        );
+    }
+
+    /// Fix-all 2 item 16: a rename on a settled account reads back only the buckets it touches (none of its pages
+    /// is a page another device wrote), and writes only those.
+    #[test]
+    fn a_rename_on_a_settled_large_account_reads_back_no_page() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (_dir, db, _files) = tenth_of_reference_db();
+        let store = FixtureSearchStore::new([9u8; 32], "tok");
+        let mut index = super::IncrementalLocalIndex::new();
+        let mut device = super::SearchSyncState::new();
+        index.refresh(&db).unwrap();
+        let first = rt.block_on(device.sync_if_due(&db, &index, &store)).unwrap().unwrap();
+        let gets_before = shard_page_requests(&store, "GET");
+
+        seed_file(
+            &db,
+            "b0000004-0025-4000-8000-000000000007",
+            "Dir7/renamed zzz.txt",
+            ItemKind::File,
+        );
+        index.refresh(&db).unwrap();
+        let second = rt.block_on(device.sync_if_due(&db, &index, &store)).unwrap().unwrap();
+        let read_back = shard_page_requests(&store, "GET") - gets_before;
+        assert!(
+            second.put_count >= 1 && second.put_count < first.put_count / 2,
+            "{second:?}"
+        );
+        assert_eq!(
+            read_back, 0,
+            "a rename read back {read_back} pages of the {} on the server",
+            second.remote_manifest_count
+        );
     }
 
     #[derive(Clone, Debug)]

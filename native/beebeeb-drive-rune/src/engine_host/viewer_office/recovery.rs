@@ -14,10 +14,10 @@
 //! BLOCKS: the disk, on the window's thread for a blob of a document (small next to a decrypt; the host's snapshot
 //! cadence is seconds). Must not: log a name, a path or a byte.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused};
+use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused, split_content_id, stamp_content_id};
 use beebeeb_engine::app::{CredentialStores, Engine};
 
 use super::*;
@@ -94,16 +94,156 @@ pub(crate) struct Tap {
     recovery: Recovery,
     file_id: String,
     base: i64,
+    /// The content id the saved document has (`None`: no save holds the session's document, e.g. a restored draft).
+    clean: Option<u64>,
+    /// The content id the editor last answered.
+    last: Option<u64>,
+    /// A draft of the file may be on disk: this session wrote one, or the file had one when it opened (an older
+    /// session's, a crash's). Back at the saved content, any such draft is dropped. Not set for a restored session.
+    kept: bool,
+    /// The one lock every writer of this session's draft and a Discard share ([`Gate`]).
+    gate: Arc<Gate>,
+}
+
+/// Whether this session may still write its file's draft, behind ONE lock that is held across every write and across
+/// the Discard's mute-and-delete. A Discard (the leave question's, the quit question's, the banner's) mutes first and
+/// deletes after, both under the lock: a write already in progress on another thread (the flush a lock or a quit asks
+/// for runs on the host's worker) finishes before the delete and is deleted by it, and a write that starts later finds
+/// the gate muted and writes nothing. A flag read and then written (check, then act) left that gap: the write passed
+/// the check, the Discard muted and deleted, and the write then put the draft back (mac-268).
+pub(crate) struct Gate {
+    muted: Mutex<bool>,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate { muted: Mutex::new(false) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.muted.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Tap {
     pub(crate) fn new(recovery: Recovery, file_id: &str, base: i64) -> Tap {
-        Tap { recovery, file_id: file_id.to_string(), base }
+        // A fresh session starts on the saved document, content id 0.
+        Tap {
+            recovery,
+            file_id: file_id.to_string(),
+            base,
+            clean: Some(0),
+            last: None,
+            kept: true,
+            gate: Arc::new(Gate::new()),
+        }
     }
 
-    /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on.
-    pub(crate) fn keep(&self, bytes: &Zeroizing<Vec<u8>>) {
-        let _ = self.recovery.keep(&self.file_id, self.base, bytes);
+    /// The flush door for this session (see [`Recovery::sink`]); silent after [`Tap::discarded`]. The write is made
+    /// under the gate's lock, so a Discard that runs meanwhile waits for it and then deletes what it wrote.
+    pub(crate) fn sink(&self, stamped: bool) -> crate::engine_host::office_host::FlushSink {
+        let inner = self.recovery.sink(&self.file_id, self.base, stamped);
+        let gate = self.gate.clone();
+        Arc::new(move |bytes, content| {
+            let muted = gate.lock();
+            if !*muted {
+                inner(bytes, content);
+            }
+        })
+    }
+
+    /// The view was held across a lock of the screen and the same lock opened: the blob calls, and the door a lock seals
+    /// through, are for the session now. The gate (a Discard's mute) is the session's own and stays as it is.
+    pub(crate) fn rebind(&self, session: SessionGeneration) {
+        self.recovery.rebind(session);
+    }
+
+    /// Discard was chosen for this file: the gate is muted, then the draft is deleted, under the gate's lock. No
+    /// draft of this session is written until an edit is sent after it ([`Tap::edit_sent`]): a snapshot that was
+    /// already on its way, the flush at a lock or a quit, and the answer of an edit sent before it all find the gate
+    /// muted. The editor that closes with this is never offered its draft again.
+    pub(crate) fn discarded(&mut self) {
+        let mut muted = self.gate.lock();
+        *muted = true;
+        self.recovery.discard(&self.file_id);
+        self.kept = false;
+    }
+
+    /// An edit of the document was sent: what it changes is the person's own to keep, so drafts are written again.
+    /// (The answer of an edit sent BEFORE a Discard does not unmute: it is the same text the person discarded.)
+    pub(crate) fn edit_sent(&mut self) {
+        *self.gate.lock() = false;
+    }
+
+    /// The session's document is the restored draft: no content id of it is a saved one.
+    pub(crate) fn not_clean(&mut self) {
+        self.clean = None;
+    }
+
+    fn is_clean(&self) -> bool {
+        self.clean.is_some() && self.last == self.clean
+    }
+
+    fn drop_draft(&mut self) {
+        if self.kept {
+            self.recovery.discard(&self.file_id);
+            self.kept = false;
+        }
+    }
+
+    /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on. Nothing is
+    /// kept while the editor's content is the saved one (a late snapshot of an earlier state is not a draft).
+    pub(crate) fn keep(&mut self, bytes: &Zeroizing<Vec<u8>>) {
+        if self.is_clean() {
+            return;
+        }
+        // The content id stamps the draft only while the session's document is the opened version's (a restored
+        // draft's ids mean nothing against a saved version).
+        let content = self.clean.and(self.last);
+        let muted = self.gate.lock();
+        if *muted {
+            return;
+        }
+        if self.recovery.keep_at(&self.file_id, self.base, content, bytes) {
+            self.kept = true;
+        }
+    }
+
+    /// The editor answered content id `content`: back at the saved one, the draft is dropped.
+    pub(crate) fn edited(&mut self, content: u64) {
+        self.last = Some(content);
+        if self.is_clean() {
+            self.drop_draft();
+        }
+    }
+
+    /// The server confirmed a save of content id `content` (`Settled::Saved`): that is the saved document now. Never
+    /// at the handover of the bytes: a save that answers Conflict or fails leaves the draft as the only copy.
+    pub(crate) fn saved(&mut self, content: u64) {
+        self.clean = Some(content);
+        if self.is_clean() {
+            self.drop_draft();
+        }
+    }
+
+    /// A save of content id `content` is stored on this PC, not sent yet (`Settled::Queued`): nothing is unsaved, but
+    /// the draft on disk is the landing check's to drop (`discard_blob_before`), once the upload is in Beebeeb.
+    pub(crate) fn queued(&mut self, content: u64) {
+        self.clean = Some(content);
+        self.kept = false;
+    }
+
+    /// Edits no confirmed save holds.
+    #[cfg(test)]
+    pub(crate) fn unsaved(&self) -> bool {
+        !self.is_clean()
+    }
+
+    /// The editor closes: a draft equal to the saved document goes.
+    pub(crate) fn closing(&mut self) {
+        if self.is_clean() {
+            self.drop_draft();
+        }
     }
 }
 
@@ -117,19 +257,52 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     /// When this PC's kept editing of `file_id` is from (the offer). Only for the editor of that file.
     pub(in crate::engine_host::viewer) fn office_recovery(&self, file_id: &str) -> Option<RecoveryOffer> {
-        self.office_recovery_store()?.offer(file_id)
+        // A fresh editing session of the file starts on the opened version at content id 0.
+        let opened = self
+            .office
+            .shown
+            .as_ref()
+            .filter(|shown| shown.file_id == file_id && !shown.ended)
+            .map(|shown| (shown.base, 0u64));
+        self.office_recovery_store()?.offer_against(file_id, opened)
     }
 
     /// The account's kept editings, newest first, for the notice after unlock (the shell's hook calls this).
     pub(in crate::engine_host::viewer) fn office_recovery_pending(&self) -> Vec<Pending> {
-        self.office_recovery_store().map(|store| store.pending()).unwrap_or_default()
+        self.office_recovery_store()
+            .map(|store| store.pending())
+            .unwrap_or_default()
     }
 
-    /// Drop the kept editing of `file_id`.
+    /// Drop the kept editing of `file_id`. The open editor of the file goes first: its draft door is muted and the
+    /// draft deleted under one lock (`Tap::discarded`), so no write of it (a snapshot on its way, the flush a lock or a
+    /// quit asks for) can come after the delete. Then the store is asked once more, for a draft this editor did not
+    /// write (an older session's, a crash's): the door is already shut, so that delete is the last word.
     pub(in crate::engine_host::viewer) fn office_discard_recovery(&mut self, file_id: &str) {
+        if let Some(view) = self
+            .office
+            .shown
+            .as_mut()
+            .filter(|shown| shown.file_id == file_id)
+            .and_then(|shown| shown.view.as_mut())
+        {
+            view.recovery_discarded();
+        }
         if let Some(store) = self.office_recovery_store() {
             store.discard(file_id);
         }
+    }
+
+    /// The person chose to drop what they typed in `file_id` and to leave (the leave question's Discard changes, the
+    /// quit question's Discard and quit, Discard my changes and reopen): its draft goes with it, durably
+    /// ([`Self::office_discard_recovery`]), and the log says so once, with whether a draft was there and that none is
+    /// left. `how` is a fixed word, never a name.
+    pub(in crate::engine_host::viewer) fn office_discard_unsaved(&mut self, file_id: &str, how: &str) {
+        let store = self.office_recovery_store();
+        let before = store.as_ref().is_some_and(|store| store.has(file_id));
+        self.office_discard_recovery(file_id);
+        let after = store.as_ref().is_some_and(|store| store.has(file_id));
+        crate::office_log::draft_discarded(how, before, after);
     }
 
     /// Open the kept editing of `file_id` in the editor instead of the file's own bytes: a new session starts on the
@@ -166,8 +339,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let scratch = self.engine.office_scratch(session);
         let mut view = (self.office.edit_opener)(&shown.helper, kind, bytes, wake, scratch);
         view.set_kept(shown.kept);
-        view.set_recovery(store, file_id, blob_base);
-        view.push_answer(EditAnswer::Restored { at: offer.at });
+        view.set_recovery_restored(store, file_id, blob_base);
+        view.push_answer(EditAnswer::Restored {
+            at: offer.at,
+            content: None,
+        });
         if let Some(mut old) = shown.view.replace(view) {
             old.close(CloseWhy::Closed);
         }
@@ -183,52 +359,136 @@ pub(crate) struct Pending {
     pub(crate) at: String,
 }
 
-/// The recovery store for one session's view.
+/// The recovery store for one session's view. The session is a cell the door a lock seals through
+/// ([`Recovery::sink`]) shares: a view held across a lock of the screen is stamped for the session after it
+/// ([`Recovery::rebind`]), and the next lock still seals under the session that is then current.
 pub(crate) struct Recovery {
     blobs: Arc<dyn Blobs>,
-    session: SessionGeneration,
+    session: Arc<std::sync::Mutex<SessionGeneration>>,
 }
 
 impl Recovery {
     pub(crate) fn new(blobs: Arc<dyn Blobs>, session: SessionGeneration) -> Self {
-        Recovery { blobs, session }
+        Recovery {
+            blobs,
+            session: Arc::new(std::sync::Mutex::new(session)),
+        }
+    }
+
+    /// The session every call of this store is made for.
+    fn session(&self) -> SessionGeneration {
+        *self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The view was held across a lock of the screen and the same lock opened: its calls are for the session now, also
+    /// those of the door a lock seals through, which shares the cell.
+    pub(crate) fn rebind(&self, session: SessionGeneration) {
+        *self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = session;
     }
 
     /// Keep a snapshot of `file_id` (edited from version `base`) as its one blob. `false`: not kept (the disk or the
     /// session refused); the document goes on, only the safety net is missing.
+    #[cfg(test)]
     pub(crate) fn keep(&self, file_id: &str, base: i64, bytes: &Zeroizing<Vec<u8>>) -> bool {
-        self.blobs.put(self.session, file_id, base, bytes).is_ok()
+        self.keep_at(file_id, base, None, bytes)
+    }
+
+    /// As [`Recovery::keep`], with the editor content id the snapshot was taken at (`None`: not known).
+    pub(crate) fn keep_at(&self, file_id: &str, base: i64, content: Option<u64>, bytes: &Zeroizing<Vec<u8>>) -> bool {
+        match content {
+            Some(content) => self
+                .blobs
+                .put(self.session(), file_id, base, &stamp_content_id(content, bytes)),
+            None => self.blobs.put(self.session(), file_id, base, bytes),
+        }
+        .is_ok()
+    }
+
+    /// A draft without a content id (written before the id existed) whose package bytes equal `opened`, the bytes
+    /// of the version just opened, is the opened document: it is dropped. `true`: dropped.
+    pub(crate) fn drop_if_same(&self, file_id: &str, opened: &[u8]) -> bool {
+        let Ok(plain) = self.blobs.take(self.session(), file_id) else {
+            return false;
+        };
+        let (content, package) = split_content_id(&plain);
+        if content.is_none() && package == opened {
+            self.discard(file_id);
+            return true;
+        }
+        false
     }
 
     /// The door a lock seals through: `file_id`'s blob, for this session (a refusal only means no safety net).
-    pub(crate) fn sink(&self, file_id: &str, base: i64) -> crate::engine_host::office_host::FlushSink {
-        let (blobs, session, file_id) = (self.blobs.clone(), self.session, file_id.to_string());
-        Arc::new(move |bytes| {
-            let _ = blobs.put(session, &file_id, base, bytes);
+    /// With `stamped`, the draft carries the content id it was taken at (as [`Tap::keep`]'s does; not for a restored
+    /// draft, whose ids mean nothing against a saved version).
+    pub(crate) fn sink(&self, file_id: &str, base: i64, stamped: bool) -> crate::engine_host::office_host::FlushSink {
+        let recovery = Recovery {
+            blobs: self.blobs.clone(),
+            session: self.session.clone(),
+        };
+        let file_id = file_id.to_string();
+        Arc::new(move |bytes, content| {
+            recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes);
         })
+    }
+
+    /// The file has a blob.
+    pub(crate) fn has(&self, file_id: &str) -> bool {
+        self.blobs
+            .list(self.session())
+            .is_ok_and(|entries| entries.iter().any(|entry| entry.file_id == file_id))
     }
 
     /// When the file's blob is from, if there is one.
     pub(crate) fn offer(&self, file_id: &str) -> Option<RecoveryOffer> {
-        let entries = self.blobs.list(self.session).ok()?;
+        self.offer_against(file_id, None)
+    }
+
+    /// As [`Recovery::offer`], for a file opened at version `opened.0` whose editor content id is `opened.1`: a draft
+    /// taken at that same content (same base version, same content id) is the opened document, so it is dropped and
+    /// nothing is offered. A blob without a content id (an old one) is always offered.
+    pub(crate) fn offer_against(&self, file_id: &str, opened: Option<(i64, u64)>) -> Option<RecoveryOffer> {
+        let entries = self.blobs.list(self.session()).ok()?;
         let entry = entries.iter().find(|entry| entry.file_id == file_id)?;
-        Some(RecoveryOffer { at: clock(entry.saved_at) })
+        if let Some((base, content)) = opened
+            && entry.base == base
+            && self.content_of(file_id) == Some(content)
+        {
+            self.discard(file_id);
+            return None;
+        }
+        Some(RecoveryOffer {
+            at: clock(entry.saved_at),
+        })
+    }
+
+    /// The editor content id the file's blob was taken at (`None`: an old blob, or none).
+    fn content_of(&self, file_id: &str) -> Option<u64> {
+        let plain = self.blobs.take(self.session(), file_id).ok()?;
+        split_content_id(&plain).0
     }
 
     /// The version the file's blob was edited from.
     pub(crate) fn base_of(&self, file_id: &str) -> Option<i64> {
-        let entries = self.blobs.list(self.session).ok()?;
-        entries.iter().find(|entry| entry.file_id == file_id).map(|entry| entry.base)
+        let entries = self.blobs.list(self.session()).ok()?;
+        entries
+            .iter()
+            .find(|entry| entry.file_id == file_id)
+            .map(|entry| entry.base)
     }
 
     /// The bytes of the file's blob. The blob stays until [`Recovery::saved`] or [`Recovery::discard`].
     pub(crate) fn restore(&self, file_id: &str) -> Option<Zeroizing<Vec<u8>>> {
-        self.blobs.take(self.session, file_id).ok()
+        let plain = self.blobs.take(self.session(), file_id).ok()?;
+        match split_content_id(&plain) {
+            (None, _) => Some(plain),
+            (Some(_), package) => Some(Zeroizing::new(package.to_vec())),
+        }
     }
 
     /// Delete the file's blob (Discard).
     pub(crate) fn discard(&self, file_id: &str) {
-        let _ = self.blobs.discard(self.session, file_id);
+        let _ = self.blobs.discard(self.session(), file_id);
     }
 
     /// A save landed: the blob is no longer needed.
@@ -239,7 +499,7 @@ impl Recovery {
 
     /// The account's blobs, newest first (empty when the session does not allow it).
     pub(crate) fn pending(&self) -> Vec<Pending> {
-        let mut entries = self.blobs.list(self.session).unwrap_or_default();
+        let mut entries = self.blobs.list(self.session()).unwrap_or_default();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at));
         entries
             .into_iter()
@@ -258,3 +518,123 @@ fn clock(saved_at: i64) -> String {
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod content_id_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Fake(Mutex<BTreeMap<String, (i64, Vec<u8>)>>);
+
+    impl Blobs for Fake {
+        fn put(
+            &self,
+            _: SessionGeneration,
+            id: &str,
+            base: i64,
+            bytes: &Zeroizing<Vec<u8>>,
+        ) -> Result<(), RecoveryRefused> {
+            self.0.lock().unwrap().insert(id.to_string(), (base, bytes.to_vec()));
+            Ok(())
+        }
+        fn list(&self, _: SessionGeneration) -> Result<Vec<RecoveryEntry>, RecoveryRefused> {
+            let map = self.0.lock().unwrap();
+            Ok(map
+                .iter()
+                .map(|(id, (base, _))| RecoveryEntry {
+                    file_id: id.clone(),
+                    saved_at: 0,
+                    base: *base,
+                })
+                .collect())
+        }
+        fn take(&self, _: SessionGeneration, id: &str) -> Result<Zeroizing<Vec<u8>>, RecoveryRefused> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|(_, b)| Zeroizing::new(b.clone()))
+                .ok_or(RecoveryRefused::NotFound)
+        }
+        fn discard(&self, _: SessionGeneration, id: &str) -> Result<(), RecoveryRefused> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    fn store() -> (Arc<Fake>, Recovery) {
+        let fake = Arc::new(Fake::default());
+        let blobs: Arc<dyn Blobs> = fake.clone();
+        (fake, Recovery::new(blobs, SessionGeneration::for_test(1)))
+    }
+
+    fn bytes(s: &str) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(s.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_draft_at_the_opened_content_shows_no_band_and_is_dropped() {
+        let (fake, r) = store();
+        assert!(r.keep_at("f", 4, Some(0), &bytes("same")));
+        assert!(r.offer_against("f", Some((4, 0))).is_none());
+        assert!(fake.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_differing_draft_shows_the_band_and_restores_without_the_stamp() {
+        let (fake, r) = store();
+        assert!(r.keep_at("f", 4, Some(7), &bytes("typed")));
+        assert!(r.offer_against("f", Some((4, 0))).is_some());
+        assert_eq!(r.restore("f").unwrap().as_slice(), b"typed");
+        // Another base version: not the opened document either.
+        assert!(r.keep_at("g", 3, Some(0), &bytes("older")));
+        assert!(r.offer_against("g", Some((4, 0))).is_some());
+        assert_eq!(fake.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_draft_flushed_at_quit_carries_the_content_id_and_shows_no_band_when_it_equals_the_saved_content() {
+        let (fake, r) = store();
+        // Typed (content 3): the flushed draft is stamped, differs from the opened content, so the band shows.
+        r.sink("f", 4, true)(&bytes("typed"), Some(3));
+        assert_eq!(
+            split_content_id(&Zeroizing::new(fake.0.lock().unwrap().get("f").unwrap().1.clone())).0,
+            Some(3)
+        );
+        assert!(r.offer_against("f", Some((4, 0))).is_some());
+        // Undo all (content 0): the flushed draft equals the saved content, so reopening shows no band.
+        r.sink("g", 4, true)(&bytes("same"), Some(0));
+        assert!(r.offer_against("g", Some((4, 0))).is_none());
+        assert!(!fake.0.lock().unwrap().contains_key("g"));
+        // A restored session's flush is not stamped.
+        r.sink("h", 4, false)(&bytes("restored"), Some(0));
+        assert!(r.offer_against("h", Some((4, 0))).is_some());
+        assert_eq!(r.restore("h").unwrap().as_slice(), b"restored");
+    }
+
+    #[test]
+    fn an_idless_draft_equal_to_the_opened_bytes_is_dropped_and_a_differing_one_stays() {
+        let (fake, r) = store();
+        assert!(r.keep("f", 4, &bytes("same")));
+        assert!(r.keep("g", 4, &bytes("typed")));
+        assert!(r.drop_if_same("f", b"same"));
+        assert!(r.offer_against("f", Some((4, 0))).is_none());
+        assert!(!fake.0.lock().unwrap().contains_key("f"));
+        assert!(!r.drop_if_same("g", b"same"));
+        assert!(r.offer_against("g", Some((4, 0))).is_some());
+        // A stamped draft is judged by its content id, not by bytes.
+        assert!(r.keep_at("h", 4, Some(7), &bytes("same")));
+        assert!(!r.drop_if_same("h", b"same"));
+    }
+
+    #[test]
+    fn an_old_blob_without_the_field_shows_the_band_as_before() {
+        let (fake, r) = store();
+        assert!(r.keep("f", 4, &bytes("old")));
+        assert!(r.offer_against("f", Some((4, 0))).is_some());
+        assert_eq!(r.restore("f").unwrap().as_slice(), b"old");
+        assert_eq!(fake.0.lock().unwrap().len(), 1);
+    }
+}

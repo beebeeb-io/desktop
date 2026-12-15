@@ -216,7 +216,7 @@ fn no_card_when_nothing_loads_and_the_scenes_are_these_states() {
     assert!(first.global.source.status().loading.is_some());
     assert_eq!(first.listing.items.len(), 7);
     assert!(!first.actions.first_load_strip);
-    assert_eq!(super::browse_states::SCENES.len(), 3);
+    assert_eq!(super::browse_states::SCENES.len(), 4);
 }
 
 #[test]

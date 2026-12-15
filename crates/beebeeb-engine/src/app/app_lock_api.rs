@@ -1,5 +1,16 @@
 //! App lock, the screen level's per-device switch (core #117: off, the app never
-//! locks by itself and opens directly for anyone signed in to this PC; on, the default, it opens screen-locked).
+//! locks by itself and opens directly for anyone signed in to this PC; on, it opens screen-locked).
+//!
+//! The default, for a person who never chose, is core's (`flows::app_lock_default`, fix-all 2, item 7a): on, and off
+//! on a Mac without Touch ID, where the lock opens with the typed account password alone. Which Mac that is, is core's
+//! rule too (`flows::mac_app_lock_device`): one on which Touch ID cannot confirm the person now AND this engine does
+//! not remember that it could. A Mac's host says the first when asked ([`Engine::ask_mac_touch_with`]); the second is
+//! what this run of the app saw, and the entry `lock.touch_seen` beside the lock entries, written for the stored
+//! session once Touch ID has confirmed. So a closed lid, a keyboard switched off or an answer of the system nobody
+//! knows never turns off, with no proof, a lock that was on. A session whose entry is absent reads as "it never
+//! could": one from a build before the entry, first started while the sensor is out of reach, has the default of a
+//! Mac without Touch ID until Touch ID confirms once while the app runs. Every read of the setting here goes through
+//! [`Engine::app_lock_fact_of`], which is the one place an absent entry gets its meaning.
 //!
 //! As its parent (`lock_password_api.rs`, DECISION 2509) copies the order of core's password path, this file copies
 //! the ORDER of core's `Client::app_lock`, `Client::set_app_lock` and `Client::lock_after_away`
@@ -9,8 +20,9 @@
 //! `LockFlow::lock_after_away` (what the automatic lock does), and `LockFlow::at_start` with `StartFacts::app_lock`
 //! (how a start reads it: `lock_api::lock_start_rule`).
 //!
-//! Stored as core's entry `lock.app_lock` beside the session (`1` / `0`; absent, or unreadable, is ON), removed first
-//! at a sign-out and at an account's first sign-in (`keychain::LockFlag::AppLock`). Not a secret.
+//! Stored as core's entry `lock.app_lock` beside the session (`1` / `0`; absent is core's default for this computer;
+//! unreadable is ON everywhere), removed first at a sign-out and at an account's first sign-in
+//! (`keychain::LockFlag::AppLock`). Not a secret.
 //!
 //! "Locks again after" (decision 2519): core holds no clock and no delay ("the host says when"), so the delay the
 //! person chose is this engine's entry `lock.after` beside it ([`LockAfter`]; absent is five minutes, unreadable or
@@ -26,13 +38,26 @@
 
 use std::time::Duration;
 
-use beebeeb_api::flows::{FlowError, LockState, ScreenProof, app_lock_may_change, away_locks_screen};
+pub use beebeeb_api::flows::AppLockDevice;
+use beebeeb_api::flows::{
+    app_lock_default, app_lock_may_change, away_locks_screen, mac_app_lock_device, FlowError, LockState, ScreenProof,
+};
 use zeroize::Zeroizing;
 
 use super::super::{CredentialStores, Engine};
-use super::{Judgement, LOCAL_CHECK_OFF_AT, now_ms, wait_after_ms};
+use super::{now_ms, wait_after_ms, Judgement, LOCAL_CHECK_OFF_AT};
 use crate::account::{SessionGeneration, SessionTransition};
-use crate::keychain::LockFlag;
+use crate::keychain::{AuthVault, LockFlag};
+
+/// How the handle asks a Mac's host whether Touch ID can confirm the person right now
+/// ([`Engine::ask_mac_touch_with`]).
+pub(in crate::app) struct MacTouchProbe {
+    /// Touch ID can confirm the person right now.
+    now: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The Mac HAS biometrics hardware, whether or not it can confirm now (a closed lid, a keyboard switched off). A
+    /// host that cannot say leaves it out: then only `now` and the mark speak.
+    hardware: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
 
 /// The proof for turning app lock off (core's `AppLockProof`): given by the person for this change, right before it,
 /// and used once. The unlock that opened the app earlier is not one.
@@ -82,6 +107,29 @@ pub enum AppLockRefused {
     CouldNotCheck,
     /// The setting could not be stored.
     NotSaved,
+}
+
+/// Where this PC's app lock setting comes from (for the app's log, fix-all 2, item 7a): nothing is decided by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppLockSource {
+    /// Nothing is stored: core's rule says what an absent entry is on this computer (on; off on a Mac without Touch
+    /// ID). The person never chose.
+    Default,
+    /// The person's own choice is stored (a switch they made, on or off).
+    Person,
+    /// An entry is there that is neither value, or the store could not be read: it counts as on.
+    Unreadable,
+}
+
+impl AppLockSource {
+    /// The word the log writes.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Person => "person",
+            Self::Unreadable => "unreadable",
+        }
+    }
 }
 
 /// Delay writes, one at a time (`set_lock_after_for_at`). Taken before the session's write lock's read side, never
@@ -176,14 +224,131 @@ fn screen_proof(proof: &AppLockProof) -> ScreenProof {
 }
 
 impl<C: CredentialStores> Engine<C> {
+    /// A Mac's host says how to ask whether Touch ID can confirm the person right now. Core's rules make this
+    /// computer's kind of it (`flows::mac_app_lock_device`) and, of that, the app lock of a person who never chose
+    /// (`flows::app_lock_default`; core's `Client::set_app_lock_device`). Asked at every read of the setting, on the
+    /// thread that reads it ([`Engine::restore`] and [`Engine::app_lock_when_never_chosen`] on their caller's, the
+    /// rest on workers), so a finger added later counts without a restart: `probe` answers from what it holds or
+    /// asks the system briefly, and never waits for a person. Say it before [`Engine::restore`]. Only a Mac's host
+    /// says it: a handle nobody told asks nothing, reads no store for it and is every other device, where absent is
+    /// on.
+    pub fn ask_mac_touch_with(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(MacTouchProbe {
+            now: Box::new(probe),
+            hardware: None,
+        });
+    }
+
+    /// [`Engine::ask_mac_touch_with`], and `hardware`: whether this Mac has biometrics hardware at all, also while it
+    /// cannot confirm now. A Mac that has it never reads as one without Touch ID, so a person who never chose keeps
+    /// the default (on) on a first start with the lid closed. Only a Mac that has none reads as one without.
+    pub fn ask_mac_touch_and_hardware_with(
+        &self,
+        probe: impl Fn() -> bool + Send + Sync + 'static,
+        hardware: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(MacTouchProbe {
+            now: Box::new(probe),
+            hardware: Some(Box::new(hardware)),
+        });
+    }
+
+    /// What this computer is for the app lock's default (core's `AppLockDevice`), read with `vault`: every other
+    /// device unless a Mac's host said how to ask; then core's rule for a Mac, from whether Touch ID confirms now
+    /// and whether it ever could ([`Self::touch_confirmed_before`]).
+    pub(in crate::app) fn app_lock_device_of(&self, vault: &AuthVault<C::Store>) -> AppLockDevice {
+        let (touch_now, has_hardware) = match self.mac_touch.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(probe) => (
+                (probe.now)(),
+                probe.hardware.as_ref().is_some_and(|hardware| hardware()),
+            ),
+            None => return AppLockDevice::Other,
+        };
+        let before = self.touch_confirmed_before(vault, touch_now);
+        mac_app_lock_device(touch_now, before || has_hardware)
+    }
+
+    /// Whether Touch ID could confirm the person on this Mac at some time: now, earlier in this run of the app (also
+    /// with nobody signed in, or under another account: it is this Mac that has it), or by the mark `lock.touch_seen`
+    /// beside the lock entries. What this run knows is kept for the session that is stored now
+    /// ([`Self::keep_touch_seen`]), so a restart reads what this run read. A mark that cannot be read counts as "it
+    /// could": the safe side is the lock that stays on.
+    fn touch_confirmed_before(&self, vault: &AuthVault<C::Store>, touch_now: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if touch_now {
+            self.touch_seen.store(true, Ordering::SeqCst);
+        }
+        if self.touch_seen.load(Ordering::SeqCst) {
+            self.keep_touch_seen(vault);
+            return true;
+        }
+        vault.lock_setting(LockFlag::TouchSeen, false) != Some(false)
+    }
+
+    /// WRITES the mark `lock.touch_seen` beside the lock entries of the session stored on this Mac, unless it is
+    /// there. The lock entries are a session's: with nobody signed in nothing is written, and a mark that a sign-out
+    /// overtook is taken away again (the token goes before the lock entries, `AuthVault::clear_session`), so a
+    /// sign-out still leaves nothing behind. A store that refuses is asked again at the next read; this run remembers
+    /// by itself.
+    fn keep_touch_seen(&self, vault: &AuthVault<C::Store>) {
+        if vault.lock_setting(LockFlag::TouchSeen, false) == Some(true) {
+            return;
+        }
+        let session_stored = || matches!(vault.session_token(), Ok(Some(_)));
+        if !session_stored() {
+            return;
+        }
+        let _ = vault.set_lock_flag(LockFlag::TouchSeen, true);
+        if !session_stored() {
+            let _ = vault.clear_lock_flag(LockFlag::TouchSeen);
+        }
+    }
+
+    /// [`Self::app_lock_device_of`] this handle's own store.
+    pub fn app_lock_device(&self) -> AppLockDevice {
+        self.app_lock_device_of(&self.vault())
+    }
+
+    /// What app lock is on this computer while the person never chose: core's default for it (a first run draws its
+    /// switch from it). Never reads the setting. On a Mac it asks the host's probe and reads the credential store
+    /// for the mark of [`Self::app_lock_device_of`], which it may also write ([`Self::keep_touch_seen`]); everywhere
+    /// else it reads nothing.
+    pub fn app_lock_when_never_chosen(&self) -> bool {
+        app_lock_default(self.app_lock_device())
+    }
+
+    /// The app lock as core's rules take it (`StartFacts::app_lock`, `away_locks_screen`), read from `vault`: the
+    /// person's stored choice; with nothing stored, core's default for this computer (`flows::app_lock_default`);
+    /// `None` for an entry that is neither value or cannot be read, which counts as on everywhere. The one place an
+    /// absent entry gets its meaning: the start, the automatic lock and the switch all read it here.
+    pub(in crate::app) fn app_lock_fact_of(&self, vault: &AuthVault<C::Store>) -> Option<bool> {
+        vault.lock_setting(LockFlag::AppLock, app_lock_default(self.app_lock_device_of(vault)))
+    }
+
+    /// [`Self::app_lock_fact_of`] this handle's own store.
+    fn app_lock_fact(&self) -> Option<bool> {
+        self.app_lock_fact_of(&self.vault())
+    }
+
     /// The app lock switch of this PC for the session `session` (core's `Client::app_lock`): on unless it was read
-    /// as off. `Err(Overtaken)`: the session moved on, and the answer is not for the window that asked.
+    /// as off, or nothing is stored on a computer whose default is off. `Err(Overtaken)`: the session moved on, and
+    /// the answer is not for the window that asked.
     pub fn app_lock_for(&self, session: SessionGeneration) -> Result<bool, AppLockRefused> {
-        let on = away_locks_screen(self.vault().lock_setting(LockFlag::AppLock, true));
+        let on = away_locks_screen(self.app_lock_fact());
         if !self.acct.session_unchanged_since(session) {
             return Err(AppLockRefused::Overtaken);
         }
         Ok(on)
+    }
+
+    /// Where the app lock setting of this PC comes from: never stored (the rule's default stands), or the person's own
+    /// choice. Read for the log only; the setting itself is [`Engine::app_lock_for`].
+    pub fn app_lock_source(&self) -> AppLockSource {
+        match self.vault().lock_entry(LockFlag::AppLock) {
+            Ok(None) => AppLockSource::Default,
+            Ok(Some(bytes)) if bytes == b"1" || bytes == b"0" => AppLockSource::Person,
+            Ok(Some(_)) | Err(_) => AppLockSource::Unreadable,
+        }
     }
 
     /// Set app lock for the session `session` (core's `Client::set_app_lock`). Turning it on needs nothing; turning
@@ -237,7 +402,7 @@ impl<C: CredentialStores> Engine<C> {
     /// [`Self::lock_after_away`]; with `measured_for`, only while the session is still that turn (checked in the
     /// write hold, where every other lock move waits).
     fn lock_after_away_of(&self, measured_for: Option<SessionGeneration>) -> LockState {
-        let app_lock = self.vault().lock_setting(LockFlag::AppLock, true);
+        let app_lock = self.app_lock_fact();
         if !away_locks_screen(app_lock) {
             return self.lock_state();
         }
@@ -333,7 +498,7 @@ impl<C: CredentialStores> Engine<C> {
             state,
             check_again_in: None,
         };
-        if state != LockState::Open || !away_locks_screen(self.vault().lock_setting(LockFlag::AppLock, true)) {
+        if state != LockState::Open || !away_locks_screen(self.app_lock_fact()) {
             return nothing;
         }
         let after = self.lock_after_in_force();
@@ -405,6 +570,9 @@ impl<C: CredentialStores> Engine<C> {
             Judgement::Wait { wait_ms } => Err(AppLockRefused::Wait { wait_ms }),
             Judgement::ServerLimit { wait_ms } => Err(AppLockRefused::ServerLimit { wait_ms }),
             Judgement::OfflineNoRecord => Err(AppLockRefused::Offline),
+            // A gateway that says the API is down judged nothing, as every 5xx did before (this path's words are the
+            // unchanged "was not changed").
+            Judgement::ServerDown => Err(AppLockRefused::CouldNotCheck),
             Judgement::UpgradeNeeded => Err(AppLockRefused::UpgradeNeeded),
             Judgement::SessionEnded => {
                 self.end_session_the_server_refused(session);

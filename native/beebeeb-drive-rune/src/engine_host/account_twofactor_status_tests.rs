@@ -23,6 +23,8 @@ struct Fake {
     api: FakeApi,
     status: Arc<AtomicU16>,
     delay_ms: Arc<AtomicU64>,
+    /// What `GET /api/v1/me/two-factor` answers with.
+    body: Arc<Mutex<serde_json::Value>>,
     account: Arc<FakeAccount>,
     phrase: String,
 }
@@ -51,6 +53,7 @@ fn fake() -> Fake {
         api,
         status,
         delay_ms,
+        body,
         account,
         phrase,
     }
@@ -191,4 +194,35 @@ fn what_beebeeb_does_not_give_stays_empty_and_dates_use_the_lists_words() {
     off.enabled = false;
     let off = two_factor_of(&off, now);
     assert!(!off.on && off.added.is_empty() && off.last_used.is_empty() && off.codes_total == 0);
+}
+
+/// The Security page's row says "On · 2 of 8 backup codes left" from this status (it is read when the page opens):
+/// the count Beebeeb gave, and nothing when it is off or gave none.
+#[test]
+fn the_security_page_says_the_backup_codes_left_that_beebeeb_gave() {
+    use crate::engine_host::account::EngineAccountSource;
+    use crate::frames::account::source::AccountSource;
+    let fake = fake();
+    let mut source = EngineAccountSource::new(signed_in(&fake));
+    let settle = |source: &mut EngineAccountSource<MemoryCredentials>| {
+        let began = Instant::now();
+        while source.pump().busy {
+            assert!(began.elapsed() < Duration::from_secs(10), "the status did not answer");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(source.security_facts().backup_codes, None, "nothing before it was read");
+    source.opened(Pane::Security);
+    settle(&mut source);
+    assert_eq!(source.security_facts().backup_codes, Some((2, 8)));
+    // Beebeeb says it is off, or gives no count: no line of codes.
+    for body in [
+        json!({ "enabled": false }),
+        json!({ "enabled": true, "added_at": "2026-10-28T09:00:00Z" }),
+    ] {
+        *fake.body.lock().unwrap() = body;
+        source.two_factor_status.stale();
+        settle(&mut source);
+        assert_eq!(source.security_facts().backup_codes, None);
+    }
 }

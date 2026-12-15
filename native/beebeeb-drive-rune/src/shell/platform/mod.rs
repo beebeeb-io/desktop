@@ -22,6 +22,10 @@ mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) mod macos_capture;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_notify;
+#[cfg(target_os = "macos")]
 pub(crate) mod macos_open_url;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_panels;
@@ -54,6 +58,8 @@ mod windows_share;
 // The lock screen's prompt (`engine_host::hello`). Compiled on every platform (a stub off Windows).
 #[allow(dead_code)]
 pub mod windows_hello;
+// The rule every OS shares for a notice of the engine (which switch lets it through, the words).
+pub(crate) mod notice_rules;
 // plan40 batch 1: toasts (slice B5) and File Explorer's menu items (slice B6).
 #[cfg(windows)]
 pub(crate) mod windows_toast;
@@ -199,6 +205,38 @@ pub trait Platform: Send + Sync {
         #[cfg(not(target_os = "macos"))]
         Err(PlatformError::NotBuilt("the folder picker"))
     }
+    /// Opens the OS's own picker for the Files window's Upload files... (several files) or Upload a folder...
+    /// (`folders`: one folder, everything in it), with `title`. BLOCKS until the person closed it: a worker's call.
+    /// `Ok(None)`: closed without a choice. The paths are the person's own: never logged. A Mac has its NSOpenPanel;
+    /// Windows has a folder picker for the folder case; there is no several-files picker there yet.
+    #[allow(clippy::needless_return)] // the return ends the macOS branch; the other OSes have the tail below
+    fn pick_upload(&self, _title: &str, _folders: bool) -> Result<Option<Vec<std::path::PathBuf>>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            return macos_panels::pick_files(_title, _folders).map_err(PlatformError::Os);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if _folders {
+            return self
+                .pick_folder(_title, std::path::Path::new(""))
+                .map(|folder| folder.map(|folder| vec![folder]));
+        } else {
+            Err(PlatformError::NotBuilt("the files picker"))
+        }
+    }
+    /// Asks the person a question the OS draws (a Mac's alert), for where the app's own window may show no dialog
+    /// (signed out, locked): `title`, `text`, and `buttons` in the order given, the first the default. BLOCKS until
+    /// answered: a worker's call, never the window's thread. `Ok(Some(i))`: button `i` was pressed; `Ok(None)`: it
+    /// ended with none of them. Only a Mac has it (the only caller is its menu bar).
+    #[allow(clippy::needless_return)] // the return ends the macOS branch; the other OSes have the tail below
+    fn ask(&self, _title: &str, _text: &str, _buttons: &[&str]) -> Result<Option<usize>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            return macos_panels::ask(_title, _text, _buttons).map_err(PlatformError::Os);
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(PlatformError::NotBuilt("the question"))
+    }
     /// Opens the OS's own file picker for one picture this PC decodes, in `start` (photo previews' "Choose
     /// photo"). BLOCKS: a worker's call. `Ok(None)`: closed without a file. Never logged.
     fn pick_photo(&self, _title: &str, _start: &std::path::Path) -> Result<Option<std::path::PathBuf>, PlatformError> {
@@ -237,6 +275,9 @@ pub trait Platform: Send + Sync {
     fn set_capture_exclusion(&self, _window: Option<&rune::WindowHandle>, _exclude: bool) -> Result<(), PlatformError> {
         Ok(())
     }
+    /// The switch is on and stays on: a window made since it went on takes it. Called from the shell's poll; cheap
+    /// when nothing changed. The default has nothing to do (Windows sets the one window's affinity at the change).
+    fn refresh_capture_exclusion(&self) {}
     /// Starts taking the text that reaches the main window as Unicode packets (`packet_text`): what a remote
     /// desktop, an on-screen keyboard and `SendInput`'s Unicode mode type with, and what the key after a dead key
     /// types. Called on the window's thread, from the poll, until it answers true. `wake` is called (on that thread) when there is text to take, so the

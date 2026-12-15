@@ -67,6 +67,7 @@ pub fn route(app: &AppMachine) -> String {
     match app.dialog() {
         Some(Dialog::Conflict { .. }) => route.push_str("#dialog=conflict"),
         Some(Dialog::Shortcuts) => route.push_str("#dialog=shortcuts"),
+        Some(Dialog::SyncOff) => route.push_str("#dialog=sync-off"),
         None => {}
     }
     route

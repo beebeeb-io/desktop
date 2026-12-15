@@ -18,6 +18,27 @@ use rune::{El, Link, Span, col, el, rich};
 use super::drive::{Kept, Repair, SyncStatus};
 use super::{Dialog, Intent, SettingsUi};
 
+/// What "Repair" does on this OS, in words that are true. On Windows it takes Beebeeb out of File Explorer and puts
+/// it back. On a Mac it only stops sync and starts it again: the Finder location is the Beebeeb in Finder page's
+/// (`finder::Press::Repair`), and a promise of more here was false (SYN-03).
+const MAC: bool = cfg!(target_os = "macos");
+const REPAIR_ROW: &str = if MAC { "Restart syncing" } else { concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!()) };
+const REPAIR_SUB: &str = if MAC {
+    "If syncing seems stuck: Beebeeb stops and starts it again"
+} else {
+    concat!("If ", beebeeb_engine::file_manager!(), " stops showing Beebeeb's files or their state")
+};
+const REPAIR_RUNNING: &str = if MAC { "Restarting…" } else { "Repairing…" };
+const REPAIR_BUTTON: &str = if MAC { "Restart…" } else { "Repair…" };
+const REPAIR_GO: &str = if MAC { "Restart" } else { "Repair" };
+const REPAIR_ASK: &str = if MAC { "Restart syncing?" } else { concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?") };
+const REPAIR_BODY: &str = if MAC {
+    "Beebeeb stops syncing and starts again. Files waiting to upload are kept. Beebeeb's place in Finder is not changed: use Beebeeb in Finder for that."
+} else {
+    concat!("Beebeeb removes its ", beebeeb_engine::file_manager!(), " location and turns off Open Beebeeb at login, then adds itself back to ", beebeeb_engine::file_manager!(), ". Files waiting to upload are kept.")
+};
+const REPAIR_FAILED: &str = if MAC { "Couldn't restart syncing." } else { concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!(), ".") };
+
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let sy = ui.drive.sync();
     // Buttons are numbered in the order the pane draws them.
@@ -29,12 +50,12 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let mut children = vec![shell::heading(concat!("Sync and ", beebeeb_engine::file_manager!()), None, t)];
 
     if sy.repair == Repair::Failed {
-        let again = button("Repair…").on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Repair));
+        let again = button(REPAIR_BUTTON).on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Repair));
         children.push(notices::note_with(
             0,
             Tone::Red,
             &ic::WARN_CIRCLE,
-            concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!(), "."),
+            REPAIR_FAILED,
             "Nothing was changed that you need to undo. Try again.",
             Some(again),
             t,
@@ -43,30 +64,31 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
     // File Explorer.
     let mut explorer = Vec::new();
+    // Windows adds a place to the navigation pane (`in_explorer`); a Mac's Finder location is the page's own
+    // (`finder_ready`), and "Off" is only said when neither is so (SYN-01).
+    let on = sy.in_explorer || sy.finder_ready;
     let mut place = Item::new(Some(&ic::FOLDER_TAB), concat!("Beebeeb in ", beebeeb_engine::file_manager!())).sub(if sy.in_explorer {
         concat!("In ", beebeeb_engine::file_manager!(), "'s navigation pane")
+    } else if sy.finder_ready {
+        concat!("Beebeeb is in ", beebeeb_engine::file_manager!())
     } else {
         "Off"
     });
     let show = sy.in_explorer.then(|| {
         button(concat!("Show in ", beebeeb_engine::file_manager!())).on_press(|s: &mut State| s.settings.ask(Intent::Open("file-explorer")))
     });
-    if !sy.in_explorer {
+    if !on {
         place = place.trailing(Trailing::Value("Turned off".into()));
     }
     explorer.push(lists::item_with(0, 0, &place, show.into_iter().collect(), t));
     let repairing = sy.repair == Repair::Running;
     let repair =
-        (!repairing).then(|| button("Repair…").on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Repair)));
+        (!repairing).then(|| button(REPAIR_BUTTON).on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Repair)));
     explorer.push(lists::item_with(
         0,
         1,
-        &Item::new(Some(&ic::REBUILD), concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!()))
-            .sub(if repairing {
-                "Repairing…"
-            } else {
-                concat!("If ", beebeeb_engine::file_manager!(), " stops showing Beebeeb's files or their state")
-            })
+        &Item::new(Some(&ic::REBUILD), REPAIR_ROW)
+            .sub(if repairing { REPAIR_RUNNING } else { REPAIR_SUB })
             .ruled(),
         repair.into_iter().collect(),
         t,
@@ -126,13 +148,14 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     children.push(sync_list);
 
     // Space on this PC.
-    let space = vec![
+    let mut space = vec![
         lists::item(
             2,
             0,
             &Item::new(Some(&ic::DOWNLOAD_TRAY), "Downloaded files").trailing(Trailing::Mono(sy.downloaded.clone())),
             t,
         ),
+        // Hidden where nothing evicts to it: it would read "0 GB" and do nothing (SYN-07).
         lists::item(
             2,
             1,
@@ -171,6 +194,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             t,
         ),
     ];
+    if !ui.drive.shows(super::drive::Control::DownloadLimit) {
+        space.remove(1);
+    }
     children.push(lists::list(
         2,
         Some(concat!("Space on ", beebeeb_engine::device_word!())),
@@ -307,7 +333,7 @@ pub const SPACE_LIST: &str = "list-2";
 /// Repair Beebeeb in File Explorer (DW-0746c): what the repair does, before it does it.
 fn repair_question(first: usize, t: &Theme) -> El {
     let foot = vec![
-        dialogs::button(first, "Repair", Weight::Primary, t)
+        dialogs::button(first, REPAIR_GO, Weight::Primary, t)
             .default_button()
             .on_press(|s: &mut State| {
                 s.settings.drive.repair();
@@ -317,11 +343,11 @@ fn repair_question(first: usize, t: &Theme) -> El {
         dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
     dialogs::alert(
-        concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!()),
+        REPAIR_ROW,
         380.0,
         notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),
-        concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?"),
-        concat!("Beebeeb removes its ", beebeeb_engine::file_manager!(), " location and turns off Open Beebeeb at login, then adds itself back to ", beebeeb_engine::file_manager!(), ". Files waiting to upload are kept."),
+        REPAIR_ASK,
+        REPAIR_BODY,
         foot,
         t,
     )

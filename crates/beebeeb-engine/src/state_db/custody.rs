@@ -151,6 +151,25 @@ impl StateDb {
         )?;
         Ok(())
     }
+    /// Whether index work of `folder_id` waits for its custody ([`Self::defer_shared_index_until_custody`]).
+    pub fn shared_index_deferred(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sync_state WHERE key=?1",
+                [format!("shared_folder_index_deferred:{folder_id}")],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+    /// Whether this handle refuses every write (`query_only`): the read handle a thumbnail read goes through.
+    pub fn is_query_only(&self) -> bool {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.pragma_query_value(None, "query_only", |row| row.get::<_, i64>(0))
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    }
     /// Custody became available for the root: revive the deferred repair by
     /// marking the index dirty again. Returns whether work was waiting.
     pub fn revive_deferred_shared_index(&self, folder_id: &str) -> Result<bool> {

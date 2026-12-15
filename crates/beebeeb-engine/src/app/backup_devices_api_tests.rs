@@ -571,6 +571,34 @@ fn no_root_means_no_other_devices_and_nothing_is_claimed() {
     );
 }
 
+/// dm-129: opening a device's backup lists its folders within 2 s while uploads hold every worker of the engine's
+/// runtime (what a bulk backup does to it).
+#[test]
+fn a_device_folder_lists_within_two_seconds_while_uploads_hold_the_engines_runtime() {
+    let mut listings = HashMap::new();
+    listings.insert(GLUE_ROOT.to_string(), vec![folder_json(DEV_OWN), folder_json(DEV_MAC)]);
+    let rig = rig(
+        Answers {
+            listings,
+            ..Answers::default()
+        },
+        true,
+    );
+    let in_flight = 4 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    for _ in 0..in_flight {
+        rig.engine.runtime.spawn(async {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let read = rig.engine.backup_devices_for(rig.session).unwrap();
+    let took = started.elapsed();
+    eprintln!("device listing with {in_flight} uploads in flight: {took:?}");
+    assert_eq!(read.devices.len(), 1);
+    assert!(took < std::time::Duration::from_secs(2), "listed after {took:?}");
+}
+
 #[test]
 fn the_cached_root_is_listed_and_this_pcs_folder_is_left_out() {
     let mut listings = HashMap::new();

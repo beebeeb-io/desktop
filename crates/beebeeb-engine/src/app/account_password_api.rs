@@ -188,8 +188,7 @@ impl<C: CredentialStores> Engine<C> {
                         // The first leg of a step-up carries no proof of the password: a 401 there is about the
                         // session (core would read it as a wrong password).
                         Ok(response) if response.status == 401 && is_step_up_start => {
-                            self.note_session_refused(session);
-                            return Err(PasswordChangeError::SessionEnded);
+                            return Err(self.read_401(session, &held.token).await);
                         }
                         Ok(response) => response,
                         // The finish left (now or on an earlier leg) and no answer came: it may have been taken.
@@ -204,7 +203,7 @@ impl<C: CredentialStores> Engine<C> {
                         Err(error) => {
                             let error = PasswordChangeError::of(&error);
                             if error == PasswordChangeError::SessionEnded {
-                                self.note_session_refused(session);
+                                return Err(self.read_401(session, &held.token).await);
                             }
                             return Err(error);
                         }
@@ -248,12 +247,16 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    fn note_session_refused(&self, session: SessionGeneration) {
-        let _ = self.acct.while_session_is(&self.writes, session, |_| {
-            self.acct
-                .auth_health
-                .note_result(Some(&anyhow::anyhow!("401 Unauthorized")));
-        });
+    /// What a 401 of one of the change's requests means. Not always the session's (a locked account, a session too
+    /// old for a confirmation): `GET /auth/me` with the session's token says. Refused: the session ended (noted).
+    /// Accepted: the change was refused for another reason. No answer: not reached.
+    async fn read_401(&self, session: SessionGeneration, token: &str) -> PasswordChangeError {
+        use super::refusal_confirm::MeAnswer;
+        match self.confirm_account_refusal_async(session, token).await {
+            MeAnswer::Refused => PasswordChangeError::SessionEnded,
+            MeAnswer::Accepted => PasswordChangeError::Failed("unauthorized"),
+            MeAnswer::NoAnswer => PasswordChangeError::Offline,
+        }
     }
 
     /// `GET /api/v1/onboarding` (no session): the numbers the server declares, floored by core.

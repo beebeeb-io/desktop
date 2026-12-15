@@ -1,7 +1,7 @@
 //! What Backups draws: the section (DW-0737, DW-1411), one device's backup (DW-0739), what
 //! could not back up (DW-0741), and the two dialogs (DW-1410, DW-0742).
 
-use rune::{Cx, El, col, row};
+use rune::{Cx, El, col, el, row};
 
 use super::source::{Backed, BackupsSource, Device, DeviceKind, Folder, NotBackedUp, Part, Status};
 use super::{BackupsUi, Dialog, Page, mail_view};
@@ -24,8 +24,8 @@ use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
 use crate::ui::{caption, settings_shell as shell};
 
 /// `1820` as "1,820".
-pub(super) fn thousands(n: u32) -> String {
-    let digits = n.to_string();
+pub(super) fn thousands(n: impl Into<u64>) -> String {
+    let digits = n.into().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -136,18 +136,80 @@ fn status_card(status: &Status, t: &Theme) -> (El, usize) {
     }
 }
 
+/// "skips 3 folders: build output, caches, .git": what a backup leaves out, named by kind (not "build folders": caches and
+/// .git are not build output). Without the kinds, only the count.
+pub(super) fn skips_words(n: u64, kinds: &[&str]) -> String {
+    let mut words = format!("skips {} {}", thousands(n), if n == 1 { "folder" } else { "folders" });
+    if !kinds.is_empty() {
+        words.push_str(": ");
+        words.push_str(&kinds.join(", "));
+    }
+    words
+}
+
+/// The first button number of the skipped list: far above the section's own, so the dialogs' numbers stay as they were.
+const SKIPPED_BUTTONS: usize = 100;
+
+/// One folder a backup skipped, as Settings > Backups lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRow {
+    pub path: String,
+    /// The rule in words ("node_modules", "target beside Cargo.toml").
+    pub rule: String,
+}
+
+/// "Skipped: 3 folders" with each folder's path and rule, and a "Back this up anyway" on each. `allow` is what pressing
+/// it does with that folder's path (the engine's `skips::allow_folder`, then a pass).
+pub(super) fn skipped_card(rows: &[SkippedRow], list: usize, first_button: usize, allow: fn(&mut State, &str), t: &Theme) -> El {
+    let n = rows.len() as u64;
+    let title = format!("Skipped: {} {}", thousands(n), if n == 1 { "folder" } else { "folders" });
+    let items: Vec<El> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let item = Item::new(Some(&ic::FOLDER), r.path.clone()).sub(r.rule.clone());
+            let item = if i > 0 { item.ruled() } else { item };
+            let path = r.path.clone();
+            let button = bk::ghost_button(first_button + i, "Back this up anyway", &format!("Back up {} anyway", r.path), t)
+                .on_press(move |s: &mut State| allow(s, &path));
+            lists::item_with(list, i, &item, vec![button], t)
+        })
+        .collect();
+    titled(list, &title, items, None, t)
+}
+
+/// A folder's second line: "12,400 files · 3.1 GB · skips 41 build folders · chosen by you · Today, 09:30". The
+/// engine's last scan (LD-130) gives the first three; without one, only what is known, one separator between the
+/// parts (0 is not a count).
+pub(super) fn folder_sub(folder: &Folder, last: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(scan) = folder.scan {
+        parts.push(format!("{} {}", thousands(scan.files), if scan.files == 1 { "file" } else { "files" }));
+        parts.push(crate::frames::viewers::source::size_words(scan.bytes));
+        if scan.skipped_folders > 0 {
+            let n = scan.skipped_folders;
+            parts.push(skips_words(n, &[]));
+        }
+    } else {
+        if folder.items > 0 || !folder.size.is_empty() {
+            parts.push(format!("{} items", thousands(folder.items)));
+        }
+        if !folder.size.is_empty() {
+            parts.push(folder.size.clone());
+        }
+    }
+    if folder.chosen_by_you {
+        parts.push("chosen by you".to_string());
+    }
+    parts.push(last.to_string());
+    parts.join(" \u{00B7} ")
+}
+
 fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
     let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
-    let chosen = if folder.chosen_by_you {
-        " \u{00B7} chosen by you"
-    } else {
-        ""
-    };
-    let sub = format!(
-        "{} items \u{00B7} {}{chosen} \u{00B7} {last}",
-        thousands(folder.items),
-        folder.size
-    );
+    // Only what is known, one separator between the parts: a folder still uploading has no count yet (0 is not
+    // a count), and the engine has no size, so neither is said as a guess.
+    let sub = folder_sub(folder, &last);
     let mut item = Item::new(Some(&ic::FOLDER), folder.name.clone()).sub(sub);
     if index > 0 {
         item = item.ruled();
@@ -165,6 +227,14 @@ fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
 
 /// What a device row and page say for a device whose status file this PC cannot read.
 pub(super) const CANT_READ: &str = "Can't read this device's backup.";
+/// Why, and what to do, in plain words.
+pub(super) const CANT_READ_WHY: &str = concat!(
+    "Its backup details haven't reached ",
+    beebeeb_engine::device_word!(),
+    ". Open Beebeeb on that device so it backs up again, or delete this backup if you no longer use it."
+);
+/// The device row's short form of the same.
+const CANT_READ_ROW: &str = "Can't read this device's backup. Open Beebeeb on it to fix.";
 /// Why a device that may be this PC's own backup has no "Delete this backup" (the engine refuses it too).
 pub(super) const MAY_BE_THIS_PC: &str = concat!("This may be ", beebeeb_engine::device_word!(), "'s own backup, so it can't be deleted from ", beebeeb_engine::device_word!(), ".");
 
@@ -205,7 +275,11 @@ fn device_row(index: usize, device: &Device, t: &Theme) -> El {
         (Some(last), _) => last.clone(),
         (None, _) => String::new(),
     };
-    let mut sub = backed_words(device.backed);
+    let mut sub = if device.backed == Backed::Unreadable {
+        CANT_READ_ROW.to_string()
+    } else {
+        backed_words(device.backed)
+    };
     if !when.is_empty() && device.backed != Backed::Unreadable {
         sub = format!("{sub} \u{00B7} {when}");
     }
@@ -217,6 +291,36 @@ fn device_row(index: usize, device: &Device, t: &Theme) -> El {
         t,
     )
     .on_press(move |s: &mut State| s.backups.show(Page::Device(id.clone())))
+}
+
+/// A list whose title is the card's header, inside it (not floating above it).
+fn titled(index: usize, title: &str, mut rows: Vec<El>, foot: Option<&str>, t: &Theme) -> El {
+    rows.insert(0, shell::card_header(index, title, t));
+    lists::list(index, None, rows, foot, t).label(title)
+}
+
+/// One grid cell: the cards that belong together, one gap apart.
+fn cell_of(cards: Vec<El>) -> El {
+    let mut cell = col().gap(shell::FLOW_GAP);
+    for card in cards {
+        cell = cell.child(card);
+    }
+    cell
+}
+
+/// A card's last row: a line of small words inside the card, under a hairline.
+fn card_note(key: &str, words: &str, t: &Theme) -> El {
+    col()
+        .key(format!("{key}-box"))
+        .w_full()
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col()
+                .px(shell::CARD_PAD_X)
+                .py(shell::CARD_PAD_Y)
+                .w_full()
+                .child(crate::ui::kit::label(key.to_string(), words, shell::SUB, t.text_tertiary).wrap().w_full()),
+        )
 }
 
 /// DW-0737, DW-1411. Returns the pane's children and how many buttons they hold.
@@ -250,14 +354,17 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
             1,
         );
     }
-    let (mut children, mut buttons) = if source.wired(Part::Status) {
+    // The page is a grid of at most two cards a row (`settings_shell::flow`), filled left to right: status, This Mac,
+    // then Other devices and the OneDrive hint. Each cell is one item, so what belongs to a card stays in its cell.
+    let mut children = vec![shell::heading("Backups", None, t)];
+    let (mut status_cell, mut buttons) = if source.wired(Part::Status) {
         let (card, buttons) = status_card(&source.status(), t);
-        (vec![shell::heading("Backups", None, t), card], buttons)
+        (vec![card], buttons)
     } else {
-        (vec![shell::heading("Backups", None, t)], 0)
+        (Vec::new(), 0)
     };
     if let Some(words) = refusal {
-        children.push(controls::banner_toned(
+        status_cell.push(controls::banner_toned(
             0,
             true,
             &ic::WARN_CIRCLE,
@@ -279,7 +386,7 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         } else {
             format!("{} items", thousands(failures as u32))
         };
-        children.push(
+        status_cell.push(
             bk::link_card(1, &ic::WARN_CIRCLE, "Couldn't back up", &strong, t)
                 .on_press(|s: &mut State| s.backups.show(Page::Failures)),
         );
@@ -304,7 +411,8 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         );
     }
     if folders.is_empty() {
-        children.push(view_state(
+        // Inside the This Mac card, above Add a folder: never a block of its own.
+        rows.insert(0, view_state(
             ViewState::Empty {
                 key: "backups-empty",
                 icon: &drive_icons::BACKUPS,
@@ -319,19 +427,21 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
             t,
         ));
     }
+    let skipped = source.skipped();
     let root = source.root();
-    children.push(lists::list(
-        0,
-        Some(concat!(beebeeb_engine::device_word_cap!())),
-        rows,
-        Some(&format!(
+    // The one-line explanation sits inside the card, as its last row.
+    rows.push(card_note(
+        "list-0-foot",
+        &format!(
             concat!("Beebeeb copies these folders into Backups \u{203A} {}; they stay where they are. Deleting a file from ", beebeeb_engine::device_word!(), " keeps its backup."),
             root.device_folder
-        )),
+        ),
         t,
     ));
-    if source.wired(Part::AddFolder) {
-        children.push(controls::banner(
+    let mut mac_cell = vec![titled(0, concat!(beebeeb_engine::device_word_cap!()), rows, None, t)];
+    // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
+    if source.wired(Part::AddFolder) && source.onedrive_folder_backup_on() {
+        mac_cell.push(controls::banner(
             0,
             &ic::CLOUD,
             "OneDrive may back up Desktop, Documents and Pictures too",
@@ -346,12 +456,13 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
     } else {
         (Vec::new(), None, false)
     };
+    let mut dev_cell: Vec<El> = Vec::new();
     let devices_retry = || try_again("backups-devices-failed", t).on_press(|s: &mut State| s.backups.read_again());
     if failed && devices.is_empty() {
         // Could not be read and nothing older is held: the failed state with Try again, as the other views.
-        children.push(lists::list(
+        dev_cell.push(titled(
             1,
-            Some("Other devices"),
+            "Other devices",
             vec![view_state(
                 ViewState::Failed {
                     key: "backups-devices-failed",
@@ -366,32 +477,43 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
         ));
         buttons += 1;
     } else if !devices.is_empty() {
-        children.push(lists::list(
+        dev_cell.push(titled(
             1,
-            Some("Other devices"),
-            devices.iter().enumerate().map(|(i, d)| device_row(i, d, t)).collect(),
-            note,
+            "Other devices",
+            {
+                let mut rows: Vec<El> = devices.iter().enumerate().map(|(i, d)| device_row(i, d, t)).collect();
+                if let Some(note) = note {
+                    rows.push(card_note("list-1-foot", note, t));
+                }
+                rows
+            },
+            None,
             t,
         ));
         if failed {
             // The older list stays, said under it; Try again reads it again.
-            children.push(row().px(space::S14).child(devices_retry()));
+            dev_cell.push(row().px(space::S14).child(devices_retry()));
             buttons += 1;
         }
     } else if let Some(note) = note {
         // Still reading, or why there is no list: said in the list's place, never an empty card.
-        children.push(lists::list(
+        dev_cell.push(titled(
             1,
-            Some("Other devices"),
+            "Other devices",
             vec![lists::item(1, 0, &Item::new(None, note), t)],
             None,
             t,
         ));
     }
-    if source.mail_backup_offered() {
-        children.push(lists::list(
+        for cell in [status_cell, mac_cell, dev_cell] {
+        if !cell.is_empty() {
+            children.push(cell_of(cell));
+        }
+    }
+if source.mail_backup_offered() {
+        children.push(titled(
             2,
-            Some("Beebeeb services"),
+            "Beebeeb services",
             vec![
                 lists::item(
                     2,
@@ -410,6 +532,10 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
             ),
             t,
         ));
+    }
+    // Last, with its own list and button numbers, so no earlier card's keys or places move.
+    if !skipped.is_empty() {
+        children.push(skipped_card(&skipped, 3, SKIPPED_BUTTONS, |s, path| s.backups.allow_skipped(path), t));
     }
     (children, buttons)
 }
@@ -455,7 +581,15 @@ fn device_page(device: &Device, links: bool, t: &Theme) -> Vec<El> {
         shell::crumb("Backups", t, |s: &mut State| s.backups.show(Page::Section)),
         shell::heading(&device.name, unreadable.then_some(CANT_READ), t),
     ];
-    if !unreadable {
+    if unreadable {
+        page.push(lists::list(
+            0,
+            None,
+            vec![lists::item(0, 0, &Item::new(None, "What to do").sub(CANT_READ_WHY), t)],
+            None,
+            t,
+        ));
+    } else {
         page.push(lists::list(0, None, facts, None, t));
     }
     if links {
@@ -867,6 +1001,62 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(t.surface)
         .child(caption::caption_bar(s.identity.main_window_title(), &t, cx))
         .child(body)
+}
+
+#[cfg(test)]
+mod skipped_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn rows() -> Vec<SkippedRow> {
+        [
+            ("~/Code/app/node_modules", "node_modules"),
+            ("~/Code/app/ios/Pods", "Pods"),
+            ("~/Code/app/target", "target beside Cargo.toml"),
+            ("~/Code/app/.git", ".git"),
+        ]
+        .iter()
+        .map(|(p, r)| SkippedRow { path: p.to_string(), rule: r.to_string() })
+        .collect()
+    }
+
+    fn skipped_view(_: &State, _: &mut Cx<State>) -> El {
+        let t = tokens::theme(false);
+        col().w_full().h_full().fill(t.surface).px(space::S24).py(space::S24).child(skipped_card(&rows(), 3, 0, |_, _| {}, &t))
+    }
+
+    fn runtime() -> Runtime<State> {
+        let mut rt = Runtime::new(crate::shell::state::init(), skipped_view, (640.0, 420.0), Env { system_dark: false, scale: 2.0 });
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.016);
+        }
+        rt
+    }
+
+    #[test]
+    fn the_skipped_list_says_how_many_and_offers_each_folder() {
+        let rt = runtime();
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.label.as_deref() == Some("Skipped: 4 folders")));
+        for r in rows() {
+            let name = format!("Back up {} anyway", r.path);
+            assert!(els.iter().any(|e| e.label.as_deref() == Some(name.as_str())), "no button: {name}");
+        }
+    }
+
+    /// The render of the list for the evidence folder (`SKIPS_EVIDENCE_DIR`); a temp folder when unset.
+    #[cfg(feature = "feedback")]
+    #[test]
+    fn render_skipped_list() {
+        let mut rt = runtime();
+        let out = std::env::var_os("SKIPS_EVIDENCE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("bb-skips-{}", std::process::id())));
+        std::fs::create_dir_all(&out).unwrap();
+        let img = crate::feedback::capture::render_headless(&mut rt, 2.0);
+        img.write_png(&out.join("skipped-list.png")).unwrap();
+    }
 }
 
 #[cfg(test)]

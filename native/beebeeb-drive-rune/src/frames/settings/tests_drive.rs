@@ -294,12 +294,12 @@ fn a_repair_asks_first_says_repairing_and_a_failed_one_offers_it_again() {
     assert_eq!(info(&rt, "dlg").role, "alertdialog");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).drive.sync().repair, Repair::Running);
-    assert_eq!(info(&rt, "item-0-1-sub").text.as_deref(), Some("Repairing…"));
+    assert_eq!(info(&rt, "item-0-1-sub").text.as_deref(), Some(if cfg!(target_os = "macos") { "Restarting…" } else { "Repairing…" }));
     assert!(ui(&rt).intents.contains(&Intent::Show("DW-1212")));
 
     let mut rt = runtime("DW-0746d");
     assert_eq!(info(&rt, "note-0").role, "status");
-    assert_eq!(info(&rt, "btn-0").label.as_deref(), Some("Repair…"));
+    assert_eq!(info(&rt, "btn-0").label.as_deref(), Some(if cfg!(target_os = "macos") { "Restart…" } else { "Repair…" }));
     press(&mut rt, "btn-0");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Repair), "the notice's button asks again");
 }

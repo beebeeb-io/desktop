@@ -177,3 +177,74 @@ fn each_scene_draws_its_buttons() {
     }
     assert!(has(&runtime("DM-18-repair"), "dlg"), "the Repair question is a dialog");
 }
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS calls it
+fn runtime_at(scene: &str, size: (f32, f32)) -> Runtime<State> {
+    let mut state = init();
+    assert!(super::super::scene(scene, &mut state), "{scene} is built");
+    let mut rt = Runtime::new(
+        state,
+        view,
+        size,
+        Env {
+            system_dark: false,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    rt
+}
+
+/// What of the second line keyed `key` is cut off: its box must be as tall as its words need at the box's own width
+/// (a line ended with "…" has one line of room for two lines of words). `None`: nothing is cut.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS calls it
+fn cut(rt: &Runtime<State>, key: &str) -> Option<String> {
+    let line = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)?;
+    let words = line.text.clone()?;
+    let [_, _, w, h] = line.rect;
+    let (_, needed) = rune::text::measure(&words, &[], crate::ui::settings_shell::SUB, Some(w));
+    (h + 0.5 < needed).then(|| format!("{key} is {h} pt tall for {needed} pt of words at {w} pt wide: {words}"))
+}
+
+/// Only macOS wires the Finder pane. Where the two cards share a row (a window as wide as the real-app test's, 1278
+/// pt) the Sync card's second line is longer than its room, beside "Sync is paused" and "Resume sync": it ended
+/// "Nothing syncs while Beebeeb is turn…" (run 1, row 10). No second line of either card is cut, in any state, at the
+/// window's usual size and at narrower ones.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_card_text_is_cut_off_where_the_cards_share_a_row() {
+    // The two cards share a row at the wide size: the case of the evidence.
+    let wide = runtime_at("DM-18-off", (1278.0, 798.0));
+    let rows = |key: &str| {
+        wide.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("no {key}"))
+            .rect
+    };
+    let (finder, sync) = (rows("item-0-0"), rows("item-1-0"));
+    assert!(
+        (finder[1] - sync[1]).abs() < 1.0 && sync[0] > finder[0] + finder[2] - 1.0,
+        "the cards stand side by side: {finder:?} {sync:?}"
+    );
+    for size in [(1278.0, 798.0), (958.0, 998.0), (960.0, 640.0)] {
+        for scene in [
+            "DM-18-adding",
+            "DM-18-ready",
+            "DM-18-off",
+            "DM-18-failed",
+            "DM-18-missing",
+        ] {
+            let rt = runtime_at(scene, size);
+            for key in ["item-0-0-sub", "item-1-0-sub"] {
+                assert_eq!(cut(&rt, key), None, "{scene} at {size:?}");
+            }
+        }
+    }
+}

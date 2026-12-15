@@ -98,3 +98,27 @@ fn every_external_link_row_in_settings_opens_an_https_beebeeb_address() {
         assert_eq!(*w.asked.borrow(), vec![url]);
     }
 }
+
+/// Every address the Mac's own rows ask for (`web_pages`, `macos_fp::open`) reaches the workspace through
+/// `open_with`: before, the System Settings links were refused here although `open_web_page` allowed them.
+#[test]
+fn the_system_settings_links_go_to_the_workspace_and_the_other_schemes_stay_refused() {
+    let w = Fake {
+        asked: RefCell::new(vec![]),
+        accept: true,
+    };
+    for ok in [
+        crate::shell::web_pages::MAC_NOTIFICATIONS,
+        crate::shell::platform::macos::macos_fp::open::LOGIN_ITEMS_URL,
+        "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+        "mailto:support@beebeeb.io?subject=Help",
+    ] {
+        assert!(open_with(&w, ok).is_ok(), "{ok}");
+    }
+    assert_eq!(w.asked.borrow().len(), 4);
+    w.asked.borrow_mut().clear();
+    for bad in ["x-apple.systempreferences:", "ms-settings:notifications", "x-apple.systempreferences"] {
+        assert!(open_with(&w, bad).is_err(), "{bad}");
+    }
+    assert!(w.asked.borrow().is_empty());
+}

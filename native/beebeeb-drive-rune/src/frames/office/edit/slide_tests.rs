@@ -77,6 +77,7 @@ fn rect(page: u32, x: f32, y: f32, w: f32, h: f32) -> PageRect {
 
 fn edited(revision: u64, caret: Option<PageRect>, selection: Vec<PageRect>) -> Edited {
     Edited {
+        content: revision,
         revision,
         caret,
         selection,

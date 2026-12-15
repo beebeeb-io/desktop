@@ -1,5 +1,6 @@
-//! The account as Beebeeb holds it, for a host without a UI toolkit (the native Account and Devices and sessions
-//! panes): who is signed in, the plan, the account's sessions, and ending a session of another device.
+//! The account as Beebeeb holds it, for a host without a UI toolkit (the native Account, Sign-in and security and
+//! Devices and sessions panes): who is signed in, the plan, the account's sessions and sign-in security, and ending a
+//! session of another device.
 //!
 //! Every method BLOCKS on the handle's runtime: call it from a worker thread, never from the UI thread.
 //!
@@ -11,8 +12,9 @@
 //!
 //! One rule for "Beebeeb no longer accepts this session", for the engine's own loop and for these calls: every
 //! call here that was sent notes how it ended in the engine's run of 401s (`AuthHealth`), once per call and only
-//! while the session is still the one it was asked with. One 401 is a call that failed; a run of them makes the
-//! engine hold the session as ended ([`Engine::account_session_refused`]), and then nothing more is asked
+//! while the session is still the one it was asked with. ONE 401 makes the engine hold the session as ended
+//! ([`Engine::account_session_refused`]; Beebeeb answers 401 for a session it deleted and for nothing else, task
+//! drive-complete-mac-271), and then nothing more is asked
 //! ([`AccountCallError::SessionEnded`] without a request); a call that works clears the run. A host draws "your
 //! session ended" from that one flag, never from a single answer.
 //!
@@ -30,7 +32,7 @@ use zeroize::Zeroizing;
 use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
-use crate::account_dto::{AccountProfile, AccountSessionList, Subscription};
+use crate::account_dto::{AccountProfile, AccountSecurity, AccountSessionList, SecurityScore, Subscription};
 use crate::api_client::{ApiClient, DesktopApiError};
 
 /// An answer, and the session it was made for.
@@ -58,6 +60,16 @@ pub struct AccountBasics {
     /// `Ok(None)`: no name was set.
     pub display_name: Result<Option<String>, AccountCallError>,
     pub subscription: Result<Subscription, AccountCallError>,
+}
+
+/// What Sign-in and security draws from Beebeeb ([`Engine::account_security`]): the two reads that hold it, each with
+/// its own failure, so a host can draw what answered. Dates and counts only: nothing here names a person.
+#[derive(Debug, Clone)]
+pub struct AccountSecurityRead {
+    /// `GET /api/v1/account/security`: when the password was last changed, two-factor, the passkeys.
+    pub security: Result<AccountSecurity, AccountCallError>,
+    /// `GET /api/v1/account/security-score`: the score's steps and the server's `honest` block.
+    pub score: Result<SecurityScore, AccountCallError>,
 }
 
 /// How a sign-out of one session ended ([`Engine::end_account_session`]).
@@ -106,6 +118,29 @@ impl<C: CredentialStores> Engine<C> {
         )
     }
 
+    /// Everything Sign-in and security draws that Beebeeb alone knows, asked at the same time on ONE client under one
+    /// session check: the Security read (`GET /api/v1/account/security`: when the password was last changed,
+    /// two-factor, how many passkeys) and the score (`GET /api/v1/account/security-score`: its steps and the server's
+    /// `honest` block). Each answer carries its own failure, so the page draws what came.
+    ///
+    /// The two requests are ONE call for the run of 401s: a 401 on either is one refusal (and the call answers
+    /// [`AccountCallError::SessionEnded`], with nothing of the account), never two.
+    pub fn account_security(&self) -> Result<Stamped<AccountSecurityRead>, AccountCallError> {
+        self.account_read_noting(
+            |api| async move {
+                let (security, score) = futures_util::future::join(api.account_security(), api.security_score()).await;
+                Ok(AccountSecurityRead {
+                    security: security.map_err(|error| kind_of(&error)),
+                    score: score.map_err(|error| kind_of(&error)),
+                })
+            },
+            |read| {
+                matches!(read.security, Err(AccountCallError::SessionEnded))
+                    || matches!(read.score, Err(AccountCallError::SessionEnded))
+            },
+        )
+    }
+
     /// Whether the engine holds this session as one Beebeeb no longer accepts (its calls, this file's among them,
     /// were answered 401 again and again). It is cleared by the engine's next call that works. In memory: a
     /// window may ask on every poll.
@@ -114,11 +149,22 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Test builds only: record how one of the engine's own calls ended, as its sync loop does. `refused`: Beebeeb
-    /// answered it 401 (three in a row and the session is held as ended); else it worked, which clears that.
+    /// answered it 401 (the server's answer to `GET /auth/me`, so the session is held as ended); else it worked, which clears that.
     #[cfg(any(test, feature = "test-support"))]
     pub fn note_call_for_test(&self, refused: bool) {
-        let refusal = anyhow::anyhow!("401 Unauthorized");
-        self.acct.auth_health.note_result(refused.then_some(&refusal));
+        match refused {
+            true => self.acct.auth_health.note_confirmed_refusal(),
+            false => self.acct.auth_health.note_result(None),
+        }
+    }
+
+    /// Test builds only: the account's record that an engine stop was never confirmed (its task may still run with
+    /// the keys), as an engine that did not stop in time leaves it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_unconfirmed_engine_stop_for_test(&self) {
+        self.acct
+            .engine_stop_unconfirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// WRITES: end one session of the account, the one path of [`Engine::revoke_account_session`], with a 404
@@ -201,10 +247,7 @@ impl<C: CredentialStores> Engine<C> {
     fn note_account_call(&self, failed_as: Option<AccountCallError>) {
         match failed_as {
             None => self.acct.auth_health.note_result(None),
-            Some(AccountCallError::SessionEnded) => {
-                let refusal = anyhow::anyhow!("401 Unauthorized");
-                self.acct.auth_health.note_result(Some(&refusal));
-            }
+            // Confirmed before it is noted (`note_for_session`).
             Some(_) => {}
         }
     }
@@ -213,9 +256,40 @@ impl<C: CredentialStores> Engine<C> {
     /// change half done): a late answer of an earlier session never counts for, or clears, the next one's run.
     /// `false`: the session moved on, and nothing was noted.
     pub(super) fn note_for_session(&self, session: SessionGeneration, failed_as: Option<AccountCallError>) -> bool {
+        if failed_as == Some(AccountCallError::SessionEnded) {
+            // A 401 is the session's only when `GET /auth/me` says so (see `refusal_confirm`).
+            return self.confirm_account_refusal(session);
+        }
         self.acct
             .while_session_is(&self.writes, session, |_| self.note_account_call(failed_as))
             .is_some()
+    }
+
+    /// What a failed call of `session` is told to its caller. A 401 reaches a caller as `SessionEnded` only when
+    /// `GET /auth/me` confirms it (`refusal_confirm`): accepted there (the 401 was about something else) is
+    /// `ServerError`, no answer there is `Offline`, both to be tried again, never "session ended". Every other kind
+    /// is its own. `NotSignedIn`: the session moved on while it was asked.
+    pub(super) fn truth_of_failure(
+        &self,
+        session: SessionGeneration,
+        kind: AccountCallError,
+    ) -> Result<AccountCallError, AccountCallError> {
+        if kind != AccountCallError::SessionEnded {
+            return Ok(kind);
+        }
+        let token = self
+            .acct
+            .while_session_is(&self.writes, session, |s| Zeroizing::new(s.token.clone()))
+            .ok_or(AccountCallError::NotSignedIn)?;
+        let answer = self.runtime.block_on(self.confirm_account_refusal_async(session, &token));
+        if !self.account_session_is_still(session) {
+            return Err(AccountCallError::NotSignedIn);
+        }
+        Ok(match answer {
+            super::refusal_confirm::MeAnswer::Refused => AccountCallError::SessionEnded,
+            super::refusal_confirm::MeAnswer::Accepted => AccountCallError::ServerError,
+            super::refusal_confirm::MeAnswer::NoAnswer => AccountCallError::Offline,
+        })
     }
 
     /// The one path of this file's reads: the answer is handed over only for the session it was asked with.
@@ -242,11 +316,14 @@ impl<C: CredentialStores> Engine<C> {
         // No vault key: these calls decrypt nothing. The token is moved (not copied) into the client, which wipes
         // it when it is dropped.
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = match self.runtime.block_on(call(api)) {
+        let mut answer = match self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api)) {
             Ok(value) if refused(&value) => Err(AccountCallError::SessionEnded),
             Ok(value) => Ok(value),
-            Err(error) => Err(kind_of(&error)),
+            Err(kind) => Err(kind),
         };
+        if let Err(kind) = answer.as_mut() {
+            *kind = self.truth_of_failure(session, *kind)?;
+        }
         if !self.note_for_session(session, answer.as_ref().err().copied()) {
             return Err(AccountCallError::NotSignedIn);
         }
@@ -264,7 +341,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AccountCallError::NotSignedIn);
         }
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = self.runtime.block_on(call(api)).map_err(|error| kind_of(&error));
+        let answer = self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api));
         // How the change ended is the caller's whatever the session did since; only the run of 401s is not
         // touched for a session that moved on.
         self.note_for_session(listed_under, answer.as_ref().err().copied());

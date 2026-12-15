@@ -3,6 +3,17 @@
 use super::*;
 
 impl EngineBridge {
+    /// mac-258: one line per File Provider create the engine queued, so a Finder create that never
+    /// reached the engine shows by its absence (mac-255 had none to look for). The kind only: no
+    /// name and no id. An ignored create (a temporary Finder item) queued nothing and logs nothing.
+    /// The IPC create calls it with the engine's answer; the create paths themselves are pinned
+    /// (`refusals_3`).
+    pub fn log_finder_create_queued(outcome: &FinderWriteOutcome, kind: &'static str) {
+        if matches!(outcome, FinderWriteOutcome::Queued { ignored: false, .. }) {
+            tracing::info!(kind = %kind, "finder create: queued");
+        }
+    }
+
     pub fn queue_finder_create(&self, target: FinderWriteTarget) -> anyhow::Result<FinderWriteOutcome> {
         self.queue_finder_create_from(target, None)
     }

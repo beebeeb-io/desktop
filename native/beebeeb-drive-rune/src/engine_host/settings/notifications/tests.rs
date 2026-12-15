@@ -208,6 +208,14 @@ fn fake_with(tag: &str, extra: Vec<Value>) -> Fake {
         } else {
             req.bearer() == Some(second_token.as_str())
         };
+        // A session Beebeeb ended refuses every call, the confirmation of a 401 (`GET /auth/me`) too.
+        if route == "GET /api/v1/auth/me"
+            && [&read_in, &put_in, &mark_in, &switches_in]
+                .iter()
+                .any(|mode| mode.load(Ordering::SeqCst) == SESSION_ENDED)
+        {
+            return Reply::json(401, json!({ "error": "a server body" }));
+        }
         if !route.contains(" /api/v1/notifications") {
             return if theirs { two(req) } else { one(req) };
         }

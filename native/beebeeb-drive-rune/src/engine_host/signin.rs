@@ -301,6 +301,7 @@ fn map_screen_unlock(answer: Result<ScreenUnlock, LockRefused>) -> ScreenPasswor
         Ok(ScreenUnlock::ServerLimit { wait_ms }) => ScreenPasswordOutcome::ServerLimit { wait_ms },
         Ok(ScreenUnlock::LocalCheckOff) => ScreenPasswordOutcome::LocalCheckOff,
         Ok(ScreenUnlock::OfflineNoRecord) => ScreenPasswordOutcome::OfflineNoRecord,
+        Ok(ScreenUnlock::ServerDown) => ScreenPasswordOutcome::ServerDown,
         Ok(ScreenUnlock::AccountUpgradeNeeded) => ScreenPasswordOutcome::AccountUpgradeNeeded,
         Ok(ScreenUnlock::SessionEnded) => ScreenPasswordOutcome::SessionEnded,
         Err(LockRefused::Overtaken | LockRefused::NotAtThisLevel | LockRefused::NeedsThePassword) => {
@@ -555,6 +556,7 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
                     }
                 }
                 HelloResult::Cancelled => HelloOutcome::Cancelled,
+                HelloResult::Fallback => HelloOutcome::UsePassword,
                 HelloResult::Failed => HelloOutcome::NotRecognized,
                 HelloResult::Unavailable => HelloOutcome::Unavailable,
             };
@@ -570,6 +572,7 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
                 })
             }
             Err(()) => {
+                tracing::warn!("unlock: touch id failed to start");
                 let _ = self.answers.send(answer(HelloOutcome::Unavailable));
             }
         }

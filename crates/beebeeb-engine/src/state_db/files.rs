@@ -93,9 +93,10 @@ impl StateDb {
         tx.commit()
     }
     /// Task 2204 S0.3 (review-155): the pull's write of a server row, as
-    /// [`Self::upsert_file_with_contract`], with the Windows-rename hold decided in the same
-    /// transaction: while a `local_rename` op of the file is queued, the row keeps its current path
-    /// and parent whatever `entry` and `update` say. Returns the path written.
+    /// [`Self::upsert_file_with_contract`], with the rename hold decided in the same
+    /// transaction: while a `local_rename` op of the item (a file or a folder) is queued, the row keeps its current
+    /// path and parent whatever `entry` and `update` say (fix-all 2, item 17: a folder too, as the Mac window's
+    /// `enqueue_app_rename` moves one; a Windows folder queues no such op). Returns the path written.
     pub fn upsert_server_file_row(
         &self,
         entry: &FileEntry,
@@ -103,12 +104,12 @@ impl StateDb {
     ) -> Result<String> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Only `handle_rename` (Windows) queues these ops, so other builds skip the query.
-        let held: Option<(String, Option<String>)> = if cfg!(any(target_os = "windows", test, feature = "test-support"))
+        // Only `handle_rename` (Windows) and the Mac window's own rename (`enqueue_app_rename`) queue these ops, so other builds skip the query.
+        let held: Option<(String, Option<String>)> = if cfg!(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))
         {
             tx.prepare_cached(
                 "SELECT path, parent_id FROM files
-                 WHERE file_id = ?1 AND item_kind = 'file'
+                 WHERE file_id = ?1
                    AND EXISTS(SELECT 1 FROM operation_queue
                      WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file')
                        AND CASE WHEN json_valid(metadata_json)
@@ -383,6 +384,19 @@ impl StateDb {
         }
         Ok(None)
     }
+    /// The places (path without its outer slashes, and whether it is a folder) that more than one live row holds, in one
+    /// read: a row at any other place cannot share its exact path (`case_place::shares_its_exact_path`), so a listing
+    /// asks the rows one by one only for these. "Live": not being trashed, and the server has the row.
+    pub fn doubled_live_places(&self) -> Result<std::collections::HashSet<(String, bool)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT TRIM(path, '/'), item_kind = 'folder' FROM files
+              WHERE status != 'trashing' AND remote_updated_at > 0 AND TRIM(path, '/') != ''
+              GROUP BY TRIM(path, '/'), item_kind = 'folder' HAVING COUNT(*) > 1",
+        )?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+            .collect()
+    }
     /// Task 2271: every row at `path`, in the order [`Self::get_file_by_path`] meets them (its first
     /// is that one), in the stored slash shape it finds; empty without a row.
     pub fn file_rows_at_path(&self, path: &str) -> Result<Vec<FileEntry>> {
@@ -630,6 +644,12 @@ impl StateDb {
     }
     /// Return every tracked file. Used by virtual filesystem directory
     /// enumeration to expose known cloud-only and local files.
+    /// The database file this handle is on (empty for an in-memory one): which engine's queue an op id belongs to.
+    pub(crate) fn file_key(&self) -> String {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.path().unwrap_or_default().to_string()
+    }
+
     pub fn list_files(&self) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -766,6 +786,13 @@ impl StateDb {
     pub fn record_file_change(&self, file_id: &str, kind: FpChangeKind, old_parent_id: Option<String>) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         record_file_change_conn(&conn, file_id, kind, old_parent_id)
+    }
+    /// Fix-all 2, item 12: `file_id`, held at the top level, was placed in a folder by the server (a move made on
+    /// another device). Logged as a move out of the top ([`FP_LOG_TOP`]), because the change the write itself logs
+    /// reads the same as a new row's and names no parent it left.
+    pub(crate) fn record_move_from_the_top(&self, file_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        record_file_change_conn(&conn, file_id, FpChangeKind::Reparented, Some(FP_LOG_TOP.to_string()))
     }
     /// Number of live rows whose contract parent is `folder_id` (task 1697:
     /// the File Provider `childItemCount`). Counts every row regardless of

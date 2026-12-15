@@ -86,7 +86,7 @@ pub fn take(s: &mut State, tx: &mut Tx, intent: Intent) -> bool {
 }
 
 /// Where the panel opens: the person's Downloads folder when there is one.
-fn start_folder() -> PathBuf {
+pub(super) fn start_folder() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|home| PathBuf::from(home).join("Downloads"))

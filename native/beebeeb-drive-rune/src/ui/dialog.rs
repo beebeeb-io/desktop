@@ -99,6 +99,9 @@ pub struct Dialog<'a> {
     /// A fixed height for the surface. A Panel without one sizes to its content; with one its
     /// clip grows to fill it.
     pub height: Option<f32>,
+    /// The body scrolls when the window is too low for the whole card, and the card never grows past it (the head and
+    /// the foot stay). Off: the card is as tall as its content, as before.
+    pub scroll: bool,
 }
 
 impl<'a> Dialog<'a> {
@@ -117,6 +120,7 @@ impl<'a> Dialog<'a> {
             foot: Foot::None,
             enter: None,
             height: None,
+            scroll: false,
         }
     }
 }
@@ -244,6 +248,9 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
         None
     } else {
         let mut b = col().key(k("body")).min_h(0.0);
+        if d.scroll {
+            b = b.shrink().scroll(rune::ScrollSpec { stick_bottom: false });
+        }
         if card {
             b = b.pt(d.body_top.unwrap_or(10.0)).px(24.0).pb(18.0).gap(12.0);
         }
@@ -321,6 +328,7 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
         Some(h) => surface.h(h),
         None => surface,
     };
+    let surface = if d.scroll { surface.shrink().min_h(0.0) } else { surface };
     let surface = match d.surface {
         // The foot's hairline makes a dialog's height end in a half point, so centring puts
         // its top on a quarter point. The board draws it there, edges half covered; so does this.

@@ -80,7 +80,7 @@ impl FpBridge for Bridge {
         Ok(DomainState::Enabled)
     }
     fn wait_for_domain_ready(&self, timeout: Duration) -> Result<(), FpError> {
-        use beebeeb_engine::finder_setup::error::{BRIDGE_DOMAIN, bridge_code};
+        use beebeeb_engine::finder_setup::error::{bridge_code, BRIDGE_DOMAIN};
         self.stabilizations.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(timeout);
         Err(FpError::new(

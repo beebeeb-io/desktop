@@ -169,6 +169,64 @@ fn letters_jump_to_the_first_name_that_starts_with_them() {
     assert_eq!(rt.state.selected, Some(row));
 }
 
+/// A letter's jump lands in the frame of the key and the screen is still after it: no glide or slide of rows follows (the
+/// frames of the second after the key that change what is drawn are the selection's and the scroll's, a handful).
+#[test]
+fn a_letter_lands_on_its_name_in_the_frame_of_the_key_and_the_screen_is_still_after_it() {
+    let mut rt = long_trip();
+    click(&mut rt, "row-0-date");
+    assert!(in_view(&rt, 0));
+    settle(&mut rt);
+    rt.key(rune::KeyEvent {
+        key: Key::Text("w".into()),
+        mods: NONE,
+    });
+    // The frames of the second after the key, at 60 a second: how many of them change what is drawn.
+    let mut changes = 0;
+    for frame in 0..60 {
+        let changed = rt.frame(1.0 / 60.0);
+        if frame == 0 {
+            let row = rt.state.selected.expect("a name starts with w");
+            assert!(rt.state.listing.items[row].name.starts_with("Wall"), "the first W");
+            assert!(row > 150, "far below the first screen");
+            assert!(in_view(&rt, row), "it is in view in the frame of the key");
+        }
+        changes += usize::from(changed);
+    }
+    assert!(
+        changes <= 6,
+        "{changes} of 60 frames changed the screen after one letter"
+    );
+}
+
+/// The prefix check that replaced building every row's key says what the key would.
+#[test]
+fn a_name_starts_with_a_key_as_its_sort_key_says() {
+    for name in ["S\u{e9} Cathedral", "Sintra", "\u{c9}t\u{e9}", "ma\u{f1}ana", "", "a"] {
+        for wanted in [
+            "",
+            "s",
+            "se",
+            "sin",
+            "e",
+            "et",
+            "man",
+            "mana",
+            "a",
+            "ab",
+            "z",
+            "se cathedral",
+            "se cathedrals",
+        ] {
+            assert_eq!(
+                super::long_list::starts_with_key(name, wanted),
+                sort_key(name).starts_with(wanted),
+                "{name:?} against {wanted:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_scene_of_the_long_list_is_the_real_folder_drawn_from_row_139() {
     let rt = long_trip();
@@ -318,13 +376,11 @@ fn back_selects_the_folder_it_came_from_when_the_read_lands_late() {
         let _ = wait.lock().unwrap().recv();
         load(&LongTrip::new(), folder)
     }));
-    let came_from = rt.state.listing.items.len(); // the 212 of Lisbon trip, still shown while the read is out
     rt.update(|s, _| assert!(s.back()));
     assert!(rt.state.folder_reads.pending.is_some(), "the read is out");
-    assert_eq!(
-        rt.state.listing.items.len(),
-        came_from,
-        "the rows stay until it answers"
+    assert!(
+        rt.state.listing.items.is_empty() && rt.state.folder_reads.skeleton(),
+        "the route shows at once, and skeleton rows stand in until it answers"
     );
     let_one_read.send(()).unwrap();
     // What `host::take_folder_read` does with the answer, once the worker has it.

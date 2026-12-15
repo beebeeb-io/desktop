@@ -75,10 +75,6 @@ pub struct EngineBridge {
     /// landing takes the op off the queue before they are uploaded, and until they are, the
     /// server holds the previous version's (one per file): [`Self::finder_thumbnail`] refuses.
     thumbnails_pending: std::sync::Mutex<HashSet<String>>,
-    /// w36: the ops a queue step is sending right now ([`Self::process_due_operations`], [`Self::process_due_changes`]).
-    /// Two steps can run at once (the tick's, and a nudge's beside it): an op in here is skipped by the other, so no
-    /// change is ever sent twice.
-    ops_in_flight: std::sync::Mutex<HashSet<String>>,
     /// Ids whose listing carries a 2236 request envelope (L12). A cache only:
     /// the authoritative fact is persisted on the record (P3-3).
     request_rows: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -122,6 +118,8 @@ mod chunk_frames;
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
+// An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
+pub(crate) use finder_edit::is_sealed_office;
 mod hydrate;
 mod local_classify;
 mod local_layout;
@@ -235,6 +233,7 @@ mod tests {
         crate::config::DesktopConfig::load_for(&crate::identity::REAL).unwrap()
     }
 
+    mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
     mod conflicts;
     mod finder_queue;
@@ -260,6 +259,8 @@ mod tests {
     mod finder_queue_4;
     mod finder_queue_5;
     mod finder_queue_6;
+    mod finder_same_content; // dm-214: a modify with the file's own bytes queues no upload.
+    mod first_list_retry; // fa2: a first list that failed is asked for again on a fast ladder (a Mac).
     mod first_listing_speed; // RE-a: a 42k-row first listing, its budget and its progress.
     mod hydrate_files;
     mod ipc;

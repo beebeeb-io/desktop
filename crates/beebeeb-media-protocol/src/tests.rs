@@ -384,10 +384,12 @@ fn protocol_refuses_truncated_message() {
 /// 2026-11-20); held off, no route gets it.
 #[test]
 fn the_shipped_switch_gives_a_system_stream_the_system_decoder_profile() {
-    assert!(
-        MEDIA_SYSTEM_DECODER_ON,
-        "off, no HEVC clip plays on a PC that has Microsoft's HEVC extension"
-    );
+    const {
+        assert!(
+            MEDIA_SYSTEM_DECODER_ON,
+            "off, no HEVC clip plays on a PC that has Microsoft's HEVC extension"
+        )
+    };
     assert_eq!(
         profile_for(Route::System, Codec::Hevc),
         Some(SystemDecoderProfile { hevc: true })

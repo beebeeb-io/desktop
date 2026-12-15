@@ -111,6 +111,7 @@ impl<C: CredentialStores> Engine<C> {
             Ok(()) => {
                 tracing::info!("account switch: the previous account's local data was removed");
                 self.wipe_thumb_cache_at_session_end(); // A's thumbnails (079); the cache is keyed by this install's slot.
+                self.wipe_preview_store_at_session_end();
                 None
             }
             Err(why) => {
@@ -1092,6 +1093,7 @@ impl<C: CredentialStores> Engine<C> {
         self.wipe_office_recovery_at_session_end();
         self.end_office_scratch_at_session_end();
         self.wipe_thumb_cache_at_session_end();
+        self.wipe_preview_store_at_session_end();
         self.forget_session(SessionTransition::SignOut);
         let cleared = vault
             .clear_session_token()

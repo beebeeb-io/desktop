@@ -4,38 +4,40 @@
 #![allow(unsafe_code)]
 
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use beebeeb_media_protocol::{
     Codec, ErrorCode, FromHelper, MAX_AUDIO_FRAMES, MAX_CHANNELS, MAX_FRAME_H, MAX_FRAME_W, MAX_RATE,
 };
+use windows::core::{IUnknown, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_POINTER};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
+    IMF2DBuffer, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, MFAudioFormat_Float,
+    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_P010, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_OBJECT_TYPE, MF_PD_DURATION,
     MF_RESOLUTION_CONTENT_DOES_NOT_HAVE_TO_MATCH_EXTENSION_OR_MIME_TYPE, MF_RESOLUTION_MEDIASOURCE, MF_RESOLUTION_READ,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MFAudioFormat_Float, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_P010,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::core::{GUID, IUnknown, Interface, PCWSTR};
 
-use super::Unavailable;
-use super::api::{Api, api};
+use filmcraft_media::ByteReader;
+
+use super::api::{api, Api};
 use super::convert::{
-    Area, CODEC_NOT_FOUND, Matrix, Planes, area_of, container_hint, failure, full_range_of, halves, hundred_ns,
-    matrix_of, pts_ms, quarter_turns, rotate_rgba, yuv420_to_rgba,
+    area_of, container_hint, failure, full_range_of, halves, hundred_ns, matrix_of, pts_ms, quarter_turns, rotate_rgba,
+    yuv420_to_rgba, Area, Matrix, Planes, CODEC_NOT_FOUND,
 };
 use super::gate::Gate;
-use super::pcm::{Resampler, deinterleave};
+use super::pcm::{deinterleave, Resampler};
 use super::stream::byte_stream;
+use super::Unavailable;
 use crate::decode::{display_size, mix_channels, scale_letterbox};
 use crate::read::{PipeReader, ReadFlags};
 use crate::system::refusal;
@@ -197,6 +199,13 @@ pub struct SystemVideo {
     ended: bool,
     /// After a seek: frames before this time are read and dropped.
     skip_before_ms: Option<u64>,
+    /// Windows' time of the first frame, taken off every time the app sees (see `find_origin`).
+    origin_ms: u64,
+    /// The video's real start offset (the MP4's empty edit), which Media Foundation hides: added back to every time
+    /// the app sees (see `super::mp4`).
+    start_offset_ms: u64,
+    /// The sample `find_origin` read, still to be given out.
+    pending: Option<(IMFSample, u64)>,
 }
 
 impl SystemVideo {
@@ -211,6 +220,7 @@ impl SystemVideo {
     ) -> Result<SystemVideo, ErrorCode> {
         let api = started(codec)?;
         let fail = |e: windows::core::Error| code_of(&e, codec, &flags);
+        let start_offset_ms = super::mp4::video_start_offset_ms(pipe.len(), |at, buf| pipe.read_at(at, buf));
         let reader = open_reader(api, pipe, gate, container, FIRST_VIDEO).map_err(fail)?;
         let mut refused: Option<windows::core::Error> = None;
         let mut chosen = None;
@@ -246,7 +256,7 @@ impl SystemVideo {
         let picture = picture_of(&current, ten_bit).map_err(fail)?;
         // SAFETY: a plain attribute read of the stream's own type.
         let turns = quarter_turns(unsafe { native.GetUINT32(&MF_MT_VIDEO_ROTATION) }.ok());
-        Ok(SystemVideo {
+        let mut video = SystemVideo {
             reader,
             codec,
             flags,
@@ -254,7 +264,12 @@ impl SystemVideo {
             turns,
             ended: false,
             skip_before_ms: None,
-        })
+            origin_ms: 0,
+            start_offset_ms,
+            pending: None,
+        };
+        video.find_origin()?;
+        Ok(video)
     }
 
     fn fail(&self, e: windows::core::Error) -> ErrorCode {
@@ -269,8 +284,37 @@ impl SystemVideo {
         if self.ended {
             return Ok(FromHelper::Ended);
         }
-        let mut empty = 0;
         let mut skipped = 0;
+        loop {
+            let Some((sample, at_ms)) = self.take_sample()? else {
+                return Ok(FromHelper::Ended);
+            };
+            match self.skip_before_ms {
+                Some(target) if at_ms < target && skipped < SKIP_READS => {
+                    skipped += 1;
+                    continue;
+                }
+                _ => self.skip_before_ms = None,
+            }
+            return self.convert(
+                &sample,
+                at_ms.saturating_sub(self.origin_ms) + self.start_offset_ms,
+                w,
+                h,
+            );
+        }
+    }
+
+    /// The first sample read at open (given out before any other), or the next one from Windows: its time as
+    /// Windows gives it, in ms. `None` at the end of the stream.
+    fn take_sample(&mut self) -> Result<Option<(IMFSample, u64)>, ErrorCode> {
+        if let Some(first) = self.pending.take() {
+            return Ok(Some(first));
+        }
+        if self.ended {
+            return Ok(None);
+        }
+        let mut empty = 0;
         loop {
             let mut flags = 0u32;
             let mut time = 0i64;
@@ -296,25 +340,28 @@ impl SystemVideo {
                 self.picture = picture_of(&current, self.picture.planes.ten_bit).map_err(|e| self.fail(e))?;
             }
             if let Some(sample) = sample {
-                let at_ms = pts_ms(time);
-                match self.skip_before_ms {
-                    Some(target) if at_ms < target && skipped < SKIP_READS => {
-                        skipped += 1;
-                        continue;
-                    }
-                    _ => self.skip_before_ms = None,
-                }
-                return self.convert(&sample, at_ms, w, h);
+                return Ok(Some((sample, pts_ms(time))));
             }
             if flags & FLAG_END != 0 {
                 self.ended = true;
-                return Ok(FromHelper::Ended);
+                return Ok(None);
             }
             empty += 1;
             if empty >= EMPTY_READS {
                 return Err(ErrorCode::Corrupt);
             }
         }
+    }
+
+    /// Reads the first sample and takes its time as the stream's zero. Windows' MP4 source gives a clip with an edit
+    /// list (a video with B-frames starts a decoder delay late: `media_time` 80 ms here) its times without the
+    /// edit's start taken off, so the first frame came at 80 ms, not 0. The audio clock also starts at 0.
+    fn find_origin(&mut self) -> Result<(), ErrorCode> {
+        if let Some((sample, at_ms)) = self.take_sample()? {
+            self.origin_ms = at_ms;
+            self.pending = Some((sample, at_ms));
+        }
+        Ok(())
     }
 
     fn convert(&self, sample: &IMFSample, pts_ms: u64, w: u32, h: u32) -> Result<FromHelper, ErrorCode> {
@@ -340,8 +387,12 @@ impl SystemVideo {
 
     /// The next frame is the one at `at_ms` (or the first after it).
     pub fn seek(&mut self, at_ms: u64) {
+        let at_ms = at_ms
+            .saturating_sub(self.start_offset_ms)
+            .saturating_add(self.origin_ms);
         if set_position(&self.reader, at_ms).is_ok() {
             self.ended = false;
+            self.pending = None;
             self.skip_before_ms = Some(at_ms);
         }
     }
@@ -503,8 +554,10 @@ impl SystemAudio {
                 Vec::new()
             } else {
                 std::slice::from_raw_parts(base, len as usize)
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .map(|v| if v.is_finite() { v } else { 0.0 })
                     .collect()
             };

@@ -2,7 +2,18 @@
 
 use super::*;
 
+/// Tests only: how many read-write opens ([`StateDb::open`]) this process has started.
+#[cfg(any(test, feature = "test-support"))]
+static READ_WRITE_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl StateDb {
+    /// Tests only: how many read-write opens this process has started (each is the journal mode, a write lock and the
+    /// schema migration). A proof counts them around a path that must only read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_write_opens() -> u64 {
+        READ_WRITE_OPENS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Open or create the state database at `path`. Idempotent — the
     /// schema migration uses `CREATE TABLE IF NOT EXISTS` so re-opens
     /// are cheap.
@@ -18,6 +29,8 @@ impl StateDb {
         Self::open_at(path.as_ref())
     }
     fn open_at(path: &Path) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        READ_WRITE_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.
@@ -277,6 +290,24 @@ impl StateDb {
         // dc-136b: 1 while the last name the server sent for a row did not decrypt (the row keeps its last good
         // path); NULL/0 otherwise. Only `set_name_unreadable` writes it.
         ensure_column(conn, "files", "name_unreadable", "INTEGER")?;
+        // fa2-photos: the server's `created_at` of a row, in Unix seconds, as the last list or snapshot that carried it
+        // said (`set_server_created_at`). For a photo another device backed up it is the capture time that device gave
+        // at the upload (the iOS backup sends the asset's creation date); for a file uploaded with none it is the time
+        // the server made the row. NULL: no list read since this column exists carried it (an older database, a row
+        // an op made: an op names no creation time). Photos groups and sorts by it, so a thumbnail replaced or any
+        // other server op never moves a photo; the row's `modified_at` is only the fallback.
+        let had_created_at = has_column(conn, "files", "server_created_at")?;
+        ensure_column(conn, "files", "server_created_at", "INTEGER")?;
+        if !had_created_at {
+            // A database that already holds rows has none of their creation times: one fresh list fills them.
+            let rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?;
+            if rows {
+                tracing::info!(
+                    "state db: the creation time column was added to a database with rows; asking for one fresh list for it"
+                );
+                Self::request_resnapshot_conn(conn)?;
+            }
+        }
         conn.execute_batch(
             "
             -- LD-0113: the Windows delete/rename callbacks ask for the Backups root on every delete; a
@@ -286,6 +317,8 @@ impl StateDb {
             CREATE INDEX IF NOT EXISTS idx_files_shared_root ON files(shared_root_id);
             -- Task 2229: `FILE_BY_PATH_SQL`, once per file and folder on every enumeration pass.
             CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
+            -- mac-253: `doubled_live_places_in_folder` asks for the twins of a folder's places (same expression).
+            CREATE INDEX IF NOT EXISTS idx_files_trimmed_path ON files(TRIM(path, '/'));
             -- Task 2243: the tray's recent list reads the newest rows through it, not every row.
             CREATE INDEX IF NOT EXISTS idx_files_modified_at ON files(modified_at);
             -- Task 2243: `queue_hold_summary`, polled by the tray every few seconds, reads this alone. It starts
@@ -563,6 +596,8 @@ impl StateDb {
         Self::migrate_backup_schema(conn)?;
         super::folder_digests::create_table(conn)?;
         super::backup_digest_cache::create_table(conn)?;
+        super::backup_scan_stats::create_table(conn)?;
+        super::backup_skip_overrides::create_table(conn)?;
         // Upgrade inventory: old one-shot Keep Mine rows may have no queue
         // owner. Preserve their plaintext reference before any resume purge.
         conn.execute(

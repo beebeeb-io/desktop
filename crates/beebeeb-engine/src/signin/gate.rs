@@ -92,6 +92,9 @@ pub enum SignInProblem {
     LockedHint,
     /// No connection (DW-A20).
     Offline,
+    /// A gateway in front of the API said it is down (502, 503, 504), or the sign-in stalled behind one: online, and
+    /// Beebeeb cannot be reached.
+    Unreachable,
     /// HTTP 429: wait the named seconds (DW-A21).
     RateLimited { seconds: u32 },
     /// Another account's vault key is still stored on this PC and could not be removed (task 2447):
@@ -106,6 +109,9 @@ pub const LOCK_HINT_AFTER: u32 = 5;
 
 /// Map a command's error code to the form's problem.
 pub fn problem_from(code: &str, consecutive_failures: u32) -> SignInProblem {
+    if code == "unreachable" {
+        return SignInProblem::Unreachable;
+    }
     if code == "offline" || code.contains("network error") || code.contains("could not reach") {
         return SignInProblem::Offline;
     }
@@ -136,6 +142,7 @@ pub fn problem_text(p: &SignInProblem) -> &'static str {
             "That email and password don\u{2019}t match. Nothing was unlocked."
         }
         SignInProblem::Offline => "You\u{2019}re offline. Nothing was sent.",
+        SignInProblem::Unreachable => "Beebeeb can\u{2019}t be reached. Nothing was unlocked. Try again in a moment.",
         // The countdown is rendered by the caller; this is the static part.
         SignInProblem::RateLimited { .. } => "Too many tries from this network. Wait and try again.",
         SignInProblem::StaleKey => crate::signin::key_owner::FOREIGN_KEY_NOT_REMOVED,
@@ -155,6 +162,10 @@ pub const WRONG_2FA_CODE: &str = "That code didn\u{2019}t work. Check the app an
 /// Two-factor: the partial token expired (~5 min) before the code was sent.
 pub const TWO_FACTOR_EXPIRED: &str = "Your sign-in expired. Start again from the password.";
 
+/// Two-factor: a gateway said the API is down (see [`SignInProblem::Unreachable`]).
+pub const TWO_FACTOR_UNREACHABLE: &str =
+    "Beebeeb can\u{2019}t be reached. Nothing was signed in. Try again in a moment.";
+
 /// Map a 2FA verify error to the board's words. A wrong code stays retryable;
 /// an expired partial token starts over; anything else is honest.
 pub fn two_factor_error(code: &str) -> &'static str {
@@ -163,6 +174,9 @@ pub fn two_factor_error(code: &str) -> &'static str {
     }
     if code.contains("expired") || code.contains("No pending") {
         return TWO_FACTOR_EXPIRED;
+    }
+    if code == "unreachable" {
+        return TWO_FACTOR_UNREACHABLE;
     }
     if code == "offline" || code.contains("network error") || code.contains("could not reach") {
         return "You\u{2019}re offline. Nothing was sent.";
@@ -180,6 +194,9 @@ pub const WRONG_PHRASE: &str = "These words don\u{2019}t match your master key. 
 
 /// DW-A24: after the server's attempt limit.
 pub const TOO_MANY_PHRASE_TRIES: &str = "Too many tries. Wait an hour.";
+
+/// The master-key step: a gateway said the API is down (see [`SignInProblem::Unreachable`]).
+pub const PHRASE_UNREACHABLE: &str = "Beebeeb can\u{2019}t be reached. Nothing was restored. Try again in a moment.";
 
 /// P3: what a master-key unlock returns when the phrase was RIGHT (the vault is unlocked) and the engine start
 /// then failed. Its own sentence, so no screen can show it as a wrong phrase; it is a sentence and not a code because
@@ -203,6 +220,9 @@ pub fn phrase_error(code: &str) -> &'static str {
     }
     if code.contains("too many") || code.contains("Too many") {
         return TOO_MANY_PHRASE_TRIES;
+    }
+    if code == "unreachable" {
+        return PHRASE_UNREACHABLE;
     }
     if code == "offline" || code.contains("network error") || code.contains("could not reach") {
         return "You\u{2019}re offline. Nothing was sent.";
@@ -379,6 +399,28 @@ mod tests {
             problem_text(&problem_from("invalid_credentials", 0))
         );
         assert_eq!(problem_from("server_error", 0), SignInProblem::Other);
+    }
+
+    /// Item 15b: a gateway's answer is its own problem, never "offline" (this computer is online) and never the
+    /// generic one; every step has its own sentence for it.
+    #[test]
+    fn a_gateway_that_says_the_api_is_down_is_its_own_problem_at_every_step() {
+        assert_eq!(problem_from("unreachable", 0), SignInProblem::Unreachable);
+        assert!(problem_text(&SignInProblem::Unreachable).contains("can\u{2019}t be reached"));
+        assert!(!problem_text(&SignInProblem::Unreachable).contains("offline"));
+        assert_eq!(two_factor_error("unreachable"), TWO_FACTOR_UNREACHABLE);
+        assert_eq!(phrase_error("unreachable"), PHRASE_UNREACHABLE);
+        for words in [TWO_FACTOR_UNREACHABLE, PHRASE_UNREACHABLE] {
+            assert!(
+                words.contains("can\u{2019}t be reached") && words.contains("Try again"),
+                "{words}"
+            );
+            assert!(!words.contains("offline"), "{words}");
+        }
+        // And the sentences of the other kinds are not changed by it.
+        assert_eq!(problem_from("offline", 0), SignInProblem::Offline);
+        assert!(two_factor_error("offline").contains("offline"));
+        assert!(phrase_error("offline").contains("offline"));
     }
 
     #[test]

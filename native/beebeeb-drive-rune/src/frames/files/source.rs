@@ -360,6 +360,11 @@ pub trait FilesSource: Send + 'static {
     fn upload_left(&mut self) -> Option<Vec<std::path::PathBuf>> {
         None
     }
+    /// After an upload that was accepted and then stopped (`Change::Failed(Action::Upload, _)`): the folder and the
+    /// files of it that were NOT copied in, for Try again. `None`: the source cannot say.
+    fn upload_retry_later(&mut self) -> Option<(Option<String>, Vec<std::path::PathBuf>)> {
+        None
+    }
 
     // ---- The action dialogs (lane files-actions). Each has a default for a source that knows
     // nothing: no sample data in a build that ships, and every action refused. ----

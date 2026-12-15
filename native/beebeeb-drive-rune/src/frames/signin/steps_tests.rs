@@ -1155,3 +1155,91 @@ fn the_arrows_space_and_backspace_move_word_to_word_through_the_grid() {
     assert_eq!(focused(&rt).as_deref(), Some(WORD_KEYS[11]));
     assert_eq!(ui(&mut rt).words[0].text, "harbor", "no move touched a word");
 }
+
+/// Fix-all 2, item 15b (run 2, run 3): when a gateway says the API is down the password form, the code step, the twelve
+/// words and the unlock page each say "Beebeeb can't be reached", nothing was done, try again, in the same words, and
+/// none of them says the generic failure ("We couldn't sign you in.") or "You're offline" (this computer is online).
+/// A request that got no answer at all keeps the board's "You're offline" words.
+#[test]
+fn a_gateway_that_says_the_api_is_down_is_said_as_beebeeb_cannot_be_reached_on_every_step() {
+    use super::source::SignInProblem;
+    let said = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .flat_map(|e| [e.text, e.label])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let generic = "We couldn't sign you in. Nothing was unlocked.";
+    let title = "Beebeeb can't be reached";
+
+    // The password form.
+    let mut rt = runtime("DW-A02");
+    rt.update(|s, _| s.signin.as_mut().unwrap().problem = Some(SignInProblem::Unreachable));
+    rt.frame(0.0);
+    assert_eq!(info(&rt, "banner-0-title").text.as_deref(), Some(title));
+    assert_eq!(
+        info(&rt, "banner-0-text").text.as_deref(),
+        Some("Nothing was unlocked. Try again in a moment.")
+    );
+    assert_eq!(info(&rt, "banner-0").role, "alert");
+    assert!(
+        !said(&rt).contains(generic) && !said(&rt).contains("You're offline"),
+        "{}",
+        said(&rt)
+    );
+    assert!(
+        info(&rt, "btn-2").focusable,
+        "dimmed but pressable, as for offline: a press tries again"
+    );
+
+    // The code step.
+    let (mut rt, _) = signed_in(Script::default());
+    assert_eq!(ui(&mut rt).screen, Screen::TwoFactor { backup: false });
+    rt.update(|s, _| s.signin.as_mut().unwrap().code_problem = Some(TwoFactorProblem::Unreachable));
+    rt.frame(0.0);
+    assert_eq!(info(&rt, "banner-0-title").text.as_deref(), Some(title));
+    assert_eq!(
+        info(&rt, "banner-0-text").text.as_deref(),
+        Some("Nothing was signed in. Try again in a moment.")
+    );
+    assert!(!said(&rt).contains(generic) && !said(&rt).contains("You're offline"));
+    rt.update(|s, _| s.signin.as_mut().unwrap().code_problem = Some(TwoFactorProblem::Offline));
+    rt.frame(0.0);
+    assert_eq!(info(&rt, "banner-0-title").text.as_deref(), Some("You're offline"));
+
+    // The twelve words ("Set up this device").
+    let (mut rt, _) = signed_in(phrase_script());
+    assert_eq!(ui(&mut rt).screen, Screen::Phrase);
+    rt.update(|s, _| s.signin.as_mut().unwrap().phrase_problem = Some(PhraseProblem::Unreachable));
+    rt.frame(0.0);
+    assert_eq!(info(&rt, "banner-0-title").text.as_deref(), Some(title));
+    assert_eq!(
+        info(&rt, "banner-0-text").text.as_deref(),
+        Some("Nothing was restored. Try again in a moment.")
+    );
+    assert!(!said(&rt).contains(generic) && !said(&rt).contains("You're offline"));
+    rt.update(|s, _| s.signin.as_mut().unwrap().phrase_problem = Some(PhraseProblem::Offline));
+    rt.frame(0.0);
+    assert_eq!(info(&rt, "banner-0-title").text.as_deref(), Some("You're offline"));
+
+    // The unlock page (the passkey step and a closed vault's password): one line under the field.
+    let mut rt = runtime("DW-A30");
+    rt.update(|s, _| s.signin.as_mut().unwrap().unlock_problem = Some(SignInProblem::Unreachable));
+    rt.frame(0.0);
+    let words = said(&rt);
+    assert!(
+        words.contains("Beebeeb can't be reached right now. Nothing was unlocked. Try again in a moment."),
+        "{words}"
+    );
+    assert!(!words.contains(generic) && !words.contains("You're offline"), "{words}");
+    rt.update(|s, _| s.signin.as_mut().unwrap().unlock_problem = Some(SignInProblem::Offline));
+    rt.frame(0.0);
+    assert!(
+        said(&rt).contains("You're offline. Beebeeb can't unlock until it can reach the server."),
+        "{}",
+        said(&rt)
+    );
+}

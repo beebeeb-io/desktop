@@ -1002,6 +1002,18 @@ window. The anchor is the change-log rowid in decimal ASCII — strictly
 ascending, ≤ 500 bytes for any realistic history (Apple caps anchors and page
 tokens at 500 bytes).
 
+Parents in a change row (fix-all 2, item 12): `new_parent_id` is the folder the
+item is in when the change was logged (`null`: the top level; for a `deleted`
+row, the folder it was deleted from). `old_parent_id` is the folder a MOVE left
+where the writer knew it: a folder's id, or the File Provider's own name for the
+root container, `NSFileProviderRootContainerItemIdentifier`, for a move out of the
+top level (the window's own move, a Finder save that moves, a move made on another
+device and applied by the pull). A plain `null` means "no parent known" (a new row
+is logged before its parent is written), never "the top level": the extension's
+materialized-set filter reads the root container's name as always held, so a move
+out of the top into a folder the system never listed is reported, and the root
+container's own change enumeration sees the item leave.
+
 An unparseable `since_anchor` (a cursor the log no longer contains) is an
 `Error` reply — the replica answers with `NSFileProviderError.syncAnchorExpired`
 so the SYSTEM drops its caches and does a full re-enumeration; it never

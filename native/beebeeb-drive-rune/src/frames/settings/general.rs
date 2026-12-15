@@ -4,12 +4,15 @@ use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
+use crate::ui::settings_notice as notices;
 use crate::ui::settings_shell as shell;
 use crate::State;
 use rune::El;
 
+use super::diagnostics::{self, Bundle};
 use super::source::{Press, Update, UPDATE_CAPTION};
-use super::{Dialog, Intent, MenuKind, SettingsUi};
+use super::{Dialog, Intent, MenuKind, SettingsUi, support};
+use crate::engine_host::drive_settings::tools::Topic;
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 
 /// Where the Theme menu drops, from its row's top-left corner: over its pop-up button, the
@@ -164,19 +167,88 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
     let menu = super::menu_overlay(ui, MenuKind::Theme, t);
     let overlay = match ui.dialog {
-        Some(Dialog::ReportProblem) => Some(report_problem(ui.crash_record.as_ref(), t)),
-        _ => menu,
+        Some(Dialog::ReportProblem) => Some(report_problem(ui, t)),
+        // A menu in front of the pane wins; else what went wrong (or "Copied") is said over the pane (GEN-11).
+        _ => menu.or_else(|| ui.toast.map(|words| notices::toast(0, words, t))),
     };
     (shell::pane(children, t), overlay)
 }
 
-/// Report a problem (DW-0782): what the support bundle holds and leaves out, before it is
-/// saved; the person sends the email themselves. `crash`: the record "Send a report" attached after a crash
-/// (`shell::crash_notice`), shown here word for word before it goes into the bundle.
-fn report_problem(crash: Option<&crate::log_file::crash::CrashRecord>, t: &Theme) -> El {
-    const WORDS: &str = concat!("Beebeeb saves a support bundle on ", beebeeb_engine::device_word!(), " and opens an email to support@beebeeb.io in your email app. Read the file, then attach it and send the email yourself.");
-    const ADDRESS: &str = "support@beebeeb.io";
-    let at = WORDS.find(ADDRESS).unwrap_or(0);
+/// Report a problem (DW-0782): what the support bundle holds and leaves out, before it is saved; the person sends the
+/// email themselves. The crash record "Send a report" attached after a crash (`shell::crash_notice`) is shown here word
+/// for word before it goes into the bundle.
+///
+/// The dialog does not end with the press of "Save and write email": the email app it opens may ask for an account
+/// (a Mac with none) and the person comes back. So it goes on to say where the file is (with Show in Finder) and keeps
+/// the address of support and the buttons that copy it and the message (`support::block`), which it shows from the
+/// start, too.
+fn report_problem(ui: &SettingsUi, t: &Theme) -> El {
+    const WORDS: &str = concat!("Beebeeb saves a support bundle on ", beebeeb_engine::device_word!(), " and opens an email to support@beebeeb.io in your email app. Read the file, then attach it and send the email yourself. Support sees the address you send it from, as with any email.");
+    let bundle = ui.drive.diagnostics().bundle;
+    let file = match &bundle {
+        Bundle::Saved { file, .. } => Some(file.as_str()),
+        _ => None,
+    };
+    let mut body = Vec::new();
+    match &bundle {
+        // Saved: where it is, what the email app may do, and the way that needs none.
+        Bundle::Saved { .. } => body.extend(diagnostics::note(&bundle, SHOW_BUTTON, t)),
+        // Not saved: why, and the way to support that needs no file.
+        Bundle::Failed(_) => body.extend(diagnostics::note(&bundle, SHOW_BUTTON, t)),
+        Bundle::None | Bundle::Saving => body.extend(what_is_in_the_bundle(WORDS, ui, t)),
+    }
+    body.push(support::block(8, 2, Topic::Problem, file, ui.more.help.copied, t));
+    let saved = matches!(bundle, Bundle::Saved { .. });
+    let failed = matches!(bundle, Bundle::Failed(_));
+    let foot = if saved {
+        vec![dialogs::button(0, "Done", Weight::Primary, t)
+            .default_button()
+            .autofocus()
+            .on_press(diagnostics::close)]
+    } else {
+        let saving = matches!(bundle, Bundle::Saving);
+        let mut save = dialogs::button(
+            0,
+            if saving {
+                "Saving…"
+            } else if failed {
+                "Try again"
+            } else {
+                "Save and write email"
+            },
+            Weight::Primary,
+            t,
+        );
+        save = if saving {
+            save.opacity(0.45).disabled(true)
+        } else {
+            save.default_button().autofocus().on_press(|s: &mut State| {
+                s.settings.ask(Intent::SaveBundleAndWriteEmail);
+                // The press exports, once; showing the page (`go`) never does. An attached crash record goes in the
+                // bundle, and its file is deleted once the bundle is saved. The dialog stays: it says where the file
+                // went, and keeps the way to support that needs no email app.
+                // The record stays until the bundle is saved and the dialog closed (`diagnostics::close`): a Try again
+                // after a failed save sends the same bundle, crash record included.
+                match s.settings.crash_record.clone() {
+                    Some(record) => s.settings.drive.export_bundle_with_crash(record),
+                    None => s.settings.drive.export_bundle(),
+                }
+            })
+        };
+        let leave = dialogs::button(1, if failed { "Close" } else { "Cancel" }, Weight::Quiet, t);
+        vec![save, leave.on_press(diagnostics::close)]
+    };
+    dialogs::dialog_scrolling("Report a problem", 460.0, "Report a problem", None, body, foot, t)
+        .modal(false, diagnostics::close)
+}
+
+/// The button of the "Saved" note in the dialog: after the dialog's own foot (0, 1) and the copy buttons (2, 3).
+const SHOW_BUTTON: usize = 4;
+
+/// What the report says before anything is saved: what the bundle holds and what is taken out of it first (the
+/// engine's words for both, `support_bundle_api::{HOLDS, REMOVED, KEPT}`), the crash record when one is attached.
+fn what_is_in_the_bundle(words: &str, ui: &SettingsUi, t: &Theme) -> Vec<El> {
+    use beebeeb_engine::app::support_bundle_api::{HOLDS, KEPT, REMOVED};
     let plain = |l: usize, i: usize, icon: &'static rune::Icon, title: &str, ruled: bool| {
         let mut it = Item::new(Some(icon), title);
         if ruled {
@@ -184,9 +256,10 @@ fn report_problem(crash: Option<&crate::log_file::crash::CrashRecord>, t: &Theme
         }
         lists::item(l, i, &it, t)
     };
-    let address = at..at + ADDRESS.len();
-    let mut body = vec![dialogs::para_rich(0, WORDS, std::slice::from_ref(&address), t)];
-    if let Some(record) = crash {
+    let at = words.find(support::ADDRESS).unwrap_or(0);
+    let address = at..at + support::ADDRESS.len();
+    let mut body = vec![dialogs::para_rich(0, words, std::slice::from_ref(&address), t).selectable(true)];
+    if let Some(record) = ui.crash_record.as_ref() {
         let text = crate::shell::crash_notice::attached_text(record);
         body.push(lists::list(
             7,
@@ -198,60 +271,29 @@ fn report_problem(crash: Option<&crate::log_file::crash::CrashRecord>, t: &Theme
             t,
         ));
     }
-    body.extend([
-        lists::list(
-            4,
-            Some("In the bundle"),
-            vec![
-                plain(4, 0, &ic::CHECK, "Queue counts", false),
-                plain(4, 1, &ic::CHECK, "An error code and the last error message", true),
-            ],
-            None,
-            t,
-        ),
-        lists::list(
-            5,
-            Some("Removed first"),
-            vec![
-                plain(5, 0, &ic::CLOSE_X, "Paths, file and folder names", false),
-                plain(5, 1, &ic::CLOSE_X, "Sign-in tokens", true),
-            ],
-            Some(
-                "Standard error words, numbers, opaque ids and the server address are kept, so a name the app does not recognise can stay only if it is itself a standard word or a number.",
-            ),
-            t,
-        ),
-        lists::list(
-            6,
-            Some("Your email"),
-            vec![lists::item(
-                6,
-                0,
-                &Item::new(Some(&ic::MAIL), "Sent from your own address")
-                    .sub("Support sees it, as with any email you send."),
-                t,
-            )],
-            None,
-            t,
-        ),
-    ]);
-    let foot = vec![
-        dialogs::button(0, "Save and write email", Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| {
-                s.settings.ask(Intent::SaveBundleAndWriteEmail);
-                // The press exports, once; showing the page (`go`) never does. An attached crash record goes in the
-                // bundle, and its file is deleted once the bundle is saved.
-                match s.settings.crash_record.take() {
-                    Some(record) => s.settings.drive.export_bundle_with_crash(record),
-                    None => s.settings.drive.export_bundle(),
-                }
-                super::go(s, "DW-0790b");
-            }),
-        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    dialogs::dialog("Report a problem", 460.0, "Report a problem", None, body, foot, t)
-        .modal(false, |s: &mut State| s.settings.dialog = None)
+    body.push(lists::list(
+        4,
+        Some("In the bundle"),
+        HOLDS
+            .iter()
+            .enumerate()
+            .map(|(i, (_, says))| plain(4, i, &ic::CHECK, says, i > 0))
+            .collect(),
+        None,
+        t,
+    ));
+    body.push(lists::list(
+        5,
+        Some("Removed first"),
+        REMOVED
+            .iter()
+            .enumerate()
+            .map(|(i, says)| plain(5, i, &ic::CLOSE_X, says, i > 0))
+            .collect(),
+        Some(KEPT),
+        t,
+    ));
+    body
 }
 
 #[cfg(test)]

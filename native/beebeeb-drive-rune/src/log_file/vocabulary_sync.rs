@@ -227,8 +227,8 @@ fn without_test_items(toks: Vec<Tok>) -> Vec<Tok> {
         .collect()
 }
 
-/// The words of every log call in `src`: its string literals (format placeholders left out) and its field names.
-fn log_call_words(src: &str) -> BTreeSet<String> {
+/// The words of every log call in `src` (`shell`: the file is the shell's, whose `log("words")` is a log call too): its string literals (format placeholders left out) and its field names.
+fn log_call_words(src: &str, shell: bool) -> BTreeSet<String> {
     let toks = without_test_items(lex(src));
     let mut found = BTreeSet::new();
     let mut i = 0;
@@ -239,14 +239,20 @@ fn log_call_words(src: &str) -> BTreeSet<String> {
             && matches!(&toks[i + 3], Tok::Ident(level) if LEVELS.contains(&level.as_str()))
             && toks[i + 4] == Tok::Punct('!')
             && matches!(toks[i + 5], Tok::Punct('(' | '{' | '['));
-        if !call {
+        // The shell's `log("words")` and `log(format!("words"))` (`shell::host::log`) is a log-file line too.
+        let shell_log = shell
+            && !call
+            && toks[i] == Tok::Ident("log".into())
+            && toks[i + 1] == Tok::Punct('(')
+            && (i == 0 || toks[i - 1] != Tok::Ident("fn".into()));
+        if !call && !shell_log {
             i += 1;
             continue;
         }
         let mut depth = 0;
         // Field names come before the message: `name = value`, or the `%name` / `?name` / `name` shorthand.
         let mut in_fields = true;
-        let mut j = i + 5;
+        let mut j = if call { i + 5 } else { i + 1 };
         while j < toks.len() {
             match &toks[j] {
                 Tok::Punct('(' | '{' | '[') => depth += 1,
@@ -329,7 +335,10 @@ fn every_word_of_every_log_call_is_in_the_vocabulary() {
     );
     let mut scanned = BTreeSet::new();
     for file in &files {
-        scanned.extend(log_call_words(&std::fs::read_to_string(file).unwrap()));
+        scanned.extend(log_call_words(
+            &std::fs::read_to_string(file).unwrap(),
+            file.components().any(|c| c.as_os_str() == "shell"),
+        ));
     }
     assert!(
         scanned.len() > 300,
@@ -376,7 +385,7 @@ fn the_scan_reads_messages_fields_and_skips_tests() {
         mod tests { fn t() { tracing::error!("anna smith"); } }
         fn h() { tracing::error!("after the tests"); }
     "##;
-    let found: Vec<String> = log_call_words(src).into_iter().collect();
+    let found: Vec<String> = log_call_words(src, false).into_iter().collect();
     let want = [
         "after",
         "at",

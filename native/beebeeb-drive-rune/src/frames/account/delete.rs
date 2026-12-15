@@ -66,12 +66,7 @@ fn what_goes(f: &Form, t: &Theme) -> El {
                 0,
                 Some("What gets deleted"),
                 vec![
-                    goes(
-                        0,
-                        &icons::FOLDER,
-                        "Every product's data",
-                        "Drive, Pass, VPN, Chat and Mail",
-                    ),
+                    goes(0, &icons::FOLDER, "Every product's data", "Drive and Pass"),
                     goes(1, &icons::LINK, "Shared links", "Stop working when it is deleted"),
                     goes(2, &icons::PEOPLE, "Team access", "Memberships revoked"),
                     goes(3, &icons::DEVICE_PHONE, "Every device", "Signed out"),

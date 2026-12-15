@@ -15,6 +15,8 @@ pub mod status;
 #[cfg(test)]
 mod case_place_tests;
 #[cfg(test)]
+mod folder_read_bench_tests;
+#[cfg(test)]
 mod model_tests;
 #[cfg(test)]
 mod photo_meta_tests;

@@ -343,34 +343,52 @@ pub(super) struct SyncMockServer {
     pub(super) base_url: String,
     pub(super) requests: Arc<Mutex<Vec<RecordedRequest>>>,
     pub(super) handle: thread::JoinHandle<()>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SyncMockServer {
     /// `responses`: ordered `(http_status, json_body)` answered one per
-    /// incoming request. The server serves exactly `responses.len()`
-    /// requests then exits, so the test must drive precisely that many.
+    /// incoming request. A request past the list (the client retries a 5xx on its own) gets the last response again, so
+    /// the client is never left waiting; `finish` stops the server whether or not every response was used.
     pub(super) fn start(responses: Vec<(String, serde_json::Value)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let server_requests = Arc::clone(&requests);
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let request = read_http_request(&mut stream);
-                server_requests.lock().unwrap().push(request);
-                let response = http_json(&status, body);
-                stream.write_all(response.as_bytes()).unwrap();
+            let mut served = 0usize;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        // Darwin may inherit the listener's nonblocking flag.
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let request = read_http_request(&mut stream);
+                        server_requests.lock().unwrap().push(request);
+                        let (status, body) = &responses[served.min(responses.len() - 1)];
+                        served += 1;
+                        let _ = stream.write_all(http_json(status, body.clone()).as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
             }
         });
         Self {
             base_url,
             requests,
             handle,
+            stop,
         }
     }
 
     pub(super) fn finish(self) -> Vec<RecordedRequest> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         self.handle.join().unwrap();
         Arc::try_unwrap(self.requests).unwrap().into_inner().unwrap()
     }
@@ -936,19 +954,11 @@ async fn test_sync_tick_seq_id_zero_bootstrap_then_takes_ops_path_not_resnapshot
         "seq_id": 0,
         "nodes": [ snap_node(&mk, only, "only.txt", None, false, 10) ],
     });
-    // Empty ops list at since=0 (nothing happened yet). Because the ops list
-    // is empty, the freshness-probe snapshot also fires; it returns seq_id 0,
-    // which is NOT < cursor(0), so it does NOT re-bootstrap.
+    // Empty ops list at since=0 (nothing happened yet), no head_seq. dm-110: the ops pull is the probe; no
+    // snapshot follows it.
     let ops_empty = serde_json::json!({ "since": 0, "ops": [] });
-    let probe = serde_json::json!({ "seq_id": 0, "nodes": [
-            snap_node(&mk, only, "only.txt", None, false, 10)
-        ] });
 
-    let server = SyncMockServer::start(vec![
-        ("200 OK".into(), boot),
-        ("200 OK".into(), ops_empty),
-        ("200 OK".into(), probe),
-    ]);
+    let server = SyncMockServer::start(vec![("200 OK".into(), boot), ("200 OK".into(), ops_empty)]);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), mk);
 
     // Tick 1: cursor UNSET → bootstrap snapshot, stores cursor Some(0).
@@ -963,14 +973,12 @@ async fn test_sync_tick_seq_id_zero_bootstrap_then_takes_ops_path_not_resnapshot
     sync_tick(&bridge, dir.path()).await.unwrap();
 
     let requests = server.finish();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2, "no probe snapshot after the empty ops page");
     assert_eq!(requests[0].path, "/api/v1/sync/snapshot", "tick1 = bootstrap");
     assert_eq!(
         requests[1].path, "/api/v1/sync/ops?since=0",
         "tick2 takes the ops delta path (NOT a re-bootstrap snapshot)"
     );
-    // The 3rd request is the empty-delta freshness probe, not a re-bootstrap.
-    assert_eq!(requests[2].path, "/api/v1/sync/snapshot");
     // The row from bootstrap survives (no spurious re-prune).
     assert!(bridge.db().get_file(only).unwrap().is_some());
 }

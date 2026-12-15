@@ -33,7 +33,8 @@ use zeroize::Zeroizing;
 
 #[path = "app_lock_api.rs"]
 mod app_lock;
-pub use app_lock::{AppLockProof, AppLockRefused, Away, AwayAnswer, LockAfter};
+pub(in crate::app) use app_lock::MacTouchProbe;
+pub use app_lock::{AppLockDevice, AppLockProof, AppLockRefused, AppLockSource, Away, AwayAnswer, LockAfter};
 
 use super::lock_api::{LockRefused, LockState};
 use super::{CredentialStores, Engine};
@@ -64,6 +65,11 @@ pub enum ScreenUnlock {
     LocalCheckOff,
     /// The server cannot be reached and this PC has no usable record of the password.
     OfflineNoRecord,
+    /// A gateway or proxy in front of the API (502, 503, 504) said the API is down: nothing was checked and nothing
+    /// was counted, and the screen stays locked as for any answer core reads as "judged nothing" (a 5xx is an answer,
+    /// so the local record does not decide here). Its own outcome only so the window can say "Beebeeb can't be
+    /// reached" and not "could not check".
+    ServerDown,
     /// The account is still on the legacy key stretch: signing in again finishes its upgrade.
     AccountUpgradeNeeded,
     /// The server no longer accepts the session: the vault is closed, and the strong unlock opens it.
@@ -132,6 +138,9 @@ enum OnlineProof {
     },
     Unauthorized,
     UpgradeNeeded,
+    /// A gateway's 502, 503 or 504: the API behind it is down. Judged nothing, as [`Self::Failed`] (never the local
+    /// record), but said as what it is.
+    GatewayDown,
     /// Judged nothing (an answer this client does not read, a 5xx, a start that went stale twice).
     Failed,
 }
@@ -150,6 +159,8 @@ enum Judgement {
         wait_ms: Option<u64>,
     },
     OfflineNoRecord,
+    /// See [`ScreenUnlock::ServerDown`]: judged nothing, counted nothing.
+    ServerDown,
     UpgradeNeeded,
     SessionEnded,
 }
@@ -219,6 +230,7 @@ fn refusal(status: u16, body: &str, retry_after_header: Option<&str>) -> OnlineP
         },
         403 if server.is_code(password_proof_codes::NOT_PROVEN) => OnlineProof::Wrong,
         409 if server.is_code(password_proof_codes::UNAVAILABLE) => OnlineProof::UpgradeNeeded,
+        502..=504 => OnlineProof::GatewayDown,
         _ => OnlineProof::Failed,
     }
 }
@@ -278,6 +290,7 @@ impl<C: CredentialStores> Engine<C> {
             Judgement::Wait { wait_ms } => ScreenUnlock::Wait { wait_ms },
             Judgement::ServerLimit { wait_ms } => ScreenUnlock::ServerLimit { wait_ms },
             Judgement::OfflineNoRecord => ScreenUnlock::OfflineNoRecord,
+            Judgement::ServerDown => ScreenUnlock::ServerDown,
             Judgement::UpgradeNeeded => ScreenUnlock::AccountUpgradeNeeded,
             Judgement::SessionEnded => {
                 self.end_session_the_server_refused(turn);
@@ -323,6 +336,8 @@ impl<C: CredentialStores> Engine<C> {
             Judgement::Wait { wait_ms } => Err(StartSettingRefused::Wait { wait_ms }),
             Judgement::ServerLimit { wait_ms } => Err(StartSettingRefused::ServerLimit { wait_ms }),
             Judgement::OfflineNoRecord => Err(StartSettingRefused::Offline),
+            // Judged nothing, as every 5xx did before this outcome had a name.
+            Judgement::ServerDown => Err(StartSettingRefused::CouldNotCheck),
             Judgement::UpgradeNeeded => Err(StartSettingRefused::UpgradeNeeded),
             Judgement::SessionEnded => {
                 self.end_session_the_server_refused(turn);
@@ -501,6 +516,7 @@ impl<C: CredentialStores> Engine<C> {
                 None => Err(CheckStopped::Failed),
             },
             OnlineProof::UpgradeNeeded => Ok(Judgement::UpgradeNeeded),
+            OnlineProof::GatewayDown => Ok(Judgement::ServerDown),
             OnlineProof::Failed => Err(CheckStopped::Failed),
         }
     }

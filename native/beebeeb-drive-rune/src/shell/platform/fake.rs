@@ -40,6 +40,10 @@ pub struct FakePlatform {
     pub idle: Mutex<Option<Duration>>,
     /// What `take_packet_text` answers next: the text a remote desktop typed as Unicode packets. Tests set it.
     pub packet_text: Mutex<Vec<String>>,
+    /// What the OS's question answers, one per call, oldest first; with none left it ended with no button.
+    pub ask_answers: Mutex<std::collections::VecDeque<Result<Option<usize>, PlatformError>>>,
+    /// The title, the text and the buttons of every `ask` call, in order.
+    pub asks: Mutex<Vec<(String, String, Vec<String>)>>,
 }
 
 impl Default for FakePlatform {
@@ -62,6 +66,8 @@ impl Default for FakePlatform {
             shared: Mutex::default(),
             idle: Mutex::new(Some(Duration::ZERO)),
             packet_text: Mutex::default(),
+            ask_answers: Mutex::default(),
+            asks: Mutex::default(),
         }
     }
 }
@@ -157,6 +163,18 @@ impl Platform for FakePlatform {
             .unwrap()
             .push((title.to_string(), start.to_path_buf()));
         self.picks.lock().unwrap().pop_front().unwrap_or(Ok(None))
+    }
+
+    fn ask(&self, title: &str, text: &str, buttons: &[&str]) -> Result<Option<usize>, PlatformError> {
+        if self.unbuilt {
+            return Err(PlatformError::NotBuilt("the question"));
+        }
+        self.asks.lock().unwrap().push((
+            title.to_string(),
+            text.to_string(),
+            buttons.iter().map(|button| button.to_string()).collect(),
+        ));
+        self.ask_answers.lock().unwrap().pop_front().unwrap_or(Ok(None))
     }
 
     fn pick_save_path(&self, suggested_name: &str, start: std::path::PathBuf) -> SaveAnswer {

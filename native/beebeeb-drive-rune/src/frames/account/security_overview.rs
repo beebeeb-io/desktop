@@ -4,8 +4,9 @@
 //!
 //! **Honest states.** Everything drawn comes from [`SecurityFacts`], where each part is known or not. A part
 //! nobody read says "Not known"; a function this build has not bound says "Not available yet" and is not a
-//! link, a switch or a button. No check mark and no score is ever drawn from a value that was not read: with
-//! no factors there is no ring fill, no count and no "Nothing to do".
+//! link, a switch or a button. A part the source is reading right now says "Loading" ([`SecurityFacts::reading`]),
+//! never "Not known". No check mark and no score is ever drawn from a value that was not read: with no factors
+//! there is no ring fill, no count and no "Nothing to do".
 //!
 //! Its two sign-out confirms are the board's (DW-A57, DW-A57a), and App lock's delay menu is DW-0716.
 
@@ -25,6 +26,8 @@ const SCORE_HEAD: TextStyle = TextStyle::new(20.0, 650.0).lh(24.0).tracking(-0.3
 
 /// What a part says when nobody read it.
 pub(super) const NOT_KNOWN: &str = "Not known";
+/// What a part says while Beebeeb is being asked for it ([`SecurityFacts::reading`], [`Count::Reading`]).
+pub(super) const LOADING: &str = "Loading";
 /// What a part read from Beebeeb says when Beebeeb could not be reached to read it (`AccountSource::offline`).
 pub(super) const OFFLINE: &str = "Offline";
 
@@ -156,10 +159,24 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
         .box_shadow(kit::drop(1.0, 2.0, rune::Color::BLACK.alpha(0.04)));
     let line = row().key("score").w_full().center_y().gap(crate::theme::scale::space::S14);
     let Some(factors) = scored(facts) else {
-        return card.child(line.child(ring(1.0, "?".into(), t.separator)).child(words(
-            "Security score not known yet".into(),
-            "Beebeeb can't say yet which steps are done. Nothing on this page is a guess.".into(),
-        )));
+        // No score: on its way, or not known. Either way no fill, no count and nothing counted as done.
+        let (inside, head, sub) = if facts.reading {
+            (
+                "\u{2026}",
+                "Loading your security score",
+                "Asking Beebeeb which steps are done. Nothing on this page is a guess.",
+            )
+        } else {
+            (
+                "?",
+                "Security score not known yet",
+                "Beebeeb can't say yet which steps are done. Nothing on this page is a guess.",
+            )
+        };
+        return card.child(
+            line.child(ring(1.0, inside.into(), t.separator))
+                .child(words(head.into(), sub.into())),
+        );
     };
     let (ok, of) = score(factors);
     let says = match of - ok {
@@ -208,9 +225,10 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
                             .w_full(),
                     ),
             );
-        // The button only where something answers for the page that fixes it. The first is the page's one
-        // primary action; the others are plain.
-        if answered(source, frame) {
+        // The button only where something answers for the page that fixes it, and where it can be done here: a
+        // passkey that this PC cannot add has no button (the step stays, said as it is). The first is the page's
+        // one primary action; the others are plain.
+        if answered(source, frame) && (f.kind != FactorKind::Passkeys || source.can_add_passkey()) {
             let look = if i == 0 { Look::Primary } else { Look::Plain };
             todo = todo.child(
                 set::button(
@@ -244,6 +262,9 @@ fn checked(known: bool, good: bool) -> State_ {
 fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Option<El> {
     let password = Row::new(Lead::Icon(&icons::PADLOCK), "Password").sub(match &facts.password_changed {
         Some(when) => format!("Changed {when}"),
+        // Beebeeb gives no day for a password set before it recorded days: that is "not known", and true.
+        None if facts.reading => LOADING.into(),
+        None if source.offline() => OFFLINE.into(),
         None => "Last change not known".into(),
     });
     let password_ok = checked(
@@ -255,6 +276,7 @@ fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Opti
             (Some(true), Some((left, of))) => format!("On · {left} of {of} backup codes left"),
             (Some(true), None) => "On".into(),
             (Some(false), _) => "Off: your password alone signs you in".into(),
+            (None, _) if facts.reading => LOADING.into(),
             (None, _) => unread(source).into(),
         },
     );
@@ -263,7 +285,8 @@ fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Opti
         Some(0) => "None added".into(),
         Some(1) => "1 passkey".into(),
         Some(n) => format!("{n} passkeys"),
-        None => NOT_KNOWN.into(),
+        None if facts.reading => LOADING.into(),
+        None => unread(source).into(),
     });
     let passkeys_ok = checked(facts.passkeys.is_some(), facts.passkeys.is_some_and(|n| n > 0));
     list_of(
@@ -320,15 +343,23 @@ fn app_lock_row(facts: &SecurityFacts, t: &Theme) -> Option<El> {
             }
         }),
     );
+    // What opens the lock is said as it is on this computer (item 7a): Touch ID where there is one, the account password
+    // where there is not (a Mac without Touch ID asks the password every time).
+    let how = crate::shell::biometrics::unlock_how();
     Some(set::item(
         1,
         0,
         &it.sub(if delay {
-            concat!(beebeeb_engine::unlock_name!(), " · locks again after")
+            format!("{how} \u{b7} locks again after")
         } else if on {
-            concat!(beebeeb_engine::unlock_name!())
+            how.to_string()
         } else {
-            concat!("Off: anyone using ", beebeeb_engine::device_word!(), " can open Beebeeb")
+            concat!(
+                "Off: anyone using ",
+                beebeeb_engine::device_word!(),
+                " can open Beebeeb"
+            )
+            .to_string()
         }),
         controls,
         t,
@@ -378,7 +409,7 @@ fn devices(facts: &SecurityFacts, source: &dyn AccountSource, hide_capture: bool
         Row::new(Lead::Icon(&icons::DEVICE_PHONE), "Devices and sessions").sub("Where your account is signed in");
     let signed_in = Tail::Value(match facts.sessions {
         Count::Known(n) => format!("{n} signed in"),
-        Count::Reading => "Loading".into(),
+        Count::Reading => LOADING.into(),
         Count::NotKnown => unread(source).into(),
     });
     list_of(
@@ -474,9 +505,17 @@ fn sign_out(facts: &SecurityFacts, t: &Theme) -> Option<El> {
         Some("Sign out"),
         rows,
         Some(if all {
-            concat!("Signing out of Drive signs out Drive on ", beebeeb_engine::device_word!(), " only. The other Beebeeb apps stay signed in.")
+            concat!(
+                "Signing out of Drive signs out ",
+                beebeeb_engine::device_word!(),
+                " only. The other Beebeeb apps stay signed in."
+            )
         } else {
-            concat!("Signing out of Drive signs out Drive on ", beebeeb_engine::device_word!(), " only.")
+            concat!(
+                "Signing out of Drive signs out ",
+                beebeeb_engine::device_word!(),
+                " only."
+            )
         }),
         true,
         t,
@@ -526,6 +565,27 @@ pub fn arrive(ui: &mut super::AccountUi) {
     }
 }
 
+/// What "Sign out of Drive" says it does, word for word what the sign-out does: this computer only (the account's other
+/// devices keep their sessions), the data on it stays, and the key that opens it is asked for again (a sign-out removes
+/// the key this computer kept, so the next sign-in asks for the master key, the 12 words). Drive is the one app here:
+/// no other product is promised. Pinned in `tests_security.rs`.
+pub(super) const SIGN_OUT_THIS_APP_WORDS: &str = concat!(
+    "This signs out ",
+    beebeeb_engine::device_word!(),
+    " only. Your other devices stay signed in. Your data stays encrypted on ",
+    beebeeb_engine::device_word!(),
+    "; to open it again, sign in and enter your master key (12 words)."
+);
+
+/// The same for "Sign out of all Beebeeb apps" (drawn only where a source can do it; the engine's cannot).
+pub(super) const SIGN_OUT_ALL_APPS_WORDS: &str = concat!(
+    "Drive and Pass on ",
+    beebeeb_engine::device_word!(),
+    " are signed out. Their data stays encrypted on ",
+    beebeeb_engine::device_word!(),
+    "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
+);
+
 /// The page, and the confirm or the menu over it when one is open. `signing`: where a sign-out asked from the
 /// confirm stands.
 pub fn pane(
@@ -540,7 +600,7 @@ pub fn pane(
     let over = match dialog {
         Some(Dialog::SignOutApp) if facts.can_sign_out => Some(sign_out_confirm(
             "Sign out of Drive?",
-            concat!("This signs out Drive on ", beebeeb_engine::device_word!(), " only. Drive, VPN, Chat and Mail stay signed in. Your data stays encrypted on ", beebeeb_engine::device_word!(), "; signing in again opens it."),
+            SIGN_OUT_THIS_APP_WORDS,
             "Sign out",
             false,
             signing,
@@ -549,7 +609,7 @@ pub fn pane(
         )),
         Some(Dialog::SignOutAllApps) if facts.can_sign_out_all => Some(sign_out_confirm(
             concat!("Sign out of all Beebeeb apps on ", beebeeb_engine::device_word!(), "?"),
-            concat!("Drive, Pass, VPN, Chat and Mail on ", beebeeb_engine::device_word!(), " are signed out. Their data stays encrypted on ", beebeeb_engine::device_word!(), "; signing in again opens it. Your other devices stay signed in."),
+            SIGN_OUT_ALL_APPS_WORDS,
             "Sign out of all",
             true,
             signing,

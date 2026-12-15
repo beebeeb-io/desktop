@@ -7,12 +7,12 @@
 //! (the website's support page), Quit. There is no Sign out here: it needs the store that is not answering.
 
 use super::{button, head, open_page, recheck};
-use crate::State;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::space;
 use crate::theme::tokens::Theme;
 use crate::ui::button::{Size, Variant};
-use rune::{El, col};
+use crate::State;
+use rune::{col, El};
 
 pub const TRY_AGAIN_KEY: &str = "gate-btn-0";
 pub const GET_HELP_KEY: &str = "gate-btn-1";

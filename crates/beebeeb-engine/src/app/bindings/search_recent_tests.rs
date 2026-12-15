@@ -444,12 +444,9 @@ const DELETED_AT_OPEN: &str = "pending search query row deleted at open";
 /// The log line of a start with nobody signed in that deleted recent searches.
 const DELETED_AT_START: &str = "search query rows deleted at start";
 
-/// Three refusals in a row: the session is held as ended (as the sync loop holds it after three 401s).
+/// A refusal that `GET /auth/me` confirmed: the session is held as ended.
 fn the_refusal_run(engine: &TestEngine) {
-    let refused = anyhow::anyhow!("401 Unauthorized");
-    for _ in 0..3 {
-        engine.acct.auth_health.note_result(Some(&refused));
-    }
+    engine.acct.auth_health.note_confirmed_refusal();
     assert!(engine.acct.auth_health.is_expired(), "precondition: the session ended");
 }
 

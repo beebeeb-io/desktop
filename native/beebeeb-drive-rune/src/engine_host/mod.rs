@@ -20,8 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::drive_v2::DriveError;
-use beebeeb_engine::drive_v2::case_place;
-use beebeeb_engine::drive_v2::model::{self, Sort as EngineSort};
+use beebeeb_engine::drive_v2::model;
 use beebeeb_engine::engine_status::EngineStatusView;
 use beebeeb_engine::file_ops;
 use beebeeb_engine::host::{EngineEvent, HostMessage, PauseState};
@@ -45,6 +44,8 @@ use crate::source::{DriveItem, DriveSource, Listing, SourceError, StorageSummary
 pub mod account;
 mod app_lock;
 mod away;
+pub(crate) mod lock_log;
+pub mod finder_prompt;
 pub mod finder_setup;
 mod drive_errors;
 use drive_errors::{map_drive_err, map_new_file_err};
@@ -62,6 +63,8 @@ pub mod files;
 pub mod found_while_paused;
 #[cfg(test)]
 mod files_case_twins_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod files_edits_mac_tests;
 mod files_conflicts;
 mod files_downloads;
 mod files_facts;
@@ -101,6 +104,8 @@ mod launch_tests;
 pub(crate) mod open_with_apps;
 pub mod passkeys;
 pub mod photos;
+#[allow(dead_code)]
+mod preview_upgrade;
 pub mod search;
 pub mod settings;
 pub mod shared;
@@ -169,6 +174,7 @@ fn map_problem(p: EngineProblem) -> SignInProblem {
         EngineProblem::Invalid => SignInProblem::Invalid,
         EngineProblem::LockedHint => SignInProblem::LockedHint,
         EngineProblem::Offline => SignInProblem::Offline,
+        EngineProblem::Unreachable => SignInProblem::Unreachable,
         EngineProblem::RateLimited { seconds } => SignInProblem::RateLimited { seconds },
         EngineProblem::StaleKey => SignInProblem::StaleKey,
         EngineProblem::Other => SignInProblem::Other,
@@ -185,6 +191,8 @@ fn two_factor_problem(words: &str) -> TwoFactorProblem {
         TwoFactorProblem::Expired
     } else if words == gate::two_factor_error("offline") {
         TwoFactorProblem::Offline
+    } else if words == gate::two_factor_error("unreachable") {
+        TwoFactorProblem::Unreachable
     } else if words == gate::two_factor_error("rate_limited") {
         TwoFactorProblem::RateLimited
     } else {
@@ -202,6 +210,8 @@ fn phrase_problem(words: &str) -> PhraseProblem {
         PhraseProblem::TooManyTries
     } else if words == gate::phrase_error("offline") {
         PhraseProblem::Offline
+    } else if words == gate::phrase_error("unreachable") {
+        PhraseProblem::Unreachable
     } else {
         PhraseProblem::Other
     }
@@ -376,11 +386,40 @@ mod explorer_select_tests {
 /// path). The launch lock is held, the bridge gate is not.
 #[cfg(target_os = "macos")]
 fn macos_start(path: &std::path::Path) -> Result<(), files_source::ActionError> {
+    // 12-14: a place no press registered is not the File Provider's: an address, or a local folder or file of the
+    // app's own (a kept folder, the licence notice). It ended as "macOS reports no location" and nothing opened.
+    if !crate::shell::platform::macos::macos_fp::open::is_registered(path) {
+        return macos_start_plain(path);
+    }
     crate::shell::platform::macos::macos_fp::open::start_registered(path).map_err(|failure| {
         // Dm-84: the system's domain and code go to the log (RC15 dropped them: "Couldn't open" with nothing to read).
         tracing::warn!("{}", macos_start_failure_line(&failure));
         files_source::ActionError::Failed
     })
+}
+
+/// A place that is not a Finder (File Provider) item, through `NSWorkspace` (no child process, sandbox-safe): one of
+/// the app's own addresses opens in its app; a folder opens in Finder; a file is shown in Finder, selected (it is
+/// never started: only the Files list's own open, which checks the kind first, starts a file). Anything else is
+/// refused and said in the log by its kind, never by its path.
+#[cfg(target_os = "macos")]
+fn macos_start_plain(path: &std::path::Path) -> Result<(), files_source::ActionError> {
+    use crate::shell::platform::macos_open_url;
+    let opened = match path.to_str() {
+        Some(address) if macos_open_url::is_openable(address) => signin::open_web_page(address).is_ok(),
+        _ if path.is_dir() => macos_open_url::open_folder(path),
+        _ if path.is_file() => macos_open_url::reveal_file(path),
+        _ => {
+            tracing::warn!("files: the open failed: nothing is at that place on this Mac");
+            return Err(files_source::ActionError::Failed);
+        }
+    };
+    if opened {
+        Ok(())
+    } else {
+        tracing::warn!("files: the open failed: macOS did not open the place");
+        Err(files_source::ActionError::Failed)
+    }
 }
 
 /// Dm-87: a Files-list open or reveal waits for Finder setup as a whole (every attempt), on the launch worker and
@@ -441,6 +480,46 @@ mod macos_start_tests {
         assert!(line.ends_with("(underlying domain=NSOSStatusErrorDomain code=-10673)"));
         assert!(!line.contains("never logged"), "{line}");
         assert!(macos_start_failure_line(&OpenFailure::NoLocation).contains("no location"));
+    }
+
+    /// 12-14: a place no press registered (a support draft, a kept folder, a file the app wrote) is opened through
+    /// the workspace. Before, it reached the File Provider registry and ended as "macOS reports no location".
+    #[test]
+    fn a_place_that_is_not_a_finder_item_opens_through_the_workspace() {
+        use crate::shell::platform::macos_open_url::{FOLDERS, REVEALED};
+        let draft = "mailto:support@beebeeb.io?subject=Support%20bundle";
+        assert_eq!(macos_start(std::path::Path::new(draft)), Ok(()));
+        assert_eq!(signin::OPENED.with(|o| o.borrow().clone()), vec![draft.to_string()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(macos_start(dir.path()), Ok(()));
+        assert_eq!(FOLDERS.with(|f| f.borrow().clone()), vec![dir.path().to_path_buf()]);
+
+        let file = dir.path().join("kept.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(macos_start(&file), Ok(()));
+        assert_eq!(REVEALED.with(|r| r.borrow().clone()), vec![file.clone()]);
+
+        // Nothing there, and an address the opener does not take: refused, nothing asked of the system.
+        assert_eq!(macos_start(&dir.path().join("gone")), Err(files_source::ActionError::Failed));
+        assert_eq!(
+            macos_start(std::path::Path::new("file:///etc/hosts")),
+            Err(files_source::ActionError::Failed)
+        );
+        assert_eq!(FOLDERS.with(|f| f.borrow().len()), 1);
+        assert_eq!(REVEALED.with(|r| r.borrow().len()), 1);
+    }
+
+    /// A registered place still goes to the File Provider (and never to the workspace's plain opener).
+    #[test]
+    fn a_registered_place_is_still_the_file_providers() {
+        use crate::shell::platform::macos::macos_fp::open;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registered-by-a-press");
+        std::fs::create_dir(&path).unwrap();
+        open::register_item(&path, "an-item-id");
+        assert!(open::is_registered(&path));
+        assert!(!open::is_registered(dir.path()));
     }
 
     unsafe extern "C" {
@@ -541,6 +620,7 @@ impl<C: CredentialStores> LiveEngine<C> {
         self.first_run.read(&*self.engine);
     }
 
+
     /// macOS: the app's start of the Finder setup (domain reconcile, lifecycle events). Not part of the Windows
     /// first run: `shell::run` calls it on its own, once, for the instance that is the app.
     pub fn start_finder_setup(&self) {
@@ -594,10 +674,15 @@ impl<C: CredentialStores> LiveEngine<C> {
         let mut count = 0;
         for message in messages.try_iter() {
             fold(&mut status, &message);
-            // A notice of the engine as a Windows toast (`windows_toast::show`, nothing yet).
+            // A notice of the engine as a Windows toast (`windows_toast::show`) or a Mac notification
+            // (`macos_notify::show`): one rule (`notice_rules`), two OS calls.
             #[cfg(windows)]
             if let HostMessage::Notice(notice) = &message {
                 crate::shell::platform::windows_toast::show(notice);
+            }
+            #[cfg(target_os = "macos")]
+            if let HostMessage::Notice(notice) = &message {
+                crate::shell::platform::macos_notify::show(notice);
             }
             count += 1;
         }
@@ -816,8 +901,20 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
             .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
 
+    /// Quit never waits on the engine for long (RC44: 11 minutes frozen behind a gap-recovery re-snapshot that has no
+    /// await point to cancel at). The stop runs on its own thread; the UI thread waits at most [`QUIT_STOP_BUDGET`], then
+    /// the quit goes on. A re-snapshot cut by the exit is not marked done (the request is cleared only after a finished
+    /// bootstrap), so the next launch runs it again.
     fn stop_for_quit(&self) {
-        let _ = self.engine.stop();
+        let engine = self.engine.clone();
+        let started = std::time::Instant::now();
+        let done = bounded(QUIT_STOP_BUDGET, move || {
+            let _ = engine.stop();
+        });
+        let ms = started.elapsed().as_millis() as u64;
+        eprintln!("beebeeb shell: quit: engine stop {} after {ms} ms", if done { "done" } else { "still running, quitting anyway" });
+        // In the log file too (written unbuffered, so it is there when the process ends right after).
+        tracing::info!(done, ms, "quit: engine stop");
     }
 
     fn resume_after_cancelled_quit(&self) {
@@ -833,6 +930,16 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         away::screen_open(&self.engine)
     }
 
+    fn screen_lock_holds(&self) -> bool {
+        away::holds_across_screen_lock(&self.engine)
+    }
+
+    fn log_app_lock(&self) {
+        // The setting is read from this PC's credential store, which may wait on the system: off the window's thread.
+        let engine = self.engine.clone();
+        on_worker("app-lock-log", move || app_lock::log_decision(&engine));
+    }
+
     /// The wake cover's sign-in path: the vault's lock (key out of memory), whose way back is the password.
     /// Off the UI thread: the lock waits for the engine's writes and its stop (like `signin.rs`'s worker).
     fn lock_vault_now(&self) {
@@ -846,10 +953,49 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     }
 }
 
+/// How long the UI thread waits for the engine's stop at quit.
+const QUIT_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// Runs `job` on its own thread and waits at most `budget` for it. True: it finished in time.
+fn bounded(budget: std::time::Duration, job: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let started = std::thread::Builder::new().name("quit-stop".into()).spawn(move || {
+        job();
+        let _ = done.send(());
+    });
+    started.is_ok() && finished.recv_timeout(budget).is_ok()
+}
+
 /// Runs `job` on its own named thread; the caller never waits for it. A thread that cannot start is logged.
 fn on_worker(name: &str, job: impl FnOnce() + Send + 'static) {
     if std::thread::Builder::new().name(name.into()).spawn(job).is_err() {
         log("a worker did not start");
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use std::time::{Duration, Instant};
+
+    /// A stop that never ends (a re-snapshot inside non-async code) must not hold the quit past the budget.
+    /// Mutant: call the job inline in `bounded` -> red (the test thread blocks for 30 s).
+    #[test]
+    fn a_long_stop_returns_within_the_budget() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let t = Instant::now();
+        let done = super::bounded(Duration::from_millis(300), move || {
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+        });
+        let took = t.elapsed();
+        eprintln!("quit stop test: returned after {} ms (budget 300 ms)", took.as_millis());
+        assert!(!done);
+        assert!(took < Duration::from_secs(2));
+        drop(release);
+    }
+
+    #[test]
+    fn a_quick_stop_reports_done() {
+        assert!(super::bounded(Duration::from_secs(2), || {}));
     }
 }
 
@@ -909,22 +1055,34 @@ impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
     /// state: that, a folder that is gone and a database that cannot be read are errors, never an empty folder.
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError> {
         let sync_root = self.engine.sync_root().ok();
+        let started = std::time::Instant::now();
         let read = |db: &StateDb| -> Result<Listing, DriveError> {
-            let (mut rows, _total) = model::children_of(db, folder_id, EngineSort::default(), 0, usize::MAX)?;
-            // A row whose place on this PC is another item's is marked: its presses on disk are refused.
-            if let Some(sync_root) = &sync_root {
-                case_place::mark_shared_places(db, sync_root, &mut rows);
-            }
-            let folder = model::resolve_folder(db, folder_id)?;
-            let path: Vec<_> = model::crumbs(db, folder.as_ref())?
-                .into_iter()
-                .map(crate::source_engine::crumb)
-                .collect();
+            // Milliseconds and a count only: never a name or an id. `open_ms`: the time until the account-bound state was handed out.
+            let open_ms = started.elapsed().as_millis();
+            // mac-267: rows, marks, places and crumbs in one hold of the state's connection. A row whose place on
+            // this PC is another item's is marked: its presses on disk are refused.
+            let read = model::folder_read(db, folder_id, sync_root.as_deref())?;
+            let path: Vec<_> = read.crumbs.into_iter().map(crate::source_engine::crumb).collect();
             let folder = path.last().cloned().ok_or(DriveError::NotFound)?;
+            eprintln!(
+                "beebeeb files: folder read parts rows={} open_ms={open_ms} children_ms={} places_ms={} crumbs_ms={}",
+                read.rows.len(),
+                read.children_ms,
+                read.places_ms,
+                read.crumbs_ms
+            );
+            tracing::info!(
+                rows = read.rows.len(),
+                open_ms = open_ms as u64,
+                children_ms = read.children_ms as u64,
+                places_ms = read.places_ms as u64,
+                crumbs_ms = read.crumbs_ms as u64,
+                "files: folder read parts"
+            );
             Ok(Listing {
                 folder,
                 path,
-                items: rows.into_iter().map(crate::source_engine::item).collect(),
+                items: read.rows.into_iter().map(crate::source_engine::item).collect(),
             })
         };
         // The account-bound handle (task 2488): a state that is not the signed-in account's answers nothing, and
@@ -964,6 +1122,10 @@ pub struct EngineFilesSource<C: CredentialStores> {
     links: files_link::LinkCalls<C>,
     /// After a refused upload: the files of it that were not copied in.
     upload_left: Option<Vec<PathBuf>>,
+    /// A Mac: a Duplicate or an upload runs on a worker (it downloads, or reads whole files); what it leaves for
+    /// the window ([`MacEditsLater`]).
+    #[cfg(target_os = "macos")]
+    edits_later: Arc<MacEditsLater>,
     /// The sidebar's figures and each folder's sort.
     facts: files_facts::Facts<C>,
     /// The sidebar's Pinned folders.
@@ -1025,7 +1187,47 @@ impl<C: CredentialStores> EngineFilesSource<C> {
             }),
             engine,
             upload_left: None,
+            #[cfg(target_os = "macos")]
+            edits_later: Arc::new(MacEditsLater::default()),
         }
+    }
+}
+
+/// A Mac's Duplicate and upload, which wait (downloads, whole files), run on a worker and answer through `changes`.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacEditsLater {
+    /// What the workers answered and the window has not taken.
+    changes: Mutex<Vec<Change>>,
+    /// After an upload that stopped: the folder and the files that were NOT copied in.
+    upload_retry: Mutex<Option<(Option<String>, Vec<PathBuf>)>>,
+    /// A worker queued something: the Uploads panel reads again.
+    uploads_dirty: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl<C: CredentialStores> EngineFilesSource<C> {
+    /// Run `job` on a worker of its own, never on the window's thread. A job that ends after the session changed
+    /// answers nothing. Starts nothing and says so when the thread does not start.
+    fn edit_on_worker(
+        &self,
+        name: &str,
+        job: impl FnOnce(&Engine<C>, &MacEditsLater, &dyn Fn() -> bool) + Send + 'static,
+    ) -> Result<(), ActionError> {
+        let turn = self.engine.session_turn();
+        let (engine, later) = (self.engine.clone(), self.edits_later.clone());
+        let started = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let still = || engine.session_turn() == turn;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&engine, &later, &still)));
+            if ran.is_err() {
+                log("files: an edit ended early");
+            }
+            engine.wake_host();
+        });
+        started.map(|_| ()).map_err(|_| {
+            log("files: could not start the worker");
+            ActionError::Failed
+        })
     }
 }
 
@@ -1039,6 +1241,7 @@ fn local_items(items: &[DriveItem]) -> Vec<(String, bool)> {
 
 /// What `upload_left` answers after a drop of which `copied` files went in, in the order dropped: the files that
 /// are NOT in the folder yet. `None`: it was not refused, or nothing went in (Try again sends all of it).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn upload_rest(files: &[PathBuf], copied: usize, refused: bool) -> Option<Vec<PathBuf>> {
     (refused && copied > 0).then(|| files.iter().skip(copied).cloned().collect())
 }
@@ -1427,13 +1630,47 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn duplicate(&mut self, items: &[DriveItem], _taken: &[&str]) -> Result<(), ActionError> {
-        self.local(|db, sync_root| {
+        // A Mac: the copy is a queued create (the File Provider's storage, not the app's empty sync folder), made on
+        // a worker (a folder's files are downloaded one by one); each copy arrives through `changes`.
+        #[cfg(target_os = "macos")]
+        return self.local(|_, _| Ok(())).and_then(|()| {
+            let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+            self.edit_on_worker("files-duplicate", move |engine, later, still| {
+                for id in ids {
+                    let made = engine.queued_duplicate_item(&id);
+                    if !still() {
+                        return;
+                    }
+                    let change = match made {
+                        Ok(copy) => {
+                            let item = engine
+                                .local_state_for_changes()
+                                .ok()
+                                .and_then(|state| state.with(|db| files_item_of::item_of(db, &copy)).ok().flatten());
+                            match item {
+                                Some(item) => Change::Copied { after: id, item: Box::new(item) },
+                                None => continue,
+                            }
+                        }
+                        Err(why) => Change::Failed(files_source::Action::Duplicate, map_drive_err(why)),
+                    };
+                    let failed = matches!(change, Change::Failed(..));
+                    later.changes.lock().unwrap_or_else(PoisonError::into_inner).push(change);
+                    engine.wake_host();
+                    if failed {
+                        return;
+                    }
+                }
+            })
+        });
+        #[cfg(not(target_os = "macos"))]
+        return self.local(|db, sync_root| {
             for item in items {
                 let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
                 file_ops::duplicate(db, sync_root, &entry).map_err(map_drive_err)?;
             }
             Ok(())
-        })
+        });
     }
 
     fn keep_offline(&mut self, items: &[DriveItem], keep: bool) -> Result<(), ActionError> {
@@ -1668,27 +1905,68 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn upload(&mut self, folder: Option<&str>, files: &[std::path::PathBuf]) -> Result<(), ActionError> {
-        // One file at a time, so a refusal part-way knows what is already in the folder: Try again sends the rest
-        // alone (`upload_left`), never a second copy of a file that went in.
         self.upload_left = None;
-        // How many files are in: the copies stop at the first refusal, so what is left is the files from there on.
-        let mut copied = 0;
-        let result = self.local(|db, sync_root| {
-            let parent = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
-            for file in files {
-                file_ops::copy_in(db, sync_root, parent.as_ref(), std::slice::from_ref(file)).map_err(map_drive_err)?;
-                copied += 1;
-            }
-            Ok(())
-        });
-        // Also when every file is in and the answer was still refused (the session changed during the last
-        // copy): an EMPTY list, which the window reads as "nothing to try again" (`None` would send all again).
-        self.upload_left = upload_rest(files, copied, result.is_err());
-        if result.is_ok() {
-            // What was just accepted uploads now: the panel reads it.
+        // A Mac: each file is a queued create into the folder (the File Provider's storage, not the app's empty sync
+        // folder, which nothing watches), on a worker (each picked file is copied whole into the staging folder). A
+        // refusal arrives through `changes`, with Try again for the files that are left.
+        #[cfg(target_os = "macos")]
+        {
+            self.local(|_, _| Ok(()))?;
+            let (folder, files) = (folder.map(str::to_string), files.to_vec());
+            *self.edits_later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.edit_on_worker("files-upload", move |engine, later, still| {
+                // One file at a time, so a refusal part-way knows what is already in the folder.
+                for (copied, file) in files.iter().enumerate() {
+                    let made = engine.queued_copy_in(folder.as_deref(), std::slice::from_ref(file));
+                    later.uploads_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Err(why) = made {
+                        if still() {
+                            *later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some((folder.clone(), files.iter().skip(copied).cloned().collect()));
+                            later
+                                .changes
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(Change::Failed(files_source::Action::Upload, map_drive_err(why)));
+                        }
+                        return;
+                    }
+                }
+            })?;
             self.uploads.ask();
+            return Ok(());
         }
-        result
+        #[cfg(not(target_os = "macos"))]
+        {
+            // One file at a time, so a refusal part-way knows what is already in the folder: Try again sends the
+            // rest alone (`upload_left`), never a second copy of a file that went in.
+            // How many files are in: the copies stop at the first refusal, so what is left is the files from there on.
+            let mut copied = 0;
+            let result = self.local(|db, sync_root| {
+                let parent = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
+                for file in files {
+                    file_ops::copy_in(db, sync_root, parent.as_ref(), std::slice::from_ref(file))
+                        .map_err(map_drive_err)?;
+                    copied += 1;
+                }
+                Ok(())
+            });
+            // Also when every file is in and the answer was still refused (the session changed during the last
+            // copy): an EMPTY list, which the window reads as "nothing to try again" (`None` would send all again).
+            self.upload_left = upload_rest(files, copied, result.is_err());
+            if result.is_ok() {
+                // What was just accepted uploads now: the panel reads it.
+                self.uploads.ask();
+            }
+            result
+        }
+    }
+
+    fn upload_retry_later(&mut self) -> Option<(Option<String>, Vec<PathBuf>)> {
+        #[cfg(target_os = "macos")]
+        return self.edits_later.upload_retry.lock().unwrap_or_else(PoisonError::into_inner).take();
+        #[cfg(not(target_os = "macos"))]
+        return None;
     }
 
     fn uploads(&self) -> Option<crate::frames::files::uploads::Uploads> {
@@ -1751,6 +2029,15 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     fn new_folder(&mut self, parent: Option<&str>, name: &str) -> Result<(), ActionError> {
         // RD-b: every refusal is told in the log (never the name: it is the person's).
         let at_root = parent.is_none();
+        // A Mac: a queued create of a folder under the parent's id (the same write Finder's New Folder makes).
+        #[cfg(target_os = "macos")]
+        let done = self.local(|_, _| Ok(())).and_then(|()| {
+            self.engine.queued_new_folder(parent, name).map(|_| ()).map_err(|why| {
+                tracing::warn!(at_root, ?why, "new folder: refused");
+                map_drive_err(why)
+            })
+        });
+        #[cfg(not(target_os = "macos"))]
         let done = self.local(|db, sync_root| {
             let parent_entry = file_ops::resolve_folder(db, parent).map_err(|why| {
                 tracing::warn!(at_root, ?why, "new folder: the parent folder was not found");
@@ -1770,26 +2057,51 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
     }
 
     fn new_file(&mut self, folder: Option<&str>, name: &str) -> Result<(), ActionError> {
+        // A Mac: a queued create of an empty file (listed and queued by the same write).
+        #[cfg(target_os = "macos")]
+        return self.local(|_, _| Ok(())).and_then(|()| {
+            self.engine
+                .queued_new_file(folder, name, &[])
+                .map(|_| ())
+                .map_err(map_new_file_err)
+        });
+        #[cfg(not(target_os = "macos"))]
         let made = self.local(|db, sync_root| {
             let folder_entry = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
             file_ops::create_file(db, sync_root, folder_entry.as_ref(), name, &[]).map_err(map_new_file_err)
         })?;
         // w36: listed and queued now, not when the folder scan next finds it (the window reads the folder again
         // right after this, `frames::files::create_file`). Not queued here: the scan finds it, as before.
-        self.engine.list_new_file(&made);
-        Ok(())
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.engine.list_new_file(&made);
+            return Ok(());
+        }
     }
 
     fn rename(&mut self, item: &DriveItem, name: &str) -> Result<(), ActionError> {
-        self.local(|db, sync_root| {
+        // A Mac: a queued rename of the item's row (the same write Finder's rename makes).
+        #[cfg(target_os = "macos")]
+        return self
+            .local(|_, _| Ok(()))
+            .and_then(|()| self.engine.queued_rename(&item.id, name).map_err(map_drive_err));
+        #[cfg(not(target_os = "macos"))]
+        return self.local(|db, sync_root| {
             let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
             file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
             Ok(())
-        })
+        });
     }
 
     fn move_to(&mut self, items: &[DriveItem], folder: Option<&str>) -> Result<(), ActionError> {
-        self.local(|db, sync_root| {
+        // A Mac: a queued move of each row (the same write Finder's move makes).
+        #[cfg(target_os = "macos")]
+        return self.local(|_, _| Ok(())).and_then(|()| {
+            let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+            self.engine.queued_move(&ids, folder).map_err(map_drive_err)
+        });
+        #[cfg(not(target_os = "macos"))]
+        return self.local(|db, sync_root| {
             let entries: Vec<_> = items
                 .iter()
                 .map(|i| file_ops::resolve(db, &i.id))
@@ -1798,7 +2110,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             let target = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
             file_ops::move_items(db, sync_root, &entries, target.as_ref()).map_err(map_drive_err)?;
             Ok(())
-        })
+        });
     }
 
     fn free_up_space(&mut self, items: &[DriveItem]) -> Result<(), ActionError> {
@@ -1840,6 +2152,13 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         changes.extend(self.versions.take());
         changes.extend(self.conflicts.take());
         changes.append(&mut self.start_failed.lock().unwrap_or_else(PoisonError::into_inner));
+        #[cfg(target_os = "macos")]
+        {
+            changes.append(&mut self.edits_later.changes.lock().unwrap_or_else(PoisonError::into_inner));
+            if self.edits_later.uploads_dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.uploads.ask();
+            }
+        }
         // Where the rows stand in the Backups tree: an arrival redraws by its wake.
         self.places.pump();
         // The sidebar's figures are read again after a change (`files_facts`); an arrival redraws by its wake.

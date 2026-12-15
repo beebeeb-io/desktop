@@ -69,6 +69,11 @@ pub(crate) trait Session: Send + Sync + 'static {
     fn clear_domain_gone(&self);
     /// The view changed: wake the window.
     fn changed(&self);
+    /// A Beebeeb window is on screen: the reconciler's slow read of the switch (every few seconds, §7) runs only
+    /// then. The app's answer is [`window_on_screen`]; a test's session says what its test needs.
+    fn window_visible(&self) -> bool {
+        window_on_screen()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -150,9 +155,25 @@ fn current() -> Option<&'static Running> {
     CURRENT.get()
 }
 
-/// A Beebeeb window is on screen: the poll tick runs only then. The shell sets it.
+/// A Beebeeb window is on screen: the poll tick runs only then. Pushed by a caller that knows (a test); the app's
+/// window is asked through [`watch_window`].
 pub fn set_window_visible(visible: bool) {
     WINDOW_VISIBLE.store(visible, Ordering::SeqCst);
+}
+
+/// What the shell answers to "is the main window on screen?" (`AppHandle::is_visible`: shown, not hidden or closed;
+/// minimised and covered windows count as shown). Asked on the reconciler's own thread at each tick, never held.
+static WINDOW_PROBE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// The shell hands over its window's own answer, once (a second call changes nothing). Before the reconciler's slow
+/// read of the switch had one, no window ever counted as on screen, so only bringing the app forward read it.
+pub fn watch_window(probe: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = WINDOW_PROBE.set(Box::new(probe));
+}
+
+/// A Beebeeb window is on screen: pushed by [`set_window_visible`], or what the shell's probe says now.
+pub(crate) fn window_on_screen() -> bool {
+    WINDOW_VISIBLE.load(Ordering::SeqCst) || WINDOW_PROBE.get().is_some_and(|probe| probe())
 }
 
 /// A folder macOS kept on a removal, for Settings › Sync, once.
@@ -330,17 +351,44 @@ pub fn session_changed() {
 
 #[cfg(target_os = "macos")]
 #[cfg(test)]
-pub(crate) use macos::{spawn_with, FinderHost};
+pub(crate) use macos::{FinderHost, spawn_with, spawn_with_policy};
+
+/// dm-215: the item identity / metadata format the system's replica holds. Bump it only when that format really
+/// changes (the replica must then be listed again); an app version bump alone must not reimport.
+#[cfg(any(test, target_os = "macos"))]
+const REIMPORT_GENERATION: &str = "1";
+
+/// dm-41 / dm-215: the system's replica may date from another format generation or from a state.db made fresh (the
+/// marker lives in the state folder, so a wiped state takes it along). When the marker differs from
+/// [`REIMPORT_GENERATION`], request one reimport and write the marker after the request whatever the call answers:
+/// the call can report "did not go through" while fileproviderd did start the reimport (RC38), and retrying then
+/// reimported on every launch. Returns whether a reimport was requested.
+#[cfg(any(test, target_os = "macos"))]
+fn reimport_if_generation_changed<E: std::fmt::Debug>(dir: &Path, request: impl FnOnce() -> Result<(), E>) -> bool {
+    let marker = dir.join("fp-reimport-generation");
+    if std::fs::read_to_string(&marker).is_ok_and(|seen| seen.trim() == REIMPORT_GENERATION) {
+        return false;
+    }
+    match request() {
+        Ok(()) => tracing::info!("finder setup: the reimport was requested"),
+        Err(error) => tracing::warn!(
+            ?error,
+            "finder setup: the reimport request answered an error; not asked again"
+        ),
+    }
+    let _ = std::fs::write(&marker, REIMPORT_GENERATION);
+    true
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
     use crate::shell::platform::macos::macos_fp::lifecycle_log;
     use crate::shell::platform::macos::macos_fp::ports::{
-        FpBridge, FpHost, MacosPorts, SystemBridge, BRIDGE_GATE_WAIT,
+        BRIDGE_GATE_WAIT, FpBridge, FpHost, MacosPorts, SystemBridge,
     };
     use beebeeb_engine::finder_setup::driver::{FinderSetupHandle, LifecycleEvent, SystemClock};
-    use beebeeb_engine::finder_setup::error::{app_code, FailureRecord};
+    use beebeeb_engine::finder_setup::error::{FailureRecord, app_code};
     use beebeeb_engine::finder_setup::policy::RetryPolicy;
 
     /// The ports' host over a [`Session`].
@@ -387,7 +435,7 @@ mod macos {
             self.session.changed();
         }
         fn window_visible(&self) -> bool {
-            WINDOW_VISIBLE.load(Ordering::SeqCst)
+            self.session.window_visible()
         }
         fn surface_kept_folder(&self, location: Option<String>) {
             note_kept(location);
@@ -416,9 +464,19 @@ mod macos {
         launch: LaunchLocation,
         persisted: Option<FailureRecord>,
     ) -> FinderSetupHandle {
+        spawn_with_policy(session, bridge, launch, persisted, RetryPolicy::default())
+    }
+
+    /// [`spawn_with`] on a retry policy of the caller's (a test shortens the slow poll's few seconds).
+    pub(crate) fn spawn_with_policy<S: Session, B: FpBridge>(
+        session: Arc<S>,
+        bridge: Arc<B>,
+        launch: LaunchLocation,
+        persisted: Option<FailureRecord>,
+        policy: RetryPolicy,
+    ) -> FinderSetupHandle {
         let ports = MacosPorts::with_bridge(Arc::new(FinderHost::new(session)), bridge, BRIDGE_GATE_WAIT);
-        let handle =
-            beebeeb_engine::finder_setup::driver::spawn(ports, SystemClock, launch, persisted, RetryPolicy::default());
+        let handle = beebeeb_engine::finder_setup::driver::spawn(ports, SystemClock, launch, persisted, policy);
         let _ = handle.trigger(Trigger::Launch);
         handle
     }
@@ -471,9 +529,7 @@ mod macos {
         }
     }
 
-    /// dm-41: the system's replica may date from another app generation (0.8.x) or from a state.db that was made
-    /// fresh (the marker lives in the state folder, so a wiped state takes it along). When the app version differs from the marker kept in the state folder, ask the
-    /// system once to list the whole tree again; the marker is written only after the bridge said yes.
+    /// dm-41 / dm-215: ask the system to list the whole tree again once per [`REIMPORT_GENERATION`], not per app version.
     pub(super) fn reimport_once_if_changed(identity: &'static beebeeb_engine::identity::EngineIdentity) {
         let _ = std::thread::Builder::new()
             .name("finder-reimport".into())
@@ -481,19 +537,7 @@ mod macos {
                 let Ok(dir) = beebeeb_engine::state_paths::beebeeb_state_dir_for(identity) else {
                     return;
                 };
-                let generation = RELEASE_VERSION.to_string();
-                let marker = dir.join("fp-reimport-generation");
-                if std::fs::read_to_string(&marker).is_ok_and(|seen| seen.trim() == generation) {
-                    return;
-                }
-                match crate::shell::platform::macos::macos_fp::bridge::reimport() {
-                    Ok(()) => {
-                        let _ = std::fs::write(&marker, generation);
-                    }
-                    Err(_) => {
-                        tracing::warn!("finder setup: the reimport request did not go through; tried again next start")
-                    }
-                }
+                super::reimport_if_generation_changed(&dir, crate::shell::platform::macos::macos_fp::bridge::reimport);
             });
     }
 

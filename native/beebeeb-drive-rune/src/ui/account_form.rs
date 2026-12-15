@@ -132,6 +132,8 @@ pub fn field(
             .border(1.0, Color::TRANSPARENT)
             .box_shadow(kit::ring_inset(t.separator))
     };
+    // The whole well is the field: a press on its edges and its icon goes to the input (item 15c).
+    well = well.child(au::press_focuses_input(spec.input_key));
     if let Some(icon) = spec.icon {
         well = well.child(kit::glyph(format!("{key}-icon"), icon, 16.0, t.text_tertiary));
     }

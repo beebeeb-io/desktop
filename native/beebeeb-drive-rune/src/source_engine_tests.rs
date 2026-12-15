@@ -350,3 +350,38 @@ fn writes_the_fixture_db_for_a_render() {
         build(&path);
     }
 }
+
+/// Dm-150: a listing reads through its own read-only handle (a WAL reader), so it never waits for a write batch another
+/// thread holds open on the engine's write connection.
+#[test]
+fn a_listing_of_2000_rows_does_not_wait_for_a_write_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let db = StateDb::open(&path).unwrap();
+        put(&db, row("d-big", "/Big", None, true, 1));
+        for i in 0..2_000 {
+            put(
+                &db,
+                row(&format!("b-{i:04}"), &format!("/Big/item-{i:04}.txt"), Some("d-big"), false, i),
+            );
+        }
+    }
+    let source = EngineSource::open(&path).expect("open read-only");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        let db = StateDb::open(&writer_path).unwrap();
+        let _batch = db.write_batch(1_000_000).unwrap();
+        put(&db, row("w-1", "/Big/written.txt", Some("d-big"), false, 9_999));
+        held_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
+    held_rx.recv().unwrap();
+    let started = Instant::now();
+    let listing = source.list(Some("d-big")).unwrap();
+    let took = started.elapsed();
+    assert_eq!(listing.items.len(), 2_000, "the open batch's row is not read");
+    assert!(took < std::time::Duration::from_millis(200), "listing took {took:?}");
+    writer.join().unwrap();
+}

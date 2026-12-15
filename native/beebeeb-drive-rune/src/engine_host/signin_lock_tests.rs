@@ -458,6 +458,45 @@ fn screen_password_offline_the_record_the_sign_in_made_decides() {
     assert_eq!(engine.lock_state(), LockState::Open);
 }
 
+/// Fix-all 2, item 15b: the lock screen's password path with the proxy in front of the API answering 502, 503 or 504
+/// is its own outcome ("Beebeeb can't be reached"), where it was "could not check" (the generic line). What opens is
+/// unchanged: a gateway's answer is an answer, so the local record does not decide, the screen stays locked, and no
+/// wrong try is counted (the right password opens at once when the server answers again). The API's own 500 stays
+/// "could not check".
+#[test]
+fn screen_password_a_gateway_that_says_the_api_is_down_is_said_as_that_and_counts_nothing() {
+    let fake = fake("screen-gateway");
+    let (engine, mut source) = locked_screen(&fake);
+    for mode in [BAD_GATEWAY, UNAVAILABLE, GATEWAY_TIMEOUT] {
+        fake.step_up.store(mode, Ordering::SeqCst);
+        source.begin_screen_password(PASSWORD);
+        assert_eq!(
+            next(&mut source),
+            SignInEvent::ScreenPassword(ScreenPasswordOutcome::ServerDown),
+            "mode {mode}"
+        );
+        assert_eq!(
+            engine.lock_state(),
+            LockState::ScreenLocked,
+            "mode {mode}: still locked"
+        );
+    }
+    fake.step_up.store(SERVER_ERROR, Ordering::SeqCst);
+    source.begin_screen_password(PASSWORD);
+    assert_eq!(
+        next(&mut source),
+        SignInEvent::ScreenPassword(ScreenPasswordOutcome::Failed),
+        "the API's own 500 is not a gateway"
+    );
+    fake.step_up.store(ANSWERS, Ordering::SeqCst);
+    source.begin_screen_password(PASSWORD);
+    assert_eq!(
+        next(&mut source),
+        SignInEvent::ScreenPassword(ScreenPasswordOutcome::Opened),
+        "nothing was counted against the person: no wait before this try"
+    );
+}
+
 #[test]
 fn screen_password_the_servers_limit_is_a_limit_and_every_answer_maps() {
     let fake = fake("screen-limit");
@@ -476,6 +515,7 @@ fn screen_password_the_servers_limit_is_a_limit_and_every_answer_maps() {
         (Ok(U::Wait { wait_ms: 8 }), ScreenPasswordOutcome::Wait { wait_ms: 8 }),
         (Ok(U::LocalCheckOff), ScreenPasswordOutcome::LocalCheckOff),
         (Ok(U::OfflineNoRecord), ScreenPasswordOutcome::OfflineNoRecord),
+        (Ok(U::ServerDown), ScreenPasswordOutcome::ServerDown),
         (Ok(U::AccountUpgradeNeeded), ScreenPasswordOutcome::AccountUpgradeNeeded),
         (Ok(U::SessionEnded), ScreenPasswordOutcome::SessionEnded),
         (Err(R::Overtaken), ScreenPasswordOutcome::Overtaken),

@@ -259,7 +259,9 @@ fn signing_out_is_confirmed_and_enter_is_cancel() {
     assert_eq!(rt.state.account.dialog, Some(Dialog::SignOutApp));
     assert_eq!(info(&rt, "dlg").role, "dialog");
     assert_eq!(name(&rt, "dlg"), "Sign out of Drive?");
-    assert!(says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out Drive on this PC only.")));
+    assert!(
+        says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out this PC only."))
+    );
     // Enter is Cancel (the safe choice): nothing is signed out, nothing is asked of the shell.
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.dialog, None);
@@ -315,6 +317,52 @@ fn app_lock_turns_by_keyboard_and_without_it_there_is_no_time_choice() {
     assert_eq!(says(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb"));
     key(&mut rt, Key::Enter);
     assert!(lock_facts(&rt).0);
+}
+
+/// Fix-all 2, item 7a (run 1 and 2): the row said "Touch ID" on a Mac that has none. It says what opens the lock on THIS
+/// computer: Touch ID where there is one, the account password where there is not; the off words are for both.
+#[test]
+fn the_lock_row_says_what_opens_the_lock_on_a_computer_with_and_without_touch() {
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        let mut rt = runtime("DW-S01");
+        assert_eq!(says(&rt, "item-1-0-sub"), "Account password \u{b7} locks again after");
+        let every = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .flat_map(|e| [e.text, e.label])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !every.contains("Touch ID") && !every.contains("Windows Hello"),
+            "{every}"
+        );
+        // The delay menu is the same on both kinds of Mac.
+        assert!(find(&rt, "item-1-0-pop").is_some());
+        tab_to(&mut rt, "item-1-0-switch");
+        key(&mut rt, Key::Text(" ".into()));
+        assert_eq!(
+            says(&rt, "item-1-0-sub"),
+            beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb")
+        );
+    }
+    // A source that gives no delay: the one word of how it opens.
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        let mut state = init();
+        assert!(super::scene("DW-S01", &mut state));
+        state.account.source.as_mut().expect("the fixture").set_lock_after("");
+        let rt = window(state);
+        assert_eq!(says(&rt, "item-1-0-sub"), "Account password");
+    }
+    // With Touch ID (the board's words): as it always was.
+    let rt = runtime("DW-S01");
+    assert_eq!(
+        says(&rt, "item-1-0-sub"),
+        beebeeb_engine::os_words::for_this_os("Windows Hello \u{b7} locks again after")
+    );
 }
 
 /// The real app's row: a source that gives no delay (nothing in this version acts on one) draws the switch and no

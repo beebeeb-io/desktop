@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 29] = [
+pub(super) const ACCOUNT_TABLES: [&str; 31] = [
     "owned_key_records",
     "files",
     "operation_queue",
@@ -51,6 +51,10 @@ pub(super) const ACCOUNT_TABLES: [&str; 29] = [
     "remote_folder_digests",
     // fd-18: the backups' folder digests and listings (folder ids, file ids, names): the account's.
     "backup_digest_cache",
+    // LD-133: each backup's last scan (counts and a time): the account's.
+    "backup_scan_stats",
+    // LD-142: "Back this up anyway" folders (source and relative path): the account's.
+    "backup_skip_overrides",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
@@ -515,18 +519,23 @@ pub(super) fn record_file_change_conn<C: std::ops::Deref<Target = Connection>>(
 ) -> Result<()> {
     // The NEW parent is whatever the row says NOW. `parent_id` lives in the
     // files column (written by set_file_contract_state).
-    let new_parent_id: Option<String> = conn
+    let new_parent_id: Option<String> = match conn
         .prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?
         .query_row(
             params![file_id],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
-        .flatten()
+    {
+        // The row is there: its parent now. `None` is the top level, also for an item that just MOVED there (fix-all 2,
+        // item 12: it used to read as the folder it left, and the extension's filter then looked at that folder's
+        // materialized state for a change that landed in the root, which is always materialized).
+        Some(parent) => parent,
         // Deleted rows no longer exist: the change must still carry the
         // parent it was deleted FROM (the materialized-set filter reads it),
         // which the caller passes as old_parent_id.
-        .or_else(|| old_parent_id.clone());
+        None => old_parent_id.clone(),
+    };
     // Task 1697 review fix: stamp the REAL insertion time. The old
     // `recorded_at = 0` sentinel made the signal path's 7-day sweep
     // (`sweep_file_changes(now - 7d)`) delete the ENTIRE fresh log right
