@@ -181,7 +181,7 @@ fn unlock_is_not_a_not_built_button_and_changes_no_gate_by_itself() {
 #[test]
 fn nothing_but_the_blocks_buttons_can_be_reached() {
     for (gate, buttons) in [
-        (GateState::Locked, vec!["gate-btn-0"]),
+        (GateState::Locked, vec!["gate-btn-0", "gate-btn-1"]),
         (GateState::NoPlan, vec!["gate-btn-0", "gate-btn-1", "gate-btn-2"]),
     ] {
         let (_, mut rt) = window(gate, false);

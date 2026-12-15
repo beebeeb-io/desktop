@@ -217,6 +217,7 @@ cloud-files
 cloud-only
 cloud_only
 clsid
+code
 codec
 coinitializeex
 column
@@ -613,6 +614,7 @@ licences
 lifecycle
 lifetime
 limit
+limited
 limits
 lines
 link
@@ -755,6 +757,7 @@ null-envelope
 object
 of
 off
+offered
 office
 offline
 offset
@@ -974,6 +977,7 @@ reason
 rebuilt
 received
 receiver
+recognised
 reconcile
 reconcile_os_state
 reconcile_placeholder_state
@@ -1277,6 +1281,7 @@ top-level
 torn
 total
 total_ms
+touch
 transfer
 transfer_data
 transferred
@@ -1341,6 +1346,7 @@ uploading
 uploads
 usable
 usage
+use
 used
 user
 utf-8
@@ -1350,6 +1356,7 @@ variant
 vault
 vc1
 verb
+verified
 verify
 version
 version_number

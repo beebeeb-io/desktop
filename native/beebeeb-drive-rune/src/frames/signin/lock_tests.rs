@@ -601,8 +601,11 @@ fn screen_password(rt: &mut Runtime<State>, script: &Script, outcome: ScreenPass
 
 fn to_the_screen_password(script: &Script, rt: &mut Runtime<State>) {
     click(rt, lock::UNLOCK_KEY);
-    answer(rt, script, SignInEvent::Hello(HelloOutcome::Unavailable));
-    click(rt, "gate-btn-1");
+    // Without Touch ID the press goes to the password at once.
+    if !ui(rt).lock_shows_password() {
+        answer(rt, script, SignInEvent::Hello(HelloOutcome::Unavailable));
+        click(rt, "gate-btn-1");
+    }
 }
 
 #[test]
