@@ -565,6 +565,22 @@ pub fn gate_text(edit: &TextEdit) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
+/// A press on a field's well anywhere but on its text input (the padding at its edges, its icon, the gap after the icon)
+/// puts the keyboard in the input (fix-all 2, item 15c: a click on the lock icon at the left of the password field did
+/// not focus it). To a person's eye the whole well is the field; the input is only the part where the text goes. A
+/// transparent layer under the input takes that press: decoration for assistive technology (the input is the control),
+/// keyless (the frame gate compares keyed elements) and not a Tab stop (the input is: Tab order stays what it was).
+/// The eye at the end of the field is its own button and stays its own: it sits above the layer.
+pub(crate) fn press_focuses_input(input_key: &'static str) -> El {
+    el().a11y_hidden()
+        .tab_index(-1)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .cursor(rune::Cursor::Text)
+        .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| tx.focus(input_key, tx.focus_visible()))
+}
+
 /// A labelled one-line field. `input_key` is the text input's own key (focus, tests).
 /// `trailing` is the button at the field's end (show or hide the password), if any.
 ///
@@ -630,6 +646,8 @@ pub fn field(
         well.box_shadow(kit::ring_inset(t.separator))
             .focus_within_ring(3.5, 0.0, t.accent.alpha(0.30))
     };
+    // The whole well is the field: a press on its edges and its icon goes to the input (item 15c).
+    well = well.child(press_focuses_input(input_key));
     if let Some(icon) = spec.icon {
         well = well.child(kit::glyph(format!("{key}-icon"), icon, 16.0, t.text_tertiary));
     }

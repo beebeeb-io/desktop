@@ -925,3 +925,54 @@ fn the_links_leave_for_their_frames() {
     click(&mut rt, "back-link");
     assert_eq!(ui(&mut rt).screen, Screen::SignIn);
 }
+
+/// Fix-all 2, item 15c (run-1, "Seen besides the rows"): a click on the lock icon at the left of the password field
+/// did not put the keyboard in it. To a person's eye the whole field is the field, its icon and its edges included.
+/// Pressed on the field's left edge, on its icon, on the gap after the icon and on its right edge: the text input has
+/// the keyboard, wherever it was before.
+#[test]
+fn a_press_on_the_icon_or_the_edge_of_the_password_field_puts_the_keyboard_in_it() {
+    let mut rt = runtime("DW-A02");
+    let well = info(&rt, "field-1").rect;
+    let icon = info(&rt, "field-1-icon").rect;
+    let y = well[1] + well[3] / 2.0;
+    let spots = [
+        ("its left edge", well[0] + 2.0),
+        ("its icon", icon[0] + icon[2] / 2.0),
+        ("the gap after its icon", icon[0] + icon[2] + 3.0),
+        ("its right edge", well[0] + well[2] - 2.0),
+    ];
+    for (what, x) in spots {
+        click(&mut rt, EMAIL_KEY);
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some(EMAIL_KEY),
+            "the email field has the keyboard first"
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some(PASSWORD_KEY),
+            "a press on {what} of the password field leaves the keyboard elsewhere"
+        );
+    }
+}
+
+/// The same for the email field beside it, and a press on the eye keeps being the eye's own (it shows the password; it
+/// does not hand the keyboard to the field behind it a second time).
+#[test]
+fn a_press_on_the_icon_of_the_email_field_puts_the_keyboard_in_it_and_the_eye_stays_its_own() {
+    let mut rt = runtime("DW-A02");
+    let icon = info(&rt, "field-0-icon").rect;
+    let well = info(&rt, "field-0").rect;
+    click(&mut rt, PASSWORD_KEY);
+    rt.pointer_down(icon[0] + icon[2] / 2.0, well[1] + well[3] / 2.0);
+    rt.pointer_up(icon[0] + icon[2] / 2.0, well[1] + well[3] / 2.0);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some(EMAIL_KEY));
+    assert!(!ui(&mut rt).password.is_revealed());
+    click(&mut rt, "field-1-act");
+    assert!(ui(&mut rt).password.is_revealed(), "the eye still shows the password");
+}
