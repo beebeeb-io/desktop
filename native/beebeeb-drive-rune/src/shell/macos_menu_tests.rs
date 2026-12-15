@@ -142,9 +142,11 @@ fn back_forward_and_the_enclosing_folder_have_finders_keys() {
         let row = row(id).unwrap_or_else(|| panic!("{id} is in the table"));
         let shortcut: Shortcut = row.key.parse().unwrap_or_else(|_| panic!("{} parses", row.key));
         assert_eq!(shortcut.physical_key(), key, "{id}");
+        // ⌘ is the key Rune calls `logo` on every system. Its `cmd` names that key on a Mac only (elsewhere `cmd` is
+        // Ctrl), and the tests of this table run on Linux and Windows too.
         let mods = shortcut.modifiers();
         assert!(
-            mods.cmd && !mods.shift && !mods.alt && !mods.ctrl,
+            mods.logo && !mods.shift && !mods.alt && !mods.ctrl,
             "{id} is ⌘ and nothing else"
         );
         assert_eq!(shortcut.menu_keycaps().last().map(String::as_str), Some(caps), "{id}");
