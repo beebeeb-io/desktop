@@ -179,6 +179,7 @@ pub struct FinderTell {
 
 /// The most folders one signal names: a bigger batch is told by the working set.
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 const MAX_CONTAINERS: usize = 8;
 
 /// How many times a busy bridge gate is asked, and how long before asking again: an edit's signal is not a tick's, it is
@@ -186,8 +187,10 @@ const MAX_CONTAINERS: usize = 8;
 /// set is asked for about 3 s; a folder's listing, which the system may not honour at all, only a few times. (A test
 /// build never sleeps.)
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 const WORKING_SET_TRIES: usize = 10;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 const CONTAINER_TRIES: usize = 3;
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
@@ -216,6 +219,7 @@ impl FinderTell {
 /// (read from the change log after `since`, the tip taken before the edit wrote), each once, the top level included. The
 /// parents the log names are only those a writer knew (`StateDb::fp_signal_parents`).
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 pub(crate) fn containers_of(db: &crate::state_db::StateDb, ids: &[String], since: i64) -> Vec<Container> {
     let parents = db.fp_signal_parents(ids, since).unwrap_or_default();
     let mut containers: Vec<Container> = Vec::new();
@@ -231,6 +235,7 @@ pub(crate) fn containers_of(db: &crate::state_db::StateDb, ids: &[String], since
 /// `call` until the gate is free, at most `most` times: a busy gate is another bridge call in flight, which ends in
 /// seconds.
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 fn until_not_busy<T>(most: usize, mut call: impl FnMut() -> Result<T, FpError>) -> Result<T, FpError> {
     let mut tries = 1;
     loop {
@@ -249,6 +254,7 @@ fn until_not_busy<T>(most: usize, mut call: impl FnMut() -> Result<T, FpError>) 
 /// owed to the next tick, so a busy gate or a failed call never leaves an edit unsaid. One line of numbers, on stderr
 /// and in the log file, says it was done (never a name).
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 fn send(tell: &FinderTell) {
     let working_set = !tell.working_set || until_not_busy(WORKING_SET_TRIES, signal_working_set).is_ok();
     if !working_set {
@@ -281,6 +287,7 @@ fn send(tell: &FinderTell) {
     not(any(target_os = "macos", test, feature = "test-support")),
     allow(unused_variables)
 )]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
 pub(crate) fn tell_finder(tell: FinderTell) {
     #[cfg(any(test, feature = "test-support"))]
     if TEST_PORT.with(|port| port.borrow().is_some()) {
