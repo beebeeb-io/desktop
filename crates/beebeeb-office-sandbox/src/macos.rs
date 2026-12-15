@@ -6,7 +6,7 @@
 //! | `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, an empty environment | every descriptor of the app except the two pipe ends, `/dev/null` as standard error and the control socket; every variable of the app |
 //! | Kernel read-back ([`read_facts`], judged by [`judge`]) before the app hands out the pipes | a helper that says it is confined and is not |
 //! | Memory watch ([`Watch`]): the helper's physical footprint, every 100 ms | unbounded memory |
-//! | Resource limits set by the helper before the profile (a second line, see Memory) | core files, file growth, new processes, address space past its memory limit and two full sections |
+//! | Resource limits set by the helper before the profile (a second line, see Memory) | core files, file growth (a refused write fails, it does not end the helper: SIGXFSZ is ignored), new processes, address space past its memory limit and two full sections |
 //! | A kernel event on the app's exit, registered by the helper before the profile | outliving the app |
 //!
 //! **How the helper is confined.** macOS has no way to create a process inside a sandbox of the creator's choosing
@@ -186,6 +186,9 @@ mod sys {
     pub const POSIX_SPAWN_SETSIGMASK: i16 = 0x08;
     pub const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000;
     pub const SIGKILL: c_int = 9;
+    pub const SIGXFSZ: c_int = 25;
+    /// `SIG_IGN`: the disposition "ignore", as `signal` takes it.
+    pub const SIG_IGN: usize = 1;
     pub const WNOHANG: c_int = 1;
     pub const RLIMIT_FSIZE: c_int = 1;
     pub const RLIMIT_DATA: c_int = 2;
@@ -334,6 +337,8 @@ mod sys {
             mode: u16,
         ) -> c_int;
         pub fn kill(pid: c_int, signal: c_int) -> c_int;
+        /// The handler and the returned old one are a function's address or a `SIG_` constant, pointer-sized.
+        pub fn signal(signal: c_int, handler: usize) -> usize;
         pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
         pub fn getpid() -> c_int;
         pub fn getppid() -> c_int;
@@ -1577,6 +1582,12 @@ fn apply_limits(memory_bytes: u64) {
         // SAFETY: `limit` is a valid structure; the call only reads it.
         unsafe { sys::setrlimit(resource, &raw const limit) == 0 }
     };
+    // A write the file limit below refuses also sends this process SIGXFSZ, whose default action ends it. The
+    // system's own libraries write cache files (the HEVC decoder does while it decodes a HEIC, measured): that write
+    // must fail in its caller ("file too large"), not take the helper with it. So the signal is ignored first; the
+    // limit itself stays as it is.
+    // SAFETY: sets one signal's disposition to "ignore"; no handler of ours runs and no memory is passed.
+    unsafe { sys::signal(sys::SIGXFSZ, sys::SIG_IGN) };
     // No core file (a document's bytes would be in it), no file growth, no new process: each also denied by the
     // profile.
     set(sys::RLIMIT_CORE, 0);
@@ -2153,6 +2164,78 @@ mod tests {
         assert_eq!(refused("/no/such/helper"), SandboxError::HelperPath("not a file"));
         assert_eq!(refused("/bin/sh\0x"), SandboxError::HelperPath("holds a NUL"));
         assert!(checked_path(Path::new("/bin/sh")).is_ok());
+    }
+
+    /// Fix-all 2, item 6: the file limit refuses a write, it does not end the helper. The system's HEVC decoder
+    /// writes a cache file while it decodes a HEIC; that write met the limit, the signal that comes with the refusal
+    /// (SIGXFSZ, default action: end the process) killed the picture helper, and the photo's original never showed.
+    ///
+    /// Limits cannot be taken back, so they are applied in a forked child, which makes a new file and writes five
+    /// bytes, as a library's cache write does. Its exit code is its answer: 0 for five bytes written, else the
+    /// write's system code. The plain child is the control: the same write goes through where no limit is set.
+    #[test]
+    fn a_write_the_file_limit_refuses_fails_and_the_helper_lives() {
+        unsafe extern "C" {
+            fn fork() -> c_int;
+            fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+            fn write(fd: c_int, bytes: *const c_void, len: usize) -> isize;
+        }
+        /// "File too large", the code of a write the limit refused.
+        const EFBIG: c_int = 27;
+
+        let folder = std::env::temp_dir().join(format!("bb-sandbox-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // (signal that ended the child, its exit code, bytes in the file)
+        let run = |limited: bool| {
+            let file = folder.join(if limited { "limited" } else { "plain" });
+            let path = CString::new(file.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the child is this thread alone; until it ends it makes system calls only (no allocation, no
+            // lock of the parent's other threads), on a path made before the fork, and it ends with `_exit`.
+            let child = unsafe { fork() };
+            if child == 0 {
+                if limited {
+                    apply_limits(DEFAULT_MEMORY_LIMIT_BYTES);
+                }
+                // SAFETY: a terminated path; the mode is one promoted integer; five readable bytes.
+                let code = unsafe {
+                    let fd = open(
+                        path.as_ptr(),
+                        sys::O_WRONLY | sys::O_CREAT | sys::O_EXCL,
+                        0o600 as c_int,
+                    );
+                    match write(fd, b"probe".as_ptr().cast(), 5) {
+                        5 => 0,
+                        _ => errno(),
+                    }
+                };
+                // SAFETY: ends the child at once, without running anything of the test harness.
+                unsafe { sys::_exit(code) };
+            }
+            assert!(child > 0, "fork");
+            let mut status: c_int = 0;
+            // SAFETY: `status` is a valid place for the child's status; the child is ours and waited for once.
+            assert_eq!(unsafe { sys::waitpid(child, &raw mut status, 0) }, child);
+            let written = std::fs::metadata(&file).map(|file| file.len()).ok();
+            (status & 0x7f, (status >> 8) & 0xff, written)
+        };
+        let plain = run(false);
+        let limited = run(true);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(
+            plain,
+            (0, 0, Some(5)),
+            "the instrument can fail: without the limits the five bytes are written"
+        );
+        assert_ne!(
+            limited.0,
+            sys::SIGXFSZ,
+            "the refused write ended the process (SIGXFSZ) instead of failing"
+        );
+        assert_eq!(
+            limited,
+            (0, EFBIG, Some(0)),
+            "under the limits the write fails with 'file too large', nothing is written and the process goes on"
+        );
     }
 
     /// The exit code of a wait status: the helper's own, the app's kill, another signal.
