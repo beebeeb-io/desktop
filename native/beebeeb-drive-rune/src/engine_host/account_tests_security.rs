@@ -329,3 +329,81 @@ fn offline_the_security_page_shows_and_sign_out_runs_with_its_revoke_owed() {
     assert_eq!(source.pane_state(Pane::Security), PaneState::SignedOut);
     assert!(!source.offline(), "nothing is said of a session that is over");
 }
+
+// ---- The page's own read: the score, the password's last change and the passkeys (`account_security.rs`) ----
+
+use crate::frames::account::source::FactorKind;
+
+/// The score's steps as the page draws them: which, and whether each is done.
+fn steps(facts: &SecurityFacts) -> Vec<(FactorKind, bool)> {
+    facts
+        .factors
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|f| (f.kind, f.done))
+        .collect()
+}
+
+/// Settings > Security said "Security score not known yet", "Last change not known" and passkeys "Not known" for a
+/// signed-in account while Beebeeb answered 200 to everything it was asked: the page never asked for the score
+/// (`GET /account/security-score`) or the Security read (`GET /account/security`), the two routes that hold those
+/// values. Both are asked when the page opens, once each, and what they answered is what the page says.
+#[test]
+fn the_security_page_asks_for_its_score_and_security_and_says_what_beebeeb_answered() {
+    let server = server();
+    let mut source = Source::new(signed_in(&server));
+    opened(&mut source, Pane::Security);
+    assert_eq!(server.asked("GET /api/v1/account/security-score"), 1, "the score is asked for");
+    assert_eq!(server.asked("GET /api/v1/account/security"), 1, "the Security read is asked for");
+    let facts = source.security_facts();
+    // The fixtures' account: a verified mailbox, no authenticator, no passkey, a password set on 4 May 2026.
+    assert_eq!(facts.passkeys, Some(0));
+    assert_eq!(facts.password_changed.as_deref(), Some("on 4 May 2026"));
+    assert_eq!(
+        steps(&facts),
+        [
+            (FactorKind::EmailVerified, true),
+            (FactorKind::TwoFactor, false),
+            (FactorKind::Passkeys, false)
+        ],
+        "what Beebeeb can say yes or no to, and nothing it cannot say"
+    );
+    // Opening the page again reads it again: a change made on a page under it (a passkey, the password) shows.
+    opened(&mut source, Pane::Security);
+    assert_eq!(server.asked("GET /api/v1/account/security-score"), 2);
+    assert_eq!(server.asked("GET /api/v1/account/security"), 2);
+}
+
+/// A read that failed is not "Not known" for good: the page says it could not read everything, with Try again, and
+/// the button asks again. Beebeeb answering after that fills the page and the words go.
+#[test]
+fn a_security_read_that_failed_offers_try_again_and_the_answer_after_it_fills_the_page() {
+    let server = server();
+    server.security_answers(SERVER_ERROR);
+    let mut source = Source::new(signed_in(&server));
+    opened(&mut source, Pane::Security);
+    let facts = source.security_facts();
+    assert!(facts.factors.is_none() && facts.passkeys.is_none() && facts.password_changed.is_none());
+    assert_eq!(source.pane_state(Pane::Security), PaneState::Ready, "the page stays up (Sign out is local)");
+    assert_eq!(source.notice(), Some(NOT_ALL_READ), "said, not left as a silent \"Not known\"");
+    assert!(source.notice_failed());
+    assert_eq!(source.notice_action(), Some(TRY_AGAIN));
+    // Beebeeb answers now: the button asks again.
+    server.security_answers(ANSWER);
+    source.run_notice_action();
+    settle(&mut source);
+    assert_eq!(source.notice(), None, "read: nothing is left to say");
+    assert_eq!(source.security_facts().passkeys, Some(0));
+    assert!(source.security_facts().factors.is_some());
+    // And a page that failed reads again when it is opened again, without the button.
+    server.security_answers(SERVER_ERROR);
+    opened(&mut source, Pane::Account);
+    opened(&mut source, Pane::Security);
+    assert_eq!(source.notice(), Some(NOT_REFRESHED), "what was read stands, and it says it is not fresh");
+    assert_eq!(source.security_facts().passkeys, Some(0), "what was read before stands");
+    server.security_answers(ANSWER);
+    opened(&mut source, Pane::Account);
+    opened(&mut source, Pane::Security);
+    assert_eq!(source.notice(), None);
+}
