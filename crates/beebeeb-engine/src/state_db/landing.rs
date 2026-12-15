@@ -819,6 +819,11 @@ impl StateDb {
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
+    /// STUB (red first): the revert of a refused app rename is written after its tests have failed.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    pub fn revert_app_rename(&self, _op: &PendingOperation) -> Result<bool> {
+        Ok(false)
+    }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.
     pub fn has_queued_local_rename(&self, file_id: &str) -> Result<bool> {
