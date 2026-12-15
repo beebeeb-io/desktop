@@ -13,7 +13,12 @@
 //!
 //! What the views read from the engine while they draw (the status line's words, the banners) is not `State`, so
 //! the poll could not see it move: [`follow_engine`] compares it with what the last ring left ([`Seen`]).
+//!
+//! An open document's editor rings differently ([`urgent`]): its answers (an `Edited`, a tile) are what a key waits
+//! for, so its ring asks the window on its own thread, at once, not through the gate's thread (one more thread to be
+//! woken, and on a loaded machine to wait for a core, between the helper's answer and the window's poll).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -89,10 +94,17 @@ pub(crate) fn engine_woke(s: &mut State, tx: &mut Tx) -> bool {
 /// The open document's editor rang ([`urgent`]): the gate's next ask does not wait out its interval.
 static URGENT: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// This thread called [`urgent`] and has not rung yet: the ring it makes next is the editor's own.
+    static URGENT_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// The editor's own ring (an `Edited` answer, a tile of the open document): the window is asked at once, not after
-/// the interval the other engine rings keep. Call it, then ring the engine as usual.
+/// the interval the other engine rings keep, and by the ringing thread itself, not by the gate's. Call it, then ring
+/// the engine as usual, on the same thread.
 pub(crate) fn urgent() {
     URGENT.store(true, Ordering::Release);
+    URGENT_HERE.set(true);
 }
 
 struct Rings {
@@ -108,11 +120,16 @@ struct Rings {
 /// waits on the window.
 pub(crate) struct EngineWakes {
     rings: Arc<Rings>,
+    /// What the gate's thread runs for a ring, kept here too: the editor's ring runs it on its own thread ([`urgent`]).
+    ask: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl EngineWakes {
-    /// `ask` runs on this gate's own thread: post the window's update there, nothing else.
-    pub(crate) fn start(every: Duration, ask: impl Fn() + Send + 'static) -> EngineWakes {
+    /// `ask` runs on this gate's own thread (and on the editor's, for its own rings): post the window's update there,
+    /// nothing else.
+    pub(crate) fn start(every: Duration, ask: impl Fn() + Send + Sync + 'static) -> EngineWakes {
+        let ask: Arc<dyn Fn() + Send + Sync> = Arc::new(ask);
+        let gate_ask = ask.clone();
         let rings = Arc::new(Rings {
             pending: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -137,7 +154,7 @@ impl EngineWakes {
                 // Cleared before the ask: a ring that comes while the window is asked is asked for again.
                 worker.pending.store(false, Ordering::Release);
                 URGENT.store(false, Ordering::Release);
-                ask();
+                gate_ask();
                 // The interval, cut short by an editor's ring.
                 let guard = worker.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = worker
@@ -151,12 +168,19 @@ impl EngineWakes {
         if started.is_err() {
             super::host::log("the engine's wakes have no thread: the window follows the engine at its own polls only");
         }
-        EngineWakes { rings }
+        EngineWakes { rings, ask }
     }
 
     /// The engine has something new. Many rings before the window was asked are one.
     pub(crate) fn ring(&self) {
         RANG.store(true, Ordering::Release);
+        // The editor's own ring: the window is asked here and now. Each of its answers (the edit's, then each picture
+        // it redrew) is asked for as it comes; the window's poll takes everything that came before it ran.
+        if URGENT_HERE.replace(false) {
+            URGENT.store(false, Ordering::Release);
+            (self.ask)();
+            return;
+        }
         let was_pending = self.rings.pending.swap(true, Ordering::AcqRel);
         if !was_pending || URGENT.load(Ordering::Acquire) {
             let _guard = self
@@ -307,6 +331,42 @@ mod tests {
         assert!(
             asks.recv_timeout(Duration::from_secs(2)).is_ok(),
             "an urgent ring is asked at once"
+        );
+    }
+
+    /// The editor's ring asks the window on the ringing thread itself: no other thread is woken between the helper's
+    /// answer and the window's poll. An ordinary ring is still the gate's, on the gate's thread.
+    #[test]
+    fn an_editors_ring_asks_the_window_on_its_own_thread() {
+        let (asked, asks) = mpsc::channel();
+        let wakes = Arc::new(EngineWakes::start(Duration::from_secs(5), move || {
+            let _ = asked.send(std::thread::current().id());
+        }));
+        // The first ordinary ring is the gate's: asked from the gate's own thread.
+        wakes.ring();
+        let gate = asks.recv_timeout(Duration::from_secs(2)).expect("the gate asks");
+        let editor = {
+            let wakes = wakes.clone();
+            std::thread::spawn(move || {
+                urgent();
+                wakes.ring();
+                std::thread::current().id()
+            })
+        };
+        let ringing = editor.join().expect("the editor's thread");
+        // Asked before `ring` returned, so already there, and from the ringing thread.
+        let who = asks
+            .recv_timeout(Duration::from_millis(50))
+            .expect("the editor's ring asks at once, inside the gate's interval");
+        assert_eq!(who, ringing, "the ask ran on the editor's thread");
+        assert_ne!(who, gate, "not on the gate's");
+        // And it was the only ask: the gate was not woken for it.
+        assert!(asks.recv_timeout(Duration::from_millis(300)).is_err());
+        // The ring after it is ordinary again: it waits for the gate's interval.
+        wakes.ring();
+        assert!(
+            asks.recv_timeout(Duration::from_millis(300)).is_err(),
+            "an ordinary ring waits"
         );
     }
 
