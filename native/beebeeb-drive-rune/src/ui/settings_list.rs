@@ -262,8 +262,10 @@ pub fn item_with(list: usize, index: usize, it: &Item, extra: Vec<El>, t: &Theme
             Trailing::Value(v) => {
                 kit::label(format!("{key}-value"), v.clone(), VALUE, t.text_tertiary).selectable(it.selectable)
             }
+            // A value a person may select and copy is what the row is for: in the primary ink, not the quiet one.
             Trailing::Mono(v) => {
-                kit::label(format!("{key}-value"), v.clone(), VALUE_MONO, t.text_tertiary).selectable(it.selectable)
+                let ink = if it.selectable { t.text } else { t.text_tertiary };
+                kit::label(format!("{key}-value"), v.clone(), VALUE_MONO, ink).selectable(it.selectable)
             }
             Trailing::Chevron => kit::glyph(format!("{key}-chev"), &ic::CHEV_RIGHT, 14.0, t.text_quaternary),
             Trailing::External => kit::glyph(format!("{key}-ext"), &ic::EXTERNAL, 14.0, t.text),

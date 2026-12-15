@@ -148,7 +148,8 @@ pub fn spark(key: &str, samples: &[f32], t: &Theme) -> El {
 }
 
 /// The note once an export ended (`.mk-banner`): where the file is and what happens next, or why there is no file.
-/// `show`: the number of its "Show in File Explorer" button. Keys: `note-0`, `note-0-icon`, `note-0-text`, `btn-<show>`.
+/// `show`: the number of its "Show in File Explorer" button. Keys: `note-0`, `note-0-icon`, `note-0-text`,
+/// `btn-<show>`.
 pub fn note(bundle: &Bundle, show: usize, t: &Theme) -> Option<El> {
     let (icon, strong, rest, mono): (&'static rune::Icon, &str, String, Vec<String>) = match bundle {
         Bundle::None | Bundle::Saving => return None,
@@ -399,6 +400,9 @@ pub fn close(s: &mut State) {
     support::reset(s);
 }
 
+/// What Get help says when Write email opened no email app.
+pub const NOT_OPENED: &str = "Your email app didn't open. Copy the address and the message below and write from any email app or webmail.";
+
 /// Get help's list and its first button: numbers the Diagnostics page under it does not use.
 pub const GET_HELP_LIST: usize = 10;
 pub const GET_HELP_BUTTONS: usize = 5;
@@ -407,14 +411,17 @@ pub const GET_HELP_BUTTONS: usize = 5;
 /// address and the message can be copied for an email app that is not set up, or for webmail.
 fn get_help(ui: &SettingsUi, t: &Theme) -> El {
     const WORDS: &str = "Write to support@beebeeb.io and say what you need. Beebeeb opens a draft in your email app, with the version of Beebeeb and of the system in it. Support sees the address you send it from, as with any email.";
-    let words = WORDS;
-    let at = words.find(support::ADDRESS).unwrap_or(0);
+    let at = WORDS.find(support::ADDRESS).unwrap_or(0);
     let address = at..at + support::ADDRESS.len();
-    let body = vec![
-        dialogs::para_rich(0, words, std::slice::from_ref(&address), t).selectable(true),
-        // Over the page: its own buttons are 0, 1 and 9, and its address block (after an export) is list 8 with 2 and 3.
+    let mut body = vec![dialogs::para_rich(0, WORDS, std::slice::from_ref(&address), t).selectable(true)];
+    if ui.more.help.not_opened {
+        body.push(dialogs::caption(1, NOT_OPENED, t));
+    }
+    body.push(
+        // Over the page: its own buttons are 0, 1 and 9, and its address block (after an export) is list 8 with the
+        // buttons 2 and 3.
         support::block(GET_HELP_LIST, GET_HELP_BUTTONS + 2, Topic::Help, None, ui.more.help.copied, t),
-    ];
+    );
     let foot = vec![
         dialogs::button(GET_HELP_BUTTONS, "Write email", Weight::Primary, t)
             .default_button()

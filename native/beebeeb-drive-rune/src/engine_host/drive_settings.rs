@@ -802,8 +802,9 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         sent
     }
 
-    /// A press of an export: the page and the dialog say "saving" at once, so an earlier export's file is never drawn as
-    /// this one's. One that cannot be asked (no one signed in with the vault open) ends as a failure, said in words.
+    /// A press of an export: the page and the dialog say "saving" at once, so an earlier export's file is never
+    /// drawn as this one's. One that cannot be asked (no one signed in with the vault open) ends as a failure, said in
+    /// words.
     fn export(&mut self, crash: Option<crate::log_file::crash::CrashRecord>) {
         if self.mine() && self.send(Ask::Export(crash)) {
             self.bundle = Bundle::Saving;

@@ -15,7 +15,8 @@ fn clean(line: &str) -> String {
 
 const STAMP: &str = "2026-12-14T13:08:32Z WARN beebeeb_engine::runner";
 
-/// Lines as the app's own log writes them (the owner's Mac, 2026-12-14): nothing in them is a secret, so nothing changes.
+/// Lines as the app's own log writes them (the owner's Mac, 2026-12-14): nothing in them is a secret, so nothing
+/// changes.
 #[test]
 fn an_ordinary_line_of_the_apps_own_log_is_kept_word_for_word() {
     for line in [

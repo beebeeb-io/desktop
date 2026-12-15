@@ -84,7 +84,15 @@ pub fn dialog(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<
 
 /// [`dialog`] for a body that may be taller than a low window: the body scrolls, the head and the foot stay, and the
 /// card keeps 24 pt clear of the window's top and bottom.
-pub fn dialog_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<El>, foot: Vec<El>, t: &Theme) -> El {
+pub fn dialog_scrolling(
+    name: &str,
+    width: f32,
+    title: &str,
+    sub: Option<&str>,
+    body: Vec<El>,
+    foot: Vec<El>,
+    t: &Theme,
+) -> El {
     let d = Dialog {
         scroll: true,
         head: Head::Title { title, sub: sub.map(Sub::Wrap) },

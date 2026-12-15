@@ -176,7 +176,9 @@ pub fn support_message(topic: Topic, file: Option<&str>) -> SupportMessage {
         Topic::Problem => {
             let attach = match file {
                 Some(file) => format!("[Attach the file {file} from your Downloads folder, then delete this line.]"),
-                None => "[Attach the support bundle file from your Downloads folder, then delete this line.]".to_string(),
+                None => {
+                    "[Attach the support bundle file from your Downloads folder, then delete this line.]".to_string()
+                }
             };
             SupportMessage {
                 subject: "Problem with Beebeeb".into(),

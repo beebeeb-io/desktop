@@ -233,7 +233,8 @@ fn report_problem(ui: &SettingsUi, t: &Theme) -> El {
                 }
             })
         };
-        vec![save, dialogs::button(1, if failed { "Close" } else { "Cancel" }, Weight::Quiet, t).on_press(diagnostics::close)]
+        let leave = dialogs::button(1, if failed { "Close" } else { "Cancel" }, Weight::Quiet, t);
+        vec![save, leave.on_press(diagnostics::close)]
     };
     dialogs::dialog_scrolling("Report a problem", 460.0, "Report a problem", None, body, foot, t)
         .modal(false, diagnostics::close)

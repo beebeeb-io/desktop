@@ -234,7 +234,8 @@ fn while_the_bundle_is_being_saved_the_button_says_so_and_waits() {
     assert!(find(&rt, "note-0").is_none());
 }
 
-/// A dialog that opens fresh is not an earlier export's: the one the page's Export… made is not shown as this press's.
+/// A dialog that opens fresh is not an earlier export's: the one the page's Export… made is not shown as this
+/// press's.
 #[test]
 fn an_earlier_export_is_not_shown_as_this_dialogs() {
     let mut state = init();
@@ -371,8 +372,8 @@ fn the_diagnostics_page_after_an_export_has_the_address_and_the_copy_buttons() {
     assert!(find(&rt, "item-8-0").is_none());
 }
 
-/// The smallest window the app opens at is 960 x 640: the dialogs never grow past it (the body scrolls, the head and the
-/// foot stay), and in the usual 800 high window nothing needs scrolling.
+/// The smallest window the app opens at is 960 x 640: the dialogs never grow past it (the body scrolls, the head and
+/// the foot stay), and in the usual 800 high window nothing needs scrolling.
 #[test]
 fn every_state_of_both_dialogs_fits_the_windows_the_app_opens_at() {
     let crash = crate::log_file::crash::CrashRecord {
@@ -461,6 +462,22 @@ fn no_row_of_the_bundles_lists_is_cut_short() {
         let need = rune::text::advance(words, style);
         assert!(need <= room(5, i), "{words:?} needs {need} and has {}", room(5, i));
     }
+    // The same rows with the words of the other systems (`this PC`, `File Explorer`, `Files`) fit too.
+    for (i, words) in [
+        "Beebeeb's version and build",
+        "System version and processor of this PC",
+        "System version and processor of this computer",
+        "Signed in or not, sync, File Explorer, lock, free space",
+        "Signed in or not, sync, Files, lock, free space",
+        "Queue counts, an error code and the last error message",
+        "The last lines of Beebeeb's own log",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let need = rune::text::advance(words, style);
+        assert!(need <= room(4, 0), "{words:?} (row {i}) needs {need} and has {}", room(4, 0));
+    }
 }
 
 /// No developer word in what the person reads (the Mac's words, not a file format's).
@@ -473,4 +490,19 @@ fn the_words_of_both_dialogs_are_plain() {
             assert!(!words.contains(banned), "{frame} says {banned}: {words}");
         }
     }
+}
+
+/// Write email that opened no email app: Get help says so, and the way that needs none is right under it.
+#[test]
+fn get_help_says_so_when_write_email_opened_no_email_app() {
+    use super::diagnostics::{GET_HELP_LIST as L, NOT_OPENED};
+    let mut state = init();
+    super::scene("DW-0782c", &mut state);
+    assert!(!drawn(&window(state)).contains(NOT_OPENED), "not before the press");
+    let mut state = init();
+    super::scene("DW-0782c", &mut state);
+    state.settings.more.help.not_opened = true;
+    let rt = window(state);
+    assert_eq!(says(&rt, "dlg-text-1"), NOT_OPENED);
+    assert_eq!(says(&rt, &format!("item-{L}-0-value")), ADDRESS);
 }

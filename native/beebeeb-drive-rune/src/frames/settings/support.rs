@@ -38,6 +38,8 @@ pub enum Copied {
 #[derive(Default)]
 pub struct HelpUi {
     pub copied: Option<Copied>,
+    /// Write email was pressed and the system opened no email app: Get help says so, over its buttons that copy.
+    pub not_opened: bool,
 }
 
 /// What is on the clipboard after a press of `what`: the address alone, or the message of `topic` (naming `file`, the
