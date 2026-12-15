@@ -218,9 +218,15 @@ fn typing_stages_in_the_helper() {
 #[test]
 fn a_strip_is_the_same_picture_as_its_rows_of_the_tile() {
     let (mut worst, mut differing, mut compared) = (0u8, 0u64, 0u64);
+    // The engine at opt-level 0 takes seconds a page: a debug run looks at one screen and one zoom only.
+    let (dpis, zooms, keys): (&[f32], &[f32], u8) = if cfg!(debug_assertions) {
+        (&[192.0], &[1.0], 2)
+    } else {
+        (&[96.0, 144.0, 192.0], &[1.0, 1.46], 8)
+    };
     for (name, bytes, middle) in [("letter-1", LETTER, false), ("big-60", BIG, true)] {
-        for dpi in [96.0, 144.0, 192.0] {
-            for zoom in [1.0f32, 1.46] {
+        for &dpi in dpis {
+            for &zoom in zooms {
                 let mut doc = Office.open_edit(EditKind::Docx, bytes).expect("the fixture opens");
                 let Opening::Pages(opened) = doc.opened() else {
                     panic!("pages")
@@ -239,8 +245,8 @@ fn a_strip_is_the_same_picture_as_its_rows_of_the_tile() {
                     .expect("the caret moves");
                 }
                 let (pw, ph) = check::page_pixels(&size, scale).expect("sized");
-                for key in 0..8 {
-                    let ch = char::from(b'a' + key as u8).to_string();
+                for key in 0..keys {
+                    let ch = char::from(b'a' + key).to_string();
                     let edited = doc.apply(EditOp::InsertText(ch)).expect("typed");
                     let Dirty::Rects(rects) = &edited.dirty else { continue };
                     let Some(r) = rects.iter().find(|r| r.page == page) else {
