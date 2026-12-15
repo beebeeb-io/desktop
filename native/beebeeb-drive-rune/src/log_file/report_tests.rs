@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use beebeeb_engine::diagnostic_redaction::{home_prefixes, redact_log_tail};
+use beebeeb_engine::diagnostic_redaction::redact_log_tail;
 
 use super::report::{clean_line, tail_in};
 use super::{AppLog, FILE_NAME, MAX_FILE_BYTES, OLD_FILE_NAME};
@@ -155,20 +155,20 @@ fn nothing_secret_survives_from_the_file_to_the_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let token = "tk9AbCdEf1GhIjKlMnOpQrSt2UvWxYz";
     let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLW5vdC1yZWFs";
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/alice".into());
+    let home = "/Users/alice".to_string();
     let planted = vec![
         format!("{STAMP} sync tick failed Bearer {token}"),
         format!("{STAMP} the answer held {jwt} twice"),
         format!("{STAMP} could not send to anna.smit@example.eu now"),
         format!("{STAMP} GET https://api.beebeeb.io/v1/files?token=abcdef123456&user=anna failed"),
         format!("{STAMP} could not write {home}/Documents/Tax2025/aangifte.pdf: Permission denied"),
-        format!("{STAMP} could not write /Users/alice/Documents/Tax2025/aangifte.pdf: Permission denied"),
+        format!("{STAMP} could not write ~/Documents/Tax2025/aangifte.pdf: Permission denied"),
         format!("{STAMP} the vault key is 3f2a9c41d7e8b5a60c1f9e2d4b7a8c3e5f6071829a3b4c5d6e7f8091a2b3c4d5"),
         format!("{STAMP} sync tick failed count=3"),
     ];
     write(dir.path(), FILE_NAME, &planted);
     let read = tail_in(dir.path(), 1000, 256 * 1024);
-    let bundle = redact_log_tail(&read, &home_prefixes());
+    let bundle = redact_log_tail(&read, std::slice::from_ref(&home));
     let text = bundle.join("\n");
     for leaked in [
         token,
