@@ -344,3 +344,152 @@ fn review_duplicate_runs_on_a_worker_and_the_copy_arrives_through_changes() {
         "the worker answered through changes"
     );
 }
+
+// ── Fix-all 2, item 12: every change of the window tells Finder at once ────────────────────────────────────────────
+//
+// An in-app Move reached Finder 29 minutes later: the signal was left to the runner's next queue step, which skipped it
+// for a move into a folder Finder never listed, and the extension's filter dropped the change besides. The window's own
+// changes now tell the working set and the folders they touched, the old parent and the new one, from the call itself.
+// The port is the engine's fake one (`FinderCopiesPort`): it counts the signals it was asked for.
+
+use beebeeb_engine::file_provider_port::{Container, FinderCopiesPort, with_port};
+
+/// What the fake port was asked, as a set of words (the order the folders are named in is not the point).
+fn asked(port: &FinderCopiesPort) -> std::collections::BTreeSet<String> {
+    port.containers()
+        .into_iter()
+        .map(|container| format!("{container:?}"))
+        .collect()
+}
+
+fn folder(id: &str) -> String {
+    format!("{:?}", Container::Folder(id.to_string()))
+}
+
+fn top() -> String {
+    format!("{:?}", Container::Top)
+}
+
+#[test]
+fn a_move_tells_finder_through_the_working_set_and_both_of_its_folders() {
+    let mut set = set("tell-mv");
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(
+            set.source.move_to(&[item(TOP, "top.txt", false)], Some(OTHER_DIR)),
+            Ok(())
+        );
+    });
+    assert_eq!(port.signals(), 1, "the working set, once, from the call itself");
+    assert_eq!(
+        asked(&port),
+        [folder(OTHER_DIR), top()].into_iter().collect(),
+        "the folder it entered and the top it left"
+    );
+}
+
+#[test]
+fn a_move_between_folders_tells_both_of_them() {
+    let mut set = set("tell-mv2");
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(
+            set.source
+                .move_to(&[item(INSIDE, "inside.txt", false)], Some(OTHER_DIR)),
+            Ok(())
+        );
+    });
+    assert_eq!(port.signals(), 1);
+    assert_eq!(asked(&port), [folder(DIR), folder(OTHER_DIR)].into_iter().collect());
+}
+
+#[test]
+fn a_rename_tells_finder_the_folder_it_is_in() {
+    let mut set = set("tell-rn");
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(
+            set.source
+                .rename(&item(INSIDE, "inside.txt", false), "Invented renamed.txt"),
+            Ok(())
+        );
+    });
+    assert_eq!(port.signals(), 1);
+    assert_eq!(asked(&port), [folder(DIR)].into_iter().collect());
+    // A folder at the top: the top.
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(
+            set.source.rename(&item(DIR, "Invented Dir", true), "Invented Dir 2"),
+            Ok(())
+        );
+    });
+    assert_eq!(port.signals(), 1);
+    assert_eq!(asked(&port), [top()].into_iter().collect());
+}
+
+#[test]
+fn a_new_folder_and_a_new_file_tell_finder_the_folder_they_are_made_in() {
+    let mut set = set("tell-new");
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(set.source.new_folder(Some(DIR), "Invented made"), Ok(()));
+    });
+    assert_eq!((port.signals(), asked(&port)), (1, [folder(DIR)].into_iter().collect()));
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(set.source.new_file(None, "Invented note.txt"), Ok(()));
+    });
+    assert_eq!((port.signals(), asked(&port)), (1, [top()].into_iter().collect()));
+}
+
+#[test]
+fn a_duplicate_tells_finder_the_folder_the_copy_is_made_in() {
+    let set = set("tell-dup");
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        set.engine
+            .queued_duplicate_using(&[INSIDE.to_string()], &|_| Ok(b"invented bytes".to_vec()))
+            .expect("queued");
+    });
+    assert_eq!(port.signals(), 1);
+    assert_eq!(asked(&port), [folder(DIR)].into_iter().collect());
+}
+
+#[test]
+fn an_upload_tells_finder_the_folder_it_goes_into_and_the_folders_it_makes() {
+    let set = set("tell-up");
+    let from = tempfile::tempdir().unwrap();
+    let file = from.path().join("Invented drop.txt");
+    std::fs::write(&file, b"dropped").unwrap();
+    let tree = from.path().join("Invented dropped dir");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("deep.txt"), b"deep").unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert_eq!(set.engine.queued_copy_in(Some(DIR), &[file, tree]).unwrap(), 2);
+    });
+    assert_eq!(port.signals(), 1, "one signal for the whole upload");
+    let told = port.containers();
+    assert!(
+        told.contains(&Container::Folder(DIR.to_string())),
+        "the folder it goes into: {told:?}"
+    );
+    assert!(told.len() >= 2, "and the folder the upload made inside it: {told:?}");
+}
+
+/// A change that did not go through names nothing it did not do: a refused move tells nobody.
+#[test]
+fn a_refused_change_tells_finder_nothing() {
+    let mut set = set("tell-no");
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        // A folder never moves into itself.
+        assert_eq!(
+            set.source.move_to(&[item(DIR, "Invented Dir", true)], Some(SUB_DIR)),
+            Err(ActionError::Failed)
+        );
+    });
+    assert_eq!(port.signals(), 0);
+    assert!(port.containers().is_empty());
+}
