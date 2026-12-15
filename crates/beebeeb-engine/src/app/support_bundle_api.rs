@@ -461,9 +461,11 @@ mod tests {
         assert_eq!(lock_after_word(None), "unknown");
         assert_eq!(gate_word(crate::signin::gate::GateState::Ready), "ready");
         assert_eq!(explorer_word(Explorer::Failed { code: Some(5) }), "failed");
-        assert!(
-            crate::diagnostic_redaction::LOG_MAX_LINES >= 500
-                && crate::diagnostic_redaction::LOG_MAX_BYTES <= 256 * 1024
-        );
+        // The log's caps: the last 500 to 1000 lines, and 256 KB of them at most.
+        const {
+            assert!(crate::diagnostic_redaction::LOG_MAX_LINES >= 500);
+            assert!(crate::diagnostic_redaction::LOG_MAX_LINES <= 1000);
+            assert!(crate::diagnostic_redaction::LOG_MAX_BYTES <= 256 * 1024);
+        }
     }
 }
