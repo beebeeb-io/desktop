@@ -214,3 +214,58 @@ fn a_shut_gate_takes_no_step() {
     menu(&mut rt, Act::Back);
     assert_eq!(place(&rt.state), before);
 }
+
+/// An open file: the toolbar's Back closes it, there is no Forward, and the menu does what the arrow does.
+#[test]
+fn with_a_file_open_the_menus_back_closes_it_as_the_arrow_does() {
+    let (_, _, mut by_menu) = fixture();
+    let (_, _, mut by_arrow) = fixture();
+    for rt in [&mut by_menu, &mut by_arrow] {
+        let file = rt
+            .state
+            .listing
+            .items
+            .iter()
+            .find(|i| !i.is_folder)
+            .expect("a file")
+            .id
+            .clone();
+        rt.update(|s, _| {
+            dispatch(s, Event::OpenItem(file));
+        });
+        settle(rt);
+        assert!(rt.state.shell.app.route().item.is_some(), "the premise: a file is open");
+    }
+    let nav = history::nav(&by_menu.state);
+    assert!(
+        nav.back && !nav.forward && !nav.up,
+        "Back closes it and that is all: {nav:?}"
+    );
+    menu(&mut by_menu, Act::Back);
+    click(&mut by_arrow, "back");
+    assert_eq!(by_menu.state.shell.app.route(), by_arrow.state.shell.app.route());
+    assert!(by_menu.state.shell.app.route().item.is_none(), "the file is closed");
+}
+
+/// Photos: Back leaves an open photo, and in the grid there is nowhere to go back to, as its toolbar says.
+#[test]
+fn in_photos_the_menus_back_leaves_an_open_photo_and_is_off_in_the_grid() {
+    let (_, _, mut rt) = fixture();
+    go(&mut rt, Section::Photos);
+    assert!(rt.state.photos.viewing().is_none(), "the premise: the grid");
+    assert!(!history::nav(&rt.state).back, "nowhere to go back to in the grid");
+    rt.update(|s, _| s.photos.open_tile(0, 4));
+    settle(&mut rt);
+    assert!(rt.state.photos.viewing().is_some(), "the premise: a photo is open");
+    assert_eq!(
+        history::nav(&rt.state),
+        Nav {
+            back: true,
+            forward: false,
+            up: false
+        }
+    );
+    menu(&mut rt, Act::Back);
+    assert!(rt.state.photos.viewing().is_none(), "the photo is closed");
+    assert!(!history::nav(&rt.state).back);
+}
