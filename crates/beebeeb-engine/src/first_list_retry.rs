@@ -19,8 +19,8 @@
 //!   press, one request. A new engine run starts with no wait from the last one ([`fresh_start`]).
 //! - The lines on stderr and in the log file say each wait and each Try again, in seconds and nothing else.
 //!
-//! Windows and Linux have no back-off on the first list (their tick asks again at every 30 s tick): nothing changes there
-//! but what Try again says in the log.
+//! Windows and Linux have no back-off on the first list (their tick asks again at every 30 s tick), so the ladder and the
+//! lifting are a Mac's; what the status says (a tick that checked nothing is no check) is every OS's.
 //!
 //! Must not: log a name, a path, an address or a server's words.
 
