@@ -198,6 +198,65 @@ fn the_accounts_calls_count_in_the_engines_run_of_401s() {
     engine.note_call_for_test(false);
 }
 
+/// The Security page's two reads (`Engine::account_security`): one call on one client, the answer names its session,
+/// each part has its own failure, a 401 on either is ONE refusal in the engine's run of 401s, and nothing is asked
+/// for a session that is held as ended.
+#[test]
+fn the_security_read_is_one_call_with_a_failure_of_its_own_for_each_part() {
+    let server = server();
+    let engine = signed_in(&server);
+    let turn = engine.session_turn();
+    quiet(&server);
+    let asked = server.fake.routes().len();
+    let read = engine.account_security().expect("answers");
+    assert_eq!(server.fake.routes().len(), asked + 2, "two requests");
+    assert_eq!(read.session, turn);
+    let (security, score) = (
+        read.value.security.expect("the Security read"),
+        read.value.score.expect("the score"),
+    );
+    assert_eq!(
+        security.password_changed_at.as_deref(),
+        Some("2026-05-04T10:00:00+00:00")
+    );
+    assert_eq!(score.honest.and_then(|honest| honest.passkey_count), Some(0));
+
+    // Each part carries its own failure: the other is still handed over.
+    server.security_mode.store(SERVER_ERROR, Ordering::SeqCst);
+    server.score_mode.store(UNREADABLE, Ordering::SeqCst);
+    let read = engine.account_security().expect("a call whose parts failed").value;
+    assert_eq!(read.security.err(), Some(AccountCallError::ServerError));
+    assert_eq!(read.score.err(), Some(AccountCallError::Unreadable));
+    server.score_mode.store(ANSWER, Ordering::SeqCst);
+    let read = engine.account_security().expect("the score answered").value;
+    assert_eq!(read.security.err(), Some(AccountCallError::ServerError));
+    assert!(read.score.is_ok());
+    assert!(
+        !engine.account_session_refused(),
+        "a failure that is not a 401 counts nothing"
+    );
+    server.security_mode.store(ANSWER, Ordering::SeqCst);
+
+    // A 401 on either is the whole call's refusal: one, and nothing of the account comes with it.
+    server.score_mode.store(SESSION_ENDED, Ordering::SeqCst);
+    assert_eq!(engine.account_security().err(), Some(AccountCallError::SessionEnded));
+    assert!(engine.account_session_refused(), "ONE 401");
+    let asked = server.fake.routes().len();
+    assert_eq!(engine.account_security().err(), Some(AccountCallError::SessionEnded));
+    assert_eq!(server.fake.routes().len(), asked, "held as ended: nothing is asked");
+    server.score_mode.store(ANSWER, Ordering::SeqCst);
+    engine.note_call_for_test(false);
+    assert!(engine.account_security().is_ok());
+
+    // Another account: the answer is of the account that is signed in, for the session that is now.
+    engine.sign_out_keeping_local_data().expect("signs out");
+    assert_eq!(engine.account_security().err(), Some(AccountCallError::NotSignedIn));
+    sign_in(&engine, &server.people[1]);
+    let read = engine.account_security().expect("answers");
+    assert_eq!(read.session, engine.session_turn());
+    assert_ne!(read.session, turn);
+}
+
 /// The session is locked while Beebeeb is answering: the engine hands the answer to nobody, and the source
 /// (asked the same way) holds nothing of it.
 #[test]

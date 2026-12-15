@@ -234,8 +234,14 @@ fn server() -> Server {
             // confirms a 401 of any call (review of drive-complete-mac-271).
             "GET /api/v1/auth/me"
                 if authed
-                    && [name_in.load(Ordering::SeqCst), plan, change]
-                        .contains(&SESSION_ENDED) =>
+                    && [
+                        name_in.load(Ordering::SeqCst),
+                        plan,
+                        change,
+                        score_mode_in.load(Ordering::SeqCst),
+                        security_mode_in.load(Ordering::SeqCst),
+                    ]
+                    .contains(&SESSION_ENDED) =>
             {
                 failed(SESSION_ENDED).expect("checked")
             }
