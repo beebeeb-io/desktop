@@ -675,6 +675,46 @@ fn a_second_save_waits_for_its_own_upload_and_then_says_the_version_it_was_given
     assert_eq!(w.local_version(), 3);
 }
 
+/// Two saves pressed before either upload was sent (the second chains behind the first on this PC): the line says "kept
+/// on this PC" for both, never a version, and once both uploads landed it says the second one's version.
+#[test]
+fn two_saves_pressed_before_either_upload_was_sent_end_on_the_second_ones_version() {
+    let mut w = window("two-saves-chained");
+    w.sign_in();
+    w.open_in_the_editor();
+    for revision in 1..=2u64 {
+        w.helper
+            .answer(HostEdit::Edited(Box::new(edited(revision, Dirty::All))));
+        w.until("the edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+        w.ctrl('s');
+        w.until("the helper is asked for the document's bytes", |w| {
+            w.helper.asked_count("save") == revision as usize
+        });
+        w.helper.saved(&edited_version(), revision);
+        w.until("the save answered", |w| w.edit() == Some((false, false, None)));
+    }
+    assert_eq!(w.local_version(), 1, "neither upload was sent");
+    w.run_for(Duration::from_millis(2_500));
+    assert!(w.drawn().contains("uploads when online"), "{}", w.drawn());
+    assert!(
+        !w.drawn().contains("saved as version"),
+        "no version is said before one landed: {}",
+        w.drawn()
+    );
+    assert!(!w.has("dlg"), "no question about the person's own saves");
+
+    assert_eq!(w.upload(), 2, "both saves were sent");
+    w.until("the status says version 3", |w| {
+        w.drawn().contains("saved as version 3")
+    });
+    assert_eq!(w.toast().as_deref(), Some("Saved as version 3"));
+    assert_eq!(w.local_version(), 3);
+    assert!(!matches!(
+        w.rt.state.viewer.ui.as_ref().map(|ui| &ui.office.over),
+        Some(Some(Over::Conflict(_)))
+    ));
+}
+
 /// New document from Files' New menu: DW-1558 opens, Create makes the document from the template's bytes and the
 /// engine stores it as a new file, which the uploader's pass sends to the fake server.
 #[test]
