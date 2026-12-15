@@ -61,10 +61,10 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
     // Audit P0 item 4: filter the signal to changes whose old-or-new parent
     // is materialized (the set the extension publishes via ReportMaterialized).
     // Fail-open on empty/unknown (see working_set_signal_needed).
-    let parents: Vec<Option<String>> = item_ids
-        .iter()
-        .map(|id| db.get_file(id).ok().flatten().and_then(|entry| entry.parent_id))
-        .collect();
+    // Fix-all 2, item 12: BOTH ends of a move. Only the parent the row has NOW was read here, so a move into a folder
+    // Finder never listed was skipped, and the folder it left kept showing the item until that other folder was
+    // opened (an in-app Move reached Finder 29 minutes later). The folders the log says a move left are read too.
+    let parents: Vec<Option<String>> = db.fp_signal_parents(item_ids, 0).unwrap_or_else(|_| vec![None]);
     let materialized = db.materialized_containers().unwrap_or_default();
     if !working_set_signal_needed(&parents, &materialized) {
         tracing::debug!(
@@ -87,6 +87,7 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
                 ?outcome,
                 "signaled the File Provider working set"
             );
+            tell_the_folders(item_ids.len(), &parents, &materialized);
         }
         Err(e) if crate::file_provider_port::is_gate_busy(&e) => {
             dropped = true;
@@ -107,6 +108,38 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
         tracing::debug!(error = %e, "change-log sweep failed (best-effort)");
     }
     dropped
+}
+
+/// A tick's signal of a few changes also names the folders they touched, one by one beside the working set (fix-all 2,
+/// item 12: an in-app edit does, and a move made on another device takes the same path): only folders Finder holds (the
+/// top, the trash, the materialized ones), best effort, and from the thread that tells Finder (never this loop). A big
+/// batch is the working set's alone.
+#[cfg(target_os = "macos")]
+fn tell_the_folders(items: usize, parents: &[Option<String>], materialized: &[String]) {
+    use crate::file_provider_port::{tell_finder, Container, FinderTell};
+    /// The most items a tick's signal names folders for.
+    const MOST_ITEMS: usize = 64;
+    if items > MOST_ITEMS {
+        return;
+    }
+    let mut containers: Vec<Container> = Vec::new();
+    for parent in parents {
+        let container = Container::of_parent(parent.as_deref());
+        let held = match &container {
+            Container::Top | Container::Trash => true,
+            Container::Folder(id) => materialized.is_empty() || materialized.contains(id),
+        };
+        if held && !containers.contains(&container) {
+            containers.push(container);
+        }
+    }
+    if !containers.is_empty() {
+        tell_finder(FinderTell {
+            working_set: false,
+            ids: Vec::new(),
+            containers,
+        });
+    }
 }
 
 /// Non-macOS stub: Windows CFAPI refreshes placeholders natively and Linux

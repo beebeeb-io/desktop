@@ -787,6 +787,13 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         record_file_change_conn(&conn, file_id, kind, old_parent_id)
     }
+    /// Fix-all 2, item 12: `file_id`, held at the top level, was placed in a folder by the server (a move made on
+    /// another device). Logged as a move out of the top ([`FP_LOG_TOP`]), because the change the write itself logs
+    /// reads the same as a new row's and names no parent it left.
+    pub(crate) fn record_move_from_the_top(&self, file_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        record_file_change_conn(&conn, file_id, FpChangeKind::Reparented, Some(FP_LOG_TOP.to_string()))
+    }
     /// Number of live rows whose contract parent is `folder_id` (task 1697:
     /// the File Provider `childItemCount`). Counts every row regardless of
     /// status — a folder's cloud-only children still show in Finder.

@@ -535,6 +535,15 @@ pub(super) fn apply_metadata_file_row(
         None => f["parent_id"].as_str().map(str::to_string),
     };
 
+    // Fix-all 2, item 12: a row this PC held at the top level that the server now places in a folder was MOVED (a new row
+    // is logged before its parent is written, and reads the same). The move is logged once more with the top named as
+    // the parent it left, so Finder, which holds the top, is told it went even when that folder was never listed.
+    let moved_from_the_top = held.is_none()
+        && server_parent_id.is_some()
+        && existing
+            .as_ref()
+            .is_some_and(|entry| entry.parent_id.is_none() && !entry.path.is_empty());
+
     let mut entry = FileEntry {
         file_id: file_id.to_string(),
         path,
@@ -581,6 +590,9 @@ pub(super) fn apply_metadata_file_row(
         // version. 0 stays unknown; an edit on an unknown base is held, not sent (task 2229).
         contract.last_sync_at = now;
     })?;
+    if moved_from_the_top {
+        db.record_move_from_the_top(file_id)?;
+    }
     apply_system_role_field(db, file_id, f)?;
     record_name_readability(db, file_id, name_unreadable, &entry.path)?;
     // Task 1640 (review F1): a move changes no byte, but the candidate is never promoted at the

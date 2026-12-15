@@ -283,3 +283,37 @@ fn the_revert_of_an_earlier_rename_leaves_a_later_one_alone() {
     assert_eq!(path(&bridge, FOLDER), "Third");
     assert_eq!(path(&bridge, CHILD), "Third/notes.txt");
 }
+
+// ── Fix-all 2, item 12: a move made on another device reaches Finder through the same two folders ──────────────────
+
+/// The server's `file_move` of `TOP` (held at the top) into `OTHER`, applied by the pull: Finder, which holds the top,
+/// must be told the item left it even when `OTHER` is a folder it never listed, as it is for the window's own move.
+#[test]
+fn a_move_made_on_another_device_names_the_top_it_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = seeded(&dir, "http://127.0.0.1:9");
+    let tip = bridge.db().fp_change_tip().unwrap();
+    let moved = crate::api_client::SyncOp {
+        seq_id: 8,
+        op_type: "file_move".into(),
+        payload: serde_json::json!({ "id": TOP, "new_parent_id": OTHER }),
+    };
+    apply_sync_op(&bridge, dir.path(), &moved, 1_001, &mut Vec::new()).unwrap();
+    assert_eq!(parent(&bridge, TOP).as_deref(), Some(OTHER), "the pull moved it");
+    assert_eq!(
+        bridge.db().fp_signal_parents(&[TOP.to_string()], tip).unwrap(),
+        vec![Some(OTHER.to_string()), Some(crate::state_db::FP_LOG_TOP.to_string())],
+        "where it is and the top it left"
+    );
+}
+
+/// A row a pull brings for the first time, into a folder, names only that folder: nothing came from the top.
+#[test]
+fn a_new_row_a_pull_brings_names_only_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = seeded(&dir, "http://127.0.0.1:9");
+    assert_eq!(
+        bridge.db().fp_signal_parents(&[CHILD.to_string()], 0).unwrap(),
+        vec![Some(FOLDER.to_string())]
+    );
+}

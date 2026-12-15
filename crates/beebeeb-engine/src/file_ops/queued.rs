@@ -6,7 +6,7 @@
 //! (ENOENT) or went into a folder nothing reads. Here each one is the SAME queued write Finder's own create, rename or
 //! move makes (`EngineBridge::queue_file_provider_create_from`, `queue_app_rename`): the row is written in the
 //! transaction that queues the upload or op ("record the completion first"), so the list shows it at once, and the
-//! caller owes Finder the working-set signal ([`signal_ids`]).
+//! caller tells Finder at once (`Engine::queued_files`: [`crate::file_provider_port::tell_finder`]).
 //!
 //! The checks are `file_ops`' own, read from the state alone (nothing under the sync root is looked at): the name rules,
 //! a read-only share, the Backups tree (`backup_protect`), and a taken name in the folder (case-insensitive). The 8.3
@@ -57,11 +57,6 @@ fn id_of(outcome: FinderWriteOutcome) -> Result<String, DriveError> {
         } => Ok(id),
         _ => Err(DriveError::Failed("queue")),
     }
-}
-
-/// The ids to tell Finder about once a write is queued.
-pub fn signal_ids(ids: &[String]) {
-    crate::runner::owe_working_set_signal(ids);
 }
 
 /// A name that is free in `parent` (case-insensitive, from the state), after every check a create has.

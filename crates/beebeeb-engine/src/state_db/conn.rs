@@ -359,8 +359,14 @@ pub(super) fn apply_save_name_and_parent_conn<C: std::ops::Deref<Target = Connec
         "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
         params![entry.file_id, path, parent_id],
     )?;
-    // A rename or a move, with the old parent, as `upsert_file_conn` records a path change.
-    record_file_change_conn(conn, &entry.file_id, FpChangeKind::Reparented, entry.parent_id.clone())
+    // A rename or a move, with the old parent, as `upsert_file_conn` records a path change. A move OUT of the top level
+    // names it ([`FP_LOG_TOP`]), for the extension's filter (see `StateDb::enqueue_app_rename`).
+    let left = if moved {
+        entry.parent_id.clone().or_else(|| Some(FP_LOG_TOP.to_string()))
+    } else {
+        entry.parent_id.clone()
+    };
+    record_file_change_conn(conn, &entry.file_id, FpChangeKind::Reparented, left)
 }
 
 /// [`StateDb::delete_file`] on an open connection or transaction.

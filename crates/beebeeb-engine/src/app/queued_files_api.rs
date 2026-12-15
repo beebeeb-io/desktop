@@ -1,7 +1,8 @@
 //! The Files window's changes on a Mac (New folder, New file, Rename, Move, Duplicate, dropped and picked files): each
 //! is the queued write Finder's own change makes ([`crate::file_ops::queued`]), for the signed-in session. The row is
-//! in the local state when this returns (the list shows it), and the working set is told (the runner's next queue
-//! step signals the ids, and a nudge makes that now).
+//! in the local state when this returns (the list shows it), and Finder is told AT ONCE (fix-all 2, item 12): the
+//! working set and the folders the change touched, the old parent and the new one ([`tell_finder`]); the runner's next
+//! queue step signals the ids again once the change is sent, and a nudge makes that now.
 //!
 //! BLOCKS: the state database; a Duplicate of a file downloads and decrypts it (up to [`DUPLICATE_MAX`]). A worker's.
 //! Must not: log a name, a path or a byte.
@@ -14,6 +15,7 @@ use crate::api_client::ApiClient;
 use crate::drive_v2::DriveError;
 use crate::engine_bridge::EngineBridge;
 use crate::file_ops::{self, queued};
+use crate::file_provider_port::{containers_of, tell_finder, FinderTell};
 
 /// The most bytes of one file a Duplicate holds in memory (the viewer's limit).
 pub const DUPLICATE_MAX: u64 = 64 * 1024 * 1024;
@@ -29,16 +31,25 @@ impl<C: CredentialStores> Engine<C> {
             .edit_credentials(state.session())
             .map_err(|_| DriveError::SignedOut)?;
         // The ids queued before an error are told to Finder too: their rows are in the list and their ops are due.
-        let (answer, ids) = state
+        let (answer, ids, containers) = state
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
+                // What the edit logs for the working set is read from here on: the folders a move left are in it.
+                let tip = db.fp_change_tip().unwrap_or(0);
                 let mut ids = Vec::new();
-                let answer = queue(&EngineBridge::new(self.identity, db, api), &mut ids);
-                (answer, ids)
+                let answer = queue(&EngineBridge::new(self.identity, db.clone(), api), &mut ids);
+                let containers = containers_of(&db, &ids, tip);
+                (answer, ids, containers)
             })
             .map_err(|_| DriveError::SignedOut)?;
         if !ids.is_empty() {
-            queued::signal_ids(&ids);
+            // At once, from a thread of its own: the rows and the log are written, so the extension's next read has the
+            // change. A working set that could not be told is owed to the next tick (`tell_finder`).
+            tell_finder(FinderTell {
+                working_set: true,
+                ids,
+                containers,
+            });
             self.nudge_runner();
         }
         answer
