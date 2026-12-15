@@ -235,6 +235,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             let epoch = engine.begin_opening(turn, file_id);
             opening.session = turn;
             opening.epoch = epoch;
+            shown.epoch = epoch;
             if let Some(edit) = engine.edit_facts(turn, file_id, epoch) {
                 opening.edit = Some(edit);
             }
