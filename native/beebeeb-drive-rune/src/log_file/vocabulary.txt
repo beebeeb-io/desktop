@@ -807,6 +807,8 @@ paced
 page
 pages
 pages_changed
+pages_left
+pages_pushed
 panic
 panicked
 parallel
@@ -914,6 +916,7 @@ pulling
 pump
 purge
 purged
+push
 put
 put_count
 query
