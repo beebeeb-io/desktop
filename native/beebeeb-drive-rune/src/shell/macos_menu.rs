@@ -4,10 +4,15 @@
 //! About, Hide, Hide Others, Show All and Quit (⌘Q, which runs `host::on_quit`). An item whose action is not built
 //! on macOS yet is not in the table at all: a dead item is worse than none (Upload Files…, New Folder…, Zoom,
 //! Documentation and Service status come back with the work that builds them).
+//!
+//! View › Back, Forward and Enclosing Folder (⌘[, ⌘], ⌘↑: Finder's own keys, set as Finder sets them, a character and ⌘,
+//! so AppKit matches them on every keyboard layout as it matches Finder's) take the step of the window's own toolbar
+//! arrow (`shell::history`), and are on or off as that arrow is; the window's poll tells the menu (`set_nav`).
 
 use rune::{MenuItem, Shortcut, Tx};
 
 use super::app::{Event, Route, Section, SettingsPane};
+use super::history::{self, Nav, Step};
 use crate::State;
 
 /// What an item does. `Native`: AppKit draws and runs it (About, Hide…, Quit).
@@ -22,6 +27,8 @@ pub enum Act {
     OpenWebApp,
     Home,
     Back,
+    Forward,
+    EnclosingFolder,
     Shortcuts,
     ReportProblem,
 }
@@ -83,6 +90,14 @@ pub const TABLE: &[Row] = &[
     r("View", "home", "Home", "cmd+1", Act::Home),
     SEP,
     r("View", "back", "Back", "cmd+[", Act::Back),
+    r("View", "forward", "Forward", "cmd+]", Act::Forward),
+    r(
+        "View",
+        "enclosing-folder",
+        "Enclosing Folder",
+        "cmd+up",
+        Act::EnclosingFolder,
+    ),
     r("Help", "shortcuts", "Keyboard shortcuts", "cmd+/", Act::Shortcuts),
     r("Help", "report-a-problem", "Report a problem", "", Act::ReportProblem),
 ];
@@ -138,17 +153,24 @@ pub fn run(act: Act, s: &mut State, tx: &mut Tx) {
             let _ = dispatch(s, Event::Navigate(Route::section(Section::Files)));
             s.shell.open_main();
         }
-        // Only acts on an open window; it never opens one (rule 2).
-        Act::Back => {
-            let _ = dispatch(s, Event::Back);
-        }
+        // Only act on an open window; they never open one (rule 2). The step of the window's own arrow.
+        Act::Back => key_step(s, tx, Step::Back),
+        Act::Forward => key_step(s, tx, Step::Forward),
+        Act::EnclosingFolder => key_step(s, tx, Step::Up),
         Act::Shortcuts => {
             let _ = dispatch(s, Event::OpenDialog(super::app::Dialog::Shortcuts));
             s.shell.open_main();
         }
         Act::ReportProblem => super::intents::open_for_signin(&super::web_pages::support_mailto("Beebeeb problem")),
     }
-    let _ = tx;
+}
+
+/// ⌘[, ⌘] and ⌘↑: the step the toolbar's arrow of the window in front takes, and one line of what it did (the step, how
+/// deep the window's history was, whether the window moved: `history::log_key_step`).
+fn key_step(s: &mut State, tx: &mut Tx, step: Step) {
+    let depth = history::depth(s, step);
+    let moved = history::go(s, tx, step);
+    history::log_key_step(step, depth, moved);
 }
 
 /// The web app (`repos/web`).
@@ -174,12 +196,35 @@ actions!(
     OpenWebApp,
     Home,
     Back,
+    Forward,
+    EnclosingFolder,
     Shortcuts,
     ReportProblem,
 );
-/// The app's own native items, in §1's order, for the engine's pause state. The AppKit-drawn rows (About, Hide…,
-/// Quit) are not here. Items are placed after About in the app menu, in this order; the others in their named menu.
-pub fn items(paused: bool) -> Vec<MenuItem<State>> {
+/// What the menu bar shows of the app's own items besides their fixed words: the pause item's words, and which of View ›
+/// Back, Forward and Enclosing Folder can be taken now. Two writers change it (the pause thread, the window's poll):
+/// each sets the menu from the whole of it, never from its own half over the other's old one ([`SHOWN`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub paused: bool,
+    pub nav: Nav,
+}
+
+/// Whether an item can be used now: View › Back, Forward and Enclosing Folder follow the window in front (`history::nav`),
+/// every other item is always on.
+pub fn is_on(act: Act, nav: Nav) -> bool {
+    match act {
+        Act::Back => nav.back,
+        Act::Forward => nav.forward,
+        Act::EnclosingFolder => nav.up,
+        _ => true,
+    }
+}
+
+/// The app's own native items, in §1's order, as `shown` says. The AppKit-drawn rows (About, Hide…, Quit) are not here.
+/// Items are placed after About in the app menu, in this order; the others in their named menu. Back, Forward and
+/// Enclosing Folder are off while the window's own arrow is (a disabled item takes no key either).
+pub fn items(shown: Shown) -> Vec<MenuItem<State>> {
     let mut out = Vec::new();
     // A line goes in the menu of the row before it.
     let mut menu = APP;
@@ -194,11 +239,13 @@ pub fn items(paused: bool) -> Vec<MenuItem<State>> {
             continue;
         }
         let label = if row.act == Act::PauseResume {
-            pause_label(paused)
+            pause_label(shown.paused)
         } else {
             row.label
         };
-        let mut item = MenuItem::<State>::new(label, action_for(row.act)).id(row.id);
+        let mut item = MenuItem::<State>::new(label, action_for(row.act))
+            .id(row.id)
+            .enabled(is_on(row.act, shown.nav));
         if row.menu != APP {
             item = item.menu(row.menu);
         }
@@ -210,28 +257,53 @@ pub fn items(paused: bool) -> Vec<MenuItem<State>> {
     out
 }
 
-/// Installs the menu on the main app (macOS only): Edit and Window from rune, the rest from [`items`].
+/// What the bar shows now (one bar per process). A writer holds the lock across its `set_menu`, so the two never cross.
+#[cfg(target_os = "macos")]
+static SHOWN: std::sync::Mutex<Shown> = std::sync::Mutex::new(Shown {
+    paused: false,
+    nav: Nav::OFF,
+});
+
+/// Installs the menu on the main app (macOS only): Edit and Window from rune, the rest from [`items`]. The steps start
+/// off: the window's first poll turns on what its arrows can do.
 #[cfg(target_os = "macos")]
 pub fn install(app: rune::App<State>, paused: bool) -> rune::App<State> {
-    items(paused)
+    let shown = Shown { paused, nav: Nav::OFF };
+    *SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = shown;
+    items(shown)
         .into_iter()
         .fold(app.standard_menus(), |app, item| app.menu_item(item))
+}
+
+/// Sets the menu again with `change` made to what it shows, when that changes anything (`set_menu` rebuilds the items).
+#[cfg(target_os = "macos")]
+fn show(main: &rune::AppHandle<State>, change: impl FnOnce(&mut Shown)) {
+    let mut shown = SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut next = *shown;
+    change(&mut next);
+    if next != *shown && main.set_menu(items(next)).is_ok() {
+        *shown = next;
+    }
 }
 
 /// Keeps the pause item's words true to the engine: a thread reads the pause state each second and, when it
 /// changed (the status bar, the tray, Settings or a persisted pause all reach it), sets the menu again.
 #[cfg(target_os = "macos")]
 pub fn follow_pause(main: rune::AppHandle<State>, actions: std::sync::Arc<dyn super::actions::ShellActions>) {
-    let mut shown = actions.tray_inputs().paused;
     let _ = std::thread::Builder::new().name("menu-pause".into()).spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let paused = actions.tray_inputs().paused;
-            if paused != shown && main.set_menu(items(paused)).is_ok() {
-                shown = paused;
-            }
+            show(&main, |shown| shown.paused = paused);
         }
     });
+}
+
+/// Keeps View › Back, Forward and Enclosing Folder on or off as the window in front says (`history::nav`: what its toolbar's
+/// arrows can do). Called by the window's poll on its thread; it sets the menu only when the answer changed.
+#[cfg(target_os = "macos")]
+pub fn set_nav(main: &rune::AppHandle<State>, nav: Nav) {
+    show(main, |shown| shown.nav = nav);
 }
 
 #[cfg(test)]

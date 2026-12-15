@@ -37,6 +37,7 @@ pub mod look_scenes;
 pub mod long_list;
 pub mod menus;
 pub mod names;
+pub mod nav;
 pub mod open_with_menu;
 pub mod pins;
 mod outcomes;

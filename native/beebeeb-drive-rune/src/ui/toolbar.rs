@@ -368,6 +368,19 @@ pub fn tool(key: &str, label: &str, icon: &'static Icon, t: &Theme) -> El {
     tool_button(key, label, icon, 16.0, ToolState::Idle, t)
 }
 
+/// The keys the Back and Forward buttons name in their tooltips: the shell's own Alt+Left and Alt+Right (Windows), and on a
+/// Mac the View menu's ⌘[ and ⌘] (fix-all 2, item 10: Alt+Left is word-left there, and the menu's keys are Finder's).
+const BACK_HINT: &str = if cfg!(target_os = "macos") {
+    "\u{2318}["
+} else {
+    "Alt+Left"
+};
+const FORWARD_HINT: &str = if cfg!(target_os = "macos") {
+    "\u{2318}]"
+} else {
+    "Alt+Right"
+};
+
 /// THE window toolbar (`.mk-tb`, the board's `MacToolbar`): Back and Forward, the title, the
 /// window's own controls, then the same five in every window (the list/grid switch, Sort, the
 /// details panel, Open in File Explorer, New) and the search field.
@@ -399,13 +412,13 @@ fn bar_for(bar: Bar, file: bool, t: &Theme) -> El {
     };
     let mut nav = row()
         .key("nav")
-        .child(nav_button("back", "Back", &icons::CHEVRON_LEFT, "Alt+Left", bar.back));
+        .child(nav_button("back", "Back", &icons::CHEVRON_LEFT, BACK_HINT, bar.back));
     if !file {
         nav = nav.child(nav_button(
             "forward",
             "Forward",
             &icons::CHEVRON_RIGHT,
-            "Alt+Right",
+            FORWARD_HINT,
             bar.forward,
         ));
     }
