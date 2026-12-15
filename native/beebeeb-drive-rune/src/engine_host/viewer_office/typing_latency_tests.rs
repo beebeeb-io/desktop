@@ -877,7 +877,6 @@ fn the_page_held_under_the_tiles_is_redrawn_once_when_typing_pauses() {
     window.answer_all();
     window.rt.frame(0.016);
     assert_eq!(window.whole_pages_since(from), 1, "and not again");
-    let _ = &window.view;
 }
 
 /// A key that only goes to the editor changes nothing the window shows: no frame is committed for it, so none is waited
