@@ -265,6 +265,33 @@ impl<C: CredentialStores> Engine<C> {
             .is_some()
     }
 
+    /// What a failed call of `session` is told to its caller. A 401 reaches a caller as `SessionEnded` only when
+    /// `GET /auth/me` confirms it (`refusal_confirm`): accepted there (the 401 was about something else) is
+    /// `ServerError`, no answer there is `Offline`, both to be tried again, never "session ended". Every other kind
+    /// is its own. `NotSignedIn`: the session moved on while it was asked.
+    pub(super) fn truth_of_failure(
+        &self,
+        session: SessionGeneration,
+        kind: AccountCallError,
+    ) -> Result<AccountCallError, AccountCallError> {
+        if kind != AccountCallError::SessionEnded {
+            return Ok(kind);
+        }
+        let token = self
+            .acct
+            .while_session_is(&self.writes, session, |s| Zeroizing::new(s.token.clone()))
+            .ok_or(AccountCallError::NotSignedIn)?;
+        let answer = self.runtime.block_on(self.confirm_account_refusal_async(session, &token));
+        if !self.account_session_is_still(session) {
+            return Err(AccountCallError::NotSignedIn);
+        }
+        Ok(match answer {
+            super::refusal_confirm::MeAnswer::Refused => AccountCallError::SessionEnded,
+            super::refusal_confirm::MeAnswer::Accepted => AccountCallError::ServerError,
+            super::refusal_confirm::MeAnswer::NoAnswer => AccountCallError::Offline,
+        })
+    }
+
     /// The one path of this file's reads: the answer is handed over only for the session it was asked with.
     fn account_read<T, F, Fut>(&self, call: F) -> Result<Stamped<T>, AccountCallError>
     where
@@ -289,11 +316,14 @@ impl<C: CredentialStores> Engine<C> {
         // No vault key: these calls decrypt nothing. The token is moved (not copied) into the client, which wipes
         // it when it is dropped.
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
-        let answer = match self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api)) {
+        let mut answer = match self.run_bounded(super::settings_api::ACCOUNT_CALL_WITHIN, call(api)) {
             Ok(value) if refused(&value) => Err(AccountCallError::SessionEnded),
             Ok(value) => Ok(value),
             Err(kind) => Err(kind),
         };
+        if let Err(kind) = answer.as_mut() {
+            *kind = self.truth_of_failure(session, *kind)?;
+        }
         if !self.note_for_session(session, answer.as_ref().err().copied()) {
             return Err(AccountCallError::NotSignedIn);
         }
