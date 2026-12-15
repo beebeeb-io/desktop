@@ -60,7 +60,7 @@ use crate::conflict::auto_resolution_deadline;
 use crate::engine_bridge::{
     ConflictDetected, EngineBridge, OperationFailureClass, WireCounters, classify_operation_error, sync_tick_outcome,
 };
-use crate::engine_status::{Activity, StatusTracker, compute_activity, tick_outcome};
+use crate::engine_status::{Activity, Pull, StatusTracker, compute_activity, pulled_outcome, tick_outcome};
 use crate::lockfile::LockFile;
 use crate::state_db::{FileStatus, StateDb};
 use crate::state_paths;
@@ -131,11 +131,15 @@ fn api_base_url_from(env: Option<&str>) -> String {
 /// the runner waits would get no queue step until the next tick, up to 30 s later. The `Notify` fires only when
 /// `arm()` or the phase's driver wakes it (a wake with no phase running finds `phase_step_due` false), and `notify_one`
 /// stores a permit when nobody waits, so a wake sent mid-tick is not lost.
+///
+/// `retry_at`: while the account's first file list has not come, when the wait a failure left is over (fix-all 2,
+/// 04-first-sync: 2, 5, 10, 20, 40, then 60 s, see `first_list_retry`): the whole tick then, not at the next 30 s tick.
 async fn next_wake(
     cancel: &mut oneshot::Receiver<()>,
     tick: &mut tokio::time::Interval,
     send_phase: &SendPhaseLink,
     transfers: &crate::transfer_progress::TransferBoard,
+    retry_at: Option<tokio::time::Instant>,
 ) -> Wake {
     tokio::select! {
         biased;
@@ -143,8 +147,17 @@ async fn next_wake(
         _ = tick.tick() => Wake::Tick,
         // w31: Try again on a first file list that failed: the whole tick now, not up to 30 s later.
         _ = transfers.pull_asked() => Wake::Tick,
+        _ = retry_due(retry_at) => Wake::Tick,
         _ = send_phase.wake.notified() => Wake::Phase,
         _ = send_phase.nudge.notified() => Wake::Nudge,
+    }
+}
+
+/// Returns at `at`, never when there is none.
+async fn retry_due(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -608,6 +621,8 @@ async fn run(
     // backup passes wait (on a large backup they took minutes, and the windows showed no file all that time), and the
     // board says so, so a window draws "getting your files" and not a finished, empty list.
     let mut awaiting_first_list = first_list_owed(&db);
+    // Fix-all 2 (04-first-sync): a new run asks for the list at once; the wait the last run left is not this run's.
+    crate::first_list_retry::fresh_start(&db, awaiting_first_list, now_secs());
     transfers.set_first_list(if awaiting_first_list {
         crate::transfer_progress::FirstList::Awaited
     } else {
@@ -632,11 +647,20 @@ async fn run(
 
     loop {
         loop_state.set_busy(false);
-        let wake = next_wake(&mut cancel, &mut tick, &send_phase, &transfers).await;
+        // Fix-all 2 (04-first-sync): while the list has not come, the loop wakes when the wait a failure left is over.
+        let retry_at = if awaiting_first_list {
+            crate::first_list_retry::retry_at(&db, now_secs())
+        } else {
+            None
+        };
+        let wake = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at).await;
         loop_state.set_busy(true);
         match wake {
             Wake::Cancel => break,
             Wake::Tick => {
+                // Fix-all 2 (04-first-sync): a Try again a person pressed lifts the first list's wait before the pull,
+                // so the pull below is a request to the server, not a tick that is held.
+                crate::first_list_retry::on_tick_wake(&transfers, &db, awaiting_first_list);
                 // Task 1670 round 3: run BEFORE the `sync_paused` check below
                 // — bounding staged plaintext lifetime is a security property
                 // independent of whether the user paused file sync, and
@@ -1038,15 +1062,21 @@ async fn run(
                         if tick_changed {
                             tracker.note_change();
                         }
+                        // Fix-all 2 (04-first-sync): `Ok` is a good check only when the pull came back. A tick that
+                        // made no pull (a wait holds the first list) or whose pull failed is never "Up to date".
+                        let pull = pull_of(&tick);
                         emit_payload(
                             &app,
-                            finish_tick_payload(&tracker, Ok(()), &link, tick_started_at, &db, &transfers),
+                            finish_pulled_tick_payload(&tracker, pull, &link, tick_started_at, &db, &transfers),
                         );
                         // Feed the heartbeat producer the post-tick state. It
                         // promotes this to "syncing" itself when the DB snapshot
                         // shows files in flight, so a steady-state tick reads as
                         // "watching" while an active transfer reads as "syncing".
-                        set_telemetry_state(&telemetry, "idle");
+                        // A tick that made no pull leaves what the last one said (an error stays an error).
+                        if !matches!(pull, Pull::Held) {
+                            set_telemetry_state(&telemetry, "idle");
+                        }
                         // Windows breadcrumb flyout: in-flight counts ⇒ Syncing,
                         // conflicts ⇒ Error, else In-Sync. Not paused, no engine
                         // error on a successful tick.

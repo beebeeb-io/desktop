@@ -356,11 +356,11 @@ async fn sync_tick_pull(
                 Ok(applied) => applied,
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
-                    bridge
-                        .db()
-                        .note_snapshot_failed(unix_now_secs(), None)
-                        .map_err(anyhow::Error::from)?;
-                    return Err(e.into());
+                    // Fix-all 2 (04-first-sync): the line's and the server's failures are asked again on a fast
+                    // ladder (2, 5, 10, 20, 40, then 60 s), any other on dm-110's slow back-off.
+                    let e: anyhow::Error = e.into();
+                    crate::first_list_retry::failed(bridge.db(), &e, unix_now_secs()).map_err(anyhow::Error::from)?;
+                    return Err(e);
                 }
             };
             #[cfg(not(target_os = "macos"))]

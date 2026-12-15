@@ -466,16 +466,38 @@ impl StateDb {
     pub fn note_snapshot_failed(&self, now: i64, retry_after_secs: Option<i64>) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
-        let doubled = if prev <= 0 {
-            Self::SNAPSHOT_BACKOFF_MIN_SECS
-        } else {
-            prev.saturating_mul(2)
-        };
+        // Never below the first step: a step the first list's fast ladder left (2 s, 5 s) is not doubled from.
+        let doubled = prev.saturating_mul(2).max(Self::SNAPSHOT_BACKOFF_MIN_SECS);
         let step = doubled.min(Self::SNAPSHOT_BACKOFF_MAX_SECS);
         let wait = step.max(retry_after_secs.unwrap_or(0));
         Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
         Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
         Ok(wait)
+    }
+    /// Fix-all 2 (row 04-first-sync): the account's FIRST list failed at `now` because the line or the server did not
+    /// answer. The next try waits the next rung of [`crate::first_list_retry::LADDER_SECS`] (2 s, 5 s, 10 s, 20 s, 40 s,
+    /// then 60 s), with the jitter `jitter_permille` (0..=1000) picks, and never less than the server's `retry_after_secs`.
+    /// The back-off is the one every snapshot honours (`snapshot_backoff_until`); a good snapshot clears it
+    /// ([`Self::note_snapshot_ok`]). Returns the seconds the next try waits.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn note_first_list_failed(&self, now: i64, retry_after_secs: Option<i64>, jitter_permille: u32) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
+        let step = crate::first_list_retry::next_step(prev);
+        let wait = crate::first_list_retry::wait_secs(step, retry_after_secs, jitter_permille);
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
+        Ok(wait)
+    }
+    /// Nothing is waited for any more and the steps start over: a person pressed Try again, or a new engine run
+    /// starts with no list. The time of the last good snapshot stays (it spaces the base-pending uploads' requests).
+    pub fn reset_snapshot_backoff(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN ('snapshot_backoff_step', 'snapshot_backoff_until')",
+            [],
+        )?;
+        Ok(())
     }
     /// dm-110: a snapshot landed at `now`: clears the back-off, stamps the time.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]

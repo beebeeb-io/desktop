@@ -245,9 +245,12 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// w31: Try again on a first file list that failed: the running engine pulls now. Never waits; no engine: nothing.
+    /// Fix-all 2 (04-first-sync): it is a person's ask, so the wait a failed first list left is lifted first: one press,
+    /// one request to the server (`first_list_retry::on_tick_wake`). The Files window's banner, Photos' empty state and
+    /// the menu bar's Try again all come here.
     pub fn retry_first_list(&self) {
         if let Some(board) = self.host.transfer_board() {
-            board.ask_pull_now();
+            board.ask_retry_now();
         }
     }
 

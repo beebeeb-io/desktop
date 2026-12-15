@@ -67,7 +67,11 @@ async fn a_failed_first_list_is_asked_for_again_on_the_fast_ladder() {
     let dir = tempfile::tempdir().unwrap();
     let fake = server(u32::MAX, 500, None);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
-    assert_eq!(bridge.db().get_sync_cursor().unwrap(), None, "no list yet: the first list");
+    assert_eq!(
+        bridge.db().get_sync_cursor().unwrap(),
+        None,
+        "no list yet: the first list"
+    );
 
     let ladder = [(2, 3), (5, 7), (10, 13), (20, 25), (40, 50), (60, 75), (60, 75)];
     for (round, (step, most)) in ladder.into_iter().enumerate() {
@@ -99,7 +103,11 @@ async fn a_good_first_list_ends_the_wait() {
     }
     let tick = sync_tick_outcome(&bridge, dir.path()).await.unwrap();
     assert!(tick.reached_server, "the third try gets the list");
-    assert_eq!(bridge.db().snapshot_backoff_until().unwrap(), 0, "nothing is waited for any more");
+    assert_eq!(
+        bridge.db().snapshot_backoff_until().unwrap(),
+        0,
+        "nothing is waited for any more"
+    );
     assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(1));
     assert_eq!(lists_asked(&fake), 3);
 }
@@ -111,7 +119,10 @@ async fn a_retry_after_is_kept_by_the_ladder() {
     let fake = server(u32::MAX, 429, Some(120));
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
     let (least_wait, _) = failed_tick(&bridge, dir.path()).await;
-    assert!(least_wait >= 119, "the wait is the server's 120 s, not the first rung: {least_wait}");
+    assert!(
+        least_wait >= 119,
+        "the wait is the server's 120 s, not the first rung: {least_wait}"
+    );
 }
 
 /// A failure that is not the line's or the server's (here a list that arrived and is not the list's shape) keeps the
@@ -123,5 +134,72 @@ async fn a_failure_that_waiting_a_little_does_not_cure_keeps_the_slow_wait() {
     let fake = FakeApi::start(handler);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
     let (least_wait, _) = failed_tick(&bridge, dir.path()).await;
-    assert!(least_wait >= 59, "the first rung of the slow wait is 60 s: {least_wait}");
+    assert!(
+        least_wait >= 59,
+        "the first rung of the slow wait is 60 s: {least_wait}"
+    );
+}
+
+/// Try again inside a wait: the wait is lifted before the pull, so the tick asks the server at once (one press, one
+/// request), where a tick that nobody asked is held and asks nothing. The press is the board's, the lifting the loop's
+/// first act at the tick (`first_list_retry::on_tick_wake`), the request the bridge's.
+#[tokio::test]
+async fn a_try_again_inside_the_wait_asks_the_server_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = server(1, 500, None);
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
+    failed_tick(&bridge, dir.path()).await;
+    let asked = lists_asked(&fake);
+    assert_eq!(asked, 1);
+
+    let held = sync_tick_outcome(&bridge, dir.path()).await.unwrap();
+    assert!(!held.reached_server, "nobody asked: the tick is held by the wait");
+    assert_eq!(lists_asked(&fake), asked, "and made no request");
+
+    let board = crate::transfer_progress::TransferBoard::new();
+    board.ask_retry_now();
+    crate::first_list_retry::on_tick_wake(&board, bridge.db(), true);
+    let tick = sync_tick_outcome(&bridge, dir.path()).await.unwrap();
+    assert_eq!(lists_asked(&fake), asked + 1, "one press, one request");
+    assert!(tick.reached_server, "and the server, well again, gave the list");
+    assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(1));
+}
+
+/// A Try again the server still answers with 500 is one request and a new first rung: the ladder starts over, so
+/// the person's press does not leave the app waiting longer than it did before it.
+#[tokio::test]
+async fn a_try_again_that_fails_again_starts_the_ladder_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = server(u32::MAX, 500, None);
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
+    for _ in 0..3 {
+        failed_tick(&bridge, dir.path()).await;
+        bridge.db().expire_snapshot_hold_for_test().unwrap();
+    }
+    let (least_wait, _) = failed_tick(&bridge, dir.path()).await;
+    assert!(least_wait > 3, "the fourth failure waits 20 s: {least_wait}");
+    let asked = lists_asked(&fake);
+
+    let board = crate::transfer_progress::TransferBoard::new();
+    board.ask_retry_now();
+    crate::first_list_retry::on_tick_wake(&board, bridge.db(), true);
+    let (least_wait, most_wait) = failed_tick(&bridge, dir.path()).await;
+    assert_eq!(lists_asked(&fake), asked + 1, "one press, one request");
+    assert!(
+        most_wait >= 2 && least_wait <= 3,
+        "the first rung again: {least_wait}..={most_wait}"
+    );
+}
+
+/// A new run starts with no wait from the last: a list that failed with a long wait asks again at the next start.
+#[tokio::test]
+async fn a_new_run_asks_for_the_list_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = server(1, 500, None);
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), fake.base.clone(), KEY);
+    failed_tick(&bridge, dir.path()).await;
+    crate::first_list_retry::fresh_start(bridge.db(), true, now());
+    let tick = sync_tick_outcome(&bridge, dir.path()).await.unwrap();
+    assert!(tick.reached_server, "the new run did not wait for the last run's wait");
+    assert_eq!(lists_asked(&fake), 2);
 }

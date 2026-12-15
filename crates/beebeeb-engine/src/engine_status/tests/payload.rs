@@ -649,3 +649,112 @@ fn a_lasting_engine_error_with_files_waiting_shows_as_the_error() {
     let p = t.finish_tick(&down(), 5, busy(3, 10, 1));
     assert_eq!(p.state, State::Syncing);
 }
+
+// ── Fix-all 2, row 04-first-sync: a tick that made no pull, or whose pull failed, is no good check ────────────────────
+
+/// The first list failed (a 500), and the ticks inside the wait made no request. They checked nothing: the state the
+/// failure left stays (the reason too), the check time stays empty, and the payload says what the failure said: never
+/// `idle`, which every window words as "Up to date".
+#[test]
+fn a_tick_that_made_no_pull_says_nothing_new_and_never_idle() {
+    let t = tracker();
+    let err = anyhow::anyhow!("HTTP 500 Internal Server Error: boom");
+    let failed = t
+        .finish_tick(&tick_outcome(Err(&err), &link_with(None), 0), 100, Activity::default())
+        .to_json();
+    assert_eq!(failed["state"], "error");
+
+    let held = pulled_outcome(&link_with(None), 0, Pull::Held);
+    assert_eq!(held, Outcome::Held);
+    for now in [130, 160, 190] {
+        let p = t.finish_tick(&held, now, Activity::default()).to_json();
+        assert_eq!(p["state"], "error", "at {now}");
+        assert_eq!(p["reason"], failed["reason"], "at {now}");
+        assert_eq!(p["error"], failed["error"], "at {now}");
+        assert_eq!(p["legacy_state"], failed["legacy_state"], "at {now}");
+        assert_eq!(p["last_tick_ok_at"], Value::Null, "at {now}: no check happened");
+    }
+    // The list comes: the first good check.
+    let p = t
+        .finish_tick(
+            &pulled_outcome(&link_with(None), 0, Pull::Reached),
+            220,
+            Activity::default(),
+        )
+        .to_json();
+    assert_eq!(
+        (p["state"].as_str(), p["last_tick_ok_at"].as_i64()),
+        (Some("idle"), Some(220))
+    );
+}
+
+/// With no failure to repeat (a run whose first tick is held) the state stays what it was: running, "Checking".
+#[test]
+fn a_held_first_tick_stays_running_not_idle() {
+    let t = tracker();
+    t.running();
+    let p = t.finish_tick(&Outcome::Held, 10, Activity::default()).to_json();
+    assert_eq!(p["state"], "running");
+    assert_eq!(p["last_tick_ok_at"], Value::Null);
+}
+
+/// `Ok` is a good check only when the pull came back: a pull that went out and failed is down even when the link monitor
+/// saw nothing (a 404 is not a link failure), a link failure during the tick still wins, and nothing that did not come back
+/// is `Synced`.
+#[test]
+fn a_pull_that_did_not_come_back_is_never_synced() {
+    let nothing = link_with(None);
+    assert_eq!(pulled_outcome(&nothing, 0, Pull::Reached), Outcome::Synced);
+    assert_eq!(pulled_outcome(&nothing, 0, Pull::Held), Outcome::Held);
+
+    let refused = anyhow::anyhow!("HTTP 404 Not Found: gone");
+    let Outcome::Down { down, error } = pulled_outcome(&nothing, 0, Pull::Failed(&refused)) else {
+        panic!("a pull that failed is down")
+    };
+    assert!(matches!(down, Down::Engine(_)), "{down:?}");
+    assert_eq!(
+        error, None,
+        "the tick itself did not fail: an old consumer still reads idle"
+    );
+
+    let unauthorized = anyhow::anyhow!("HTTP 401 Unauthorized: no");
+    assert!(matches!(
+        pulled_outcome(&nothing, 0, Pull::Failed(&unauthorized)),
+        Outcome::Down {
+            down: Down::Auth(_),
+            ..
+        }
+    ));
+
+    // A request of the tick that failed at the link says so, whatever the pull says.
+    let link = link_with(Some((offline_failure(), 50)));
+    for pull in [Pull::Reached, Pull::Held] {
+        assert!(matches!(
+            pulled_outcome(&link, 40, pull),
+            Outcome::Down {
+                down: Down::Offline(_),
+                error: None
+            }
+        ));
+    }
+    // A failure older than the tick is not this tick's.
+    assert_eq!(pulled_outcome(&link, 60, Pull::Reached), Outcome::Synced);
+}
+
+/// What an old consumer reads is unchanged: a pull that failed says `idle` there, as a link failure does.
+#[test]
+fn a_failed_pull_keeps_idle_for_old_consumers() {
+    let t = tracker();
+    let refused = anyhow::anyhow!("HTTP 403 Forbidden: no");
+    let p = t
+        .finish_tick(
+            &pulled_outcome(&link_with(None), 0, Pull::Failed(&refused)),
+            5,
+            Activity::default(),
+        )
+        .to_json();
+    assert_eq!(p["state"], "error");
+    assert_eq!(p["legacy_state"], "idle");
+    assert_eq!(p["error"], Value::Null);
+    assert_eq!(p["last_tick_ok_at"], Value::Null);
+}
