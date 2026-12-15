@@ -731,6 +731,9 @@ impl<T: SearchShardStore> Pass<'_, T> {
         let wanted = pages.len() as u32;
         self.report.pages.insert(bucket, (pages.len(), 0));
         let record = self.progress.record(bucket);
+        // From the first page put the bucket on the server is neither what it was nor what it will be. It is "pushed"
+        // again when all of it is, so a change taken back meanwhile does not make a half-written bucket look done.
+        record.pushed = None;
         if record.building.as_ref().is_none_or(|b| b.digest != Hex(visit.current)) {
             record.building = Some(Building {
                 digest: Hex(visit.current),

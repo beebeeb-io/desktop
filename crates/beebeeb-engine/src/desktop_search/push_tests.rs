@@ -559,6 +559,60 @@ fn a_cap_hit_in_the_middle_of_a_bucket_goes_on_without_putting_a_page_twice() {
     assert_eq!(on_server(&rt, &store).unwrap().file_count(), names.len());
 }
 
+/// A change that is taken back after the push of its bucket was cut half way: the half-written bucket is written again.
+/// (The numbers say the bucket is as it was when it was last pushed; the server holds some pages of the change.)
+#[test]
+fn a_change_taken_back_after_a_cut_push_leaves_no_half_written_bucket() {
+    let rt = runtime();
+    let clock = ManualClock::new();
+    let (_dir, db) = open_db();
+    let store = ScriptedStore::new(&clock);
+    let original = wide_names(400);
+    let mut index = index_of(&original);
+    let mut device = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    device.run(&rt, &db, &index, &store, 1, Duration::from_secs(2));
+
+    // The first file is renamed to another set of words; a device whose window has room for the manifest and one page
+    // pushes the first bucket's first page and stops.
+    let mut renamed = original.clone();
+    renamed[0].1 = renamed[0].1.replace("t0x", "u0x");
+    index.apply(records(&renamed));
+    let mut cut = Device::new(&clock, 2);
+    let passes = cut.run(&rt, &db, &index, &store, 1, Duration::from_secs(30));
+    assert!(passes[0].as_ref().is_err_and(|e| e.contains("cap")), "{passes:?}");
+    assert_eq!(
+        store.count("PUT") - original_pages(&original),
+        1,
+        "one page of the change is on the server"
+    );
+
+    // The rename is taken back before the push goes on.
+    index.apply(records(&original));
+    let mut finish = Device::new(&clock, MAX_REQUESTS_PER_WINDOW);
+    finish.run(&rt, &db, &index, &store, 3, Duration::from_secs(30));
+
+    // The bucket the cut push had started is put again, whole: its first page twice more (the first push, the cut, now).
+    let puts: Vec<(u32, u32)> = store
+        .requests()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .filter_map(|r| r.page)
+        .collect();
+    let cut_page = puts[original_pages(&original)];
+    assert_eq!(
+        puts.iter().filter(|page| **page == cut_page).count(),
+        3,
+        "the half-written bucket {} was not written again",
+        cut_page.0
+    );
+    assert_eq!(on_server(&rt, &store).unwrap().file_count(), original.len());
+}
+
+/// How many pages a first push of `names` puts.
+fn original_pages(names: &[(String, String)]) -> usize {
+    pages_of(&index_of(names)).len()
+}
+
 /// Fix-all 2 item 16: an app that was closed in the middle of the first push goes on from the pages put.
 #[test]
 fn a_restart_in_the_middle_of_a_push_resumes_where_it_stopped() {
