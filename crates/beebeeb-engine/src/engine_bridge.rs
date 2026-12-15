@@ -257,6 +257,7 @@ mod tests {
     mod finder_queue_5;
     mod finder_queue_6;
     mod finder_same_content; // dm-214: a modify with the file's own bytes queues no upload.
+    mod first_list_retry; // fa2: a first list that failed is asked for again on a fast ladder (a Mac).
     mod first_listing_speed; // RE-a: a 42k-row first listing, its budget and its progress.
     mod hydrate_files;
     mod ipc;

@@ -497,6 +497,13 @@ impl StateDb {
         )?;
         Ok(())
     }
+    /// Tests only: the wait of a failed snapshot is over (as if its time had passed), and the step it was on stays: the
+    /// next failure is the next rung of the ladder, not the first.
+    #[cfg(test)]
+    pub fn expire_snapshot_hold_for_test(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::set_sync_state_i64(&conn, "snapshot_backoff_until", 0)
+    }
     /// dm-110: may an upload waiting for its base ask for a snapshot at `now`? Once per 10 minutes.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn base_pending_snapshot_due(&self, now: i64) -> Result<bool> {
