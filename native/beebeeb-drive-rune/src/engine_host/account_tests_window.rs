@@ -207,13 +207,23 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
         "what is left to do"
     );
     // The second factor can be added here. A passkey can only where this PC has the system's passkey dialog
-    // (Windows): on a Mac the step is said, and there is no button that would lead to "not available".
+    // (Windows): the step is said either way, and where the PC cannot add one (a Mac) there is no button that would
+    // lead to "not available".
     assert!(has(&rt, "todo-0-btn"));
+    let can_add = rt
+        .state
+        .account
+        .source
+        .as_ref()
+        .is_some_and(|source| source.can_add_passkey());
     assert_eq!(
         has(&rt, "todo-1-btn"),
-        cfg!(windows),
+        can_add,
         "the passkey's button is for a PC that can add one"
     );
+    if cfg!(target_os = "macos") {
+        assert!(!can_add, "a Mac has no passkey dialog");
+    }
 }
 
 #[test]
