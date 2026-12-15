@@ -984,7 +984,8 @@ fn open_named_page(name: &str) {
 }
 
 /// Sign-up's "Save as file": the platform's save panel, then the twelve words to the chosen path, wiped after. The
-/// words and the path are never logged; the screen has no place to say a failure, so only the fact is logged.
+/// words and the path are never logged. The worker says how it ended in a dialog: the path on success (the
+/// person's own, shown, never logged), the reason on failure.
 fn save_phrase(s: &mut State) {
     let Some(text) = s.signin.as_ref().and_then(crate::frames::signin::Ui::phrase_text) else {
         return;
@@ -993,8 +994,20 @@ fn save_phrase(s: &mut State) {
     // The save panel BLOCKS until it is closed: on a worker of its own, as the viewer's save does
     // (`viewer_save`), never on the window's thread.
     let worker = std::thread::Builder::new().name("save-secret".into()).spawn(move || {
-        if let Err(words) = super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
-            log(&format!("the master key was not saved: {words}"));
+        match super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
+            Ok(None) => {}
+            Ok(Some(path)) => {
+                let said = format!("Saved to {}", path.display());
+                if platform.ask("Master key saved", &said, &["OK"]).is_err() {
+                    log("the master key was saved");
+                }
+            }
+            Err(words) => {
+                log("the master key was not saved");
+                if platform.ask("Master key not saved", &words, &["OK"]).is_err() {
+                    log("the save failure could not be shown");
+                }
+            }
         }
     });
     if worker.is_err() {

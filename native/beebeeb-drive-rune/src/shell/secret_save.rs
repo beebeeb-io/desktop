@@ -1,5 +1,5 @@
 //! Saving a secret (the master key words, the backup codes) to a file the person chose: the platform's save panel
-//! names the place, the text is written to that path and nowhere else (no temp copy), and the buffer is wiped after.
+//! names the place, the text is written to a private temp file beside that path and renamed into place (a failure leaves the old file, or none), and the buffer is wiped after.
 //!
 //! Must not: log the text, the path or the name. The file is private to the person (0600 where the OS has modes).
 
@@ -31,53 +31,32 @@ fn write_private(dest: &Path, bytes: &[u8]) -> Result<(), ()> {
 
 /// [`write_private`] with the write itself as `write` (a test makes it fail half way).
 ///
-/// - The file is private to the person before the first byte lands: `0600` at creation, and `set_permissions` on the
-///   open file as well, because a REPLACED file keeps the mode it had (a 0644 file would carry the secret readable by
-///   others). A mode that cannot be set fails the save.
-/// - A write that fails leaves no partial secret under the chosen name: a file that was not there is removed; a file
-///   that was there gets its old bytes back (read before the first one is replaced), or, when they could not be read,
-///   is left empty.
+/// - The text goes to a temp file next to `dest` (same folder, so the rename cannot cross a disk), private (`0600`) from
+///   creation, synced, then renamed over `dest` in one step. `dest` is never opened for writing: a failure at any
+///   point removes the temp file and leaves a file that was there exactly as it was, and a file that was not there
+///   absent. No empty or partial file under the chosen name.
 fn write_private_with(
     dest: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), ()> {
-    let existed = dest.exists();
-    // Before anything is truncated: what the replaced file held.
-    let old = if existed {
-        std::fs::read(dest).ok().map(Zeroizing::new)
-    } else {
-        None
-    };
+    let name = dest.file_name().ok_or(())?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = dest.with_file_name(tmp_name);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = match options.open(dest) {
-        Ok(file) => file,
-        // Not opened: nothing was truncated, nothing was written.
-        Err(_) => return Err(()),
-    };
+    let mut file = options.open(&tmp).map_err(|_| ())?;
     let end = private_mode(&file).and_then(|()| write(&mut file, bytes));
-    if end.is_err() {
-        match (existed, old) {
-            (false, _) => {
-                drop(file);
-                let _ = std::fs::remove_file(dest);
-            }
-            (true, Some(old)) => {
-                use std::io::Seek;
-                let _ = file.set_len(0);
-                let _ = file.rewind();
-                let _ = file.write_all(&old).and_then(|()| file.sync_all());
-            }
-            (true, None) => {
-                let _ = file.set_len(0);
-            }
-        }
+    drop(file);
+    if end.is_err() || std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return Err(());
     }
     Ok(())
@@ -127,6 +106,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_old_file_is_never_emptied_by_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.txt");
+        std::fs::write(&old, "the earlier file").unwrap();
+        // The old bytes are not read at all: a write that fails at once still leaves them whole.
+        assert!(write_private_with(&old, b"x", |_, _| Err(std::io::Error::other("no"))).is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), b"the earlier file");
+    }
+
+    #[test]
     fn a_failed_write_leaves_no_partial_secret() {
         let dir = tempfile::tempdir().unwrap();
         // A new file: gone again.
@@ -138,6 +127,11 @@ mod tests {
         std::fs::write(&old, "the earlier file").unwrap();
         assert!(write_private_with(&old, b"twelve words here", half_then_fail).is_err());
         assert_eq!(std::fs::read(&old).unwrap(), b"the earlier file");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "no temp file left behind: {left:?}");
         // A whole write works.
         write_private(&old, b"twelve words here").unwrap();
         assert_eq!(std::fs::read(&old).unwrap(), b"twelve words here");
