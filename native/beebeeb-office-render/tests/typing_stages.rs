@@ -224,7 +224,7 @@ fn a_strip_is_the_same_picture_as_its_rows_of_the_tile() {
     } else {
         (&[96.0, 144.0, 192.0], &[1.0, 1.46], 8)
     };
-    for (name, bytes, middle) in [("letter-1", LETTER, false), ("big-60", BIG, true)] {
+    for (bytes, middle) in [(LETTER, false), (BIG, true)] {
         for &dpi in dpis {
             for &zoom in zooms {
                 let mut doc = Office.open_edit(EditKind::Docx, bytes).expect("the fixture opens");
