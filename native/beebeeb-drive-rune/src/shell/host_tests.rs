@@ -1098,6 +1098,8 @@ fn every_poll_pumps_the_media_controls_with_no_window_shown_and_when_a_lock_stop
 mod files;
 #[path = "host_tests_flows.rs"]
 mod flows;
+#[path = "host_tests_history.rs"]
+mod history_menu;
 #[path = "host_tests_owned_state.rs"]
 mod owned_state;
 #[path = "host_tests_packets.rs"]

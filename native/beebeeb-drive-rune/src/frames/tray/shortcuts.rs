@@ -248,6 +248,10 @@ fn mac_home(board: &str) -> Option<&'static str> {
         "the \u{25A1} caption button (Win+\u{2191})" => "the green button, or the Window menu",
         "Windows has none: one window" => "the Window menu",
         "the taskbar, Alt+Tab" => "the Dock, \u{2318}Tab",
+        // The Go list's steps are the View menu's keys on a Mac (fix-all 2, item 10), Finder's own.
+        "Alt+\u{2190}" => "\u{2318}[",
+        "Alt+\u{2192}" => "\u{2318}]",
+        "Alt+\u{2191}" => "\u{2318}\u{2191}",
         _ => return None,
     })
 }

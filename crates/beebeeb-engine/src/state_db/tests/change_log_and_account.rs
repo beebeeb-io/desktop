@@ -1299,3 +1299,128 @@ fn dm41_hydrate_and_evict_write_status_changes() {
     db.set_status("f-1", FileStatus::Local).unwrap();
     assert_eq!(count(&db), before + 2, "hydrate");
 }
+
+// ── Fix-all 2, item 12: what a working-set signal for a move concerns ─────────────────────────────────────────────
+
+/// The queued rename or move of the Files window, as `enqueue_app_rename` takes it.
+fn app_move_op(op_id: &str, file_id: &str, parent: Option<&str>, name: &str) -> PendingOperation {
+    PendingOperation {
+        op_id: op_id.into(),
+        kind: OperationKind::MoveFile,
+        file_id: Some(file_id.into()),
+        parent_id: parent.map(str::to_string),
+        target_path: Some(name.into()),
+        metadata_json: Some("{\"local_rename\":true}".into()),
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+/// A new row in a folder is logged before its parent is written, as a row from the top: the parents a signal for it
+/// concerns are its folder alone. Reading that log row as "the top" would tell Finder of every new row in a folder it
+/// never listed, and the filter would stop filtering.
+#[test]
+fn a_new_row_in_a_folder_names_only_its_folder_for_a_signal() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "folder-1", "docs", ItemKind::Folder);
+    seed_child_under(&db, "child-1", "docs/child-1", ItemKind::File, Some("folder-1"));
+    assert_eq!(
+        db.fp_signal_parents(&["child-1".to_string()], 0).unwrap(),
+        vec![Some("folder-1".to_string())]
+    );
+}
+
+/// A move from the top into a folder names the folder it entered AND the top it left. The top used to be logged as
+/// `None`, which also means "no parent known": a filter that looks at the old parent could not tell a move from the top
+/// from a new row, so Finder was never told the item had left the top while the folder was one it never listed.
+#[test]
+fn a_move_out_of_the_top_names_the_top_as_the_folder_it_left() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "folder-1", "docs", ItemKind::Folder);
+    seed_child(&db, "file-1", "top.txt", ItemKind::File);
+    let tip = db.fp_change_tip().unwrap();
+    db.enqueue_app_rename(
+        &app_move_op("op-1", "file-1", Some("folder-1"), "top.txt"),
+        "file-1",
+        "top.txt",
+        "docs/top.txt",
+        Some("folder-1"),
+    )
+    .unwrap();
+    let (changes, _) = db.list_file_changes(None).unwrap().unwrap();
+    let moved = changes
+        .iter()
+        .rev()
+        .find(|change| change.file_id == "file-1" && change.kind == FpChangeKind::Reparented)
+        .expect("the move is logged");
+    assert_eq!(moved.old_parent_id.as_deref(), Some(FP_LOG_TOP), "the top is named");
+    assert_eq!(moved.new_parent_id.as_deref(), Some("folder-1"));
+    assert_eq!(
+        db.fp_signal_parents(&["file-1".to_string()], tip).unwrap(),
+        vec![Some("folder-1".to_string()), Some(FP_LOG_TOP.to_string())],
+        "both ends: where it is and the top it left"
+    );
+}
+
+/// A move between folders names both of them.
+#[test]
+fn a_move_between_folders_names_the_folder_it_left() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "folder-a", "a", ItemKind::Folder);
+    seed_child(&db, "folder-b", "b", ItemKind::Folder);
+    seed_child_under(&db, "file-1", "a/f.txt", ItemKind::File, Some("folder-a"));
+    let tip = db.fp_change_tip().unwrap();
+    db.enqueue_app_rename(
+        &app_move_op("op-1", "file-1", Some("folder-b"), "f.txt"),
+        "file-1",
+        "a/f.txt",
+        "b/f.txt",
+        Some("folder-b"),
+    )
+    .unwrap();
+    assert_eq!(
+        db.fp_signal_parents(&["file-1".to_string()], tip).unwrap(),
+        vec![Some("folder-b".to_string()), Some("folder-a".to_string())]
+    );
+    // An edit reads only the moves it made: after this one, nothing is left of an earlier move to read.
+    let after = db.fp_change_tip().unwrap();
+    assert_eq!(
+        db.fp_signal_parents(&["file-1".to_string()], after).unwrap(),
+        vec![Some("folder-b".to_string())]
+    );
+}
+
+/// A row that moved to the top level is logged at the top: its new parent used to read as the folder it left, and the
+/// extension's filter then asked whether THAT folder was one Finder listed, for a change that landed in the top.
+#[test]
+fn a_row_moved_to_the_top_logs_the_top_as_its_new_parent() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "folder-1", "docs", ItemKind::Folder);
+    seed_child_under(&db, "file-1", "docs/f.txt", ItemKind::File, Some("folder-1"));
+    db.set_file_contract_state(&FileContractState {
+        parent_id: None,
+        ..db.get_file_contract_state("file-1").unwrap().unwrap()
+    })
+    .unwrap();
+    let (changes, _) = db.list_file_changes(None).unwrap().unwrap();
+    let moved = changes
+        .iter()
+        .rev()
+        .find(|change| change.file_id == "file-1" && change.kind == FpChangeKind::Reparented)
+        .expect("the move is logged");
+    assert_eq!(moved.old_parent_id.as_deref(), Some("folder-1"));
+    assert_eq!(moved.new_parent_id, None, "the top, not the folder it left");
+    assert_eq!(
+        db.fp_signal_parents(&["file-1".to_string()], 0).unwrap(),
+        vec![None, Some("folder-1".to_string())],
+        "the top (where it is) and the folder it left"
+    );
+}

@@ -740,6 +740,50 @@ impl StateDb {
         let next = changes.last().map(|change| change.seq).unwrap_or(since);
         Ok(Some((changes, Some(anchor_bytes(next)))))
     }
+    /// Fix-all 2, item 12: the newest change in the working-set log (0: none). An edit that tells Finder takes it before
+    /// it writes, and reads only what it logged after ([`Self::fp_signal_parents`]).
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    pub fn fp_change_tip(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row("SELECT COALESCE((SELECT MAX(seq) FROM fp_changes), 0)", [], |row| {
+            row.get(0)
+        })
+    }
+    /// Fix-all 2, item 12: the folders a working-set signal for `ids` concerns, each as the parent column names it
+    /// (`None`: the top level, which Finder always holds): where each item is now, and the folder each of its latest
+    /// MOVES (and deletes) left. A move names BOTH ends: the old parent is the folder whose listing shows the item
+    /// until Finder is told, and a signal read from the new parent alone (what this used to read) was skipped for a
+    /// move into a folder Finder never listed. Only a parent a writer KNEW is read from the log (a folder's id, or
+    /// [`FP_LOG_TOP`] for the top level): the log's `None` also means "no parent known" (a new row is logged before its
+    /// parent is written), and reading it as the top would tell Finder of every new row in a folder it never listed.
+    /// An id with no row (a delete) names `None`: its change is always told.
+    ///
+    /// `since` is the log position the reading starts after: an edit passes the tip it took before it wrote (only its
+    /// own moves are read), a tick passes 0 (the latest few of each item).
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    pub fn fp_signal_parents(&self, ids: &[String], since: i64) -> Result<Vec<Option<String>>> {
+        /// The latest changes of one item that are read: enough to hold a move and what followed it.
+        const LATEST_PER_ITEM: i64 = 4;
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut row = conn.prepare_cached("SELECT parent_id FROM files WHERE file_id = ?1")?;
+        let mut log = conn.prepare_cached(
+            "SELECT old_parent_id FROM fp_changes
+             WHERE file_id = ?1 AND seq > ?3 AND kind IN ('reparented', 'deleted') AND old_parent_id IS NOT NULL
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let mut parents: Vec<Option<String>> = Vec::with_capacity(ids.len());
+        for id in ids {
+            parents.push(
+                row.query_row(params![id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten(),
+            );
+            for left in log.query_map(params![id, LATEST_PER_ITEM, since], |r| r.get::<_, String>(0))? {
+                parents.push(Some(left?));
+            }
+        }
+        Ok(parents)
+    }
     /// dm-41: one `Modified` change for every cloud-only row that has no change in the log yet, so a
     /// replica that re-lists (or a fresh state.db) hears about the whole remote tree, not just what changed
     /// after its anchor. Idempotent: rows already in the log are skipped. Returns how many rows it wrote.

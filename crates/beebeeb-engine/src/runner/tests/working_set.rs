@@ -809,3 +809,113 @@ fn fa2_a_tick_that_made_no_pull_is_not_handed_to_the_tracker_as_a_good_check() {
         "the heartbeat does not say idle for a tick that checked nothing"
     );
 }
+
+// ── Fix-all 2, item 12: a move reaches Finder through both of its folders ──────────────────────────────────────────
+
+/// A file at the top that the Files window moved into a folder Finder never listed. Only the parent the row has NOW was
+/// read for the filter, so with another folder materialized the signal was skipped, and the top kept showing the item
+/// until the new folder was opened (an in-app Move reached Finder 29 minutes later on a real Mac). The folder it left is
+/// read too, here the top itself, which Finder always holds.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_move_from_the_top_into_a_folder_finder_never_listed_is_signalled_through_the_top() {
+    use crate::file_provider_port::{Container, FinderCopiesPort, with_port};
+    use crate::state_db::{FileEntry, ItemKind, OperationKind, PendingOperation};
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let put = |id: &str, path: &str, kind: ItemKind| {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = kind)
+            .unwrap();
+    };
+    put("listed", "listed", ItemKind::Folder);
+    put("unlisted", "unlisted", ItemKind::Folder);
+    put("file-1", "top.txt", ItemKind::File);
+    // Finder lists one folder; the folder the file goes into is not it.
+    db.set_materialized_containers(&["listed".to_string()]).unwrap();
+    let moved = PendingOperation {
+        op_id: "op-1".into(),
+        kind: OperationKind::MoveFile,
+        file_id: Some("file-1".into()),
+        parent_id: Some("unlisted".into()),
+        target_path: Some("top.txt".into()),
+        metadata_json: Some("{\"local_rename\":true}".into()),
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    db.enqueue_app_rename(&moved, "file-1", "top.txt", "unlisted/top.txt", Some("unlisted"))
+        .unwrap();
+
+    let port = Arc::new(FinderCopiesPort::default());
+    let dropped = with_port(port.clone(), || {
+        signal_file_provider_working_set(&db, "operations_applied", &["file-1".to_string()])
+    });
+    assert!(!dropped, "the gate was free");
+    assert_eq!(port.signals(), 1, "the working set is told of the move");
+    assert_eq!(
+        port.containers(),
+        vec![Container::Top],
+        "the top it left is told, and the folder Finder never listed is not"
+    );
+}
+
+/// The signal still filters: a new row in a folder Finder never listed is not told while another folder is listed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_new_row_in_a_folder_finder_never_listed_is_still_not_signalled() {
+    use crate::file_provider_port::{FinderCopiesPort, with_port};
+    use crate::state_db::{FileEntry, ItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let put = |id: &str, path: &str, kind: ItemKind, parent: Option<&str>| {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        let parent = parent.map(str::to_string);
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.item_kind = kind;
+            contract.parent_id = parent;
+        })
+        .unwrap();
+    };
+    put("listed", "listed", ItemKind::Folder, None);
+    put("unlisted", "unlisted", ItemKind::Folder, None);
+    put("new-1", "unlisted/new.txt", ItemKind::File, Some("unlisted"));
+    db.set_materialized_containers(&["listed".to_string()]).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert!(!signal_file_provider_working_set(
+            &db,
+            "remote_changes_applied",
+            &["new-1".to_string()]
+        ));
+    });
+    assert_eq!(port.signals(), 0, "nothing Finder holds changed");
+    assert!(port.containers().is_empty());
+}

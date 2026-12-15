@@ -8,7 +8,7 @@ use std::os::raw::c_char;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use beebeeb_engine::file_provider_port::WorkingSetSignalOutcome;
+use beebeeb_engine::file_provider_port::{Container, WorkingSetSignalOutcome};
 use beebeeb_engine::finder_setup::core::DomainState;
 use beebeeb_engine::finder_setup::error::{app_code, FpError, FpErrorCode};
 
@@ -97,6 +97,7 @@ unsafe extern "C" {
     ) -> i32;
     fn beebeeb_fp_kept_folder_state_for_path(path: *const c_char) -> i32;
     fn beebeeb_fp_signal_working_set(out_error: *mut BeebeebFpErrorC) -> i32;
+    fn beebeeb_fp_signal_container(identifier: *const c_char, out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_reimport(out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_list_domains(ids: *mut c_char, len: usize, out_error: *mut BeebeebFpErrorC) -> i32;
 }
@@ -394,6 +395,33 @@ pub(crate) fn signal_working_set() -> Result<WorkingSetSignalOutcome, FpError> {
         other => Err(FpError::app(
             app_code::UNEXPECTED_BRIDGE_RETURN,
             format!("beebeeb_fp_signal_working_set returned {other}"),
+        )),
+    }
+}
+
+/// Fix-all 2, item 12: one best-effort signal for ONE container's listing (a folder's, the top's, the trash's), through
+/// the gate. A replicated extension's system may honour only the working set and answer an error for this: the caller
+/// takes it as nothing. Never logs: an `FpError`'s message is the OS's own prose and may name a file.
+pub(crate) fn signal_container(container: &Container) -> Result<(), FpError> {
+    let named = match container {
+        Container::Top => None,
+        Container::Trash => Some(CString::new("NSFileProviderTrashContainerItemIdentifier").expect("no NUL")),
+        // An id with a NUL cannot be a folder's: nothing to signal.
+        Container::Folder(id) => match CString::new(id.as_str()) {
+            Ok(id) => Some(id),
+            Err(_) => return Ok(()),
+        },
+    };
+    let _gate = Gate::try_enter()?;
+    let mut out = BeebeebFpErrorC::zeroed();
+    let code =
+        unsafe { beebeeb_fp_signal_container(named.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()), &mut out) };
+    match code {
+        0 => Ok(()),
+        code if code < 0 => Err(out.into_fp_error()),
+        other => Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            format!("beebeeb_fp_signal_container returned {other}"),
         )),
     }
 }

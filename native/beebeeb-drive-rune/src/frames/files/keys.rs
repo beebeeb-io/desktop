@@ -164,19 +164,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Back and Forward are the window's, wherever focus is (but a field keeps its own Alt+arrows).
     let in_field = tx.focused() == Some(SEARCH_KEY);
     if m.alt && !in_field && matches!(ev.key, Key::Left | Key::Right) {
-        let moved = if ev.key == Key::Left { s.back() } else { s.forward() };
-        if moved {
-            focus_list(s, tx);
-        }
-        return moved;
+        // The same steps the toolbar's arrows and the Mac's View menu take (`super::nav`).
+        return if ev.key == Key::Left {
+            super::nav::back(s, tx)
+        } else {
+            super::nav::forward(s, tx)
+        };
     }
     if m.alt && !in_field && ev.key == Key::Up {
-        let up = s.listing.path.len().checked_sub(2);
-        if let Some(index) = up {
-            s.open_crumb(index);
-            focus_list(s, tx);
-        }
-        return up.is_some();
+        return super::nav::up(s, tx);
     }
     if m.alt && m.shift && matches!(&ev.key, Key::Text(p) if p.eq_ignore_ascii_case("p")) {
         s.show_detail_pane = !s.show_detail_pane;

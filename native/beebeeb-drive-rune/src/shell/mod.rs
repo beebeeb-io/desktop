@@ -37,6 +37,7 @@ pub mod deeplink;
 pub mod files_frame;
 pub mod flyout;
 pub mod flyout_window;
+pub(crate) mod history;
 pub mod host;
 pub mod identity;
 pub mod instance;
