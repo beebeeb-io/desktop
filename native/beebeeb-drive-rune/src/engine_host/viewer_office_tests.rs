@@ -2584,3 +2584,86 @@ fn a_save_confirmed_later_keeps_a_blob_made_after_the_press() {
         "what was typed after the press is not in the saved version"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// mac-268: a discard is final.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The leave question's Discard changes: the draft the snapshot timer kept goes, the editor's door is shut for good (a
+/// snapshot already on its way, the flush a quit asks for, the answer of an edit sent before it), and the log says so.
+#[test]
+fn discard_unsaved_deletes_the_draft_and_nothing_late_writes_it_back() {
+    let mut e = editor("Invented.docx", false);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    assert!(e.source.poll_edit("f1").is_some());
+    assert!(
+        e.engine.s().blobs.contains_key("f1"),
+        "the snapshot timer's draft is kept"
+    );
+    let door = e
+        .fake
+        .flush_sink()
+        .expect("the editor registered the door a quit seals through");
+    let _ = crate::office_log::take_said();
+
+    e.source.discard_unsaved("f1", "prompt");
+    assert!(e.engine.s().blobs.is_empty(), "Discard deletes the draft");
+    assert_eq!(
+        crate::office_log::take_said(),
+        ["office draft: draft discarded (prompt) before=1 after=0"],
+        "the log says it once, with a draft before and none after"
+    );
+
+    // Late: a snapshot asked before the answer, the answer of a key pressed before it, and the quit's flush.
+    snapshot(&e.fake, b"SNAP-LATE", 3);
+    e.fake.answer(HostEdit::Edited(Box::new(edited(4, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-AFTER-THAT-ANSWER", 4);
+    let _ = e.source.poll_edit("f1");
+    door(&Zeroizing::new(b"FLUSH".to_vec()), Some(4));
+    assert!(
+        e.engine.s().blobs.is_empty(),
+        "nothing late puts the discarded draft back"
+    );
+}
+
+/// What the person types after a Discard (the banner's, which keeps the editor open) is theirs to keep again.
+#[test]
+fn an_edit_sent_after_a_discard_is_kept_as_a_draft_again() {
+    let mut e = editor("Invented.docx", false);
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    let _ = e.source.poll_edit("f1");
+    e.source.discard_unsaved("f1", "banner");
+    assert!(e.engine.s().blobs.is_empty());
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(3, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-NEW", 3);
+    let _ = e.source.poll_edit("f1");
+    assert!(
+        e.engine.s().blobs.contains_key("f1"),
+        "typing after a Discard is kept as a draft"
+    );
+}
+
+/// "Discard my changes and reopen version N": what the person dropped is not offered back as a banner on the reopened
+/// document.
+#[test]
+fn keep_theirs_drops_the_kept_draft_with_the_edit() {
+    let mut e = editor("Invented.docx", false);
+    assert!(e.source.edit("f1", typed()));
+    e.fake.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    snapshot(&e.fake, b"SNAP-ONE", 2);
+    let _ = e.source.poll_edit("f1");
+    assert!(e.engine.s().blobs.contains_key("f1"));
+    let _ = crate::office_log::take_said();
+    assert!(matches!(
+        e.source.resolve_document("f1", Keep::Theirs),
+        SaveOutcome::Opened(_)
+    ));
+    assert!(e.engine.s().blobs.is_empty(), "the discarded edit leaves no draft");
+    assert_eq!(
+        crate::office_log::take_said(),
+        ["office draft: draft discarded (reopen) before=1 after=0"]
+    );
+}

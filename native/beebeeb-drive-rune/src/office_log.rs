@@ -138,6 +138,17 @@ pub fn typing_helper(samples: &mut [u64], pages_changed: u64) {
     );
 }
 
+/// mac-268: the person chose to drop what they typed and to leave (`how`: "prompt", "quit prompt", "reopen", "banner"),
+/// and its kept draft was dropped with it: `before` a draft was on this PC, `after` one still is (it must not be: a
+/// "1" there is the banner the next open shows). Fixed words and 0/1, never a name or a path.
+pub fn draft_discarded(how: &str, before: bool, after: bool) {
+    let (before, after) = (u8::from(before), u8::from(after));
+    said(format!(
+        "office draft: draft discarded ({how}) before={before} after={after}"
+    ));
+    tracing::info!(how, before, after, "office draft: discarded");
+}
+
 #[cfg(test)]
 mod tests {
     use crate::log_file::{AppLog, FILE_NAME, MAX_FILE_BYTES};

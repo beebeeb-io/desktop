@@ -322,9 +322,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     pub(in crate::engine_host::viewer) fn office_resolve_document(&mut self, file_id: &str, keep: Keep) -> SaveOutcome {
         match keep {
-            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it).
+            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it). Its kept
+            // draft is dropped with it, once it is opened: nothing of what the person discarded is offered back.
             Keep::Theirs => match self.begin(file_id) {
-                Ok(file) => SaveOutcome::Opened(file),
+                Ok(file) => {
+                    self.office_discard_unsaved(file_id, "reopen");
+                    SaveOutcome::Opened(file)
+                }
                 Err(_) => SaveOutcome::Failed,
             },
             Keep::Mine => self.office_ask_save(file_id, 0, How::Mine),

@@ -822,6 +822,12 @@ pub trait ViewerSource {
     }
     /// Drop the kept editing.
     fn discard_recovery(&mut self, _file_id: &str) {}
+    /// The person chose to drop what they typed and to leave (the leave question's Discard changes, the quit question's
+    /// Discard and quit): the kept editing goes with it, for good. `how` is a fixed word for the log ("prompt",
+    /// "quit prompt"), never a name. Default: [`ViewerSource::discard_recovery`].
+    fn discard_unsaved(&mut self, file_id: &str, _how: &str) {
+        self.discard_recovery(file_id);
+    }
     /// The account's files with a kept editing, newest first: the file's id and the editing's time ("14:32"). For the
     /// notice after unlock.
     fn recovery_pending(&self) -> Vec<(String, String)> {

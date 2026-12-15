@@ -194,6 +194,10 @@ pub struct OfficeUi {
     pub edit: Option<crate::frames::office::edit::EditUi>,
     /// The live word ribbon's open pop-up and link field (`frames/office/edit/word_ribbon.rs`).
     pub ribbon: crate::frames::office::edit::word_ribbon::Pops,
+    /// The room the recovery banner takes above the stage (its height and top margin, as last laid out): the fit-page
+    /// zoom counts it back in, so a banner that comes or goes never changes the zoom (`edit/recovery.rs`,
+    /// `docs_scroll::viewport`).
+    pub banner_room: f32,
     /// The save asked and not yet answered (`frames/office/edit/save.rs`).
     pub save: Option<crate::frames::office::edit::save::Sent>,
     /// An unsaved editing of the open file that this PC kept, read when the editor started (`edit/recovery.rs`).
@@ -212,6 +216,7 @@ impl Default for OfficeUi {
             over: None,
             edit: None,
             ribbon: Default::default(),
+            banner_room: 0.0,
             save: None,
             recovery: None,
             grid: Default::default(),

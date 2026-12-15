@@ -1686,6 +1686,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_discard_recovery(file_id)
     }
 
+    fn discard_unsaved(&mut self, file_id: &str, how: &str) {
+        self.office_discard_unsaved(file_id, how)
+    }
+
     fn recovery_pending(&self) -> Vec<(String, String)> {
         let pending = self.office_recovery_pending();
         pending.into_iter().map(|kept| (kept.file_id, kept.at)).collect()
