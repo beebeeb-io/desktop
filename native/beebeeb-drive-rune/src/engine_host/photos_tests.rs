@@ -1985,3 +1985,37 @@ fn fa2_the_copy_the_file_provider_delivered_is_read_and_a_photo_not_yet_here_is_
     assert_eq!(read.as_slice(), b"not read here");
     assert!(chunks(&fake) > 0, "the bytes came from Beebeeb");
 }
+
+/// A held original is the version it was read at: when a library read finds the file changed (another device saved a new
+/// version), pressing Original reads it anew instead of showing the earlier picture.
+#[test]
+fn fa2_a_held_original_of_a_file_that_changed_is_read_anew() {
+    let fake = fake("original-changed");
+    let (_engine, mut source, _store, dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(source.original(harbour).is_some());
+
+    // The file's row moves on (a new version came in): the next read of the library sees it.
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", noon(0, 0) + 600, false);
+    drop(db);
+    source.refresh();
+    settle(&mut source);
+    assert!(
+        source.original(harbour).is_none(),
+        "the earlier version's picture is not held any more"
+    );
+
+    source.fetch_says = Some(Box::new(|_, _| Ok(png())));
+    assert!(source.download_original(harbour));
+    originals_until(&mut source, |answered| {
+        answered.contains(&OriginalAnswer::Done(harbour))
+    });
+    assert!(source.fetch_says.is_none(), "the new version was read anew");
+}

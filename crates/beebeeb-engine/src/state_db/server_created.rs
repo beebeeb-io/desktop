@@ -36,17 +36,32 @@ impl StateDb {
         Ok(at.flatten())
     }
 
-    /// [`StateDb::file_overview_rows`] with each row's `server_created_at`, from the same read.
+    /// [`StateDb::file_overview_rows`] with each row's `server_created_at`, from the same read. A handle that read the
+    /// database before a writer added the column (an older database opened for reading first) gives every row none:
+    /// the library is dated by the modified time until the column is there.
     pub fn file_overview_rows_dated(&self) -> Result<Vec<(FileEntry, bool, Option<i64>)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {FILE_OVERVIEW_COLUMNS}, server_created_at FROM files ORDER BY path ASC"
-        ))?;
-        let rows = stmt.query_map([], |row| {
-            let (entry, pinned) = file_overview_row(row)?;
-            Ok((entry, pinned, row.get::<_, Option<i64>>(11)?))
-        })?;
-        rows.collect()
+        // SQLite may only notice the missing column when the statement runs (a handle whose schema is older than the
+        // file's re-prepares it then), so the whole read is the attempt, not the prepare alone.
+        let dated = || -> Result<Vec<(FileEntry, bool, Option<i64>)>> {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_OVERVIEW_COLUMNS}, server_created_at FROM files ORDER BY path ASC"
+            ))?;
+            let rows = stmt.query_map([], |row| {
+                let (entry, pinned) = file_overview_row(row)?;
+                Ok((entry, pinned, row.get::<_, Option<i64>>(11)?))
+            })?;
+            rows.collect()
+        };
+        match dated() {
+            Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message.contains("no such column") => {
+                let mut stmt = conn.prepare(&format!("SELECT {FILE_OVERVIEW_COLUMNS} FROM files ORDER BY path ASC"))?;
+                let rows = stmt.query_map([], file_overview_row)?;
+                rows.map(|row| row.map(|(entry, pinned)| (entry, pinned, None)))
+                    .collect()
+            }
+            other => other,
+        }
     }
 }
 
@@ -97,6 +112,21 @@ mod tests {
             .map(|(entry, _, at)| (entry.file_id.as_str(), entry.modified_at, *at))
             .collect();
         assert_eq!(dated, [("a", 100, Some(42)), ("b", 200, None)]);
+    }
+
+    #[test]
+    fn a_handle_that_read_before_the_column_was_added_dates_nothing_and_reads_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        db.upsert_file(&row("a", "Camera/a.jpg", 100)).unwrap();
+        // Another connection takes the column away (the database as an older build left it) under the open handle.
+        rusqlite::Connection::open(dir.path().join("state.db"))
+            .unwrap()
+            .execute("ALTER TABLE files DROP COLUMN server_created_at", [])
+            .unwrap();
+        let rows = db.file_overview_rows_dated().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0.file_id.as_str(), rows[0].2), ("a", None));
     }
 
     #[test]

@@ -1178,6 +1178,10 @@ impl<C: CredentialStores> EnginePhotos<C> {
                     .is_some_and(|was| *was != (photo.modified_at, photo.versions, photo.bytes))
                 {
                     self.thumbs.drop_file(&photo.id);
+                    // Its original held decoded is the earlier version's too: pressing Original again reads it anew.
+                    if let Some(job) = self.original.take_if(|job| job.file_id == photo.id) {
+                        job.cancel.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
