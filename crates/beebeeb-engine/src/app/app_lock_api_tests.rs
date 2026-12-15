@@ -296,6 +296,37 @@ fn a_mac_that_has_had_touch_id_keeps_its_lock_when_its_sensor_goes() {
     );
 }
 
+/// A store that refuses the mark is asked again at the next read, and this run remembers by itself: the lock stays
+/// on when the sensor goes, and the mark is there once the store takes it.
+#[test]
+fn a_store_that_refuses_the_touch_id_mark_is_asked_again_and_the_run_remembers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    let turn = engine.session_turn();
+    let touch_id = Arc::new(AtomicBool::new(true));
+    let seen = touch_id.clone();
+    engine.ask_mac_touch_with(move || seen.load(Ordering::SeqCst));
+    credentials.fail_lock_writes(true);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    assert_eq!(entry(&credentials, LockFlag::TouchSeen), None, "the store refused it");
+    // The sensor goes while the store still refuses: this run remembers.
+    touch_id.store(false, Ordering::SeqCst);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    assert_eq!(entry(&credentials, LockFlag::TouchSeen), None);
+    // The store takes writes again: the next read keeps it, with the sensor still out of reach.
+    credentials.fail_lock_writes(false);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    assert_eq!(
+        entry(&credentials, LockFlag::TouchSeen).as_deref(),
+        Some(&b"1"[..]),
+        "kept for the next start"
+    );
+}
+
 /// The mark alone decides after a restart, and a store that will not say counts as "it could": the safe side is the
 /// lock that stays on.
 #[test]

@@ -3,12 +3,14 @@
 //!
 //! The default, for a person who never chose, is core's (`flows::app_lock_default`, fix-all 2, item 7a): on, and off
 //! on a Mac without Touch ID, where the lock opens with the typed account password alone. Which Mac that is, is core's
-//! rule too (`flows::mac_app_lock_device`): one on which Touch ID cannot confirm the person now AND never could under
-//! this sign-in. A Mac's host says the first when asked ([`Engine::ask_mac_touch_with`]); the second is this engine's
-//! entry `lock.touch_seen` beside the lock entries, written when Touch ID confirms. So a closed lid, a keyboard
-//! switched off or an answer of the system nobody knows never turns off, with no proof, a lock that was on. Every
-//! read of the setting here goes through [`Engine::app_lock_fact_of`], which is the one place an absent entry gets
-//! its meaning.
+//! rule too (`flows::mac_app_lock_device`): one on which Touch ID cannot confirm the person now AND this engine does
+//! not remember that it could. A Mac's host says the first when asked ([`Engine::ask_mac_touch_with`]); the second is
+//! what this run of the app saw, and the entry `lock.touch_seen` beside the lock entries, written for the stored
+//! session once Touch ID has confirmed. So a closed lid, a keyboard switched off or an answer of the system nobody
+//! knows never turns off, with no proof, a lock that was on. A session whose entry is absent reads as "it never
+//! could": one from a build before the entry, first started while the sensor is out of reach, has the default of a
+//! Mac without Touch ID until Touch ID confirms once while the app runs. Every read of the setting here goes through
+//! [`Engine::app_lock_fact_of`], which is the one place an absent entry gets its meaning.
 //!
 //! As its parent (`lock_password_api.rs`, DECISION 2509) copies the order of core's password path, this file copies
 //! the ORDER of core's `Client::app_lock`, `Client::set_app_lock` and `Client::lock_after_away`
@@ -219,9 +221,11 @@ impl<C: CredentialStores> Engine<C> {
     /// A Mac's host says how to ask whether Touch ID can confirm the person right now. Core's rules make this
     /// computer's kind of it (`flows::mac_app_lock_device`) and, of that, the app lock of a person who never chose
     /// (`flows::app_lock_default`; core's `Client::set_app_lock_device`). Asked at every read of the setting, on the
-    /// worker that reads it, so a finger added later counts without a restart: `probe` answers from what it holds or
+    /// thread that reads it ([`Engine::restore`] and [`Engine::app_lock_when_never_chosen`] on their caller's, the
+    /// rest on workers), so a finger added later counts without a restart: `probe` answers from what it holds or
     /// asks the system briefly, and never waits for a person. Say it before [`Engine::restore`]. Only a Mac's host
-    /// says it: a handle nobody told asks nothing and is every other device, where absent is on.
+    /// says it: a handle nobody told asks nothing, reads no store for it and is every other device, where absent is
+    /// on.
     pub fn ask_mac_touch_with(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
         *self.mac_touch.write().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(probe));
     }
@@ -237,17 +241,21 @@ impl<C: CredentialStores> Engine<C> {
         mac_app_lock_device(touch_now, self.touch_confirmed_before(vault, touch_now))
     }
 
-    /// Whether Touch ID could confirm the person on this Mac at some time: now (then it is kept,
-    /// [`Self::keep_touch_seen`]), earlier in this run of the app, or by the mark `lock.touch_seen` beside the lock
-    /// entries. A mark that cannot be read counts as "it could": the safe side is the lock that stays on.
+    /// Whether Touch ID could confirm the person on this Mac at some time: now, earlier in this run of the app (also
+    /// with nobody signed in, or under another account: it is this Mac that has it), or by the mark `lock.touch_seen`
+    /// beside the lock entries. What this run knows is kept for the session that is stored now
+    /// ([`Self::keep_touch_seen`]), so a restart reads what this run read. A mark that cannot be read counts as "it
+    /// could": the safe side is the lock that stays on.
     fn touch_confirmed_before(&self, vault: &AuthVault<C::Store>, touch_now: bool) -> bool {
         use std::sync::atomic::Ordering;
         if touch_now {
             self.touch_seen.store(true, Ordering::SeqCst);
+        }
+        if self.touch_seen.load(Ordering::SeqCst) {
             self.keep_touch_seen(vault);
             return true;
         }
-        self.touch_seen.load(Ordering::SeqCst) || vault.lock_setting(LockFlag::TouchSeen, false) != Some(false)
+        vault.lock_setting(LockFlag::TouchSeen, false) != Some(false)
     }
 
     /// WRITES the mark `lock.touch_seen` beside the lock entries of the session stored on this Mac, unless it is
@@ -275,7 +283,9 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// What app lock is on this computer while the person never chose: core's default for it (a first run draws its
-    /// switch from it). Reads the mark of [`Self::app_lock_device_of`], never the setting.
+    /// switch from it). Never reads the setting. On a Mac it asks the host's probe and reads the credential store
+    /// for the mark of [`Self::app_lock_device_of`], which it may also write ([`Self::keep_touch_seen`]); everywhere
+    /// else it reads nothing.
     pub fn app_lock_when_never_chosen(&self) -> bool {
         app_lock_default(self.app_lock_device())
     }
