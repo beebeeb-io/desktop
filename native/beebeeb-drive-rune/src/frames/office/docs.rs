@@ -85,6 +85,10 @@ pub struct DocBody {
     pub reveal: Option<(u32, f32, f32)>,
     /// The zoom is the fit-page one (DM-235): it follows the stage's size until the user picks a zoom himself.
     pub fit: bool,
+    /// Where the stage stood when a lock of the screen covered the window (item 7b), in points from the top of its content:
+    /// the stage is mounted again from the top when the lock screen goes, and goes back to this once
+    /// (`docs_scroll::viewport`). `None`: nothing to go back to.
+    pub restore: Option<f32>,
 }
 
 /// Counts only, never a heading or a word.
@@ -112,6 +116,7 @@ impl DocBody {
             scroll_y: 0.0,
             reveal: None,
             fit: true,
+            restore: None,
         }
     }
 

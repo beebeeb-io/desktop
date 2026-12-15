@@ -314,7 +314,9 @@ fn a_refused_sign_out_stays_on_the_confirm_and_says_why() {
     assert_eq!(rt.state.account.dialog, None);
     tab_to(&mut rt, "item-3-0");
     key(&mut rt, Key::Enter);
-    assert!(says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out Drive on this PC only.")));
+    assert!(
+        says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out this PC only."))
+    );
 }
 
 /// A sign-out that is out: the confirm says so, takes no press and no Esc, and nothing is shown as signed out.
@@ -523,6 +525,98 @@ fn a_pane_without_an_answer_is_loading_empty_or_failed_with_a_retry() {
     let failed = drawn(PaneState::Failed);
     assert!(failed.contains("account-state-retry"), "Try again is drawn");
     assert!(failed.contains("Beebeeb didn't answer."), "the reason is said");
+}
+
+/// Fix-all 2, item 15a (run-2 row "12-session | sign out"): the confirm said "This signs out Drive on this Mac only.
+/// Drive, VPN, Chat and Mail stay signed in. ... signing in again opens it." The Mac app is Drive alone, and a
+/// sign-in after a sign-out asks for the master key again (the sign-out removes the key this computer kept). It now
+/// says: this computer only, the other devices stay, the data stays, and the key is asked for again.
+#[test]
+fn the_sign_out_confirm_says_what_the_sign_out_does_and_promises_no_other_app() {
+    let rt = sign_out_page(SignOutMode::Refused);
+    let words = says(&rt, "dlg-text-0");
+    assert_eq!(
+        words,
+        beebeeb_engine::os_words::for_this_os(
+            "This signs out this PC only. Your other devices stay signed in. Your data stays encrypted on this PC; \
+             to open it again, sign in and enter your master key (12 words)."
+        )
+    );
+    for product in ["VPN", "Chat", "Mail", "Pass", "Drive"] {
+        assert!(!words.contains(product), "the confirm names {product}: {words}");
+    }
+    // The section's own line says the same, and names Drive once.
+    let page = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        page.contains(&beebeeb_engine::os_words::for_this_os(
+            "Signing out of Drive signs out this PC only."
+        )),
+        "{page}"
+    );
+}
+
+/// The "all apps" confirm (drawn only where a source can do it) promises Drive and Pass alone, and the same key rule.
+#[test]
+fn the_all_apps_confirm_promises_no_app_this_one_does_not_have() {
+    let rt = super::tests::runtime("DW-S02a");
+    let words = says(&rt, "dlg-text-0");
+    assert_eq!(
+        words,
+        beebeeb_engine::os_words::for_this_os(
+            "Drive and Pass on this PC are signed out. Their data stays encrypted on this PC; to open it again, sign in \
+             and enter your master key (12 words). Your other devices stay signed in."
+        )
+    );
+    for product in ["VPN", "Chat", "Mail"] {
+        assert!(!words.contains(product), "{words}");
+    }
+}
+
+/// Fix-all 2, item 15c: "Confirm it's you" (the password step of Lock Beebeeb) is the account forms' field: a press on
+/// its edge, where no text goes, puts the keyboard in the input, as a press on the text does.
+#[test]
+fn a_press_on_the_edge_of_the_confirm_its_you_field_puts_the_keyboard_in_it() {
+    let (_, scene) = super::app_lock_password::SCENES
+        .iter()
+        .find(|(name, _)| *name == "APPLOCK-password")
+        .expect("the step's scene");
+    let mut state = init();
+    scene(&mut state);
+    let mut rt = window(state);
+    tab_to(&mut rt, "btn-0");
+    assert_ne!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+            .as_deref(),
+        Some(super::form::CURRENT_KEY)
+    );
+    let well = info(&rt, "field-0").rect;
+    for (what, x) in [
+        ("its left edge", well[0] + 2.0),
+        ("its right edge", well[0] + well[2] - 2.0),
+    ] {
+        tab_to(&mut rt, "btn-0");
+        let y = well[1] + well[3] / 2.0;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+                .as_deref(),
+            Some(super::form::CURRENT_KEY),
+            "a press on {what} of the password field leaves the keyboard elsewhere"
+        );
+    }
 }
 
 // ---- What the real engine says of an account, and while it is reading (`engine_host/account_security.rs`) ----

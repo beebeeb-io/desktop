@@ -33,6 +33,8 @@ const RATE_LIMITED: u8 = 1;
 const NO_ANSWER: u8 = 2;
 const BAD_GATEWAY: u8 = 3;
 const SERVER_ERROR: u8 = 4;
+const UNAVAILABLE: u8 = 5;
+const GATEWAY_TIMEOUT: u8 = 6;
 
 type Source = EngineSignInSource<MemoryCredentials>;
 
@@ -73,6 +75,8 @@ struct Fake {
     sign_in: Arc<AtomicU8>,
     code: Arc<AtomicU8>,
     step_up: Arc<AtomicU8>,
+    /// How the twelve words' proof (`/auth/verify-recovery-check`) answers.
+    phrase: Arc<AtomicU8>,
     /// The code step waits here before it answers.
     code_door: Arc<Door>,
 }
@@ -90,6 +94,8 @@ fn refused(mode: u8) -> Option<Reply> {
         RATE_LIMITED => Some(Reply::error(429, "rate_limited")),
         NO_ANSWER => Some(Reply::hang_up()),
         BAD_GATEWAY => Some(Reply::error(502, "bad_gateway")),
+        UNAVAILABLE => Some(Reply::error(503, "unavailable")),
+        GATEWAY_TIMEOUT => Some(Reply::error(504, "gateway_timeout")),
         SERVER_ERROR => Some(Reply::error(500, "server_error")),
         _ => None,
     }
@@ -100,8 +106,9 @@ fn fake(tag: &str) -> Fake {
     let (second, _) = FakeAccount::register(&format!("{tag}-two@example.eu"), PASSWORD, TEST_PHRASE);
     let (first, second) = (Arc::new(first), Arc::new(second));
     let (one, two): (Handler, Handler) = (account_handler(first.clone()), account_handler(second.clone()));
-    let (two_factor, sign_in, code, step_up, code_door) = (
+    let (two_factor, sign_in, code, step_up, phrase, code_door) = (
         Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU8::new(ANSWERS)),
         Arc::new(AtomicU8::new(ANSWERS)),
         Arc::new(AtomicU8::new(ANSWERS)),
         Arc::new(AtomicU8::new(ANSWERS)),
@@ -109,11 +116,12 @@ fn fake(tag: &str) -> Fake {
     );
     code_door.open();
     let (first_in, second_in) = (first.clone(), second.clone());
-    let (two_factor_in, sign_in_in, code_in, step_up_in, door_in) = (
+    let (two_factor_in, sign_in_in, code_in, step_up_in, phrase_in, door_in) = (
         two_factor.clone(),
         sign_in.clone(),
         code.clone(),
         step_up.clone(),
+        phrase.clone(),
         code_door.clone(),
     );
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
@@ -201,6 +209,9 @@ fn fake(tag: &str) -> Fake {
             "POST /api/v1/auth/verify-recovery-check" => {
                 // The phrase's proof waits at the same door as the code step.
                 door_in.pass();
+                if let Some(reply) = refused(phrase_in.load(Ordering::SeqCst)) {
+                    return reply;
+                }
                 if req.bearer() == Some(second_in.session_token.as_str()) {
                     two(req)
                 } else {
@@ -219,6 +230,7 @@ fn fake(tag: &str) -> Fake {
         sign_in,
         code,
         step_up,
+        phrase,
         code_door,
     }
 }
@@ -431,17 +443,20 @@ fn a_server_that_does_not_answer_is_offline_at_every_step() {
 }
 
 /// The 2026-12-14 real run: the proxy in front of the API answered 502, and the screen said "We couldn't sign you
-/// in" after 46 s. A gateway, a refused connection and a hang-up are the offline words, promptly; the API's own 500
-/// keeps the generic words; a wrong password stays a wrong password.
+/// in" after 46 s. A gateway is "Beebeeb can't be reached" and a refused connection and a hang-up are the offline
+/// words, promptly; the API's own 500 keeps the generic words; a wrong password stays a wrong password.
 #[test]
 fn an_unreachable_server_is_offline_within_seconds_and_never_a_wrong_password() {
     let fake = fake("gateway");
     let (_engine, mut source) = source(&fake);
-    for mode in [BAD_GATEWAY, NO_ANSWER] {
+    for (mode, said) in [
+        (BAD_GATEWAY, SignInProblem::Unreachable),
+        (NO_ANSWER, SignInProblem::Offline),
+    ] {
         fake.sign_in.store(mode, Ordering::SeqCst);
         let began = Instant::now();
         source.begin_sign_in(&fake.first.email, PASSWORD);
-        assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Offline)));
+        assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(said)));
         assert!(
             began.elapsed() < Duration::from_secs(5),
             "mode {mode}: {:?}",
@@ -455,6 +470,94 @@ fn an_unreachable_server_is_offline_within_seconds_and_never_a_wrong_password() 
     source.begin_sign_in(&fake.first.email, "not the password at all");
     assert_eq!(next(&mut source), SignInEvent::SignedIn(Err(SignInProblem::Invalid)));
     assert_eq!(source.gate(), GateState::SignedOut);
+}
+
+/// Fix-all 2, item 15b (run 2 and run 3): a gateway or proxy in front of the API that answers 502, 503 or 504 means
+/// this computer is online and Beebeeb cannot be reached: ONE problem at every step that asks the server (the
+/// password, the code, the twelve words), promptly, said as that and never as the generic failure or as "offline". A
+/// request that got no answer at all (a hang-up here) stays "offline", and the API's own 500 stays the generic failure.
+/// The twelve words' step read a gateway's answer as a failed check ("The master key check didn't finish") until now.
+#[test]
+fn a_gateway_that_says_the_api_is_down_is_unreachable_at_the_password_the_code_and_the_twelve_words() {
+    for (mode, what, unreachable) in [
+        (BAD_GATEWAY, "a 502", true),
+        (UNAVAILABLE, "a 503", true),
+        (GATEWAY_TIMEOUT, "a 504", true),
+        (NO_ANSWER, "a hang-up", false),
+    ] {
+        let (password, code, phrase) = if unreachable {
+            (
+                SignInProblem::Unreachable,
+                TwoFactorProblem::Unreachable,
+                PhraseProblem::Unreachable,
+            )
+        } else {
+            (
+                SignInProblem::Offline,
+                TwoFactorProblem::Offline,
+                PhraseProblem::Offline,
+            )
+        };
+        let fake = fake("no-answer");
+        fake.two_factor.store(true, Ordering::SeqCst);
+        let (_engine, mut source) = source(&fake);
+        // The password's two legs.
+        fake.sign_in.store(mode, Ordering::SeqCst);
+        let began = Instant::now();
+        source.begin_sign_in(&fake.first.email, PASSWORD);
+        assert_eq!(
+            next(&mut source),
+            SignInEvent::SignedIn(Err(password)),
+            "{what}: the password"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{what}: {:?}",
+            began.elapsed()
+        );
+        fake.sign_in.store(ANSWERS, Ordering::SeqCst);
+        // The code.
+        source.begin_sign_in(&fake.first.email, PASSWORD);
+        assert_eq!(next(&mut source), SignInEvent::SignedIn(Ok(NextAfterSignIn::TwoFactor)));
+        fake.code.store(mode, Ordering::SeqCst);
+        source.begin_two_factor(TOTP, CodeKind::Authenticator);
+        assert_eq!(next(&mut source), SignInEvent::TwoFactor(Err(code)), "{what}: the code");
+        fake.code.store(ANSWERS, Ordering::SeqCst);
+        source.begin_two_factor(TOTP, CodeKind::Authenticator);
+        assert_eq!(
+            next(&mut source),
+            SignInEvent::TwoFactor(Ok(NextAfterSignIn::RecoveryPhrase))
+        );
+        // The twelve words ("Set up this device"): the proof of the key is asked of the server.
+        fake.phrase.store(mode, Ordering::SeqCst);
+        source.begin_restore(&words(TEST_PHRASE));
+        assert_eq!(
+            next(&mut source),
+            SignInEvent::PhraseRestored(Err(phrase)),
+            "{what}: the twelve words"
+        );
+        assert_eq!(
+            source.gate(),
+            GateState::NeedsRecoveryPhrase,
+            "{what}: nothing was unlocked"
+        );
+        // The server's own 500 is its answer: the check did not finish, which the step says as that.
+        fake.phrase.store(SERVER_ERROR, Ordering::SeqCst);
+        source.begin_restore(&words(TEST_PHRASE));
+        assert_eq!(
+            next(&mut source),
+            SignInEvent::PhraseRestored(Err(PhraseProblem::Other)),
+            "{what}: a 500 stays the generic failure"
+        );
+        // And once the server answers, the same words open.
+        fake.phrase.store(ANSWERS, Ordering::SeqCst);
+        source.begin_restore(&words(TEST_PHRASE));
+        assert_eq!(
+            next(&mut source),
+            SignInEvent::PhraseRestored(Ok(NextAfterSignIn::Drive)),
+            "{what}: the same words open once the server answers"
+        );
+    }
 }
 
 #[test]

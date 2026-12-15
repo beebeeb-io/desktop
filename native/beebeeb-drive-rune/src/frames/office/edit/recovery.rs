@@ -215,7 +215,17 @@ fn keep_both(s: &mut State) {
 /// many files (its toast); an open file says it too, with its name when it is the one. Opening such a file offers
 /// Restore and Discard ([`Banner::Offer`]).
 pub fn on_unlocked(s: &mut State, tx: &mut Tx) {
-    let pending = viewers::office_over::recovery_pending(s);
+    let mut pending = viewers::office_over::recovery_pending(s);
+    // The document a lock of the screen held open is still in its editing session: its text is in the editor, and the
+    // copy kept for it is that session's own (the snapshot, the lock's last text), gone with a save or a discard.
+    // Nothing was set aside, so nothing is said about it (a vault lock closes the document: its copy is announced).
+    if let Some(ui) = viewers::ui(s)
+        && ui.take_kept_over_lock()
+        && ui.office.edit.is_some()
+    {
+        let open = ui.file.id.clone();
+        pending.retain(|(id, _)| *id != open);
+    }
     if pending.is_empty() {
         return;
     }

@@ -143,6 +143,10 @@ pub(super) struct Shown {
     pub(super) inbox: Option<mpsc::Receiver<Read>>,
     pub(super) view: Option<OfficeView>,
     pub(super) ended: bool,
+    /// The turn of the screen lock this document is held across (`viewer_lock.rs`, item 7b): the renderer, the pictures and
+    /// the editor's state stay as they are while the screen is locked, and are stamped for the session when the SAME
+    /// lock opens.
+    pub(super) kept_at: Option<SessionGeneration>,
     /// On a Mac: the document opened (a page, a sheet or a slide came). Until then a stop is a start that failed, and
     /// Quick Look shows the file (dm-84).
     #[cfg(target_os = "macos")]
@@ -163,6 +167,85 @@ impl Shown {
 }
 
 impl<E: ViewerEngine> EngineViewerSource<E> {
+    /// Item 7b: whether the screen lock holds this Office file as it is (the renderer is up and it is the same account).
+    /// `None`: another file is open here, the generic rule asks.
+    pub(in crate::engine_host::viewer) fn office_kept_across_screen_lock(&self, file_id: &str) -> Option<bool> {
+        let shown = self.office.shown.as_ref().filter(|shown| shown.file_id == file_id)?;
+        Some(
+            !shown.ended
+                && shown.view.is_some()
+                && self.lock_holds(shown.kept_at)
+                && self.engine.account() == shown.account,
+        )
+    }
+
+    /// Item 7b: the poll's look at an Office document whose session moved on at a lock of the screen. While the screen
+    /// is locked the renderer stays up with the editor's state in it (typed text, selection, undo, zoom, scroll are
+    /// the document's and the window's, none of them dropped), the pictures stay, nothing is polled and nothing is
+    /// handed to the window, which draws the lock screen. When the SAME lock opens (its turn, no closed vault, no
+    /// sign-out in between) the document is stamped for the session now: its recovery blobs, the engine's opening of
+    /// the file and the version facts. A save that was waiting for the editor's bytes ends as not done, as before
+    /// (its turn is gone), and is said so.
+    pub(in crate::engine_host::viewer) fn office_across_screen_lock(
+        &mut self,
+        file_id: &str,
+    ) -> super::super::lock::Across {
+        use super::super::lock::Across;
+        let engine = self.engine.clone();
+        let locked = engine.screen_locked();
+        let Some(shown) = self
+            .office
+            .shown
+            .as_mut()
+            .filter(|shown| shown.file_id == file_id && !shown.ended)
+        else {
+            return Across::Not;
+        };
+        // The common case, every frame: no lock, none held.
+        if !locked && shown.kept_at.is_none() {
+            return Across::Not;
+        }
+        let same_account = engine.has_session() && engine.account() == shown.account;
+        if !(same_account && shown.view.is_some()) {
+            shown.kept_at = None;
+            return Across::Not;
+        }
+        if locked {
+            let first = shown.kept_at.is_none();
+            shown.kept_at = Some(engine.session_turn());
+            if first {
+                crate::engine_host::lock_log::kept_open_file();
+                // A save that waited for the editor's bytes cannot get them under a turn that is gone.
+                self.office_fail_save();
+            }
+            return Across::Covered;
+        }
+        let Some(turn) = shown.kept_at.take() else {
+            return Across::Not;
+        };
+        if !(engine.screen_open() && engine.session_turn() == turn) {
+            return Across::Not;
+        }
+        shown.session = turn;
+        if let Some(view) = shown.view.as_mut() {
+            view.rebind_session(turn);
+        }
+        // The engine's opening of the file (the saves and the version facts) is the session's now.
+        if let Some(opening) = self.open.as_mut().filter(|opening| opening.file_id == file_id) {
+            let epoch = engine.begin_opening(turn, file_id);
+            opening.session = turn;
+            opening.epoch = epoch;
+            shown.epoch = epoch;
+            if let Some(edit) = engine.edit_facts(turn, file_id, epoch) {
+                opening.edit = Some(edit);
+            }
+            self.changes.openings += 1;
+            opening.serial = self.changes.openings;
+        }
+        crate::engine_host::lock_log::back_as_it_was();
+        Across::Back
+    }
+
     /// Where an Office file goes, under this source's switches. `None`: not an Office file, or the viewer is off.
     pub(in crate::engine_host::viewer) fn office_route(&self, name: &str) -> Option<OfficeRoute> {
         kinds::office_route_with(name, self.office.on, self.office.ships)
@@ -308,6 +391,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             inbox: Some(inbox),
             view: None,
             ended: false,
+            kept_at: None,
             #[cfg(target_os = "macos")]
             mac_opened: false,
         });
@@ -335,6 +419,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     /// The poll's Office arm. `None`: no Office file of this id is open here (the rest of the poll runs).
     pub(in crate::engine_host::viewer) fn office_poll(&mut self, file_id: &str) -> Option<Option<Body>> {
+        self.office.shown.as_ref().filter(|shown| shown.file_id == file_id)?;
+        // A lock of the screen covers the document and does not close it (item 7b): nothing moves while it holds, and
+        // the same lock opening takes the document up again for the session now.
+        if self.office_across_screen_lock(file_id) == super::super::lock::Across::Covered {
+            return Some(None);
+        }
         let shown = self.office.shown.as_mut().filter(|shown| shown.file_id == file_id)?;
         if shown.ended {
             return Some(None);

@@ -744,3 +744,51 @@ fn the_compare_view_keeps_tab_inside_and_gives_focus_back_to_compare() {
     assert_eq!(count(&rt, "sheet"), 0);
     assert_eq!(focused(&rt).as_deref(), Some("btn-0"), "focus returns to Compare");
 }
+
+/// Fix-all 2, item 7a: step 2 asked for "Touch ID" and said "Your Mac's password works if Touch ID doesn't" on a Mac with
+/// no Touch ID, and on a Mac with it the second half is not what happens (the way in after a finger is not recognised is
+/// the account's password, not the Mac's login). It says what opens the lock on this computer.
+#[test]
+fn the_lock_step_says_how_the_lock_opens_on_a_computer_with_and_without_touch() {
+    let said = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .flat_map(|e| [e.text, e.label])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        let words = said(&runtime("DW-0202"));
+        assert!(
+            words.contains(&beebeeb_engine::os_words::for_this_os(
+                "Ask for your account password when you open the app, so nobody else can look through your files on this PC."
+            )),
+            "{words}"
+        );
+        if cfg!(target_os = "macos") {
+            assert!(words.contains("Opens with your account password"), "{words}");
+        }
+        assert!(
+            !words.contains("Touch ID") && !words.contains("Windows Hello"),
+            "{words}"
+        );
+        assert!(!words.contains("Your Mac's password"), "{words}");
+    }
+    let words = said(&runtime("DW-0202"));
+    assert!(
+        words.contains(&beebeeb_engine::os_words::for_this_os(
+            "Ask for Windows Hello when you open the app, so nobody else can look through your files on this PC."
+        )),
+        "{words}"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            words.contains("Your account password works if Touch ID doesn't"),
+            "{words}"
+        );
+        assert!(!words.contains("Your Mac's password"), "{words}");
+    }
+}

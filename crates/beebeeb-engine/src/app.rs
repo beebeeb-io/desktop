@@ -603,8 +603,9 @@ impl<C: CredentialStores> Engine<C> {
             // A new password step replaces a half-done one: its challenge, stretch and held recovery go first.
             self.forget_half_done_sign_in();
             let email = account_binding::canonical_email(email);
-            // The legs as a whole end after the network's own bound: a person waiting is told "offline", not left on
-            // "Unlocking vault" while a proxy holds the request (each request also ends after 30 s).
+            // The legs as a whole end after the network's own bound: a person waiting is told Beebeeb cannot be reached
+            // (a proxy holds the request: this computer is online), not left on "Unlocking vault" (each request also
+            // ends after 30 s, which is "offline": no answer at all).
             let legs = tokio::time::timeout(
                 SIGN_IN_LEGS_WITHIN,
                 password::password_legs(
@@ -614,7 +615,7 @@ impl<C: CredentialStores> Engine<C> {
                 ),
             )
             .await
-            .unwrap_or_else(|_| Err(auth_transport::OFFLINE.to_string()))
+            .unwrap_or_else(|_| Err(auth_transport::UNREACHABLE.to_string()))
             .map_err(|code| self.problem(&code))?;
             // The server accepted this password: stretch it for the screen lock's check record (`lock_password_api`).
             self.stretch_for_sign_in(&email, &password);
@@ -1266,7 +1267,7 @@ async fn fetch_profile(client: &reqwest::Client, base: &str, token: &str) -> Res
         .await
         .map_err(|_| auth_transport::OFFLINE.to_string())?;
     if password::is_gateway_down(response.status().as_u16()) {
-        return Err(auth_transport::OFFLINE.to_string());
+        return Err(auth_transport::UNREACHABLE.to_string());
     }
     if !response.status().is_success() {
         return Err("session_not_verified".to_string());

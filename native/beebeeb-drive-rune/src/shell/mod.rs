@@ -26,6 +26,7 @@ mod a11y_walk_tests;
 pub mod autostart;
 pub mod capture_setting;
 pub mod away;
+pub mod biometrics;
 // The transport is Windows-only (`platform/windows_control.rs`); the protocol is tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod control;

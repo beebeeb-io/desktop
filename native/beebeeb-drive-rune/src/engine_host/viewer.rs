@@ -94,6 +94,9 @@ pub const PAGES_KEPT: usize = 6;
 
 #[path = "viewer_change.rs"]
 mod change;
+// Fix-all 2, item 7b: a lock of the screen covers an open file and does not close it.
+#[path = "viewer_lock.rs"]
+mod lock;
 // Task 2530: This PC's Keep both names this PC as the viewer's does.
 pub(super) use change::this_pc;
 #[path = "viewer_read.rs"]
@@ -183,6 +186,12 @@ pub trait ViewerEngine: Send + Sync + 'static {
     /// the session in memory, so [`ViewerEngine::has_session`] alone does not say it.
     fn screen_open(&self) -> bool {
         self.has_session()
+    }
+    /// The screen is locked ([`Engine::lock_state`] is `ScreenLocked`): the account is still signed in and its key is
+    /// still in memory, the window shows nothing of it. A file the window holds stays held, covered, until the screen
+    /// opens again (`viewer_lock.rs`). Never waits. Default: no.
+    fn screen_locked(&self) -> bool {
+        false
     }
     /// [`Engine::edit_facts_for`], for the engine's opening `opening` ([`ViewerEngine::begin_opening`]). `None`: not
     /// read (the switch and the editor are not offered).
@@ -581,6 +590,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         super::away::screen_open(&self.engine)
     }
 
+    fn screen_locked(&self) -> bool {
+        super::away::holds_across_screen_lock(&self.engine)
+    }
+
     fn wake(&self) {
         self.engine.wake_host();
     }
@@ -799,6 +812,9 @@ struct Opening {
     /// What the local state said at the open: the version, whether the file is kept, whether it may be changed.
     /// `None`: not read.
     edit: Option<EditFacts>,
+    /// The turn of the screen lock this opening is held across (`viewer_lock.rs`): what the window holds of the file
+    /// stays held while the screen is locked, and is taken up again for the session when the SAME lock opens.
+    kept_at: Option<SessionGeneration>,
     /// The version the view holds, or was told of by a banner: a read past it is a version this opening did not make
     /// (another device's, or an earlier opening's on this PC). Only the window's thread writes it
     /// (`viewer_change::weigh`); it never goes down.
@@ -1174,6 +1190,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // Read for the session of this open, from the local state alone, BEFORE the content: the version the
             // view is labelled with is never newer than its bytes.
             edit: self.engine.edit_facts(session, file_id, epoch),
+            kept_at: None,
             seen: 0,
             serial: self.changes.openings,
             epoch,
@@ -1387,12 +1404,20 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.begin(file_id)
     }
 
+    fn kept_across_lock(&self, file_id: &str) -> bool {
+        self.kept_across_screen_lock(file_id)
+    }
+
     fn poll(&mut self, file_id: &str) -> Option<Body> {
         if let Some(body) = self.media_poll(file_id) {
             return Some(body);
         }
         if let Some(answer) = self.office_poll(file_id) {
             return answer;
+        }
+        // A lock of the screen: what is held stays held, covered; the same lock opening takes it up again.
+        if self.across_screen_lock(file_id) == lock::Across::Covered {
+            return None;
         }
         let opening = self.open.as_mut().filter(|opening| opening.file_id == file_id)?;
         let same_account = self.engine.has_session() && self.engine.account() == opening.account;

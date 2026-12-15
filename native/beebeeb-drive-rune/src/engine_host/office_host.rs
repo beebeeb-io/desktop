@@ -228,16 +228,20 @@ pub fn kill_all(why: CloseWhy) {
 /// lock itself is never held longer, and what is not sealed by then is not kept.
 pub const LOCK_FLUSH_BUDGET: Duration = Duration::from_millis(1_500);
 
-/// What the engine's session end calls (`office_session_end`): a lock seals every open editor's unsaved work within
-/// [`LOCK_FLUSH_BUDGET`]; a sign-out ends every helper first (no snapshot lands after the wipe that follows).
+/// What the engine's session end calls (`office_session_end`): a closed vault (the key leaves memory) seals every open
+/// editor's unsaved work within [`LOCK_FLUSH_BUDGET`] (the shell then ends the helpers: `end_session`); a LOCK OF THE
+/// SCREEN seals the same work and keeps the helpers (the key stays in memory, and so does the document: the lock covers
+/// the window and does not close what is open in it, item 7b; the helper is stamped for the session again when the same
+/// lock opens); a sign-out ends every helper first (no snapshot lands after the wipe that follows). The quit's flush
+/// (`shell::host`) is the first of these and ends nothing: a quit that is cancelled goes on with its documents.
 pub fn on_session_end(ending: beebeeb_engine::app::office_session_end::SessionEnding) {
     use beebeeb_engine::app::office_session_end::SessionEnding;
     match ending {
         SessionEnding::Lock => flush_all_in(&PROCESS, LOCK_FLUSH_BUDGET),
-        // The lock already shows: ask now (never waits), wait and close in the background.
+        // The lock already shows: ask now (never waits), wait for the seal in the background; nothing is closed.
         SessionEnding::ScreenLock => {
             let run = screen_lock_begin_in(&PROCESS, LOCK_FLUSH_BUDGET);
-            // A thread that cannot start drops `run`: the helpers close at once, nothing is waited for.
+            // A thread that cannot start drops `run`: nothing is waited for (the seal was asked for and may still land).
             let _ = std::thread::Builder::new()
                 .name("office-screen-lock-flush".into())
                 .spawn(move || run.finish());
@@ -270,7 +274,8 @@ pub(crate) fn flush_all_in(registry: &Registry, budget: Duration) {
 }
 
 /// A screen lock's flush: every live editing host was asked to seal its unsaved work ([`screen_lock_begin_in`]); the
-/// wait, and then the close of every helper that was open at the lock, is [`ScreenLockFlush::finish`] (or its drop).
+/// wait is [`ScreenLockFlush::finish`]. The helpers stay: only an end of the session that the shell asked for during
+/// the flush (a sign-out, another account) closes them, when the flush is over.
 pub(crate) struct ScreenLockFlush {
     registry: &'static Registry,
     open_at_lock: Vec<Arc<Shared>>,
@@ -304,23 +309,21 @@ impl ScreenLockFlush {
 }
 
 impl Drop for ScreenLockFlush {
-    /// Whatever the way out: the helpers that were open at the lock close, with the shell's reason when it asked.
+    /// Whatever the way out: the flush ends. The helpers that were open at the lock stay open (the lock covers the
+    /// document, it does not close it) unless the shell asked for the end of the session while the flush ran: that end
+    /// waited for this one, and its reason closes them now.
     fn drop(&mut self) {
         let why = {
             let mut state = lock(&self.registry.screen);
             state.running = state.running.saturating_sub(1);
-            if state.running > 0 {
-                None
-            } else {
-                Some(state.deferred.take().unwrap_or(CloseWhy::Locked))
-            }
+            if state.running > 0 { None } else { state.deferred.take() }
         };
         for shared in &self.asked {
             shared.flush_end();
         }
-        // While another flush is still running it closes its own (a later lock's) hosts; these close now.
-        for shared in &self.open_at_lock {
-            shared.close(why.unwrap_or(CloseWhy::Locked));
+        // The session ended meanwhile: every helper of the process goes (one opened after this lock too).
+        if let Some(why) = why {
+            kill_all_in(self.registry, why);
         }
     }
 }

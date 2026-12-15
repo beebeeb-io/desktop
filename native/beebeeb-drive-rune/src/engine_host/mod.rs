@@ -44,6 +44,7 @@ use crate::source::{DriveItem, DriveSource, Listing, SourceError, StorageSummary
 pub mod account;
 mod app_lock;
 mod away;
+pub(crate) mod lock_log;
 pub mod finder_prompt;
 pub mod finder_setup;
 mod drive_errors;
@@ -173,6 +174,7 @@ fn map_problem(p: EngineProblem) -> SignInProblem {
         EngineProblem::Invalid => SignInProblem::Invalid,
         EngineProblem::LockedHint => SignInProblem::LockedHint,
         EngineProblem::Offline => SignInProblem::Offline,
+        EngineProblem::Unreachable => SignInProblem::Unreachable,
         EngineProblem::RateLimited { seconds } => SignInProblem::RateLimited { seconds },
         EngineProblem::StaleKey => SignInProblem::StaleKey,
         EngineProblem::Other => SignInProblem::Other,
@@ -189,6 +191,8 @@ fn two_factor_problem(words: &str) -> TwoFactorProblem {
         TwoFactorProblem::Expired
     } else if words == gate::two_factor_error("offline") {
         TwoFactorProblem::Offline
+    } else if words == gate::two_factor_error("unreachable") {
+        TwoFactorProblem::Unreachable
     } else if words == gate::two_factor_error("rate_limited") {
         TwoFactorProblem::RateLimited
     } else {
@@ -206,6 +210,8 @@ fn phrase_problem(words: &str) -> PhraseProblem {
         PhraseProblem::TooManyTries
     } else if words == gate::phrase_error("offline") {
         PhraseProblem::Offline
+    } else if words == gate::phrase_error("unreachable") {
+        PhraseProblem::Unreachable
     } else {
         PhraseProblem::Other
     }
@@ -614,6 +620,7 @@ impl<C: CredentialStores> LiveEngine<C> {
         self.first_run.read(&*self.engine);
     }
 
+
     /// macOS: the app's start of the Finder setup (domain reconcile, lifecycle events). Not part of the Windows
     /// first run: `shell::run` calls it on its own, once, for the instance that is the app.
     pub fn start_finder_setup(&self) {
@@ -921,6 +928,16 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
 
     fn screen_open(&self) -> bool {
         away::screen_open(&self.engine)
+    }
+
+    fn screen_lock_holds(&self) -> bool {
+        away::holds_across_screen_lock(&self.engine)
+    }
+
+    fn log_app_lock(&self) {
+        // The setting is read from this PC's credential store, which may wait on the system: off the window's thread.
+        let engine = self.engine.clone();
+        on_worker("app-lock-log", move || app_lock::log_decision(&engine));
     }
 
     /// The wake cover's sign-in path: the vault's lock (key out of memory), whose way back is the password.

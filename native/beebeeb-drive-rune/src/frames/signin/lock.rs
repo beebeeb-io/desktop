@@ -117,22 +117,23 @@ impl Ui {
             ScreenPasswordOutcome::ServerLimit { wait_ms: None } => {
                 "Beebeeb is checking too many passwords right now. Try again in a moment.".to_string()
             }
-            ScreenPasswordOutcome::LocalCheckOff => concat!(
-                "That password isn't right. ",
-                beebeeb_engine::device_word_cap!(),
-                " no longer checks your password offline: connect to the internet or use ",
-                beebeeb_engine::unlock_name!(),
-                "."
-            )
-            .to_string(),
-            ScreenPasswordOutcome::OfflineNoRecord => concat!(
-                "Beebeeb can't be reached, and ",
-                beebeeb_engine::device_word!(),
-                " can't check your password offline yet. Connect to the internet or use ",
-                beebeeb_engine::unlock_name!(),
-                "."
-            )
-            .to_string(),
+            ScreenPasswordOutcome::LocalCheckOff => format!(
+                concat!(
+                    "That password isn't right. ",
+                    beebeeb_engine::device_word_cap!(),
+                    " no longer checks your password offline: connect to the internet{}."
+                ),
+                crate::shell::biometrics::or_use()
+            ),
+            ScreenPasswordOutcome::OfflineNoRecord => format!(
+                concat!(
+                    "Beebeeb can't be reached, and ",
+                    beebeeb_engine::device_word!(),
+                    " can't check your password offline yet. Connect to the internet{}."
+                ),
+                crate::shell::biometrics::or_use()
+            ),
+            ScreenPasswordOutcome::ServerDown => super::view::UNREACHABLE_UNLOCK.to_string(),
             // These two move to the vault level, whose screen carries the sentence (`lock_notice`).
             ScreenPasswordOutcome::AccountUpgradeNeeded | ScreenPasswordOutcome::SessionEnded => return None,
             ScreenPasswordOutcome::Failed => "Beebeeb couldn't check that password. Nothing was unlocked.".to_string(),

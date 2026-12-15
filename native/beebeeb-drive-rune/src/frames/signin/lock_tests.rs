@@ -614,7 +614,7 @@ fn to_the_screen_password(script: &Script, rt: &mut Runtime<State>) {
 #[test]
 fn screen_password_each_outcome_draws_its_sentence() {
     use ScreenPasswordOutcome as O;
-    let rows: [(O, &str); 7] = [
+    let rows: [(O, &str); 8] = [
         (O::Wrong { wait_ms: 0 }, "That password isn't right."),
         (
             O::ServerLimit { wait_ms: None },
@@ -633,6 +633,10 @@ fn screen_password_each_outcome_draws_its_sentence() {
             &*Box::leak(beebeeb_engine::os_words::for_this_os("Beebeeb can't be reached, and this PC can't check your password offline yet. Connect to the internet or use Windows Hello.").into_boxed_str()),
         ),
         (O::Failed, "Beebeeb couldn't check that password. Nothing was unlocked."),
+        (
+            O::ServerDown,
+            "Beebeeb can't be reached right now. Nothing was unlocked. Try again in a moment.",
+        ),
         (
             O::Wrong { wait_ms: 30_000 },
             "That password isn't right. Try again in 30 seconds.",
@@ -735,4 +739,41 @@ fn closing_the_window_under_a_lock_wipes_the_typed_password_and_leaves_the_code_
     assert_eq!(script.count("sign_in"), 0);
     assert!(ui(&rt).password.text.is_empty());
     assert!(ui(&rt).code.text.is_empty());
+}
+
+/// Fix-all 2, item 7a: two sentences of the lock screen offer Touch ID as the way out when the internet is not there.
+/// On a Mac with none that is no way out: they say to connect, and no more.
+#[test]
+fn screen_password_offline_sentences_offer_touch_id_only_where_there_is_one() {
+    use ScreenPasswordOutcome as O;
+    for (outcome, with, without) in [
+        (
+            O::OfflineNoRecord,
+            "Beebeeb can't be reached, and this PC can't check your password offline yet. Connect to the internet or use Windows Hello.",
+            "Beebeeb can't be reached, and this PC can't check your password offline yet. Connect to the internet.",
+        ),
+        (
+            O::LocalCheckOff,
+            "That password isn't right. This PC no longer checks your password offline: connect to the internet or use Windows Hello.",
+            "That password isn't right. This PC no longer checks your password offline: connect to the internet.",
+        ),
+    ] {
+        let (_, script, mut rt) = window(false);
+        to_the_screen_password(&script, &mut rt);
+        screen_password(&mut rt, &script, outcome);
+        assert!(
+            shows(&rt, &beebeeb_engine::os_words::for_this_os(with)),
+            "{outcome:?}: {:?}",
+            texts(&rt)
+        );
+        let _no_touch = crate::shell::biometrics::force(false);
+        let (_, script, mut rt) = window(false);
+        to_the_screen_password(&script, &mut rt);
+        screen_password(&mut rt, &script, outcome);
+        assert!(
+            shows(&rt, &beebeeb_engine::os_words::for_this_os(without)),
+            "{outcome:?} without touch: {:?}",
+            texts(&rt)
+        );
+    }
 }

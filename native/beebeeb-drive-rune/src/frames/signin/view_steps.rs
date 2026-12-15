@@ -6,7 +6,10 @@ use rune::{col, edit_access, el, row, text, El, Key, Tx};
 
 use super::source::{PhraseProblem, SignInProblem, TwoFactorProblem};
 use super::steps::{Pictured, BACKUP_DIGITS, BACKUP_KEY, CODE_DIGITS, CODE_KEY, WORD_KEYS};
-use super::view::{actions, back, back_as, GENERIC_FAILURE};
+use super::view::{
+    GENERIC_FAILURE, UNREACHABLE_CODE, UNREACHABLE_PHRASE, UNREACHABLE_TITLE, UNREACHABLE_UNLOCK, actions, back,
+    back_as,
+};
 use super::{act, icons, lock, Ui, PASSWORD_KEY};
 use crate::theme::scale::space;
 use crate::theme::tokens::{type_, Theme};
@@ -96,6 +99,15 @@ fn code_banner(k: &mut Keys, problem: TwoFactorProblem, backup: bool, t: &Theme)
             &icons::OFFLINE,
             Some("You're offline"),
             Some("Connect to sign in. Nothing was sent."),
+            true,
+            t,
+        ),
+        TwoFactorProblem::Unreachable => au::banner(
+            k,
+            Tone::Neutral,
+            &icons::OFFLINE,
+            Some(UNREACHABLE_TITLE),
+            Some(UNREACHABLE_CODE),
             true,
             t,
         ),
@@ -283,6 +295,15 @@ fn phrase_banner(k: &mut Keys, problem: &PhraseProblem, t: &Theme) -> El {
             true,
             t,
         ),
+        PhraseProblem::Unreachable => au::banner(
+            k,
+            Tone::Neutral,
+            &icons::OFFLINE,
+            Some(UNREACHABLE_TITLE),
+            Some(UNREACHABLE_PHRASE),
+            true,
+            t,
+        ),
         PhraseProblem::Other => au::banner(k, Tone::Red, &icons::INFO, None, Some(GENERIC_FAILURE), true, t),
     }
 }
@@ -394,10 +415,12 @@ pub fn unlock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let lock = ui.lock_words();
     let screen_sentence = ui.lock_password_sentence();
     let message = ui.unlock_problem().map(|problem| match (lock, problem) {
+        // Said as what they are on the passkey step too, never as the general failure (15b).
+        (_, SignInProblem::Offline) => "You're offline. Beebeeb can't unlock until it can reach the server.",
+        (_, SignInProblem::Unreachable) => UNREACHABLE_UNLOCK,
         // The board gives the passkey step no error of its own: the sign-in form's general words.
         (None, _) | (Some(_), SignInProblem::StaleKey | SignInProblem::Other) => GENERIC_FAILURE,
         (Some(_), SignInProblem::Invalid | SignInProblem::LockedHint) => "That password isn't right.",
-        (Some(_), SignInProblem::Offline) => "You're offline. Beebeeb can't unlock until it can reach the server.",
         (Some(_), SignInProblem::RateLimited { .. }) => "Too many tries. Wait a moment, then try again.",
     });
     let message = screen_sentence.as_deref().or(message);

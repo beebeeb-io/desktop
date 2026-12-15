@@ -261,6 +261,26 @@ fn not_proved(change: Change, unavailable: bool) -> &'static str {
     }
 }
 
+/// The app lock as this run starts, for the log (item 7a, the real-app lane): whether this Mac can confirm by touch,
+/// whether the lock is on, whether that is the rule's default or the person's own choice, and the delay. Nothing is
+/// asked of the person and nothing is written; a start with nobody signed in has decided nothing and says nothing.
+pub(super) fn log_decision<C: CredentialStores + 'static>(engine: &Engine<C>) {
+    use beebeeb_engine::app::lock_api::LockState;
+    if engine.lock_state() == LockState::SignedOut {
+        return;
+    }
+    let turn = engine.session_turn();
+    let on = engine.app_lock_for(turn).ok();
+    let after = engine.lock_after_for(turn).ok().flatten();
+    super::lock_log::app_lock_decision(
+        crate::shell::biometrics::available(),
+        on,
+        engine.app_lock_source(),
+        after,
+        after.map_or(AFTER_NOT_KNOWN, label),
+    );
+}
+
 impl<C: CredentialStores + 'static> AppLockPart<C> {
     pub(super) fn new(engine: Arc<Engine<C>>) -> Self {
         let (tx, rx) = mpsc::channel();

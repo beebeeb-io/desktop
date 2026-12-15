@@ -365,6 +365,30 @@ fn the_gate_closing_mid_navigation_hides_the_account_and_reopens_in_place() {
     );
 }
 
+/// Fix-all 2, item 7a: what the app lock decided is said once for each session that shows up (a start with one, a
+/// sign-in), so the real-app lane reads it in the log without restarting the app; a lock and an unlock are the same one.
+#[test]
+fn the_app_locks_decision_is_logged_once_for_each_session_that_shows_up() {
+    let (engine, _, mut rt) = fixture();
+    let asked = |engine: &FixtureEngine| engine.app_lock_logged();
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "a start with a session says it");
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "the polls after it say nothing more");
+    engine.set_gate(GateState::Locked);
+    settle(&mut rt);
+    engine.set_gate(GateState::Ready);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "a lock and an unlock are the same session");
+    engine.set_gate(GateState::SignedOut);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "signed out: nothing to decide");
+    engine.set_gate(GateState::Ready);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 2, "a sign-in says it again");
+}
+
 #[test]
 fn menu_picks_reach_the_actions_and_the_b_follows() {
     let (engine, platform, mut rt) = fixture();

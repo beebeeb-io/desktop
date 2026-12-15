@@ -37,6 +37,10 @@ const HANGS_UP: u8 = 3;
 const REFUSED_401_ME_LIVES: u8 = 4;
 const STALE_ONCE: u8 = 5;
 const STALE_ALWAYS: u8 = 6;
+const BAD_GATEWAY: u8 = 7;
+const UNAVAILABLE: u8 = 8;
+const GATEWAY_TIMEOUT: u8 = 9;
+const SERVER_500: u8 = 10;
 static MODE: AtomicU8 = AtomicU8::new(ANSWERS);
 static STALES_SENT: AtomicU8 = AtomicU8::new(0);
 /// Run when the finish leg arrives (a test that moves the session while an answer is on its way).
@@ -72,6 +76,10 @@ pub(super) fn server() -> FakeApi {
                     Reply::error(409, "password_proof_stale")
                 }
                 STALE_ALWAYS => Reply::error(409, "password_proof_stale"),
+                BAD_GATEWAY => Reply::error(502, "bad_gateway"),
+                UNAVAILABLE => Reply::error(503, "unavailable"),
+                GATEWAY_TIMEOUT => Reply::error(504, "gateway_timeout"),
+                SERVER_500 => Reply::error(500, "server_error"),
                 _ => account.login_start(&request.json()),
             },
             "POST /api/v1/auth/password-proof/finish" => {
@@ -256,6 +264,49 @@ fn the_servers_own_limit_is_not_a_wrong_try() {
     );
     assert_eq!(failures(&credentials), 1, "the count is what it was before the try");
     assert_eq!(engine.lock_state(), LockState::ScreenLocked);
+}
+
+/// Fix-all 2, item 15b: a gateway that says the API is down (502, 503, 504) is its own outcome, so the lock screen can
+/// say "Beebeeb can't be reached" where it said "could not check". Nothing else changes: it is an answer, so the
+/// local record does not decide (even with a record on file the screen stays locked), no wrong try is counted, and the
+/// API's own 500 stays "could not check".
+#[test]
+fn a_gateway_that_says_the_api_is_down_is_its_own_outcome_and_the_local_record_does_not_decide() {
+    let _one = serial();
+    let api = server();
+    let (engine, credentials) = locked_engine(&api.base);
+    enrolled(&engine, &credentials, T0);
+    assert!(
+        entry(&credentials, LockFlag::ScreenCheck).is_some(),
+        "a record is on file"
+    );
+    for mode in [BAD_GATEWAY, UNAVAILABLE, GATEWAY_TIMEOUT] {
+        MODE.store(mode, Ordering::SeqCst);
+        assert_eq!(
+            engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 1),
+            Ok(ScreenUnlock::ServerDown),
+            "mode {mode}"
+        );
+        assert_eq!(
+            engine.lock_state(),
+            LockState::ScreenLocked,
+            "mode {mode}: still locked"
+        );
+        assert_eq!(failures(&credentials), 0, "mode {mode}: no wrong try was counted");
+    }
+    MODE.store(SERVER_500, Ordering::SeqCst);
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 2),
+        Err(LockRefused::CouldNotCheck),
+        "the API's own 500 is not a gateway"
+    );
+    assert_eq!(failures(&credentials), 0);
+    MODE.store(ANSWERS, Ordering::SeqCst);
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 3),
+        Ok(ScreenUnlock::Opened),
+        "the same password opens when the server answers: nothing was counted against it"
+    );
 }
 
 #[test]

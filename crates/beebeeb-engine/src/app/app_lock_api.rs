@@ -84,6 +84,28 @@ pub enum AppLockRefused {
     NotSaved,
 }
 
+/// Where this PC's app lock setting comes from (for the app's log, fix-all 2, item 7a): nothing is decided by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppLockSource {
+    /// Nothing is stored: core's rule says what an absent entry is (on). The person never chose.
+    Default,
+    /// The person's own choice is stored (a switch they made, on or off).
+    Person,
+    /// An entry is there that is neither value, or the store could not be read: it counts as on.
+    Unreadable,
+}
+
+impl AppLockSource {
+    /// The word the log writes.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Person => "person",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
 /// Delay writes, one at a time (`set_lock_after_for_at`). Taken before the session's write lock's read side, never
 /// while holding it.
 static LOCK_AFTER_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -184,6 +206,16 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AppLockRefused::Overtaken);
         }
         Ok(on)
+    }
+
+    /// Where the app lock setting of this PC comes from: never stored (the rule's default stands), or the person's own
+    /// choice. Read for the log only; the setting itself is [`Engine::app_lock_for`].
+    pub fn app_lock_source(&self) -> AppLockSource {
+        match self.vault().lock_entry(LockFlag::AppLock) {
+            Ok(None) => AppLockSource::Default,
+            Ok(Some(bytes)) if bytes == b"1" || bytes == b"0" => AppLockSource::Person,
+            Ok(Some(_)) | Err(_) => AppLockSource::Unreadable,
+        }
     }
 
     /// Set app lock for the session `session` (core's `Client::set_app_lock`). Turning it on needs nothing; turning
@@ -405,6 +437,9 @@ impl<C: CredentialStores> Engine<C> {
             Judgement::Wait { wait_ms } => Err(AppLockRefused::Wait { wait_ms }),
             Judgement::ServerLimit { wait_ms } => Err(AppLockRefused::ServerLimit { wait_ms }),
             Judgement::OfflineNoRecord => Err(AppLockRefused::Offline),
+            // A gateway that says the API is down judged nothing, as every 5xx did before (this path's words are the
+            // unchanged "was not changed").
+            Judgement::ServerDown => Err(AppLockRefused::CouldNotCheck),
             Judgement::UpgradeNeeded => Err(AppLockRefused::UpgradeNeeded),
             Judgement::SessionEnded => {
                 self.end_session_the_server_refused(session);

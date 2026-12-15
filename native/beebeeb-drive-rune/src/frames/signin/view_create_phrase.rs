@@ -98,7 +98,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     head("Back", 4, "Master key", t)
         .child(au::heading(
             "Your master key",
-            Some("This master key protects Drive, Pass, VPN, Chat and Mail. The same 12 words."),
+            Some("This master key protects Drive and Pass. The same 12 words."),
             false,
             t,
         ))
@@ -259,7 +259,7 @@ pub fn ready(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let email = ui.email.text.trim();
     let line = format!(
         concat!(
-            "{email} works in Drive, Pass, VPN, Chat and Mail. Sign in once on ",
+            "{email} works in Drive and Pass. Sign in once on ",
             beebeeb_engine::device_word!(),
             "; the other apps can continue as {}."
         ),

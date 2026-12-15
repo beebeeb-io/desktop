@@ -385,3 +385,43 @@ fn no_answer_after_cancel_reaches_the_app_lock() {
 /// "Use your password" (no board frame: D-2).
 #[path = "app_lock_password_tests.rs"]
 mod password;
+
+/// Fix-all 2, item 7a: the start says what the app lock decided, for the real-app lane's stderr and file log: whether this
+/// Mac can confirm by touch, whether the lock is on, whether that is the rule's default or the person's own choice,
+/// and the delay. Nothing is asked and nothing is written for it.
+#[test]
+fn the_start_says_what_the_app_lock_decided_and_where_it_came_from() {
+    use crate::engine_host::app_lock::log_decision;
+    use crate::engine_host::lock_log::take_lines;
+    let server = server();
+    let engine = signed_in(&server);
+    let turn = engine.session_turn();
+    let _ = take_lines();
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        log_decision(&engine);
+    }
+    assert_eq!(
+        take_lines(),
+        ["app lock: biometrics=no lock=on source=default after=5 min"],
+        "never chosen: the default, on, and no Touch ID on this Mac"
+    );
+    // The person switched it on themselves: the same words for the lock, a different source.
+    engine.set_app_lock_for(turn, true, None).unwrap();
+    {
+        let _touch = crate::shell::biometrics::force(true);
+        log_decision(&engine);
+    }
+    assert_eq!(
+        take_lines(),
+        ["app lock: biometrics=yes lock=on source=person after=5 min"]
+    );
+    engine
+        .set_app_lock_for(turn, false, Some(AppLockProof::PlatformVerified))
+        .unwrap();
+    log_decision(&engine);
+    assert_eq!(
+        take_lines(),
+        ["app lock: biometrics=yes lock=off source=person after=5 min"]
+    );
+}

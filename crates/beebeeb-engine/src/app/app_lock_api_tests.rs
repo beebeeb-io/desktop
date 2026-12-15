@@ -149,3 +149,32 @@ fn an_app_lock_entry_that_does_not_read_counts_as_on() {
     assert_eq!(engine.app_lock_for(engine.session_turn()), Ok(true));
     assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
 }
+
+/// Fix-all 2, item 7a: where the setting comes from is told for the app's log. Never stored is the rule's default (core:
+/// absent is on); a switch the person made is theirs, also when it says what the default says; an entry that is neither
+/// value is not known, and counts as on.
+#[test]
+fn the_setting_says_whether_it_is_the_default_or_the_persons_own_choice() {
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    let turn = engine.session_turn();
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(engine.app_lock_for(turn), Ok(true), "the default is on");
+    // Turned on by the person: on, as before, and now their own.
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(engine.app_lock_source(), AppLockSource::Person);
+    assert_eq!(
+        engine.set_app_lock_for_at(turn, false, Some(AppLockProof::PlatformVerified), T0),
+        Ok(())
+    );
+    assert_eq!(engine.app_lock_source(), AppLockSource::Person);
+    // Something that is neither value (another build's) is not a choice anyone made: on, said as unreadable.
+    credentials
+        .store_for(SLOT)
+        .save_lock_flag(LockFlag::AppLock, b"maybe")
+        .unwrap();
+    assert_eq!(engine.app_lock_source(), AppLockSource::Unreadable);
+    assert_eq!(AppLockSource::Default.word(), "default");
+    assert_eq!(AppLockSource::Person.word(), "person");
+}

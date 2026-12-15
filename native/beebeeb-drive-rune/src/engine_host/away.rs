@@ -35,6 +35,22 @@ pub(super) fn job<C: CredentialStores + 'static>(engine: &Arc<Engine<C>>, seen: 
     })
 }
 
+/// Core's screen lock holds: the account is signed in, its key is in memory, nothing of it is shown. (A closed vault is
+/// not this: its key is gone.)
+pub(super) fn screen_locked<C: CredentialStores + 'static>(engine: &Engine<C>) -> bool {
+    engine.lock_state() == LockState::ScreenLocked
+}
+
+/// Whether an open file is held across a lock of the screen (fix-all 2, item 7b: the lock covers the window and does not
+/// close what is open in it). On a Mac. Windows keeps closing the document at the lock until it is decided there (its own
+/// recording, bug 8, shaped that); the tests of the hold run on every machine, so they do not depend on where they run.
+pub(super) const HOLDS_ACROSS_SCREEN_LOCK: bool = cfg!(any(target_os = "macos", test));
+
+/// [`screen_locked`], for what keeps an open file across the lock: the viewer's source and the shell's edge.
+pub(super) fn holds_across_screen_lock<C: CredentialStores + 'static>(engine: &Engine<C>) -> bool {
+    HOLDS_ACROSS_SCREEN_LOCK && screen_locked(engine)
+}
+
 /// Core's lock is open: the away lock counts idle time (`shell/away.rs`), whatever the window shows. The lock's state
 /// is one short hold of core's state machine.
 pub(super) fn screen_open<C: CredentialStores + 'static>(engine: &Engine<C>) -> bool {

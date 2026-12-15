@@ -662,6 +662,12 @@ pub trait ViewerSource {
     fn poll(&mut self, file_id: &str) -> Option<Body>;
     /// Stop decrypting. Nothing is kept half-decrypted.
     fn cancel(&mut self, file_id: &str);
+    /// The screen is locked and this source holds `file_id` across the lock: what it shows stays held, covered, and
+    /// is shown again as it was when the screen opens (a lock covers an open file, it does not close it). `false`: the
+    /// file is closed with the lock, as before (a closed vault, a sign-out, a file that was still being read).
+    fn kept_across_lock(&self, _file_id: &str) -> bool {
+        false
+    }
     /// Keep the file on this PC (Available offline) or release the copy. `false`: not done.
     fn set_offline(&mut self, _file_id: &str, _on: bool) -> bool {
         false

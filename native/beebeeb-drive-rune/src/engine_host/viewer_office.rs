@@ -1111,6 +1111,15 @@ impl OfficeView {
         }
     }
 
+    /// Item 7b: this document was held across a lock of the screen and the same lock opened. Its recovery blobs, and the
+    /// door a lock seals through (shared with the editor's worker), are for the session now; nothing of the document
+    /// is touched.
+    pub(crate) fn rebind_session(&mut self, session: SessionGeneration) {
+        if let Some(tap) = &self.tap {
+            tap.rebind(session);
+        }
+    }
+
     /// Keep the snapshots this editing session hands over as `file_id`'s recovery blob (edited from version `base`).
     pub(crate) fn set_recovery(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
         // A lock seals the unsaved work through the same door, on the host's thread, before the session ends.
