@@ -804,6 +804,8 @@ pub fn go(s: &mut State, frame: &'static str) {
     if frame == "DW-0380" {
         s.settings.reset();
         if matches!(s.shell.app.screen(), Screen::Settings(_)) {
+            // Leaving settings, whatever level the page is on (Esc keeps a sub-page for itself).
+            s.shell.app.set_settings_depth(0);
             host::dispatch(s, Event::Escape);
         }
         crate::frames::signin::setup::guide::start(s);
@@ -813,6 +815,8 @@ pub fn go(s: &mut State, frame: &'static str) {
         s.settings.reset();
         // Only settings is this lane's to close: in Drive, Esc belongs to what is open there.
         if matches!(s.shell.app.screen(), Screen::Settings(_)) {
+            // Leaving settings, whatever level the page is on (Esc keeps a sub-page for itself).
+            s.shell.app.set_settings_depth(0);
             host::dispatch(s, Event::Escape);
         }
         return;
