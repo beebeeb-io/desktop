@@ -1,8 +1,8 @@
 //! Scenes of the Keep on this Mac dialog (`--scene A-keep`, named after the design frame without size and theme).
 //! `A-win-keep` is the same scene rendered with `--skin win`; `A-keep-960` the same at 960 x 640.
 
-use crate::ui::gate::Scene;
 use crate::State;
+use crate::ui::gate::Scene;
 
 use super::super::{drive, keep, open_on};
 
