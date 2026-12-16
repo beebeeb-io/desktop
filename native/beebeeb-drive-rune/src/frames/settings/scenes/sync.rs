@@ -5,8 +5,8 @@
 use super::super::drive::{BoardDrive, Control, Kept, Repair, SyncStatus};
 use super::super::finder::{self, Work};
 use super::super::{open_on, Dialog};
-use crate::State;
 use crate::ui::gate::Scene;
+use crate::State;
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
 
 /// A Mac: Finder is set up, the card says what the engine says, no download limit (nothing enforces it there).
@@ -50,15 +50,26 @@ fn win(s: &mut State, change: impl FnOnce(BoardDrive) -> BoardDrive) {
 pub const SCENES: &[Scene<State>] = &[
     ("A-sync", |s| mac(s, plain)),
     ("A-sync-960", |s| mac(s, plain)),
-    ("A-sync-loading", |s| mac(s, |d| std::mem::take(d).with_sync(|p| {
-        p.downloaded = String::new();
-        p.offline = String::new();
-    }))),
-    ("A-sync-offline", |s| status(s, SyncStatus::Running(crate::frames::global::samples::OFFLINE.into()))),
+    ("A-sync-loading", |s| {
+        mac(s, |d| {
+            std::mem::take(d).with_sync(|p| {
+                p.downloaded = String::new();
+                p.offline = String::new();
+            })
+        })
+    }),
+    ("A-sync-offline", |s| {
+        status(s, SyncStatus::Running(crate::frames::global::samples::OFFLINE.into()))
+    }),
     ("A-sync-paused", |s| status(s, SyncStatus::Paused)),
-    ("A-sync-syncing", |s| status(s, SyncStatus::Running("Syncing · 3 files left".into()))),
+    ("A-sync-syncing", |s| {
+        status(s, SyncStatus::Running("Syncing · 3 files left".into()))
+    }),
     ("A-sync-stopped", |s| {
-        status(s, SyncStatus::Running("Sync stopped · 3 files couldn't upload. They are still on this Mac.".into()))
+        status(
+            s,
+            SyncStatus::Running("Sync stopped · 3 files couldn't upload. They are still on this Mac.".into()),
+        )
     }),
     ("A-sync-free-up", |s| {
         mac(s, plain);
@@ -79,18 +90,35 @@ pub const SCENES: &[Scene<State>] = &[
         s.settings.dialog = Some(Dialog::TurnOffExplorer);
     }),
     ("A-sync-turn-off-unsent", |s| {
-        mac(s, |d| std::mem::take(d).with_sync(|p| p.not_uploaded = Some((4, "12 MB".into()))));
+        mac(s, |d| {
+            std::mem::take(d).with_sync(|p| p.not_uploaded = Some((4, "12 MB".into())))
+        });
         s.settings.dialog = Some(Dialog::TurnOffExplorer);
     }),
     ("A-finder-adding", |s| finder_state(s, FinderSetup::Adding, None, None)),
     ("A-finder-blocked", |s| {
-        finder_state(s, FinderSetup::UserDisabled, Some(FinderFailureReason::UserDisabled), None)
+        finder_state(
+            s,
+            FinderSetup::UserDisabled,
+            Some(FinderFailureReason::UserDisabled),
+            None,
+        )
     }),
     ("A-finder-disk-image", |s| {
-        finder_state(s, FinderSetup::Missing, Some(FinderFailureReason::NotInApplications), None)
+        finder_state(
+            s,
+            FinderSetup::Missing,
+            Some(FinderFailureReason::NotInApplications),
+            None,
+        )
     }),
     ("A-finder-failed", |s| {
-        finder_state(s, FinderSetup::Failed, Some(FinderFailureReason::ExtensionLoading), None)
+        finder_state(
+            s,
+            FinderSetup::Failed,
+            Some(FinderFailureReason::ExtensionLoading),
+            None,
+        )
     }),
     ("A-finder-kept", |s| {
         finder_state(s, FinderSetup::Missing, None, Some("Documents, Changes not sent"))
@@ -105,6 +133,10 @@ pub const SCENES: &[Scene<State>] = &[
         s.settings.open_limit(Kept::Downloaded);
     }),
     ("A-win-sync-metered", |s| win(s, BoardDrive::with_metered_wait)),
-    ("A-win-explorer-off", |s| win(s, |d| d.with_sync(|p| p.in_explorer = false))),
-    ("A-win-explorer-failed", |s| win(s, |d| d.with_sync(|p| p.repair = Repair::Failed))),
+    ("A-win-explorer-off", |s| {
+        win(s, |d| d.with_sync(|p| p.in_explorer = false))
+    }),
+    ("A-win-explorer-failed", |s| {
+        win(s, |d| d.with_sync(|p| p.repair = Repair::Failed))
+    }),
 ];

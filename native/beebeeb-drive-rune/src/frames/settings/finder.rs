@@ -17,21 +17,17 @@ use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
 use rune::El;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::drive::SyncStatus;
 use super::{Dialog, Intent, SettingsUi};
 
-pub const TITLE: &str = "Beebeeb in Finder";
-pub const SUB: &str = "Your vault appears under Locations in Finder.";
 pub const ADDING: &str = "Adding Beebeeb to Finder…";
 pub const READY: &str = "Your vault is under Locations in Finder.";
 pub const MISSING: &str = "Beebeeb isn’t in Finder.";
 pub const TURNED_OFF: &str = "Beebeeb is turned off in System Settings.";
 pub const REPAIR_TITLE: &str = "Repair Beebeeb in Finder?";
-pub const REPAIR_BODY: &str = "Beebeeb removes its Finder location, then adds it back. Files waiting to upload are kept.";
+pub const REPAIR_BODY: &str =
+    "Beebeeb removes its Finder location, then adds it back. Files waiting to upload are kept.";
 pub const REPAIR_FAILED: &str = "Couldn’t repair Beebeeb in Finder";
 pub const REPAIR_FAILED_WHY: &str = "Nothing was changed that you need to undo. Try again.";
-pub const SYNC_PAUSED_OFF: &str = "Sync is paused";
-pub const SYNC_PAUSED_OFF_WHY: &str = "Nothing syncs while Beebeeb is turned off in System Settings.";
 pub const KEPT_TITLE: &str = "Files kept on this Mac";
 pub const KEPT_WHY: &str = "Files that hadn’t reached your vault yet were kept on this Mac, in this folder:";
 pub const TURN_OFF_FAILED: &str = "Couldn’t turn off Beebeeb in Finder";
@@ -594,18 +590,17 @@ mod turn_off_tests {
                     .iter()
                     .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
             };
-            (has("note-0"), has("btn-4"))
+            (has("notice-sync-turn-off-failed"), has("row-sync-turn-off"))
         };
-        // Ready draws four buttons (Open in Finder, Repair…, Turn off, the Sync row's); Try again makes a fifth.
         assert_eq!(
             drawn(Work::Idle),
-            (false, false),
-            "no note and four buttons without a failure"
+            (false, true),
+            "no notice without a failure; Turn off… is the last row"
         );
         assert_eq!(
             drawn(Work::TurnOffFailed("busy".into())),
             (true, true),
-            "the error shows, with its Try again"
+            "the error shows, with its Try again, and Turn off… stays"
         );
     }
 }
