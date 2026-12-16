@@ -1,284 +1,505 @@
-//! Sync and File Explorer (DW-0746): Beebeeb in File Explorer, sync, and the space Beebeeb
-//! uses on this PC. Over it: turning the File Explorer location off (DW-0746b), the repair
-//! question (DW-0746c), free up space (DW-0780), the limit (DW-0714). States: a repair that
-//! did not finish (DW-0746d), sync waiting on a metered connection (DW-0746e).
+//! Sync and Finder (Sync and File Explorer on Windows): one page for what syncs, how Beebeeb shows in Finder, and what
+//! stays on this `Mac`. The Beebeeb in Finder page is part of it now: its states are notices and rows here (adding,
+//! blocked, disk image, failed, kept, off, turn-off failed). Built from the settings grid (index.md "The grid"): the
+//! sync card, Finder (or File Explorer), Files on this Mac, Connection, and Turn off… last.
+//!
+//! Every control does what it did before; only its place, its row end and its words moved. Repair… is the Finder
+//! pane's repair (`finder::Press::Repair`; on Windows the File Explorer repair), Restart syncing… is the old Sync
+//! repair (`Drive::repair`), told apart by `Local::restart` because both use `Dialog::Repair`.
 
 use crate::State;
 use crate::theme::icons_settings as ic;
-use crate::theme::scale::space as sp;
-use crate::theme::tokens::Theme;
-use crate::ui::settings_controls::{self as controls, Emphasis};
+use crate::theme::tokens::{red_text, Theme};
+use crate::ui::button::{self, ButtonState, Variant};
 use crate::ui::settings_dialog::{self as dialogs, Weight};
-use crate::ui::settings_list::{self as lists, FOOT, Item, Role, Trailing};
+use crate::ui::settings_grid::{self as g, End, Header, Notice, NoticeTone, Row, Summary};
 use crate::ui::settings_notice::{self as notices, Tone};
-use crate::ui::settings_shell as shell;
 use crate::ui::{dialog, kit};
-use rune::{El, Link, Span, col, el, rich};
+use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
+use rune::{el, row as hrow, El, Icon};
 
-use super::drive::{Kept, Repair, SyncStatus};
+use super::drive::{Control, Kept, Repair, SyncStatus};
+use super::finder::{self, Press, Work};
 use super::{Dialog, Intent, SettingsUi};
 
-/// What "Repair" does on this OS, in words that are true. On Windows it takes Beebeeb out of File Explorer and puts
-/// it back. On a Mac it only stops sync and starts it again: the Finder location is the Beebeeb in Finder page's
-/// (`finder::Press::Repair`), and a promise of more here was false (SYN-03).
+/// A Mac (Finder) rather than Windows (File Explorer): the words are compiled for one of them.
 const MAC: bool = cfg!(target_os = "macos");
-const REPAIR_ROW: &str = if MAC { "Restart syncing" } else { concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!()) };
-const REPAIR_SUB: &str = if MAC {
-    "If syncing seems stuck: Beebeeb stops and starts it again"
-} else {
-    concat!("If ", beebeeb_engine::file_manager!(), " stops showing Beebeeb's files or their state")
-};
-const REPAIR_RUNNING: &str = if MAC { "Restarting…" } else { "Repairing…" };
-const REPAIR_BUTTON: &str = if MAC { "Restart…" } else { "Repair…" };
-const REPAIR_GO: &str = if MAC { "Restart" } else { "Repair" };
-const REPAIR_ASK: &str = if MAC { "Restart syncing?" } else { concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?") };
-const REPAIR_BODY: &str = if MAC {
-    "Beebeeb stops syncing and starts again. Files waiting to upload are kept. Beebeeb's place in Finder is not changed: use Beebeeb in Finder for that."
-} else {
-    concat!("Beebeeb removes its ", beebeeb_engine::file_manager!(), " location and turns off Open Beebeeb at login, then adds itself back to ", beebeeb_engine::file_manager!(), ". Files waiting to upload are kept.")
-};
-const REPAIR_FAILED: &str = if MAC { "Couldn't restart syncing." } else { concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!(), ".") };
+
+const TITLE: &str = concat!("Sync and ", beebeeb_engine::file_manager!());
+const SUB: &str = concat!(
+    "What stays on ",
+    beebeeb_engine::device_word!(),
+    ", and how Beebeeb shows in ",
+    beebeeb_engine::file_manager!(),
+    "."
+);
+const REPAIR_ROW: &str = concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!());
+const REPAIR_SUB: &str = concat!("If ", beebeeb_engine::file_manager!(), " stops showing Beebeeb's files or their state");
+const REPAIR_ASK: &str = concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?");
+const REPAIR_BODY: &str = concat!(
+    "Beebeeb removes its ",
+    beebeeb_engine::file_manager!(),
+    " location, then adds it back. Files waiting to upload are kept."
+);
+const REPAIR_FAILED: &str = concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!());
+const RESTART_ROW: &str = "Restart syncing";
+const RESTART_SUB: &str = "If syncing seems stuck: Beebeeb stops and starts it again";
+const RESTART_ASK: &str = "Restart syncing?";
+const RESTART_BODY: &str = "Beebeeb stops syncing and starts again. Files waiting to upload are kept.";
+const NOT_SYNCING: &str = "Not syncing";
+const NOT_SYNCING_WHY: &str = "Nothing syncs until Beebeeb is on in Finder.";
+const WAITING: &str = "Waiting for another network";
+const METERED_FOOT: &str = "Sync resumes by itself on a connection that isn't metered.";
+
+/// This page's own state (set-01's slot): which question `Dialog::Repair` asks. Restart syncing… sets it, Repair… clears
+/// it, so one dialog slot answers for both rows.
+#[derive(Default)]
+pub struct Local {
+    pub restart: bool,
+}
+
+/// What the card's button does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Act {
+    Pause,
+    Resume,
+    SyncAnyway,
+    Review,
+    TryAgain,
+    None,
+}
+
+impl Act {
+    fn label(self) -> &'static str {
+        match self {
+            Act::Pause => "Pause syncing",
+            Act::Resume => "Resume syncing",
+            Act::SyncAnyway => "Sync anyway",
+            Act::Review => "Review…",
+            Act::TryAgain => "Try again",
+            Act::None => "",
+        }
+    }
+
+    fn press(self, s: &mut State) {
+        match self {
+            Act::Pause => {
+                s.settings.drive.set_paused(true);
+                s.settings.ask(Intent::Show("DW-1204"));
+            }
+            // Offline: sync starts again by itself; the press asks it to look now.
+            Act::Resume | Act::TryAgain => s.settings.drive.set_paused(false),
+            Act::SyncAnyway => {
+                s.settings.drive.sync_anyway();
+                s.settings.ask(Intent::Show("DW-1203"));
+            }
+            Act::Review => s.settings.ask(Intent::Open("sync-review")),
+            Act::None => {}
+        }
+    }
+}
+
+/// The sync card: its symbol, its title and line, and its one button.
+struct Card {
+    icon: &'static Icon,
+    red: bool,
+    title: String,
+    line: String,
+    act: Act,
+}
+
+fn capital(words: &str) -> String {
+    let mut c = words.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// Where sync stands, as the card says it. The words come from the engine ("Up to date · last change 2 min ago"):
+/// the part before " · " is the title, the rest the line. Never "Up to date" the engine did not say.
+fn card(status: &SyncStatus, finder_off: bool) -> Card {
+    use crate::frames::global::samples::OFFLINE;
+    use crate::ui::status_bar::{SYNC_STOPPED, SYNCING};
+    if finder_off {
+        return Card { icon: &ic::WARN_CIRCLE, red: true, title: NOT_SYNCING.into(), line: NOT_SYNCING_WHY.into(), act: Act::None };
+    }
+    match status {
+        SyncStatus::Paused => Card {
+            icon: &ic::CLOCK,
+            red: false,
+            title: "Paused".into(),
+            line: "Nothing syncs until you resume.".into(),
+            act: Act::Resume,
+        },
+        SyncStatus::WaitingMetered(says) => {
+            let line = says.split_once(" · ").map_or(says.as_str(), |(_, rest)| rest);
+            Card { icon: &ic::WIFI, red: false, title: WAITING.into(), line: capital(line), act: Act::SyncAnyway }
+        }
+        SyncStatus::Running(says) => {
+            let (head, tail) = says.split_once(" · ").unwrap_or((says.as_str(), ""));
+            let tail = capital(tail);
+            if head == OFFLINE {
+                Card {
+                    icon: &ic::CLOUD,
+                    red: false,
+                    title: "Can't reach Beebeeb".into(),
+                    line: "Syncing starts again by itself when the connection is back.".into(),
+                    act: Act::TryAgain,
+                }
+            } else if head == SYNC_STOPPED {
+                let line = if tail.is_empty() { "Some files couldn't upload. They are still on this Mac.".into() } else { tail };
+                Card { icon: &ic::WARN_CIRCLE, red: true, title: head.into(), line, act: Act::Review }
+            } else if head == SYNCING {
+                let line = if tail.is_empty() { "Changes are on their way".into() } else { tail };
+                Card { icon: &ic::SYNC, red: false, title: head.into(), line, act: Act::Pause }
+            } else {
+                Card { icon: &ic::SYNC, red: false, title: head.into(), line: tail, act: Act::Pause }
+            }
+        }
+    }
+}
+
+/// A 28-high button (the notice's and the card's).
+fn btn(key: &str, label: &str, primary: bool, t: &Theme) -> El {
+    button::button(
+        button::keys(key),
+        label,
+        None,
+        if primary { Variant::Primary } else { Variant::Secondary },
+        button::Size::Md,
+        ButtonState::Enabled,
+        t,
+    )
+}
+
+fn buttons(buttons: Vec<El>) -> El {
+    let mut r = hrow().gap(8.0);
+    for b in buttons {
+        r = r.child(b);
+    }
+    r
+}
+
+/// The card's 40 symbol: a grey tile, red when something needs a look.
+fn symbol(icon: &'static Icon, red: bool, t: &Theme) -> El {
+    let (fill, ink) = if red { (t.red.alpha(0.10), red_text(t.dark)) } else { (t.paper3, t.text) };
+    el().key("summary-sync-symbol")
+        .w(g::grid::SYMBOL)
+        .h(g::grid::SYMBOL)
+        .center()
+        .radius(10.0)
+        .fill(fill)
+        .child(kit::glyph("summary-sync-symbol-icon", icon, 20.0, ink))
+}
+
+fn press_row(key: &str, icon: &'static Icon, title: &str, desc: &str, label: &str, asks: bool, t: &Theme) -> El {
+    g::row(key, Row::new(icon, title, End::Button { label: label.into(), asks }).description(desc), t)
+}
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let sy = ui.drive.sync();
-    // Buttons are numbered in the order the pane draws them.
-    let mut n = 0;
-    let mut button = |label: &str| {
-        n += 1;
-        controls::button(n - 1, label, None, Emphasis::Plain, t)
-    };
-    let mut children = vec![shell::heading(concat!("Sync and ", beebeeb_engine::file_manager!()), None, t)];
+    // A Mac shows Finder from the reconciler's view; Windows (and a Windows scene) shows File Explorer from the
+    // engine's: `in_explorer` is Windows' fact and never true on a Mac.
+    let finder_mode = MAC && !sy.in_explorer;
+    let paused = matches!(sy.status, SyncStatus::Paused);
+    let fp = finder_mode.then(|| ui.finder.read(paused));
+    let work = ui.finder.work();
+    let setup = fp.as_ref().map(|p| p.view.setup);
+    let off = setup == Some(FinderSetup::UserDisabled);
 
-    if sy.repair == Repair::Failed {
-        let again = button(REPAIR_BUTTON).on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Repair));
-        children.push(notices::note_with(
-            0,
-            Tone::Red,
-            &ic::WARN_CIRCLE,
-            REPAIR_FAILED,
-            "Nothing was changed that you need to undo. Try again.",
-            Some(again),
+    let mut body: Vec<El> = Vec::new();
+
+    // Notices above the card: what failed, and what Beebeeb kept.
+    if let Some(p) = &fp {
+        if work == Work::RepairFailed {
+            let again = btn("notice-sync-repair-failed-action", Press::Repair.label(), false, t)
+                .on_press(|s: &mut State| repair_row_press(s));
+            body.push(g::notice(
+                "notice-sync-repair-failed",
+                Notice { tone: NoticeTone::Error, text: format!("{} {}", finder::REPAIR_FAILED, finder::REPAIR_FAILED_WHY), action: Some(again) },
+                t,
+            ));
+        }
+        if let Work::TurnOffFailed(error) = &work {
+            let again = btn("notice-sync-turn-off-failed-action", Press::RetryTurnOff.label(), false, t)
+                .on_press(|s: &mut State| finder::press(s, Press::RetryTurnOff));
+            body.push(g::notice(
+                "notice-sync-turn-off-failed",
+                Notice {
+                    tone: NoticeTone::Error,
+                    text: format!("{}. {}", finder::TURN_OFF_FAILED, finder::turn_off_failed_why(error)),
+                    action: Some(again),
+                },
+                t,
+            ));
+        }
+        // A failure that has its own row (blocked, disk image) is said there; any other is said here, with its
+        // action and Copy details.
+        let own_row = matches!(
+            p.view.reason,
+            Some(FinderFailureReason::UserDisabled | FinderFailureReason::NotInApplications)
+        );
+        if p.view.setup == FinderSetup::Failed && !own_row {
+            let mut acts = vec![];
+            let first = p.buttons().first().copied();
+            if first != Some(Press::CopyDetails) {
+                acts.push(btn("notice-sync-failed-copy", Press::CopyDetails.label(), false, t).on_press(|s: &mut State| finder::press(s, Press::CopyDetails)));
+            }
+            if let Some(pr) = first {
+                acts.push(btn("notice-sync-failed-action", pr.label(), false, t).on_press(move |s: &mut State| finder::press(s, pr)));
+            }
+            body.push(g::notice(
+                "notice-sync-failed",
+                Notice {
+                    tone: NoticeTone::Error,
+                    text: format!("Beebeeb couldn't be added to Finder. {}", p.says()),
+                    action: Some(buttons(acts)),
+                },
+                t,
+            ));
+        }
+        if let Some(folder) = &p.kept {
+            let acts = vec![
+                btn("notice-sync-kept-dismiss", Press::KeptDismiss.label(), false, t).on_press(|s: &mut State| finder::press(s, Press::KeptDismiss)),
+                btn("notice-sync-kept-show", Press::KeptShow.label(), false, t).on_press(|s: &mut State| finder::press(s, Press::KeptShow)),
+            ];
+            body.push(g::notice(
+                "notice-sync-kept",
+                Notice { tone: NoticeTone::Grey, text: format!("{}. {} {}", finder::KEPT_TITLE, finder::KEPT_WHY, folder), action: Some(buttons(acts)) },
+                t,
+            ));
+        }
+    } else if sy.repair == Repair::Failed {
+        let again = btn("notice-sync-repair-failed-action", "Repair…", false, t).on_press(|s: &mut State| repair_row_press(s));
+        body.push(g::notice(
+            "notice-sync-repair-failed",
+            Notice { tone: NoticeTone::Error, text: format!("{REPAIR_FAILED}. Nothing was changed that you need to undo. Try again."), action: Some(again) },
             t,
         ));
     }
 
-    // File Explorer.
-    let mut explorer = Vec::new();
-    // Windows adds a place to the navigation pane (`in_explorer`); a Mac's Finder location is the page's own
-    // (`finder_ready`), and "Off" is only said when neither is so (SYN-01).
-    let on = sy.in_explorer || sy.finder_ready;
-    let mut place = Item::new(Some(&ic::FOLDER_TAB), concat!("Beebeeb in ", beebeeb_engine::file_manager!())).sub(if sy.in_explorer {
-        concat!("In ", beebeeb_engine::file_manager!(), "'s navigation pane")
-    } else if sy.finder_ready {
-        concat!("Beebeeb is in ", beebeeb_engine::file_manager!())
-    } else {
-        "Off"
+    // The sync card.
+    let c = card(&sy.status, off);
+    let button = (c.act != Act::None).then(|| {
+        let act = c.act;
+        btn("summary-sync-action", act.label(), matches!(act, Act::Resume), t).on_press(move |s: &mut State| act.press(s))
     });
-    let show = sy.in_explorer.then(|| {
-        button(concat!("Show in ", beebeeb_engine::file_manager!())).on_press(|s: &mut State| s.settings.ask(Intent::Open("file-explorer")))
-    });
-    if !on {
-        place = place.trailing(Trailing::Value("Turned off".into()));
-    }
-    explorer.push(lists::item_with(0, 0, &place, show.into_iter().collect(), t));
-    let repairing = sy.repair == Repair::Running;
-    let repair =
-        (!repairing).then(|| button(REPAIR_BUTTON).on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Repair)));
-    explorer.push(lists::item_with(
-        0,
-        1,
-        &Item::new(Some(&ic::REBUILD), REPAIR_ROW)
-            .sub(if repairing { REPAIR_RUNNING } else { REPAIR_SUB })
-            .ruled(),
-        repair.into_iter().collect(),
+    body.push(g::summary_with_symbol(
+        "summary-sync",
+        Summary { symbol: c.icon, title: c.title, line: c.line, button },
+        symbol(c.icon, c.red, t),
         t,
     ));
-    children.push(lists::list(0, Some(concat!(beebeeb_engine::file_manager!())), explorer, None, t));
 
-    // Sync: where it stands, and the one thing to do about it.
-    let (icon, says, act): (&'static rune::Icon, String, El) = match &sy.status {
-        SyncStatus::Running(says) => (
-            &ic::SYNC,
-            says.clone(),
-            button("Pause syncing").on_press(|s: &mut State| {
-                s.settings.drive.set_paused(true);
-                s.settings.ask(Intent::Show("DW-1204"));
-            }),
-        ),
-        SyncStatus::Paused => (
-            &ic::SYNC,
-            "Paused".into(),
-            button("Resume syncing").on_press(|s: &mut State| s.settings.drive.set_paused(false)),
-        ),
-        SyncStatus::WaitingMetered(says) => (
-            &ic::WIFI,
-            says.clone(),
-            button("Sync anyway").on_press(|s: &mut State| {
-                s.settings.drive.sync_anyway();
-                s.settings.ask(Intent::Show("DW-1203"));
-            }),
-        ),
-    };
-    let login = sy.open_at_login;
-    let sync_rows = vec![
-        lists::item_with(1, 0, &Item::new(Some(icon), "Status").sub(says), vec![act], t),
-        lists::item_with(
-            1,
-            1,
-            &Item::new(Some(&ic::POWER), "Open Beebeeb when you log in").ruled(),
-            vec![
-                crate::ui::switch::switch_sized(
-                    &format!("{}-switch", "item-1-1"),
-                    "",
-                    login,
-                    true,
-                    crate::ui::button::Size::Md,
-                    t,
+    // Finder / File Explorer.
+    let mut place = Vec::new();
+    match &fp {
+        Some(p) => {
+            let (desc, end): (&str, End) = match (p.view.setup, p.view.reason) {
+                (FinderSetup::Adding, _) => (finder::ADDING, End::Value("Adding".into())),
+                (FinderSetup::Ready, _) => ("Under Locations in the Finder sidebar", End::Button { label: "Show in Finder".into(), asks: false }),
+                (FinderSetup::UserDisabled, _) | (FinderSetup::Failed, Some(FinderFailureReason::UserDisabled)) => {
+                    ("Turned off in System Settings", End::Button { label: Press::OpenSystemSettings.label().into(), asks: false })
+                }
+                (_, Some(FinderFailureReason::NotInApplications)) => {
+                    ("Move Beebeeb to Applications, then open it again", End::Button { label: "Show in Finder".into(), asks: false })
+                }
+                (FinderSetup::Failed, _) => ("Beebeeb isn't in Finder", End::Value("Not added".into())),
+                (FinderSetup::Missing, _) => ("Beebeeb isn't in Finder", End::Button { label: Press::TurnOn.label().into(), asks: false }),
+            };
+            let press = p.buttons().first().copied().filter(|_| matches!(end, End::Button { .. }));
+            let mut r = g::row("row-sync-finder", Row::new(&ic::FOLDER_TAB, concat!("Beebeeb in ", beebeeb_engine::file_manager!()), end).description(desc), t);
+            if let Some(pr) = press {
+                // Ready's first button is "Open in Finder"; the row says Show in Finder and does the same.
+                r = r.on_press(move |s: &mut State| finder::press(s, pr));
+            }
+            place.push(r);
+            if p.view.setup == FinderSetup::Ready {
+                place.push(repair_row(work == Work::Repairing, t));
+            }
+        }
+        None => {
+            let (desc, end) = if sy.in_explorer {
+                (
+                    concat!("In ", beebeeb_engine::file_manager!(), "'s navigation pane"),
+                    End::Button { label: concat!("Show in ", beebeeb_engine::file_manager!()).into(), asks: false },
                 )
-                .label("Open Beebeeb when you log in")
-                .on_press(move |s: &mut State| s.settings.drive.set_open_at_login(!login)),
-            ],
-            t,
-        ),
-    ];
-    let mut sync_list = lists::list(1, Some("Sync"), sync_rows, None, t);
-    if matches!(sy.status, SyncStatus::WaitingMetered(_)) {
-        sync_list = sync_list.child(metered_foot(t));
+            } else {
+                (concat!("Beebeeb isn't in ", beebeeb_engine::file_manager!()), End::Value("Turned off".into()))
+            };
+            let shows = matches!(end, End::Button { .. });
+            let mut r = g::row("row-sync-finder", Row::new(&ic::FOLDER_TAB, concat!("Beebeeb in ", beebeeb_engine::file_manager!()), end).description(desc), t);
+            if shows {
+                r = r.on_press(|s: &mut State| s.settings.ask(Intent::Open("file-explorer")));
+            }
+            place.push(r);
+            place.push(repair_row(sy.repair == Repair::Running, t));
+        }
     }
-    children.push(sync_list);
+    place.push(
+        press_row("row-sync-restart", &ic::SYNC, RESTART_ROW, RESTART_SUB, "Restart", true, t).on_press(|s: &mut State| {
+            s.settings.sync.restart = true;
+            s.settings.dialog = Some(Dialog::Repair);
+        }),
+    );
+    body.push(g::group("group-sync-finder", Some(beebeeb_engine::file_manager!()), place, None, t));
 
-    // Space on this PC.
-    let mut space = vec![
-        lists::item(
-            2,
-            0,
-            &Item::new(Some(&ic::DOWNLOAD_TRAY), "Downloaded files").trailing(Trailing::Mono(sy.downloaded.clone())),
-            t,
-        ),
-        // Hidden where nothing evicts to it: it would read "0 GB" and do nothing (SYN-07).
-        lists::item(
-            2,
-            1,
-            &Item::new(Some(&ic::SLIDERS), "Limit")
-                .sub("Beebeeb removes the oldest downloads past this, never offline files")
-                .trailing(Trailing::Pop {
-                    choice: format!("{} GB", sy.limit_gb),
-                    open: false,
-                    menu_at: (0.0, 0.0),
-                })
-                .role(Role::Link),
+    // Files on this Mac.
+    let mut files = vec![
+        press_row(
+            "row-sync-downloaded",
+            &ic::DOWNLOAD_TRAY,
+            "Downloaded files",
+            &if sy.downloaded.is_empty() {
+                "Working out how much space they use…".to_string()
+            } else {
+                format!("{}. Free up space removes copies, files stay in Beebeeb", sy.downloaded)
+            },
+            "Free up space",
+            true,
             t,
         )
-        .on_press(|s: &mut State| s.settings.open_limit(Kept::Downloaded)),
-        lists::item_with(
-            2,
-            2,
-            &Item::new(Some(&ic::FOLDER), concat!("Keep on ", beebeeb_engine::device_word!())).sub(concat!("Choose folders that stay on ", beebeeb_engine::device_word!())),
-            vec![button("Choose folders…").on_press(|s: &mut State| super::go(s, "DW-0784"))],
+        .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::FreeUp)),
+    ];
+    // Hidden where nothing evicts to it (a Mac's downloaded copies are the system's): SYN-07.
+    if ui.drive.shows(Control::DownloadLimit) {
+        files.push(
+            press_row(
+                "row-sync-limit",
+                &ic::SLIDERS,
+                "Limit for downloaded files",
+                &format!("{} GB. Past this, the oldest are removed, never offline files", sy.limit_gb),
+                "Change",
+                true,
+                t,
+            )
+            .on_press(|s: &mut State| s.settings.open_limit(Kept::Downloaded)),
+        );
+    }
+    files.push(
+        press_row(
+            "row-sync-keep",
+            &ic::FOLDER,
+            concat!("Keep on ", beebeeb_engine::device_word!()),
+            concat!("Choose folders that stay on ", beebeeb_engine::device_word!()),
+            "Choose folders",
+            true,
             t,
-        ),
-        lists::item(
-            2,
-            3,
-            &Item::new(Some(&ic::OFFLINE_PIN), "Available offline")
-                .trailing(Trailing::Value(sy.offline.clone()))
-                .opens(),
+        )
+        .on_press(|s: &mut State| super::go(s, "DW-0784")),
+    );
+    files.push(
+        g::row(
+            "row-sync-offline",
+            Row::new(
+                &ic::OFFLINE_PIN,
+                "Available offline",
+                End::Arrow(Some(if sy.offline.is_empty() { "Loading".to_string() } else { sy.offline.clone() })),
+            )
+            .description("Opens without a connection"),
             t,
         )
         .on_press(|s: &mut State| super::go(s, "DW-0715")),
-        lists::item_with(
-            2,
-            4,
-            &Item::new(Some(&ic::TRASH), "Free up space").sub("Removes downloaded copies. Files stay in Beebeeb."),
-            vec![button("Free up space…").on_press(|s: &mut State| s.settings.dialog = Some(Dialog::FreeUp))],
-            t,
-        ),
-    ];
-    if !ui.drive.shows(super::drive::Control::DownloadLimit) {
-        space.remove(1);
-    }
-    children.push(lists::list(
-        2,
-        Some(concat!("Space on ", beebeeb_engine::device_word!())),
-        space,
-        Some(
-            concat!("Files download when you open them. Files you make available offline stay on ", beebeeb_engine::device_word!(), ", also without a connection."),
-        ),
+    );
+    body.push(g::group(
+        "group-sync-files",
+        Some(concat!("Files on ", beebeeb_engine::device_word!())),
+        files,
+        None,
         t,
     ));
 
-    if sy.in_explorer {
-        children.push(lists::roving_list(
-            3,
-            None,
-            vec![
-                lists::item_danger(3, 0, &ic::FOLDER_TAB, concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!(), "…"), t)
-                    .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::TurnOffExplorer)),
-            ],
-            None,
+    // Connection.
+    let bw = ui.drive.bandwidth();
+    let metered_off = ui.drive.metered_control() && !bw.sync_on_metered;
+    let limits = if bw.upload_limit.is_none() && bw.download_limit.is_none() { "No limits" } else { "Limited" };
+    let waiting = matches!(sy.status, SyncStatus::WaitingMetered(_));
+    body.push(g::group(
+        "group-sync-connection",
+        Some("Connection"),
+        vec![g::row(
+            "row-sync-bandwidth",
+            Row::new(&ic::GAUGE, "Bandwidth", End::Arrow(Some(limits.into())))
+                .description(if metered_off { "Sync on metered connections is off" } else { "Speed now, and limits" }),
             t,
-        ));
+        )
+        .on_press(|s: &mut State| super::go(s, "DW-0785"))],
+        (waiting || metered_off).then_some(METERED_FOOT),
+        t,
+    ));
+
+    // Turn off… last.
+    let can_turn_off = if finder_mode { setup == Some(FinderSetup::Ready) } else { sy.in_explorer };
+    if can_turn_off {
+        let turning = work == Work::TurningOff;
+        let end = if turning { End::Value(finder::TURNING_OFF.into()) } else { End::Button { label: "Turn off".into(), asks: true } };
+        let mut r = g::row(
+            TURN_OFF_ROW,
+            Row::new(&ic::FOLDER_TAB, concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!()), end)
+                .description("Beebeeb tells you first if files haven't uploaded yet")
+                .danger(),
+            t,
+        );
+        if !turning {
+            r = r.on_press(|s: &mut State| s.settings.dialog = Some(Dialog::TurnOffExplorer));
+        }
+        body.push(g::group("group-sync-off", None, vec![r], None, t));
     }
 
     let overlay = match ui.dialog {
-        Some(Dialog::TurnOffExplorer) => Some(turn_off(sy.not_uploaded.as_ref(), n, t)),
-        Some(Dialog::Repair) => Some(repair_question(n, t)),
-        Some(Dialog::FreeUp) => Some(super::storage::free_up(ui, n, t)),
-        Some(Dialog::Limit(which)) => Some(super::storage::limit(ui, which, n, t)),
-        Some(Dialog::Keep) => Some(super::keep::dialog(ui, n, t)),
-        Some(Dialog::KeepConfirm) => Some(super::keep::question(ui, n, t)),
+        Some(Dialog::TurnOffExplorer) => Some(turn_off(sy.not_uploaded.as_ref(), finder_mode, t)),
+        Some(Dialog::Repair) if ui.sync.restart => Some(restart_question(t)),
+        Some(Dialog::Repair) if finder_mode => Some(finder::repair_question(0, t)),
+        Some(Dialog::Repair) => Some(repair_question(t)),
+        Some(Dialog::FreeUp) => Some(super::storage::free_up(ui, 0, t)),
+        Some(Dialog::Limit(which)) => Some(super::storage::limit(ui, which, 0, t)),
+        Some(Dialog::Keep) => Some(super::keep::dialog(ui, 0, t)),
+        Some(Dialog::KeepConfirm) => Some(super::keep::question(ui, 0, t)),
         _ => ui.toast.map(|words| notices::toast(0, words, t)),
     };
-    (shell::pane(children, t), overlay)
+    (g::page(Header::new(TITLE).description(SUB), body, t), overlay)
+}
+
+/// The Repair… row's press: the Finder repair on a Mac, the File Explorer repair on Windows; both ask first.
+fn repair_row_press(s: &mut State) {
+    s.settings.sync.restart = false;
+    s.settings.dialog = Some(Dialog::Repair);
+}
+
+fn repair_row(running: bool, t: &Theme) -> El {
+    if running {
+        return g::row(
+            "row-sync-repair",
+            Row::new(&ic::REBUILD, REPAIR_ROW, End::Value("Repairing…".into())).description(REPAIR_SUB),
+            t,
+        );
+    }
+    press_row("row-sync-repair", &ic::REBUILD, REPAIR_ROW, REPAIR_SUB, "Repair", true, t).on_press(|s: &mut State| repair_row_press(s))
 }
 
 /// The words before the link in the metered foot, and the link's own word.
 const BEFORE: &str = "Sync on metered connections is off in";
 const LINK: &str = "Bandwidth";
 
-/// The metered foot's sentence and the bytes of it that are the link: its underline and its
-/// press target are both this one range.
+/// The metered sentence and the bytes of it that are the link (the link is the Bandwidth row now).
+#[allow(dead_code)]
 pub(super) fn metered_words() -> (String, std::ops::Range<usize>) {
     let words = format!("{BEFORE} {LINK}. Sync resumes by itself on a connection that isn't metered.");
     let at = BEFORE.len() + 1;
     (words, at..at + LINK.len())
 }
 
-/// The Sync list's foot while sync waits on a metered connection (DW-0746e): why, and a link
-/// to the setting. The board's export keys the words before the link (`list-1-foot`), so a
-/// marker as wide as those words stands where they are drawn.
-fn metered_foot(t: &Theme) -> El {
-    let (words, link) = metered_words();
-    kit::note_text("list-1-foot", "list-1-foot-mark", BEFORE, FOOT, t.text_tertiary);
-    col()
-        .key("list-1-foot-box")
-        .w_full()
-        .items_start()
-        .px(sp::S16)
-        .child(
-            el().key("list-1-foot-mark")
-                .pin(Some(16.0), Some(0.5), None, None)
-                .size(rune::text::advance(&format!("{BEFORE} "), FOOT), 15.0),
-        )
-        .child(
-            rich(words, vec![Span::new(link.start, link.end).underline(t.text_tertiary)])
-                .key("list-1-foot-words")
-                .font(FOOT)
-                .color(t.text_tertiary)
-                .link(Link::new(link, "bandwidth").label("Bandwidth settings"))
-                .on_link(|s: &mut State, _: &str, _| super::go(s, "DW-0785f")),
-        )
-}
-
-/// Turn off Beebeeb in File Explorer (DW-0746b): the alert counts what has not uploaded.
-fn turn_off(not_uploaded: Option<&(u32, String)>, first: usize, t: &Theme) -> El {
+/// Turn off Beebeeb in Finder / File Explorer: the alert counts what has not uploaded.
+fn turn_off(not_uploaded: Option<&(u32, String)>, finder_mode: bool, t: &Theme) -> El {
     let says = turn_off_says(not_uploaded);
     let foot = vec![
-        dialogs::button_danger(first, "Turn off", t).on_press(|s: &mut State| {
-            s.settings.drive.turn_off_explorer();
+        dialogs::button_danger(0, "Turn off", t).on_press(move |s: &mut State| {
+            if finder_mode {
+                finder::press(s, Press::TurnOff);
+            } else {
+                s.settings.drive.turn_off_explorer();
+            }
             s.settings.dialog = None;
         }),
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
+        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
     let card = dialog::dialog(
         dialog::Dialog {
@@ -293,19 +514,12 @@ fn turn_off(not_uploaded: Option<&(u32, String)>, first: usize, t: &Theme) -> El
         },
         t,
     );
-    // Turned off, the row that opened this is gone: focus goes to the list above it.
-    dialog::modal_back(
-        0.0,
-        card,
-        TURN_OFF_ROW,
-        SPACE_LIST,
-        |s: &mut State| s.settings.dialog = None,
-        t,
-    )
+    // Turned off, the row that opened this is gone: focus goes to the group above it.
+    dialog::modal_back(0.0, card, TURN_OFF_ROW, SPACE_LIST, |s: &mut State| s.settings.dialog = None, t)
 }
 
 /// Where files not uploaded yet go on a turn-off. macOS: the removal passes `PreserveDirtyUserData`, so they are kept in
-/// a folder of their own that Settings › Beebeeb in Finder names once Beebeeb is off (`kept_unsynced_folder`).
+/// a folder of their own that Sync and Finder names once Beebeeb is off (`kept_unsynced_folder`).
 #[cfg(target_os = "macos")]
 const KEPT_ON_TURN_OFF: &str = "Turning off keeps them on this Mac, in a folder of their own: Settings shows you where once Beebeeb is off.";
 /// Elsewhere the engine refuses a turn-off while changes wait (`ExplorerChangeRefused::ChangesWait`): nothing is removed.
@@ -325,33 +539,37 @@ pub(super) fn turn_off_says(not_uploaded: Option<&(u32, String)>) -> String {
     }
 }
 
-/// The row that opens the turn-off question, gone once Beebeeb leaves File Explorer.
-pub const TURN_OFF_ROW: &str = "item-3-0";
-/// Where focus goes when that row is gone: the list above it (Space on this PC).
-pub const SPACE_LIST: &str = "list-2";
+/// The row that opens the turn-off question, gone once Beebeeb leaves Finder / File Explorer.
+pub const TURN_OFF_ROW: &str = "row-sync-turn-off";
+/// Where focus goes when that row is gone: the group above it.
+pub const SPACE_LIST: &str = "group-sync-connection";
 
-/// Repair Beebeeb in File Explorer (DW-0746c): what the repair does, before it does it.
-fn repair_question(first: usize, t: &Theme) -> El {
+/// Repair Beebeeb in File Explorer: what the repair does, before it does it (Windows; a Mac's is the Finder one).
+fn repair_question(t: &Theme) -> El {
     let foot = vec![
-        dialogs::button(first, REPAIR_GO, Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| {
-                s.settings.drive.repair();
-                s.settings.dialog = None;
-                s.settings.ask(Intent::Show("DW-1212"));
-            }),
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
+        dialogs::button(0, "Repair", Weight::Primary, t).default_button().on_press(|s: &mut State| {
+            s.settings.drive.repair();
+            s.settings.dialog = None;
+            s.settings.ask(Intent::Show("DW-1212"));
+        }),
+        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::alert(
-        REPAIR_ROW,
-        380.0,
-        notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),
-        REPAIR_ASK,
-        REPAIR_BODY,
-        foot,
-        t,
-    )
-    .modal(false, |s: &mut State| s.settings.dialog = None)
+    dialogs::alert(REPAIR_ROW, 380.0, notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t), REPAIR_ASK, REPAIR_BODY, foot, t)
+        .modal(false, |s: &mut State| s.settings.dialog = None)
+}
+
+/// Restart syncing: Beebeeb stops syncing and starts again (today's Sync repair, `Drive::repair`).
+fn restart_question(t: &Theme) -> El {
+    let foot = vec![
+        dialogs::button(0, "Restart", Weight::Primary, t).default_button().on_press(|s: &mut State| {
+            s.settings.drive.repair();
+            s.settings.dialog = None;
+            s.settings.ask(Intent::Show("DW-1212"));
+        }),
+        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
+    ];
+    dialogs::alert(RESTART_ROW, 380.0, notices::tile(0, Tone::Neutral, &ic::SYNC, t), RESTART_ASK, RESTART_BODY, foot, t)
+        .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
 #[cfg(test)]
@@ -369,7 +587,3 @@ mod turn_off_tests {
         assert!(says.contains("3 files") && says.contains("12 MB"), "{says}");
     }
 }
-
-/// This page's own state (set-01's slot: a page task keeps what it holds open here).
-#[derive(Default)]
-pub struct Local;

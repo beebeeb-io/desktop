@@ -502,6 +502,12 @@ impl BoardDrive {
         }
     }
 
+    /// The sync pane's facts, changed by `change` (the scenes of Sync and Finder).
+    pub fn with_sync(mut self, change: impl FnOnce(&mut SyncPane)) -> Self {
+        change(&mut self.sync);
+        self
+    }
+
     /// The last repair did not finish (DW-0746d).
     pub fn with_repair_failed(mut self) -> Self {
         self.sync.repair = Repair::Failed;
@@ -509,7 +515,6 @@ impl BoardDrive {
     }
 
     /// The source does not draw `control` (as the engine source on a Mac).
-    #[cfg(test)]
     pub fn without(mut self, control: Control) -> Self {
         self.hidden.push(control);
         self
