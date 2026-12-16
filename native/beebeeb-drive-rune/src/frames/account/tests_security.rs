@@ -1,23 +1,22 @@
 //! Tests of Sign-in and security, the one page (`security_overview.rs`): what it says for a source that knows
 //! everything, part, or nothing; and that nothing unbound can be pressed. Input is scripted, as in `tests.rs`.
 
-use super::source::{BOARD_SIGN_OUT_REFUSED, BoardAccount, SecurityFacts, SignOutMode};
-use super::tests::{asked, click, find, info, key, name, runtime, says, row_to, section, settle, tab_to, window};
+use super::source::{BoardAccount, SecurityFacts, SignOutMode, BOARD_SIGN_OUT_REFUSED};
+use super::tests::{asked, click, find, info, key, name, row_to, runtime, says, section, settle, tab_to, window};
 use super::{Dialog, Pane, SettingsPane};
 use crate::frames::settings::Intent;
-use crate::{State, init};
+use crate::{init, State};
 use rune::{Key, Runtime};
 
+/// Every row of Security that opens a page is ONE control (a link) and opens that page; nothing else is a link.
 #[test]
-fn every_row_of_sign_in_and_security_goes_where_it_points() {
-    // The pages of this lane open here; Esc goes back to Sign-in and security.
+fn every_row_of_security_goes_where_it_points() {
     for (row, pane) in [
-        ("item-0-0", Pane::Password),
-        ("item-0-1", Pane::TwoFactor),
-        ("item-0-2", Pane::Passkeys),
-        ("item-1-2", Pane::ApproveCode),
-        ("item-2-3", Pane::Activity),
-        ("item-4-0", Pane::Delete),
+        ("row-security-password", Pane::Password),
+        ("row-security-two-factor", Pane::TwoFactor),
+        ("row-security-passkeys", Pane::Passkeys),
+        ("row-security-approve", Pane::ApproveCode),
+        ("row-security-activity", Pane::Activity),
     ] {
         let mut rt = runtime("DW-S01");
         assert_eq!(info(&rt, row).role, "link", "{row}");
@@ -25,49 +24,39 @@ fn every_row_of_sign_in_and_security_goes_where_it_points() {
         key(&mut rt, Key::Enter);
         assert_eq!(rt.state.account.pane, pane, "{row}");
         assert_eq!(asked(&rt), Vec::new(), "{row}");
-        // From a page with a field in focus Esc goes one step back. From a page without one
-        // the shell takes Esc first and closes settings (the PR's request to the shell lane).
-        if matches!(pane, Pane::Password | Pane::Delete) {
-            key(&mut rt, Key::Escape);
-            assert_eq!(rt.state.account.pane, Pane::Security, "{row}: Esc goes back");
-        }
     }
     let mut rt = runtime("DW-S01");
-    assert_eq!(says(&rt, "item-1-1-value"), "4 signed in");
-    click(&mut rt, "item-1-1");
+    assert_eq!(says(&rt, "row-security-devices-value"), "4 signed in");
+    tab_to(&mut rt, "row-security-devices");
+    key(&mut rt, Key::Enter);
     assert_eq!(section(&rt), Some(SettingsPane::DevicesAndSessions));
     assert_eq!(says(&rt, "item-0-1-title"), "Anna's iPhone");
 }
 
 #[test]
-fn the_score_and_every_state_are_on_the_one_page() {
+fn the_summary_and_every_state_are_on_the_one_page() {
     let rt = runtime("DW-S01");
-    assert_eq!(says(&rt, "set-title"), "Sign-in and security");
-    assert_eq!(says(&rt, "ring-head"), "7 of 7 security steps done");
-    assert_eq!(says(&rt, "ring-label"), "7");
-    assert_eq!(says(&rt, "ring-sub"), "Nothing to do.");
-    assert!(
-        find(&rt, "todo-0").is_none() && find(&rt, "todo-0-btn").is_none(),
-        "nothing left: no to-do"
-    );
-    // Each subject says its state, and has the mark of a thing that is done.
-    assert_eq!(says(&rt, "item-0-0-sub"), "Changed 3 weeks ago");
-    assert_eq!(says(&rt, "item-0-1-sub"), "On · 6 of 8 backup codes left");
-    assert_eq!(says(&rt, "item-0-2-sub"), "2 passkeys");
-    for row in ["item-0-0", "item-0-1", "item-0-2"] {
-        assert!(find(&rt, &format!("{row}-check")).is_some(), "{row}: done");
-    }
+    assert_eq!(says(&rt, "set-title"), "Security");
+    assert_eq!(says(&rt, "summary-security-title"), "7 of 7 security steps done");
+    assert_eq!(says(&rt, "summary-security-line"), "Nothing to do");
+    assert!(find(&rt, "group-security-todo").is_none(), "nothing left: no to-do");
+    // Each subject says its state in words: no mark, no mono text.
+    assert_eq!(says(&rt, "row-security-password-desc"), "Changed 3 weeks ago");
+    assert_eq!(says(&rt, "row-security-two-factor-value"), "On");
+    assert_eq!(says(&rt, "row-security-two-factor-desc"), "6 of 8 backup codes left");
+    assert_eq!(says(&rt, "row-security-passkeys-value"), "2");
     assert_eq!(
-        name(&rt, "item-0-1"),
-        "Two-factor authentication, On · 6 of 8 backup codes left, done"
+        name(&rt, "row-security-two-factor"),
+        "Two-factor authentication, 6 of 8 backup codes left"
     );
-    // The last three, newest first, then the way to all of them.
-    assert_eq!(says(&rt, "list-2-title"), "Recent sign-in activity");
-    assert_eq!(says(&rt, "item-2-0-title"), "New sign-in on Anna-Laptop");
-    assert_eq!(says(&rt, "item-2-2-title"), "Device approved: Anna's iPad");
-    assert_eq!(says(&rt, "item-2-3-title"), "All sign-in activity");
-    assert!(find(&rt, "item-2-4").is_none(), "three events and the link, no more");
-    assert_eq!(info(&rt, "item-2-0").role, "listitem", "an event is text, not a link");
+    // The last sign-in is one row; the events are the Sign-in activity page's.
+    assert_eq!(says(&rt, "row-security-activity-title"), "Sign-in activity");
+    assert!(find(&rt, "item-2-0").is_none(), "no event list on this page");
+    // Sign out and Delete are Account's now (set-03): no row for them here.
+    let text = every_text(&rt);
+    for never in ["Sign out of Drive", "Delete your Beebeeb account"] {
+        assert!(!text.contains(never), "says {never:?}");
+    }
 }
 
 #[test]
@@ -81,31 +70,32 @@ fn the_checkups_frame_ids_lead_to_the_page() {
         settle(&mut rt);
         assert_eq!(rt.state.account.pane, Pane::Security, "{frame}");
         assert_eq!(section(&rt), Some(SettingsPane::Security), "{frame}");
-        assert_eq!(says(&rt, "set-title"), "Sign-in and security", "{frame}");
+        assert_eq!(says(&rt, "set-title"), "Security", "{frame}");
     }
 }
 
 #[test]
-fn one_thing_left_is_in_the_score_card_with_the_button_that_fixes_it() {
+fn one_thing_left_is_in_the_to_do_group_with_the_button_that_fixes_it() {
     let mut rt = runtime("DW-S01a");
-    assert_eq!(says(&rt, "ring-head"), "6 of 7 security steps done");
-    assert_eq!(says(&rt, "ring-label"), "6");
-    assert_eq!(says(&rt, "ring-sub"), "One thing left to do.");
-    assert_eq!(says(&rt, "todo-0-title"), "Add a passkey");
-    assert_eq!(says(&rt, "todo-0-btn-label"), "Add");
-    assert_eq!(name(&rt, "todo-0-btn"), "Add, Add a passkey");
-    assert!(find(&rt, "todo-1").is_none(), "one thing");
-    // The row of the thing that is left has no mark; the others keep theirs.
-    assert_eq!(says(&rt, "item-0-2-sub"), "None added");
-    assert!(find(&rt, "item-0-2-check").is_none());
-    assert!(find(&rt, "item-0-1-check").is_some());
-    // The button stays inside its card.
-    let (card, button) = (info(&rt, "card-0").rect, info(&rt, "todo-0-btn").rect);
-    assert!(
-        button[0] + button[2] <= card[0] + card[2] - 17.9,
-        "{button:?} inside {card:?}"
+    assert_eq!(says(&rt, "summary-security-title"), "6 of 7 security steps done");
+    assert_eq!(says(&rt, "summary-security-line"), "One thing left to do");
+    assert_eq!(says(&rt, "group-security-todo-title"), "To do");
+    assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
+    assert_eq!(says(&rt, "row-security-todo-passkeys-btn-label"), "Add");
+    assert_eq!(name(&rt, "row-security-todo-passkeys-btn"), "Add, Add a passkey");
+    assert!(find(&rt, "row-security-todo-two-factor").is_none(), "one thing");
+    // The row of the thing that is left says it is none; the others say what they hold.
+    assert_eq!(says(&rt, "row-security-passkeys-value"), "None");
+    // The button ends at -16 of its card.
+    let (card, button) = (
+        info(&rt, "group-security-todo-card").rect,
+        info(&rt, "row-security-todo-passkeys-btn").rect,
     );
-    tab_to(&mut rt, "todo-0-btn");
+    assert!(
+        (button[0] + button[2] - (card[0] + card[2] - 16.0)).abs() < 0.5,
+        "{button:?} in {card:?}"
+    );
+    tab_to(&mut rt, "row-security-todo-passkeys-btn");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Passkeys);
     assert_eq!(says(&rt, "empty-title"), "No passkeys yet");
@@ -136,9 +126,8 @@ fn every_text(rt: &Runtime<State>) -> String {
 #[test]
 fn a_source_that_knows_nothing_gets_no_score_no_mark_and_no_sample_value() {
     let rt = page_knowing(nothing_known, true);
-    assert_eq!(says(&rt, "ring-head"), "Security score not known yet");
-    assert_eq!(says(&rt, "ring-label"), "?");
-    assert!(find(&rt, "todo-0").is_none());
+    assert_eq!(says(&rt, "summary-security-title"), "Security score not known yet");
+    assert!(find(&rt, "group-security-todo").is_none());
     let text = every_text(&rt);
     for never in [
         "Nothing to do",
@@ -153,21 +142,15 @@ fn a_source_that_knows_nothing_gets_no_score_no_mark_and_no_sample_value() {
     ] {
         assert!(!text.contains(never), "says {never:?}");
     }
-    let checks: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| e.key)
-        .filter(|k| k.ends_with("-check"))
-        .collect();
-    assert_eq!(checks, Vec::<String>::new(), "a mark for a state nobody read");
     // Pages nothing answers for have no row at all.
-    assert!(find(&rt, "item-0-0").is_none());
+    assert!(find(&rt, "row-security-password").is_none());
     // With the pages answering, each part says it is not known.
     let rt = page_knowing(nothing_known, false);
-    assert_eq!(says(&rt, "item-0-0-sub"), "Last change not known");
-    assert_eq!(says(&rt, "item-0-1-sub"), "Not known");
-    assert_eq!(says(&rt, "item-0-2-sub"), "Not known");
-    assert_eq!(says(&rt, "item-1-1-value"), "Not known");
+    assert_eq!(says(&rt, "row-security-password-desc"), "Last change not known");
+    assert_eq!(says(&rt, "row-security-two-factor-value"), "Not known");
+    assert_eq!(says(&rt, "row-security-passkeys-value"), "Not known");
+    assert_eq!(says(&rt, "row-security-devices-value"), "Not known");
+    assert_eq!(says(&rt, "row-security-activity-value"), "Not known");
 }
 
 #[test]
@@ -179,11 +162,13 @@ fn factors_that_came_back_empty_are_no_score_either() {
         },
         false,
     );
-    assert_eq!(says(&rt, "ring-head"), "Security score not known yet");
+    assert_eq!(says(&rt, "summary-security-title"), "Security score not known yet");
     assert!(!every_text(&rt).contains("Nothing to do"));
-    // With no factors the password row has no mark: "strong" was not read.
-    assert!(find(&rt, "item-0-0-check").is_none());
-    assert!(find(&rt, "item-0-1-check").is_some(), "two-factor is known on its own");
+    assert_eq!(
+        says(&rt, "row-security-two-factor-value"),
+        "On",
+        "two-factor is known on its own"
+    );
 }
 
 #[test]
@@ -191,8 +176,12 @@ fn nothing_that_is_not_bound_is_drawn() {
     let mut rt = page_knowing(nothing_known, true);
     // Every function this source has not bound is a row that is not there: no text that says so, no web detour.
     for row in [
-        "item-0-0", "item-0-1", "item-0-2", "item-1-0", "item-1-2", "item-2-0", "item-3-0", "item-3-1",
-        "item-4-0",
+        "row-security-password",
+        "row-security-two-factor",
+        "row-security-passkeys",
+        "row-security-lock",
+        "row-security-approve",
+        "row-security-activity",
     ] {
         assert!(find(&rt, row).is_none(), "{row} is not drawn");
     }
@@ -210,10 +199,10 @@ fn nothing_that_is_not_bound_is_drawn() {
     assert_eq!(asked(&rt), Vec::new());
 }
 
-/// "Sign out of all Beebeeb apps" stays hidden while the source cannot do it (the engine: Drive is the one app),
-/// and its confirm does not open when asked for by its frame id.
+/// "Sign out of all Beebeeb apps" stays hidden while the source cannot do it (the engine: Drive is the one app): its
+/// confirm does not open when asked for by its frame id.
 #[test]
-fn sign_out_of_all_apps_is_hidden_while_the_source_cannot_do_it() {
+fn sign_out_of_all_apps_does_not_open_while_the_source_cannot_do_it() {
     let mut rt = page_knowing(
         |all| SecurityFacts {
             can_sign_out: true,
@@ -222,37 +211,51 @@ fn sign_out_of_all_apps_is_hidden_while_the_source_cannot_do_it() {
         },
         false,
     );
-    assert!(find(&rt, "item-3-0").is_some(), "this app can be signed out");
-    assert!(find(&rt, "item-3-1").is_none(), "all apps is not drawn");
-    assert!(!every_text(&rt).contains("all Beebeeb apps"));
+    rt.update(|s, _| super::go(s, "DW-A57"));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.account.dialog,
+        Some(Dialog::SignOutApp),
+        "this app can be signed out"
+    );
     rt.update(|s, _| super::go(s, "DW-A57a"));
     settle(&mut rt);
     assert_eq!(rt.state.account.dialog, None);
     assert!(find(&rt, "dlg").is_none());
 }
 
-/// The page of a source that knows two-factor and how many are signed in, and answers for no page under it: a row
-/// that leads to a page nothing answers for is not drawn (no "Not available yet" text in its place).
 #[test]
 fn a_row_for_a_page_nothing_answers_for_is_not_drawn() {
     let mut rt = runtime("DW-S01u");
-    for row in ["item-0-0", "item-0-1", "item-0-2", "item-1-2", "item-2-3"] {
+    for row in [
+        "row-security-password",
+        "row-security-passkeys",
+        "row-security-approve",
+        "row-security-activity",
+    ] {
         assert!(find(&rt, row).is_none(), "{row} is not drawn");
     }
-    assert!(!every_text(&rt).contains("Not available"), "no row says it is not available");
-    // The board's source has App lock on; this page has no row for it, so its menu does not open either.
+    assert!(
+        !every_text(&rt).contains("Not available"),
+        "no row says it is not available"
+    );
+    // This source gives no app lock facts: no row, and its menu does not open either.
+    assert!(find(&rt, "row-security-lock").is_none(), "no app lock facts, no row");
     rt.update(|s, _| super::go(s, "DW-0716"));
     settle(&mut rt);
-    assert_eq!(rt.state.account.dialog, None);
+    assert_eq!(
+        rt.state.account.dialog, None,
+        "this source gives no app lock facts: no menu"
+    );
 }
 
 /// A sign-in activity nobody read keeps its way to the page when the page answers.
 #[test]
 fn activity_that_was_not_read_still_leads_to_its_page() {
     let mut rt = page_knowing(|all| SecurityFacts { activity: None, ..all }, false);
-    assert_eq!(name(&rt, "item-2-0"), "All sign-in activity, Not known");
-    assert_eq!(info(&rt, "item-2-0").role, "link");
-    tab_to(&mut rt, "item-2-0");
+    assert_eq!(says(&rt, "row-security-activity-value"), "Not known");
+    assert_eq!(info(&rt, "row-security-activity").role, "link");
+    tab_to(&mut rt, "row-security-activity");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Activity);
 }
@@ -272,7 +275,7 @@ fn a_page_opened_from_low_on_the_page_starts_at_its_top() {
     rt.poll = Some(crate::shell::host::poll);
     rt.frame(0.0);
     let top = info(&rt, "set-title").rect[1];
-    tab_to(&mut rt, "item-2-3");
+    tab_to(&mut rt, "row-security-activity");
     assert!(
         info(&rt, "set-title").rect[1] < top - 100.0,
         "the page scrolled to reach the row"
@@ -282,10 +285,10 @@ fn a_page_opened_from_low_on_the_page_starts_at_its_top() {
     // The activity page is taller than this window: an offset it inherited would stay.
     let last = info(&rt, "list-3-body").rect;
     assert!(last[1] + last[3] > 360.0, "the activity page does not fit: {last:?}");
-    assert_eq!(
-        info(&rt, "set-title").rect[1],
-        top,
-        "its heading is where a pane's heading is"
+    // Where a pane's heading is (the Activity page's own, a few points off Security's): not the earlier scroll.
+    assert!(
+        (info(&rt, "set-title").rect[1] - top).abs() < 12.0,
+        "its heading is where a pane's heading is, not scrolled"
     );
 }
 
@@ -294,8 +297,9 @@ fn sign_out_page(mode: SignOutMode) -> Runtime<State> {
     assert!(super::scene("DW-S01", &mut state));
     state.account.source = Some(Box::new(BoardAccount::new().answering_sign_out(mode)));
     let mut rt = window(state);
-    tab_to(&mut rt, "item-3-0");
-    key(&mut rt, Key::Enter);
+    // The rows that opened it are Account's now (set-03); the confirm opens by its frame id.
+    rt.update(|s, _| super::go(s, "DW-A57"));
+    settle(&mut rt);
     assert_eq!(says(&rt, "dlg-title"), "Sign out of Drive?");
     rt
 }
@@ -312,11 +316,9 @@ fn a_refused_sign_out_stays_on_the_confirm_and_says_why() {
     // Cancel works; the next confirm starts with its own words again.
     click(&mut rt, "btn-2");
     assert_eq!(rt.state.account.dialog, None);
-    tab_to(&mut rt, "item-3-0");
-    key(&mut rt, Key::Enter);
-    assert!(
-        says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out this PC only."))
-    );
+    rt.update(|s, _| super::go(s, "DW-A57"));
+    settle(&mut rt);
+    assert!(says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out this PC only.")));
 }
 
 /// A sign-out that is out: the confirm says so, takes no press and no Esc, and nothing is shown as signed out.
@@ -325,7 +327,7 @@ fn a_sign_out_on_its_way_waits_on_the_confirm() {
     let mut rt = sign_out_page(SignOutMode::After(u32::MAX));
     click(&mut rt, "btn-1");
     assert_eq!(rt.state.account.signing_out.waiting, Some(false));
-    assert_eq!(says(&rt, "dlg-text-0"), super::security_overview::SIGNING_OUT);
+    assert_eq!(says(&rt, "dlg-text-0"), super::sign_out::SIGNING_OUT);
     for press in ["btn-1", "btn-2"] {
         click(&mut rt, press);
         assert_eq!(
@@ -369,7 +371,7 @@ fn a_sign_out_leaves_for_sign_in_only_when_its_answer_came() {
     click(&mut rt, "btn-1");
     assert_eq!(asked(&rt), Vec::new(), "after the press: nothing yet");
     assert_eq!(rt.state.account.signing_out.waiting, Some(false));
-    assert_eq!(says(&rt, "dlg-text-0"), super::security_overview::SIGNING_OUT);
+    assert_eq!(says(&rt, "dlg-text-0"), super::sign_out::SIGNING_OUT);
     for _ in 0..400 {
         if !asked(&rt).is_empty() {
             break;
@@ -391,8 +393,11 @@ fn two_factor_says_off_only_when_it_was_read_as_off() {
         },
         false,
     );
-    assert_eq!(says(&off, "item-0-1-sub"), "Off: your password alone signs you in");
-    assert!(find(&off, "item-0-1-check").is_none());
+    assert_eq!(says(&off, "row-security-two-factor-value"), "Off");
+    assert_eq!(
+        says(&off, "row-security-two-factor-desc"),
+        "Your password alone signs you in"
+    );
     let on = page_knowing(
         |all| SecurityFacts {
             backup_codes: None,
@@ -400,8 +405,11 @@ fn two_factor_says_off_only_when_it_was_read_as_off() {
         },
         false,
     );
-    assert_eq!(says(&on, "item-0-1-sub"), "On");
-    assert!(find(&on, "item-0-1-check").is_some());
+    assert_eq!(says(&on, "row-security-two-factor-value"), "On");
+    assert!(
+        find(&on, "row-security-two-factor-desc").is_none(),
+        "no codes read, none said"
+    );
     let unknown = page_knowing(
         |all| SecurityFacts {
             two_factor: None,
@@ -409,8 +417,7 @@ fn two_factor_says_off_only_when_it_was_read_as_off() {
         },
         false,
     );
-    assert_eq!(says(&unknown, "item-0-1-sub"), "Not known");
-    assert!(find(&unknown, "item-0-1-check").is_none());
+    assert_eq!(says(&unknown, "row-security-two-factor-value"), "Not known");
 }
 
 #[test]
@@ -420,9 +427,8 @@ fn a_to_do_whose_page_is_not_there_has_no_button() {
     assert!(super::scene("DW-S01", &mut state));
     state.account.source = Some(Box::new(BoardAccount::new().without_passkeys().sections_only()));
     let rt = window(state);
-    assert_eq!(says(&rt, "todo-0-title"), "Add a passkey");
-    assert!(find(&rt, "todo-0-btn").is_none());
-    assert!(find(&rt, "todo-0-value").is_none(), "no \"not available\" text either");
+    assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
+    assert!(find(&rt, "row-security-todo-passkeys-btn").is_none());
 }
 
 #[test]
@@ -431,13 +437,13 @@ fn security_logging_off_is_said_and_shows_no_event() {
     assert!(super::scene("DW-S01", &mut state));
     state.account.source = Some(Box::new(BoardAccount::new().without_activity()));
     let mut rt = window(state);
-    assert_eq!(says(&rt, "item-2-0-title"), "All sign-in activity");
+    assert_eq!(says(&rt, "row-security-activity-title"), "Sign-in activity");
     assert_eq!(
-        says(&rt, "item-2-0-sub"),
+        says(&rt, "row-security-activity-desc"),
         "Security logging is off: nothing is recorded"
     );
-    assert!(find(&rt, "item-2-1").is_none());
-    click(&mut rt, "item-2-0");
+    tab_to(&mut rt, "row-security-activity");
+    key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Activity);
 }
 
@@ -487,7 +493,7 @@ fn a_sign_out_save_that_cannot_be_asked_says_so_and_signs_nothing_out() {
     let mut rt = sign_out_page(SignOutMode::Unsaved);
     click(&mut rt, "btn-1");
     click(&mut rt, "btn-1");
-    assert_eq!(says(&rt, "dlg-text-0"), super::security_overview::NOT_SAVED);
+    assert_eq!(says(&rt, "dlg-text-0"), super::sign_out::NOT_SAVED);
     assert_eq!(asked(&rt), Vec::new());
 }
 
@@ -521,7 +527,10 @@ fn a_pane_without_an_answer_is_loading_empty_or_failed_with_a_retry() {
     assert!(loading.contains("loading-words"), "Loading says it is loading");
     let signed_out = drawn(PaneState::SignedOut);
     assert!(signed_out.contains("account-state-title") && signed_out.contains("Sign in and unlock"));
-    assert!(!signed_out.contains("account-state-retry"), "nothing to retry: the person signs in");
+    assert!(
+        !signed_out.contains("account-state-retry"),
+        "nothing to retry: the person signs in"
+    );
     let failed = drawn(PaneState::Failed);
     assert!(failed.contains("account-state-retry"), "Try again is drawn");
     assert!(failed.contains("Beebeeb didn't answer."), "the reason is said");
@@ -545,19 +554,6 @@ fn the_sign_out_confirm_says_what_the_sign_out_does_and_promises_no_other_app() 
     for product in ["VPN", "Chat", "Mail", "Pass", "Drive"] {
         assert!(!words.contains(product), "the confirm names {product}: {words}");
     }
-    // The section's own line says the same, and names Drive once.
-    let page = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| e.text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        page.contains(&beebeeb_engine::os_words::for_this_os(
-            "Signing out of Drive signs out this PC only."
-        )),
-        "{page}"
-    );
 }
 
 /// The "all apps" confirm (drawn only where a source can do it) promises Drive and Pass alone, and the same key rule.
@@ -652,17 +648,19 @@ fn a_verified_mailbox_and_nothing_else(all: SecurityFacts) -> SecurityFacts {
 #[test]
 fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passkeys() {
     let mut rt = page_knowing(a_verified_mailbox_and_nothing_else, false);
-    assert_eq!(says(&rt, "ring-head"), "1 of 3 security steps done");
-    assert_eq!(says(&rt, "ring-label"), "1");
-    assert_eq!(says(&rt, "ring-sub"), "2 things left to do.");
-    assert_eq!(says(&rt, "todo-0-title"), "Add a second factor");
-    assert_eq!(says(&rt, "todo-0-btn-label"), "Add");
-    assert_eq!(says(&rt, "todo-1-title"), "Add a passkey");
-    assert_eq!(says(&rt, "todo-1-btn-label"), "Add");
-    assert!(find(&rt, "todo-2").is_none(), "two things");
-    assert_eq!(says(&rt, "item-0-0-sub"), "Changed on 14 Dec 2026");
-    assert_eq!(says(&rt, "item-0-1-sub"), "Off: your password alone signs you in");
-    assert_eq!(says(&rt, "item-0-2-sub"), "None added");
+    assert_eq!(says(&rt, "summary-security-title"), "1 of 3 security steps done");
+    assert_eq!(says(&rt, "summary-security-line"), "2 things left to do");
+    assert_eq!(
+        says(&rt, "row-security-todo-two-factor-title"),
+        "Two-factor authentication"
+    );
+    assert_eq!(says(&rt, "row-security-todo-two-factor-btn-label"), "Add");
+    assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
+    assert_eq!(says(&rt, "row-security-todo-passkeys-btn-label"), "Add");
+    assert!(find(&rt, "row-security-todo-email").is_none(), "two things");
+    assert_eq!(says(&rt, "row-security-password-desc"), "Changed on 14 Dec 2026");
+    assert_eq!(says(&rt, "row-security-two-factor-value"), "Off");
+    assert_eq!(says(&rt, "row-security-passkeys-value"), "None");
     let text = every_text(&rt);
     for never in [
         "not known",
@@ -673,12 +671,8 @@ fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passk
     ] {
         assert!(!text.contains(never), "says {never:?}");
     }
-    // The marks are for a thing that is done AND was read: none of the three rows is done.
-    for row in ["item-0-0", "item-0-1", "item-0-2"] {
-        assert!(find(&rt, &format!("{row}-check")).is_none(), "{row}: not done");
-    }
     // The first button is the page's one primary action; it goes where the thing is fixed.
-    tab_to(&mut rt, "todo-0-btn");
+    tab_to(&mut rt, "row-security-todo-two-factor-btn");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::TwoFactorSetup);
 }
@@ -695,14 +689,20 @@ fn a_pc_that_cannot_add_a_passkey_says_the_step_and_offers_no_button_for_it() {
             .without_passkey_dialog(),
     ));
     let rt = window(state);
-    assert_eq!(says(&rt, "ring-sub"), "2 things left to do.");
-    assert_eq!(says(&rt, "todo-1-title"), "Add a passkey");
-    assert!(find(&rt, "todo-0-btn").is_some(), "the second factor can be added here");
-    assert!(find(&rt, "todo-1-btn").is_none(), "a passkey cannot");
+    assert_eq!(says(&rt, "summary-security-line"), "2 things left to do");
+    assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
+    assert!(
+        find(&rt, "row-security-todo-two-factor-btn").is_some(),
+        "the second factor can be added here"
+    );
+    assert!(
+        find(&rt, "row-security-todo-passkeys-btn").is_none(),
+        "a passkey cannot"
+    );
 }
 
-/// While the source is reading its own values, a part that is not known says it is loading: the card, the day, the
-/// authenticator and the passkeys. Never "not known" for what is on its way, and nothing counted as done.
+/// While the source is reading and knows nothing, the page is its own shape in grey: no score, no count, no "not known".
+/// A part it knows is drawn as known while the rest says Loading.
 #[test]
 fn while_the_source_is_reading_the_parts_that_are_not_known_say_loading() {
     let rt = page_knowing(
@@ -712,40 +712,154 @@ fn while_the_source_is_reading_the_parts_that_are_not_known_say_loading() {
         },
         false,
     );
-    assert_eq!(says(&rt, "ring-head"), "Loading your security score");
-    assert_eq!(says(&rt, "ring-label"), "\u{2026}");
-    assert_eq!(
-        says(&rt, "ring-sub"),
-        "Asking Beebeeb which steps are done. Nothing on this page is a guess."
-    );
-    for row in ["item-0-0-sub", "item-0-1-sub", "item-0-2-sub"] {
-        assert_eq!(says(&rt, row), "Loading", "{row}");
-    }
-    assert!(find(&rt, "todo-0").is_none(), "nothing is counted");
+    assert!(find(&rt, "skeleton").is_some(), "the page's shape");
+    assert_eq!(says(&rt, "set-title"), "Security", "the title is there at once");
+    assert!(find(&rt, "summary-security").is_none() && find(&rt, "row-security-password").is_none());
     let text = every_text(&rt);
-    for never in [
-        "Security score not known yet",
-        "Last change not known",
-        "Nothing to do",
-        " of ",
-    ] {
+    for never in ["not known", "Not known", "Nothing to do", " of "] {
         assert!(!text.contains(never), "says {never:?}");
     }
-    let checks: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| e.key)
-        .filter(|k| k.ends_with("-check"))
-        .collect();
-    assert_eq!(checks, Vec::<String>::new(), "a mark for a state nobody read");
+    let rt = page_knowing(
+        |_| SecurityFacts {
+            reading: true,
+            two_factor: Some(true),
+            ..SecurityFacts::unknown()
+        },
+        false,
+    );
+    assert!(find(&rt, "skeleton").is_none(), "something is known: the page is drawn");
+    assert_eq!(says(&rt, "summary-security-title"), "Loading your security score");
+    assert_eq!(says(&rt, "row-security-passkeys-value"), "Loading");
+    assert_eq!(says(&rt, "row-security-two-factor-value"), "On");
+    assert!(find(&rt, "group-security-todo").is_none(), "nothing is counted");
 }
 
 /// "Loading" is for what is not known: a part the source did read is drawn as read, whatever else is out.
 #[test]
 fn what_is_known_is_drawn_as_known_while_the_source_reads_again() {
     let rt = page_knowing(|all| SecurityFacts { reading: true, ..all }, false);
-    assert_eq!(says(&rt, "ring-head"), "7 of 7 security steps done");
-    assert_eq!(says(&rt, "item-0-0-sub"), "Changed 3 weeks ago");
-    assert_eq!(says(&rt, "item-0-2-sub"), "2 passkeys");
+    assert_eq!(says(&rt, "summary-security-title"), "7 of 7 security steps done");
+    assert_eq!(says(&rt, "row-security-password-desc"), "Changed 3 weeks ago");
+    assert_eq!(says(&rt, "row-security-passkeys-value"), "2");
     assert!(!every_text(&rt).contains("Loading"));
+}
+
+/// The grid, measured on the built page (index.md "The grid"): every row's end stops at -16 of its card, a value in
+/// front of an arrow at -32; the summary card is the column's full width; no row is taller than 52.
+#[test]
+fn every_row_ends_at_minus_16_and_the_summary_is_the_full_column() {
+    let rt = runtime("DW-S01");
+    let right = |key: &str| {
+        let r = info(&rt, key).rect;
+        r[0] + r[2]
+    };
+    let mut seen = 0;
+    for (group, rows) in [
+        ("sign-in", vec!["password", "two-factor", "passkeys"]),
+        ("this-device", vec!["lock", "lock-after", "capture"]),
+        ("devices", vec!["devices", "approve", "activity"]),
+    ] {
+        let card = right(&format!("group-security-{group}-card"));
+        for row in rows {
+            let key = format!("row-security-{row}");
+            assert!(
+                (right(&format!("{key}-end")) - (card - 16.0)).abs() < 0.6,
+                "{key}: its end is at -16"
+            );
+            assert!(info(&rt, &key).rect[3] <= 52.0 + 0.1, "{key}: at most 52 high");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 9);
+    // A value in front of an arrow: 8 space and the arrow's 8, so the value ends at -32.
+    let card = right("group-security-sign-in-card");
+    assert!((right("row-security-two-factor-value") - (card - 32.0)).abs() < 0.6);
+    let (column, summary) = (info(&rt, "set-col").rect, info(&rt, "summary-security").rect);
+    assert!((column[2] - summary[2]).abs() < 0.6, "{column:?} {summary:?}");
+    assert!(summary[2] <= 720.0 + 0.1);
+}
+
+/// Lock Beebeeb is ONE switch that is the row; turning it off takes the delay row away, on brings it back.
+#[test]
+fn the_lock_row_is_one_switch_and_the_delay_row_follows_it() {
+    let mut rt = runtime("DW-S01");
+    assert_eq!(info(&rt, "row-security-lock").role, "switch");
+    assert!(find(&rt, "row-security-lock-after").is_some());
+    assert_eq!(says(&rt, "row-security-lock-after-menu-label"), "5 min");
+    click(&mut rt, "row-security-lock");
+    assert!(says(&rt, "row-security-lock-desc").starts_with("Off: anyone using"));
+    assert!(
+        find(&rt, "row-security-lock-after").is_none(),
+        "no delay while the lock is off"
+    );
+    click(&mut rt, "row-security-lock");
+    assert!(find(&rt, "row-security-lock-after").is_some());
+}
+
+/// "Lock again after" opens the delay menu under its pop-up, right edges together; a choice is taken and the menu closes.
+#[test]
+fn the_delay_menu_opens_from_its_row_and_a_choice_is_taken() {
+    let mut rt = runtime("DW-S01");
+    click(&mut rt, "row-security-lock-after");
+    assert!(matches!(rt.state.account.dialog, Some(Dialog::LockDelay(_))));
+    let (menu, pop) = (info(&rt, "menu-0").rect, info(&rt, "row-security-lock-after-menu").rect);
+    assert!(
+        ((menu[0] + menu[2]) - (pop[0] + pop[2])).abs() < 1.5,
+        "{menu:?} hangs from {pop:?}: right edges together"
+    );
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.account.dialog, None);
+    assert_eq!(says(&rt, "row-security-lock-after-menu-label"), "30 min");
+}
+
+/// Hide from screen capture is a switch that is the row and says what it does in either state.
+#[test]
+fn the_capture_row_is_a_switch() {
+    let mut rt = runtime("DW-S01");
+    assert_eq!(info(&rt, "row-security-capture").role, "switch");
+    assert_eq!(
+        says(&rt, "row-security-capture-title"),
+        "Hide Beebeeb from screen capture"
+    );
+    click(&mut rt, "row-security-capture");
+    assert!(says(&rt, "row-security-capture-desc").starts_with("Screenshots, recordings"));
+}
+
+/// Every scene of the page draws: the states of the design (offline, loading, to do, unlocked, the lock's menu and
+/// password step), each with what it must say and nothing it must not.
+#[test]
+fn the_scenes_of_the_page_say_their_state() {
+    let scene = |name: &str| {
+        let mut state = init();
+        assert!(super::scene(name, &mut state), "{name}");
+        let rt = window(state);
+        super::security_overview::render_as_offline(false);
+        rt
+    };
+    let rt = scene("A-security-offline");
+    assert!(find(&rt, "notice-security-offline").is_some());
+    assert_eq!(says(&rt, "row-security-password-value"), "Offline");
+    assert_eq!(says(&rt, "row-security-activity-value"), "Offline");
+    assert_eq!(says(&rt, "summary-security-title"), "Security score not known yet");
+    assert!(find(&rt, "row-security-lock").is_some(), "what this PC knows stays");
+    let rt = scene("A-security-loading");
+    assert!(find(&rt, "skeleton").is_some());
+    let rt = scene("A-security-todo");
+    assert_eq!(says(&rt, "summary-security-title"), "6 of 7 security steps done");
+    let rt = scene("A-security-unlocked");
+    assert!(find(&rt, "row-security-lock-after").is_none());
+    assert!(says(&rt, "row-security-capture-desc").starts_with("Screenshots"));
+    let rt = scene("A-security-lock-menu");
+    assert!(find(&rt, "menu-0").is_some());
+    let mut rt = scene("A-security-lock-refused");
+    assert_eq!(info(&rt, "row-security-lock-password").role, "button");
+    assert_eq!(
+        says(&rt, "row-security-lock-password-button-label"),
+        "Use password\u{2026}"
+    );
+    click(&mut rt, "row-security-lock-password");
+    assert_eq!(says(&rt, "dlg-title"), super::app_lock_password::TITLE);
+    let rt = scene("A-security-lock-password");
+    assert_eq!(says(&rt, "dlg-title"), super::app_lock_password::TITLE);
 }

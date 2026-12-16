@@ -1,0 +1,328 @@
+//! The two sign-out confirms (DW-A57 "Sign out of Drive?", DW-A57a "Sign out of all Beebeeb apps"), moved here
+//! UNCHANGED from the Security page, which no longer has the rows that open them (set-02). set-03 puts the rows on
+//! Account and restyles the confirms; until then `go("DW-A57")` and `go("DW-A57a")` still open them, over Security.
+
+use crate::theme::tokens::Theme;
+use crate::ui::account_set::{self as set, Look, Size};
+use crate::State;
+use rune::El;
+
+use super::source::{SecurityFacts, SignOutAnswer};
+use super::Dialog;
+
+/// A confirm was just asked for over the page (`go`): one this source cannot act on does not open at all, so
+/// nothing that is not drawn holds the keyboard.
+pub fn arrive(ui: &mut super::AccountUi) {
+    // A confirm that opens starts clean: what an earlier one said (a refusal) is not this one's.
+    if ui.signing_out.waiting.is_none() {
+        ui.signing_out = SigningOut::default();
+    }
+    let facts = ui.source.as_deref().map(|s| s.security_facts());
+    let may = |all: bool| {
+        facts
+            .as_ref()
+            .is_some_and(|f| if all { f.can_sign_out_all } else { f.can_sign_out })
+    };
+    if (matches!(ui.dialog, Some(Dialog::SignOutApp)) && !may(false))
+        || (matches!(ui.dialog, Some(Dialog::SignOutAllApps)) && !may(true))
+    {
+        ui.dialog = None;
+    }
+}
+
+/// What "Sign out of Drive" says it does, word for word what the sign-out does: this computer only (the account's other
+/// devices keep their sessions), the data on it stays, and the key that opens it is asked for again (a sign-out removes
+/// the key this computer kept, so the next sign-in asks for the master key, the 12 words). Drive is the one app here:
+/// no other product is promised. Pinned in `tests_security.rs`.
+pub(super) const SIGN_OUT_THIS_APP_WORDS: &str = concat!(
+    "This signs out ",
+    beebeeb_engine::device_word!(),
+    " only. Your other devices stay signed in. Your data stays encrypted on ",
+    beebeeb_engine::device_word!(),
+    "; to open it again, sign in and enter your master key (12 words)."
+);
+
+/// The same for "Sign out of all Beebeeb apps" (drawn only where a source can do it; the engine's cannot).
+pub(super) const SIGN_OUT_ALL_APPS_WORDS: &str = concat!(
+    "Drive and Pass on ",
+    beebeeb_engine::device_word!(),
+    " are signed out. Their data stays encrypted on ",
+    beebeeb_engine::device_word!(),
+    "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
+);
+
+/// The confirm that is open over the page, if any: only for what the source can do (one that cannot sign out
+/// draws none).
+pub fn over(
+    facts: &SecurityFacts,
+    dialog: Option<&Dialog>,
+    signing: &SigningOut,
+    unsaved_name: &str,
+    t: &Theme,
+) -> Option<El> {
+    match dialog {
+        Some(Dialog::SignOutApp) if facts.can_sign_out => Some(sign_out_confirm(
+            "Sign out of Drive?",
+            SIGN_OUT_THIS_APP_WORDS,
+            "Sign out",
+            false,
+            signing,
+            unsaved_name,
+            t,
+        )),
+        Some(Dialog::SignOutAllApps) if facts.can_sign_out_all => Some(sign_out_confirm(
+            concat!("Sign out of all Beebeeb apps on ", beebeeb_engine::device_word!(), "?"),
+            SIGN_OUT_ALL_APPS_WORDS,
+            "Sign out of all",
+            true,
+            signing,
+            unsaved_name,
+            t,
+        )),
+        _ => None,
+    }
+}
+
+/// Where a sign-out asked from the confirm stands. Nothing of a sign-out is drawn before its answer: the
+/// window leaves for the sign-in screen only on `SignOutAnswer::Done`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigningOut {
+    /// Sent, not answered yet: all apps (`true`) or this one. The confirm waits and takes no press.
+    pub waiting: Option<bool>,
+    /// It was refused: the confirm says why, and that nothing was signed out.
+    pub refused: Option<&'static str>,
+    /// An open editor holds unsaved changes: the confirm asks Save, Discard and sign out, or Cancel.
+    pub unsaved: bool,
+    /// Save was pressed: the confirm waits for the editor's save, then signs out. A save that did not land says so.
+    pub saving: bool,
+    /// The question is for "Sign out of all" (not this app only).
+    pub all: bool,
+}
+
+/// What the confirm says when the save it waited for did not land.
+pub(super) const NOT_SAVED: &str = "The changes were not saved. Nothing was signed out.";
+
+/// What the confirm says while its sign-out is out.
+pub(super) const SIGNING_OUT: &str = "Signing out. Nothing is signed out until Beebeeb has answered.";
+
+/// Take in how a sign-out ended: done leaves for the sign-in screen (with the Continue as card after one app,
+/// DW-A02; without it after all of them, DW-A03); refused stays on the confirm and says why.
+pub(super) fn settle_sign_out(s: &mut State, all: bool, answer: SignOutAnswer) {
+    match answer {
+        SignOutAnswer::Done => {
+            s.account.signing_out = SigningOut::default();
+            s.account.dialog = None;
+            super::go(s, if all { "DW-A03" } else { "DW-A02" });
+        }
+        SignOutAnswer::Refused(why) => {
+            s.account.signing_out = SigningOut {
+                refused: Some(why),
+                ..SigningOut::default()
+            };
+        }
+        SignOutAnswer::Unsaved => {
+            // The editor's name, read where the open document is (nothing else says which one holds the changes).
+            s.account.unsaved_name = crate::frames::viewers::unsaved_guard::name(s);
+            s.account.signing_out = SigningOut {
+                unsaved: true,
+                all,
+                ..SigningOut::default()
+            };
+        }
+        SignOutAnswer::Pending => s.account.signing_out.waiting = Some(all),
+    }
+}
+
+/// The sign-out met an open editor with changes no save has landed: the shared question (`unsaved_guard`) with
+/// Save (saves, then signs out), Discard and sign out (the only way they are dropped) and Cancel (Enter).
+fn unsaved_confirm(title: &str, name: &str, saving: bool, t: &Theme) -> El {
+    use crate::frames::viewers::unsaved_guard as guard;
+    guard::question(
+        title,
+        &guard::words(name, saving),
+        saving,
+        "Discard and sign out",
+        |s: &mut State, _tx: &mut rune::Tx| {
+            // Save is the editor's own save; the sign-out follows when it landed (`follow_save`).
+            let all = s.account.signing_out.all;
+            if guard::save_open_editor(s) {
+                s.account.signing_out = SigningOut {
+                    saving: true,
+                    all,
+                    ..SigningOut::default()
+                };
+            } else {
+                s.account.signing_out = SigningOut {
+                    refused: Some(NOT_SAVED),
+                    ..SigningOut::default()
+                };
+            }
+        },
+        |s: &mut State, _tx: &mut rune::Tx| {
+            let all = s.account.signing_out.all;
+            let Some(source) = s.account.source.as_mut() else {
+                return;
+            };
+            let answer = if all {
+                source.sign_out_all_apps()
+            } else {
+                source.sign_out_discarding_unsaved()
+            };
+            settle_sign_out(s, all, answer);
+        },
+        |s: &mut State, _tx: &mut rune::Tx| {
+            s.account.signing_out = SigningOut::default();
+            s.account.dialog = None;
+        },
+        t,
+    )
+}
+
+/// While Save waits for the editor: when its save landed the sign-out goes on (the engine asks again, and
+/// refuses if anything is still unsaved); a save that did not land says so and signs out nothing. `true`: changed.
+pub(super) fn follow_save(s: &mut State, tx: &mut rune::Tx) -> bool {
+    if !s.account.signing_out.saving {
+        return false;
+    }
+    let state = s
+        .viewer
+        .ui
+        .as_ref()
+        .and_then(|ui| ui.office.edit.as_ref().map(|e| (e.saving, e.unsaved())));
+    match state {
+        Some((true, _)) => {
+            tx.wake_after(std::time::Duration::from_millis(100));
+            false
+        }
+        Some((false, true)) => {
+            s.account.signing_out = SigningOut {
+                refused: Some(NOT_SAVED),
+                ..SigningOut::default()
+            };
+            true
+        }
+        // Saved (or the editor is gone): the engine decides whether anything is still unsaved.
+        _ => {
+            let all = s.account.signing_out.all;
+            s.account.signing_out = SigningOut::default();
+            let Some(source) = s.account.source.as_mut() else {
+                return true;
+            };
+            let answer = if all {
+                source.sign_out_all_apps()
+            } else {
+                source.sign_out_this_app()
+            };
+            settle_sign_out(s, all, answer);
+            true
+        }
+    }
+}
+
+/// DW-A57 and DW-A57a: the scope sentence is read before the buttons; Enter is Cancel. While the sign-out is
+/// out the confirm says so and neither button takes a press; it closes only with the answer.
+fn sign_out_confirm(
+    title: &str,
+    words: &str,
+    action: &str,
+    all: bool,
+    signing: &SigningOut,
+    unsaved_name: &str,
+    t: &Theme,
+) -> El {
+    if signing.unsaved || signing.saving {
+        return unsaved_confirm(title, unsaved_name, signing.saving, t);
+    }
+    let waiting = signing.waiting.is_some();
+    let words = match (waiting, signing.refused) {
+        (true, _) => SIGNING_OUT,
+        (false, Some(why)) => why,
+        (false, None) => words,
+    };
+    let mut act = set::button("btn-1", action, None, Look::Danger, Size::Medium, waiting, t)
+        .label(format!("{action}, destructive"));
+    let mut cancel = set::button("btn-2", "Cancel", None, Look::Plain, Size::Medium, waiting, t).default_button();
+    if !waiting {
+        act = act.on_press(move |s: &mut State| {
+            // "Sign out of all" ends this app's editors too: the same question as for this app's sign-out.
+            if all && crate::frames::viewers::unsaved_guard::holds(s) {
+                settle_sign_out(s, true, SignOutAnswer::Unsaved);
+                return;
+            }
+            let Some(source) = s.account.source.as_mut() else {
+                return;
+            };
+            let answer = if all {
+                source.sign_out_all_apps()
+            } else {
+                source.sign_out_this_app()
+            };
+            settle_sign_out(s, all, answer);
+        });
+        cancel = cancel.on_press(|s: &mut State| s.account.dialog = None);
+    }
+    let foot = vec![(act, false), (cancel, true)];
+    set::dialog(title, 440.0, title, words, Vec::new(), foot, t).modal(false, |s: &mut State| {
+        if s.account.signing_out.waiting.is_none() {
+            s.account.dialog = None;
+        }
+    })
+}
+
+/// dc-005: what a sign-out keeps and removes, with counts. Sealed staged copies stay encrypted on this PC and open
+/// again after sign-in; unsaved Office recovery copies are removed. `waiting`: uploads not sent yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn sign_out_counts_words(waiting: u64, sealed: u64, office_recovery: u64) -> String {
+    let plural = |n: u64, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let mut out = Vec::new();
+    if waiting > 0 {
+        out.push(format!(
+            concat!(
+                "{} not sent yet stay on ",
+                beebeeb_engine::device_word!(),
+                " and send after you sign in again."
+            ),
+            plural(waiting, "change is", "changes are")
+        ));
+    }
+    if sealed > 0 {
+        out.push(format!(
+            concat!(
+                "{} stay encrypted on ",
+                beebeeb_engine::device_word!(),
+                " and open again after you sign in."
+            ),
+            plural(sealed, "saved copy", "saved copies")
+        ));
+    }
+    if office_recovery > 0 {
+        out.push(format!(
+            "{} of unsaved Office work will be removed.",
+            plural(office_recovery, "recovery copy", "recovery copies")
+        ));
+    }
+    out.join(" ")
+}
+
+#[cfg(test)]
+mod sign_out_counts_words_tests {
+    use super::sign_out_counts_words;
+
+    #[test]
+    fn says_each_count_and_what_is_removed() {
+        assert_eq!(sign_out_counts_words(0, 0, 0), "");
+        let w = sign_out_counts_words(1, 2, 1);
+        assert!(w.contains("1 change is not sent yet"), "{w}");
+        assert!(w.contains("2 saved copies stay encrypted"), "{w}");
+        assert!(
+            w.contains("1 recovery copy of unsaved Office work will be removed"),
+            "{w}"
+        );
+    }
+}

@@ -1,5 +1,6 @@
 //! App lock's delay (DW-0716, DW-0716b): the menu the pop-up button of Sign-in and security's
-//! Lock Beebeeb row drops, and its keyboard. The row itself is `security_overview`'s.
+//! "Lock again after" row drops, and its keyboard. The row itself is `security_overview`'s. The menu hangs from the
+//! pop-up's right edge (`settings_grid::End::Menu`'s anchor), 3 pt under it.
 //!
 //! Nothing here is a secret: the menu holds four lengths of time. Turning the lock off or
 //! choosing a longer delay asks for Windows Hello first; that question is the source's
@@ -7,9 +8,9 @@
 //! When Windows Hello does not confirm it, the row offers the account password instead
 //! (`app_lock_password`, no board frame: D-2).
 
-use crate::State;
 use crate::theme::tokens::Theme;
 use crate::ui::menu::{self, Entry};
+use crate::State;
 use rune::{Align, El, Key, KeyEvent, Side, Tx};
 
 use super::{AccountUi, Dialog};
@@ -19,7 +20,7 @@ pub const DELAYS: [&str; 4] = ["Immediately", "5 min", "30 min", "60 min"];
 
 /// The key of the point in the Lock Beebeeb row where the menu's top-left corner goes: the
 /// menu follows its row when the pane scrolls or the window is another size.
-pub const ANCHOR: &str = "item-0-0-menu-at";
+pub const ANCHOR: &str = "row-security-lock-after-menu-at";
 
 /// The index of `lock_after` in the menu. `None`: the stored delay is not one of the menu's
 /// (another build's value, another unit): no row is checked then, so the menu never claims a
@@ -62,7 +63,7 @@ pub fn menu(lock_after: &str, hot: Option<usize>, t: &Theme) -> El {
     menu::menu(
         "menu-0",
         "Locks again after",
-        130.0,
+        160.0,
         &entries,
         hot,
         t,
@@ -70,7 +71,7 @@ pub fn menu(lock_after: &str, hot: Option<usize>, t: &Theme) -> El {
         |s: &mut State, i: usize| s.account.dialog = Some(Dialog::LockDelay(Some(i))),
         |s: &mut State, _: &mut Tx| s.account.dialog = None,
     )
-    .anchored(ANCHOR, Side::Bottom, Align::Start, 0.0)
+    .anchored(ANCHOR, Side::Bottom, Align::End, 3.0)
 }
 
 /// The menu's keys: the arrows, Home and End move, Enter takes, Esc closes, Tab closes and
