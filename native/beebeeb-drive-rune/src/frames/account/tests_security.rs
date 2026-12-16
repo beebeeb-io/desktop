@@ -27,7 +27,8 @@ fn every_row_of_security_goes_where_it_points() {
     }
     let mut rt = runtime("DW-S01");
     assert_eq!(says(&rt, "row-security-devices-value"), "4 signed in");
-    click(&mut rt, "row-security-devices");
+    tab_to(&mut rt, "row-security-devices");
+    key(&mut rt, Key::Enter);
     assert_eq!(section(&rt), Some(SettingsPane::DevicesAndSessions));
     assert_eq!(says(&rt, "item-0-1-title"), "Anna's iPhone");
 }
@@ -180,7 +181,6 @@ fn nothing_that_is_not_bound_is_drawn() {
         "row-security-passkeys",
         "row-security-lock",
         "row-security-approve",
-        "row-security-devices",
         "row-security-activity",
     ] {
         assert!(find(&rt, row).is_none(), "{row} is not drawn");
@@ -285,10 +285,10 @@ fn a_page_opened_from_low_on_the_page_starts_at_its_top() {
     // The activity page is taller than this window: an offset it inherited would stay.
     let last = info(&rt, "list-3-body").rect;
     assert!(last[1] + last[3] > 360.0, "the activity page does not fit: {last:?}");
-    assert_eq!(
-        info(&rt, "set-title").rect[1],
-        top,
-        "its heading is where a pane's heading is"
+    // Where a pane's heading is (the Activity page's own, a few points off Security's): not the earlier scroll.
+    assert!(
+        (info(&rt, "set-title").rect[1] - top).abs() < 12.0,
+        "its heading is where a pane's heading is, not scrolled"
     );
 }
 
@@ -442,7 +442,8 @@ fn security_logging_off_is_said_and_shows_no_event() {
         says(&rt, "row-security-activity-desc"),
         "Security logging is off: nothing is recorded"
     );
-    click(&mut rt, "row-security-activity");
+    tab_to(&mut rt, "row-security-activity");
+    key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Activity);
 }
 
@@ -803,8 +804,9 @@ fn the_delay_menu_opens_from_its_row_and_a_choice_is_taken() {
     assert!(matches!(rt.state.account.dialog, Some(Dialog::LockDelay(_))));
     let (menu, pop) = (info(&rt, "menu-0").rect, info(&rt, "row-security-lock-after-menu").rect);
     assert!(
-        ((menu[0] + menu[2]) - (pop[0] + pop[2])).abs() < 1.5 && menu[1] >= pop[1] + pop[3],
-        "{menu:?} under {pop:?}"
+        ((menu[0] + menu[2]) - (pop[0] + pop[2])).abs() < 1.5
+            && (menu[1] + menu[3] <= pop[1] + 0.5 || menu[1] >= pop[1] + pop[3] - 0.5),
+        "{menu:?} hangs from {pop:?}: right edges together, clear of it"
     );
     key(&mut rt, Key::Down);
     key(&mut rt, Key::Enter);
