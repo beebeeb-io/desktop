@@ -478,7 +478,8 @@ pub struct Summary {
 
 pub fn summary(key: &str, s: Summary, t: &Theme) -> El {
     let mut c = card(key.to_string(), t)
-        .p(grid::SUMMARY_PAD)
+        .px(grid::SUMMARY_PAD)
+        .py(grid::SUMMARY_PAD)
         .child(
             hrow()
                 .key(format!("{key}-row"))
