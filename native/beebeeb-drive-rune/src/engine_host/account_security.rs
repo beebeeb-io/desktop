@@ -23,7 +23,7 @@
 //! Must not: log a date, a count or a server's words. The one line each answer writes says which parts are known:
 //! booleans only.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
@@ -34,9 +34,9 @@ use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::signin::gate::GateState;
 use chrono::{DateTime, Local, TimeZone};
 
-use super::{NOT_ALL_READ, NOT_REFRESHED, Stamp, log, stamp};
-use crate::frames::account::Pane;
+use super::{log, stamp, Stamp, NOT_ALL_READ, NOT_REFRESHED};
 use crate::frames::account::source::{Factor, FactorKind, SecurityFacts};
+use crate::frames::account::Pane;
 
 /// How long a read may be out before the page stops waiting for it: the engine bounds each call at 20 s (it answers
 /// `Offline` then), so a read still out after this means its worker is stuck, and the page says it could not read, with
@@ -46,7 +46,7 @@ const READ_BOUND: Duration = Duration::from_secs(25);
 /// What the page draws from one read ([`values_of`]).
 #[derive(Debug, PartialEq)]
 pub(super) struct Values {
-    /// "today", "yesterday" or "on 14 Dec 2026" (the row says "Changed ..."). `None`: Beebeeb gave no day.
+    /// "on 14 Dec 2026" (the row says "Changed ..."). `None`: Beebeeb gave no day.
     pub(super) password_changed: Option<String>,
     pub(super) two_factor: Option<bool>,
     /// How many passkeys the account holds.
@@ -55,20 +55,13 @@ pub(super) struct Values {
     pub(super) factors: Option<Vec<Factor>>,
 }
 
-/// "today", "yesterday", else "on 14 Dec 2026", in the days of `now`'s zone; `None` when `at` is not a time. A day
-/// that is ahead of `now` (this PC's clock is behind) is the date: never "today" for a day that is not.
+/// "on 14 Dec 2026" (the frames' date format), in the days of `now`'s zone; `None` when `at` is not a time.
 pub(super) fn when_words<Tz: TimeZone>(at: &str, now: DateTime<Tz>) -> Option<String>
 where
     Tz::Offset: std::fmt::Display,
 {
     let at = DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&now.timezone());
-    Some(
-        match now.date_naive().signed_duration_since(at.date_naive()).num_days() {
-            0 => "today".to_string(),
-            1 => "yesterday".to_string(),
-            _ => format!("on {}", at.format("%-d %b %Y")),
-        },
-    )
+    Some(format!("on {}", at.format("%-d %b %Y")))
 }
 
 /// The score's steps, in the order the page lists them (the ones left to do each get a button).

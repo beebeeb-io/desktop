@@ -15,12 +15,15 @@ use std::cell::Cell;
 
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
+use crate::ui::account_set as set;
 use crate::ui::button::{self, ButtonState, Variant};
+use crate::ui::kit;
 use crate::ui::settings_grid::{
-    group, notice, page, row, skeleton, summary, End, Header, Notice, NoticeTone, Row, SkelGroup, Summary,
+    group, notice, page, row, skeleton, summary, summary_with_symbol, End, Header, Notice, NoticeTone, Row, SkelGroup,
+    Summary,
 };
 use crate::State;
-use rune::El;
+use rune::{el, El};
 
 use super::source::{score, AccountSource, Count, EventKind, Factor, FactorKind, PaneState, SecurityFacts};
 use super::{icons, sign_out, Dialog};
@@ -164,18 +167,32 @@ fn score_card(facts: &SecurityFacts, t: &Theme) -> El {
     };
     let (ok, of) = score(factors);
     let says = match of - ok {
-        0 => "Nothing to do".to_string(),
-        1 => "One thing left to do".to_string(),
-        n => format!("{n} things left to do"),
+        0 => "Nothing to do.".to_string(),
+        1 => "One thing left to do.".to_string(),
+        n => format!("{n} things left to do."),
     };
-    summary(
+    // A progress ring of the steps done, with a check inside when all are, a small shield while some are left.
+    let ring = el()
+        .key("summary-security-symbol")
+        .a11y_hidden()
+        .size(40.0, 40.0)
+        .center()
+        .child(set::ring("summary-security-ring", 40.0, 3.0, ok as f32 / of as f32, t.text, t).absolute(0.0, 0.0))
+        .child(kit::glyph(
+            "summary-security-mark",
+            if ok == of { &ic::CHECK } else { &ic::SHIELD },
+            18.0,
+            t.text,
+        ));
+    summary_with_symbol(
         "summary-security",
         Summary {
-            symbol: if ok == of { &ic::SHIELD_CHECK } else { &ic::SHIELD },
+            symbol: &ic::SHIELD,
             title: format!("{ok} of {of} security steps done"),
             line: says,
             button: None,
         },
+        ring,
         t,
     )
 }
@@ -208,11 +225,14 @@ fn to_do(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Option
             } else {
                 End::None
             };
-            Some(row(
-                &key,
-                Row::new(factor_icon(f.kind), f.kind.title(), end).description(why(f.kind)),
-                t,
-            ))
+            // Only what can be done here is listed: a step with no action (a passkey on a Mac) is not a to-do row.
+            can.then(|| {
+                row(
+                    &key,
+                    Row::new(factor_icon(f.kind), f.kind.title(), end).description(why(f.kind)),
+                    t,
+                )
+            })
         })
         .collect();
     group_of("group-security-todo", "To do", rows, t)
@@ -287,7 +307,7 @@ fn lock_rows(facts: &SecurityFacts, t: &Theme) -> Vec<Option<El>> {
     let on = *on;
     let lock = row(
         "row-security-lock",
-        Row::new(&icons::APP_LOCK, "Lock Beebeeb", End::Switch { on, enabled: true }).description(if on {
+        Row::new(&ic::PADLOCK, "Lock Beebeeb", End::Switch { on, enabled: true }).description(if on {
             opens_with()
         } else {
             concat!(

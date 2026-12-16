@@ -159,10 +159,14 @@ fn a_count_below_zero_is_no_count() {
 #[test]
 fn the_day_of_the_password_is_said_in_the_days_of_this_zone_and_never_ahead_of_itself() {
     let changed = "2026-12-14T09:41:12.123456+00:00";
-    assert_eq!(when_words(changed, at(0, (2026, 12, 14), 20)).as_deref(), Some("today"));
+    // Always the date, in the frames' format ("Changed on 14 Dec 2026"), never "today" or "yesterday".
+    assert_eq!(
+        when_words(changed, at(0, (2026, 12, 14), 20)).as_deref(),
+        Some("on 14 Dec 2026")
+    );
     assert_eq!(
         when_words(changed, at(0, (2026, 12, 15), 8)).as_deref(),
-        Some("yesterday")
+        Some("on 14 Dec 2026")
     );
     assert_eq!(
         when_words(changed, at(0, (2026, 12, 16), 8)).as_deref(),

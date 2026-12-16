@@ -226,13 +226,9 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
     wait_for(&mut rt, "the page, read", |rt| shows(rt, "1 of 3 security steps done"));
     assert!(!says_anywhere(&rt, "Couldn't read everything") && !has(&rt, "toast-action"));
     assert!(shows(&rt, "Changed on 4 May 2026") && shows(&rt, "None"));
-    assert!(
-        has(&rt, "row-security-todo-two-factor") && has(&rt, "row-security-todo-passkeys"),
-        "what is left to do"
-    );
+    assert!(has(&rt, "row-security-todo-two-factor"), "what is left to do");
     // The second factor can be added here. A passkey can only where this PC has the system's passkey dialog
-    // (Windows): the step is said either way, and where the PC cannot add one (a Mac) there is no button that would
-    // lead to "not available".
+    // (Windows): only a step with an action is a to-do row, so on a Mac there is no passkey row at all.
     assert!(has(&rt, "row-security-todo-two-factor-btn"));
     let can_add = rt
         .state
@@ -241,10 +237,11 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
         .as_ref()
         .is_some_and(|source| source.can_add_passkey());
     assert_eq!(
-        has(&rt, "row-security-todo-passkeys-btn"),
+        has(&rt, "row-security-todo-passkeys"),
         can_add,
-        "the passkey's button is for a PC that can add one"
+        "the passkey's row is for a PC that can add one"
     );
+    assert_eq!(has(&rt, "row-security-todo-passkeys-btn"), can_add);
     if cfg!(target_os = "macos") {
         assert!(!can_add, "a Mac has no passkey dialog");
     }

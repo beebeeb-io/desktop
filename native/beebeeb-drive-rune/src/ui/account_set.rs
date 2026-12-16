@@ -21,17 +21,17 @@
 //! Nothing here knows which panes exist or what a press does: a frame attaches `.on_press`.
 
 use crate::theme::icons_settings as ic;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{type_, Theme};
 use rune::tok::Family;
-use rune::{Color, El, Icon, LineCap, Shape, TextStyle, canvas, col, el, row};
+use rune::{canvas, col, el, row, Color, El, Icon, LineCap, Shape, TextStyle};
 
 use super::au::{self, Tone};
 use super::button;
-use super::dialog::{self, Dialog, Foot, Head, scrim};
+use super::dialog::{self, scrim, Dialog, Foot, Head};
 use super::kit;
-use super::settings_dialog::{DIALOG_TITLE};
+use super::settings_dialog::DIALOG_TITLE;
 use super::settings_list::{VALUE, VALUE_MONO};
-use super::settings_shell::{PANE_TITLE};
+use super::settings_shell::PANE_TITLE;
 
 /// A pane's column (`.au-set-col`).
 pub const COLUMN_W: f32 = 520.0;
@@ -121,7 +121,6 @@ pub fn tile(key: &str, icon: &'static Icon, size: f32, corner: f32, tone: Tone, 
 /// A progress ring `d` across and `width` wide (`.kit-ring`): the hairline track and
 /// `fraction` of it in `color`, from twelve o'clock, clockwise, round ends. Hidden from
 /// assistive technology: the count beside it is text. (`au::ring` is the 3 pt one.)
-#[allow(dead_code)] // the Security page uses the summary card now (set-02)
 pub fn ring(key: &str, d: f32, width: f32, fraction: f32, color: Color, t: &Theme) -> El {
     let r = d / 2.0 - width / 2.0;
     let c = d / 2.0;
@@ -317,7 +316,11 @@ pub fn item(list: usize, index: usize, it: &Row, extra: Vec<El>, t: &Theme) -> E
     // A link or selectable row is itself the focusable item, so a `roving_list` can hold it;
     // a row with buttons of its own stays text around them.
     r = if it.link {
-        r.role("link").hover(t.hover).press(t.press).focusable(true).focus_selected(it.selected)
+        r.role("link")
+            .hover(t.hover)
+            .press(t.press)
+            .focusable(true)
+            .focus_selected(it.selected)
     } else if it.selected && extra.is_empty() {
         r.role("listitem").focusable(true).focus_selected(true)
     } else {
@@ -434,7 +437,11 @@ pub fn button(
         Size::Small => button::Size::Sm,
         Size::Medium => button::Size::Md,
     };
-    let state = if dimmed { button::ButtonState::Disabled } else { button::ButtonState::Enabled };
+    let state = if dimmed {
+        button::ButtonState::Disabled
+    } else {
+        button::ButtonState::Enabled
+    };
     button::button(button::keys(key), label, icon, variant, size, state, t)
 }
 
@@ -499,20 +506,18 @@ pub fn dialog_with_enter(
     enter: Option<usize>,
     t: &Theme,
 ) -> El {
-    let mut body = vec![
-        col()
-            .key("dlg-h")
-            .w_full()
-            .gap(6.0)
-            .child(
-                kit::label("dlg-title", title, DIALOG_TITLE, t.text)
-                    .role("heading")
-                    .level(2)
-                    .wrap()
-                    .w_full(),
-            )
-            .child(paragraph),
-    ];
+    let mut body = vec![col()
+        .key("dlg-h")
+        .w_full()
+        .gap(6.0)
+        .child(
+            kit::label("dlg-title", title, DIALOG_TITLE, t.text)
+                .role("heading")
+                .level(2)
+                .wrap()
+                .w_full(),
+        )
+        .child(paragraph)];
     body.extend(extra);
     let count = foot.len().max(1) as f32;
     let fixed = |bordered: bool| 24.0 + if bordered { 2.0 } else { 0.0 };

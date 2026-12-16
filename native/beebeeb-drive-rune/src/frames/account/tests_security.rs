@@ -38,7 +38,7 @@ fn the_summary_and_every_state_are_on_the_one_page() {
     let rt = runtime("DW-S01");
     assert_eq!(says(&rt, "set-title"), "Security");
     assert_eq!(says(&rt, "summary-security-title"), "7 of 7 security steps done");
-    assert_eq!(says(&rt, "summary-security-line"), "Nothing to do");
+    assert_eq!(says(&rt, "summary-security-line"), "Nothing to do.");
     assert!(find(&rt, "group-security-todo").is_none(), "nothing left: no to-do");
     // Each subject says its state in words: no mark, no mono text.
     assert_eq!(says(&rt, "row-security-password-desc"), "Changed 3 weeks ago");
@@ -78,7 +78,7 @@ fn the_checkups_frame_ids_lead_to_the_page() {
 fn one_thing_left_is_in_the_to_do_group_with_the_button_that_fixes_it() {
     let mut rt = runtime("DW-S01a");
     assert_eq!(says(&rt, "summary-security-title"), "6 of 7 security steps done");
-    assert_eq!(says(&rt, "summary-security-line"), "One thing left to do");
+    assert_eq!(says(&rt, "summary-security-line"), "One thing left to do.");
     assert_eq!(says(&rt, "group-security-todo-title"), "To do");
     assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
     assert_eq!(says(&rt, "row-security-todo-passkeys-btn-label"), "Add");
@@ -130,7 +130,7 @@ fn a_source_that_knows_nothing_gets_no_score_no_mark_and_no_sample_value() {
     assert!(find(&rt, "group-security-todo").is_none());
     let text = every_text(&rt);
     for never in [
-        "Nothing to do",
+        "Nothing to do.",
         " of 7",
         "of 0",
         "3 weeks",
@@ -427,7 +427,10 @@ fn a_to_do_whose_page_is_not_there_has_no_button() {
     assert!(super::scene("DW-S01", &mut state));
     state.account.source = Some(Box::new(BoardAccount::new().without_passkeys().sections_only()));
     let rt = window(state);
-    assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
+    assert!(
+        find(&rt, "row-security-todo-passkeys").is_none(),
+        "no action, no to-do row"
+    );
     assert!(find(&rt, "row-security-todo-passkeys-btn").is_none());
 }
 
@@ -649,7 +652,7 @@ fn a_verified_mailbox_and_nothing_else(all: SecurityFacts) -> SecurityFacts {
 fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passkeys() {
     let mut rt = page_knowing(a_verified_mailbox_and_nothing_else, false);
     assert_eq!(says(&rt, "summary-security-title"), "1 of 3 security steps done");
-    assert_eq!(says(&rt, "summary-security-line"), "2 things left to do");
+    assert_eq!(says(&rt, "summary-security-line"), "2 things left to do.");
     assert_eq!(
         says(&rt, "row-security-todo-two-factor-title"),
         "Two-factor authentication"
@@ -666,7 +669,7 @@ fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passk
         "not known",
         "Not known",
         "Loading",
-        "Nothing to do",
+        "Nothing to do.",
         "Nothing on this page is a guess",
     ] {
         assert!(!text.contains(never), "says {never:?}");
@@ -689,8 +692,11 @@ fn a_pc_that_cannot_add_a_passkey_says_the_step_and_offers_no_button_for_it() {
             .without_passkey_dialog(),
     ));
     let rt = window(state);
-    assert_eq!(says(&rt, "summary-security-line"), "2 things left to do");
-    assert_eq!(says(&rt, "row-security-todo-passkeys-title"), "Passkeys");
+    assert_eq!(says(&rt, "summary-security-line"), "2 things left to do.");
+    assert!(
+        find(&rt, "row-security-todo-passkeys").is_none(),
+        "no action here: no to-do row"
+    );
     assert!(
         find(&rt, "row-security-todo-two-factor-btn").is_some(),
         "the second factor can be added here"

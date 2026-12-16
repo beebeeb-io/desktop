@@ -513,6 +513,13 @@ pub struct Summary {
 }
 
 pub fn summary(key: &str, s: Summary, t: &Theme) -> El {
+    let symbol = kit::glyph(format!("{key}-symbol"), s.symbol, grid::SYMBOL, t.text);
+    summary_with_symbol(key, s, symbol, t)
+}
+
+/// [`summary`] with a symbol of the page's own drawing, 40 across (a progress ring with a mark inside): `s.symbol` is
+/// not drawn. The line under the title is in ink.
+pub fn summary_with_symbol(key: &str, s: Summary, symbol: El, t: &Theme) -> El {
     let mut c = card(key.to_string(), t)
         .px(grid::SUMMARY_PAD)
         .py(grid::SUMMARY_PAD)
@@ -522,14 +529,14 @@ pub fn summary(key: &str, s: Summary, t: &Theme) -> El {
                 .w_full()
                 .gap(14.0)
                 .center_y()
-                .child(kit::glyph(format!("{key}-symbol"), s.symbol, grid::SYMBOL, t.text))
+                .child(symbol)
                 .child(
                     col()
                         .key(format!("{key}-text"))
                         .grow(1.0)
                         .min_w(0.0)
                         .child(kit::label(format!("{key}-title"), s.title, grid::SUMMARY_TITLE, t.text).truncate())
-                        .child(kit::label(format!("{key}-line"), s.line, grid::PAGE_DESC, t.text_tertiary).truncate()),
+                        .child(kit::label(format!("{key}-line"), s.line, grid::PAGE_DESC, t.text).truncate()),
                 ),
         );
     if let Some(b) = s.button {
