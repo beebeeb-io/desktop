@@ -591,8 +591,13 @@ impl AppMachine {
     }
 
     fn escape(&mut self) -> Outcome {
-        if self.dialog.take().is_some() || self.settings.take().is_some() {
+        if self.dialog.take().is_some() {
             return Outcome::Changed;
+        }
+        // Settings do not close here: Esc goes up one level inside them and then back to Drive, which only the
+        // lane that draws the page knows (`ui::settings_shell::esc_up`). Unchanged hands the key to that lane.
+        if self.settings.is_some() {
+            return Outcome::Unchanged;
         }
         if self.current.item.is_some() {
             // Leaving the viewer is a step back to the folder it was opened from.
