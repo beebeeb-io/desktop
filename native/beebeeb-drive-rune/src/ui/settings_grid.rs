@@ -70,7 +70,7 @@ pub mod grid {
     /// The line between two rows: one whole point (the card's own ring stays a hairline).
     pub const DIVIDER_H: f32 = 1.0;
     /// A row's title line to its description line.
-    pub const TITLE_TO_DESC: f32 = 1.0;
+    pub const TITLE_TO_DESC: f32 = 2.0;
     /// Inside a menu: the text's distance from the left edge, and from the arrow at the right.
     pub const MENU_PAD: f32 = 12.0;
     pub const BUTTONS_BELOW: f32 = 12.0;
