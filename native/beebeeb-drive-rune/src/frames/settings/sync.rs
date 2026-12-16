@@ -336,7 +336,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     }
     place.push(
         press_row("row-sync-restart", &ic::SYNC, RESTART_ROW, RESTART_SUB, "Restart", true, t).on_press(|s: &mut State| {
-            s.settings.sync.restart = true;
+            s.settings.pages.sync.restart = true;
             s.settings.dialog = Some(Dialog::Repair);
         }),
     );
@@ -446,7 +446,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
     let overlay = match ui.dialog {
         Some(Dialog::TurnOffExplorer) => Some(turn_off(sy.not_uploaded.as_ref(), finder_mode, t)),
-        Some(Dialog::Repair) if ui.sync.restart => Some(restart_question(t)),
+        Some(Dialog::Repair) if ui.pages.sync.restart => Some(restart_question(t)),
         Some(Dialog::Repair) if finder_mode => Some(finder::repair_question(0, t)),
         Some(Dialog::Repair) => Some(repair_question(t)),
         Some(Dialog::FreeUp) => Some(super::storage::free_up(ui, 0, t)),
@@ -460,7 +460,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
 /// The Repair… row's press: the Finder repair on a Mac, the File Explorer repair on Windows; both ask first.
 fn repair_row_press(s: &mut State) {
-    s.settings.sync.restart = false;
+    s.settings.pages.sync.restart = false;
     s.settings.dialog = Some(Dialog::Repair);
 }
 

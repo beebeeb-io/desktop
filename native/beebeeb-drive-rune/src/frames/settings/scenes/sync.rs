@@ -66,12 +66,12 @@ pub const SCENES: &[Scene<State>] = &[
     }),
     ("A-sync-repair", |s| {
         mac(s, plain);
-        s.settings.sync.restart = false;
+        s.settings.pages.sync.restart = false;
         s.settings.dialog = Some(Dialog::Repair);
     }),
     ("A-sync-restart", |s| {
         mac(s, plain);
-        s.settings.sync.restart = true;
+        s.settings.pages.sync.restart = true;
         s.settings.dialog = Some(Dialog::Repair);
     }),
     ("A-sync-turn-off", |s| {
