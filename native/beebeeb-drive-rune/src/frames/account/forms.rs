@@ -768,7 +768,13 @@ pub fn password(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
         Some(said("field-2-msg", "Passwords do not match", true, t))
     } else if !f.new.text.is_empty() {
         let strength = source.password_strength(&Password::from_field(&f.new.text));
-        Some(strength_line(strength.bars(), strength.says(), t))
+        // An accepted password says one word ("Strong"): the page's description already says the rule.
+        let says = if strength.accepted() {
+            strength.says().split('.').next().unwrap_or_default()
+        } else {
+            strength.says()
+        };
+        Some(strength_line(strength.bars(), says, t))
     } else {
         None
     };
