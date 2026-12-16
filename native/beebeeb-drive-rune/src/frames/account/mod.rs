@@ -1109,7 +1109,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return false;
     }
     // A typed search clears before anything else goes up.
-    if s.settings.search.focused || !s.settings.search.text.is_empty() {
+    if !s.settings.search.text.is_empty() {
         return crate::ui::settings_shell::esc_up(s);
     }
     if approve::on_escape(s) || app_lock_password::on_escape(s) {

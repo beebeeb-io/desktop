@@ -522,10 +522,13 @@ pub fn search_key(s: &mut State, ev: &KeyEvent) -> bool {
 pub fn esc_up(s: &mut State) -> bool {
     {
         let edit = search_edit(s);
-        if edit.focused || !edit.text.is_empty() {
+        if !edit.text.is_empty() {
+            // Typed words go first: Esc clears them and stays.
             *edit = TextEdit::new("");
             return true;
         }
+        // An empty field that holds the focus only lets go of it, then Esc goes up.
+        edit.focused = false;
     }
     let Screen::Settings(pane) = s.shell.app.screen() else {
         return false;
