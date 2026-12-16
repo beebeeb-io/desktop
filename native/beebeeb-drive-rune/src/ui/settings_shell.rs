@@ -700,9 +700,9 @@ pub fn app_sidebar(selected: SettingsPage, head: AccountHead, search: SearchFiel
         .child(back)
         .child(el().h(8.0))
         .child(search_box(search, t))
-        .child(el().h(20.0))
+        .child(el().h(12.0))
         .child(account_head(head, on_account, go, t))
-        .child(el().h(22.0))
+        .child(el().h(14.0))
         .child(nav)
         // One Tab stop (Tab lands on the selected item, else Back to Drive): Up/Down/Home/End
         // move, typing a name's first letters goes to it (Rune's list focus group).
@@ -1301,5 +1301,71 @@ mod settings_flow_tests {
             rect(&rt, "card-0")[1] >= h[1] + h[3],
             "the heading stays above the cards"
         );
+    }
+}
+
+/// The sidebar and its keys, scripted as a person would use them (the VM lane's three checks, headless).
+#[cfg(test)]
+mod sidebar_keys_tests {
+    use crate::frames::settings::Pane;
+    use crate::shell::app::Screen;
+    use crate::shell::host;
+    use crate::{State, init, view};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    fn window() -> Runtime<State> {
+        let mut state = init();
+        assert!(crate::frames::settings::scene("A-general", &mut state));
+        let env = Env { system_dark: false, scale: 2.0 };
+        let mut rt = Runtime::new(state, view, (1440.0, 900.0), env);
+        rt.on_key = Some(host::on_key);
+        rt.poll = Some(host::poll);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    }
+
+    fn key(rt: &mut Runtime<State>, key: Key, cmd: bool) {
+        rt.key(KeyEvent { key, mods: Mods { cmd, ..Mods::default() } });
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn has(rt: &Runtime<State>, key: &str) -> bool {
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    #[test]
+    fn six_rows_and_the_account_head_and_no_foot() {
+        let rt = window();
+        for page in crate::shell::app::SettingsPage::ALL {
+            let row = format!("{}-row", page.label());
+            assert_eq!(has(&rt, &row), page != crate::shell::app::SettingsPage::Account, "{row}");
+        }
+        assert!(has(&rt, "settings-account-head"));
+        assert!(has(&rt, "settings-search"));
+        assert!(!has(&rt, "side-foot"), "the old foot is gone");
+    }
+
+    #[test]
+    fn cmd_f_focuses_the_search_field() {
+        let mut rt = window();
+        assert!(!rt.state.settings.search.focused);
+        key(&mut rt, Key::Command('f'), true);
+        assert!(rt.state.settings.search.focused);
+    }
+
+    #[test]
+    fn esc_goes_up_one_level_then_back_to_drive() {
+        let mut rt = window();
+        rt.update(|s, _| s.settings.show(Pane::About));
+        rt.settle_all();
+        rt.frame(0.0);
+        key(&mut rt, Key::Escape, false);
+        assert_eq!(rt.state.settings.pane, Pane::General, "up from About to General");
+        assert!(matches!(rt.state.shell.app.screen(), Screen::Settings(_)));
+        key(&mut rt, Key::Escape, false);
+        assert!(matches!(rt.state.shell.app.screen(), Screen::Drive(_)), "then back to Drive");
     }
 }
