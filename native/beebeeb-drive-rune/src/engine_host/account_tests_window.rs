@@ -4,9 +4,9 @@
 use rune::{Env, Runtime, Tx};
 
 use super::*;
-use crate::State;
 use crate::shell::app::{Event as ShellEvent, SettingsPane};
 use crate::shell::host;
+use crate::State;
 
 fn window_on(engine: TestEngine, section: SettingsPane) -> Runtime<State> {
     let state = crate::shell::state::init_on_engine(crate::shell::host::Shell::fixture(), engine);
@@ -46,11 +46,9 @@ fn has(rt: &Runtime<State>, key: &str) -> bool {
 /// The pane's toast is drawn as a failure: its lead is the red warning glyph (the toast's role is "status" either way).
 fn toast_is_failure(rt: &Runtime<State>) -> bool {
     let red = crate::theme::tokens::theme(false).red;
-    rt.elements().iter().any(|e| {
-        !e.exiting
-            && e.key.as_deref() == Some("toast-icon")
-            && (e.fill == red || e.text_color == Some(red))
-    })
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some("toast-icon") && (e.fill == red || e.text_color == Some(red)))
 }
 
 fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&Runtime<State>) -> bool) {
@@ -73,6 +71,31 @@ fn wait_long_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&Runtime<Sta
         std::thread::sleep(Duration::from_millis(50));
         rt.frame(0.1);
     }
+}
+
+/// Opens a row of a page the way a person does when it is below the window's edge: Tab to it, Enter.
+fn open_row(rt: &mut Runtime<State>, target: &str) {
+    for _ in 0..80 {
+        if rt
+            .elements()
+            .iter()
+            .any(|e| !e.exiting && e.focused && e.key.as_deref() == Some(target))
+        {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.016);
+            rt.frame(0.4);
+            return;
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    panic!("Tab never reaches {target}");
 }
 
 fn click(rt: &mut Runtime<State>, key: &str) {
@@ -129,26 +152,17 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     // never waits on a read): the test waits on all of them, not on the count alone (that raced the account read:
     // RC5-3).
     wait_for(&mut rt, "the page", |rt| {
-        shows(rt, "3 signed in") && text(rt, "item-0-1-sub") == "On" && text(rt, "item-0-2-sub") == "2 passkeys"
+        shows(rt, "3 signed in")
+            && text(rt, "row-security-two-factor-value") == "On"
+            && text(rt, "row-security-passkeys-value") == "2"
     });
     assert!(!has(&rt, "not-built"));
     // What Beebeeb said: five steps, all done; the day of the password; the passkeys.
-    assert_eq!(text(&rt, "ring-head"), "5 of 5 security steps done");
-    assert_eq!(text(&rt, "item-0-0-sub"), "Changed on 4 May 2026");
+    assert_eq!(text(&rt, "summary-security-title"), "5 of 5 security steps done");
+    assert_eq!(text(&rt, "row-security-password-desc"), "Changed on 4 May 2026");
     assert!(!shows(&rt, "Security score not known yet") && !says_anywhere(&rt, "Last change not known"));
-    // The marks are for what was read as good: two-factor's and the passkeys'. The password's needs its strength,
-    // which Beebeeb never sees: no mark.
-    let marks: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| !e.exiting)
-        .filter_map(|e| e.key)
-        .filter(|k| k.ends_with("-check"))
-        .collect();
-    assert_eq!(marks, ["item-0-1-check", "item-0-2-check"]);
-    // A state that was read is not also called unavailable.
-    assert!(shows(&rt, "Two-factor authentication, On, done"));
-    assert!(!shows(&rt, "Two-factor authentication, On, done, Not available yet"));
+    // A state that was read is said in words (no marks): two-factor is On, the passkeys are counted.
+    assert!(shows(&rt, "Two-factor authentication"));
     for sample in [
         "Anna",
         "northwind",
@@ -163,16 +177,26 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     // answered for this session (the row says "Not known yet" before; `app_lock_tests` pins that at the source), so
     // the test waits on that answer, then reads the engine's values (on, and the delay with nothing stored: five
     // minutes, decision 2519), never a sample's.
-    wait_for(&mut rt, "app lock's answer", |rt| has(rt, "item-1-0-switch"));
-    assert_eq!(text(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Windows Hello · locks again after"));
-    assert!(!says_anywhere(&rt, &beebeeb_engine::os_words::for_this_os("anyone using this PC")));
-    assert!(has(&rt, "item-1-0-pop"), "the time choice: the away lock acts on it");
+    wait_for(&mut rt, "app lock's answer", |rt| has(rt, "row-security-lock"));
+    assert_eq!(
+        text(&rt, "row-security-lock-desc"),
+        beebeeb_engine::os_words::for_this_os("Opens with Windows Hello")
+    );
+    assert!(!says_anywhere(
+        &rt,
+        &beebeeb_engine::os_words::for_this_os("anyone using this PC")
+    ));
     assert!(
-        shows(&rt, "Locks again after, 5 min"),
-        "the pop-up button says the engine's delay"
+        has(&rt, "row-security-lock-after"),
+        "the time choice: the away lock acts on it"
+    );
+    assert_eq!(
+        text(&rt, "row-security-lock-after-menu-label"),
+        "5 min",
+        "the pop-up says the engine's delay"
     );
     // Devices and sessions is bound: its row opens it.
-    click(&mut rt, "item-1-1");
+    open_row(&mut rt, "row-security-devices");
     wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
 }
 
@@ -195,21 +219,21 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
         shows(&rt, "Security score not known yet"),
         "no score from a read that failed"
     );
-    assert!(!has(&rt, "todo-0"), "nothing counted as left to do");
+    assert!(!has(&rt, "group-security-todo"), "nothing counted as left to do");
     // Beebeeb answers now: the button asks again, and the page says what it answered.
     server.security_answers(ANSWER);
     click(&mut rt, "toast-action");
     wait_for(&mut rt, "the page, read", |rt| shows(rt, "1 of 3 security steps done"));
     assert!(!says_anywhere(&rt, "Couldn't read everything") && !has(&rt, "toast-action"));
-    assert!(shows(&rt, "Changed on 4 May 2026") && shows(&rt, "None added"));
+    assert!(shows(&rt, "Changed on 4 May 2026") && shows(&rt, "None"));
     assert!(
-        shows(&rt, "Add a second factor") && shows(&rt, "Add a passkey"),
+        has(&rt, "row-security-todo-two-factor") && has(&rt, "row-security-todo-passkeys"),
         "what is left to do"
     );
     // The second factor can be added here. A passkey can only where this PC has the system's passkey dialog
     // (Windows): the step is said either way, and where the PC cannot add one (a Mac) there is no button that would
     // lead to "not available".
-    assert!(has(&rt, "todo-0-btn"));
+    assert!(has(&rt, "row-security-todo-two-factor-btn"));
     let can_add = rt
         .state
         .account
@@ -217,7 +241,7 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
         .as_ref()
         .is_some_and(|source| source.can_add_passkey());
     assert_eq!(
-        has(&rt, "todo-1-btn"),
+        has(&rt, "row-security-todo-passkeys-btn"),
         can_add,
         "the passkey's button is for a PC that can add one"
     );
@@ -240,15 +264,15 @@ fn the_security_page_drops_the_first_account_when_another_signs_in() {
     rt.frame(0.016);
     rt.frame(1.0);
     assert!(shows(&rt, "Not signed in"));
-    assert!(!says_anywhere(&rt, "3 signed in") && !has(&rt, "item-0-1-check"));
+    assert!(!says_anywhere(&rt, "3 signed in"));
     sign_in(&engine, &server.people[1]);
     rt.poll = Some(|s: &mut State, _: f64, tx: &mut Tx| crate::frames::account::poll(s, tx));
     wait_for(&mut rt, "the second account's page", |rt| shows(rt, "1 signed in"));
     // Two-factor has its own read after the sign-in: wait for it, as for the first account.
     wait_for(&mut rt, "the second account's two-factor read", |rt| {
-        shows(rt, "Off: your password alone signs you in")
+        shows(rt, "Your password alone signs you in")
     });
-    assert!(!has(&rt, "item-0-1-check") && !says_anywhere(&rt, "3 signed in"));
+    assert!(!says_anywhere(&rt, "3 signed in"));
 }
 
 /// The name and the email rows of the live Account pane: the pages behind them answer, so both are links, and
@@ -280,7 +304,7 @@ fn no_route_from_a_live_pane_ends_on_the_not_built_frame() {
     wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
     // Security itself answers: its page, inside settings, with the sidebar.
     rt.update(|s, _| crate::frames::account::go(s, "DW-A52"));
-    wait_for(&mut rt, "the Security page", |rt| shows(rt, "Sign-in and security"));
+    wait_for(&mut rt, "the Security page", |rt| has(rt, "summary-security"));
     // (Each page has a scroller of its own, so the page that was left leaves the tree over a frame or two.)
     rt.frame(0.016);
     rt.frame(0.4);
@@ -448,10 +472,7 @@ fn a_refusal_with_nothing_to_try_again_is_still_drawn_as_a_failure() {
         click(&mut rt, "btn-2");
     }
     assert!(shows(&rt, STILL_SIGNING_OUT));
-    assert!(
-        toast_is_failure(&rt),
-        "drawn as a failure"
-    );
+    assert!(toast_is_failure(&rt), "drawn as a failure");
     assert!(!has(&rt, "toast-action") && !has(&rt, "toast-0"));
     wait_for(&mut rt, "the sign-out lands", |rt| shows(rt, SIGNED_OUT));
     assert_eq!(server.deleted.lock().unwrap().clone(), ["s-phone"], "sent once");
@@ -530,7 +551,7 @@ fn the_running_app_signs_out_of_drive_from_its_confirm_and_has_no_all_apps_row()
     let server = super::bound::bound();
     let engine = server.signed_in();
     let mut rt = window_on(engine.clone(), SettingsPane::Security);
-    wait_for(&mut rt, "the page", |rt| shows(rt, "Sign out of Drive"));
+    wait_for(&mut rt, "the page", |rt| has(rt, "group-security-devices"));
     assert!(
         !shows(&rt, "Sign out of all Beebeeb apps"),
         "Drive is the one app on this PC"
@@ -552,11 +573,9 @@ fn offline_the_running_app_shows_the_security_page_and_can_sign_out_of_drive() {
     let engine = signed_in(&server);
     server.offline.store(true, Ordering::SeqCst);
     let mut rt = window_on(engine.clone(), SettingsPane::Security);
-    wait_for(&mut rt, "the page, offline", |rt| {
-        shows(rt, "Sign out of Drive") && shows(rt, "Offline")
-    });
+    wait_for(&mut rt, "the page, offline", |rt| shows(rt, "Offline"));
     assert!(!says_anywhere(&rt, "Couldn't load this"));
-    assert!(!says_anywhere(&rt, "3 signed in") && !has(&rt, "item-0-1-check"), "nothing guessed");
+    assert!(!says_anywhere(&rt, "3 signed in"), "nothing guessed");
     let before = server.asked("POST /api/v1/auth/logout");
     rt.update(|s, _| crate::frames::account::go(s, "DW-A57"));
     rt.frame(0.4);

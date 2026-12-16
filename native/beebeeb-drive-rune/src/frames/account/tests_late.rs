@@ -3,11 +3,11 @@
 //! password answer is said wherever the person is, once.
 
 use super::form;
-use super::source::{Answered, BOARD_PASSWORD, BoardAccount, CallKind, HeldCalls, Refused, Secret};
+use super::source::{Answered, BoardAccount, CallKind, HeldCalls, Refused, Secret, BOARD_PASSWORD};
 use super::tests::{click, says, settle, window};
 use super::{CodeFor, Dialog, Pane};
 use crate::shell::app::{Event, Route, Section};
-use crate::{State, init};
+use crate::{init, State};
 use rune::Runtime;
 use serde_json::Value;
 
@@ -249,14 +249,14 @@ fn the_late_notice_keeps_the_window_behind_it_working() {
     let mut r = change_password(HeldCalls::default());
     click(&mut r.rt, "btn-0");
     assert_eq!(r.pane(), Pane::Security);
-    super::tests::tab_to(&mut r.rt, "item-1-1");
+    super::tests::tab_to(&mut r.rt, "row-security-devices");
     r.answer(Answered::Refused(Refused::Unconfirmed));
     assert_eq!(
         says(&r.rt, "late-change-text"),
         "Your password change could not be confirmed"
     );
     assert!(
-        super::tests::info(&r.rt, "item-1-1").focused,
+        super::tests::info(&r.rt, "row-security-devices").focused,
         "the page behind keeps its focus when the notice comes"
     );
     let window = [0.0, 0.0, 958.0, 638.0];
@@ -269,7 +269,7 @@ fn the_late_notice_keeps_the_window_behind_it_working() {
         );
     }
     // A row of the page behind still takes a press, and the notice stays (it is not said yet).
-    click(&mut r.rt, "item-0-1");
+    click(&mut r.rt, "row-security-two-factor");
     assert_eq!(r.pane(), Pane::TwoFactor, "the press reached the page behind");
     assert!(super::tests::find(&r.rt, "late-change-text").is_some(), "still said");
 }

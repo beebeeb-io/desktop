@@ -9,11 +9,11 @@ use rune::{Env, Runtime, Tx};
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::State;
 use crate::engine_host::hello::HelloResult;
-use crate::frames::account::app_lock_password::{LINK_KEY, LockPassword, TITLE};
+use crate::frames::account::app_lock_password::{LockPassword, LINK_KEY, TITLE};
 use crate::shell::app::{Event as ShellEvent, SettingsPane};
 use crate::shell::host;
+use crate::State;
 
 const WRONG: &str = "not the password at all";
 /// A password nothing else in the app could print by chance.
@@ -46,7 +46,12 @@ fn no_hello_offers_the_password_and_the_password_turns_app_lock_off() {
     assert_eq!(switch(&source), Some(true));
     assert_eq!(
         source.notice(),
-        Some(beebeeb_engine::os_words::for_this_os("App lock is still on: Windows Hello is not set up on this PC. Use your password instead.").as_str())
+        Some(
+            beebeeb_engine::os_words::for_this_os(
+                "App lock is still on: Windows Hello is not set up on this PC. Use your password instead."
+            )
+            .as_str()
+        )
     );
     let offer = offered(&source).expect("Use your password is offered");
     assert!(
@@ -73,7 +78,12 @@ fn a_cancelled_hello_offers_the_password_for_a_longer_delay() {
     settle(&mut source);
     assert_eq!(
         source.notice(),
-        Some(beebeeb_engine::os_words::for_this_os("The lock delay was not changed: Windows Hello did not confirm it's you.").as_str())
+        Some(
+            beebeeb_engine::os_words::for_this_os(
+                "The lock delay was not changed: Windows Hello did not confirm it's you."
+            )
+            .as_str()
+        )
     );
     let offer = offered(&source).expect("Use your password is offered");
     assert!(!offer.turning_off, "for the delay: {offer:?}");
@@ -91,7 +101,12 @@ fn a_cancelled_hello_offers_the_password_for_a_longer_delay() {
     }
     assert_eq!(
         source.notice(),
-        Some(beebeeb_engine::os_words::for_this_os("The lock delay was not changed: Windows Hello is not set up on this PC. Use your password instead.").as_str())
+        Some(
+            beebeeb_engine::os_words::for_this_os(
+                "The lock delay was not changed: Windows Hello is not set up on this PC. Use your password instead."
+            )
+            .as_str()
+        )
     );
 }
 
@@ -402,9 +417,9 @@ fn in_the_window_the_password_step_turns_app_lock_off() {
     let server = server();
     let engine = signed_in(&server);
     let mut rt = window_on(engine.clone());
-    wait_for(&mut rt, "the switch", |rt| has(rt, "item-1-0-switch"));
+    wait_for(&mut rt, "the switch", |rt| has(rt, "row-security-lock"));
     assert!(!has(&rt, LINK_KEY), "not offered before Windows Hello was asked");
-    click(&mut rt, "item-1-0-switch");
+    click(&mut rt, "row-security-lock");
     wait_for(&mut rt, "Use your password", |rt| has(rt, LINK_KEY));
     click(&mut rt, LINK_KEY);
     wait_for(&mut rt, "the step", |rt| shows(rt, TITLE));
@@ -426,7 +441,11 @@ fn in_the_window_the_password_step_turns_app_lock_off() {
     let before = Arc::strong_count(&engine);
     click(&mut rt, "btn-0");
     wait_computed(&mut rt, &engine, before, "app lock off and the step closed", |rt| {
-        !shows(rt, TITLE) && shows(rt, &beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb"))
+        !shows(rt, TITLE)
+            && shows(
+                rt,
+                &beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb"),
+            )
     });
     assert!(!stored(&engine));
     assert!(rt.state.account.form.current.text.is_empty(), "the field is wiped");

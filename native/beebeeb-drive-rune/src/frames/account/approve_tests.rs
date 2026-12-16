@@ -39,7 +39,8 @@ fn runtime(frame: &str) -> Runtime<State> {
 /// The window on the empty code page (DW-A12), reached from Sign-in and security by its row.
 fn on_code_page() -> Runtime<State> {
     let mut rt = runtime("DW-S01");
-    click(&mut rt, "item-1-2");
+    super::tests::tab_to(&mut rt, "row-security-approve");
+    super::tests::key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::ApproveCode, "the row opens the code page");
     rt
 }
