@@ -16,10 +16,10 @@
 //! that does something (an arrow, a switch, a menu, a button) is ONE control: the row takes the press and the focus and
 //! the end is its picture, so a page chains `.on_press(..)` on the row and there is never a second Tab stop.
 
-use crate::State;
 use crate::theme::icons_settings as ic;
-use crate::theme::tokens::{Theme, radius, type_};
-use rune::{Color, El, Icon, TextStyle, col, el, row as hrow};
+use crate::theme::tokens::{radius, type_, Theme};
+use crate::State;
+use rune::{col, el, row as hrow, Color, El, Icon, TextStyle};
 
 use super::kit;
 use super::settings_list::danger_ink;
@@ -224,7 +224,11 @@ pub fn page(header: Header<'_>, body: Vec<El>, t: &Theme) -> El {
     );
     let mut head = col().key("set-h").w_full().gap(grid::HEADER_GAP).child(title_row);
     if let Some(d) = header.description {
-        head = head.child(kit::label("set-sub", d, grid::PAGE_DESC, t.text_tertiary).wrap().w_full());
+        head = head.child(
+            kit::label("set-sub", d, grid::PAGE_DESC, t.text_tertiary)
+                .wrap()
+                .w_full(),
+        );
     }
     let mut column = col()
         .key("set-col")
@@ -271,7 +275,11 @@ pub fn group(key: &str, title: Option<&str>, rows: Vec<El>, note: Option<&str>, 
                 .w_full()
                 .px(grid::GROUP_INSET)
                 .pb(grid::TITLE_TO_CARD)
-                .child(kit::label(format!("{key}-title"), title, grid::GROUP_TITLE, t.text).role("heading").level(2)),
+                .child(
+                    kit::label(format!("{key}-title"), title, grid::GROUP_TITLE, t.text)
+                        .role("heading")
+                        .level(2),
+                ),
         );
     }
     let last = rows.len().saturating_sub(1);
@@ -300,7 +308,11 @@ pub fn group(key: &str, title: Option<&str>, rows: Vec<El>, note: Option<&str>, 
                 .w_full()
                 .px(grid::GROUP_INSET)
                 .pt(grid::CARD_TO_NOTE)
-                .child(kit::label(format!("{key}-note"), note, grid::ROW_DESC, t.text_tertiary).wrap().w_full()),
+                .child(
+                    kit::label(format!("{key}-note"), note, grid::ROW_DESC, t.text_tertiary)
+                        .wrap()
+                        .w_full(),
+                ),
         );
     }
     g
@@ -318,9 +330,19 @@ fn control(key: String, words: String, caret: bool, min_w: f32, t: &Theme) -> El
         .radius(radius::MD)
         .fill(t.paper)
         .box_shadow(kit::ring(1.0, t.card_border))
-        .child(kit::label(format!("{key}-label"), words, super::button::LABEL_MD, t.text));
+        .child(kit::label(
+            format!("{key}-label"),
+            words,
+            super::button::LABEL_MD,
+            t.text,
+        ));
     if caret {
-        c = c.child(kit::glyph(format!("{key}-caret"), &ic::CARET_DOWN, 12.0, t.text_tertiary));
+        c = c.child(kit::glyph(
+            format!("{key}-caret"),
+            &ic::CARET_DOWN,
+            12.0,
+            t.text_tertiary,
+        ));
     }
     c
 }
@@ -334,14 +356,10 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
             if let Some(v) = value {
                 e = e.child(kit::label(format!("{key}-value"), v, grid::VALUE, t.text_tertiary).truncate());
             }
-            let arrow = el()
-                .key(format!("{key}-arrow"))
-                .w(grid::ARROW_W)
-                .h(16.0)
-                .child(
-                    kit::glyph(format!("{key}-arrow-icon"), &ARROW, 16.0, t.text_quaternary)
-                        .absolute(grid::ARROW_W - ARROW_INK_RIGHT, 0.0),
-                );
+            let arrow = el().key(format!("{key}-arrow")).w(grid::ARROW_W).h(16.0).child(
+                kit::glyph(format!("{key}-arrow-icon"), &ARROW, 16.0, t.text_quaternary)
+                    .absolute(grid::ARROW_W - ARROW_INK_RIGHT, 0.0),
+            );
             (e.child(arrow), Some("link"))
         }
         End::External => (
@@ -351,12 +369,11 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
             Some("link"),
         ),
         End::Switch { on, enabled } => {
-            let knob = el()
-                .key(format!("{key}-knob"))
-                .w(14.0)
-                .h(14.0)
-                .radius(7.0)
-                .fill(if on { t.accent_text_on } else { t.white });
+            let knob = el().key(format!("{key}-knob")).w(14.0).h(14.0).radius(7.0).fill(if on {
+                t.accent_text_on
+            } else {
+                t.white
+            });
             let mut track = hrow()
                 .key(format!("{key}-track"))
                 .w(grid::SWITCH_W)
@@ -371,20 +388,29 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
                 track = track.justify_end();
             }
             let e = hrow().key(end_key).child(track.child(knob));
-            (if enabled { e } else { e.opacity(0.5) }, Some(if enabled { "switch" } else { "" }))
+            (
+                if enabled { e } else { e.opacity(0.5) },
+                Some(if enabled { "switch" } else { "" }),
+            )
         }
         End::Menu { choice, menu_at } => {
             let e = hrow()
                 .key(end_key)
                 .child(control(format!("{key}-menu"), choice, true, grid::MENU_MIN_W, t))
                 // The open menu hangs from here: under the control, at its right edge.
-                .child(el().key(menu_at).pin(None, Some(grid::CONTROL_H), Some(0.0), None).size(0.0, 0.0));
+                .child(
+                    el().key(menu_at)
+                        .pin(None, Some(grid::CONTROL_H), Some(0.0), None)
+                        .size(0.0, 0.0),
+                );
             (e, Some("combobox"))
         }
         End::Button { label, asks } => {
             let words = if asks { format!("{label}\u{2026}") } else { label };
             (
-                hrow().key(end_key).child(control(format!("{key}-button"), words, false, 0.0, t)),
+                hrow()
+                    .key(end_key)
+                    .child(control(format!("{key}-button"), words, false, 0.0, t)),
                 Some("button"),
             )
         }
@@ -423,11 +449,18 @@ pub fn row(key: &str, r: Row, t: &Theme) -> El {
     let danger = r.tone == Tone::Danger;
     let ink = if danger { danger_ink(t) } else { t.text };
     let icon_ink = if danger { danger_ink(t) } else { t.text_secondary };
-    let h = if r.description.is_some() { grid::ROW_H } else { grid::ROW_H_SHORT };
+    let h = if r.description.is_some() {
+        grid::ROW_H
+    } else {
+        grid::ROW_H_SHORT
+    };
     let (end, kind) = end_of(key, r.end, t);
-    let mut words = col().key(format!("{key}-text")).grow(1.0).min_w(0.0).gap(0.0).child(
-        kit::label(format!("{key}-title"), r.title.clone(), grid::ROW_TITLE, ink).truncate(),
-    );
+    let mut words = col()
+        .key(format!("{key}-text"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(0.0)
+        .child(kit::label(format!("{key}-title"), r.title.clone(), grid::ROW_TITLE, ink).truncate());
     let mut name = r.title.clone();
     if let Some(d) = &r.description {
         words = words.child(kit::label(format!("{key}-desc"), d.clone(), grid::ROW_DESC, t.text_tertiary).truncate());
@@ -498,7 +531,12 @@ pub fn summary(key: &str, s: Summary, t: &Theme) -> El {
         );
     if let Some(b) = s.button {
         // The button ends at -16 of the card, centred on the symbol's row.
-        c = c.child(el().key(format!("{key}-button")).pin(None, Some(0.0), Some(grid::SUMMARY_PAD), Some(0.0)).center_y().child(b));
+        c = c.child(
+            el().key(format!("{key}-button"))
+                .pin(None, Some(0.0), Some(grid::SUMMARY_PAD), Some(0.0))
+                .center_y()
+                .child(b),
+        );
     }
     c
 }
@@ -543,7 +581,11 @@ pub struct Notice {
 pub fn notice(key: &str, n: Notice, t: &Theme) -> El {
     let (fill, line, ink): (Color, Color, Color) = match n.tone {
         NoticeTone::Grey => (t.selection, t.separator, t.text),
-        NoticeTone::Error => (t.red.alpha(0.08), t.red.alpha(0.30), crate::theme::tokens::red_text(t.dark)),
+        NoticeTone::Error => (
+            t.red.alpha(0.08),
+            t.red.alpha(0.30),
+            crate::theme::tokens::red_text(t.dark),
+        ),
         NoticeTone::Done => (t.green_bg, t.green.alpha(0.30), t.text),
     };
     let mut r = hrow()
@@ -558,7 +600,12 @@ pub fn notice(key: &str, n: Notice, t: &Theme) -> El {
         .fill(fill)
         .box_shadow(kit::ring(kit::HAIR, line))
         .role("status")
-        .child(kit::label(format!("{key}-text"), n.text, type_::LIST_ITEM, ink).wrap().grow(1.0).min_w(0.0));
+        .child(
+            kit::label(format!("{key}-text"), n.text, type_::LIST_ITEM, ink)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     if let Some(a) = n.action {
         r = r.child(el().key(format!("{key}-action")).child(a));
     }
@@ -575,7 +622,12 @@ pub struct SkelGroup {
 /// The page's own shape in grey, while it loads. The page draws the title at once (`page`).
 pub fn skeleton(shape: &[SkelGroup], t: &Theme) -> El {
     let bar = |key: String, w: f32, h: f32| el().key(key).w(w).h(h).radius(h / 2.0).fill(t.paper3);
-    let mut s = col().key("skeleton").w_full().gap(grid::GROUP_GAP).role("progressbar").label("Loading");
+    let mut s = col()
+        .key("skeleton")
+        .w_full()
+        .gap(grid::GROUP_GAP)
+        .role("progressbar")
+        .label("Loading");
     for (g, group) in shape.iter().enumerate() {
         let mut c = col().key(format!("skeleton-{g}")).w_full();
         if group.title {
@@ -614,7 +666,11 @@ pub fn skeleton(shape: &[SkelGroup], t: &Theme) -> El {
 
 /// An empty card: a symbol, what is missing, and how it gets filled.
 pub fn empty_card(key: &str, symbol: &'static Icon, what: &str, how: &str, t: &Theme) -> El {
-    card(key.to_string(), t).items_center().py(32.0).px(24.0).gap(6.0)
+    card(key.to_string(), t)
+        .items_center()
+        .py(32.0)
+        .px(24.0)
+        .gap(6.0)
         .child(kit::glyph(format!("{key}-symbol"), symbol, 28.0, t.text_tertiary))
         .child(kit::label(format!("{key}-what"), what, grid::ROW_TITLE, t.text).wrap())
         .child(kit::label(format!("{key}-how"), how, grid::ROW_DESC, t.text_tertiary).wrap())

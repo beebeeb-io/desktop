@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::theme::tokens::Theme;
-use rune::{El, row};
+use rune::{row, El};
 
 use super::dialog::{self, Dialog, Foot, Head, Sub};
 
@@ -111,7 +111,10 @@ impl Skin {
     ) -> El {
         let d = Dialog {
             enter: Some(self.action_index()),
-            head: Head::Title { title, sub: sub.map(Sub::Wrap) },
+            head: Head::Title {
+                title,
+                sub: sub.map(Sub::Wrap),
+            },
             body,
             foot: Foot::Row(self.dialog_buttons(cancel, action)),
             ..Dialog::new("dlg", name, width)

@@ -19,9 +19,30 @@ fn view(_: &(), _: &mut Cx<()>) -> El {
         r("arrow", End::Arrow(None), true),
         r("value-arrow", End::Arrow(Some("5 signed in".into())), true),
         r("external", End::External, true),
-        r("switch", End::Switch { on: true, enabled: true }, true),
-        r("menu", End::Menu { choice: "System".into(), menu_at: "menu-at-t".into() }, true),
-        r("button", End::Button { label: "Repair".into(), asks: true }, true),
+        r(
+            "switch",
+            End::Switch {
+                on: true,
+                enabled: true,
+            },
+            true,
+        ),
+        r(
+            "menu",
+            End::Menu {
+                choice: "System".into(),
+                menu_at: "menu-at-t".into(),
+            },
+            true,
+        ),
+        r(
+            "button",
+            End::Button {
+                label: "Repair".into(),
+                asks: true,
+            },
+            true,
+        ),
         r("value", End::Value("Shown once".into()), false),
         r("more", End::More, false),
         r("none", End::None, false),
@@ -34,7 +55,10 @@ fn view(_: &(), _: &mut Cx<()>) -> El {
 }
 
 fn at(w: f32, h: f32) -> Runtime<()> {
-    let env = Env { system_dark: false, scale: 2.0 };
+    let env = Env {
+        system_dark: false,
+        scale: 2.0,
+    };
     let mut rt = Runtime::new((), view, (w, h), env);
     rt.frame(0.0);
     rt.settle_all();
@@ -59,7 +83,17 @@ fn a_row_sits_on_the_grid() {
     let rt = at(1216.0, 900.0);
     let col = rect(&rt, "set-col");
     close(col[2], grid::COLUMN_MAX, "column width");
-    for slug in ["arrow", "value-arrow", "external", "switch", "menu", "button", "value", "more", "none"] {
+    for slug in [
+        "arrow",
+        "value-arrow",
+        "external",
+        "switch",
+        "menu",
+        "button",
+        "value",
+        "more",
+        "none",
+    ] {
         let key = format!("row-t-{slug}");
         let (row, icon, text, end) = (
             rect(&rt, &key),
@@ -69,15 +103,27 @@ fn a_row_sits_on_the_grid() {
         );
         close(icon[0] - row[0], 16.0, &format!("{slug}: icon starts"));
         close(text[0] - row[0], 48.0, &format!("{slug}: text starts"));
-        close(row[0] + row[2] - (end[0] + end[2]), 16.0, &format!("{slug}: end ends at -16"));
-        let want = if slug == "value" || slug == "more" || slug == "none" { 44.0 } else { 52.0 };
+        close(
+            row[0] + row[2] - (end[0] + end[2]),
+            16.0,
+            &format!("{slug}: end ends at -16"),
+        );
+        let want = if slug == "value" || slug == "more" || slug == "none" {
+            44.0
+        } else {
+            52.0
+        };
         close(row[3], want, &format!("{slug}: height"));
     }
     // A value in front of an arrow ends at -32: 8 space, the arrow 8 wide, 16.
     let row = rect(&rt, "row-t-value-arrow");
     let value = rect(&rt, "row-t-value-arrow-value");
     let arrow = rect(&rt, "row-t-value-arrow-arrow");
-    close(row[0] + row[2] - (value[0] + value[2]), 32.0, "a value before an arrow ends at -32");
+    close(
+        row[0] + row[2] - (value[0] + value[2]),
+        32.0,
+        "a value before an arrow ends at -32",
+    );
     close(row[0] + row[2] - (arrow[0] + arrow[2]), 16.0, "the arrow ends at -16");
 }
 
@@ -104,7 +150,11 @@ fn the_page_spaces_match_the_spec() {
     close(title[1], grid::PAGE_TOP, "28 above the title");
     let title_box = rect(&rt, "group-t-all-title");
     let card = rect(&rt, "group-t-all-card");
-    close(card[1] - (title_box[1] + title_box[3]), 8.0, "8 from group title to card");
+    close(
+        card[1] - (title_box[1] + title_box[3]),
+        8.0,
+        "8 from group title to card",
+    );
     let note = rect(&rt, "group-t-all-note");
     close(note[1] - (card[1] + card[3]), 8.0, "8 from card to note");
 }
