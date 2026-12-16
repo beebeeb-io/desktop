@@ -16,11 +16,11 @@
 //! that does something (an arrow, a switch, a menu, a button) is ONE control: the row takes the press and the focus and
 //! the end is its picture, so a page chains `.on_press(..)` on the row and there is never a second Tab stop.
 
-use crate::theme::icons_settings as ic;
-use crate::theme::tokens::{radius, type_, Theme};
 // until the S2 page tasks use it (set-01 kit)
 #![allow(dead_code)]
 
+use crate::theme::icons_settings as ic;
+use crate::theme::tokens::{radius, type_, Theme};
 use crate::State;
 use rune::{col, el, row as hrow, Color, El, Icon, TextStyle};
 

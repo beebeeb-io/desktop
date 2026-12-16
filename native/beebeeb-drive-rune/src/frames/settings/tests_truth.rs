@@ -57,7 +57,9 @@ fn settled(mut rt: Runtime<State>) -> Runtime<State> {
     rt
 }
 
-use super::drive::{BoardDrive, Control, SyncStatus};
+use super::drive::{BoardDrive, Control};
+#[cfg(target_os = "macos")]
+use super::drive::SyncStatus;
 
 /// SYN-07: a Mac stores a limit nothing evicts to, so the "Limit 0 GB" row is not drawn where the source says so.
 #[test]
