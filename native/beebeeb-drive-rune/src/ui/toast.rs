@@ -13,6 +13,12 @@ use super::kit;
 
 /// How far a toast sits above the lower edge of the content area.
 pub const INSET: f32 = 42.0;
+/// The same in Settings (`design/desktop-settings-2026-12`, every `A-*-toast` frame): 23 above the window's foot.
+pub const SETTINGS_INSET: f32 = 23.0;
+/// A Settings toast's corner: the grid's 10, not the Files toast's full pill.
+pub const SETTINGS_RADIUS: f32 = 10.0;
+/// A Settings toast's words: 12.5 / 500.
+pub const SETTINGS_TEXT: TextStyle = TextStyle::new(12.5, 500.0).lh(17.0);
 /// `.mk-toast .kit-toast`
 pub const TEXT: TextStyle = TextStyle::new(12.5, 550.0).lh(17.0);
 /// `.mk-toast .kit-toast b`
@@ -80,7 +86,19 @@ pub fn toast_with(key: &str, words: &str, lead: Lead, action: Option<El>, t: &Th
         Lead::Lock => Some((&icons::LOCK, t.text_secondary)),
         Lead::Warn => Some((&WARN, t.red)),
     };
-    build(key, words, lead, "status", action, t)
+    build(key, words, lead, "status", action, Look::Files, t)
+}
+
+/// A toast of Settings: radius 10, words at 500, and the lead glyph in ink (a lock, a check or a ringed mark, never
+/// red: the words say what failed). `alert` makes it read at once. Same keys as [`toast_with`].
+pub fn settings_toast(key: &str, words: &str, lead: Lead, alert: bool, action: Option<El>, t: &Theme) -> El {
+    let lead = match lead {
+        Lead::None => None,
+        Lead::Check => Some((&icons::CHECK_CIRCLE, t.text)),
+        Lead::Lock => Some((&icons::LOCK, t.text)),
+        Lead::Warn => Some((&WARN, t.text)),
+    };
+    build(key, words, lead, if alert { "alert" } else { "status" }, action, Look::Settings, t)
 }
 
 /// The toast. A failure is read at once (`alert`); the others when there is a pause (`status`).
@@ -122,7 +140,14 @@ pub fn toast_keyed(
             .on_press_tx(move |s: &mut State, tx: &mut Tx| run(s, tx))
             .child(kit::label(format!("{key}-action-text"), label, ACTION, t.text))
     });
-    build(key, message, Some((ic, color)), role, button, t)
+    build(key, message, Some((ic, color)), role, button, Look::Files, t)
+}
+
+/// Which window the toast is for: the corner and the weight of its words differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Files,
+    Settings,
 }
 
 fn build(
@@ -131,6 +156,7 @@ fn build(
     lead: Option<(&'static Icon, Color)>,
     role: &'static str,
     action: Option<El>,
+    look: Look,
     t: &Theme,
 ) -> El {
     // `.glass`: the board's paper at 72 % (68 % in dark, where its paper is the theme's paper-2) over a blur.
@@ -149,7 +175,7 @@ fn build(
         .pr(8.0)
         .gap(10.0)
         .center_y()
-        .radius(17.0)
+        .radius(if look == Look::Settings { SETTINGS_RADIUS } else { 17.0 })
         .backdrop_blur(22.0)
         .fill(glass)
         .border(kit::HAIR, t.separator)
@@ -166,7 +192,8 @@ fn build(
     if let Some((ic, color)) = lead {
         toast = toast.child(kit::glyph(format!("{key}-icon"), ic, 15.0, color));
     }
-    toast = toast.child(kit::label(format!("{key}-text"), message, TEXT, t.text));
+    let style = if look == Look::Settings { SETTINGS_TEXT } else { TEXT };
+    toast = toast.child(kit::label(format!("{key}-text"), message, style, t.text));
     if let Some(action) = action {
         toast = toast.child(action);
     }

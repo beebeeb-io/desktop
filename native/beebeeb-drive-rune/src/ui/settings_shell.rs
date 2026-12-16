@@ -278,6 +278,10 @@ pub fn slug(text: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
+/// A sidebar item's words: the board's 13 / 500, drawn at 450. Rune's text comes out a step heavier than the board's
+/// (the same 500 looks bolder next to it), so the sidebar, where the reviewer measured it, asks for a little less.
+pub const NAV_ITEM: TextStyle = TextStyle::new(13.0, 450.0).lh(17.0);
+
 /// One item of the settings sidebar (`.mk-side-item`): a 28 pt row, selected in the neutral
 /// selection tint. A link: it shows another pane. Keys: `<label>-row`, `<label>-icon`, `<label>`.
 pub fn nav_item(label: &str, ic: &'static Icon, icon_size: f32, on: bool, t: &Theme) -> El {
@@ -304,7 +308,7 @@ pub fn nav_item(label: &str, ic: &'static Icon, icon_size: f32, on: bool, t: &Th
             kit::label(
                 label,
                 label,
-                type_::LIST_ITEM,
+                NAV_ITEM,
                 if on { t.text } else { t.text_secondary },
             )
             .grow(1.0)
@@ -604,7 +608,8 @@ fn search_box(search: SearchField<'_>, t: &Theme) -> El {
         .gap(7.0)
         .center_y()
         .radius(radius::CONTROL)
-        .fill(t.card)
+        // The recessed field (`--kit-field`: #f4f1ed light, #231e18 dark), as the board's search is.
+        .fill(t.field)
         .box_shadow(kit::ring(if search.focused { 1.0 } else { kit::HAIR }, ring))
         .child(kit::glyph("settings-search-icon", &crate::theme::icons::SEARCH, 15.0, t.text_tertiary));
     let input = rune::text_input(search.edit, type_::SEARCH)
@@ -639,6 +644,22 @@ fn search_box(search: SearchField<'_>, t: &Theme) -> El {
 /// The account head (`.mk-set-acct`): initials on the tint, the name, the email. Opens Account; lit while Account is
 /// the page shown.
 fn account_head(head: AccountHead, on: bool, go: Go, t: &Theme) -> El {
+    // The name, then the email under it. Without a name (the account has none, or it is the email itself) the email
+    // stands once, as the name's line.
+    let name = head.name.trim();
+    let nameless = name.is_empty() || name.eq_ignore_ascii_case(head.email.trim());
+    let mut words = col().key("settings-account-words").grow(1.0).min_w(0.0);
+    if nameless {
+        let who = if head.email.is_empty() { head.name.clone() } else { head.email.clone() };
+        words = words.child(kit::label("settings-account-name", who, type_::LABEL, t.text).truncate());
+    } else {
+        words = words
+            .child(kit::label("settings-account-name", head.name.clone(), type_::LABEL, t.text).truncate())
+            .child(
+                kit::label("settings-account-email", head.email.clone(), TextStyle::new(12.0, 400.0).lh(15.0), t.text_tertiary)
+                    .truncate(),
+            );
+    }
     row()
         .key("settings-account-head")
         .role("link")
@@ -661,14 +682,7 @@ fn account_head(head: AccountHead, on: bool, go: Go, t: &Theme) -> El {
             if on { t.selection } else { t.sidebar_bg },
             t,
         ))
-        .child(
-            col()
-                .key("settings-account-words")
-                .grow(1.0)
-                .min_w(0.0)
-                .child(kit::label("settings-account-name", head.name, type_::LABEL, t.text).truncate())
-                .child(kit::label("settings-account-email", head.email, TextStyle::new(12.0, 400.0).lh(15.0), t.text_tertiary).truncate()),
-        )
+        .child(words)
         .on_press(move |s: &mut State| go(s, frame_of(SettingsPage::Account)))
 }
 

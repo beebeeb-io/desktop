@@ -530,14 +530,19 @@ fn notice_toast(source: &dyn AccountSource, t: &Theme) -> Option<El> {
             }
         })
     });
-    let lead = if failed { Lead::Warn } else { Lead::Check };
-    // Over the pane, 42 pt above its foot, right of the sidebar, so no row moves when it comes or goes.
+    let lead = match (failed, app_lock::is_lock_notice(words)) {
+        (_, true) => Lead::Lock,
+        (true, false) => Lead::Warn,
+        (false, false) => Lead::Check,
+    };
+    // Over the pane, 23 pt above its foot (every Settings frame), right of the sidebar, so no row moves when it comes
+    // or goes.
     Some(
         rune::row()
             .key("toast-line")
-            .pin(Some(crate::ui::settings_shell::SIDEBAR_W), None, Some(0.0), Some(42.0))
+            .pin(Some(crate::ui::settings_shell::SIDEBAR_W), None, Some(0.0), Some(toast::SETTINGS_INSET))
             .justify_center()
-            .child(toast::toast_with("toast", words, lead, action, t)),
+            .child(toast::settings_toast("toast", words, lead, failed, action, t)),
     )
 }
 
@@ -1041,10 +1046,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .child(crate::ui::focus::pane(row().grow(1.0).min_w(0.0).h_full().child(pane_el), "settings-page")),
         );
+    // A toast never shows behind a dialog (index.md "Dialogs, menus, states"): while one is open it waits, and shows
+    // again when the dialog closes. A pop-up menu is not a dialog.
+    let dialog_open = overlay.is_some() && !matches!(dialog, Some(Dialog::LockDelay(_)));
     if let Some(overlay) = overlay {
         body = body.child(overlay);
     }
-    if let Some(toast) = notice_toast(source, &t) {
+    if let Some(toast) = notice_toast(source, &t).filter(|_| !dialog_open) {
         body = body.child(toast);
     }
     col()

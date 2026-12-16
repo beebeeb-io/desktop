@@ -22,6 +22,12 @@ pub const DELAYS: [&str; 4] = ["Immediately", "5 min", "30 min", "60 min"];
 /// menu follows its row when the pane scrolls or the window is another size.
 pub const ANCHOR: &str = "row-security-lock-after-menu-at";
 
+/// Whether a toast's words are about app lock (the engine's refusals: "App lock is still on: ...", "The lock delay was
+/// not changed: ..."): it leads with a padlock, not the failure mark (`A-security-lock-refused`).
+pub fn is_lock_notice(words: &str) -> bool {
+    words.starts_with("App lock ") || words.starts_with("The lock delay ")
+}
+
 /// The index of `lock_after` in the menu. `None`: the stored delay is not one of the menu's
 /// (another build's value, another unit): no row is checked then, so the menu never claims a
 /// delay, least of all the strictest one, that the pop-up button beside it contradicts.
@@ -71,7 +77,7 @@ pub fn menu(lock_after: &str, hot: Option<usize>, t: &Theme) -> El {
         |s: &mut State, i: usize| s.account.dialog = Some(Dialog::LockDelay(Some(i))),
         |s: &mut State, _: &mut Tx| s.account.dialog = None,
     )
-    .anchored(ANCHOR, Side::Bottom, Align::End, 3.0)
+    .anchored(ANCHOR, Side::Bottom, Align::End, 5.0)
 }
 
 /// The menu's keys: the arrows, Home and End move, Enter takes, Esc closes, Tab closes and

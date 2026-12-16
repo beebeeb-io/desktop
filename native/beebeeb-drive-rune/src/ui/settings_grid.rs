@@ -65,6 +65,14 @@ pub mod grid {
     pub const SWITCH_H: f32 = 18.0;
     /// A field at the end of a row.
     pub const FIELD_W: f32 = 280.0;
+    /// A narrow field at the end of a dialog's row ("Account password", `A-security-lock-password-1440`).
+    pub const FIELD_W_NARROW: f32 = 180.0;
+    /// The line between two rows: one whole point (the card's own ring stays a hairline).
+    pub const DIVIDER_H: f32 = 1.0;
+    /// A row's title line to its description line.
+    pub const TITLE_TO_DESC: f32 = 1.0;
+    /// Inside a menu: the text's distance from the left edge, and from the arrow at the right.
+    pub const MENU_PAD: f32 = 12.0;
     pub const BUTTONS_BELOW: f32 = 12.0;
     pub const BUTTONS_GAP: f32 = 8.0;
     pub const SUMMARY_PAD: f32 = 16.0;
@@ -96,12 +104,12 @@ static ARROW: Icon = Icon {
     name: "grid-arrow",
     view: 16.0,
     body: concat!(
-        r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"#,
-        r#"<path d="M6.5 3.5 L11 8 L6.5 12.5"></path>"#,
+        r#"<g fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#,
+        r#"<path d="M7.5 4.5 L11.1 8 L7.5 11.5"></path>"#,
         "</g>"
     ),
 };
-/// Where the arrow's drawing ends inside its 16 box (11 + half the stroke).
+/// Where the arrow's drawing ends inside its 16 box (11.1 + half the stroke).
 const ARROW_INK_RIGHT: f32 = 11.75;
 
 /// A row's tone: red only for delete, sign out everywhere and turn off, in the last group.
@@ -125,6 +133,8 @@ pub enum End {
     Button { label: String, asks: bool },
     /// Asks you to type.
     Field(El),
+    /// Asks you to type one short thing (a dialog's password): the field is 180 wide.
+    FieldNarrow(El),
     /// Asks for a code: one box per digit.
     Code(El),
     /// Only tells you something.
@@ -291,6 +301,13 @@ pub fn group(key: &str, title: Option<&str>, rows: Vec<El>, note: Option<&str>, 
         body = body.label(title);
     }
     for (i, r) in rows.into_iter().enumerate() {
+        // The hover and press fill of the first and last row follow the card's corners, so they never stick out past it.
+        let r = match (i == 0, i == last) {
+            (true, true) => r.corners([grid::CARD_RADIUS; 4]),
+            (true, false) => r.corners([grid::CARD_RADIUS, grid::CARD_RADIUS, 0.0, 0.0]),
+            (false, true) => r.corners([0.0, 0.0, grid::CARD_RADIUS, grid::CARD_RADIUS]),
+            (false, false) => r,
+        };
         if i == last {
             body = body.child(r);
         } else {
@@ -298,7 +315,7 @@ pub fn group(key: &str, title: Option<&str>, rows: Vec<El>, note: Option<&str>, 
                 col().key(format!("{key}-cell-{i}")).w_full().child(r).child(
                     el().key(format!("{key}-rule-{i}"))
                         .pin(Some(grid::DIVIDER_FROM), None, Some(grid::ROW_PAD), Some(0.0))
-                        .h(kit::HAIR)
+                        .h(grid::DIVIDER_H)
                         .fill(t.separator),
                 ),
             );
@@ -321,24 +338,25 @@ pub fn group(key: &str, title: Option<&str>, rows: Vec<El>, note: Option<&str>, 
     g
 }
 
-/// The picture of a button or a menu: 28 high, raised a little off the card.
+/// The picture of a button or a menu: 28 high, raised a little off the card (dark: the raised `field` step, not the
+/// page's own near-black). A menu has its words at the left and its caret at the right, 12 from each edge; a button
+/// has its words in the middle.
 fn control(key: String, words: String, caret: bool, min_w: f32, t: &Theme) -> El {
+    let label = kit::label(format!("{key}-label"), words, super::button::LABEL_MD, t.text);
     let mut c = hrow()
         .key(key.clone())
         .h(grid::CONTROL_H)
         .min_w(min_w)
-        .px(12.0)
+        .px(if caret { grid::MENU_PAD } else { 12.0 })
         .gap(6.0)
-        .center()
+        .center_y()
         .radius(radius::MD)
-        .fill(t.paper)
+        .fill(if t.dark { t.paper3 } else { t.paper })
         .box_shadow(kit::ring(1.0, t.card_border))
-        .child(kit::label(
-            format!("{key}-label"),
-            words,
-            super::button::LABEL_MD,
-            t.text,
-        ));
+        .child(if caret { label.grow(1.0) } else { label });
+    if !caret {
+        c = c.justify_center();
+    }
     if caret {
         c = c.child(kit::glyph(
             format!("{key}-caret"),
@@ -360,7 +378,7 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
                 e = e.child(kit::label(format!("{key}-value"), v, grid::VALUE, t.text_tertiary).truncate());
             }
             let arrow = el().key(format!("{key}-arrow")).w(grid::ARROW_W).h(16.0).child(
-                kit::glyph(format!("{key}-arrow-icon"), &ARROW, 16.0, t.text_quaternary)
+                kit::glyph(format!("{key}-arrow-icon"), &ARROW, 16.0, t.text_tertiary)
                     .absolute(grid::ARROW_W - ARROW_INK_RIGHT, 0.0),
             );
             (e.child(arrow), Some("link"))
@@ -418,6 +436,7 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
             )
         }
         End::Field(field) => (el().key(end_key).w(grid::FIELD_W).child(field), None),
+        End::FieldNarrow(field) => (el().key(end_key).w(grid::FIELD_W_NARROW).child(field), None),
         End::Code(boxes) => (hrow().key(end_key).child(boxes), None),
         End::Value(v) => (
             hrow()
@@ -452,7 +471,8 @@ pub fn row(key: &str, r: Row, t: &Theme) -> El {
     let danger = r.tone == Tone::Danger;
     let ink = if danger { danger_ink(t) } else { t.text };
     let icon_ink = if danger { danger_ink(t) } else { t.text_secondary };
-    let h = if r.description.is_some() {
+    // A field in the row makes it tall too (index.md: "52 with a description or a field").
+    let h = if r.description.is_some() || matches!(r.end, End::Field(_) | End::FieldNarrow(_)) {
         grid::ROW_H
     } else {
         grid::ROW_H_SHORT
@@ -462,7 +482,7 @@ pub fn row(key: &str, r: Row, t: &Theme) -> El {
         .key(format!("{key}-text"))
         .grow(1.0)
         .min_w(0.0)
-        .gap(0.0)
+        .gap(grid::TITLE_TO_DESC)
         .child(kit::label(format!("{key}-title"), r.title.clone(), grid::ROW_TITLE, ink).truncate());
     let mut name = r.title.clone();
     if let Some(d) = &r.description {
@@ -536,7 +556,7 @@ pub fn summary_with_symbol(key: &str, s: Summary, symbol: El, t: &Theme) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .child(kit::label(format!("{key}-title"), s.title, grid::SUMMARY_TITLE, t.text).truncate())
-                        .child(kit::label(format!("{key}-line"), s.line, grid::PAGE_DESC, t.text_tertiary).truncate()),
+                        .child(kit::label(format!("{key}-line"), s.line, grid::PAGE_DESC, t.text_secondary).truncate()),
                 ),
         );
     if let Some(b) = s.button {

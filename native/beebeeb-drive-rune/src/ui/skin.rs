@@ -111,6 +111,8 @@ impl Skin {
     ) -> El {
         let d = Dialog {
             enter: Some(self.action_index()),
+            // The Mac sheet hangs from the title bar with no band behind its buttons; Windows keeps the card.
+            attached: self == Skin::Mac,
             head: Head::Title {
                 title,
                 sub: sub.map(Sub::Wrap),

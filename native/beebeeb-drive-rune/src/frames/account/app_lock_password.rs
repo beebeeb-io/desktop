@@ -77,6 +77,9 @@ impl fmt::Display for LockPassword {
 pub struct PasswordOffer {
     /// What it is for: turning app lock off (`true`), or a longer "Locks again after".
     pub turning_off: bool,
+    /// Why the lock's own way (Touch ID, Windows Hello) did not do it: it is not set up on this computer (`true`), or it
+    /// was asked and did not confirm (`false`). The row says the same reason as the toast.
+    pub not_set_up: bool,
     /// The password is being checked: Continue waits, and the step closes only with the answer.
     pub checking: bool,
     /// The sentence under the field after the last answer (a wrong password, a wait). `None`: nothing to say.
@@ -89,7 +92,7 @@ fn offer(source: Option<&dyn AccountSource>) -> Option<PasswordOffer> {
 
 /// The Lock Beebeeb group's row that offers the password (only while the source offers it): "Use password…" opens the
 /// step. One control: the row takes the press and the focus.
-pub fn row(t: &Theme) -> El {
+pub fn row(not_set_up: bool, t: &Theme) -> El {
     grid::row(
         ROW_KEY,
         grid::Row::new(
@@ -100,10 +103,20 @@ pub fn row(t: &Theme) -> El {
                 asks: true,
             },
         )
-        .description(concat!(beebeeb_engine::unlock_name!(), " did not confirm it's you")),
+        .description(reason(not_set_up)),
         t,
     )
     .on_press(open)
+}
+
+/// What the row says under its title: the reason the toast gave (`engine_host/app_lock.rs`: "did not confirm it's you",
+/// or "is not set up on this Mac"), so the two never disagree.
+pub fn reason(not_set_up: bool) -> &'static str {
+    if not_set_up {
+        concat!(beebeeb_engine::unlock_name!(), " is not set up on ", beebeeb_engine::device_word!())
+    } else {
+        concat!(beebeeb_engine::unlock_name!(), " did not confirm it's you")
+    }
 }
 
 /// The link was pressed: the step opens with an empty field in focus. Nothing opens while nothing offers it.
@@ -132,7 +145,7 @@ fn step(offer: &PasswordOffer, f: &Form, t: &Theme) -> El {
     } else {
         offer.said.as_deref()
     };
-    let mut field = fm::field(
+    let mut field = fm::bare_field(
         0,
         &Field {
             label: "Account password",
@@ -155,22 +168,48 @@ fn step(offer: &PasswordOffer, f: &Form, t: &Theme) -> El {
     if checking {
         field = field.disabled(true).focusable(false);
     }
+    // One bordered row: the padlock, "Account password", and the field at its end (A-security-lock-password-1440).
+    let mut body = vec![grid::group(
+        "group-dlg-lock-password",
+        None,
+        vec![grid::row(
+            "row-dlg-lock-password",
+            grid::Row::new(&crate::theme::icons_settings::PADLOCK, "Account password", grid::End::FieldNarrow(field)),
+            t,
+        )],
+        None,
+        t,
+    )];
+    // What the last answer was, under the row (the wrong password's words), in the error's ink.
+    if let Some(message) = message {
+        body.push(
+            crate::ui::kit::label("field-0-msg", message, grid::grid::ROW_DESC, crate::theme::tokens::red_text(t.dark))
+                .role("alert")
+                .wrap()
+                .w_full()
+                .px(grid::grid::GROUP_INSET),
+        );
+    }
+    // Nothing typed yet: Continue is faded and does nothing, so no empty password is ever sent.
+    let empty = f.current.text.is_empty();
     let (mut go_on, _) = button(
         0,
         if checking { CHECKING } else { CONTINUE },
         Look::Primary,
-        checking,
+        checking || empty,
         t,
     );
     let (mut cancel, _) = button(1, "Cancel", Look::Plain, checking, t);
     if !checking {
-        go_on = go_on.on_press(super::act(submit));
+        if !empty {
+            go_on = go_on.on_press(super::act(submit));
+        }
         cancel = cancel.on_press(|s: &mut State| close(&mut s.account));
     }
     let words = if offer.turning_off { FOR_OFF } else { FOR_LONGER };
     // On the skin's dialog: a sheet under the title bar on macOS, centred on Windows; Enter presses Continue.
     crate::ui::skin::current()
-        .dialog(TITLE, 440.0, TITLE, Some(words), vec![field], cancel, go_on, t)
+        .dialog(TITLE, 440.0, TITLE, Some(words), body, cancel, go_on, t)
         .modal(false, |s: &mut State| {
             on_escape(s);
         })
@@ -267,6 +306,7 @@ fn with_offer(all: SecurityFacts, checking: bool, said: Option<&str>) -> Securit
     SecurityFacts {
         app_lock_password: Some(PasswordOffer {
             turning_off: true,
+            not_set_up: false,
             checking,
             said: said.map(str::to_string),
         }),

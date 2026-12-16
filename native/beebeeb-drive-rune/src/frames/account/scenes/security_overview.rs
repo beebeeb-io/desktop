@@ -71,6 +71,7 @@ fn refused(all: SecurityFacts) -> SecurityFacts {
     SecurityFacts {
         app_lock_password: Some(PasswordOffer {
             turning_off: true,
+            not_set_up: false,
             checking: false,
             said: None,
         }),

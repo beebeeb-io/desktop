@@ -107,6 +107,8 @@ enum Proved {
 pub(super) struct Offer {
     made_for: Stamp,
     change: Change,
+    /// Why the offer was made: the platform's own way is not set up here (the toast said so), not "did not confirm".
+    not_set_up: bool,
     /// The password is with the engine.
     checking: bool,
     /// The last answer that kept the step open.
@@ -114,10 +116,11 @@ pub(super) struct Offer {
 }
 
 impl Offer {
-    fn new(made_for: Stamp, change: Change) -> Self {
+    fn new(made_for: Stamp, change: Change, not_set_up: bool) -> Self {
         Self {
             made_for,
             change,
+            not_set_up,
             checking: false,
             said: None,
         }
@@ -463,7 +466,7 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
             }
             // No prompt can be shown on this PC: the password instead.
             Err(()) => {
-                self.offer = Some(Offer::new(made_for, change));
+                self.offer = Some(Offer::new(made_for, change, true));
                 self.say(not_proved(change, true));
             }
         }
@@ -500,6 +503,7 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
             .filter(|offer| self.is_now(&offer.made_for))
             .map(|offer| PasswordOffer {
                 turning_off: offer.change == Change::AppLock(false),
+                not_set_up: offer.not_set_up,
                 checking: offer.checking,
                 said: offer.said.and_then(step_words),
             })
@@ -653,12 +657,12 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
                     // Not confirmed, or no prompt on this PC: nothing changes, and the password is offered instead.
                     HelloResult::Cancelled | HelloResult::Failed | HelloResult::Fallback => {
                         self.changing = None;
-                        self.offer = Some(Offer::new(made_for, change));
+                        self.offer = Some(Offer::new(made_for, change, false));
                         self.say(not_proved(change, false));
                     }
                     HelloResult::Unavailable => {
                         self.changing = None;
-                        self.offer = Some(Offer::new(made_for, change));
+                        self.offer = Some(Offer::new(made_for, change, true));
                         self.say(not_proved(change, true));
                     }
                 }

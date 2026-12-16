@@ -166,13 +166,20 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
         );
     };
     let (ok, of) = score(factors);
-    // The line counts what the To do group lists: a step with no row (a passkey on a Mac) is not "left to do".
-    let left = factors.iter().filter(|f| can_fix(f, source)).count();
-    let says = match left {
+    // The line adds up with the title: every step not done is left (n of N done, N - n left). A step with no row on
+    // this computer (a passkey on a Mac) is still left; the line says so, and the To do group does not list it.
+    let left = of - ok;
+    let here = factors.iter().filter(|f| can_fix(f, source)).count();
+    let mut says = match left {
         0 => "Nothing to do.".to_string(),
         1 => "One thing left to do.".to_string(),
         n => format!("{} things left to do.", count_in_words(n)),
     };
+    match left.saturating_sub(here) {
+        0 => {}
+        1 => says.push_str(" One can't be done in this app."),
+        n => says.push_str(&format!(" {} can't be done in this app.", count_in_words(n))),
+    }
     // A progress ring of the steps done, with a check inside when all are, a small shield while some are left.
     let ring = el()
         .key("summary-security-symbol")
@@ -337,8 +344,8 @@ fn lock_rows(facts: &SecurityFacts, t: &Theme) -> Vec<Option<El>> {
     // Windows Hello did not confirm turning it off or a longer delay: the account password can (D-2).
     let password = facts
         .app_lock_password
-        .is_some()
-        .then(|| super::app_lock_password::row(t));
+        .as_ref()
+        .map(|offer| super::app_lock_password::row(offer.not_set_up, t));
     // A source that gives no delay (nothing acts on it in this version) gets no delay control.
     let delay = (on && !after.is_empty()).then(|| {
         row(
