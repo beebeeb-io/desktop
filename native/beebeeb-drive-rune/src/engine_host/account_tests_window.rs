@@ -43,12 +43,12 @@ fn has(rt: &Runtime<State>, key: &str) -> bool {
         .any(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
-/// The pane's toast is drawn as a failure: its lead is the red warning glyph (the toast's role is "status" either way).
+/// The pane's toast is drawn as a failure: it is read at once (role "alert"; a Settings toast's mark is ink in both, the
+/// words say what failed).
 fn toast_is_failure(rt: &Runtime<State>) -> bool {
-    let red = crate::theme::tokens::theme(false).red;
     rt.elements()
         .iter()
-        .any(|e| !e.exiting && e.key.as_deref() == Some("toast-icon") && (e.fill == red || e.text_color == Some(red)))
+        .any(|e| !e.exiting && e.key.as_deref() == Some("toast") && e.role == "alert")
 }
 
 fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&Runtime<State>) -> bool) {

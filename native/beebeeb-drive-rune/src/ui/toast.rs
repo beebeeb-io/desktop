@@ -245,6 +245,27 @@ mod tests {
         assert!(json.contains("moved to trash") && json.contains("polite"), "{json}");
     }
 
+    fn settings_view(_: &Page, _: &mut Cx<Page>) -> El {
+        let t = theme(false);
+        layer(settings_toast("toast", "Could not open that page", Lead::Warn, true, None, &t))
+    }
+
+    #[test]
+    fn a_settings_toast_is_an_alert_with_an_ink_lead_inset_23() {
+        let t = theme(false);
+        let env = Env { system_dark: false, scale: 2.0 };
+        let mut rt = Runtime::new(Page(Lead::None, false), settings_view, (400.0, 200.0), env);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let found = rt.elements();
+        let toast = found.iter().find(|e| e.key.as_deref() == Some("toast")).unwrap();
+        assert_eq!(toast.role, "alert");
+        let icon = found.iter().find(|e| e.key.as_deref() == Some("toast-icon")).unwrap();
+        assert_ne!(icon.fill, t.red);
+        assert_ne!(icon.text_color, Some(t.red));
+    }
+
     #[test]
     fn sits_inset_above_the_lower_edge() {
         let rt = render(Page(Lead::Check, false));
