@@ -394,6 +394,33 @@ fn wait_computed(
     }
 }
 
+/// Tab to the element keyed `target` (the page is taller than the window: a row may be below its edge, where a
+/// pointer cannot reach it) and press `what` on it.
+fn press(rt: &mut Runtime<State>, target: &str, what: rune::Key) {
+    let focused = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.focused && e.key.as_deref() == Some(target))
+    };
+    for _ in 0..80 {
+        if focused(rt) {
+            break;
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    assert!(focused(rt), "Tab never reaches {target}");
+    rt.key(rune::KeyEvent {
+        key: what,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    rt.frame(0.4);
+}
+
 /// A press on the last element keyed `key` (a dialog is drawn over the page, after it).
 fn click(rt: &mut Runtime<State>, key: &str) {
     let rect = rt
@@ -419,9 +446,9 @@ fn in_the_window_the_password_step_turns_app_lock_off() {
     let mut rt = window_on(engine.clone());
     wait_for(&mut rt, "the switch", |rt| has(rt, "row-security-lock"));
     assert!(!has(&rt, LINK_KEY), "not offered before Windows Hello was asked");
-    click(&mut rt, "row-security-lock");
+    press(&mut rt, "row-security-lock", rune::Key::Text(" ".into()));
     wait_for(&mut rt, "Use your password", |rt| has(rt, LINK_KEY));
-    click(&mut rt, LINK_KEY);
+    press(&mut rt, LINK_KEY, rune::Key::Enter);
     wait_for(&mut rt, "the step", |rt| shows(rt, TITLE));
     assert!(rt.state.account.dialog.as_ref().is_some_and(|d| d.shows_secret()));
     // A wrong one: said under the field, the field empty and ready for the next try, app lock still on.
