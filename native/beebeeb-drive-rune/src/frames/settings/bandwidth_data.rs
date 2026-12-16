@@ -518,12 +518,11 @@ impl BoardBandwidth {
             )
         } else {
             let says = match limited {
-                Some(mbps) => format!("Limited to {mbps} Mbps \u{b7} 12 files, 48 MB left"),
-                // The board keeps "48 MB" together when the line wraps.
-                None => "Encrypting and uploading 12 files \u{b7} 48\u{a0}MB left".into(),
+                Some(mbps) => format!("Limited to {mbps} Mbps \u{b7} 12 files left"),
+                None => "12 files \u{b7} 48 MB left".into(),
             };
             (
-                "2 of 3 devices syncing",
+                "Syncing",
                 flow(Some((&speed, &unit)), &says),
                 flow(Some(("410", "KB/s")), "2 files from Anna's iPhone"),
             )
