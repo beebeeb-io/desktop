@@ -271,7 +271,7 @@ fn sign_in(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Opti
 /// password where there is not.
 fn opens_with() -> String {
     let how = crate::shell::biometrics::unlock_how();
-    if how == beebeeb_engine::unlock_name!() {
+    if crate::shell::biometrics::available() {
         format!("Opens with {how}")
     } else {
         "Opens with your account password".to_string()

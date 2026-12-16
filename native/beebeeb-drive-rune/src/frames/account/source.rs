@@ -220,6 +220,7 @@ impl SecurityFacts {
 }
 
 /// How many events the Security page shows before "All sign-in activity".
+#[allow(dead_code)] // the Security page shows one row for the last sign-in now (set-02)
 pub const RECENT_EVENTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

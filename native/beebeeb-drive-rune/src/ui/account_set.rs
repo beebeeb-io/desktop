@@ -45,6 +45,7 @@ pub const SUB_MONO_ROW: TextStyle = TextStyle::new(11.5, 400.0).family(Family::M
 /// 12px/650: the initials on a 32 pt avatar.
 pub const INITIALS_32: TextStyle = TextStyle::new(12.0, 650.0);
 /// 13px/600 mono on a 17px line, tracked -0.006em: the count inside the score ring.
+#[allow(dead_code)] // the Security page uses the summary card now (set-02)
 pub const RING_COUNT: TextStyle = TextStyle::new(13.0, 600.0)
     .family(Family::Mono)
     .lh(17.0)
@@ -120,6 +121,7 @@ pub fn tile(key: &str, icon: &'static Icon, size: f32, corner: f32, tone: Tone, 
 /// A progress ring `d` across and `width` wide (`.kit-ring`): the hairline track and
 /// `fraction` of it in `color`, from twelve o'clock, clockwise, round ends. Hidden from
 /// assistive technology: the count beside it is text. (`au::ring` is the 3 pt one.)
+#[allow(dead_code)] // the Security page uses the summary card now (set-02)
 pub fn ring(key: &str, d: f32, width: f32, fraction: f32, color: Color, t: &Theme) -> El {
     let r = d / 2.0 - width / 2.0;
     let c = d / 2.0;
@@ -203,6 +205,7 @@ pub enum Tail {
         dot: bool,
     },
     /// Done: the plain checkmark in ink.
+    #[allow(dead_code)] // no row says done with a mark any more (set-02)
     Check,
     Chevron,
 }
