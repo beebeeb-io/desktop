@@ -212,3 +212,7 @@ fn elsewhere_confirm(all: &[Session], t: &Theme) -> El {
     // Its opener, "Sign out everywhere else", goes once nothing else is signed in: then focus goes into the list.
     super::modal_back(card, &format!("btn-{others}"), LIST, |s: &mut State| s.account.dialog = None)
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

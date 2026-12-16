@@ -10,7 +10,7 @@
 //! | Sidebar item | `nav_item(label, icon, icon_size, on, t)` | `<label>-row`, `<label>-icon`, `<label>` |
 //! | Sidebar heading | `nav_title(text, t)` | `side-title-<slug>` |
 //! | Sidebar | `sidebar(back, sections, foot, t)` | `sidebar`, `side-foot-box`, `side-foot` |
-//! | The whole settings sidebar, one Tab stop, arrows and type-select | `app_sidebar(selected, previews, go, t)` | as `sidebar` |
+//! | The whole settings sidebar of variant A (back, search, account head, 6 rows), one Tab stop | `app_sidebar(selected, head, search, go, t)` | `sidebar`, `settings-search`, `settings-account-head`, `<label>-row` |
 //! | Pane | `pane(children, t)` | `set-main`, `set-col` |
 //! | Way back to the parent pane | `crumb(label, t, back)` | `crumb-row`, `crumb-icon`, `crumb` |
 //! | Pane heading | `heading(title, sub, t)` | `set-title`, `set-sub` |
@@ -18,9 +18,10 @@
 //! Nothing here knows which panes exist or what a press does: a frame attaches `.on_press`.
 
 use crate::theme::tokens::{radius, type_, Theme};
-use rune::{col, el, row, Color, El, Icon, TextStyle};
+use rune::{col, el, row, Color, El, Icon, KeyEvent, TextEdit, TextStyle, Transition};
 
 use super::kit;
+use crate::shell::app::{Screen, SettingsPage, SettingsPane};
 use crate::theme::icons_settings as ic;
 use crate::State;
 
@@ -438,72 +439,273 @@ pub fn heading(title: &str, sub: Option<&str>, t: &Theme) -> El {
 /// Where a sidebar item leads: the frame it shows. The frame lane owns what a press does.
 pub type Go = fn(&mut State, &'static str);
 
-/// The SETTINGS group of the sidebar: label, icon, board frame.
-pub const SETTINGS_ITEMS: &[(&str, &Icon, &str)] = &[
-    ("General", &ic::GEAR, "DW-0701"),
-    ("Account", &ic::PEOPLE, "DW-A51"),
-    ("Security", &ic::SHIELD, "DW-A52"),
-    ("Devices and sessions", &ic::LAPTOP, "DW-A55"),
-    ("Notifications", &ic::BELL, "DW-0750"),
-];
-/// The DRIVE group. The board draws a chevron here; the owner wants a glyph like the SETTINGS group,
-/// so a pane's row never reads as an expandable folder.
-#[cfg(not(target_os = "macos"))]
-pub const DRIVE_ITEMS: &[(&str, &Icon, &str)] = &[
-    ("Storage", &ic::DATABASE, "DW-0712"),
-    ("Backups", &ic::CLOCK, "DW-0737"),
-    (
-        concat!("Sync and ", beebeeb_engine::file_manager!()),
-        &ic::SYNC,
-        "DW-0746",
-    ),
-    ("Thumbnails and previews", &ic::IMAGE, "DW-0744"),
-    ("Bandwidth", &ic::GAUGE, "DW-0785"),
-];
-/// On a Mac the group also lists Beebeeb in Finder (dm-18, frame `DM-18`).
-#[cfg(target_os = "macos")]
-pub const DRIVE_ITEMS: &[(&str, &Icon, &str)] = &[
-    ("Storage", &ic::DATABASE, "DW-0712"),
-    ("Backups", &ic::CLOCK, "DW-0737"),
-    (
-        concat!("Sync and ", beebeeb_engine::file_manager!()),
-        &ic::SYNC,
-        "DW-0746",
-    ),
-    ("Beebeeb in Finder", &ic::FOLDER_TAB, "DM-18"),
-    ("Thumbnails and previews", &ic::IMAGE, "DW-0744"),
-    ("Bandwidth", &ic::GAUGE, "DW-0785"),
-];
+/// The board frame each page opens (`go` is called with it).
+pub fn frame_of(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::Account => "DW-A51",
+        SettingsPage::Security => "DW-A52",
+        SettingsPage::General => "DW-0701",
+        SettingsPage::Notifications => "DW-0750",
+        SettingsPage::Sync => "DW-0746",
+        SettingsPage::Storage => "DW-0712",
+        SettingsPage::Backups => "DW-0737",
+    }
+}
 
-/// The whole settings sidebar as the board draws it (Back to Drive, Settings, Drive): the one list
-/// every settings frame and the not-built placeholder share. `selected` is an item's label (none:
-/// no item selected); `previews`: list Thumbnails and previews; `go` is called with the board frame
-/// an item shows (`DW-0401`: Back to Drive).
-pub fn app_sidebar(selected: Option<&str>, previews: bool, go: Go, t: &Theme) -> El {
-    let items = |list: &'static [(&'static str, &'static Icon, &'static str)]| -> Vec<El> {
-        list.iter()
-            // Not listed where nothing answers for it: a pane that only says "not built yet" is a dead door.
-            .filter(|(label, _, _)| previews || *label != "Thumbnails and previews")
-            .map(|&(label, icon, frame)| {
-                let on = selected == Some(label);
-                roving_item(nav_item(label, icon, 16.0, on, t), on, t).on_press(move |s: &mut State| go(s, frame))
-            })
+/// The frame of "Back to Drive".
+pub const DRIVE_FRAME: &str = "DW-0401";
+
+/// The account head at the top of the sidebar; it opens Account.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountHead {
+    pub initials: String,
+    pub name: String,
+    pub email: String,
+}
+
+/// The search field of the sidebar. `text` and `focused` say what it shows; `edit` is the one place the typing lives
+/// (`SettingsUi::search`), which the field edits.
+pub struct SearchField<'a> {
+    pub text: String,
+    pub focused: bool,
+    pub edit: &'a TextEdit,
+}
+
+impl<'a> SearchField<'a> {
+    pub fn of(edit: &'a TextEdit) -> SearchField<'a> {
+        SearchField {
+            text: edit.text.clone(),
+            focused: edit.focused,
+            edit,
+        }
+    }
+}
+
+/// The search field's text, which `⌘F` focuses and Esc clears.
+pub fn search_edit(s: &mut State) -> &mut TextEdit {
+    &mut s.settings.search
+}
+
+/// What shows under the search field while something is typed. A stub until set-20 fills it with the results: the
+/// pages whose name holds the words typed.
+pub struct SearchResults;
+
+impl SearchResults {
+    /// The pages the typed words name, in the sidebar's order.
+    pub fn stub(text: &str) -> Vec<SettingsPage> {
+        let needle = text.trim().to_lowercase();
+        SettingsPage::ALL
+            .into_iter()
+            .filter(|p| p.label().to_lowercase().contains(&needle))
             .collect()
+    }
+}
+
+/// The key combination that focuses the search field: ⌘F on macOS, Ctrl+F elsewhere (Rune's `cmd` is both).
+pub fn focus_search_key(ev: &KeyEvent) -> bool {
+    ev.is_command('f') && !ev.mods.shift && !ev.mods.alt
+}
+
+/// A settings lane's keyboard, first: ⌘F / Ctrl+F focus the search field. `true`: taken.
+pub fn search_key(s: &mut State, ev: &KeyEvent) -> bool {
+    if focus_search_key(ev) {
+        let edit = search_edit(s);
+        edit.focused = true;
+        let len = edit.text.len();
+        edit.set_selection(0, len);
+        return true;
+    }
+    false
+}
+
+/// Esc: up one level (a sub-page to its page, a typed search to nothing), then back to Drive. Always taken in settings.
+pub fn esc_up(s: &mut State) -> bool {
+    {
+        let edit = search_edit(s);
+        if edit.focused || !edit.text.is_empty() {
+            *edit = TextEdit::new("");
+            return true;
+        }
+    }
+    let Screen::Settings(pane) = s.shell.app.screen() else {
+        return false;
     };
+    let inside = match SettingsPage::of(pane) {
+        SettingsPage::Account | SettingsPage::Security => crate::frames::account::up_inside(s),
+        SettingsPage::Backups => crate::frames::backups::up_inside(s),
+        _ => crate::frames::settings::up_inside(s),
+    };
+    if inside || up_route(s, pane) {
+        return true;
+    }
+    crate::frames::settings::go(s, DRIVE_FRAME);
+    true
+}
+
+/// A route that is a sub-page of another page's route (Devices and sessions of Security, Bandwidth of Sync, Thumbnails
+/// and previews of Storage) goes up to that route.
+fn up_route(s: &mut State, pane: SettingsPane) -> bool {
+    let parent = SettingsPage::of(pane).pane();
+    if parent == pane {
+        return false;
+    }
+    s.settings.reset();
+    crate::shell::host::dispatch(s, crate::shell::app::Event::OpenSettings(parent));
+    true
+}
+
+/// The sub-page slide: `depth_from` and `depth_to` count the levels (0 a page, 1 a sub-page). 200 ms from the right
+/// going down, from the left going up, none when the depth is the same; Rune plays no slide under Reduce Motion.
+pub fn slide(depth_from: usize, depth_to: usize) -> Option<Transition> {
+    use rune::Edge;
+    match depth_to.cmp(&depth_from) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(Transition::move_edge(Edge::Trailing)),
+        std::cmp::Ordering::Less => Some(Transition::move_edge(Edge::Leading)),
+    }
+}
+
+/// The search field (`.mk-search`): 28 high, a magnifier, "Search settings", the shortcut hint at the right.
+fn search_box(search: SearchField<'_>, t: &Theme) -> El {
+    let ring = if search.focused { t.accent_deep } else { t.separator };
+    let mut field = row()
+        .key("settings-search")
+        .role("search")
+        .w_full()
+        .h(28.0)
+        .px(9.0)
+        .gap(7.0)
+        .center_y()
+        .radius(radius::CONTROL)
+        .fill(t.card)
+        .box_shadow(kit::ring(if search.focused { 1.0 } else { kit::HAIR }, ring))
+        .child(kit::glyph("settings-search-icon", &crate::theme::icons::SEARCH, 15.0, t.text_tertiary));
+    let input = rune::text_input(search.edit, type_::SEARCH)
+        .key("settings-search-input")
+        .label("Search settings")
+        .single_line()
+        .color(t.text)
+        .caret(t.accent_deep, t.accent.alpha(0.30))
+        .on_edit(|s: &mut State| search_edit(s))
+        .grow(1.0)
+        .min_w(0.0);
+    let mut main = row().key("settings-search-main").grow(1.0).min_w(0.0).h_full().center_y();
+    if search.text.is_empty() {
+        main = main.child(
+            kit::label("settings-search-placeholder", "Search settings", type_::SEARCH, t.text_tertiary)
+                .pin(Some(0.0), None, None, None)
+                .a11y_hidden(),
+        );
+    }
+    field = field.child(main.child(input));
+    if search.text.is_empty() {
+        field = field.child(kit::label(
+            "settings-search-hint",
+            super::skin::current().search_hint(),
+            type_::KBD,
+            t.text_tertiary,
+        ));
+    }
+    field
+}
+
+/// The account head (`.mk-set-acct`): initials on the tint, the name, the email. Opens Account; lit while Account is
+/// the page shown.
+fn account_head(head: AccountHead, on: bool, go: Go, t: &Theme) -> El {
+    row()
+        .key("settings-account-head")
+        .role("link")
+        .label(format!("Account, {}", head.name))
+        .w_full()
+        .h(52.0)
+        .px(9.0)
+        .gap(10.0)
+        .center_y()
+        .radius(radius::LG)
+        .fill(if on { t.selection } else { Color::TRANSPARENT })
+        .hover(t.hover)
+        .press(t.press)
+        .focusable(true)
+        .child(kit::avatar(
+            "settings-account-avatar",
+            &head.initials,
+            36.0,
+            crate::theme::tokens::account_avatar_tint(),
+            if on { t.selection } else { t.sidebar_bg },
+            t,
+        ))
+        .child(
+            col()
+                .key("settings-account-words")
+                .grow(1.0)
+                .min_w(0.0)
+                .child(kit::label("settings-account-name", head.name, type_::LABEL, t.text).truncate())
+                .child(kit::label("settings-account-email", head.email, TextStyle::new(12.0, 400.0).lh(15.0), t.text_tertiary).truncate()),
+        )
+        .on_press(move |s: &mut State| go(s, frame_of(SettingsPage::Account)))
+}
+
+/// The whole settings sidebar of variant A: Back to Drive, the search field, the account head, then the six rows in
+/// three groups (separated by space, without labels). `selected` lights its row (Account lights the head); a sub-page
+/// lights its parent page (`SettingsPage::of`). `go` is called with the board frame a press shows.
+pub fn app_sidebar(selected: SettingsPage, head: AccountHead, search: SearchField<'_>, go: Go, t: &Theme) -> El {
     let back = roving_item(nav_item("Back to Drive", &ic::BACK, 15.0, false, t), false, t)
         .shortcut_hint("Esc")
-        .on_press(move |s: &mut State| go(s, "DW-0401"));
-    // One Tab stop (Tab lands on the selected item, else Back to Drive): Up/Down/Home/End
-    // move, typing a name's first letters goes to it (Rune's list focus group).
-    sidebar(
-        back,
-        vec![("Settings", items(SETTINGS_ITEMS)), ("Drive", items(DRIVE_ITEMS))],
-        "Settings open inside the app. Esc goes back.",
-        t,
-    )
-    .role("list")
-    .label("Settings sidebar")
-    .focus_group()
+        .on_press(move |s: &mut State| go(s, DRIVE_FRAME));
+    let item = |page: SettingsPage| {
+        let on = selected == page;
+        roving_item(nav_item(page.label(), page.icon(), 16.0, on, t), on, t)
+            .on_press(move |s: &mut State| go(s, frame_of(page)))
+    };
+    let mut nav = col()
+        .key("settings-nav")
+        .role("navigation")
+        .label("Settings pages")
+        .gap(14.0)
+        .grow(1.0)
+        .min_h(0.0);
+    if search.text.trim().is_empty() {
+        for (g, pages) in SettingsPage::GROUPS.iter().enumerate() {
+            let mut group = col().key(format!("side-group-{g}")).role("group").gap(1.0);
+            for page in pages.iter() {
+                group = group.child(item(*page));
+            }
+            nav = nav.child(group);
+        }
+    } else {
+        let mut list = col().key("side-search-results").role("group").label("Search results").gap(1.0);
+        let found = SearchResults::stub(&search.text);
+        if found.is_empty() {
+            list = list.child(kit::label("side-search-none", "No results", type_::LIST_ITEM, t.text_tertiary).px(10.0));
+        }
+        for page in found {
+            list = list.child(item(page));
+        }
+        nav = nav.child(list);
+    }
+    let on_account = selected == SettingsPage::Account;
+    col()
+        .key("sidebar")
+        .w(SIDEBAR_W)
+        .h_full()
+        .fill(t.sidebar_bg)
+        .border_sides([0.0, kit::HAIR, 0.0, 0.0], t.separator)
+        .border_layout()
+        .pt(12.0)
+        .px(10.0)
+        .pb(10.0)
+        .child(back)
+        .child(el().h(8.0))
+        .child(search_box(search, t))
+        .child(el().h(20.0))
+        .child(account_head(head, on_account, go, t))
+        .child(el().h(22.0))
+        .child(nav)
+        // One Tab stop (Tab lands on the selected item, else Back to Drive): Up/Down/Home/End
+        // move, typing a name's first letters goes to it (Rune's list focus group).
+        .role("list")
+        .label("Settings sidebar")
+        .focus_group()
 }
 
 /// An item of the roving sidebar: the group's Tab stop when `on`, and the shared ring (a list's
@@ -593,14 +795,33 @@ mod sidebar_icon_tests {
     use super::*;
 
     #[test]
-    fn no_sidebar_entry_uses_a_chevron() {
-        for (label, icon, _) in SETTINGS_ITEMS.iter().chain(DRIVE_ITEMS) {
-            assert!(!icon.name.contains("chev"), "{label} shows a chevron");
+    fn no_sidebar_entry_uses_a_chevron_and_each_has_its_own_icon() {
+        let mut names = Vec::new();
+        for page in SettingsPage::ALL {
+            assert!(!page.icon().name.contains("chev"), "{} shows a chevron", page.label());
+            names.push(page.icon().name);
         }
-        let mut names: Vec<_> = DRIVE_ITEMS.iter().map(|(_, i, _)| i.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), DRIVE_ITEMS.len(), "each Drive entry has its own icon");
+        assert_eq!(names.len(), SettingsPage::ALL.len());
+    }
+
+    #[test]
+    fn six_rows_in_three_groups_and_account_is_the_head() {
+        let rows: Vec<_> = SettingsPage::GROUPS.iter().flat_map(|g| g.iter()).collect();
+        assert_eq!(rows.len(), 6);
+        assert!(!rows.contains(&&SettingsPage::Account));
+    }
+
+    #[test]
+    fn every_route_belongs_to_a_page() {
+        use SettingsPane as P;
+        assert_eq!(SettingsPage::of(P::DevicesAndSessions), SettingsPage::Security);
+        assert_eq!(SettingsPage::of(P::Bandwidth), SettingsPage::Sync);
+        assert_eq!(SettingsPage::of(P::ThumbnailsAndPreviews), SettingsPage::Storage);
+        for pane in P::ALL {
+            assert_eq!(SettingsPage::of(SettingsPage::of(pane).pane()), SettingsPage::of(pane));
+        }
     }
 }
 

@@ -27,6 +27,7 @@ pub mod source;
 mod tests;
 #[allow(clippy::single_range_in_vec_init)] // a one-range slice is the API of `sub_rich`
 mod view;
+pub mod scenes;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -799,15 +800,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             ui.close_dialog();
             true
         }
-        Key::Escape if ui.page != Page::Section => {
-            ui.show(Page::Section);
-            true
-        }
-        Key::Escape => {
-            crate::frames::settings::go(s, "DW-0401");
-            true
-        }
-        _ => false,
+        Key::Escape => crate::ui::settings_shell::esc_up(s),
+        _ => crate::ui::settings_shell::search_key(s, ev),
     }
 }
 
@@ -911,7 +905,7 @@ fn dw_0743b(s: &mut State) {
 }
 
 /// The group's board frames, by frame id (`frames::scenes`).
-pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
+const BOARD_FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0740", dw_0740),
     ("DW-0740b", dw_0740b),
     ("DW-1401", dw_1401),
@@ -929,3 +923,15 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0742", dw_0742),
     ("DW-0741", dw_0741),
 ];
+
+/// The board frames, then the page's own scenes (`scenes.rs`), as one list.
+pub const FRAMES: &[crate::ui::gate::Scene<State>] = crate::join_scenes!(BOARD_FRAMES, scenes::SCENES);
+
+/// Esc inside Backups on a page that has the section above it. `true`: went up.
+pub fn up_inside(s: &mut State) -> bool {
+    if s.backups.page != Page::Section {
+        s.backups.show(Page::Section);
+        return true;
+    }
+    false
+}

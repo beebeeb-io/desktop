@@ -443,3 +443,7 @@ fn get_help(ui: &SettingsUi, t: &Theme) -> El {
     ];
     dialogs::dialog_scrolling("Get help", 460.0, "Get help", None, body, foot, t).modal(false, close)
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

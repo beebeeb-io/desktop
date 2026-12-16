@@ -259,3 +259,7 @@ fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
 #[cfg(test)]
 #[path = "tests_insights_reveal.rs"]
 mod reveal_tests;
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

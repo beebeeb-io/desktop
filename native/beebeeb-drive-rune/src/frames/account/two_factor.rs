@@ -489,3 +489,7 @@ fn confirm_code(ui: &mut AccountUi) -> Option<&'static str> {
     }
     None
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

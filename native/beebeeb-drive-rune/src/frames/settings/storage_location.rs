@@ -130,3 +130,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let toast = ui.toast.map(|words| notices::toast(0, words, t));
     (shell::pane(children, t), toast)
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

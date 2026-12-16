@@ -82,8 +82,9 @@ pub fn around(s: &State, cx: &mut Cx<State>, content: El) -> El {
     // Inside settings the sidebar is the settings one, so a pane that is not built still has a way back.
     if let Some(pane) = in_settings {
         body = body.child(ui::settings_shell::app_sidebar(
-            Some(pane.label()),
-            true,
+            crate::shell::app::SettingsPage::of(pane),
+            crate::frames::account::head(s),
+            ui::settings_shell::SearchField::of(&s.settings.search),
             crate::frames::settings::go,
             &t,
         ));

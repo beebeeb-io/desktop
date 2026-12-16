@@ -856,3 +856,7 @@ mod sign_out_counts_words_tests {
         assert!(w.contains("1 recovery copy of unsaved Office work will be removed"), "{w}");
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

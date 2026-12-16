@@ -503,3 +503,7 @@ pub fn undone(name: &str, t: &Theme, cx: &mut Cx<State>) -> El {
         );
     au::page(name, "Drive", [&si::LOCK, &si::PEOPLE, &si::GLOBE], column, t, cx).on_key(super::on_key)
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

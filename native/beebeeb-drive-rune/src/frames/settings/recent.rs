@@ -121,3 +121,7 @@ fn done(ui: &SettingsUi, mut children: Vec<El>, t: &Theme) -> (El, Option<El>) {
         super::notifications::said_over(ui, standing, t),
     )
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

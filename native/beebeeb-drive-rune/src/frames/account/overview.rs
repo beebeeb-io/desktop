@@ -177,3 +177,7 @@ fn plan_card(plan: &Plan, t: &Theme) -> El {
         ))
         .child(kit::glyph("card-0-link-icon", &icons::EXTERNAL, 13.0, t.text))
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

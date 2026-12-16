@@ -531,3 +531,7 @@ fn change_password(ui: &mut AccountUi) -> Option<&'static str> {
         }
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

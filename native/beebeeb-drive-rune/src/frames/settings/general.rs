@@ -352,3 +352,7 @@ mod tests {
         assert!(found.is_empty(), "Windows words on a Mac:\n{}", found.join("\n"));
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

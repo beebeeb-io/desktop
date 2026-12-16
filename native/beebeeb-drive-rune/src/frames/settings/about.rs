@@ -406,3 +406,7 @@ mod about_tests {
         );
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

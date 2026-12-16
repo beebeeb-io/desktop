@@ -31,6 +31,7 @@ pub mod source;
 pub mod storage;
 pub mod storage_location;
 pub mod support;
+pub mod scenes;
 pub mod sync;
 #[cfg(test)]
 mod tests;
@@ -52,7 +53,7 @@ mod tests_truth;
 mod tests_update;
 
 use crate::State;
-use crate::shell::app::{Event, Screen, SettingsPane};
+use crate::shell::app::{Event, Screen, SettingsPage, SettingsPane};
 use crate::shell::{host, instance, placeholder, registry};
 use crate::theme::tokens::{self, Theme};
 use crate::ui::{caption, focus, settings_controls as controls, settings_shell as shell};
@@ -221,6 +222,27 @@ pub struct SettingsUi {
     pub finder: finder::FinderUi,
     /// The crash record "Send a report" attached to Report a problem (`shell::crash_notice`), until a bundle holds it.
     pub crash_record: Option<crate::log_file::crash::CrashRecord>,
+    /// The sidebar's search field (`⌘F` focuses it; shared by every settings lane).
+    pub search: rune::TextEdit,
+    /// One slot per page file: its own state, so no two page tasks touch this struct.
+    pub pages: Pages,
+}
+
+/// One `Local` per page file of this lane (set-01's slots).
+#[derive(Default)]
+pub struct Pages {
+    pub about: about::Local,
+    pub bandwidth: bandwidth::Local,
+    pub diagnostics: diagnostics::Local,
+    pub finder: finder::Local,
+    pub general: general::Local,
+    pub insights: insights::Local,
+    pub notifications: notifications::Local,
+    pub previews: previews::Local,
+    pub recent: recent::Local,
+    pub storage: storage::Local,
+    pub storage_location: storage_location::Local,
+    pub sync: sync::Local,
 }
 
 impl Default for SettingsUi {
@@ -240,6 +262,8 @@ impl Default for SettingsUi {
             previews: previews::PreviewsUi::default(),
             finder: finder::FinderUi::default(),
             crash_record: None,
+            search: rune::TextEdit::new(""),
+            pages: Pages::default(),
         }
     }
 }
@@ -429,7 +453,7 @@ pub fn menu_overlay(ui: &SettingsUi, kind: MenuKind, t: &Theme) -> Option<El> {
 /// The frames of this group that are built: the id, and what shows it on a fresh `State`.
 /// (`main.rs` adds this table to its scenes; the shell lane registers it.)
 #[allow(clippy::type_complexity)]
-pub const FRAMES: &[(&str, fn(&mut State))] = &[
+const BOARD_FRAMES: &[(&str, fn(&mut State))] = &[
     ("DW-0701", |s| open_on(s, "DW-0701")),
     ("DM-18-adding", |s| finder::show(s, FinderSetup::Adding, None, false)),
     ("DM-18-ready", |s| finder::show(s, FinderSetup::Ready, None, false)),
@@ -577,6 +601,24 @@ pub const FRAMES: &[(&str, fn(&mut State))] = &[
         s.settings.open_compare();
     }),
 ];
+
+/// The board frames, then each page's own scenes (`scenes/<page>.rs`), as one list.
+#[allow(clippy::type_complexity)]
+pub const FRAMES: &[(&str, fn(&mut State))] = crate::join_scenes!(
+    BOARD_FRAMES,
+    scenes::about::SCENES,
+    scenes::bandwidth::SCENES,
+    scenes::diagnostics::SCENES,
+    scenes::finder::SCENES,
+    scenes::general::SCENES,
+    scenes::insights::SCENES,
+    scenes::notifications::SCENES,
+    scenes::previews::SCENES,
+    scenes::recent::SCENES,
+    scenes::storage::SCENES,
+    scenes::storage_location::SCENES,
+    scenes::sync::SCENES,
+);
 
 pub(super) fn open_on(s: &mut State, frame: &'static str) {
     s.settings.reset();
@@ -836,22 +878,35 @@ impl Pane {
     }
 }
 
-/// The sidebar label of the section a pane belongs to. The board draws no item selected on its Sync
-/// and File Explorer frames (DW-0746 and the nine over it), unlike every other section: followed, and flagged.
-fn section_label(section: Pane) -> Option<&'static str> {
-    match section {
-        Pane::Finder => Some("Beebeeb in Finder"),
-        Pane::General => Some("General"),
-        Pane::Notifications => Some("Notifications"),
-        Pane::Storage => Some("Storage"),
-        Pane::Previews => Some("Thumbnails and previews"),
-        Pane::Bandwidth => Some("Bandwidth"),
-        _ => None,
+/// The sidebar page a pane belongs to (a pane opened from General stays under General).
+fn section_page(pane: Pane) -> SettingsPage {
+    match pane.section() {
+        Pane::General => SettingsPage::General,
+        Pane::Notifications => SettingsPage::Notifications,
+        Pane::Storage | Pane::Previews => SettingsPage::Storage,
+        _ => SettingsPage::Sync,
     }
 }
 
-fn sidebar(section: Pane, previews: bool, t: &Theme) -> El {
-    shell::app_sidebar(section_label(section), previews, go, t)
+fn sidebar(s: &State, pane: Pane, t: &Theme) -> El {
+    shell::app_sidebar(
+        section_page(pane),
+        crate::frames::account::head(s),
+        shell::SearchField::of(&s.settings.search),
+        go,
+        t,
+    )
+}
+
+/// Esc inside a page of this lane that has a level above it (About to General, Recent to Notifications). `true`: went up.
+pub fn up_inside(s: &mut State) -> bool {
+    let ui = &mut s.settings;
+    let section = ui.pane.section();
+    if ui.pane != section {
+        ui.show(section);
+        return true;
+    }
+    false
 }
 
 /// The window while settings is open.
@@ -897,12 +952,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         // The sidebar and the page are F6 stops, as in account's sections (`ui::focus::pane`).
         .child(focus::pane(
-            row().h_full().child(sidebar(
-                // Beebeeb in Finder has its own sidebar entry (macOS); every other pane marks its section.
-                if pane == Pane::Finder { pane } else { pane.section() },
-                ui.drive.photo_previews() != previews::PhotoPreviews::Unavailable,
-                &t,
-            )),
+            row().h_full().child(sidebar(s, pane, &t)),
             SIDEBAR_PANE,
         ))
         .child(focus::pane(
@@ -959,11 +1009,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             ui.dialog = None;
             true
         }
-        Key::Escape => {
-            go(s, "DW-0401");
-            true
-        }
-        _ => false,
+        Key::Escape => shell::esc_up(s),
+        _ => shell::search_key(s, ev),
     }
 }
 

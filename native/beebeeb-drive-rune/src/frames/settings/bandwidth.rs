@@ -889,3 +889,7 @@ fn limit_menu(ui: &SettingsUi, direction: Direction, t: &Theme) -> Option<El> {
             .modal(true, |s: &mut State| s.settings.menu = None),
     )
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

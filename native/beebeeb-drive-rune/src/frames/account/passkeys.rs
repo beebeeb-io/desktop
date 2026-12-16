@@ -379,3 +379,7 @@ fn no_dialog(t: &Theme) -> El {
         t.text_secondary,
     )
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

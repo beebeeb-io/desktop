@@ -369,3 +369,7 @@ mod turn_off_tests {
         assert!(says.contains("3 files") && says.contains("12 MB"), "{says}");
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

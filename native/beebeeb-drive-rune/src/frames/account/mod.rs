@@ -14,6 +14,7 @@
 //! queue of requests to drain (`SettingsUi::take_intents`).
 
 mod activity;
+pub mod scenes;
 mod app_lock;
 pub mod app_lock_password;
 pub mod approve;
@@ -49,9 +50,10 @@ mod two_factor;
 
 use crate::State;
 use crate::frames::settings;
-use crate::shell::app::{Event, Screen, SettingsPane};
+use crate::shell::app::{Event, Screen, SettingsPage, SettingsPane};
 use crate::shell::{host, instance, placeholder, registry};
 use crate::theme::tokens::{self, Theme};
+use crate::ui::settings_shell::AccountHead;
 use crate::ui::{account_set as set, caption};
 use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row};
 
@@ -308,6 +310,22 @@ pub struct AccountUi {
     /// A password change answered while its page was not open, to be said wherever the person is (`late`). Outside
     /// the form: leaving the account's sections keeps it; the end of the session drops it.
     pub late_change: Option<late::Late>,
+    /// One slot per page file: its own state, so no two page tasks touch this struct.
+    pub pages: Pages,
+}
+
+/// One `Local` per page file of this lane (set-01's slots).
+#[derive(Default)]
+pub struct Pages {
+    pub activity: activity::Local,
+    pub approve: approve::Local,
+    pub delete: delete::Local,
+    pub forms: forms::Local,
+    pub overview: overview::Local,
+    pub passkeys: passkeys::Local,
+    pub security_overview: security_overview::Local,
+    pub sessions: sessions::Local,
+    pub two_factor: two_factor::Local,
 }
 
 impl Default for AccountUi {
@@ -322,6 +340,7 @@ impl Default for AccountUi {
             signing_out: security_overview::SigningOut::default(),
             unsaved_name: String::new(),
             late_change: None,
+            pages: Pages::default(),
         }
     }
 }
@@ -722,7 +741,7 @@ pub type SceneFn = fn(&mut State);
 
 /// A page whose board frame shows typed text gets that text; the board draws most of them at
 /// a later moment than their opening (fields filled, no field in focus).
-pub const FRAMES: &[(&str, SceneFn)] = &[
+const BOARD_FRAMES: &[(&str, SceneFn)] = &[
     ("DW-A51", |s| open_on(s, "DW-A51")),
     // Sign-in and security, the one page (no board frame: `FRAMES.md`, "Sign-in and security, one page"). Its
     // states have ids of their own, DW-S..; the board ids it replaced (DW-A52, DW-A84, DW-A84a, DW-A57,
@@ -874,6 +893,20 @@ pub const FRAMES: &[(&str, SceneFn)] = &[
     ("DW-A17", |s| approve::scene(s, "DW-A17")),
 ];
 
+/// The board frames, then each page's own scenes (`scenes/<page>.rs`), as one list.
+pub const FRAMES: &[(&str, SceneFn)] = crate::join_scenes!(
+    BOARD_FRAMES,
+    scenes::activity::SCENES,
+    scenes::approve::SCENES,
+    scenes::delete::SCENES,
+    scenes::forms::SCENES,
+    scenes::overview::SCENES,
+    scenes::passkeys::SCENES,
+    scenes::security_overview::SCENES,
+    scenes::sessions::SCENES,
+    scenes::two_factor::SCENES,
+);
+
 /// Show the frame `id` on `s` (a scene). `false`: this group has not built it.
 #[cfg(test)]
 pub fn scene(id: &str, s: &mut State) -> bool {
@@ -886,20 +919,46 @@ pub fn scene(id: &str, s: &mut State) -> bool {
     }
 }
 
-/// The sidebar label of the account section that is open.
-fn section_label(section: SettingsPane) -> Option<&'static str> {
-    match section {
-        SettingsPane::Account => Some("Account"),
-        SettingsPane::Security => Some("Security"),
-        SettingsPane::DevicesAndSessions => Some("Devices and sessions"),
-        _ => None,
+/// The sidebar page an account route belongs to.
+fn section_page(section: SettingsPane) -> SettingsPage {
+    SettingsPage::of(section)
+}
+
+/// Who the sidebar's account head shows: the signed-in person, or nobody while no source answers.
+pub fn head(s: &State) -> AccountHead {
+    match s.account.source.as_deref() {
+        Some(source) => {
+            let who = source.identity();
+            AccountHead {
+                initials: who.initials,
+                name: who.name,
+                email: who.email,
+            }
+        }
+        None => AccountHead::default(),
     }
 }
 
 /// The one settings sidebar (`settings_shell::app_sidebar`), never a copy of it.
 fn sidebar(s: &State, section: SettingsPane, t: &Theme) -> El {
-    let previews = s.settings.drive.photo_previews() != settings::previews::PhotoPreviews::Unavailable;
-    crate::ui::settings_shell::app_sidebar(section_label(section), previews, go, t)
+    crate::ui::settings_shell::app_sidebar(
+        section_page(section),
+        head(s),
+        crate::ui::settings_shell::SearchField::of(&s.settings.search),
+        go,
+        t,
+    )
+}
+
+/// Esc inside a page that has a level above it (Name to Account, Passkeys to Security). `true`: went up.
+pub fn up_inside(s: &mut State) -> bool {
+    match s.account.pane.parent() {
+        Some(frame) => {
+            go(s, frame);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The window while one of the account sections is open.
@@ -1043,8 +1102,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     {
         return taken;
     }
+    if crate::ui::settings_shell::search_key(s, ev) {
+        return true;
+    }
     if ev.key != Key::Escape {
         return false;
+    }
+    // A typed search clears before anything else goes up.
+    if s.settings.search.focused || !s.settings.search.text.is_empty() {
+        return crate::ui::settings_shell::esc_up(s);
     }
     if approve::on_escape(s) || app_lock_password::on_escape(s) {
         return true;
@@ -1065,6 +1131,5 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         ask(s, Dialog::LeaveCodes);
         return true;
     }
-    go(s, s.account.pane.parent().unwrap_or("DW-0401"));
-    true
+    crate::ui::settings_shell::esc_up(s)
 }

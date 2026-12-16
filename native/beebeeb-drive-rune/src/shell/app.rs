@@ -132,6 +132,90 @@ impl SettingsPane {
     }
 }
 
+/// The seven pages of the settings sidebar (variant A, `design/desktop-settings-2026-12`): Account opens from the
+/// account head, the other six are the sidebar's rows. Every [`SettingsPane`] route belongs to one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    Account,
+    Security,
+    General,
+    Notifications,
+    Sync,
+    Storage,
+    Backups,
+}
+
+impl SettingsPage {
+    pub const ALL: [SettingsPage; 7] = [
+        SettingsPage::Account,
+        SettingsPage::Security,
+        SettingsPage::General,
+        SettingsPage::Notifications,
+        SettingsPage::Sync,
+        SettingsPage::Storage,
+        SettingsPage::Backups,
+    ];
+
+    /// The six rows of the sidebar in their three groups, separated by space and without labels:
+    /// you, the app, your files (A-security-1440).
+    pub const GROUPS: [&'static [SettingsPage]; 3] = [
+        &[SettingsPage::Security],
+        &[SettingsPage::General, SettingsPage::Notifications],
+        &[SettingsPage::Sync, SettingsPage::Storage, SettingsPage::Backups],
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsPage::Account => "Account",
+            SettingsPage::Security => "Security",
+            SettingsPage::General => "General",
+            SettingsPage::Notifications => "Notifications",
+            SettingsPage::Sync => concat!("Sync and ", beebeeb_engine::file_manager!()),
+            SettingsPage::Storage => "Storage",
+            SettingsPage::Backups => "Backups",
+        }
+    }
+
+    pub fn icon(self) -> &'static rune::Icon {
+        use crate::theme::icons_settings as ic;
+        match self {
+            SettingsPage::Account => &ic::PEOPLE,
+            SettingsPage::Security => &ic::SHIELD,
+            SettingsPage::General => &ic::GEAR,
+            SettingsPage::Notifications => &ic::BELL,
+            SettingsPage::Sync => &ic::SYNC,
+            SettingsPage::Storage => &ic::DATABASE,
+            SettingsPage::Backups => &ic::CLOCK,
+        }
+    }
+
+    /// The page a route belongs to (a sub-page lights its parent page).
+    pub fn of(pane: SettingsPane) -> SettingsPage {
+        match pane {
+            SettingsPane::Account => SettingsPage::Account,
+            SettingsPane::Security | SettingsPane::DevicesAndSessions => SettingsPage::Security,
+            SettingsPane::General => SettingsPage::General,
+            SettingsPane::Notifications => SettingsPage::Notifications,
+            SettingsPane::SyncAndFileExplorer | SettingsPane::Bandwidth => SettingsPage::Sync,
+            SettingsPane::Storage | SettingsPane::ThumbnailsAndPreviews => SettingsPage::Storage,
+            SettingsPane::Backups => SettingsPage::Backups,
+        }
+    }
+
+    /// The route that shows this page.
+    pub fn pane(self) -> SettingsPane {
+        match self {
+            SettingsPage::Account => SettingsPane::Account,
+            SettingsPage::Security => SettingsPane::Security,
+            SettingsPage::General => SettingsPane::General,
+            SettingsPage::Notifications => SettingsPane::Notifications,
+            SettingsPage::Sync => SettingsPane::SyncAndFileExplorer,
+            SettingsPage::Storage => SettingsPane::Storage,
+            SettingsPage::Backups => SettingsPane::Backups,
+        }
+    }
+}
+
 /// An item's id as the engine gives it. Opaque here.
 pub type ItemId = String;
 
@@ -243,6 +327,8 @@ pub enum Dialog {
     /// A sync start was refused: what happened and how to fix it, where a fix exists (Q3 of the sync-start
     /// contract; no board frame). Its words are the shell's refusal (`Shell::sync_off`).
     SyncOff,
+    /// "Restart sync" (A-sync-restart): asks before the sync engine restarts. Empty until its page task fills it.
+    RestartSync,
 }
 
 /// What the main window shows right now.

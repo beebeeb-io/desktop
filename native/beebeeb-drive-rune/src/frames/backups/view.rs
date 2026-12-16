@@ -38,7 +38,7 @@ pub(super) fn thousands(n: impl Into<u64>) -> String {
 
 /// The settings sidebar with Backups selected: the shared list; Backups itself goes back to the
 /// section's own page, the rest through `settings::go`, which keeps the shell's route in step.
-fn sidebar(t: &Theme) -> El {
+fn sidebar(s: &State, t: &Theme) -> El {
     fn go(s: &mut State, frame: &'static str) {
         if frame == "DW-0737" {
             s.backups.show(Page::Section);
@@ -46,7 +46,13 @@ fn sidebar(t: &Theme) -> El {
             settings::go(s, frame);
         }
     }
-    shell::app_sidebar(Some("Backups"), true, go, t)
+    shell::app_sidebar(
+        crate::shell::app::SettingsPage::Backups,
+        crate::frames::account::head(s),
+        shell::SearchField::of(&s.settings.search),
+        go,
+        t,
+    )
 }
 
 /// The status card: all backed up with Back up now, or a backup running with its bar.
@@ -986,7 +992,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .child(crate::ui::focus::pane(row().h_full().child(sidebar(&t)), "backups-sidebar"))
+        .child(crate::ui::focus::pane(row().h_full().child(sidebar(s, &t)), "backups-sidebar"))
         .child(crate::ui::focus::pane(row().grow(1.0).min_w(0.0).h_full().child(shell::pane(children, &t)), "backups-main"));
     if let Some(overlay) = overlay {
         body = body.child(overlay);
@@ -1062,3 +1068,7 @@ mod skipped_tests {
 #[cfg(test)]
 #[path = "icon_tests.rs"]
 mod icon_tests;
+
+/// This page's own state (set-01's slot: the page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

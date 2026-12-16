@@ -439,3 +439,7 @@ mod tests {
         assert!(said(Insights::Empty), "no use read: could not load, never a blank bar");
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;
