@@ -5,7 +5,7 @@
 use super::source::{AccountSource, BoardAccount, Password, ProductState, Purpose, Refused};
 use super::{Dialog, Pane};
 use crate::frames::settings::Intent;
-use crate::shell::app::{Screen, SettingsPane};
+use crate::shell::app::{Event, Screen, SettingsPane};
 use crate::shell::host;
 use crate::{State, init, view};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -157,7 +157,7 @@ pub(super) fn asked(rt: &Runtime<State>) -> Vec<Intent> {
 
 #[test]
 fn every_built_frame_renders_and_names_no_city_and_no_provider() {
-    assert_eq!(super::FRAMES.len(), 39, "the frames this lane built");
+    assert_eq!(super::FRAMES.len(), 40, "the frames this lane built");
     for (frame, _) in super::FRAMES {
         let rt = runtime(frame);
         assert!(find(&rt, "caption-bar").is_some(), "{frame}: the same window");
@@ -192,23 +192,26 @@ fn the_settings_sidebar_leads_to_the_three_sections_and_back() {
     assert!(crate::frames::settings::scene("DW-0701", &mut state));
     let mut rt = window(state);
     for (row, want, title) in [
-        ("Account-row", SettingsPane::Account, "Account"),
+        ("settings-account-head", SettingsPane::Account, "Account"),
         ("Security-row", SettingsPane::Security, "Sign-in and security"),
-        (
-            "Devices and sessions-row",
-            SettingsPane::DevicesAndSessions,
-            "Devices and sessions",
-        ),
     ] {
         click(&mut rt, row);
         assert_eq!(section(&rt), Some(want), "{row}");
         assert_eq!(says(&rt, "set-title"), title);
         assert_eq!(info(&rt, row).role, "link");
     }
+    // Devices and sessions is a sub-page of Security: a route, no sidebar row; it lights Security.
+    rt.update(|s, _| {
+        crate::shell::host::dispatch(s, Event::OpenSettings(SettingsPane::DevicesAndSessions));
+    });
+    settle(&mut rt);
+    assert_eq!(section(&rt), Some(SettingsPane::DevicesAndSessions));
+    assert_eq!(says(&rt, "set-title"), "Devices and sessions");
+    assert!(info(&rt, "Security-row").fill.a > 0.0, "Security is lit under its sub-page");
     // And out again: another lane's section, then Drive.
     click(&mut rt, "General-row");
     assert_eq!(section(&rt), Some(SettingsPane::General));
-    click(&mut rt, "Account-row");
+    click(&mut rt, "settings-account-head");
     key(&mut rt, Key::Escape);
     assert_eq!(section(&rt), None, "Esc goes back to Drive");
 }
@@ -446,7 +449,7 @@ fn nothing_stays_open_across_leaving_the_section_and_coming_back() {
     key(&mut rt, Key::Escape); // settings
     assert_eq!(section(&rt), None);
     let mut rt = runtime("DW-A67");
-    click(&mut rt, "Account-row");
+    click(&mut rt, "settings-account-head");
     click(&mut rt, "Security-row");
     assert_eq!(rt.state.account.pane, Pane::Security, "a section opens on its own pane");
     assert_eq!(says(&rt, "set-title"), "Sign-in and security");
@@ -1140,7 +1143,7 @@ fn neither_the_plan_nor_the_delay_menu_is_a_secret_screen() {
         assert!(!rt.state.account.shows_secret(), "{frame}");
         // No field of any kind: nothing is typed on these three.
         assert!(
-            rt.elements().into_iter().all(|e| e.role != "textbox"),
+            rt.elements().into_iter().all(|e| e.role != "textbox" || e.key.as_deref() == Some("settings-search-input")),
             "{frame} has a field"
         );
     }
@@ -1297,7 +1300,7 @@ fn every_settings_pane_draws_the_same_sidebar() {
     ];
     let (first, _) = sidebar(frames[0]);
     assert!(first.iter().any(|k| k.starts_with("Security-row")), "the sidebar is there");
-    assert!(first.iter().any(|k| k.starts_with("Bandwidth-icon")));
+    assert!(first.iter().any(|k| k.starts_with("Storage-icon")));
     for frame in frames {
         let (shape, selected) = sidebar(frame);
         assert_eq!(shape, first, "{frame} draws another sidebar");

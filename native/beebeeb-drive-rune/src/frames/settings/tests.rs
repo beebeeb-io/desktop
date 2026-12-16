@@ -171,6 +171,8 @@ fn esc_goes_back_from_every_settings_section() {
             for _ in 0..tabs {
                 key(&mut rt, Key::Tab);
             }
+            // Up one level (a sub-page to its page), then back to Drive: two presses at most.
+            key(&mut rt, Key::Escape);
             key(&mut rt, Key::Escape);
             if on_settings(&rt).is_some() {
                 failed.push(format!("{} after {tabs} tabs", pane.label()));
@@ -207,15 +209,11 @@ fn the_sidebar_is_navigation_of_links_with_the_current_one_selected() {
     let labels = [
         "Back to Drive",
         "General",
-        "Account",
         "Security",
-        "Devices and sessions",
         "Notifications",
         "Storage",
         "Backups",
         concat!("Sync and ", beebeeb_engine::file_manager!()),
-        "Thumbnails and previews",
-        "Bandwidth",
     ];
     for label in labels {
         let row = info(&rt, &format!("{label}-row"));
@@ -224,7 +222,7 @@ fn the_sidebar_is_navigation_of_links_with_the_current_one_selected() {
         assert!(row.focusable, "{label} takes focus");
     }
     assert!(info(&rt, "General-row").fill.a > 0.0, "General is selected");
-    assert_eq!(info(&rt, "Account-row").fill.a, 0.0);
+    assert_eq!(info(&rt, "settings-account-head").fill.a, 0.0, "the account head is not lit");
     assert_eq!(info(&rt, "set-title").role, "heading");
 }
 
@@ -251,12 +249,11 @@ fn every_row_of_general_acts() {
         key(&mut rt, Key::Enter);
         assert_eq!(rt.state.settings.intents, vec![intent], "{row} by keyboard");
     }
-    let shows: [(&str, Pane, Option<Dialog>, &str); 5] = [
+    let shows: [(&str, Pane, Option<Dialog>, &str); 4] = [
         ("item-1-1", Pane::General, Some(Dialog::ReportProblem), "General"),
         ("item-2-2", Pane::StorageLocation, None, "Storage location"),
         ("item-3-1", Pane::About, None, "About Beebeeb"),
         ("Notifications-row", Pane::Notifications, None, "Notifications"),
-        ("Bandwidth-row", Pane::Bandwidth, None, "Bandwidth"),
     ];
     for (row, pane, dialog, title) in shows {
         let mut rt = runtime("DW-0701");
@@ -405,8 +402,8 @@ fn an_available_update_is_said_once_with_one_primary_action() {
 fn every_built_frame_renders_and_names_no_city_and_no_provider() {
     assert_eq!(
         super::FRAMES.len(),
-        57,
-        "the frames the settings lanes built (28, Bandwidth's 10, Diagnostics' 2, Keep on this PC's 4, Photo previews' 3), Notifications' 2 own states, Beebeeb in Finder's 6 (dm-18) and Report a problem's 2 states (the bundle saved, Get help)"
+        58,
+        "the frames the settings lanes built (28, Bandwidth's 10, Diagnostics' 2, Keep on this PC's 4, Photo previews' 3), Notifications' 2 own states, Beebeeb in Finder's 6 (dm-18) and Report a problem's 2 states (the bundle saved, Get help), and A-general (set-01)"
     );
     for (frame, _) in super::FRAMES {
         let rt = runtime(frame);
@@ -1047,6 +1044,8 @@ fn a_build_that_ships_never_shows_the_sample_content() {
 
     let mut state = init();
     state.settings.source = Box::new(Unwired);
+    // A build that ships has no sample account either: the sidebar's account head is empty.
+    state.account.source = None;
     let mut rt = window(state, (958.0, 638.0));
     ctrl_comma(&mut rt);
     assert_eq!(on_settings(&rt), Some(SettingsPane::General));
@@ -1067,6 +1066,8 @@ fn a_build_that_ships_never_shows_the_sample_content() {
 fn a_not_built_pane_keeps_the_settings_sidebar_and_back() {
     let mut state = init();
     state.settings.source = Box::new(Unwired);
+    // A build that ships has no sample account either: the sidebar's account head is empty.
+    state.account.source = None;
     let mut rt = window(state, (958.0, 638.0));
     ctrl_comma(&mut rt);
     assert!(find(&rt, "not-built").is_some(), "the not-built frame");
@@ -1096,6 +1097,9 @@ fn nothing_stays_open_across_leaving_settings_and_coming_back() {
     // A sub-pane, left with Esc: the next visit starts on General.
     click(&mut rt, "item-3-1");
     assert_eq!(info(&rt, "set-title").text.as_deref(), Some("About Beebeeb"));
+    // Esc goes up one level (About to General), a second one back to Drive.
+    key(&mut rt, Key::Escape);
+    assert_eq!(info(&rt, "set-title").text.as_deref(), Some("General"));
     key(&mut rt, Key::Escape);
     assert_eq!(on_settings(&rt), None);
     ctrl_comma(&mut rt);

@@ -107,7 +107,11 @@ fn says(rt: &Runtime<State>, words: &str) -> bool {
 #[test]
 fn the_sidebar_opens_thumbnails_and_previews_as_the_scene_draws_it() {
     let mut rt = runtime("DW-0712");
-    press(&mut rt, "Thumbnails and previews-row");
+    // A sub-page of Storage now: reached by its route, as a link from Storage does.
+    rt.update(|s, _| {
+        crate::shell::host::dispatch(s, crate::shell::app::Event::OpenSettings(SettingsPane::ThumbnailsAndPreviews));
+    });
+    settle(&mut rt);
     assert_eq!(
         rt.state.shell.app.screen(),
         Screen::Settings(SettingsPane::ThumbnailsAndPreviews)

@@ -285,8 +285,9 @@ fn no_route_from_a_live_pane_ends_on_the_not_built_frame() {
     rt.frame(0.016);
     rt.frame(0.4);
     assert!(!has(&rt, "not-built"));
-    assert!(shows(&rt, "Back to Drive") && shows(&rt, "Devices and sessions"));
-    assert!(!says_anywhere(&rt, FIRST) && !says_anywhere(&rt, "deletion"));
+    assert!(shows(&rt, "Back to Drive") && shows(&rt, "Search settings"));
+    // (The sidebar's account head names the person, so the email is no sign of the Account page any more.)
+    assert!(!says_anywhere(&rt, "deletion"));
     rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
     wait_for(&mut rt, "back on Account", |rt| {
         shows(rt, FIRST) && !has(rt, "not-built")

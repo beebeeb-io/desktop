@@ -686,6 +686,8 @@ mod walk;
 fn drawn(frame: &'static str, drive: Box<dyn DriveSettings>) -> Runtime<State> {
     let mut state = crate::init();
     state.settings.drive = drive;
+    // The sidebar's account head names a sample person: these tests look for sample values in the panes.
+    state.account.source = None;
     let env = Env {
         system_dark: false,
         scale: 2.0,

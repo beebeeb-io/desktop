@@ -32,8 +32,16 @@ fn runtime(frame: &str) -> Runtime<State> {
 /// The app's own Bandwidth pane, opened from the settings sidebar: never a scene's crop.
 fn opened() -> Runtime<State> {
     let mut rt = runtime("DW-0701");
-    click(&mut rt, "Bandwidth-row");
+    open_bandwidth(&mut rt);
     rt
+}
+
+/// Bandwidth is a sub-page of Sync and Finder now (no sidebar row of its own): reached by its route, as a link does.
+fn open_bandwidth(rt: &mut Runtime<State>) {
+    rt.update(|s, _| {
+        host::dispatch(s, crate::shell::app::Event::OpenSettings(SettingsPane::Bandwidth));
+    });
+    settle(rt);
 }
 
 fn settle(rt: &mut Runtime<State>) {
@@ -102,8 +110,8 @@ fn the_sidebar_opens_the_whole_pane_on_the_shells_bandwidth_section() {
     assert_eq!(rt.state.settings.pane, Pane::Bandwidth);
     assert_eq!(text(&rt, "set-title"), "Bandwidth");
     assert!(
-        info(&rt, "Bandwidth-row").fill.a > 0.0,
-        "the Bandwidth item is the selected one"
+        info(&rt, &format!("{}-row", crate::shell::app::SettingsPage::Sync.label())).fill.a > 0.0,
+        "Bandwidth lights its parent page, Sync"
     );
     assert!(rt.state.settings.intents.is_empty(), "nothing is asked of the shell");
     // The app draws every part, in the board's order: no crop outside a scene.
@@ -323,7 +331,7 @@ fn a_new_pc_says_when_recording_starts_instead_of_an_empty_chart() {
 fn the_metered_wait_is_reached_from_sync_and_the_switch_resumes_sync_at_once() {
     // DW-0746e: sync waits on a metered connection. Its sidebar leads here.
     let mut rt = runtime("DW-0746e");
-    click(&mut rt, "Bandwidth-row");
+    open_bandwidth(&mut rt);
     assert_eq!(
         bandwidth(&rt),
         scene_says("DW-0785f"),
@@ -486,7 +494,7 @@ fn leaving_settings_does_not_stop_the_test_and_the_result_stays() {
         );
     }
     click(&mut rt, "General-row");
-    click(&mut rt, "Bandwidth-row");
+    open_bandwidth(&mut rt);
     wait(&mut rt, 10.0);
     assert_eq!(
         text(&rt, "step-2-value"),
@@ -715,7 +723,7 @@ fn a_drive_nothing_answers_for_draws_no_bandwidth_value() {
     let mut rt = runtime("DW-0701");
     rt.state.settings.drive = Box::new(UnwiredDrive::new());
     settle(&mut rt);
-    click(&mut rt, "Bandwidth-row");
+    open_bandwidth(&mut rt);
     assert_eq!(rt.state.shell.app.screen(), Screen::Settings(SettingsPane::Bandwidth));
     for part in ["card-0", "chart-plot", "device-0", "item-1-0", "btn-0", "fig-0"] {
         assert!(find(&rt, part).is_none(), "{part} is not drawn while nothing answers");
