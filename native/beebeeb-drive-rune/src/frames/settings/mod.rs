@@ -705,6 +705,7 @@ pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 /// for the shell's poll: `true` when the window must draw again. While an answer is still out
 /// the loop is woken again in `POLL_EVERY`, never otherwise. Never calls the engine, never waits.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    crate::ui::settings_shell::report_depth(s);
     let pumped = s.settings.source.pump();
     // A refusal of Drive's panes (Keep, Free up space, Pause) is the same toast.
     // A toast about the account's notifications belongs to their two panes: one that lands after the person
@@ -896,6 +897,12 @@ fn sidebar(s: &State, pane: Pane, t: &Theme) -> El {
         go,
         t,
     )
+}
+
+/// Whether the page shown is a sub-page of this lane (About under General): Esc goes up first.
+pub fn deeper(s: &State) -> bool {
+    let ui = &s.settings;
+    routed(s).is_some_and(|section| ui.pane.section() == section.section() && ui.pane != ui.pane.section())
 }
 
 /// Esc inside a page of this lane that has a level above it (About to General, Recent to Notifications). `true`: went up.

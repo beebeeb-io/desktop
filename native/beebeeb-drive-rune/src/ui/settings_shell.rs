@@ -545,6 +545,24 @@ pub fn esc_up(s: &mut State) -> bool {
     true
 }
 
+/// Tells the route machine how deep the open page is, so that its Esc leaves it to the page while there is a level above
+/// (`AppMachine::set_settings_depth`). Each settings lane calls it from its poll.
+pub fn report_depth(s: &mut State) {
+    let depth = match s.shell.app.screen() {
+        Screen::Settings(pane) => {
+            let route_sub = SettingsPage::of(pane).pane() != pane;
+            let inside = match SettingsPage::of(pane) {
+                SettingsPage::Account | SettingsPage::Security => crate::frames::account::deeper(s),
+                SettingsPage::Backups => crate::frames::backups::deeper(s),
+                _ => crate::frames::settings::deeper(s),
+            };
+            u8::from(route_sub || inside)
+        }
+        _ => 0,
+    };
+    s.shell.app.set_settings_depth(depth);
+}
+
 /// A route that is a sub-page of another page's route (Devices and sessions of Security, Bandwidth of Sync, Thumbnails
 /// and previews of Storage) goes up to that route.
 fn up_route(s: &mut State, pane: SettingsPane) -> bool {

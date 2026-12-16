@@ -439,6 +439,7 @@ fn showing(s: &State) -> Option<Pane> {
 /// The window's poll for the account sections: tells the source which pane shows when that changed (it reads
 /// then, never from a draw), and takes in what its workers answered. `true`: something a pane draws changed.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    crate::ui::settings_shell::report_depth(s);
     // Save asked by a sign-out's question: wait for the editor, then sign out.
     let followed = security_overview::follow_save(s, tx);
     let now = showing(s);
@@ -948,6 +949,11 @@ fn sidebar(s: &State, section: SettingsPane, t: &Theme) -> El {
         go,
         t,
     )
+}
+
+/// Whether the page shown is a sub-page of this lane (Name under Account): Esc goes up first.
+pub fn deeper(s: &State) -> bool {
+    routed(s).is_some_and(|section| s.account.pane.section() == section && s.account.pane.parent().is_some())
 }
 
 /// Esc inside a page that has a level above it (Name to Account, Passkeys to Security). `true`: went up.

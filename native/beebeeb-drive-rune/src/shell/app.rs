@@ -412,6 +412,8 @@ pub struct AppMachine {
     /// The sign-in window holds a screen that must be seen over an open gate (DW-A08, "Approved"):
     /// the engine opens the session before the request's answer reaches the window.
     sign_in_hold: bool,
+    /// How many levels deep the open settings page is (0: a page, 1: a sub-page), as its lane says.
+    settings_depth: u8,
 }
 
 impl AppMachine {
@@ -431,7 +433,14 @@ impl AppMachine {
             dialog: None,
             pending: None,
             sign_in_hold: false,
+            settings_depth: 0,
         }
+    }
+
+    /// The open settings page is a sub-page (`depth` > 0): Esc is then the page's to take, one level up, and only a
+    /// page closes settings. The lane that draws the page keeps this in step (`ui::settings_shell::report_depth`).
+    pub fn set_settings_depth(&mut self, depth: u8) {
+        self.settings_depth = depth;
     }
 
     pub fn gate(&self) -> GateState {
@@ -594,10 +603,13 @@ impl AppMachine {
         if self.dialog.take().is_some() {
             return Outcome::Changed;
         }
-        // Settings do not close here: Esc goes up one level inside them and then back to Drive, which only the
-        // lane that draws the page knows (`ui::settings_shell::esc_up`). Unchanged hands the key to that lane.
-        if self.settings.is_some() {
+        // Inside a sub-page Esc goes up one level first: the lane that draws the page does it (`ui::settings_shell::esc_up`),
+        // and says so here (`set_settings_depth`). Unchanged hands the key to that lane.
+        if self.settings.is_some() && self.settings_depth > 0 {
             return Outcome::Unchanged;
+        }
+        if self.settings.take().is_some() {
+            return Outcome::Changed;
         }
         if self.current.item.is_some() {
             // Leaving the viewer is a step back to the folder it was opened from.

@@ -713,6 +713,7 @@ impl BackupsUi {
 /// again, and the workers' answers come in. `true`: draw again. The source's part never calls the engine and never
 /// waits (`engine_host::backups`).
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    crate::ui::settings_shell::report_depth(s);
     let open = routed(s);
     let ui = &mut s.backups;
     if ui.focus_password && ui.dialog.as_ref().is_some_and(|d| matches!(d, Dialog::DeleteDevice(_))) {
@@ -926,6 +927,11 @@ const BOARD_FRAMES: &[crate::ui::gate::Scene<State>] = &[
 
 /// The board frames, then the page's own scenes (`scenes.rs`), as one list.
 pub const FRAMES: &[crate::ui::gate::Scene<State>] = crate::join_scenes!(BOARD_FRAMES, scenes::SCENES);
+
+/// Whether the page shown is a sub-page (a device, what could not back up): Esc goes up first.
+pub fn deeper(s: &State) -> bool {
+    routed(s) && s.backups.page != Page::Section
+}
 
 /// Esc inside Backups on a page that has the section above it. `true`: went up.
 pub fn up_inside(s: &mut State) -> bool {
