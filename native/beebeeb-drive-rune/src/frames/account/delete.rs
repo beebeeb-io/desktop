@@ -123,7 +123,7 @@ fn what_goes(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
         0,
         &Field {
             label: "Password",
-            icon: Some(&icons::PADLOCK),
+            icon: None,
             message: None,
             error: message.0,
             input_key: form::CURRENT_KEY,
