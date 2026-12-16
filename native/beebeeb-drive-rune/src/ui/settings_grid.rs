@@ -418,11 +418,12 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
             let e = hrow()
                 .key(end_key)
                 .child(control(format!("{key}-menu"), choice, true, grid::MENU_MIN_W, t))
-                // The open menu hangs from here: under the control, at its right edge.
+                // The open menu hangs from here: this is the control's whole rect, so a menu that has no room under
+                // it and flips goes above the control with the same gap, never over it.
                 .child(
                     el().key(menu_at)
-                        .pin(None, Some(grid::CONTROL_H), Some(0.0), None)
-                        .size(0.0, 0.0),
+                        .a11y_hidden()
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
                 );
             (e, Some("combobox"))
         }

@@ -66,7 +66,7 @@ pub fn menu(lock_after: &str, hot: Option<usize>, t: &Theme) -> El {
         .enumerate()
         .map(|(i, label)| Entry::check(label, label, Some(i) == now))
         .collect();
-    menu::menu(
+    menu::menu_compact(
         "menu-0",
         "Locks again after",
         160.0,

@@ -836,6 +836,29 @@ fn the_capture_row_is_a_switch() {
     assert!(says(&rt, "row-security-capture-desc").starts_with("Screenshots, recordings"));
 }
 
+/// A window too low for the lock delay's menu below its button (the VM's was about 790 pt high): the menu flips and sits
+/// above the button, the same gap away, and never covers it.
+#[test]
+fn a_lock_menu_with_no_room_below_flips_above_its_button_and_never_covers_it() {
+    let mut flipped = 0;
+    for height in [638.0_f32, 700.0, 900.0] {
+        let mut state = init();
+        assert!(super::scene("A-security-lock-menu", &mut state));
+        let mut rt = window(state);
+        rt.set_viewport((958.0, height), 2.0);
+        rt.frame(0.0);
+        settle(&mut rt);
+        let (button, menu) = (info(&rt, "row-security-lock-after-menu").rect, info(&rt, "menu-0").rect);
+        let (b_top, b_bottom) = (button[1], button[1] + button[3]);
+        let (m_top, m_bottom) = (menu[1], menu[1] + menu[3]);
+        let gap = if m_top >= b_bottom { m_top - b_bottom } else { b_top - m_bottom };
+        assert!(m_top >= b_bottom - 0.5 || m_bottom <= b_top + 0.5, "{height}: the menu covers its button {button:?} {menu:?}");
+        assert!((gap - 5.0).abs() < 1.0, "{height}: {gap} pt between the button and the menu");
+        flipped += usize::from(m_bottom <= b_top + 0.5);
+    }
+    assert!(flipped >= 1, "the low windows flip the menu");
+}
+
 /// Every scene of the page draws: the states of the design (offline, loading, to do, unlocked, the lock's menu and
 /// password step), each with what it must say and nothing it must not.
 #[test]
