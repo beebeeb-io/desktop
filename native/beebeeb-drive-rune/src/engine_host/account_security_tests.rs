@@ -180,10 +180,10 @@ fn the_day_of_the_password_is_said_in_the_days_of_this_zone_and_never_ahead_of_i
     // 23:30 UTC on the 14th is already the 15th two hours east of it.
     assert_eq!(
         when_words("2026-12-14T23:30:00+00:00", at(2, (2026, 12, 15), 8)).as_deref(),
-        Some("today"),
+        Some("on 15 Dec 2026"),
         "the days are this zone's"
     );
-    // A day that has not come yet by this PC's clock is the date, never "today".
+    // A day that has not come yet by this PC's clock is the date.
     assert_eq!(
         when_words(changed, at(0, (2026, 12, 13), 8)).as_deref(),
         Some("on 14 Dec 2026")
