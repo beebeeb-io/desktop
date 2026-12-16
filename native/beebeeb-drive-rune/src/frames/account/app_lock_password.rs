@@ -19,19 +19,22 @@ use std::fmt;
 use rune::El;
 use zeroize::Zeroizing;
 
-use crate::State;
 use crate::theme::tokens::Theme;
 use crate::ui::account_form::{self as fm, Field};
-use crate::ui::account_set::{self as set, Look};
+use crate::ui::account_set::Look;
+use crate::ui::settings_grid as grid;
+use crate::State;
 
 use super::form::{self, Form, Problem};
 use super::forms::button;
 use super::source::{AccountSource, BoardAccount, SecurityFacts};
 use super::{AccountUi, Dialog};
 
-/// The row's link ("Use your password"), as `fm::link` keys it (tests find it by this).
+/// The row's key: `row-<page>-<slug>`.
+pub const ROW_KEY: &str = "row-security-lock-password";
+/// The row's key (the engine's tests find it by this).
 #[cfg(test)]
-pub const LINK_KEY: &str = "link-9-box";
+pub const LINK_KEY: &str = ROW_KEY;
 /// The step's title (the account pages' own words for a password asked to confirm a change).
 pub const TITLE: &str = "Confirm it's you";
 const FOR_OFF: &str = "Turning off app lock needs your account password.";
@@ -84,11 +87,23 @@ fn offer(source: Option<&dyn AccountSource>) -> Option<PasswordOffer> {
     source.and_then(|s| s.security_facts().app_lock_password)
 }
 
-/// The row's link: opens the step.
-pub fn link(t: &Theme) -> El {
-    fm::link(9, "Use your password", set::SUB, false, t)
-        .mr(12.0)
-        .on_press(open)
+/// The Lock Beebeeb group's row that offers the password (only while the source offers it): "Use password…" opens the
+/// step. One control: the row takes the press and the focus.
+pub fn row(t: &Theme) -> El {
+    grid::row(
+        ROW_KEY,
+        grid::Row::new(
+            &super::icons::KEY,
+            "Use your password instead",
+            grid::End::Button {
+                label: "Use password".into(),
+                asks: true,
+            },
+        )
+        .description(concat!(beebeeb_engine::unlock_name!(), " did not confirm it's you")),
+        t,
+    )
+    .on_press(open)
 }
 
 /// The link was pressed: the step opens with an empty field in focus. Nothing opens while nothing offers it.
@@ -140,34 +155,25 @@ fn step(offer: &PasswordOffer, f: &Form, t: &Theme) -> El {
     if checking {
         field = field.disabled(true).focusable(false);
     }
-    let (mut go_on, go_b) = button(
+    let (mut go_on, _) = button(
         0,
         if checking { CHECKING } else { CONTINUE },
         Look::Primary,
         checking,
         t,
     );
-    let (mut cancel, cancel_b) = button(1, "Cancel", Look::Plain, checking, t);
+    let (mut cancel, _) = button(1, "Cancel", Look::Plain, checking, t);
     if !checking {
         go_on = go_on.on_press(super::act(submit));
-        if !f.current.text.is_empty() {
-            go_on = go_on.default_button();
-        }
         cancel = cancel.on_press(|s: &mut State| close(&mut s.account));
     }
     let words = if offer.turning_off { FOR_OFF } else { FOR_LONGER };
-    set::dialog(
-        TITLE,
-        440.0,
-        TITLE,
-        words,
-        vec![field],
-        vec![(go_on, go_b), (cancel, cancel_b)],
-        t,
-    )
-    .modal(false, |s: &mut State| {
-        on_escape(s);
-    })
+    // On the skin's dialog: a sheet under the title bar on macOS, centred on Windows; Enter presses Continue.
+    crate::ui::skin::current()
+        .dialog(TITLE, 440.0, TITLE, Some(words), vec![field], cancel, go_on, t)
+        .modal(false, |s: &mut State| {
+            on_escape(s);
+        })
 }
 
 /// Continue: an empty field sends nothing and says so; otherwise the text moves out of the field into a wiping buffer

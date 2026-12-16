@@ -31,6 +31,7 @@ mod passkeys;
 mod plan;
 mod request;
 mod security_overview;
+mod sign_out;
 mod sessions;
 pub mod switcher;
 pub mod source;
