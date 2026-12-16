@@ -1070,5 +1070,7 @@ mod skipped_tests {
 mod icon_tests;
 
 /// This page's own state (set-01's slot: the page task keeps what it holds open here).
+// until the S2 page tasks use it (set-01 kit)
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct Local;

@@ -314,6 +314,8 @@ pub fn nav_item(label: &str, ic: &'static Icon, icon_size: f32, on: bool, t: &Th
 
 /// A heading over a group of sidebar items (`.mk-side-title`), drawn in capitals.
 /// Key: `side-title-<slug>`.
+// until the S2 page tasks use it (set-01 kit)
+#[allow(dead_code)]
 pub fn nav_title(text: &str, t: &Theme) -> El {
     el().key(format!("side-title-box-{}", slug(text)))
         .px(10.0)
@@ -328,6 +330,8 @@ pub fn nav_title(text: &str, t: &Theme) -> El {
 
 /// The settings sidebar (`.mk-side` inside `.mk-set`): the way back on top, the titled
 /// groups of items, and a foot note under a hairline.
+// until the S2 page tasks use it (set-01 kit)
+#[allow(dead_code)]
 pub fn sidebar(back: El, sections: Vec<(&str, Vec<El>)>, foot: &str, t: &Theme) -> El {
     let mut nav = col()
         .key("settings-nav")
@@ -577,6 +581,8 @@ fn up_route(s: &mut State, pane: SettingsPane) -> bool {
 
 /// The sub-page slide: `depth_from` and `depth_to` count the levels (0 a page, 1 a sub-page). 200 ms from the right
 /// going down, from the left going up, none when the depth is the same; Rune plays no slide under Reduce Motion.
+// until the S2 page tasks use it (set-01 kit)
+#[allow(dead_code)]
 pub fn slide(depth_from: usize, depth_to: usize) -> Option<Transition> {
     use rune::Edge;
     match depth_to.cmp(&depth_from) {

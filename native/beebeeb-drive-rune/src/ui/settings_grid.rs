@@ -18,6 +18,9 @@
 
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::{radius, type_, Theme};
+// until the S2 page tasks use it (set-01 kit)
+#![allow(dead_code)]
+
 use crate::State;
 use rune::{col, el, row as hrow, Color, El, Icon, TextStyle};
 
