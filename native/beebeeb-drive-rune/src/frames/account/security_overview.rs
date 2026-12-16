@@ -144,7 +144,7 @@ const SHAPE: [SkelGroup; 4] = [
 ];
 
 /// The summary card. With no factors: no count, no "Nothing to do", and a sentence that says there is no score.
-fn score_card(facts: &SecurityFacts, t: &Theme) -> El {
+fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> El {
     let Some(factors) = scored(facts) else {
         let (title, line) = if facts.reading {
             ("Loading your security score", "Asking Beebeeb which steps are done")
@@ -166,10 +166,12 @@ fn score_card(facts: &SecurityFacts, t: &Theme) -> El {
         );
     };
     let (ok, of) = score(factors);
-    let says = match of - ok {
+    // The line counts what the To do group lists: a step with no row (a passkey on a Mac) is not "left to do".
+    let left = factors.iter().filter(|f| can_fix(f, source)).count();
+    let says = match left {
         0 => "Nothing to do.".to_string(),
         1 => "One thing left to do.".to_string(),
-        n => format!("{n} things left to do."),
+        n => format!("{} things left to do.", count_in_words(n)),
     };
     // A progress ring of the steps done, with a check inside when all are, a small shield while some are left.
     let ring = el()
@@ -197,42 +199,50 @@ fn score_card(facts: &SecurityFacts, t: &Theme) -> El {
     )
 }
 
+/// A number in words up to ten, digits above.
+fn count_in_words(n: usize) -> String {
+    const WORDS: [&str; 11] = [
+        "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+    ];
+    WORDS.get(n).map_or_else(|| n.to_string(), |w| (*w).to_string())
+}
+
+/// Whether a step that is not done has a row and a button here: what answers for its page, and a passkey only where
+/// one can be added.
+fn can_fix(f: &Factor, source: &dyn AccountSource) -> bool {
+    !f.done && answered(source, f.kind.fix_frame()) && (f.kind != FactorKind::Passkeys || source.can_add_passkey())
+}
+
 /// What is left to do, each with the button that fixes it (the first is the page's one amber button).
 fn to_do(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Option<El> {
     let rows: Vec<Option<El>> = scored(facts)?
         .iter()
-        .filter(|f| !f.done)
+        .filter(|f| can_fix(f, source))
         .enumerate()
         .map(|(i, f)| {
             let frame = f.kind.fix_frame();
             let key = format!("row-security-todo-{}", factor_slug(f.kind));
-            let can = answered(source, frame) && (f.kind != FactorKind::Passkeys || source.can_add_passkey());
-            let end = if can {
-                let variant = if i == 0 { Variant::Primary } else { Variant::Secondary };
-                End::Code(
-                    button::button(
-                        button::keys(&format!("{key}-btn")),
-                        f.kind.fix_label(),
-                        None,
-                        variant,
-                        button::Size::Md,
-                        ButtonState::Enabled,
-                        t,
-                    )
-                    .label(format!("{}, {}", f.kind.fix_label(), f.says))
-                    .on_press(move |s: &mut State| super::go(s, frame)),
-                )
-            } else {
-                End::None
-            };
-            // Only what can be done here is listed: a step with no action (a passkey on a Mac) is not a to-do row.
-            can.then(|| {
-                row(
-                    &key,
-                    Row::new(factor_icon(f.kind), f.kind.title(), end).description(why(f.kind)),
+            // Only what can be done here is listed (the filter above): a step with no action, a passkey on a Mac, is
+            // not a to-do row, and the score line does not count it.
+            let variant = if i == 0 { Variant::Primary } else { Variant::Secondary };
+            let end = End::Code(
+                button::button(
+                    button::keys(&format!("{key}-btn")),
+                    f.kind.fix_label(),
+                    None,
+                    variant,
+                    button::Size::Md,
+                    ButtonState::Enabled,
                     t,
                 )
-            })
+                .label(format!("{}, {}", f.kind.fix_label(), f.says))
+                .on_press(move |s: &mut State| super::go(s, frame)),
+            );
+            Some(row(
+                &key,
+                Row::new(factor_icon(f.kind), f.kind.title(), end).description(why(f.kind)),
+                t,
+            ))
         })
         .collect();
     group_of("group-security-todo", "To do", rows, t)
@@ -489,7 +499,7 @@ pub fn pane(
         if offline(source) {
             body.push(offline_notice(t));
         }
-        body.push(score_card(&facts, t));
+        body.push(score_card(&facts, source, t));
         body.extend(
             [
                 to_do(&facts, source, t),
