@@ -25,7 +25,8 @@ use rune::El;
 use super::source::{score, AccountSource, Count, EventKind, Factor, FactorKind, PaneState, SecurityFacts};
 use super::{icons, sign_out, Dialog};
 
-pub use super::sign_out::{arrive, follow_save, settle_sign_out, SigningOut};
+pub use super::sign_out::{arrive, SigningOut};
+pub(super) use super::sign_out::{follow_save, settle_sign_out};
 
 /// What a part says when nobody read it.
 pub(super) const NOT_KNOWN: &str = "Not known";
