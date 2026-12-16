@@ -51,10 +51,53 @@ pub(super) const SIGN_OUT_ALL_APPS_WORDS: &str = concat!(
     "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
 );
 
+/// The same for "Sign out of all Beebeeb apps", naming the apps that are signed in on this computer ("Drive and VPN",
+/// "Drive, Pass and VPN"): never an app that is not.
+pub(super) fn all_apps_words(apps: &[&str]) -> String {
+    let named = match apps {
+        [] => "Drive".to_string(),
+        [one] => (*one).to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    };
+    format!(
+        concat!(
+            "{} on ",
+            beebeeb_engine::device_word!(),
+            " are signed out. Their data stays encrypted on ",
+            beebeeb_engine::device_word!(),
+            "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
+        ),
+        named
+    )
+}
+
 /// The confirm that is open over the page, if any: only for what the source can do (one that cannot sign out
 /// draws none).
 pub fn over(
     facts: &SecurityFacts,
+    dialog: Option<&Dialog>,
+    signing: &SigningOut,
+    unsaved_name: &str,
+    t: &Theme,
+) -> Option<El> {
+    over_with(facts, SIGN_OUT_ALL_APPS_WORDS, dialog, signing, unsaved_name, t)
+}
+
+/// [`over`] for the Account page: the all-apps confirm names the apps `apps` that are signed in.
+pub fn over_for(
+    facts: &SecurityFacts,
+    apps: &[&str],
+    dialog: Option<&Dialog>,
+    signing: &SigningOut,
+    unsaved_name: &str,
+    t: &Theme,
+) -> Option<El> {
+    over_with(facts, &all_apps_words(apps), dialog, signing, unsaved_name, t)
+}
+
+fn over_with(
+    facts: &SecurityFacts,
+    all_words: &str,
     dialog: Option<&Dialog>,
     signing: &SigningOut,
     unsaved_name: &str,
@@ -72,7 +115,7 @@ pub fn over(
         )),
         Some(Dialog::SignOutAllApps) if facts.can_sign_out_all => Some(sign_out_confirm(
             concat!("Sign out of all Beebeeb apps on ", beebeeb_engine::device_word!(), "?"),
-            SIGN_OUT_ALL_APPS_WORDS,
+            all_words,
             "Sign out of all",
             true,
             signing,
@@ -103,7 +146,11 @@ pub struct SigningOut {
 pub(super) const NOT_SAVED: &str = "The changes were not saved. Nothing was signed out.";
 
 /// What the confirm says while its sign-out is out.
-pub(super) const SIGNING_OUT: &str = "Signing out. Nothing is signed out until Beebeeb has answered.";
+pub(super) const SIGNING_OUT: &str = concat!(
+    "Nothing is signed out until Beebeeb has answered. If it takes longer than 20 seconds, Beebeeb finishes on ",
+    beebeeb_engine::device_word!(),
+    " by itself."
+);
 
 /// Take in how a sign-out ended: done leaves for the sign-in screen (with the Continue as card after one app,
 /// DW-A02; without it after all of them, DW-A03); refused stays on the confirm and says why.
@@ -119,6 +166,12 @@ pub(super) fn settle_sign_out(s: &mut State, all: bool, answer: SignOutAnswer) {
                 refused: Some(why),
                 ..SigningOut::default()
             };
+            // The confirm may have been closed while it waited (Close): the refusal is said where it can be read.
+            s.account.dialog = Some(if all {
+                Dialog::SignOutAllApps
+            } else {
+                Dialog::SignOutApp
+            });
         }
         SignOutAnswer::Unsaved => {
             // The editor's name, read where the open document is (nothing else says which one holds the changes).
@@ -234,15 +287,35 @@ fn sign_out_confirm(
         return unsaved_confirm(title, unsaved_name, signing.saving, t);
     }
     let waiting = signing.waiting.is_some();
+    // While it is out the confirm is the busy one: "Signing out of Drive", the 20-second sentence, Close and a
+    // disabled "Signing out\u{2026}". Close hides the confirm; the sign-out goes on and ends as it ends.
+    let busy_title = if all {
+        "Signing out of all Beebeeb apps"
+    } else {
+        "Signing out of Drive"
+    };
+    let title = if waiting { busy_title } else { title };
     let words = match (waiting, signing.refused) {
         (true, _) => SIGNING_OUT,
         (false, Some(why)) => why,
         (false, None) => words,
     };
+    let action = if waiting { "Signing out\u{2026}" } else { action };
     let mut act = set::button("btn-1", action, None, Look::Danger, Size::Medium, waiting, t)
         .label(format!("{action}, destructive"));
-    let mut cancel = set::button("btn-2", "Cancel", None, Look::Plain, Size::Medium, waiting, t).default_button();
-    if !waiting {
+    let mut cancel = set::button(
+        "btn-2",
+        if waiting { "Close" } else { "Cancel" },
+        None,
+        Look::Plain,
+        Size::Medium,
+        false,
+        t,
+    )
+    .default_button();
+    if waiting {
+        cancel = cancel.on_press(|s: &mut State| s.account.dialog = None);
+    } else {
         act = act.on_press(move |s: &mut State| {
             // "Sign out of all" ends this app's editors too: the same question as for this app's sign-out.
             if all && crate::frames::viewers::unsaved_guard::holds(s) {
@@ -262,11 +335,7 @@ fn sign_out_confirm(
         cancel = cancel.on_press(|s: &mut State| s.account.dialog = None);
     }
     let foot = vec![(act, false), (cancel, true)];
-    set::dialog(title, 440.0, title, words, Vec::new(), foot, t).modal(false, |s: &mut State| {
-        if s.account.signing_out.waiting.is_none() {
-            s.account.dialog = None;
-        }
-    })
+    set::dialog(title, 440.0, title, words, Vec::new(), foot, t).modal(false, |s: &mut State| s.account.dialog = None)
 }
 
 /// dc-005: what a sign-out keeps and removes, with counts. Sealed staged copies stay encrypted on this PC and open

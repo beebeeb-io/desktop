@@ -1,6 +1,6 @@
-//! Scenes of the `overview` page (`--scene A-<page>`, named after the design frame without size and theme). Filled by its page task.
+//! Scenes of the `overview` page (Account): written in `account.rs`, named after the design frames.
 
-use crate::State;
-use crate::ui::gate::Scene;
+#[path = "account.rs"]
+mod account;
 
-pub const SCENES: &[Scene<State>] = &[];
+pub use account::SCENES;
