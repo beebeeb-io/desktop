@@ -690,10 +690,18 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         changed
     }
 
+    /// The Sync card's line ("Up to date · last change 2 min ago") when the engine reports up to date, else `None`.
+    fn up_to_date_line(&self) -> Option<String> {
+        let view = self.engine.view();
+        let on_pc = self.on_pc.filter(|_| self.mine());
+        let line = super::sync::sync_line(&view, on_pc.and_then(|p| p.last_change), chrono::Local::now());
+        line.starts_with(crate::ui::status_line::UP_TO_DATE).then_some(line)
+    }
+
     /// `base` with "Right now" filled from the engine's transfer rate and its metered hold.
     fn live(&self, mut base: Bandwidth) -> Bandwidth {
         let waiting = beebeeb_engine::power::current() == Some(beebeeb_engine::power::PausedFor::Metered);
-        (base.now, base.upload, base.download) = live_flows(self.rate, waiting);
+        (base.now, base.upload, base.download) = live_flows(self.rate, waiting, self.up_to_date_line());
         base.waiting_metered = waiting;
         base
     }
