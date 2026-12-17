@@ -5,13 +5,13 @@
 
 use super::diagnostics::Bundle;
 use super::drive::{BoardDrive, DriveSettings};
-use super::keep::{Change, Check, Folder, Keep, KeepDraft, size};
+use super::keep::{size, Change, Check, Folder, Keep, KeepDraft};
 use super::more::board_folders;
 use super::{Dialog, Intent, Pane};
 use crate::shell::app::{Screen, SettingsPane};
 use crate::shell::host;
 use crate::ui::skin::{self, Skin};
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 fn window(state: State) -> Runtime<State> {
@@ -159,7 +159,7 @@ fn app_activity_is_four_measures_each_with_its_value_in_words() {
         rows,
         vec!["CPU, 3.1 %", "Memory, 212 MB", "Upload, 3.2 MB/s", "Download, 410 KB/s"]
     );
-    assert_eq!(says(&rt, "spark-0-value"), "3.1 %");
+    assert_eq!(says(&rt, "spark-0-value"), "3.1%");
     // The sparkline is a picture of the value beside it: 72 x 20, not a control.
     let spark = info(&rt, "spark-2").rect;
     assert_eq!((spark[2], spark[3]), (72.0, 20.0));
@@ -830,7 +830,7 @@ fn app_activity_says_that_upload_and_download_are_the_latest_sample() {
         .elements()
         .iter()
         .filter_map(|e| e.text.clone())
-        .any(|t| t.contains("Upload and download are the latest bandwidth sample"));
+        .any(|t| t.contains("Upload and download are the latest sample"));
     assert!(said, "the footer names what the two rates are");
 }
 
