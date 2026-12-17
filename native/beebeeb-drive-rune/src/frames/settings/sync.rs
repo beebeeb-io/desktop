@@ -502,7 +502,10 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         "row-sync-downloaded",
         &ic::DOWNLOAD_TRAY,
         "Downloaded files",
-        &if sy.downloaded.is_empty() {
+        &if let n @ 1.. = beebeeb_engine::engine_bridge::syncflow::checking_before_freeing() {
+            // Win-20c: files of unknown content are downloaded and compared before Free up space frees them.
+            format!("Checking {n} {} before freeing", if n == 1 { "file" } else { "files" })
+        } else if sy.downloaded.is_empty() {
             "Working out how much space they use…".to_string()
         } else {
             format!("{}. Free up space removes copies, files stay in Beebeeb", sy.downloaded)

@@ -252,14 +252,31 @@ const UNKNOWN_CHECK_EVERY_SECS: i64 = 60;
 /// after this long; a file found to differ is not checked again until the app starts again.
 const UNKNOWN_CHECK_RETRY_SECS: i64 = 15 * 60;
 
-/// Win-20 (2191 S2): what one pass of [`check_unknown_content`] did. Counts only.
+/// Win-20c: what one background pass of [`check_unknown_content`] found, by the files' metadata alone. Counts only.
+///
+/// Way 1 (compare by a hash in the metadata, no download) finds nothing to compare with today: the upload writes
+/// no hash of the content anywhere the server returns it. Core seals `{name, mime_type, chunk_format, version_id,
+/// version_counter}` in the name envelope (`beebeeb_core::encrypt::name_plaintext`), the version manifest
+/// (`download_pin::PinnedVersion`) holds sizes only, and the server's `files.content_hash` column is never written.
+/// So every file the pass meets is counted as `no_hash` and left for the check before freeing (way 2).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UnknownCheckPass {
-    /// Found equal to the server's current version: recorded as agreed (Free up space may free them).
+    /// Equal by the hash in its metadata: recorded agreed. Always 0 while no metadata carries a hash.
+    pub agreed_by_metadata: usize,
+    /// Different by the hash in its metadata: kept, not freed. Always 0 while no metadata carries a hash.
+    pub differ_by_metadata: usize,
+    /// No hash in its metadata: compared (downloaded and hashed) only when Free up space picks it.
+    pub no_hash: usize,
+}
+
+/// Win-20c (way 2): what one check before a Free up space did. Counts only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedBeforeFreeing {
+    /// Found equal to the server's current version: recorded as agreed, so this Free up space may free them.
     pub agreed: usize,
     /// Left as they are, with a reason (they differ, or no version could be named): kept, not freed.
     pub kept: usize,
-    /// Not decided this pass (the network, in use, changed meanwhile): tried again later.
+    /// Not decided this time (the network, in use, changed meanwhile): not freed, checked again later.
     pub later: usize,
 }
 
@@ -269,11 +286,42 @@ enum UnknownSkip {
     Until(i64),
     /// Left as it is, for the reason given (in the log), until the app starts again.
     Kept,
+    /// Win-20c: counted by a background pass (no hash in its metadata); not counted again until the app starts
+    /// again. The check before freeing still checks it.
+    Counted,
 }
 
 /// Win-20: the files of unknown content a check left, for this process. Keyed by sync root and file id.
 static UNKNOWN_CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<(PathBuf, String), UnknownSkip>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn unknown_key(sync_root: &Path, file_id: &str) -> (PathBuf, String) {
+    (sync_root.to_path_buf(), file_id.to_string())
+}
+
+fn remember_unknown(sync_root: &Path, file_id: &str, state: Option<UnknownSkip>) {
+    let mut checked = UNKNOWN_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match state {
+        Some(state) => checked.insert(unknown_key(sync_root, file_id), state),
+        None => checked.remove(&unknown_key(sync_root, file_id)),
+    };
+}
+
+/// Win-20c: is `file_id` left alone now? The background pass leaves every file it met; the check before freeing
+/// (`counted_too: false`) leaves only a file found to differ, or one to try again later.
+fn unknown_skipped(sync_root: &Path, file_id: &str, now: i64, counted_too: bool) -> bool {
+    let checked = UNKNOWN_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match checked.get(&unknown_key(sync_root, file_id)) {
+        Some(UnknownSkip::Kept) => true,
+        Some(UnknownSkip::Until(at)) => now < *at,
+        Some(UnknownSkip::Counted) => counted_too,
+        None => false,
+    }
+}
 
 /// Win-20: one background check runs at a time; when the last one started.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -312,8 +360,7 @@ fn start_unknown_check(sync_root: &Path) {
     tokio::spawn(async move {
         let _running = running;
         // A lock or sign-out drains every lease within seconds: the check is dropped as soon as the
-        // engine stops (nothing is half-written: each record is one conditional write), and the lease
-        // goes with it. The local hash runs on a blocking thread, so it never holds this task.
+        // engine stops, and the lease goes with it.
         tokio::select! {
             biased;
             _ = crate::windows_cf::cancelled(&lease) => {}
@@ -322,13 +369,12 @@ fn start_unknown_check(sync_root: &Path) {
     });
 }
 
-/// Win-20 (2191 S2): check files of unknown content (synced before task 1640: `local_hash` NULL,
-/// `fetched_min_version` < 0) against the server. A file wholly on this PC, `local` or `cloud_only`,
-/// is hashed, and the server's current version is downloaded and hashed a chunk at a time (nothing is
-/// written while it is). Equal: that version becomes its agreed content, so Free up space may free it
-/// (`local_bytes_agreed`). Different, or no version to compare with: it is left as it is, kept and
-/// not freed, and the reason logged (the file id only). A file partly on disk, or not at all, is not
-/// this check's. At most [`UNKNOWN_CHECKS_PER_PASS`] files a pass.
+/// Win-20 (2191 S2), win-20c: the background pass over files of unknown content (synced before task 1640:
+/// `local_hash` NULL, `fetched_min_version` < 0) that are wholly on this PC, `local` or `cloud_only`. It never
+/// downloads a file's content. It would compare a file by the hash in its metadata (way 1, one metadata read), but
+/// no metadata carries one ([`UnknownCheckPass`]), so it reads nothing from the server: it counts each file as
+/// one for the check before freeing ([`check_unknown_before_freeing`]), once per run of the app, at most
+/// [`UNKNOWN_CHECKS_PER_PASS`] a pass, and logs one line of counts (never a name or a path).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Path) -> UnknownCheckPass {
     let mut pass = UnknownCheckPass::default();
@@ -339,29 +385,14 @@ pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Pat
             return pass;
         }
     };
-    let key = |file_id: &str| (sync_root.to_path_buf(), file_id.to_string());
-    let skip = |file_id: &str, now: i64| {
-        let checked = UNKNOWN_CHECKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match checked.get(&key(file_id)) {
-            Some(UnknownSkip::Kept) => true,
-            Some(UnknownSkip::Until(at)) => now < *at,
-            None => false,
-        }
-    };
-    let remember = |file_id: &str, state: UnknownSkip| {
-        UNKNOWN_CHECKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key(file_id), state);
-    };
-    let mut checked = 0;
+    let mut met = 0;
     for row in rows {
-        if checked >= UNKNOWN_CHECKS_PER_PASS || bridge.stopping.load(Ordering::SeqCst) {
+        if met >= UNKNOWN_CHECKS_PER_PASS || bridge.stopping.load(Ordering::SeqCst) {
             break;
         }
-        if !matches!(row.status, FileStatus::Local | FileStatus::CloudOnly) || skip(&row.file_id, unix_now_secs()) {
+        if !matches!(row.status, FileStatus::Local | FileStatus::CloudOnly)
+            || unknown_skipped(sync_root, &row.file_id, unix_now_secs(), true)
+        {
             continue;
         }
         let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
@@ -370,45 +401,140 @@ pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Pat
         if !wholly_on_disk(&path) {
             continue;
         }
-        checked += 1;
-        match check_one_unknown(bridge, &row.file_id, &row.path, &path).await {
-            Ok(UnknownVerdict::Agreed) => {
-                pass.agreed += 1;
-                UNKNOWN_CHECKED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key(&row.file_id));
-                tracing::debug!(file_id = %row.file_id, "unknown content: the file on this PC is your account's current version");
-            }
-            Ok(UnknownVerdict::Kept(reason)) => {
-                pass.kept += 1;
-                remember(&row.file_id, UnknownSkip::Kept);
-                tracing::info!(file_id = %row.file_id, reason, "unknown content: file kept on this PC and not freed");
-            }
-            Ok(UnknownVerdict::Later(reason)) => {
-                pass.later += 1;
-                remember(&row.file_id, UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS));
-                tracing::debug!(file_id = %row.file_id, reason, "unknown content: file checked again later");
-            }
-            Err(e) => {
-                pass.later += 1;
-                remember(&row.file_id, UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS));
-                tracing::warn!(file_id = %row.file_id, error = %e, "unknown content: a file could not be checked; checked again later");
-            }
-        }
+        met += 1;
+        // Way 1 has no hash to read (see `UnknownCheckPass`): the file falls to the check before freeing.
+        pass.no_hash += 1;
+        remember_unknown(sync_root, &row.file_id, Some(UnknownSkip::Counted));
+        tracing::debug!(file_id = %row.file_id, "unknown content: no hash in its metadata; checked before it is freed");
     }
-    if pass != UnknownCheckPass::default() {
+    if met > 0 {
         tracing::info!(
-            agreed = pass.agreed,
-            kept = pass.kept,
-            later = pass.later,
-            "unknown content: files on this PC checked against your account"
+            agreed_by_metadata = pass.agreed_by_metadata,
+            differ_by_metadata = pass.differ_by_metadata,
+            no_hash_in_metadata = pass.no_hash,
+            "unknown content: files on this PC compared by their metadata; no hash: checked before freeing"
         );
     }
     pass
 }
 
-/// Win-20: one file's outcome in [`check_unknown_content`].
+/// Win-20c: how many files of unknown content a Free up space is comparing with the server now, before it frees
+/// them (way 2). Read by the window's "Checking N files before freeing" line.
+static CHECKING_BEFORE_FREEING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Win-20c: the files of unknown content still to be compared before a Free up space frees them (0: none).
+pub fn checking_before_freeing() -> usize {
+    CHECKING_BEFORE_FREEING.load(Ordering::SeqCst)
+}
+
+/// Win-20c (way 2): before Free up space frees `candidates` (`(file_id, path, size)`, the reclaim's own list), each
+/// of unknown content that is wholly on this PC is compared with the server's current version: downloaded and
+/// hashed a chunk at a time at the person's download limit (win-20's `server_content_hash`; nothing written).
+/// Equal: recorded agreed, so the reclaim that follows frees it. Different, or no version to compare with: kept
+/// (not freed), not downloaded again until the app starts again. Every other candidate is not touched here; the
+/// reclaim's own guards decide it. `go_on` is asked before each file. One log line of counts (file ids only).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) async fn check_unknown_before_freeing(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    candidates: &[(String, String, i64)],
+    go_on: &dyn Fn() -> bool,
+) -> CheckedBeforeFreeing {
+    /// The count the window shows goes down by what this check did not finish, however it ends.
+    struct Checking(usize);
+    impl Drop for Checking {
+        fn drop(&mut self) {
+            CHECKING_BEFORE_FREEING.fetch_sub(self.0, Ordering::SeqCst);
+        }
+    }
+    let mut done = CheckedBeforeFreeing::default();
+    let now = unix_now_secs();
+    let todo: Vec<(&str, &str, PathBuf)> = candidates
+        .iter()
+        .filter(|(file_id, _, _)| matches!(bridge.db.is_unknown_content(file_id), Ok(true)))
+        .filter(|(file_id, _, _)| !unknown_skipped(sync_root, file_id, now, false))
+        .filter_map(|(file_id, rel, _)| {
+            let path = local_file_path_under_sync_root(sync_root, rel).ok()?;
+            wholly_on_disk(&path).then_some((file_id.as_str(), rel.as_str(), path))
+        })
+        .collect();
+    if todo.is_empty() {
+        return done;
+    }
+    CHECKING_BEFORE_FREEING.fetch_add(todo.len(), Ordering::SeqCst);
+    let mut checking = Checking(todo.len());
+    for (file_id, rel, path) in todo {
+        if !go_on() || bridge.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        match check_one_unknown(bridge, file_id, rel, &path).await {
+            Ok(UnknownVerdict::Agreed) => {
+                done.agreed += 1;
+                remember_unknown(sync_root, file_id, None);
+            }
+            Ok(UnknownVerdict::Kept(reason)) => {
+                done.kept += 1;
+                remember_unknown(sync_root, file_id, Some(UnknownSkip::Kept));
+                tracing::info!(file_id = %file_id, reason, "unknown content: file kept on this PC and not freed");
+            }
+            Ok(UnknownVerdict::Later(reason)) => {
+                done.later += 1;
+                remember_unknown(
+                    sync_root,
+                    file_id,
+                    Some(UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS)),
+                );
+                tracing::debug!(file_id = %file_id, reason, "unknown content: not freed now; checked again later");
+            }
+            Err(e) => {
+                done.later += 1;
+                remember_unknown(
+                    sync_root,
+                    file_id,
+                    Some(UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS)),
+                );
+                tracing::warn!(file_id = %file_id, error = %e, "unknown content: a file could not be checked; not freed");
+            }
+        }
+        checking.0 -= 1;
+        CHECKING_BEFORE_FREEING.fetch_sub(1, Ordering::SeqCst);
+    }
+    drop(checking);
+    tracing::info!(
+        agreed = done.agreed,
+        kept = done.kept,
+        later = done.later,
+        "unknown content: files with no hash in their metadata downloaded and checked before freeing"
+    );
+    done
+}
+
+/// Win-20c: [`check_unknown_before_freeing`] from the reclaim's blocking worker, on the engine's runtime, through
+/// a lease on the running engine (dropped at once when the engine stops). Without a running engine, or when asked
+/// from inside a runtime (it would block it), nothing is checked: files of unknown content stay, as before.
+#[cfg(target_os = "windows")]
+pub(crate) fn check_unknown_before_freeing_blocking(
+    sync_root: &Path,
+    candidates: &[(String, String, i64)],
+    go_on: &dyn Fn() -> bool,
+) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tracing::debug!("unknown content: the check before freeing was asked from a runtime; nothing checked");
+        return;
+    }
+    let (Some(runtime), Some(lease)) = (crate::windows_cf::runtime(), crate::windows_cf::bridge()) else {
+        return;
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = crate::windows_cf::cancelled(&lease) => {}
+            _ = check_unknown_before_freeing(&lease, sync_root, candidates, go_on) => {}
+        }
+    });
+}
+
+/// Win-20: one file's outcome in [`check_unknown_before_freeing`].
 enum UnknownVerdict {
     Agreed,
     Kept(&'static str),
@@ -433,7 +559,7 @@ fn file_stamp(path: &Path) -> std::io::Result<(u64, Option<SystemTime>)> {
     Ok((meta.len(), meta.modified().ok()))
 }
 
-/// Win-20: one file of [`check_unknown_content`]. The content sequence is read while no fetch of the file
+/// Win-20: one file of [`check_unknown_before_freeing`]. The content sequence is read while no fetch of the file
 /// is in flight, before the bytes are hashed; the agreed content is recorded only if no fetch is in flight
 /// then either, the row is still unknown at the same place with that sequence, and the bytes did not
 /// change meanwhile (size, last write time). A change after the hash reads as an edit on the recorded
@@ -463,8 +589,14 @@ async fn check_one_unknown(
     if file_stamp(path)? != before {
         return Ok(UnknownVerdict::Later("the file changed while it was read"));
     }
-    let Some((version, server_hash)) = bridge.server_content_hash(file_id).await? else {
-        return Ok(UnknownVerdict::Kept("no server version to compare with"));
+    let (version, server_hash) = match bridge.server_content_hash(file_id, before.0).await? {
+        super::hydrate::ServerContent::Hash(version, hash) => (version, hash),
+        super::hydrate::ServerContent::NoVersion => {
+            return Ok(UnknownVerdict::Kept("no server version to compare with"));
+        }
+        super::hydrate::ServerContent::OtherSize => {
+            return Ok(UnknownVerdict::Kept("its size differs from your account's current version"));
+        }
     };
     if disk_hash != server_hash {
         return Ok(UnknownVerdict::Kept("it differs from your account's current version"));
