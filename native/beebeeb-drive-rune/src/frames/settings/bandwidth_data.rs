@@ -123,7 +123,8 @@ pub struct History {
 
 impl History {
     pub fn is_empty(&self) -> bool {
-        self.up_mb.is_empty()
+        // All-zero counts as empty: a flat line on an invented scale says nothing.
+        self.up_mb.iter().chain(&self.down_mb).all(|v| *v <= 0.0)
     }
 
     /// "06:20" for a count of minutes after the first bucket's start.
