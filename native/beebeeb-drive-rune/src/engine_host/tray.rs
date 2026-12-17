@@ -33,6 +33,8 @@ use crate::shell::tray::{EngineState, TrayInputs};
 use crate::source::{DriveItem, DriveSource};
 
 #[cfg(test)]
+mod log_privacy_tests;
+#[cfg(test)]
 mod tests;
 
 /// The account's storage is read again from Beebeeb at most this often.
