@@ -692,10 +692,18 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         changed
     }
 
+    /// The Sync card's line ("Up to date · last change 2 min ago") when the engine reports up to date, else `None`.
+    fn up_to_date_line(&self) -> Option<String> {
+        let view = self.engine.view();
+        let on_pc = self.on_pc.filter(|_| self.mine());
+        let line = super::sync::sync_line(&view, on_pc.and_then(|p| p.last_change), chrono::Local::now());
+        line.starts_with(crate::ui::status_line::UP_TO_DATE).then_some(line)
+    }
+
     /// `base` with "Right now" filled from the engine's transfer rate and its metered hold.
     fn live(&self, mut base: Bandwidth) -> Bandwidth {
         let waiting = beebeeb_engine::power::current() == Some(beebeeb_engine::power::PausedFor::Metered);
-        (base.now, base.upload, base.download) = live_flows(self.rate, waiting);
+        (base.now, base.upload, base.download) = live_flows(self.rate, waiting, self.up_to_date_line());
         base.waiting_metered = waiting;
         base
     }
@@ -1071,8 +1079,12 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         }
         Ask::Trash => {
             let count = engine.trash_count(session).ok();
-            // The size only when there is something in it: an empty Trash is not listed.
-            let bytes = count.filter(|n| *n > 0).and_then(|_| engine.trash_bytes(session));
+            // An empty Trash holds 0 bytes (it is not listed); otherwise the server's listed size, if it gave one.
+            let bytes = match count {
+                Some(0) => Some(0),
+                Some(_) => engine.trash_bytes(session),
+                None => None,
+            };
             send(Answer::Trash(count, bytes));
         }
         Ask::Pause(paused) => {
@@ -1443,7 +1455,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             kinds: self.use_kinds(mine),
             // The size of what is in it (the frame's); the item count when the server listed no size.
             trash: self.trash.filter(|_| mine).map_or_else(String::new, |n| {
-                match self.trash_bytes.filter(|b| *b > 0) {
+                match self.trash_bytes {
+                    Some(0) => binary_words(0),
                     Some(bytes) => size_words(i64::try_from(bytes).unwrap_or(i64::MAX)),
                     None => count_words(n as usize, "item", "items"),
                 }

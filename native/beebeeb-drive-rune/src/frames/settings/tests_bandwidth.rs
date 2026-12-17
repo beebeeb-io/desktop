@@ -182,7 +182,7 @@ fn nothing_moving_is_a_dash_and_a_new_pc_has_an_empty_card() {
     assert_eq!(idle.now, "Nothing is moving");
     assert!(idle.upload.speed.is_none() && idle.download.speed.is_none());
     let mut rt = runtime("DW-0785b");
-    assert_eq!(text(&rt, "fig-0"), "\u{2014}");
+    assert_eq!(text(&rt, "fig-0"), "\u{2013}");
     rt = runtime("DW-0785e");
     assert!(find(&rt, "bw-chart-empty").is_some());
     assert_eq!(text(&rt, "bw-chart-empty-what"), "Nothing recorded yet");

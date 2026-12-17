@@ -60,7 +60,8 @@ pub fn speed_figure(bytes_per_s: u64) -> Option<(String, String)> {
 
 /// "Right now" from the engine's newest transfer rate (`rate`: up, down bytes per second; `None`: no recent sample)
 /// and whether sync is held on a metered network. Returns the card's line and the two directions.
-pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool) -> (String, Flow, Flow) {
+/// `up_to_date`: the Sync card's line when the engine reports up to date; it says the idle Upload line.
+pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool, up_to_date: Option<String>) -> (String, Flow, Flow) {
     let (up, down) = rate.unwrap_or((0, 0));
     let flow = |bytes, busy: &str, idle: &str| {
         let speed = speed_figure(bytes);
@@ -95,7 +96,7 @@ pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool) -> (String, F
     };
     (
         now.into(),
-        flow(up, "Encrypting and uploading", "Nothing is uploading"),
+        flow(up, "Encrypting and uploading", up_to_date.as_deref().unwrap_or("Nothing is uploading")),
         flow(down, "Downloading", "Files download when you open them"),
     )
 }
