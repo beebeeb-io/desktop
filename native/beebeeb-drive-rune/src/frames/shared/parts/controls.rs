@@ -3,7 +3,7 @@
 use super::style;
 use crate::theme::tokens::Theme;
 use crate::ui::kit;
-use rune::{el, row, El, Icon};
+use rune::{El, Icon, el, row};
 
 /// A key's words part: lower case letters and digits, one `-` for every run of anything else
 /// ("Invite someone…" is `invite-someone`). The one copy the group's controls and dialogs key by.
@@ -64,7 +64,7 @@ pub fn button_keyed(
     ic: Option<&'static Icon>,
     t: &Theme,
 ) -> El {
-    use crate::ui::button::{button as ui_button, keys, ButtonState, Size, Variant};
+    use crate::ui::button::{ButtonState, Size, Variant, button as ui_button, keys};
     let (variant, state) = match kind {
         ButtonKind::Outline => (Variant::Secondary, ButtonState::Enabled),
         ButtonKind::Ghost => (Variant::Ghost, ButtonState::Enabled),

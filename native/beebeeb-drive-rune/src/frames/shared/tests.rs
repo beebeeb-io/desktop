@@ -2,7 +2,7 @@
 
 use super::Tab;
 use crate::frames::Intent;
-use crate::{init, view, State};
+use crate::{State, init, view};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 /// A window on a scene, wired as `main` wires the app: `AppSpec::on_key` gets the keys that arrive
@@ -166,7 +166,10 @@ fn roles_and_names_are_the_boards() {
         (Some("tablist"), Some("Shared"))
     );
     let tab = info(&rt, "seg-0-with-me");
-    assert_eq!((Some(tab.role), tab.label.as_deref()), (Some("tab"), Some("With me, 5")));
+    assert_eq!(
+        (Some(tab.role), tab.label.as_deref()),
+        (Some("tab"), Some("With me, 5"))
+    );
     assert!(tab.focusable, "a tab takes the keyboard");
     let accept = info(&rt, "btn-accept");
     assert_eq!(
@@ -623,9 +626,9 @@ fn back_is_live_after_files_and_goes_back() {
 #[test]
 fn shared_with_me_details_and_preview() {
     use crate::frames::files::actions_data::Previewed;
+    use crate::frames::item::Origin;
     use crate::frames::item::source::ReadFrom;
     use crate::frames::item::tests::{facts, polled, previews};
-    use crate::frames::item::Origin;
     let mut rt = polled(super::scenes::dw_0505);
     let counts = previews(&mut rt, Previewed::NotYet);
     click(&mut rt, "mi-details");
