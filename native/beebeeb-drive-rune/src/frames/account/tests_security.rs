@@ -660,7 +660,7 @@ fn a_verified_mailbox_and_nothing_else(all: SecurityFacts) -> SecurityFacts {
 #[test]
 fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passkeys() {
     let mut rt = page_knowing(a_verified_mailbox_and_nothing_else, false);
-    assert_eq!(says(&rt, "summary-security-title"), "1 of 3 security steps done");
+    assert_eq!(says(&rt, "summary-security-title"), "5 of 7 security steps done");
     assert_eq!(says(&rt, "summary-security-line"), "Two things left to do.");
     assert_eq!(
         says(&rt, "row-security-todo-two-factor-title"),
@@ -701,7 +701,7 @@ fn a_pc_that_cannot_add_a_passkey_says_the_step_and_offers_no_button_for_it() {
             .without_passkey_dialog(),
     ));
     let rt = window(state);
-    // Two steps are left (the title says 1 of 3 done); only one can be done here, and the line says so.
+    // Two steps are left (the title says 5 of 7 done); only one can be done here, and the line says so.
     assert_eq!(
         says(&rt, "summary-security-line"),
         "Two things left to do. One can't be done in this app."
