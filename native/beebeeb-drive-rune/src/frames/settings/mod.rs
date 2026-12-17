@@ -108,7 +108,16 @@ pub enum MenuKind {
     /// state (`pages.storage_location`, the places come from the source), so it has no labels here;
     /// `toggle_menu`, `choose` and the keys in `on_key` work on that state.
     Location,
+    /// Limit for downloaded files › No limit or A limit (the dialog's own menu, as Bandwidth's limits have; the
+    /// slider follows "A limit").
+    DownloadLimit,
 }
+
+/// The download limit's two choices, in its menu's order.
+pub const DOWNLOAD_LIMIT_LABELS: [&str; 2] = ["No limit", "A limit"];
+
+/// Where "A limit" puts the slider when none was stored (A-win-sync-limit draws 50 GB), within the range.
+const DOWNLOAD_LIMIT_FIRST_GB: u32 = 50;
 
 impl MenuKind {
     pub fn labels(self) -> Vec<&'static str> {
@@ -117,6 +126,7 @@ impl MenuKind {
             Self::Channel => Channel::ALL.iter().map(|c| c.label()).collect(),
             Self::SpeedLimit(_) => bandwidth_data::PRESET_LABELS.to_vec(),
             Self::Location => Vec::new(),
+            Self::DownloadLimit => DOWNLOAD_LIMIT_LABELS.to_vec(),
         }
     }
     pub fn name(self) -> &'static str {
@@ -126,6 +136,7 @@ impl MenuKind {
             Self::SpeedLimit(bandwidth_data::Direction::Upload) => "Upload limit",
             Self::SpeedLimit(bandwidth_data::Direction::Download) => "Download limit",
             Self::Location => "Store new files in",
+            Self::DownloadLimit => "Limit for downloaded files",
         }
     }
     /// The key of the point in the menu's own row where its top-left corner goes
@@ -138,6 +149,7 @@ impl MenuKind {
             Self::SpeedLimit(bandwidth_data::Direction::Upload) => bandwidth::UPLOAD_MENU_AT,
             Self::SpeedLimit(bandwidth_data::Direction::Download) => bandwidth::DOWNLOAD_MENU_AT,
             Self::Location => "row-location-where-menu-at",
+            Self::DownloadLimit => storage::LIMIT_MENU_AT,
         }
     }
 }
@@ -213,6 +225,9 @@ pub struct SettingsUi {
     pub dialog: Option<Dialog>,
     /// What a toast over the pane says, until the next thing happens.
     pub toast: Option<&'static str>,
+    /// A toast built from figures (what Free up space freed), drawn while `toast` says nothing; until the pane
+    /// changes or the next thing is said.
+    pub said: Option<String>,
     pub source: Box<dyn SettingsSource>,
     pub intents: Vec<Intent>,
     /// What Drive's own panes show (Storage, Sync and File Explorer, Bandwidth, ...).
@@ -259,6 +274,7 @@ impl Default for SettingsUi {
             menu: None,
             dialog: None,
             toast: None,
+            said: None,
             // Sample content only where tooling runs; a build that ships starts unwired.
             source: source::first(instance::DEV_BUILD),
             intents: Vec::new(),
@@ -294,6 +310,7 @@ impl SettingsUi {
         self.pages.storage_location.open = false;
         self.dialog = None;
         self.toast = None;
+        self.said = None;
         self.more.help = support::HelpUi::default();
     }
 
@@ -383,6 +400,7 @@ impl SettingsUi {
                 bandwidth::chosen(self, direction).unwrap_or(bandwidth_data::PRESETS.len())
             }
             MenuKind::Location => self.source.locations().map_or(0, |l| l.chosen),
+            MenuKind::DownloadLimit => usize::from(self.draft_gb != 0),
         }
     }
 
@@ -424,6 +442,16 @@ impl SettingsUi {
             }
             // A place that cannot take files is no choice: the source refuses it.
             MenuKind::Location => self.choose_location(index),
+            // Only the draft: Save stores it.
+            MenuKind::DownloadLimit => match index {
+                0 => self.draft_gb = 0,
+                1 if self.draft_gb == 0 => {
+                    let l = self.drive.storage().downloaded.limit;
+                    let first = if l.gb > 0 { l.gb } else { DOWNLOAD_LIMIT_FIRST_GB };
+                    self.draft_gb = first.clamp(l.min_gb, l.max_gb.max(l.min_gb));
+                }
+                _ => {}
+            },
         }
         self.pages.storage_location.open = false;
         self.menu = None;
@@ -749,6 +777,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         .or_else(|| s.settings.drive.take_toast());
     if let Some(toast) = toast {
         s.settings.toast = Some(toast);
+        s.settings.said = None;
+    }
+    // What Free up space freed: said in place of the toast before it ("Freeing up space…").
+    let said = s.settings.drive.take_said();
+    if let Some(words) = &said {
+        s.settings.said = Some(words.clone());
+        s.settings.toast = None;
     }
     // "Checking what the server has" is over when nothing is out any more. The check's answer took its place
     // above, or the check failed and the pane says so itself: either way it does not stay.
@@ -767,7 +802,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if pumped.restart {
         tx.quit();
     }
-    pumped.changed || toast.is_some() || checked || pumped.start_sync || pumped.restart
+    pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart
 }
 
 /// The frame a recent alert leads to.

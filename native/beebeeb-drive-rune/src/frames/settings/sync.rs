@@ -522,10 +522,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 "row-sync-limit",
                 &ic::SLIDERS,
                 "Limit for downloaded files",
-                &format!(
-                    "{} GB. Past this, the oldest are removed, never offline files",
-                    sy.limit_gb
-                ),
+                &limit_says(sy.limit_gb),
                 "Change",
                 true,
                 t,
@@ -638,9 +635,17 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         Some(Dialog::Limit(which)) => Some(super::storage::limit(ui, which, 0, t)),
         Some(Dialog::Keep) => Some(super::keep::dialog(ui, 0, t)),
         Some(Dialog::KeepConfirm) => Some(super::keep::question(ui, 0, t)),
-        _ => ui.toast.map(|words| notices::toast(0, words, t)),
+        _ => super::storage::toast(ui, t),
     };
     (g::page(Header::new(TITLE).description(SUB), body, t), overlay)
+}
+
+/// The limit row's words: the limit and what it does, or "No limit" when none is set (0).
+fn limit_says(gb: u32) -> String {
+    if gb == 0 {
+        return "No limit".into();
+    }
+    format!("{gb} GB. Past this, the oldest are removed, never offline files")
 }
 
 /// The Repair… row's press: the Finder repair on a Mac, the File Explorer repair on Windows; both ask first.

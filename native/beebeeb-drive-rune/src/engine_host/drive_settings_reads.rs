@@ -110,6 +110,7 @@ pub(super) fn read_local_with<E: DriveEngine>(
                 .iter()
                 .map(|row| row.at)
                 .max(),
+            disk_free: engine.sync_disk_free(),
         };
         Ok(Some((on_pc, keep_of(&rows))))
     });

@@ -559,3 +559,50 @@ fn the_previews_row_is_always_drawn() {
         "a source with none: the row is still there (it opens the sub-page)"
     );
 }
+
+/// Limit for downloaded files: its menu chooses No limit or A limit (as Bandwidth's limits), then the slider, which
+/// runs to the free space (A-win-sync-limit). With no limit the row says so, never "0 GB".
+#[test]
+fn the_download_limit_can_be_none_and_its_row_says_no_limit() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-limit");
+    assert_eq!(ui(&rt).dialog, Some(Dialog::Limit(Kept::Downloaded)));
+    assert_eq!(info(&rt, "slider-min").text.as_deref(), Some("1 GB"));
+    assert_eq!(info(&rt, "slider-max").text.as_deref(), Some("372 GB"));
+    assert_eq!(info(&rt, "dlg-limit-choice-menu-label").text.as_deref(), Some("A limit"));
+
+    press(&mut rt, "dlg-limit-choice");
+    assert_eq!(ui(&rt).menu.map(|m| m.kind), Some(super::MenuKind::DownloadLimit));
+    key(&mut rt, Key::Home);
+    key(&mut rt, Key::Enter);
+    assert_eq!(ui(&rt).menu, None);
+    assert_eq!(info(&rt, "dlg-figure").text.as_deref(), Some("No limit"));
+    assert!(find(&rt, "slider").is_none(), "no slider without a limit");
+    press(&mut rt, "btn-0");
+    assert_eq!(ui(&rt).dialog, None);
+    assert_eq!(ui(&rt).drive.storage().downloaded.limit.gb, 0);
+    assert_eq!(info(&rt, "row-sync-limit-desc").text.as_deref(), Some("No limit"));
+
+    // A limit again: the slider comes back on a first limit inside the range.
+    press(&mut rt, "row-sync-limit");
+    press(&mut rt, "dlg-limit-choice");
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Enter);
+    assert_eq!(info(&rt, "dlg-figure").text.as_deref(), Some("50 GB"));
+    assert!(find(&rt, "slider").is_some());
+}
+
+/// Free up space says what it freed once it ended, never a success before.
+#[test]
+fn free_up_space_says_what_it_freed() {
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-downloaded");
+    press(&mut rt, "btn-0");
+    assert_eq!(
+        info(&rt, "toast-0-text").text.as_deref(),
+        Some(concat!("Freed 18.4 GB on ", beebeeb_engine::device_word!()))
+    );
+}

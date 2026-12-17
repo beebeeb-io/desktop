@@ -22,7 +22,12 @@ use rune::tok::Family;
 use rune::{col, el, row as hrow, El};
 
 use super::drive::{Insights, Kept, UseKind};
-use super::{Dialog, SettingsUi};
+use super::{Dialog, Menu, MenuKind, SettingsUi, DOWNLOAD_LIMIT_LABELS};
+use crate::ui::menu::{self, Entry};
+use rune::{Align, Side, Tx};
+
+/// Where the download limit's menu hangs: its choice row's control.
+pub const LIMIT_MENU_AT: &str = "dlg-limit-menu-at";
 
 fn icon_of(kind: UseKind) -> &'static rune::Icon {
     match kind {
@@ -278,10 +283,77 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let overlay = match ui.dialog {
         Some(Dialog::Limit(which)) => Some(limit(ui, which, 4, t)),
         Some(Dialog::FreeUp) => Some(free_up(ui, 4, t)),
-        _ => ui.toast.map(|words| notices::toast(0, words, t)),
+        _ => toast(ui, t),
     };
     (page(header, body, t), overlay)
 }
+
+/// The toast over the pane: a fixed sentence, else words built from figures (what Free up space freed).
+pub(super) fn toast(ui: &SettingsUi, t: &Theme) -> Option<El> {
+    ui.toast
+        .or(ui.said.as_deref())
+        .map(|words| notices::toast(0, words, t))
+}
+
+/// The download limit's choice: No limit or A limit, a pop-up row like Bandwidth's limits; its menu opens under it.
+fn limit_choice(no_limit: bool, t: &Theme) -> El {
+    let kind = MenuKind::DownloadLimit;
+    let choice = DOWNLOAD_LIMIT_LABELS[usize::from(!no_limit)];
+    super::menu_keys(
+        row(
+            "dlg-limit-choice",
+            Row::new(
+                &ic::SLIDERS,
+                "Limit",
+                End::Menu {
+                    choice: choice.into(),
+                    menu_at: LIMIT_MENU_AT.into(),
+                },
+            ),
+            t,
+        )
+        .on_press(move |s: &mut State| s.settings.toggle_menu(kind)),
+        kind,
+    )
+}
+
+/// The download limit's menu, when it is open: No limit, A limit, the one in hand checked.
+fn limit_menu(ui: &SettingsUi, t: &Theme) -> Option<El> {
+    let kind = MenuKind::DownloadLimit;
+    let open = ui.menu.filter(|m| m.kind == kind)?;
+    let chosen = ui.chosen(kind);
+    let entries: Vec<Entry> = DOWNLOAD_LIMIT_LABELS
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| Entry::check(label, label, chosen == i))
+        .collect();
+    Some(
+        menu::menu_compact(
+            "menu-limit",
+            kind.name(),
+            136.0,
+            &entries,
+            Some(open.hot),
+            t,
+            |s: &mut State, i: usize, _: &mut Tx| s.settings.choose(MenuKind::DownloadLimit, i),
+            |s: &mut State, i: usize| {
+                s.settings.menu = Some(Menu {
+                    kind: MenuKind::DownloadLimit,
+                    hot: i,
+                })
+            },
+            |s: &mut State, _: &mut Tx| s.settings.menu = None,
+        )
+        .anchored(kind.anchor(), Side::Bottom, Align::End, 4.0),
+    )
+}
+
+/// What the dialog says with no limit chosen.
+const NO_LIMIT_SAYS: &str = concat!(
+    "Files you open are kept on ",
+    beebeeb_engine::device_word!(),
+    " so they open faster, until you free up space. Available offline files always stay."
+);
 
 /// The limit dialog (DW-0713, DW-0714): the figure, a slider over the range this PC allows,
 /// and what the limit means. `first` is the index of its first button in the frame.
@@ -292,6 +364,8 @@ pub fn limit(ui: &SettingsUi, which: Kept, first: usize, t: &Theme) -> El {
         Kept::Downloaded => st.downloaded.limit,
         Kept::Previews => st.previews.limit,
     };
+    // Downloaded files: 0 is no limit, chosen in the dialog's menu; then there is no slider.
+    let no_limit = which == Kept::Downloaded && ui.draft_gb == 0;
     let gb = ui.draft_gb.clamp(l.min_gb, l.max_gb);
     let (lo, hi) = (l.min_gb, l.max_gb);
     let range = l.clone();
@@ -309,23 +383,32 @@ pub fn limit(ui: &SettingsUi, which: Kept, first: usize, t: &Theme) -> El {
             }
         });
     let mono_cap = |key: &str, gb: u32| kit::label(key, format!("{gb} GB"), type_::KBD, t.text_tertiary);
-    let body = vec![
-        kit::label(
+    let mut body = Vec::new();
+    if which == Kept::Downloaded {
+        body.push(limit_choice(no_limit, t));
+    }
+    if no_limit {
+        body.push(kit::label("dlg-figure", "No limit", PANE_TITLE, t.text));
+        body.push(kit::label("dlg-text-0", NO_LIMIT_SAYS, SUB, t.text_tertiary).wrap());
+    } else {
+        body.push(kit::label(
             "dlg-figure",
             format!("{gb} GB"),
             PANE_TITLE.family(Family::Mono),
             t.text,
-        ),
-        col().key("slider-box").w_full().gap(sp::S4).child(slider).child(
-            hrow()
-                .key("slider-ends")
-                .w_full()
-                .child(mono_cap("slider-min", lo))
-                .child(el().key("slider-ends-gap").grow(1.0))
-                .child(mono_cap("slider-max", hi)),
-        ),
-        kit::label("dlg-text-0", l.says.clone(), SUB, t.text_tertiary).wrap(),
-    ];
+        ));
+        body.push(
+            col().key("slider-box").w_full().gap(sp::S4).child(slider).child(
+                hrow()
+                    .key("slider-ends")
+                    .w_full()
+                    .child(mono_cap("slider-min", lo))
+                    .child(el().key("slider-ends-gap").grow(1.0))
+                    .child(mono_cap("slider-max", hi)),
+            ),
+        );
+        body.push(kit::label("dlg-text-0", l.says.clone(), SUB, t.text_tertiary).wrap());
+    }
     let foot = vec![
         dialogs::button(first, "Save", Weight::Primary, t)
             .default_button()
@@ -333,11 +416,25 @@ pub fn limit(ui: &SettingsUi, which: Kept, first: usize, t: &Theme) -> El {
                 let gb = s.settings.draft_gb;
                 s.settings.drive.set_limit(which, gb);
                 s.settings.dialog = None;
+                s.settings.menu = None;
             }),
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
+        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| {
+            s.settings.dialog = None;
+            s.settings.menu = None;
+        }),
     ];
-    dialogs::dialog(which.title(), 440.0, which.title(), None, body, foot, t)
-        .modal(false, |s: &mut State| s.settings.dialog = None)
+    let title = match which {
+        Kept::Downloaded => "Limit for downloaded files",
+        Kept::Previews => which.title(),
+    };
+    let dialog = dialogs::dialog(title, 440.0, title, None, body, foot, t).modal(false, |s: &mut State| {
+        s.settings.dialog = None;
+        s.settings.menu = None;
+    });
+    match limit_menu(ui, t) {
+        Some(menu) => dialog.child(menu),
+        None => dialog,
+    }
 }
 
 /// Free up space (DW-0780): asked before the downloaded copies leave this PC.
@@ -349,10 +446,9 @@ pub fn free_up(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             .on_press(|s: &mut State| {
                 s.settings.drive.clear(Kept::Downloaded);
                 s.settings.dialog = None;
-                s.settings.toast = Some(concat!(
-                    "Downloaded copies removed from ",
-                    beebeeb_engine::device_word!()
-                ));
+                // What was freed is said when Free up space ends (`DriveSettings::take_said`), never before.
+                s.settings.said = None;
+                s.settings.toast = Some("Freeing up space\u{2026}");
             }),
         dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
@@ -465,4 +561,25 @@ mod tests {
 pub struct Local {
     /// Renders only (A-storage-loading, A-storage-error): draw the page as if the use was not read.
     pub blank: bool,
+}
+
+#[cfg(test)]
+mod other_files_once {
+    use super::super::drive::{BoardDrive, DriveSettings, UseKind};
+
+    /// Other files stands once (2f552ba45): Documents and Other are one "Files" row, never a second one, whatever
+    /// the source hands the page.
+    #[test]
+    fn files_stand_once_in_what_uses_your_space() {
+        let mut st = BoardDrive::new().storage();
+        st.kinds = vec![
+            (UseKind::Photos, "Photos and media", "216 GB".into()),
+            (UseKind::Files, "Documents", "13.9 GB".into()),
+            (UseKind::Files, "Other files", "4.5 GB".into()),
+        ];
+        let rows = super::use_rows(&st);
+        let titles: Vec<&str> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(titles.iter().filter(|t| **t == "Files").count(), 1, "{titles:?}");
+        assert!(!titles.contains(&"Other files"), "{titles:?}");
+    }
 }

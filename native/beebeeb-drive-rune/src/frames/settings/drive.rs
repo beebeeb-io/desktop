@@ -28,7 +28,8 @@ impl Kept {
 }
 
 /// A limit on what Beebeeb keeps on this PC, and the range it may be set in (DW-0713: "from
-/// 1 GB to half of the free space on this PC").
+/// 1 GB to half of the free space on this PC"; downloaded files: 1 GB to the free space). Downloaded files' `gb` 0 is
+/// no limit (the slider then stands at its range's start, and the dialog says "No limit").
 #[derive(Clone, PartialEq, Debug)]
 pub struct Limit {
     pub gb: u32,
@@ -221,6 +222,10 @@ pub trait DriveSettings {
     fn take_toast(&mut self) -> Option<&'static str> {
         None
     }
+    /// Words built from figures the window says once, as a toast (what Free up space freed). Taken once.
+    fn take_said(&mut self) -> Option<String> {
+        None
+    }
     /// The account's use and what this PC keeps. Engine: account usage by kind, the Trash
     /// size, the two caches' sizes and limits, the pinned (available offline) size.
     fn storage(&self) -> Storage;
@@ -383,6 +388,8 @@ pub struct BoardDrive {
     bandwidth: BoardBandwidth,
     /// Controls this board source does not draw (tests: the engine source's choices on a Mac).
     hidden: Vec<Control>,
+    /// What the last Free up space freed, said once.
+    said: Option<String>,
 }
 
 impl Default for BoardDrive {
@@ -419,8 +426,8 @@ impl BoardDrive {
                     limit: Limit {
                         gb: 50,
                         min_gb: 1,
-                        max_gb: 186,
-                        at: 0.27,
+                        max_gb: 372,
+                        at: 0.13,
                         says: concat!("Using 18.4 GB now, 372 GB free on ", beebeeb_engine::device_word!(), ". Files you open are kept here so they open faster. Over the limit, the oldest are removed. Available offline files don't count.").into(),
                     },
                 },
@@ -497,6 +504,7 @@ impl BoardDrive {
             })),
             bandwidth: BoardBandwidth::default(),
             hidden: Vec::new(),
+            said: None,
         }
     }
 
@@ -605,12 +613,23 @@ impl DriveSettings for BoardDrive {
             Kept::Downloaded => &mut self.storage.downloaded.limit,
             Kept::Previews => &mut self.storage.previews.limit,
         };
+        // Downloaded files' 0 is no limit.
+        if which == Kept::Downloaded && gb == 0 {
+            (limit.gb, limit.at) = (0, 0.0);
+            return;
+        }
         limit.at = limit.at_for(gb);
         limit.gb = gb.clamp(limit.min_gb, limit.max_gb);
     }
+    fn take_said(&mut self) -> Option<String> {
+        self.said.take()
+    }
     fn clear(&mut self, which: Kept) {
         match which {
-            Kept::Downloaded => self.storage.downloaded.used = "0 GB".into(),
+            Kept::Downloaded => {
+                let freed = std::mem::replace(&mut self.storage.downloaded.used, "0 GB".into());
+                self.said = Some(format!("Freed {freed} on {}", beebeeb_engine::device_word!()));
+            }
             Kept::Previews => self.storage.previews.used = "0 GB".into(),
         }
     }
