@@ -3,7 +3,7 @@
 //! "Sign out…" at -16, and the red row "Sign out everywhere else". The two confirms (DW-A56) are as before.
 //!
 //! Loading, empty (only this Mac) and error follow index.md "Dialogs, menus, states". The window shows the loading and
-//! error states of a source that reads from Beebeeb itself through [`state_page`] (for the lane's `state_pane`); the
+//! error states of a source that reads from Beebeeb itself through `state_page` (for the lane's `state_pane`); the
 //! board's scenes draw them through [`render_as`].
 
 use std::cell::Cell;
@@ -25,7 +25,7 @@ const FALLBACK: &str = "set-back";
 /// The key of the "Sign out everywhere else" row.
 const ALL: &str = "dev-all";
 
-/// What a scene draws instead of the list (the window's own states come from the source, [`state_page`]).
+/// What a scene draws instead of the list (the window's own states come from the source, `state_page`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RenderAs {
     List,

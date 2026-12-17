@@ -6,6 +6,7 @@
 //! shows on the lock screen and in the notification centre, where anyone near the screen reads it. A notice's own
 //! text ([`Notice::BackupRefusal`] carries a path) is never put in one.
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::Notice;
 
@@ -38,6 +39,7 @@ pub(crate) enum Kind {
 
 /// This PC's notification switches ([`DesktopConfig`]'s `notify_*`), the ones a toast honours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) struct Switches {
     pub allow: bool,
     pub sync_finished: bool,
@@ -46,6 +48,7 @@ pub(crate) struct Switches {
     pub backup_attention: bool,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Switches {
     pub(crate) fn from_config(config: &DesktopConfig) -> Self {
         Self {
@@ -71,6 +74,7 @@ pub(crate) fn kind_of(notice: &Notice) -> Kind {
 
 /// Whether a toast of this kind is shown: Security always (the pane says these cannot be turned off, so not even
 /// "Allow notifications" silences them); every other kind needs "Allow notifications" and its own switch.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn wanted(kind: Kind, switches: &Switches) -> bool {
     match kind {
         Kind::Security | Kind::SignInRequest => true,
@@ -132,6 +136,7 @@ pub(crate) fn words_of(notice: &Notice) -> Words {
 }
 
 /// Whether `notice` is shown under `switches`, and the words if so: the one decision both OSes act on.
+#[cfg(target_os = "macos")]
 pub(crate) fn to_show(notice: &Notice, switches: &Switches) -> Option<Words> {
     let kind = kind_of(notice);
     wanted(kind, switches).then(|| words(kind))

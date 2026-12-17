@@ -78,12 +78,6 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     settle(rt);
 }
 
-/// Tab to the control keyed `target`, and press it with Enter.
-fn press(rt: &mut Runtime<State>, target: &str) {
-    super::tests_keys::tab_to(rt, target);
-    key(rt, Key::Enter);
-}
-
 fn bandwidth(rt: &Runtime<State>) -> Bandwidth {
     rt.state.settings.drive.bandwidth()
 }

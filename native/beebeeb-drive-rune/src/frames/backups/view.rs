@@ -651,24 +651,22 @@ fn device_page<'a>(device: &'a Device, links: bool, t: &Theme) -> (Header<'a>, V
         }
         body.push(group("group-backups-facts", None, rows, None, t));
     }
-    if unreadable {
-        if let Some(signed_in) = device.signed_in {
-            body.push(group(
-                "group-backups-facts",
-                None,
-                vec![grid_row(
-                    "row-backups-status",
-                    Row::new(
-                        device_icon(device.kind),
-                        "Status",
-                        End::Value(if signed_in { "Signed in" } else { "Not signed in" }.into()),
-                    ),
-                    t,
-                )],
-                None,
+    if let (true, Some(signed_in)) = (unreadable, device.signed_in) {
+        body.push(group(
+            "group-backups-facts",
+            None,
+            vec![grid_row(
+                "row-backups-status",
+                Row::new(
+                    device_icon(device.kind),
+                    "Status",
+                    End::Value(if signed_in { "Signed in" } else { "Not signed in" }.into()),
+                ),
                 t,
-            ));
-        }
+            )],
+            None,
+            t,
+        ));
     }
     let (photos, files, delete) = (device.id.clone(), device.id.clone(), device.id.clone());
     if links {

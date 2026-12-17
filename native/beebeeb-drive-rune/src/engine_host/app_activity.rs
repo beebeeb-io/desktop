@@ -62,6 +62,7 @@ impl Default for ProcessProbe {
 }
 
 /// Share of the whole PC's CPU between two reads, in percent.
+#[cfg(target_os = "macos")]
 fn cpu_share(cpu: Duration, wall: Duration, cores: f32) -> f32 {
     if wall.is_zero() {
         return 0.0;
