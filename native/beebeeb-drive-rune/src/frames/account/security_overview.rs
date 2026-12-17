@@ -224,7 +224,11 @@ fn seven_steps(said: &[Factor]) -> Vec<Factor> {
     let mut steps = said.to_vec();
     for (kind, says) in ALL {
         if !steps.iter().any(|f| f.kind == kind) {
-            steps.push(Factor { kind, done: true, says: says.to_string() });
+            steps.push(Factor {
+                kind,
+                done: true,
+                says: says.to_string(),
+            });
         }
     }
     steps
