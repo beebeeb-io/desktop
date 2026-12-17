@@ -210,6 +210,7 @@ impl Shell {
 
     /// Tests: put a fake OS seam under a shell that was made on the real one.
     #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn use_platform(&mut self, platform: Arc<dyn Platform>) {
         self.platform = platform;
     }

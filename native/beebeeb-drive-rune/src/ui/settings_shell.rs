@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! Settings inside the main window (`.mk-set`): the scaffold every settings pane shares.
 //!
 //! The board (DW-0701, DESIGN §5.4): settings is a STATE of the main window, never a window

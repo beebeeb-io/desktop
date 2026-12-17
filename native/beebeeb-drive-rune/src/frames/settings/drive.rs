@@ -522,6 +522,7 @@ impl BoardDrive {
 
     /// Sync stands as `status` says.
     #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn with_sync_status(mut self, status: SyncStatus) -> Self {
         self.sync.status = status;
         self
@@ -529,8 +530,14 @@ impl BoardDrive {
 
     /// Sync waits on a metered connection (DW-0746e).
     pub fn with_metered_wait(mut self) -> Self {
-        self.sync.status =
-            SyncStatus::WaitingMetered(concat!("Waiting · ", beebeeb_engine::device_word!(), " is on a metered connection · 7 changes wait").into());
+        self.sync.status = SyncStatus::WaitingMetered(
+            concat!(
+                "Waiting · ",
+                beebeeb_engine::device_word!(),
+                " is on a metered connection · 7 changes wait"
+            )
+            .into(),
+        );
         self.bandwidth = self.bandwidth.metered_wait();
         self
     }
@@ -659,8 +666,14 @@ impl DriveSettings for BoardDrive {
         if waited && !self.bandwidth.waiting_metered() {
             self.sync.status = SyncStatus::Running("Up to date · last change 2 min ago".into());
         } else if !waited && self.bandwidth.waiting_metered() {
-            self.sync.status =
-                SyncStatus::WaitingMetered(concat!("Waiting · ", beebeeb_engine::device_word!(), " is on a metered connection · 7 changes wait").into());
+            self.sync.status = SyncStatus::WaitingMetered(
+                concat!(
+                    "Waiting · ",
+                    beebeeb_engine::device_word!(),
+                    " is on a metered connection · 7 changes wait"
+                )
+                .into(),
+            );
         }
     }
     fn run_speed_test(&mut self) {

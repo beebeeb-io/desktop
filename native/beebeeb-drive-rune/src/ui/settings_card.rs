@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! A card on a settings pane (`.kit-card`): a raised panel for one thing that is not a list.
 //!
 //! | Piece | Function | Keys it gives |

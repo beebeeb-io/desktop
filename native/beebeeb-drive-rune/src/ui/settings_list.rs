@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! Settings lists (`.kit-list`): a small heading, a card of rows, a foot note.
 //!
 //! | Piece | Function | Keys it gives |

@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! Account inside settings (`.au-set`): the scaffold and the rows of the account, security and
 //! sessions panes (DW-A51 to DW-A84a).
 //!
