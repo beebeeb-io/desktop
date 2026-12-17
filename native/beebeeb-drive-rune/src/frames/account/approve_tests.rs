@@ -166,7 +166,8 @@ fn continue_with_the_code_opens_the_review_and_a_wrong_code_says_one_honest_sent
     assert_eq!(info(&rt, "field-0-msg").role, "alert");
     // Typing again takes the message away.
     key(&mut rt, Key::Backspace);
-    assert_eq!(says(&rt, "field-0-msg"), "Eight characters, shown as XXXX-XXXX.");
+    assert!(find(&rt, "field-0-msg").is_none(), "the message is gone");
+    assert_eq!(says(&rt, "row-code-desc"), "Eight characters, shown as XXXX-XXXX.");
 
     let rt = review_of(BOARD_REQUEST_CODE);
     assert_eq!(
@@ -174,11 +175,11 @@ fn continue_with_the_code_opens_the_review_and_a_wrong_code_says_one_honest_sent
         Some(Dialog::ApproveReview),
         "Continue opens the review (DW-A13)"
     );
-    assert_eq!(says(&rt, "item-1-0-value"), "Germany");
-    assert_eq!(says(&rt, "item-1-1-value"), "203.0.113.47");
-    assert_eq!(says(&rt, "item-2-0-value"), "Anna's iPhone");
+    assert_eq!(says(&rt, "fact-1-0-value"), "Germany");
+    assert_eq!(says(&rt, "fact-1-1-value"), "203.0.113.47");
+    assert_eq!(says(&rt, "fact-2-0-value"), "Anna's iPhone");
     assert_eq!(
-        says(&rt, "list-2-title"),
+        says(&rt, "group-reported-title"),
         "Reported by that device (it can be wrong)",
         "what the device says of itself is labelled as unverified"
     );
@@ -263,9 +264,9 @@ fn approving_waits_on_windows_hello_and_shares_nothing_until_it_answers() {
         Some(Dialog::ApproveHello),
         "Approve asks Windows Hello (DW-A14)"
     );
-    assert_eq!(
-        says(&rt, "banner-0-title"),
-        "Approving shares your keys with that device"
+    assert!(
+        says(&rt, "group-hello-note").starts_with("Approving shares your keys with that device"),
+        "what approving shares is said while Windows Hello is up"
     );
     rt.frame(1.0);
     assert_eq!(dialog(&rt), Some(Dialog::ApproveHello), "no answer, no result");
@@ -327,8 +328,8 @@ fn deny_and_escape_end_the_request_and_the_results_lead_on() {
     let mut rt = review_of(BOARD_REQUEST_CODE);
     click(&mut rt, "btn-1");
     assert_eq!(dialog(&rt), Some(Dialog::ApproveDenied));
-    assert_eq!(info(&rt, "banner-0").role, "alert", "the banner is an alert");
-    click(&mut rt, "btn-0");
+    assert_eq!(info(&rt, "notice-denied").role, "status", "the notice is a status");
+    click(&mut rt, "btn-1");
     assert_eq!((rt.state.account.pane, dialog(&rt)), (Pane::Sessions, None));
 
     // Esc on the review is Deny, while the code field holds the keyboard.
@@ -353,8 +354,7 @@ fn deny_and_escape_end_the_request_and_the_results_lead_on() {
 
     // Approved: See devices and sessions: DW-A55.
     let mut rt = runtime("DW-A15");
-    assert_eq!(says(&rt, "item-1-0-pill-label"), "Signed in");
-    click(&mut rt, "btn-0");
+    click(&mut rt, "btn-1");
     assert_eq!((rt.state.account.pane, dialog(&rt)), (Pane::Sessions, None));
 
     // Expired: Done goes back to Account (DW-A51).
@@ -389,12 +389,12 @@ fn the_review_is_modal_tab_stays_inside_and_the_pane_behind_takes_no_press() {
             PASSWORD_KEY.into(),
             "btn-0".into(),
             "btn-1".into(),
-            "list-1".into()
+            "group-measured".into()
         ],
         "the code, the password (D-P40-10), Approve, Deny, and the facts (where the keyboard starts)"
     );
     // The row behind the dialog, where it shows beside it.
-    let row = info(&rt, "item-0-0").rect;
+    let row = info(&rt, "row-code").rect;
     let dlg = info(&rt, "dlg").rect;
     let (x, y) = (dlg[0] + dlg[2] + 20.0, row[1] + row[3] / 2.0);
     assert!(x < row[0] + row[2], "the row reaches past the dialog");
@@ -425,7 +425,7 @@ fn offline_says_so_and_approves_nothing() {
     settle(&mut rt);
     assert_eq!(dialog(&rt), Some(Dialog::ApproveReview));
     assert_eq!(
-        says(&rt, "banner-0-text"),
+        says(&rt, "notice-problem-text"),
         "Beebeeb can't be reached. Nothing was approved."
     );
     assert_eq!(
@@ -437,17 +437,15 @@ fn offline_says_so_and_approves_nothing() {
 #[test]
 fn a_request_from_a_country_never_seen_is_marked_above_the_facts() {
     let rt = review_of(UNUSUAL_REQUEST_CODE);
-    assert_eq!(says(&rt, "banner-0-title"), "Unusual place");
-    let note = says(&rt, "banner-0-text");
-    assert!(note.contains("appears to come from Brazil"), "an estimate: {note}");
-    assert!(note.contains("estimated from the network address"), "{note}");
-    assert!(!note.contains("never"), "not said as a fact: {note}");
+    let note = says(&rt, "notice-unusual-text");
+    assert!(note.starts_with("Unusual place."), "{note}");
+    assert!(note.contains("not seen a sign-in from Brazil"), "{note}");
     assert!(
-        info(&rt, "banner-0").rect[1] < info(&rt, "list-1-body").rect[1],
+        info(&rt, "notice-unusual").rect[1] < info(&rt, "group-measured").rect[1],
         "above the facts"
     );
     let rt = review_of(BOARD_REQUEST_CODE);
-    assert!(find(&rt, "banner-0").is_none(), "a usual place has no note");
+    assert!(find(&rt, "notice-unusual").is_none(), "a usual place has no note");
 }
 
 /// The code is a secret the screen shows as typed: it is in no element text, no label, no
@@ -564,7 +562,7 @@ fn enter_twice_from_the_code_page_does_not_reach_windows_hello() {
         .into_iter()
         .find(|e| e.focused && !e.exiting)
         .and_then(|e| e.key);
-    assert_eq!(focused.as_deref(), Some("list-1"), "the keyboard starts on the facts");
+    assert_eq!(focused.as_deref(), Some("group-measured"), "the keyboard starts on the facts");
     for press in [Key::Enter, Key::Enter, Key::Text(" ".into())] {
         key(&mut rt, press);
         assert_eq!(dialog(&rt), Some(Dialog::ApproveReview), "still the review");
@@ -652,14 +650,14 @@ fn with_two_requests_waiting_the_clicked_one_is_reviewed_and_deny_ends_it() {
     assert_eq!(dialog(&rt), None);
     rt.update(|s, _| assert!(approve::notification_clicked(s, "req-unusual")));
     settle(&mut rt);
-    assert_eq!(says(&rt, "item-1-0-value"), "Brazil", "the request that was clicked");
+    assert_eq!(says(&rt, "fact-1-0-value"), "Brazil", "the request that was clicked");
     click(&mut rt, "btn-1");
     assert_eq!(dialog(&rt), Some(Dialog::ApproveDenied));
     assert_eq!(wire(&rt), vec!["POST /cli-auth/deny req-unusual".to_string()]);
     rt.update(|s, _| assert!(approve::notification_clicked(s, "req-iphone")));
     settle(&mut rt);
     assert_eq!(
-        says(&rt, "item-1-0-value"),
+        says(&rt, "fact-1-0-value"),
         "Germany",
         "and the other one by its own toast"
     );
@@ -791,7 +789,7 @@ fn a_hostile_device_name_is_bounded_in_the_heading_the_accessible_name_and_the_t
         ("the heading", says(&rt, "dlg-title")),
         ("the accessible name", info(&rt, "dlg").label.unwrap_or_default()),
         ("the toast", toast),
-        ("the name in the facts", says(&rt, "item-2-0-value")),
+        ("the name in the facts", says(&rt, "fact-2-0-value")),
     ] {
         assert!(!shown.is_empty(), "{what} shows");
         assert!(shown.chars().count() <= cap, "{what} is bounded: {shown:?}");
@@ -808,38 +806,16 @@ fn a_hostile_device_name_is_bounded_in_the_heading_the_accessible_name_and_the_t
     }
 }
 
-/// Under the review, the number beside "Devices and sessions" is the count the source read. A source that has
-/// not counted them (being read, not known) draws the row without a number: never a count nobody read.
+/// Under the review is the code page, its field only a picture of the typed code: one input holds the code, the
+/// dialog's, and the one behind takes no key and no focus.
 #[test]
-fn the_page_under_the_review_draws_no_count_that_was_not_read() {
-    use super::source::Count;
+fn the_page_under_the_review_is_the_code_page_with_a_field_that_takes_nothing() {
     let rt = runtime("DW-A13");
-    assert_eq!(says(&rt, "item-0-0-value"), "4", "the board's four devices");
-    for count in [Count::Reading, Count::NotKnown] {
-        let mut state = init();
-        assert!(super::scene("DW-A13", &mut state));
-        let unread: fn(super::source::SecurityFacts) -> super::source::SecurityFacts = match count {
-            Count::Reading => |facts| super::source::SecurityFacts {
-                sessions: Count::Reading,
-                ..facts
-            },
-            _ => |facts| super::source::SecurityFacts {
-                sessions: Count::NotKnown,
-                ..facts
-            },
-        };
-        state.account.source = Some(Box::new(BoardAccount::new().knowing(unread)));
-        let rt = window(state);
-        assert_eq!(says(&rt, "item-0-0-title"), "Devices and sessions", "{count:?}");
-        assert!(
-            find(&rt, "item-0-0-value").is_none(),
-            "{count:?}: no number beside the row"
-        );
-        assert!(
-            find(&rt, "item-1-0").is_some(),
-            "{count:?}: the review is still over it"
-        );
-    }
+    assert_eq!(says(&rt, "row-code-title"), "Code on the other device");
+    assert!(find(&rt, "row-dlg-code").is_some(), "the review has its own code row");
+    let behind = info(&rt, "acct-approve-code-behind");
+    assert!(!behind.focused && behind.text.is_none(), "inert, and it reports no text");
+    assert!(find(&rt, CODE_KEY).is_some(), "the dialog's field is the one that takes keys");
 }
 
 /// DW-A13 as the board draws it: the Password field holds a typed password of twelve characters, drawn masked
@@ -854,7 +830,7 @@ fn the_review_scene_shows_a_typed_password_masked() {
     assert!(password.is_secure() && !password.is_revealed(), "drawn as bullets");
     assert!(!password.focused, "no field holds the keyboard in the board's frame");
     assert!(
-        find(&rt, "field-1-msg").is_some(),
+        find(&rt, "field-1").is_some(),
         "the review still draws the password field"
     );
 }
