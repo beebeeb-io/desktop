@@ -166,7 +166,7 @@ fn roles_and_names_are_the_boards() {
         (Some("tablist"), Some("Shared"))
     );
     let tab = info(&rt, "seg-0-with-me");
-    assert_eq!((Some(tab.role), tab.label.as_deref()), (Some("tab"), Some("With me")));
+    assert_eq!((Some(tab.role), tab.label.as_deref()), (Some("tab"), Some("With me, 5")));
     assert!(tab.focusable, "a tab takes the keyboard");
     let accept = info(&rt, "btn-accept");
     assert_eq!(
@@ -890,7 +890,7 @@ fn the_tabs_show_counts_of_their_lists() {
     assert_eq!(count_words(4).as_deref(), Some("4"));
     assert_eq!(count_words(10).as_deref(), Some("10"));
     assert_eq!(count_words(11).as_deref(), Some("10+"));
-    let mut rt = runtime(super::scenes::dw_0508);
+    let mut rt = runtime(super::scenes::dw_0501);
     click(&mut rt, "seg-0-requests");
     let n = rt.state.frames.shared.snapshot().requests.len();
     assert!(n > 0);
