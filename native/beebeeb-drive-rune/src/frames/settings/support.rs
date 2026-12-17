@@ -10,16 +10,14 @@
 //! asks the system whether a mail account exists: the system can say which app handles `mailto:`, not whether it has an
 //! account, so the copy path is always offered.
 //!
-//! Keys: `list-<L>`, `item-<L>-0` (the address), `item-<L>-1` (the message), `btn-<B>` (Copy address) and `btn-<B+1>`
-//! (Copy message), for the list `L` and first button `B` the caller gives: a dialog over a page that has buttons of its
-//! own takes numbers the page does not.
+//! Keys: `group-support-<L>`, `row-support-<L>-address` (the address) and `row-support-<L>-message`, for the list `L` the
+//! caller gives: a dialog over a page that has a block of its own takes a number the page does not.
 
-use crate::State;
-use crate::engine_host::drive_settings::tools::{self, SUPPORT, Topic};
+use crate::engine_host::drive_settings::tools::{self, Topic, SUPPORT};
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
-use crate::ui::settings_controls::{self as controls, Emphasis};
-use crate::ui::settings_list::{self as lists, Item, Trailing};
+use crate::ui::settings_grid::{group, row as grow, End, Row};
+use crate::State;
 use rune::El;
 
 use super::Intent;
@@ -58,56 +56,38 @@ fn copy(s: &mut State, what: Copied, topic: Topic, file: Option<&str>) {
     s.settings.more.help.copied = Some(what);
 }
 
-fn copy_button(index: usize, label: &str, done: bool, t: &Theme) -> El {
-    controls::button(
-        index,
-        if done { "Copied" } else { label },
-        Some(if done { &ic::CHECK } else { &ic::COPY }),
-        Emphasis::Plain,
-        t,
-    )
-}
-
-/// The two rows, as list `list`, with the buttons `first` (Copy address) and `first + 1` (Copy message). `file`: the
-/// saved bundle's own name, for a message about a problem.
-pub fn block(list: usize, first: usize, topic: Topic, file: Option<&str>, copied: Option<Copied>, t: &Theme) -> El {
+/// The two rows, as the group `group-support-<list>` (a dialog over a page that has a block of its own takes another
+/// `list`): Email address and Message, each ending in Copy (index.md: the end of a row that does something is a
+/// button, and the row is the one control). `_first` is kept for the callers that number their buttons: the rows need
+/// none. `file`: the saved bundle's own name, for a message about a problem.
+pub fn block(list: usize, _first: usize, topic: Topic, file: Option<&str>, copied: Option<Copied>, t: &Theme) -> El {
     let file_for_address = file.map(str::to_string);
     let file_for_message = file_for_address.clone();
-    let address = lists::item_with(
-        list,
-        0,
-        &Item::new(Some(&ic::MAIL), "Email address")
-            .trailing(Trailing::Mono(ADDRESS.to_string()))
-            .selectable(),
-        vec![
-            copy_button(first, "Copy address", copied == Some(Copied::Address), t).on_press(move |s: &mut State| {
-                copy(s, Copied::Address, topic, file_for_address.as_deref());
-            }),
-        ],
+    let end = |done: bool| End::Button {
+        label: if done { "Copied" } else { "Copy" }.into(),
+        asks: false,
+    };
+    let address = grow(
+        &format!("row-support-{list}-address"),
+        Row::new(&ic::MAIL, "Email address", end(copied == Some(Copied::Address))).description(ADDRESS),
         t,
-    );
+    )
+    .on_press(move |s: &mut State| copy(s, Copied::Address, topic, file_for_address.as_deref()));
     let sub = match topic {
         Topic::Problem => "Versions, and a line to attach the file",
         Topic::Help => "Versions of Beebeeb and of the system",
     };
-    let message = lists::item_with(
-        list,
-        1,
-        &Item::new(Some(&ic::DOCUMENT), "Message").sub(sub).ruled(),
-        vec![
-            copy_button(first + 1, "Copy message", copied == Some(Copied::Message), t).on_press(
-                move |s: &mut State| {
-                    copy(s, Copied::Message, topic, file_for_message.as_deref());
-                },
-            ),
-        ],
+    let message = grow(
+        &format!("row-support-{list}-message"),
+        Row::new(&ic::DOCUMENT, "Message", end(copied == Some(Copied::Message))).description(sub),
         t,
-    );
-    lists::list(
-        list,
+    )
+    .on_press(move |s: &mut State| copy(s, Copied::Message, topic, file_for_message.as_deref()));
+    group(
+        &format!("group-support-{list}"),
         Some("Write to support yourself"),
         vec![address, message],
-        Some("No email app set up, or you use webmail? Copy the address, then the message, and send it from there."),
+        None,
         t,
     )
 }
