@@ -42,6 +42,13 @@ pub mod grid {
     pub const TITLE_TO_CARD: f32 = 8.0;
     pub const CARD_TO_NOTE: f32 = 8.0;
     pub const PAGE_BOTTOM: f32 = 32.0;
+    /// The header description wraps at this width (A-passkeys-empty-1440 breaks it in two; one line in A-activity-off is 521).
+    pub const DESC_MAX: f32 = 560.0;
+    /// Average width of a character of the 13 pt description, measured on the frames.
+    pub const DESC_CHAR_W: f32 = 6.5;
+    /// The empty card's text block (`.empty span.s`: 52ch of 12 pt), and the average width of its characters.
+    pub const EMPTY_MAX: f32 = 380.0;
+    pub const EMPTY_CHAR_W: f32 = 6.2;
     /// Between the title and the description.
     pub const HEADER_GAP: f32 = 4.0;
 
@@ -240,7 +247,7 @@ pub fn page(header: Header<'_>, body: Vec<El>, t: &Theme) -> El {
         head = head.child(
             kit::label("set-sub", d, grid::PAGE_DESC, t.text_tertiary)
                 .wrap()
-                .w_full(),
+                .w(balanced_w(d, grid::DESC_CHAR_W, grid::DESC_CHAR_W, grid::DESC_MAX)),
         );
     }
     let mut column = col()
@@ -253,6 +260,8 @@ pub fn page(header: Header<'_>, body: Vec<El>, t: &Theme) -> El {
     for child in body {
         column = column.child(child);
     }
+    // The padding sits on a wrapper INSIDE the scroll: a scroll's own padding is not part of what it scrolls, so the
+    // last card ended flush on the window's bottom edge.
     col()
         .key("set-main")
         .role("main")
@@ -261,12 +270,36 @@ pub fn page(header: Header<'_>, body: Vec<El>, t: &Theme) -> El {
         .min_h(0.0)
         .h_full()
         .fill(t.surface)
-        .items_center()
-        .px(grid::COLUMN_FREE)
-        .pt(grid::PAGE_TOP)
-        .pb(grid::PAGE_BOTTOM)
-        .scroll(rune::ScrollSpec { stick_bottom: false })
-        .child(column)
+        .child(
+            col()
+                .key("set-scroll")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("set-pad")
+                        .w_full()
+                        .items_center()
+                        .px(grid::COLUMN_FREE)
+                        .pt(grid::PAGE_TOP)
+                        .pb(grid::PAGE_BOTTOM)
+                        .child(column),
+                ),
+        )
+}
+
+/// The width of a wrapped text the frames draw with `text-wrap: balance`: `max` (one line) when the text, at
+/// `decide_w` a character, fits in `max`; else `ceil(est / max)` even lines at `char_w` a character, a little roomy
+/// so the greedy wrap lands on the balanced break.
+fn balanced_w(text: &str, decide_w: f32, char_w: f32, max: f32) -> f32 {
+    let n = text.chars().count() as f32;
+    let lines = (n * decide_w / max).ceil().max(1.0);
+    if lines <= 1.0 {
+        return max;
+    }
+    (n * char_w / lines * 1.05).min(max)
 }
 
 fn card(key: String, t: &Theme) -> El {
@@ -717,7 +750,7 @@ pub fn empty_card(key: &str, symbol: &'static Icon, what: &str, how: &str, t: &T
         .child(
             kit::label(format!("{key}-how"), how, grid::ROW_DESC, t.text_tertiary)
                 .wrap()
-                .max_w(380.0)
+                .w(balanced_w(how, 5.8, grid::EMPTY_CHAR_W, grid::EMPTY_MAX))
                 .align(Align::Center),
         )
 }
