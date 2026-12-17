@@ -33,6 +33,8 @@ pub const DOWNLOAD_MENU_AT: &str = "bw-download-menu-at";
 
 /// What the live figure says: 24 / 650 on a 26 line, and its unit beside it.
 const FIG: TextStyle = TextStyle::new(24.0, 650.0).lh(26.0).tracking(-0.48);
+/// The idle figure: a short dash (U+2013) at 11, on the same 26 line.
+const FIG_IDLE: TextStyle = TextStyle::new(11.0, 400.0).lh(26.0);
 const FIG_UNIT: TextStyle = TextStyle::new(13.0, 400.0).lh(17.0);
 /// The chart's axis and its times: the row description's size.
 const AXIS: TextStyle = TextStyle::new(12.0, 400.0).lh(15.0);
@@ -213,11 +215,12 @@ fn unit_words(unit: &str) -> &str {
 
 /// A figure and its unit on one baseline.
 fn figure(key: &str, value: &str, unit: &str, t: &Theme) -> El {
+    let style = if unit.is_empty() { FIG_IDLE } else { FIG };
     let mut line =
         row()
             .key(format!("{key}-line"))
             .items_start()
-            .child(kit::label(key.to_string(), value, FIG, t.text));
+            .child(kit::label(key.to_string(), value, style, t.text));
     if !unit.is_empty() {
         line = line.child(
             kit::label(format!("{key}-unit"), unit, FIG_UNIT, t.text_tertiary)
@@ -241,7 +244,7 @@ fn tile(i: usize, direction: Direction, flow: &Flow, t: &Theme) -> El {
     };
     let value = match &flow.speed {
         Some((value, unit)) => figure(&format!("fig-{i}"), value, unit, t),
-        None => figure(&format!("fig-{i}"), "\u{2014}", "", t),
+        None => figure(&format!("fig-{i}"), "\u{2013}", "", t),
     };
     row()
         .key(format!("fig-{i}-tile"))
@@ -293,7 +296,7 @@ fn right_now(bw: &Bandwidth, t: &Theme) -> El {
         Some(kit::label(
             "bw-now-state",
             bw.now.clone(),
-            sg::grid::VALUE,
+            AXIS,
             t.text_tertiary,
         )),
         group("bw-now-group", None, vec![tiles], None, t),
