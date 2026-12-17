@@ -27,7 +27,7 @@ use beebeeb_updater::{
 };
 
 use super::*;
-use crate::engine_host::settings::{build_about, EngineSettingsSource};
+use crate::engine_host::settings::{EngineSettingsSource, build_about};
 use crate::frames::settings::source::SettingsSource;
 
 /// Every address the fake release server was asked for, in order.
@@ -40,11 +40,11 @@ pub(crate) struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
 impl Gate {
     pub(crate) fn close(&self) {
-        *self.0 .0.lock().unwrap() = true;
+        *self.0.0.lock().unwrap() = true;
     }
     pub(crate) fn open(&self) {
-        *self.0 .0.lock().unwrap() = false;
-        self.0 .1.notify_all();
+        *self.0.0.lock().unwrap() = false;
+        self.0.1.notify_all();
     }
     fn pass(&self) {
         let (closed, changed) = &*self.0;
