@@ -348,7 +348,13 @@ fn a_delete_that_left_and_was_not_confirmed_is_said_so_for_one_item_and_for_all(
             let (ends, notices) = settle_purge(&mut source);
             assert_eq!(ends, vec![PurgeEnd::Stopped], "{label} {one}");
             assert_eq!(notices.len(), 1, "{label} {one}: {notices:?}");
-            assert_says_not_confirmed(&said(&notices[0]));
+            if one {
+                assert_says_not_confirmed(&said(&notices[0]));
+            } else {
+                // Many: Trash is read again before saying anything; this fake never deleted, so all are still listed.
+                let words = said(&notices[0]);
+                assert!(words.contains("still in Trash"), "{label}: {words}");
+            }
         }
     }
 }
