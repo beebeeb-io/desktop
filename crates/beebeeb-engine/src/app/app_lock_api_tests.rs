@@ -19,7 +19,14 @@ fn app_lock_is_on_until_a_proof_given_for_that_change_turns_it_off_and_on_asks_n
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
     let turn = engine.session_turn();
-    assert_eq!(engine.app_lock_for(turn), Ok(true), "absent is on");
+    // A fresh profile has app lock OFF on every platform (win-22); turning it on is the person's explicit choice.
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "absent is off");
+    assert!(!engine.app_lock_when_never_chosen());
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(stored(&credentials), None);
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
     let asked = requests(&api);
     // Off without a proof, or with an empty password: core's "the proof comes first", nothing written or sent.
     assert_eq!(
@@ -160,7 +167,7 @@ fn the_setting_says_whether_it_is_the_default_or_the_persons_own_choice() {
     let (engine, credentials) = open_engine(&api.base);
     let turn = engine.session_turn();
     assert_eq!(engine.app_lock_source(), AppLockSource::Default);
-    assert_eq!(engine.app_lock_for(turn), Ok(true), "the default is on");
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "the default is off");
     // Turned on by the person: on, as before, and now their own.
     assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
     assert_eq!(engine.app_lock_source(), AppLockSource::Person);
