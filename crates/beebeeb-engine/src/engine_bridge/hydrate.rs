@@ -248,6 +248,10 @@ impl EngineBridge {
         // leave the file in `Error`, not `Downloading`. We do that by
         // wrapping the body in an inner async fn whose Err branch we
         // catch.
+        // Win-20 (2191 S3): on Windows the tick settles a `Downloading` row that no fetch holds
+        // (`syncflow::settle_ended_downloads`), so this download is counted as one in flight while it runs.
+        #[cfg(target_os = "windows")]
+        let _in_flight = self.begin_fetch(file_id);
         let mut downloading_guard = touch_status.then(|| DownloadingStatusGuard::arm(&self.db, file_id));
         if touch_status {
             self.db.set_status(file_id, FileStatus::Downloading)?;
@@ -554,13 +558,11 @@ impl EngineBridge {
                     let _ = self.db.set_status(file_id, FileStatus::Error);
                     return Err(e.into());
                 }
-                self.db.set_status(file_id, FileStatus::Local)?;
-                // cache_path is empty: on Windows CF the hydrated bytes live
-                // INSIDE the placeholder (the CF runtime writes them there after
-                // our CfExecute(TRANSFER_DATA) calls). There is no separate temp
-                // file. Byte count is still recorded for smart-cache accounting.
-                self.db.mark_cached(file_id, "", buf.len() as i64, now_secs())?;
-                let _ = self.enforce_configured_cache_limit();
+                // Win-20 (2191 S3): the bytes are in memory, not on disk yet: the caller transfers them
+                // into the placeholder. The row stays `Downloading` (never counted as local) until that
+                // transfer ended whole ([`Self::record_whole_fetch`] marks it local and counts its bytes);
+                // a transfer cut off or refused leaves it to the tick, which reads the placeholder
+                // (`syncflow::settle_ended_downloads`).
                 Ok(FetchedBytes {
                     bytes: buf,
                     version: fetched,
@@ -747,13 +749,95 @@ impl EngineBridge {
         let fetches = FETCHES_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ticket.alone_in(&fetches) {
+        let alone = ticket.alone_in(&fetches);
+        if alone {
+            self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
+        } else {
             tracing::debug!(file_id = %file_id, "whole fetch overlapped by another fetch of the file; its candidate stays");
-            return Ok(false);
         }
-        self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
         drop(fetches);
-        Ok(true)
+        // Win-20 (2191 S3): every byte is in the placeholder now, so the file counts as local; only now.
+        self.mark_transferred_local(file_id)?;
+        Ok(alone)
+    }
+
+    /// Win-20 (2191 S3): a whole-file fetch's transfer ended whole: the row leaves its `Downloading`
+    /// for `Local`, and its bytes count for the smart cache. Only over `Downloading`: a save accepted
+    /// meanwhile (`Uploading`) or a resolution keeps its status. The cache path is empty: on Windows
+    /// the bytes live inside the placeholder, never in a separate file.
+    #[cfg_attr(
+        not(any(target_os = "windows", any(test, feature = "test-support"))),
+        allow(dead_code)
+    )]
+    pub(super) fn mark_transferred_local(&self, file_id: &str) -> Result<(), EngineError> {
+        if self
+            .db
+            .set_status_if(file_id, FileStatus::Downloading, FileStatus::Local)?
+        {
+            let size = self.db.get_file(file_id)?.map_or(0, |row| row.size_bytes);
+            self.db.mark_cached(file_id, "", size, now_secs())?;
+            let _ = self.enforce_configured_cache_limit();
+        }
+        Ok(())
+    }
+
+    /// Win-20 (2191 S2): the server's current content of `file_id`, as `(version, sha256 of its
+    /// plaintext)`, for the check of a file of unknown content. Downloaded and decrypted a chunk at a
+    /// time (at most one chunk of plaintext held, wiped), through the fetch path's own chunk download
+    /// and decryptor, at the person's speed limit. Nothing is written: not the disk, not the row, not
+    /// its status. `Ok(None)`: no version can be named (`> 0`; a legacy download's is the row's,
+    /// read before the download, D4), so no match could be recorded. Stops between chunks when the
+    /// engine stops (an error: the check tries again later).
+    pub(super) async fn server_content_hash(&self, file_id: &str) -> Result<Option<(i64, String)>, EngineError> {
+        use sha2::Digest;
+        let legacy_version = self.legacy_download_version(file_id)?;
+        let meta = self.api.get_file(file_id).await?;
+        let Some(version) = meta["download_version"]["version_number"]
+            .as_i64()
+            .or(legacy_version)
+            .filter(|version| *version > 0)
+        else {
+            return Ok(None);
+        };
+        let pin = crate::download_pin::PinnedVersion::from_metadata(&meta).map_err(EngineError::from)?;
+        let chunk_count = match &pin {
+            Some(pin) => pin.chunk_count,
+            None => meta.get("chunk_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        };
+        if chunk_count == 0 {
+            // No chunk layout to walk (an empty or very old file): the whole-file download.
+            let (plain, _) = self.hydrate_whole_file(file_id, &meta, None).await?;
+            return Ok(Some((version, sha256_hex(&plain))));
+        }
+        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let record = recorded_content_format(&name_key, &meta)?;
+        let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
+            .map(|c| c.download_kbps_limit)
+            .unwrap_or(0);
+        let mut hash = sha2::Sha256::new();
+        let mut reader = record.decryptor(beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes()), file_id);
+        for i in 0..chunk_count {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("the engine is stopping").into());
+            }
+            let started = std::time::Instant::now();
+            let wire = self.download_content_frame(file_id, i, pin.as_ref(), None, None).await?;
+            let wire_len = wire.len() as u64;
+            let mut plain = reader.push_frame(&content_frame(&wire)?)?.data;
+            drop(wire);
+            hash.update(&plain);
+            plain.zeroize();
+            self.wire.download_bytes.fetch_add(wire_len, Ordering::Relaxed);
+            if download_kbps_limit > 0 {
+                let budget = wire_len as f64 / (download_kbps_limit as f64 * 1024.0);
+                let spent = started.elapsed().as_secs_f64();
+                if budget > spent {
+                    tokio::time::sleep(Duration::from_secs_f64(budget - spent)).await;
+                }
+            }
+        }
+        reader.finish()?;
+        Ok(Some((version, format!("{:x}", hash.finalize()))))
     }
 
     /// Task 1640 (self-review #1): a fetch of `file_id` starts ([`FetchTicket`]).
