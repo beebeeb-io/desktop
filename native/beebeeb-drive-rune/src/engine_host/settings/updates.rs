@@ -374,6 +374,7 @@ pub(crate) fn no_updater_words() -> &'static str {
 
 /// Where the channel a start used came from.
 #[cfg(any(windows, test))]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> &'static str {
     match config {
         Some(c) if built.is_some() && c.installed_release_channel.is_none() => "this build's channel",
