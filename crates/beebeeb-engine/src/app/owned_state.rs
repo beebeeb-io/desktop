@@ -93,6 +93,8 @@ enum Mode {
     Read,
     /// Read-write, opened only after the owner was proven on a read-only connection.
     Change,
+    /// [`Mode::Change`] for a save made in the app: it waits longer for the write lock (`StateDb::open_for_save`).
+    Save,
 }
 
 /// Whether a session the server ended (the refusal run, `auth_health.is_expired()`) is refused.
@@ -211,6 +213,13 @@ impl<C: CredentialStores> Engine<C> {
     /// the session's, not even a schema migration.
     pub fn local_state_for_changes(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
         self.owned_state(Mode::Change, PERSON)
+    }
+
+    /// [`Self::local_state_for_changes`] for a save made in the app (the viewer's and the editors'): the save waits
+    /// for the engine's own writes, up to `SAVE_LOCK_WAIT`, where every other change gives up after 5 s. A worker's:
+    /// never called on the window's thread.
+    pub(super) fn local_state_for_save(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
+        self.owned_state(Mode::Save, PERSON)
     }
 
     /// Why the local state is not handed out now, for a shell that says so; `None` while it is.
@@ -480,6 +489,10 @@ impl<C: CredentialStores> Engine<C> {
                 drop(proof);
                 std::sync::Arc::new(StateDb::open(&path).map_err(|_| LocalStateRefused::Unreadable)?)
             }
+            Mode::Save => {
+                drop(proof);
+                std::sync::Arc::new(StateDb::open_for_save(&path).map_err(|_| LocalStateRefused::Unreadable)?)
+            }
         };
         if cacheable && let Some(stamp) = stamp {
             read_handles::keep(&self.acct, generation, &path, stamp, &session, &db, reused);
@@ -493,7 +506,7 @@ impl<C: CredentialStores> Engine<C> {
         };
         state.still_this_session()?;
         // A delete a session end could not make is made at the account's next open for changes.
-        if mode == Mode::Change
+        if matches!(mode, Mode::Change | Mode::Save)
             && ended == Ended::Refused
             && let Some(user_id) = session.user_id.as_deref()
         {

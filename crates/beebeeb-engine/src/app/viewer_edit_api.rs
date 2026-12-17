@@ -572,7 +572,8 @@ impl<C: CredentialStores> Engine<C> {
         let began = Instant::now();
         let (token, key) = self.edit_credentials(session)?;
         let asking = (token.clone(), key.clone());
-        let state = self.local_state_for_changes().map_err(|_| EditRefused::Unavailable)?;
+        // Win-04: the save waits for the engine's own writes (`local_state_for_save`); it gave up after 5 s.
+        let state = self.local_state_for_save().map_err(|_| EditRefused::Unavailable)?;
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
