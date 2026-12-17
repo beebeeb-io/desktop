@@ -212,6 +212,15 @@ impl<C: CredentialStores> EngineTrashSource<C> {
         }
         self.purge_end = Some(match result.error {
             Some(PurgeError::WrongPassword) => PurgeEnd::WrongPassword,
+            // Trash was read again after an unconfirmed answer and some of the pressed items are still in it: say how
+            // many went and how many stay, plainly.
+            Some(PurgeError::NotConfirmed) if result.left.is_some() => {
+                self.notice = Some(Notice::PurgeStopped {
+                    done: result.deleted.len(),
+                    why: "Try Empty Trash again.".to_string(),
+                });
+                PurgeEnd::Stopped
+            }
             Some(error) => {
                 self.notice = Some(stopped_notice(error, result.deleted.len()));
                 PurgeEnd::Stopped
