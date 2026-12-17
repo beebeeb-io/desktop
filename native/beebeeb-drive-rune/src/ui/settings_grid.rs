@@ -44,11 +44,8 @@ pub mod grid {
     pub const PAGE_BOTTOM: f32 = 32.0;
     /// The header description wraps at this width (A-passkeys-empty-1440 breaks it in two; one line in A-activity-off is 521).
     pub const DESC_MAX: f32 = 560.0;
-    /// Average width of a character of the 13 pt description, measured on the frames.
-    pub const DESC_CHAR_W: f32 = 6.5;
-    /// The empty card's text block (`.empty span.s`: 52ch of 12 pt), and the average width of its characters.
+    /// The empty card's text block (`.empty span.s`: 52ch of 12 pt).
     pub const EMPTY_MAX: f32 = 380.0;
-    pub const EMPTY_CHAR_W: f32 = 6.2;
     /// Between the title and the description.
     pub const HEADER_GAP: f32 = 4.0;
 
@@ -247,7 +244,7 @@ pub fn page(header: Header<'_>, body: Vec<El>, t: &Theme) -> El {
         head = head.child(
             kit::label("set-sub", d, grid::PAGE_DESC, t.text_tertiary)
                 .wrap()
-                .w(balanced_w(d, grid::DESC_CHAR_W, grid::DESC_CHAR_W, grid::DESC_MAX)),
+                .w(balanced_w(d, grid::PAGE_DESC, grid::DESC_MAX)),
         );
     }
     let mut column = col()
@@ -290,16 +287,25 @@ pub fn page(header: Header<'_>, body: Vec<El>, t: &Theme) -> El {
         )
 }
 
-/// The width of a wrapped text the frames draw with `text-wrap: balance`: `max` (one line) when the text, at
-/// `decide_w` a character, fits in `max`; else `ceil(est / max)` even lines at `char_w` a character, a little roomy
-/// so the greedy wrap lands on the balanced break.
-fn balanced_w(text: &str, decide_w: f32, char_w: f32, max: f32) -> f32 {
-    let n = text.chars().count() as f32;
-    let lines = (n * decide_w / max).ceil().max(1.0);
-    if lines <= 1.0 {
+/// The width of a wrapped text the frames draw with `text-wrap: balance`: `max` (one line) when the text, measured
+/// by the toolkit's own text measure, fits on one line in `max`; else the narrowest width that keeps the lines the
+/// text takes at `max`, so the greedy wrap lands on the balanced break.
+fn balanced_w(text: &str, style: TextStyle, max: f32) -> f32 {
+    use rune::text::measure;
+    let (_, h_max) = measure(text, &[], style, Some(max));
+    if h_max <= style.line_height * 1.5 {
         return max;
     }
-    (n * char_w / lines * 1.05).min(max)
+    let (mut lo, mut hi) = (0.0_f32, max);
+    while hi - lo > 0.25 {
+        let mid = (lo + hi) / 2.0;
+        if measure(text, &[], style, Some(mid)).1 > h_max + 0.5 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi.ceil().min(max)
 }
 
 fn card(key: String, t: &Theme) -> El {
@@ -679,6 +685,10 @@ pub struct SkelGroup {
     pub rows: usize,
 }
 
+/// The widths of the two text bars of a loading row, in the order the frames repeat them, and of the bar at its end.
+const SKEL_BARS: [(f32, f32); 4] = [(200.0, 305.0), (152.0, 258.0), (234.0, 340.0), (176.0, 222.0)];
+const SKEL_END_W: f32 = 56.0;
+
 /// The page's own shape in grey, while it loads. The page draws the title at once (`page`).
 pub fn skeleton(shape: &[SkelGroup], t: &Theme) -> El {
     let bar = |key: String, w: f32, h: f32| el().key(key).w(w).h(h).radius(h / 2.0).fill(t.paper3);
@@ -701,6 +711,18 @@ pub fn skeleton(shape: &[SkelGroup], t: &Theme) -> El {
         }
         let mut body = card(format!("skeleton-{g}-card"), t);
         for r in 0..group.rows {
+            // The frames' bar lengths run on in a pattern from card to card (A-previews-loading-1440).
+            let (wa, wb) = SKEL_BARS[(g.saturating_sub(1) + r) % SKEL_BARS.len()];
+            if r > 0 {
+                body = body.child(
+                    el().key(format!("skeleton-{g}-rule-{}", r - 1))
+                        .w_full()
+                        .h(grid::DIVIDER_H)
+                        .pl(grid::DIVIDER_FROM)
+                        .pr(grid::ROW_PAD)
+                        .child(el().w_full().h(grid::DIVIDER_H).fill(t.separator)),
+                );
+            }
             body = body.child(
                 hrow()
                     .key(format!("skeleton-{g}-{r}"))
@@ -714,9 +736,10 @@ pub fn skeleton(shape: &[SkelGroup], t: &Theme) -> El {
                         col()
                             .grow(1.0)
                             .gap(6.0)
-                            .child(bar(format!("skeleton-{g}-{r}-a"), 160.0, 10.0))
-                            .child(bar(format!("skeleton-{g}-{r}-b"), 240.0, 8.0)),
-                    ),
+                            .child(bar(format!("skeleton-{g}-{r}-a"), wa, 10.0))
+                            .child(bar(format!("skeleton-{g}-{r}-b"), wb, 8.0)),
+                    )
+                    .child(bar(format!("skeleton-{g}-{r}-end"), SKEL_END_W, 10.0)),
             );
         }
         s = s.child(c.child(body));
@@ -750,7 +773,7 @@ pub fn empty_card(key: &str, symbol: &'static Icon, what: &str, how: &str, t: &T
         .child(
             kit::label(format!("{key}-how"), how, grid::ROW_DESC, t.text_tertiary)
                 .wrap()
-                .w(balanced_w(how, 5.8, grid::EMPTY_CHAR_W, grid::EMPTY_MAX))
+                .w(balanced_w(how, grid::ROW_DESC, grid::EMPTY_MAX))
                 .align(Align::Center),
         )
 }
