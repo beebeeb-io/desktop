@@ -111,14 +111,20 @@ fn storage_rows_go_where_they_point() {
     press(&mut rt, "set-back");
     assert_eq!(ui(&rt).pane, Pane::Storage, "the way back leads to Storage");
     press(&mut rt, "row-storage-trash");
-    assert!(!matches!(rt.state.shell.app.screen(), Screen::Settings(_)), "Trash closes Settings");
+    assert!(
+        !matches!(rt.state.shell.app.screen(), Screen::Settings(_)),
+        "Trash closes Settings"
+    );
     assert_eq!(rt.state.shell.app.route().section, crate::shell::app::Section::Trash);
     assert!(!ui(&rt).intents.contains(&Intent::Show("DW-0747")));
 
     let mut rt = runtime("DW-0746");
     press(&mut rt, "row-sync-offline");
     assert!(!matches!(rt.state.shell.app.screen(), Screen::Settings(_)));
-    assert_eq!(rt.state.shell.app.route().section, crate::shell::app::Section::AvailableOffline);
+    assert_eq!(
+        rt.state.shell.app.route().section,
+        crate::shell::app::Section::AvailableOffline
+    );
 }
 
 #[test]
@@ -233,10 +239,7 @@ fn a_largest_file_is_a_link_named_in_full_that_shows_it_in_files() {
         Some("Archive 2024.zip, Backups \u{203a} Anna-Laptop \u{203a} Documents"),
         "the name, then the folders it is in"
     );
-    assert_eq!(
-        info(&rt, "row-insights-file-2-value").text.as_deref(),
-        Some("2.6 GB")
-    );
+    assert_eq!(info(&rt, "row-insights-file-2-value").text.as_deref(), Some("2.6 GB"));
     assert_eq!(
         info(&rt, "row-insights-type-0").label.as_deref(),
         Some("Media: 221.6 GB · 3,140 files")
@@ -257,7 +260,10 @@ fn sync_pauses_resumes_and_syncs_anyway_on_a_metered_connection() {
     assert_eq!(info(&rt, "summary-sync-action").label.as_deref(), Some("Pause syncing"));
     press(&mut rt, "summary-sync-action");
     assert_eq!(ui(&rt).drive.sync().status, SyncStatus::Paused);
-    assert_eq!(info(&rt, "summary-sync-action").label.as_deref(), Some("Resume syncing"));
+    assert_eq!(
+        info(&rt, "summary-sync-action").label.as_deref(),
+        Some("Resume syncing")
+    );
     press(&mut rt, "summary-sync-action");
     assert!(matches!(ui(&rt).drive.sync().status, SyncStatus::Running(_)));
 
@@ -268,9 +274,7 @@ fn sync_pauses_resumes_and_syncs_anyway_on_a_metered_connection() {
     );
     assert_eq!(
         info(&rt, "summary-sync-line").text.as_deref(),
-        Some(
-            beebeeb_engine::os_words::for_this_os("This PC is on a metered connection · 7 changes wait").as_str()
-        )
+        Some(beebeeb_engine::os_words::for_this_os("This PC is on a metered connection · 7 changes wait").as_str())
     );
     assert_eq!(info(&rt, "summary-sync-action").label.as_deref(), Some("Sync anyway"));
     press(&mut rt, "summary-sync-action");

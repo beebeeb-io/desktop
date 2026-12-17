@@ -1,6 +1,6 @@
 //! Settings that must say what is true: a toast reaches the person on every pane (GEN-11).
 
-use crate::{init, view, State};
+use crate::{State, init, view};
 use rune::{Env, Runtime};
 
 fn runtime(frame: &str) -> Runtime<State> {
@@ -57,9 +57,9 @@ fn settled(mut rt: Runtime<State>) -> Runtime<State> {
     rt
 }
 
-use super::drive::{BoardDrive, Control, DriveSettings};
 #[cfg(target_os = "macos")]
 use super::drive::SyncStatus;
+use super::drive::{BoardDrive, Control, DriveSettings};
 
 fn drawn_key(rt: &Runtime<State>, key: &str) -> bool {
     rt.elements()
@@ -102,10 +102,17 @@ fn the_metered_switch_is_not_drawn_where_the_source_hides_it() {
         assert!(drawn(false), "a source that applies it draws the switch");
     } else {
         assert!(!drawn(false), "a Mac draws no such switch");
-        assert!(BoardDrive::new().shows(Control::SyncOnMetered), "the board's source applies it");
+        assert!(
+            BoardDrive::new().shows(Control::SyncOnMetered),
+            "the board's source applies it"
+        );
     }
     assert!(!drawn(true), "a source that does not, does not");
-    assert!(!BoardDrive::new().without(Control::SyncOnMetered).shows(Control::SyncOnMetered));
+    assert!(
+        !BoardDrive::new()
+            .without(Control::SyncOnMetered)
+            .shows(Control::SyncOnMetered)
+    );
 }
 
 /// SYN-03 (a Mac): Repair only restarts sync, so the question says that and not what Windows does to its location.

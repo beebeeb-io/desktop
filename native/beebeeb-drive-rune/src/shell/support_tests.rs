@@ -125,7 +125,13 @@ fn write_email_in_get_help_opens_the_draft_with_the_versions_in_it() {
     );
     // The dialog is still there for the person who comes back from "Add Account": they copy the same message.
     assert_eq!(rt.state.settings.dialog, Some(Dialog::GetHelp));
-    click(&mut rt, &format!("row-support-{}-message", crate::frames::settings::diagnostics::GET_HELP_LIST));
+    click(
+        &mut rt,
+        &format!(
+            "row-support-{}-message",
+            crate::frames::settings::diagnostics::GET_HELP_LIST
+        ),
+    );
     let copied = clipboard_text(&clipboard).unwrap();
     assert_eq!(copied, support_message(Topic::Help, None).plain());
 }
@@ -141,7 +147,6 @@ fn signed_in_the_help_menus_report_a_problem_opens_the_dialog() {
         opened().is_empty(),
         "no email app is opened by the menu any more: the dialog does it on its press"
     );
-
 }
 
 /// A platform whose question answers `answer` once.

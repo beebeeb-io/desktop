@@ -87,7 +87,11 @@ fn assert_moved_together(now: &[(String, [f32; 4])], before: &[(String, [f32; 4]
     let shift = now[0].1[1] - before[0].1[1];
     for ((key, a), (before_key, b)) in now.iter().zip(before) {
         assert_eq!(key, before_key, "{what}");
-        assert_eq!((a[0], a[2], a[3]), (b[0], b[2], b[3]), "{what}: {key} kept its place across and its size");
+        assert_eq!(
+            (a[0], a[2], a[3]),
+            (b[0], b[2], b[3]),
+            "{what}: {key} kept its place across and its size"
+        );
         assert!((a[1] - b[1] - shift).abs() < 0.5, "{what}: {key} moved by itself");
     }
 }
@@ -723,19 +727,14 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     assert!(NOT_READ.starts_with("Couldn't load"), "{NOT_READ}");
     assert_eq!(
         text_of(&rt, "notice-text").as_deref(),
-        Some(
-            concat!(
-                "Couldn't load your account's alerts. The alerts on ",
-                beebeeb_engine::device_word!(),
-                " still work."
-            )
-        ),
+        Some(concat!(
+            "Couldn't load your account's alerts. The alerts on ",
+            beebeeb_engine::device_word!(),
+            " still work."
+        )),
         "{seen}"
     );
-    assert!(
-        find(&rt, &switch_key(&rt, 0, 0)).is_none(),
-        "no switch without a value"
-    );
+    assert!(find(&rt, &switch_key(&rt, 0, 0)).is_none(), "no switch without a value");
     let rows = row_rects(&rt);
     let last = rows.last().unwrap().1;
     assert!(
@@ -775,9 +774,7 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     fake.put_mode.store(UNREADABLE, Ordering::SeqCst);
     fake.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
     press_in_view(&mut rt, &second);
-    poll_until(&mut rt, "never said to be unsure", |rt| {
-        find(rt, "notice").is_some()
-    });
+    poll_until(&mut rt, "never said to be unsure", |rt| find(rt, "notice").is_some());
     assert_eq!(puts(&fake), 2, "the press was sent");
     let seen = words(&rt);
     assert_eq!(text_of(&rt, "notice-text").as_deref(), Some(UNCONFIRMED), "{seen}");

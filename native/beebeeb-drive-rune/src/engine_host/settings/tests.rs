@@ -1073,13 +1073,23 @@ fn about_draws_the_updaters_answer_and_check_now_asks_again() {
         }
     };
     wait(&mut rt, &answered);
-    assert_eq!(says(&rt, "row-general-channel-title").as_deref(), Some("Release channel"));
-    assert_eq!(says(&rt, "row-general-channel-menu-label").as_deref(), Some("Stable"), "the channel row");
+    assert_eq!(
+        says(&rt, "row-general-channel-title").as_deref(),
+        Some("Release channel")
+    );
+    assert_eq!(
+        says(&rt, "row-general-channel-menu-label").as_deref(),
+        Some("Stable"),
+        "the channel row"
+    );
     assert_eq!(seen.lock().unwrap().len(), 2, "the launch check");
 
     rt.settle_all();
     rt.frame(0.016);
-    assert_eq!(says(&rt, "row-general-check-button-label").as_deref(), Some("Check now"));
+    assert_eq!(
+        says(&rt, "row-general-check-button-label").as_deref(),
+        Some("Check now")
+    );
     let button = rt
         .elements()
         .into_iter()

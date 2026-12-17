@@ -204,7 +204,10 @@ fn export_asks_for_the_bundle_and_the_banner_says_where_it_went() {
     assert!(banner.contains("beebeeb-diagnostics-1793956320.json"), "{banner}");
     assert!(banner.ends_with(" to the draft."), "{banner}");
     // The banner's button comes first; the Export row is still there, for another one.
-    assert_eq!(says(&rt, "btn-0-label"), beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str());
+    assert_eq!(
+        says(&rt, "btn-0-label"),
+        beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str()
+    );
     assert_eq!(says(&rt, "row-diagnostics-export-button-label"), "Export…");
     click(&mut rt, "btn-0");
     assert_eq!(
@@ -241,7 +244,10 @@ fn the_banner_says_so_when_no_email_app_opened_and_when_nothing_was_saved() {
         named(&rt, "note-0"),
         "Support bundle saved. Your email app didn't open. Write to support yourself, below, and attach beebeeb-diagnostics-1.json."
     );
-    assert_eq!(says(&rt, "btn-0-label"), beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str());
+    assert_eq!(
+        says(&rt, "btn-0-label"),
+        beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str()
+    );
     let rt = with(Bundle::Failed("The disk is full.".into()));
     assert_eq!(
         named(&rt, "note-0"),
@@ -334,7 +340,10 @@ fn choose_folders_opens_the_tree_on_the_stored_choices_with_apply_dimmed() {
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep));
     assert_eq!(ui(&rt).intents, Vec::new(), "nothing is asked of the shell");
-    assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Keep on this PC").as_str());
+    assert_eq!(
+        says(&rt, "dlg-title"),
+        beebeeb_engine::os_words::for_this_os("Keep on this PC").as_str()
+    );
     assert_eq!(info(&rt, "tree-rows").role, "tree");
     let boxes: Vec<String> = ["backups", "documents", "invoices-2026", "lisbon", "shoot-selects"]
         .iter()
@@ -352,10 +361,7 @@ fn choose_folders_opens_the_tree_on_the_stored_choices_with_apply_dimmed() {
     );
     assert_eq!(info(&rt, "tree-documents-check").role, "checkbox");
     assert_eq!(says(&rt, "tree-backups-size"), "4 devices · 18.2 GB");
-    assert_eq!(
-        says(&rt, "dlg-sum"),
-        sum("1.4 GB", "27.8 GB")
-    );
+    assert_eq!(says(&rt, "dlg-sum"), sum("1.4 GB", "27.8 GB"));
     // Nothing changed: Apply does nothing, by pointer and by Enter.
     click(&mut rt, apply_btn());
     key(&mut rt, Key::Enter);
@@ -382,14 +388,14 @@ fn the_disclosure_opens_a_folder_and_a_box_checks_by_keyboard() {
     assert!((child[0] - parent[0] - 22.0).abs() < 0.01);
     tab_to(&mut rt, "tree-lisbon/day-1-check");
     key(&mut rt, Key::Text(" ".into()));
-    assert_eq!(named(&rt, "tree-lisbon/day-1-check"), beebeeb_engine::os_words::for_this_os("Day 1, kept on this PC").as_str());
+    assert_eq!(
+        named(&rt, "tree-lisbon/day-1-check"),
+        beebeeb_engine::os_words::for_this_os("Day 1, kept on this PC").as_str()
+    );
     assert_eq!(named(&rt, "tree-lisbon-check"), "Lisbon trip, mixed");
     assert_eq!(says(&rt, "tree-lisbon-mixed"), "Some folders kept");
     assert_eq!(says(&rt, "tree-lisbon/day-1-note-text"), "Downloads");
-    assert_eq!(
-        says(&rt, "dlg-sum"),
-        sum("2.7 GB", "26.5 GB")
-    );
+    assert_eq!(says(&rt, "dlg-sum"), sum("2.7 GB", "26.5 GB"));
     // Nothing reached the source yet.
     assert!(
         !folder(&stored(&rt), "lisbon/day-1").kept,
@@ -406,14 +412,14 @@ fn the_disclosure_opens_a_folder_and_a_box_checks_by_keyboard() {
 #[test]
 fn the_board_scene_is_two_choices_in_and_says_what_each_does() {
     let rt = runtime("DW-0784");
-    assert_eq!(says(&rt, "tree-documents-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str());
+    assert_eq!(
+        says(&rt, "tree-documents-note-text"),
+        beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str()
+    );
     assert!(says(&rt, "tree-documents-size").ends_with("1.4 GB"));
     assert_eq!(says(&rt, "tree-lisbon/day-1-note-text"), "Downloads");
     assert_eq!(named(&rt, "tree-documents-check"), "Documents, online only");
-    assert_eq!(
-        says(&rt, "dlg-sum"),
-        sum("1.3 GB", "27.9 GB")
-    );
+    assert_eq!(says(&rt, "dlg-sum"), sum("1.3 GB", "27.9 GB"));
     // The tree is the board's: a head and eight rows of 36 pt in a 560 pt card.
     let tree = info(&rt, "tree").rect;
     assert_eq!((tree[2], tree[3]), (560.0, 288.0));
@@ -426,7 +432,10 @@ fn unchecking_asks_first_and_cancel_returns_with_the_choices_kept() {
     assert_eq!(ui(&rt).dialog, Some(Dialog::KeepConfirm), "DW-0784b");
     // The question is a sheet of the skin now (set-15), not an alert dialog.
     assert_eq!(info(&rt, "dlg").role, "dialog");
-    assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Stop keeping Documents on this PC?").as_str());
+    assert_eq!(
+        says(&rt, "dlg-title"),
+        beebeeb_engine::os_words::for_this_os("Stop keeping Documents on this PC?").as_str()
+    );
     assert_eq!(
         says(&rt, "dlg-sub"),
         beebeeb_engine::os_words::for_this_os("Its 48 items (1.4 GB) become online only. They stay in Beebeeb and download again when you open them. Changes that haven't uploaded yet stay on this PC until they have. Day 1 (1.3 GB) downloads now.").as_str()
@@ -498,7 +507,10 @@ fn a_list_that_could_not_load_says_so_and_try_again_loads_it() {
     tab_to(&mut rt, "tree-state-retry");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "DW-0784");
-    assert_eq!(named(&rt, "tree-documents-check"), beebeeb_engine::os_words::for_this_os("Documents, kept on this PC").as_str());
+    assert_eq!(
+        named(&rt, "tree-documents-check"),
+        beebeeb_engine::os_words::for_this_os("Documents, kept on this PC").as_str()
+    );
     assert!(find(&rt, "tree-state-title").is_none());
 }
 
@@ -678,7 +690,10 @@ fn unchecking_one_folder_inside_releases_that_folder_and_not_the_one_above() {
     // By pointer: a box is unchecked.
     click(&mut rt, "tree-documents/taxes-check");
     assert_eq!(named(&rt, "tree-documents-check"), "Documents, mixed");
-    assert_eq!(says(&rt, "tree-documents/taxes-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str());
+    assert_eq!(
+        says(&rt, "tree-documents/taxes-note-text"),
+        beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str()
+    );
     assert!(says(&rt, "tree-documents/taxes-size").ends_with("600.0 MB"));
     assert!(
         find(&rt, "tree-documents-note-text").is_none(),
@@ -686,7 +701,10 @@ fn unchecking_one_folder_inside_releases_that_folder_and_not_the_one_above() {
     );
     click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, Some(Dialog::KeepConfirm), "copies leave: asked first");
-    assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Stop keeping Taxes on this PC?").as_str());
+    assert_eq!(
+        says(&rt, "dlg-title"),
+        beebeeb_engine::os_words::for_this_os("Stop keeping Taxes on this PC?").as_str()
+    );
     assert!(told.borrow().keeps.is_empty(), "asked, not done");
     click(&mut rt, apply_btn());
     assert_eq!(
@@ -706,14 +724,21 @@ fn a_source_that_marks_only_the_folder_above_as_kept_draws_its_folders_checked()
     click(&mut rt, "tree-lisbon-disc");
     for day in ["day-1", "day-2", "day-3"] {
         assert!(
-            named(&rt, &format!("tree-lisbon/{day}-check")).ends_with(beebeeb_engine::os_words::for_this_os("kept on this PC").as_str()),
+            named(&rt, &format!("tree-lisbon/{day}-check"))
+                .ends_with(beebeeb_engine::os_words::for_this_os("kept on this PC").as_str()),
             "{day} is inside a kept folder"
         );
     }
     click(&mut rt, "tree-lisbon/day-2-check");
     assert_eq!(named(&rt, "tree-lisbon/day-2-check"), "Day 2, online only");
-    assert_eq!(named(&rt, "tree-lisbon/day-1-check"), beebeeb_engine::os_words::for_this_os("Day 1, kept on this PC").as_str());
-    assert_eq!(says(&rt, "tree-lisbon/day-2-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str());
+    assert_eq!(
+        named(&rt, "tree-lisbon/day-1-check"),
+        beebeeb_engine::os_words::for_this_os("Day 1, kept on this PC").as_str()
+    );
+    assert_eq!(
+        says(&rt, "tree-lisbon/day-2-note-text"),
+        beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str()
+    );
     assert!(says(&rt, "tree-lisbon/day-2-size").ends_with("1.6 GB"));
     assert!(
         find(&rt, "tree-lisbon/day-1-note-text").is_none(),
@@ -731,7 +756,10 @@ fn the_question_by_its_frame_id_without_a_choice_asks_nothing_and_tells_nothing(
     rt.update(|s, _| super::go(s, "DW-0784b"));
     settle(&mut rt);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "nothing to ask: the tree opens");
-    assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Keep on this PC").as_str());
+    assert_eq!(
+        says(&rt, "dlg-title"),
+        beebeeb_engine::os_words::for_this_os("Keep on this PC").as_str()
+    );
     click(&mut rt, apply_btn());
     key(&mut rt, Key::Enter);
     assert!(told.borrow().keeps.is_empty(), "no choice, no call");
@@ -744,7 +772,10 @@ fn a_list_that_arrives_after_the_dialog_opened_is_adopted_at_the_first_press() {
     assert_eq!(says(&rt, "tree-state-title"), "No folders yet");
     *folders.borrow_mut() = board_folders();
     settle(&mut rt);
-    assert_eq!(named(&rt, "tree-documents-check"), beebeeb_engine::os_words::for_this_os("Documents, kept on this PC").as_str());
+    assert_eq!(
+        named(&rt, "tree-documents-check"),
+        beebeeb_engine::os_words::for_this_os("Documents, kept on this PC").as_str()
+    );
     click(&mut rt, "tree-shoot-selects-check");
     assert_eq!(says(&rt, "tree-shoot-selects-note-text"), "Downloads");
     click(&mut rt, apply_btn());

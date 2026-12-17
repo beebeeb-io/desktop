@@ -614,12 +614,20 @@ fn backups_devices_try_again() {
     );
     let source = rt.state.backups.source().unwrap();
     assert_eq!(
-        (source.devices_note(), source.devices().len(), fake.reads.load(Ordering::SeqCst) - reads),
+        (
+            source.devices_note(),
+            source.devices().len(),
+            fake.reads.load(Ordering::SeqCst) - reads
+        ),
         (None, 4, 1),
         "the read after Try again answered"
     );
     assert!(find_key(&rt, RETRY).is_none());
-    assert_eq!(device_name(&rt, "mac").as_deref(), Some("Invented Studio"), "the devices show after Try again");
+    assert_eq!(
+        device_name(&rt, "mac").as_deref(),
+        Some("Invented Studio"),
+        "the devices show after Try again"
+    );
 
     // A delete that may have reached Beebeeb reads the list again and that read fails: the older list stays, with Try
     // again under it, and a failed read is never fresh (Try again reads again at once).
@@ -628,7 +636,11 @@ fn backups_devices_try_again() {
     assert!(calls.borrow_mut().delete("mac", PASSWORD));
     settle_section(&mut rt, &pending);
     assert_eq!(calls.borrow().note(), Some(NOT_READ));
-    assert_eq!(device_name(&rt, "mac").as_deref(), Some("Invented Studio"), "the older list stays");
+    assert_eq!(
+        device_name(&rt, "mac").as_deref(),
+        Some("Invented Studio"),
+        "the older list stays"
+    );
     assert!(find_key(&rt, RETRY_UNDER_LIST).is_some());
     let reads = fake.reads.load(Ordering::SeqCst);
     rt.state.backups.read_again();
