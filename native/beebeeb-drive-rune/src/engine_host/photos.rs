@@ -170,6 +170,8 @@ enum Shown {
     Stored,
     Large,
     Medium,
+    /// win-14: the grid's or the filmstrip's thumbnail, held already: shown at once until a whole one is in.
+    Small,
 }
 
 impl Shown {
@@ -178,6 +180,7 @@ impl Shown {
             Some(Shown::Stored) => "stored",
             Some(Shown::Large) => "large",
             Some(Shown::Medium) => "medium",
+            Some(Shown::Small) => "small",
             None => "none",
         }
     }
@@ -201,7 +204,7 @@ fn chip_label(shown: Option<Shown>, looking: bool, waiting: bool, original_held:
         // dm-220: the original is on the stage and no look is out: say so, whatever else is queued.
         None if original_held && !looking => "Original",
         _ if looking || waiting => "Loading preview",
-        Some(Shown::Medium) => "Thumbnail",
+        Some(Shown::Medium | Shown::Small) => "Thumbnail",
         Some(Shown::Large) => "",
         // Stored never gets here (the caller says its words); nothing at all: no picture to wait for.
         _ => "No preview",
@@ -978,7 +981,9 @@ impl<C: CredentialStores> EnginePhotos<C> {
 
     /// dm-172: the open photo's picture and what the chip says of it. The stored preview once it is decoded, else
     /// the large thumbnail, else the medium one uncropped (asked at once, so a refused or late large never leaves
-    /// the stage empty); each replaces the last when it arrives. The chip: "Loading preview" while the stored preview
+    /// the stage empty), else (win-14) the grid's or the filmstrip's thumbnail that is held already, so the stage
+    /// shows a picture at the first draw; each replaces the last when it arrives. The large and medium asks are the
+    /// open photo's: they go before the grid's tiles. The chip: "Loading preview" while the stored preview
     /// or the large one is on its way, "Thumbnail" when only the medium one could be had, the stored preview's size
     /// and format once it shows; empty (the chip's "Preview") over the large thumbnail alone.
     fn preview_picture(&self, id: PhotoId) -> (Option<Pixels>, String) {
@@ -987,10 +992,16 @@ impl<C: CredentialStores> EnginePhotos<C> {
         };
         let (picture, shown) = if let Some(stored) = self.stored_preview(id) {
             (Some(stored), Some(Shown::Stored))
-        } else if let Some(large) = self.thumbs.picture(&photo.id, ThumbCut::Whole) {
+        } else if let Some(large) = self.thumbs.open_picture(&photo.id, ThumbCut::Whole) {
             (Some(large), Some(Shown::Large))
-        } else if let Some(medium) = self.thumbs.picture(&photo.id, ThumbCut::WholeMedium) {
+        } else if let Some(medium) = self.thumbs.open_picture(&photo.id, ThumbCut::WholeMedium) {
             (Some(medium), Some(Shown::Medium))
+        } else if let Some(small) = self
+            .thumbs
+            .held(&photo.id, ThumbCut::Square)
+            .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Strip))
+        {
+            (Some(small), Some(Shown::Small))
         } else {
             (None, None)
         };
@@ -1009,29 +1020,30 @@ impl<C: CredentialStores> EnginePhotos<C> {
         }
         let looking = view.looking();
         let original_held = self.original(id).is_some();
-        // dm-232: this photo's own pictures are waited for as long as a look is (a fetch that hangs or a redraw
-        // that never comes must not keep the segment on "Loading preview" for ever).
-        let waiting = on_its_way && view.look_started.elapsed() < LOOK_WAIT;
+        // win-14: this photo's own pictures are waited for as long as one is on its way, with no cut-off: the
+        // original opens by itself only once none is (a wish no draw repeats dies after `WISH_LIVES`, a failed
+        // fetch owes one redraw only, so this ends).
+        let waiting = on_its_way;
         let words = if shown == Some(Shown::Stored) {
             view.words.clone()
         } else {
             chip_label(shown, looking, waiting, original_held)
         };
         if words == "Loading preview" && !std::mem::replace(&mut view.chip_logged, true) {
-            eprintln!(
+            log(format!(
                 "photos: chip loading: look_asked={} look_in_flight={} look_failed={} busy_for={} store_hit={} large={} medium={} setting_enabled={} setting_px={} verdict={} original_held={}",
                 view.asked,
                 view.loading.is_some(),
                 view.failed,
                 on_its_way,
                 shown == Some(Shown::Stored),
-                self.thumbs.picture(&photo.id, ThumbCut::Whole).is_some(),
-                self.thumbs.picture(&photo.id, ThumbCut::WholeMedium).is_some(),
+                self.thumbs.held(&photo.id, ThumbCut::Whole).is_some(),
+                self.thumbs.held(&photo.id, ThumbCut::WholeMedium).is_some(),
                 view.setting.as_ref().map_or("unknown".to_string(), |s| s.enabled.to_string()),
                 view.setting.as_ref().map_or(0, |s| s.px),
                 view.verdict.kind(),
                 original_held,
-            );
+            ));
         }
         if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
             view.log_open();

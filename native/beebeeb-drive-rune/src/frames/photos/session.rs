@@ -750,7 +750,18 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     // An open photo with no stored preview and no thumbnail opens its original by itself, so the stage is a picture.
-    changed |= ui.open_original_for_empty_stage();
+    // win-14: its download is asked in this same poll, while the photo it is for is still the one open (a later
+    // poll could come only after a step, and download the photo before).
+    if ui.open_original_for_empty_stage() {
+        changed = true;
+        if later {
+            let (_, rest) = ui.take_in_intents();
+            for intent in rest {
+                super::route::route(s, tx, intent);
+            }
+        }
+    }
+    let ui = &mut s.photos;
     // What the changes did, first: an open photo that Beebeeb moved to Trash leaves the stage its own way.
     for answer in pumped.answered {
         ui.answered(answer);
