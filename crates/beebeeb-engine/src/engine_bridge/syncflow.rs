@@ -284,7 +284,7 @@ static UNKNOWN_CHECK_STARTED_AT: std::sync::atomic::AtomicI64 = std::sync::atomi
 /// Win-20 (2191 S2, D9): start the check of files of unknown content in the background, never
 /// awaited by the tick (the person's own syncing never waits for it), single-flight, at most every
 /// [`UNKNOWN_CHECK_EVERY_SECS`], and not while the start-up guard still walks the guarded set. It holds
-/// a lease on the engine, which it lets go between chunks once the engine stops.
+/// a lease on the engine, dropped with the check within milliseconds once the engine stops.
 #[cfg(target_os = "windows")]
 fn start_unknown_check(sync_root: &Path) {
     struct Running;
@@ -311,7 +311,14 @@ fn start_unknown_check(sync_root: &Path) {
     let sync_root = sync_root.to_path_buf();
     tokio::spawn(async move {
         let _running = running;
-        check_unknown_content(&lease, &sync_root).await;
+        // A lock or sign-out drains every lease within seconds: the check is dropped as soon as the
+        // engine stops (nothing is half-written: each record is one conditional write), and the lease
+        // goes with it. The local hash runs on a blocking thread, so it never holds this task.
+        tokio::select! {
+            biased;
+            _ = crate::windows_cf::cancelled(&lease) => {}
+            _ = check_unknown_content(&lease, &sync_root) => {}
+        }
     });
 }
 
@@ -447,7 +454,12 @@ async fn check_one_unknown(
         return Ok(UnknownVerdict::Later("a fetch of the file is in flight"));
     };
     let before = file_stamp(path)?;
-    let disk_hash = sha256_file_hex(path)?;
+    let disk_hash = {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || sha256_file_hex(&path))
+            .await
+            .map_err(|e| EngineError::from(anyhow::anyhow!("the local hash did not finish: {e}")))??
+    };
     if file_stamp(path)? != before {
         return Ok(UnknownVerdict::Later("the file changed while it was read"));
     }
