@@ -65,7 +65,7 @@ fn a_yes_asked_before_an_unlock_and_the_away_lock_after_it_opens_nothing() {
     let api = server();
     let (engine, _credentials) = locked_engine(&api.base);
     // App lock is off until the person turns it on (win-22): turned on, the away lock below has something to lock.
-    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap();
+    engine.vault().set_lock_flag(crate::keychain::LockFlag::AppLock, true).unwrap();
     let ask = engine.ask_screen_unlock().expect("a locked screen is claimed");
     opened_by_another_prompt(&engine);
     assert!(!engine.screen_unlock_ask_holds(ask), "another prompt opened the lock");
