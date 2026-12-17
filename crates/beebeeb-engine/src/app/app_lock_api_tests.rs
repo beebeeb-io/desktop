@@ -37,7 +37,7 @@ fn app_lock_is_on_until_a_proof_given_for_that_change_turns_it_off_and_on_asks_n
         engine.set_app_lock_for_at(turn, false, Some(AppLockProof::Password(secret(""))), T0),
         Err(AppLockRefused::ProofNeeded)
     );
-    assert_eq!(stored(&credentials), None);
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
     // Windows Hello verified the person, for this change: off.
     assert_eq!(
         engine.set_app_lock_for_at(turn, false, Some(AppLockProof::PlatformVerified), T0),
