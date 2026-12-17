@@ -391,6 +391,14 @@ impl SettingsUi {
         }
     }
 
+    /// Put the wipe line at `share` of the photo's width.
+    pub fn set_wipe(&mut self, share: f32) {
+        let compare = &mut self.previews.compare;
+        if compare.mode == CompareMode::Wipe {
+            compare.wipe = share.clamp(0.0, 1.0);
+        }
+    }
+
     pub fn flip(&mut self) {
         let compare = &mut self.previews.compare;
         if compare.mode == CompareMode::Flip {
@@ -1058,6 +1066,12 @@ fn photo(ui: &SettingsUi, p: &Previews, t: &Theme) -> El {
                 .range_value(f64::from(compare.wipe * 100.0), 0.0, 100.0)
                 .on_step(|s: &mut State, delta: i32, _: &mut rune::Tx| {
                     s.settings.move_wipe(delta as f32 * WIPE_STEP);
+                })
+                // A press or a drag puts the line under the pointer, also once the drag has left the picture.
+                .on_drag(|s: &mut State, drag: &mut rune::Drag, _| {
+                    if drag.w > 0.0 {
+                        s.settings.set_wipe(drag.x / drag.w);
+                    }
                 })
                 .focusable(true)
                 .focus_ring(2.0, 2.0, t.accent_deep)
