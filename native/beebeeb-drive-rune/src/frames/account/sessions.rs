@@ -113,12 +113,12 @@ fn says(session: &Session) -> String {
     } else {
         session.last_active.clone()
     };
-    format!(
-        "{} \u{00B7} {} \u{00B7} {}",
-        session.apps,
-        country(&session.country),
-        last
-    )
+    let place = country(session.country.trim());
+    [session.apps.as_str(), place.as_str(), last.as_str()]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{00B7} ")
 }
 
 /// The loading page: its own shape in grey, the title there at once. This Mac, then the other devices.
