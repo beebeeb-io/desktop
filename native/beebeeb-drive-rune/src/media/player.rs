@@ -335,7 +335,10 @@ impl Net {
     /// file's size, and the bar said the whole file was there while only its two ends were (win-06, cause 2).
     pub fn record_read(&mut self, offset: u64, len: u32, took_ms: u64) {
         if offset <= self.fetched.saturating_add(START_BYTES) {
-            self.fetched = self.fetched.max(offset.saturating_add(u64::from(len))).min(self.total.max(1));
+            self.fetched = self
+                .fetched
+                .max(offset.saturating_add(u64::from(len)))
+                .min(self.total.max(1));
         }
         let took = took_ms.max(1);
         self.rate_bps = u64::from(len).saturating_mul(1000) / took;
@@ -1155,7 +1158,11 @@ mod opening_tests {
         fn wait_until(&self, what: &str, done: impl Fn(&PlayState) -> bool) {
             let end = Instant::now() + Duration::from_secs(10);
             while !done(&self.state()) {
-                assert!(Instant::now() < end, "timed out waiting for: {what}; {:?}", self.state());
+                assert!(
+                    Instant::now() < end,
+                    "timed out waiting for: {what}; {:?}",
+                    self.state()
+                );
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1177,7 +1184,9 @@ mod opening_tests {
             !state.buffering && state.net.stall_line().as_deref() == Some("Waiting for the network")
         });
         r.gate.go.store(true, Ordering::SeqCst);
-        r.wait_until("the helper asked for", |state| state.refused == Some(Refusal::NoSandbox));
+        r.wait_until("the helper asked for", |state| {
+            state.refused == Some(Refusal::NoSandbox)
+        });
         assert_eq!(r.helpers.load(Ordering::SeqCst), 1);
         r.handle.stop(StopReason::Closed);
     }
@@ -1194,7 +1203,11 @@ mod opening_tests {
         r.wall.0.store(OPENING_LIMIT_MS, Ordering::SeqCst);
         r.wait_until("the refusal", |state| state.refused == Some(Refusal::CouldNotPlay));
         assert_eq!(r.handle.phase(), Phase::Stopped(StopReason::Failed));
-        assert_eq!(r.helpers.load(Ordering::SeqCst), 0, "no helper for an item never opened");
+        assert_eq!(
+            r.helpers.load(Ordering::SeqCst),
+            0,
+            "no helper for an item never opened"
+        );
         r.gate.go.store(true, Ordering::SeqCst);
     }
 

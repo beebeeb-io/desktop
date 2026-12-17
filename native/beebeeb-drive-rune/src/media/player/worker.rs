@@ -863,11 +863,8 @@ impl Worker {
                 None => return Err(Exit::Done),
             };
             self.trace.read_us += Trace::us(reading);
-            self.net.record_read(
-                read.offset,
-                read.len,
-                self.clock.now_ms().saturating_sub(started),
-            );
+            self.net
+                .record_read(read.offset, read.len, self.clock.now_ms().saturating_sub(started));
             self.not_counted(self.clock.now_ms().saturating_sub(started));
             if self.slots.cancelled() {
                 return Err(Exit::Done);
@@ -1239,10 +1236,7 @@ impl Worker {
             phase,
             playing,
             buffering,
-            net: Net {
-                rate_bps: 0,
-                ..net
-            },
+            net: Net { rate_bps: 0, ..net },
             quarter: at_ms / 250,
             length_ms: length.unwrap_or(0),
             no_sound: self
