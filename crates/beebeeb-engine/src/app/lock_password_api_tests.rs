@@ -120,8 +120,6 @@ fn locked_engine(base: &str) -> (Arc<TestEngine>, MemoryCredentials) {
             .store_wrapped_master_key(SecretBytes::new(vec![7; 32]).unwrap())
             .unwrap();
         vault.bind_vault_key_owner(OWNER).unwrap();
-        // App lock is off until the person turns it on (win-22): these tests are about a lock that is on.
-        vault.set_lock_flag(crate::keychain::LockFlag::AppLock, true).unwrap();
         engine
             .acct
             .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
