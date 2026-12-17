@@ -243,9 +243,8 @@ fn the_pane_draws_the_accounts_setting_and_figures_and_nothing_made_up() {
     assert!(p.on);
     assert_eq!((p.size, p.format), (PreviewSize::P1080, PreviewFormat::Jpeg));
     assert_eq!((p.photos.as_str(), p.total.as_str()), ("2", "2.4 GB"));
-    assert_eq!(p.uses, [Some("2.4 GB".to_string()), None, None]);
+    assert_eq!(p.uses, Some("2.4 GB".to_string()));
     assert_eq!(p.on_pc, None);
-    assert!(!p.fallback);
     assert_eq!(p.format_note, None);
     assert_eq!(
         p.weight(PreviewSize::P1080, PreviewFormat::Jpeg).as_deref(),

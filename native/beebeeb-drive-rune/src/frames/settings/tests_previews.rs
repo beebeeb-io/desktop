@@ -179,8 +179,6 @@ fn the_rows_sit_on_the_grid() {
         ("row-previews-size", 44.0),
         ("row-previews-format", 52.0),
         ("row-previews-uses-previews", 44.0),
-        ("row-previews-uses-fallback", 52.0),
-        ("row-previews-uses-grid", 52.0),
         ("row-previews-saved", 52.0),
         ("row-previews-limit", 52.0),
         ("row-previews-rebuild", 52.0),

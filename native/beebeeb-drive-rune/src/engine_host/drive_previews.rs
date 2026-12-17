@@ -5,8 +5,8 @@
 //! What it draws, and from where (every figure the server's or measured on this PC; never a typical size):
 //! - the switch, the size and the format: the ACCOUNT's preview setting (the one the iPhone app reads), through
 //!   [`Engine::photo_previews_for`];
-//! - "What it uses": the account's stored previews (their count and bytes); the fallback and grid-thumbnail rows are
-//!   not drawn (no figure exists for them); "On this PC" is not drawn (this PC keeps no previews yet: PREV-2);
+//! - "What it uses": the account's stored previews (their count and bytes); there are no fallback or grid-thumbnail rows;
+//!   "On this PC" is not drawn (this PC keeps no previews yet: PREV-2);
 //! - the average per size and format: from each stored preview's bytes, where some exist;
 //! - the sample: the newest of the person's own photos on this PC that decodes here, measured on this PC
 //!   ([`Engine::measure_sample_for`]); with none, the picture that ships inside the app.
@@ -636,10 +636,9 @@ impl PreviewsHost {
             measured_on: average(setting.format, setting.px)
                 .map_or(0, |(_, count)| u32::try_from(count).unwrap_or(u32::MAX)),
             total: bytes_words(facts.summary.total_bytes),
-            uses: [Some(bytes_words(facts.summary.total_bytes)), None, None],
+            uses: Some(bytes_words(facts.summary.total_bytes)),
             on_pc: None,
             format_note: (setting.format == Wire::Heic).then_some(HEIC_NOTE),
-            fallback: false,
             notice,
             sample: self
                 .sample

@@ -111,6 +111,20 @@ pub fn sync_word(view: &SyncView) -> Option<&'static str> {
     })
 }
 
+/// The Sync page's words for the view: [`sync_word`], and under "Up to date" the newest change ("Up to date · last
+/// change 2 min ago", as the tray words it: `frames::tray::live::last_change`). The page splits it at " · ". No change
+/// yet (`last_change` is `None`): the bare word, and the card centres its title.
+pub fn sync_line(view: &SyncView, last_change: Option<i64>, now: chrono::DateTime<chrono::Local>) -> String {
+    let word = sync_word(view).unwrap_or("");
+    match last_change {
+        Some(at) if word == words::UP_TO_DATE => format!(
+            "{word} \u{b7} last change {}",
+            crate::frames::tray::live::last_change(at, now)
+        ),
+        _ => word.to_string(),
+    }
+}
+
 /// The b's inputs for the handle's view and the engine's last report (`LiveEngine::status_view`, the flyout reads the
 /// same): not running is the b's "not syncing" (a refused start included); running, before a finished check, its
 /// "checking"; "up to date" only after the engine reported a finished check.

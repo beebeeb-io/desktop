@@ -29,7 +29,6 @@ fn icon_of(kind: UseKind) -> &'static rune::Icon {
         UseKind::Photos => &ic::IMAGE,
         UseKind::Files => &ic::FOLDER,
         UseKind::Previews => &ic::GRID,
-        UseKind::Versions => &ic::CLOCK,
     }
 }
 
@@ -40,7 +39,6 @@ fn title_of(kind: UseKind) -> &'static str {
         UseKind::Photos => "Photos and videos",
         UseKind::Files => "Files",
         UseKind::Previews => "Thumbnails and previews",
-        UseKind::Versions => "Older versions",
     }
 }
 
@@ -386,7 +384,6 @@ mod tests {
             (UseKind::Photos, "Photos and media", "216 GB".into()),
             (UseKind::Files, "Documents", "19 GB".into()),
             (UseKind::Files, "Other files", "1 GB".into()),
-            (UseKind::Versions, "Backups", "1.2 GB".into()),
         ];
         st.previews.used = String::new();
         let rows = use_rows(&st);
@@ -396,8 +393,7 @@ mod tests {
             [
                 "Photos and videos",
                 "Files",
-                "Thumbnails and previews",
-                "Older versions"
+                "Thumbnails and previews"
             ]
         );
         assert_eq!(rows[2].2, None);

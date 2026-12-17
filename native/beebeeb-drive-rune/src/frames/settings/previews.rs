@@ -71,18 +71,15 @@ pub struct Previews {
     pub weights: Vec<(PreviewSize, PreviewFormat, String)>,
     /// How many of the account's photos the average was measured on.
     pub measured_on: u32,
-    /// What it uses of the account's storage: all of it, then previews, fallback previews
-    /// and grid thumbnails. A row with no figure (`None`) is not drawn.
+    /// What it uses of the account's storage: all of it, then the previews. A row with no figure
+    /// (`None`) is not drawn.
     pub total: String,
-    pub uses: [Option<String>; 3],
+    pub uses: Option<String>,
     /// On this PC: what is kept, the limit, and whether every photo fits under it. `None`:
     /// nothing is kept on this PC, and the list is not drawn.
     pub on_pc: Option<OnPc>,
     /// A sentence the Format caption adds (what this PC makes); `None`: the board's caption.
     pub format_note: Option<&'static str>,
-    /// "Made automatically" lists the fallback preview made with HEIC, and says why. `false`:
-    /// neither is drawn (no app makes one).
-    pub fallback: bool,
     /// What the pane says by itself while it holds (previews being made, or why that stopped).
     pub notice: Option<&'static str>,
     /// The person's own photo to compare, measured on this PC. `None`: the picture that ships
@@ -651,42 +648,14 @@ fn apply_buttons(p: &Previews, t: &Theme) -> El {
     buttons_under("buttons-previews-apply", apply, vec![cancel], t)
 }
 
-/// What previews use of the account. A row with no figure is not drawn (the engine has none for fallback previews or
-/// grid thumbnails).
+/// What previews use of the account. A row with no figure is not drawn.
 fn uses_group(p: &Previews, t: &Theme) -> Option<El> {
-    let rows: Vec<El> = [
-        ("row-previews-uses-previews", &ic::IMAGE, "Previews", None),
-        (
-            "row-previews-uses-fallback",
-            &ic::COPY,
-            "Fallback previews",
-            Some("WebP, 720p, for devices that can't open HEIC"),
-        ),
-        (
-            "row-previews-uses-grid",
-            &ic::GRID,
-            "Grid thumbnails",
-            Some("WebP, 384 and 768 px, made for every photo"),
-        ),
-    ]
-    .into_iter()
-    .zip(&p.uses)
-    .enumerate()
-    .filter_map(|(i, ((key, icon, title, desc), value))| {
-        // The fallback preview is made with HEIC only.
-        if i == 1 && !p.fallback {
-            return None;
-        }
-        let mut r = Row::new(icon, title, End::Value(value.clone()?));
-        if let Some(desc) = desc {
-            r = r.description(desc);
-        }
-        Some(grid_row(key, r, t))
-    })
-    .collect();
-    if rows.is_empty() {
-        return None;
-    }
+    let used = p.uses.clone()?;
+    let rows = vec![grid_row(
+        "row-previews-uses-previews",
+        Row::new(&ic::IMAGE, "Previews", End::Value(used)),
+        t,
+    )];
     let mut note = String::from("This counts toward your storage.");
     if p.on {
         note.push_str(&format!(" All {} photos at {}", p.photos, name(p.size, p.format)));
@@ -1407,14 +1376,13 @@ impl BoardPreviews {
                 weights,
                 measured_on: 50,
                 total: "3.1 GB".into(),
-                uses: [Some("2.4 GB".into()), Some("420 MB".into()), Some("300 MB".into())],
+                uses: Some("2.4 GB".into()),
                 on_pc: Some(OnPc {
                     kept: "3.1 GB".into(),
                     limit: "20 GB".into(),
                     all_fit: true,
                 }),
                 format_note: None,
-                fallback: true,
                 notice: None,
                 sample: None,
             },
@@ -1439,14 +1407,9 @@ impl BoardPreviews {
                 on_pc.kept = total;
             }
         }
-        self.previews.uses[0] = Some(match board_kb(size, format) {
+        self.previews.uses = Some(match board_kb(size, format) {
             Some(kb) => words_of(kb * BOARD_PHOTOS),
             None => "Not measured yet".into(),
-        });
-        self.previews.uses[1] = Some(if format == PreviewFormat::Heic {
-            "420 MB".into()
-        } else {
-            "0 MB".into()
         });
         self.previews.size = size;
         self.previews.format = format;

@@ -69,7 +69,6 @@ pub enum UseKind {
     Photos,
     Files,
     Previews,
-    Versions,
 }
 
 /// The Storage pane (DW-0712).
@@ -413,7 +412,6 @@ impl BoardDrive {
                     (UseKind::Photos, "Photos and videos", "216 GB".into()),
                     (UseKind::Files, "Files", "19.5 GB".into()),
                     (UseKind::Previews, "Thumbnails and previews", "3.1 GB".into()),
-                    (UseKind::Versions, "Older versions", "1.2 GB".into()),
                 ],
                 trash: "240 MB".into(),
                 downloaded: KeptOnPc {

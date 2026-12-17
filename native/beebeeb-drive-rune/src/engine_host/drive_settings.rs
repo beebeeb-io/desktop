@@ -174,17 +174,17 @@ mod use_rows_tests {
         let rows = use_rows(&kinds);
         let titles: Vec<&str> = rows.iter().map(|(_, title, _)| *title).collect();
         // Documents and Other are both the Files row: one row, the sum.
-        assert_eq!(titles, ["Backups", "Photos and media", "Documents"]);
-        assert_eq!(rows[2].2, "2 GB", "Documents + Other");
+        assert_eq!(titles, ["Other files", "Photos and media"]);
+        assert_eq!(rows[0].2, "3 GB", "Backups + Documents + Other");
         for (i, title) in titles.iter().enumerate() {
             assert!(!titles[..i].contains(title), "{title} is drawn twice");
         }
         assert!(
-            rows[..2].iter().all(|(_, _, size)| size == "1 GB"),
+            rows[1].2 == "1 GB",
             "the size, without the count"
         );
         // Only "Other" is the rest.
-        for name in ["Backups", "Media", "Documents"] {
+        for name in ["Media", "Documents"] {
             assert_ne!(use_row(name).1, "Other files", "{name}");
         }
     }
@@ -279,6 +279,11 @@ pub trait DriveEngine: Send + Sync + 'static {
     fn storage_info(&self) -> Result<(i64, i64), String>;
     /// How many items the account's Trash holds, as Beebeeb counts them (`Engine::trash_count_for`). BLOCKS.
     fn trash_count(&self, session: SessionGeneration) -> Result<u64, String>;
+    /// The bytes of the files in the account's Trash (`Engine::trash_listing`, the server's rows). `None`: not
+    /// said; Storage keeps the item count then. BLOCKS.
+    fn trash_bytes(&self, _session: SessionGeneration) -> Option<u64> {
+        None
+    }
     fn set_paused(&self, paused: bool) -> Result<(), String>;
     /// Sync anyway: lift the metered hold until the connection changes, and tick now. Never waits.
     fn sync_anyway(&self) {}
@@ -360,6 +365,10 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
     }
     fn trash_count(&self, session: SessionGeneration) -> Result<u64, String> {
         self.trash_count_for(session).map_err(|e| format!("{e:?}"))
+    }
+    fn trash_bytes(&self, session: SessionGeneration) -> Option<u64> {
+        let listing = self.trash_listing().ok().filter(|l| l.session == session)?;
+        Some(listing.items.iter().map(|i| i.size_bytes.max(0) as u64).sum())
     }
     fn storage_info(&self) -> Result<(i64, i64), String> {
         Engine::storage_info(self)
@@ -525,6 +534,8 @@ enum Answer {
     /// Whether sync pauses on a metered network, as the settings file holds it (`None`: not readable).
     Metered(Option<bool>),
     OnThisPc(Option<OnThisPc>),
+    /// The newest change in this PC's history (unix seconds), for the Sync card's "Last change" line.
+    LastChange(Option<i64>),
     /// The preview store's figures (`None`: it does not answer).
     Previews(Option<PreviewFigures>),
     OpenAtLogin(Option<bool>),
@@ -533,7 +544,7 @@ enum Answer {
     /// The account's use and quota, read alone (`None`: Beebeeb did not say).
     Usage(Option<(i64, i64)>),
     /// The Trash's item count (`None`: Beebeeb did not say).
-    Trash(Option<u64>),
+    Trash(Option<u64>, Option<u64>),
     /// A change that did not happen, in words the window says (P2-6).
     Refused(&'static str),
     /// Where a repair ended.
@@ -565,6 +576,10 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     usage: Option<(i64, i64)>,
     /// The Trash's item count as Beebeeb last said it (`None`: not read, or not said).
     trash: Option<u64>,
+    /// The bytes of the files in the Trash as the server listed them (`None`: not read, or not said).
+    trash_bytes: Option<u64>,
+    /// Unix seconds of the newest change in this PC's history, as last read (`None`: none yet, or not read).
+    last_change: Option<i64>,
     /// The Bandwidth pane's limits and traffic, as last read (`None`: not read yet, or not readable).
     bandwidth: Option<(TransferLimits, Option<History>)>,
     /// The settings file's "pause on metered networks"; none until read.
@@ -701,6 +716,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             open_at_login: None,
             usage: None,
             trash: None,
+            trash_bytes: None,
+            last_change: None,
             bandwidth: None,
             metered_pause: None,
             rate: None,
@@ -881,8 +898,6 @@ fn use_row(name: &str) -> (UseKind, &'static str) {
     match name {
         "Media" => (UseKind::Photos, "Photos and media"),
         "Documents" => (UseKind::Files, "Documents"),
-        // Earlier copies of a device's files: the clock glyph.
-        "Backups" => (UseKind::Versions, "Backups"),
         _ => (UseKind::Files, "Other files"),
     }
 }
@@ -1040,6 +1055,17 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         Ask::Read => {
             let started = Instant::now();
             read_local(engine, platform, &account, &send);
+            // The tray's own read of the history; the newest row is the last change.
+            let at = still_for(engine, &account)
+                .then(|| {
+                    let now = chrono::Utc::now().timestamp();
+                    engine
+                        .local_state(|db| super::tray::local_of(db, now, false).rows.iter().map(|r| r.at).max())
+                        .ok()
+                        .flatten()
+                })
+                .flatten();
+            send(Answer::LastChange(at));
             took("the local sizes and the folder tree", waited, started);
         }
         Ask::Usage => {
@@ -1054,7 +1080,12 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
             send(Answer::Insights(insights, usage));
             took("the insights", waited, started);
         }
-        Ask::Trash => send(Answer::Trash(engine.trash_count(session).ok())),
+        Ask::Trash => {
+            let count = engine.trash_count(session).ok();
+            // The size only when there is something in it: an empty Trash is not listed.
+            let bytes = count.filter(|n| *n > 0).and_then(|_| engine.trash_bytes(session));
+            send(Answer::Trash(count, bytes));
+        }
         Ask::Pause(paused) => {
             if engine.set_paused(paused).is_err() {
                 log("drive settings: sync was not paused or resumed (the settings file)");
@@ -1241,6 +1272,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.seen = now;
             self.generation += 1;
             self.on_pc = None;
+            self.last_change = None;
+            self.trash_bytes = None;
             self.previews_fig = None;
             self.open_at_login = None;
             self.usage = None;
@@ -1315,7 +1348,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     }
                 }
                 _ if !mine => {}
-                Answer::Trash(count) => self.trash = count,
+                Answer::Trash(count, bytes) => {
+                    self.trash = count;
+                    self.trash_bytes = bytes;
+                }
                 // Read ahead of the insights: Storage draws its bar on this. The insights' own answer follows.
                 Answer::Usage(usage) => {
                     if usage.is_some() {
@@ -1325,6 +1361,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 Answer::Bandwidth(read) => self.bandwidth = read,
                 Answer::Metered(read) => self.metered_pause = read,
                 Answer::OnThisPc(on_pc) => self.on_pc = on_pc,
+                Answer::LastChange(at) => self.last_change = at,
                 Answer::Previews(fig) => self.previews_fig = fig,
                 Answer::OpenAtLogin(on) => self.open_at_login = on,
                 Answer::Repaired(repair) => self.repair = repair,
@@ -1414,10 +1451,13 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 0.0,
             ],
             kinds: self.use_kinds(mine),
-            trash: self
-                .trash
-                .filter(|_| mine)
-                .map_or_else(String::new, |n| count_words(n as usize, "item", "items")),
+            // The size of what is in it (the frame's); the item count when the server listed no size.
+            trash: self.trash.filter(|_| mine).map_or_else(String::new, |n| {
+                match self.trash_bytes.filter(|b| *b > 0) {
+                    Some(bytes) => size_words(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                    None => count_words(n as usize, "item", "items"),
+                }
+            }),
             downloaded: KeptOnPc {
                 used: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
                 limit: Limit {
@@ -1469,7 +1509,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         let view = self.engine.view();
         let mine = self.mine();
         let on_pc = self.on_pc.filter(|_| mine);
-        let says = super::sync::sync_word(&view).unwrap_or("").to_string();
+        let says = super::sync::sync_line(&view, self.last_change.filter(|_| mine), chrono::Local::now());
         SyncPane {
             in_explorer: view.explorer == Explorer::Added,
             finder_ready: self.engine.finder_ready(),
