@@ -173,13 +173,14 @@ mod use_rows_tests {
         let kinds: Vec<KindShare> = names.iter().map(|name| share(name, "1 GB \u{b7} 2 files")).collect();
         let rows = use_rows(&kinds);
         let titles: Vec<&str> = rows.iter().map(|(_, title, _)| *title).collect();
-        assert_eq!(titles, ["Backups", "Photos and media", "Documents", "Other files"]);
-        assert_eq!(rows.len(), kinds.len(), "a row for every kind");
+        // Documents and Other are both the Files row: one row, the sum.
+        assert_eq!(titles, ["Backups", "Photos and media", "Documents"]);
+        assert_eq!(rows[2].2, "2 GB", "Documents + Other");
         for (i, title) in titles.iter().enumerate() {
             assert!(!titles[..i].contains(title), "{title} is drawn twice");
         }
         assert!(
-            rows.iter().all(|(_, _, size)| size == "1 GB"),
+            rows[..2].iter().all(|(_, _, size)| size == "1 GB"),
             "the size, without the count"
         );
         // Only "Other" is the rest.
@@ -199,7 +200,15 @@ mod use_rows_tests {
         let rows = use_rows(&kinds);
         let titles: Vec<&str> = rows.iter().map(|(_, title, _)| *title).collect();
         assert_eq!(titles, ["Other files", "Photos and media"]);
-        assert_eq!(rows[0].2, "225 GB");
+        assert_eq!(rows[0].2, "225.1 GB", "the rest is summed");
+    }
+
+    /// Documents and Other are one Files row: the sum (frame: 234.4 MB + 52.7 MB = 287.1 MB).
+    #[test]
+    fn files_row_is_the_sum_of_other_and_documents() {
+        let rows = use_rows(&[share("Other", "234.4 MB \u{b7} 9 files"), share("Documents", "52.7 MB \u{b7} 3 files")]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "287.1 MB");
     }
 }
 
@@ -878,17 +887,48 @@ fn use_row(name: &str) -> (UseKind, &'static str) {
     }
 }
 
-/// Storage's rows from the insights' kinds, in their order (largest first), each with its size. Two rows never
-/// share a title: a second kind that would take a title already drawn is left out.
+/// Bytes in a size as `size_words` writes it ("234.4 MB", "940 bytes"); 0 when it is not one.
+fn words_bytes(words: &str) -> f64 {
+    let mut parts = words.split_whitespace();
+    let (Some(n), Some(unit)) = (parts.next(), parts.next()) else {
+        return 0.0;
+    };
+    let scale = match unit {
+        "TB" => 1e12,
+        "GB" => 1e9,
+        "MB" => 1e6,
+        "KB" => 1e3,
+        "bytes" => 1.0,
+        _ => return 0.0,
+    };
+    n.replace(',', "").parse::<f64>().unwrap_or(0.0) * scale
+}
+
+/// Storage's rows from the insights' kinds, in their order (largest first), each with its size. Kinds that share a
+/// row (Documents and Other files are both "Files") are one row with the SUM of their sizes.
 fn use_rows(kinds: &[KindShare]) -> Vec<(UseKind, &'static str, String)> {
     let mut rows: Vec<(UseKind, &'static str, String)> = Vec::new();
+    let mut bytes: Vec<f64> = Vec::new();
+    let mut merged: Vec<u32> = Vec::new();
     for k in kinds {
         let (kind, title) = use_row(&k.name);
-        if rows.iter().any(|(_, drawn, _)| *drawn == title) {
-            continue;
-        }
         let size = k.says.split(" \u{b7} ").next().unwrap_or_default().to_string();
-        rows.push((kind, title, size));
+        match rows.iter().position(|(drawn, _, _)| *drawn == kind) {
+            Some(i) => {
+                bytes[i] += words_bytes(&size);
+                merged[i] += 1;
+            }
+            None => {
+                bytes.push(words_bytes(&size));
+                merged.push(1);
+                rows.push((kind, title, size));
+            }
+        }
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        if merged[i] > 1 {
+            row.2 = size_words(bytes[i].round() as i64);
+        }
     }
     rows
 }
