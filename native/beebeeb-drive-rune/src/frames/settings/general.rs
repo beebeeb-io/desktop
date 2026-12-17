@@ -1,177 +1,376 @@
-//! General (DW-0701), with a new version available (DW-0781), and the Theme menu open (DW-0787).
+//! General (A-general): Appearance and startup, Updates and about, Help, on the grid kit. The update card sits above
+//! them while a newer version is on offer (A-general-update); the Theme and Release channel menus, the release notes
+//! and the report dialog open over the page.
+//!
+//! Every control keeps what it did on the old page (GEN-01..04, GEN-08..11, ABT-02..05, SYN-06); only its place, its
+//! row end and its words changed. Privacy, Export my data and Storage location left General (Account and Storage
+//! have them). The one-press update rule stays: ONE "Restart to update" (FRAMES.md).
 
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
+use crate::ui::kit;
+use crate::ui::menu::{self, Entry};
 use crate::ui::settings_controls::{self as controls, Emphasis};
-use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
+use crate::ui::settings_grid::{self as grid_kit, grid, End, Header, Row};
+use crate::ui::settings_list::{self as lists, Item};
 use crate::ui::settings_notice as notices;
-use crate::ui::settings_shell as shell;
+use crate::ui::skin::{self, Skin};
 use crate::State;
-use rune::El;
+use rune::{col, el, row as hrow, Align, El, Side, Tx};
 
 use super::diagnostics::{self, Bundle};
-use super::source::{Press, Update, UPDATE_CAPTION};
-use super::{Dialog, Intent, MenuKind, SettingsUi, support};
+use super::source::{Os, Press, Update, UpdateCheck, UPDATE_CAPTION};
+use super::{Dialog, Intent, Menu, MenuKind, SettingsUi, support};
 use crate::engine_host::drive_settings::tools::Topic;
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 
-/// Where the Theme menu drops, from its row's top-left corner: over its pop-up button, the
-/// board's place (DW-0787: the menu at 700, 118 over the row at 254, 115).
-const THEME_MENU_AT: (f32, f32) = (446.0, 3.0);
+const UPDATES_LINE: &str = "Beebeeb checks for updates at launch and every 4 hours.";
+const NO_UPDATER_SUB: &str = "Unavailable in this test build";
 
-/// The pane, and the menu over it when one is open.
+/// The points the open menus hang from: the pop-up end of their rows.
+pub const THEME_ANCHOR: &str = "row-general-theme-menu-at";
+pub const CHANNEL_ANCHOR: &str = "row-general-channel-menu-at";
+/// The menus are as wide as the board draws them (268 at 2x).
+const MENU_W: f32 = 134.0;
+
+/// The OS this page speaks of: the skin's (a `--skin win` render says Windows on a Mac too).
+fn os() -> Os {
+    match skin::current() {
+        Skin::Mac => Os::Mac,
+        Skin::Windows => Os::Windows,
+    }
+}
+
+/// "Follows macOS" (the row's line has no full stop on the frames).
+fn theme_says(ui: &SettingsUi) -> String {
+    ui.source.general().theme.says_on(os()).trim_end_matches('.').to_string()
+}
+
+fn starts_with() -> &'static str {
+    match os() {
+        Os::Windows => "Beebeeb starts with Windows",
+        Os::Mac => "Beebeeb starts with macOS",
+        Os::Other => "Beebeeb starts with the system",
+    }
+}
+
+/// Check for updates' second line: where the check stands, without a closing full stop.
+fn check_says(ui: &SettingsUi, version: &str) -> String {
+    let a = ui.source.about();
+    match &a.check {
+        UpdateCheck::Checking => "Checking…".into(),
+        UpdateCheck::Failed => "Couldn't check for updates. Try again in a moment".into(),
+        UpdateCheck::Working(words) => words.clone(),
+        UpdateCheck::Checked(_) => match ui.source.general().update {
+            Update::Available { .. } => format!("Version {version} · update available"),
+            Update::Current => format!("Version {version} · up to date"),
+        },
+    }
+}
+
+/// The pane, and the menu or dialog over it when one is open.
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let g = ui.source.general();
-    let menu_open = ui.menu.is_some_and(|m| m.kind == MenuKind::Theme);
+    let a = ui.source.about();
+    let live = ui.source.updates_available();
 
-    let appearance = lists::roving_list(
-        0,
-        Some("Appearance"),
-        vec![super::menu_keys(
-            lists::item(
-                0,
-                0,
-                &Item::new(Some(&ic::THEME), "Theme")
-                    .sub(g.theme.says())
-                    .trailing(Trailing::Pop {
-                        choice: g.theme.label().into(),
-                        open: menu_open,
-                        menu_at: THEME_MENU_AT,
-                    })
-                    .role(Role::PopUp),
-                t,
-            )
-            .on_press(|s: &mut State| s.settings.toggle_menu(MenuKind::Theme)),
-            MenuKind::Theme,
-        )],
-        None,
-        t,
-    );
-
-    let help = lists::roving_list(
-        1,
-        Some("Help"),
+    // Appearance and startup.
+    let login = ui.drive.sync().open_at_login;
+    let appearance = grid_kit::group(
+        "group-general-appearance",
+        Some("Appearance and startup"),
         vec![
-            lists::item(1, 0, &Item::new(Some(&ic::INFO), "Show the guide again").opens(), t)
-                .on_press(|s: &mut State| super::go(s, "DW-0380")),
-            lists::item(
-                1,
-                1,
-                &Item::new(Some(&ic::CHAT), "Help and report a problem").opens(),
+            super::menu_keys(
+                grid_kit::row(
+                    "row-general-theme",
+                    Row::new(
+                        &ic::THEME,
+                        "Theme",
+                        End::Menu {
+                            choice: g.theme.label().into(),
+                            menu_at: THEME_ANCHOR.into(),
+                        },
+                    )
+                    .description(theme_says(ui)),
+                    t,
+                )
+                .on_press(|s: &mut State| s.settings.toggle_menu(MenuKind::Theme)),
+                MenuKind::Theme,
+            ),
+            grid_kit::row(
+                "row-general-login",
+                Row::new(&ic::POWER, "Open Beebeeb when you log in", End::Switch { on: login, enabled: true })
+                    .description(starts_with()),
                 t,
             )
-            .on_press(|s: &mut State| super::go(s, "DW-0782")),
-            lists::item(
-                1,
-                2,
-                &Item::new(Some(&ic::ACTIVITY), "Diagnostics")
-                    .sub("App activity and a support bundle")
-                    .opens(),
-                t,
-            )
-            .on_press(|s: &mut State| super::go(s, "DW-0790")),
+            .on_press(move |s: &mut State| s.settings.drive.set_open_at_login(!login)),
         ],
         None,
         t,
     );
 
-    let privacy = lists::roving_list(
-        2,
-        Some("Privacy and data"),
-        vec![
-            lists::item(
-                2,
-                0,
-                &Item::new(Some(&ic::SHIELD), "Privacy")
-                    .trailing(Trailing::External)
-                    .role(Role::Link),
-                t,
-            )
-            .on_press(|s: &mut State| s.settings.ask(Intent::Open("privacy"))),
-            lists::item(
-                2,
-                1,
-                &Item::new(Some(&ic::DOWNLOAD_TRAY), "Export my data")
-                    .trailing(Trailing::External)
-                    .role(Role::Link)
-                    .ruled(),
-                t,
-            )
-            .on_press(|s: &mut State| s.settings.ask(Intent::Open("export-my-data"))),
-            lists::item(
-                2,
-                2,
-                &Item::new(Some(&ic::GLOBE), "Storage location")
-                    .trailing(Trailing::Value(g.storage_location.clone()))
-                    .opens(),
-                t,
-            )
-            .on_press(|s: &mut State| super::go(s, "DW-0788")),
-        ],
-        None,
-        t,
-    );
-
-    let version = match &g.update {
-        Update::Current => format!("Version {}", g.version),
-        Update::Available { .. } => format!("{} · update available", g.version),
-    };
-    let about = lists::roving_list(
-        3,
-        Some("About"),
-        vec![
-            lists::item(
-                3,
-                0,
-                &Item::new(Some(&ic::DOCUMENT), "Terms and privacy policy")
-                    .trailing(Trailing::External)
-                    .role(Role::Link),
-                t,
-            )
-            .on_press(|s: &mut State| s.settings.ask(Intent::Web("terms-and-privacy-policy"))),
-            lists::item(
-                3,
-                1,
-                &Item::new(Some(&ic::LAPTOP), "About Beebeeb")
-                    .trailing(Trailing::Value(version))
-                    .opens(),
-                t,
-            )
-            .on_press(|s: &mut State| super::go(s, "DW-0751")),
-        ],
-        None,
-        t,
-    );
-
-    let mut children = vec![shell::heading("General", None, t), appearance];
-    if let Update::Available { version, press, says } = &g.update {
-        // The one primary action of this view: Amber. One press, Restart to update: download, check, install (owner
-        // ruling 2026-11-15); while it is worked on the button waits and the banner says the step it is at.
-        let press = *press;
-        let mut action = controls::button(0, press.label(), None, Emphasis::Primary, t);
-        action = if press == Press::Wait {
-            action.disabled(true).focusable(false)
-        } else {
-            action.on_press(move |s: &mut State| s.settings.press_update(press))
-        };
-        children.push(controls::banner(
-            0,
+    // Updates and about. A build with no updater shows the rows, disabled, and says why.
+    let checking = matches!(a.check, UpdateCheck::Checking | UpdateCheck::Working(_));
+    let mut check = grid_kit::row(
+        "row-general-check",
+        Row::new(
             &ic::DOWNLOAD_TRAY,
-            &format!("Version {version} is available"),
-            says.as_deref().unwrap_or(UPDATE_CAPTION),
-            Some(action),
+            "Check for updates",
+            End::Button {
+                label: "Check now".into(),
+                asks: false,
+            },
+        )
+        .description(if live { check_says(ui, &g.version) } else { NO_UPDATER_SUB.into() }),
+        t,
+    );
+    check = if !live || checking {
+        check.disabled(true).focusable(false)
+    } else {
+        check.on_press(|s: &mut State| s.settings.check_for_updates())
+    };
+    let mut channel = grid_kit::row(
+        "row-general-channel",
+        Row::new(
+            &ic::SYNC,
+            "Release channel",
+            End::Menu {
+                choice: a.channel.label().into(),
+                menu_at: CHANNEL_ANCHOR.into(),
+            },
+        )
+        .description(if live { a.channel.says().trim_end_matches('.').to_string() } else { NO_UPDATER_SUB.into() }),
+        t,
+    );
+    channel = if live {
+        channel.on_press(|s: &mut State| s.settings.toggle_menu(MenuKind::Channel))
+    } else {
+        channel.disabled(true).focusable(false)
+    };
+    let mut rows = vec![check];
+    // The release notes open only where the source has notes (a newer version on offer): no dead row otherwise.
+    let notes_open = ui.source.opens("DW-0789b") && matches!(g.update, Update::Available { .. });
+    if notes_open {
+        rows.push(
+            grid_kit::row(
+                "row-general-notes",
+                Row::new(
+                    &ic::DOCUMENT,
+                    "Release notes",
+                    End::Button {
+                        label: "Show".into(),
+                        asks: false,
+                    },
+                )
+                .description(format!("What changed in {}", a.notes.version)),
+                t,
+            )
+            .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::ReleaseNotes)),
+        );
+    }
+    rows.push(super::menu_keys(channel, MenuKind::Channel));
+    // The chosen channel is behind this Mac's version: said, nothing is installed and nothing is offered.
+    if let Some(older) = &a.older {
+        rows.push(grid_kit::row(
+            "row-general-older",
+            Row::new(
+                &ic::INFO,
+                format!("Newest on {}", older.channel.label()),
+                End::Value(older.version.clone()),
+            )
+            .description(format!(
+                concat!("Older than the one on ", beebeeb_engine::device_word!(), ", from {}. Nothing is installed"),
+                older.from.label()
+            )),
             t,
         ));
     }
-    children.extend([help, privacy, about]);
+    rows.push(
+        grid_kit::row(
+            "row-general-about",
+            Row::new(&ic::INFO, "About Beebeeb", End::Arrow(None)).description("Version details, source code and licences"),
+            t,
+        )
+        .on_press(|s: &mut State| super::go(s, "DW-0751")),
+    );
+    rows.push(
+        grid_kit::row(
+            "row-general-terms",
+            Row::new(&ic::DOCUMENT, "Terms and privacy policy", End::External).description("Opens on beebeeb.io"),
+            t,
+        )
+        .on_press(|s: &mut State| s.settings.ask(Intent::Web("terms-and-privacy-policy"))),
+    );
+    let updates = grid_kit::group(
+        "group-general-updates",
+        Some("Updates and about"),
+        rows,
+        Some(if live { UPDATES_LINE } else { super::about::NO_UPDATER_LINE }),
+        t,
+    );
 
-    let menu = super::menu_overlay(ui, MenuKind::Theme, t);
+    let help = grid_kit::group(
+        "group-general-help",
+        Some("Help"),
+        vec![
+            grid_kit::row(
+                "row-general-report",
+                Row::new(
+                    &ic::CHAT,
+                    "Help and report a problem",
+                    End::Button {
+                        label: "Report".into(),
+                        asks: true,
+                    },
+                )
+                .description("Tell us what went wrong"),
+                t,
+            )
+            .on_press(|s: &mut State| super::go(s, "DW-0782")),
+            grid_kit::row(
+                "row-general-diagnostics",
+                Row::new(&ic::ACTIVITY, "Diagnostics", End::Arrow(None)).description("App activity and a support bundle"),
+                t,
+            )
+            .on_press(|s: &mut State| super::go(s, "DW-0790")),
+            grid_kit::row(
+                "row-general-guide",
+                Row::new(
+                    &ic::LAPTOP,
+                    "Show the guide again",
+                    End::Button {
+                        label: "Show".into(),
+                        asks: false,
+                    },
+                )
+                .description("The short tour from when you started"),
+                t,
+            )
+            .on_press(|s: &mut State| super::go(s, "DW-0380")),
+        ],
+        None,
+        t,
+    );
+
+    let mut body = Vec::new();
+    if let Update::Available { version, press, says } = &g.update {
+        body.push(update_card(version, *press, says.as_deref(), t));
+    }
+    body.extend([appearance, updates, help]);
+
     let overlay = match ui.dialog {
         Some(Dialog::ReportProblem) => Some(report_problem(ui, t)),
+        Some(Dialog::ReleaseNotes) => Some(super::about::release_notes(ui, t)),
         // A menu in front of the pane wins; else what went wrong (or "Copied") is said over the pane (GEN-11).
-        _ => menu.or_else(|| ui.toast.map(|words| notices::toast(0, words, t))),
+        _ => menu_over(ui, t).or_else(|| ui.toast.map(|words| notices::toast(0, words, t))),
     };
-    (shell::pane(children, t), overlay)
+    let header = Header::new("General").description("How Beebeeb looks, starts and updates, and where to get help.");
+    (grid_kit::page(header, body, t), overlay)
+}
+
+/// The update card: the one primary action of this view, Amber. One press, Restart to update: download, check,
+/// install (owner ruling 2026-11-15); while it is worked on the button waits and the line says the step it is at.
+/// After a step failed the symbol is red and the button says Try again.
+fn update_card(version: &str, press: Press, says: Option<&str>, t: &Theme) -> El {
+    let failed = press == Press::Retry;
+    let mut action = controls::button(0, press.label(), None, Emphasis::Primary, t);
+    action = if press == Press::Wait {
+        action.disabled(true).focusable(false)
+    } else {
+        action.on_press(move |s: &mut State| s.settings.press_update(press))
+    };
+    let symbol = if failed {
+        el().key("summary-update-symbol")
+            .w(grid::SYMBOL)
+            .h(grid::SYMBOL)
+            .radius(10.0)
+            .fill(t.red.alpha(0.08))
+            .box_shadow(kit::ring(1.0, t.red.alpha(0.30)))
+            .center()
+            .child(kit::glyph(
+                "summary-update-symbol-icon",
+                &ic::WARN_CIRCLE,
+                20.0,
+                crate::theme::tokens::red_text(t.dark),
+            ))
+    } else {
+        el().key("summary-update-symbol")
+            .w(grid::SYMBOL)
+            .h(grid::SYMBOL)
+            .radius(10.0)
+            .fill(t.paper3)
+            .center()
+            .child(kit::glyph("summary-update-symbol-icon", &ic::DOWNLOAD_TRAY, 20.0, t.text))
+    };
+    hrow()
+        .key("summary-update")
+        .w_full()
+        .px(grid::SUMMARY_PAD)
+        .py(grid::SUMMARY_PAD)
+        .gap(14.0)
+        .center_y()
+        .radius(grid::CARD_RADIUS)
+        .fill(t.card)
+        .box_shadow(kit::ring(kit::HAIR, t.separator))
+        .child(symbol)
+        .child(
+            col()
+                .key("summary-update-text")
+                .grow(1.0)
+                .min_w(0.0)
+                .child(kit::label(
+                    "summary-update-title",
+                    format!("Version {version} is available"),
+                    grid::SUMMARY_TITLE,
+                    t.text,
+                ))
+                .child(
+                    kit::label(
+                        "summary-update-line",
+                        says.unwrap_or(UPDATE_CAPTION),
+                        grid::PAGE_DESC,
+                        t.text_secondary,
+                    )
+                    .wrap(),
+                ),
+        )
+        .child(el().key("summary-update-button").child(action))
+}
+
+/// The open Theme or Release channel menu, hung from its row's pop-up button (right edges level, 5 below).
+fn menu_over(ui: &SettingsUi, t: &Theme) -> Option<El> {
+    let open = ui.menu.filter(|m| matches!(m.kind, MenuKind::Theme | MenuKind::Channel))?;
+    let now = ui.chosen(open.kind);
+    let entries: Vec<Entry> = open
+        .kind
+        .labels()
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| Entry::check(label, label, i == now))
+        .collect();
+    let anchor = if open.kind == MenuKind::Theme { THEME_ANCHOR } else { CHANNEL_ANCHOR };
+    Some(
+        menu::menu_compact(
+            "menu-0",
+            open.kind.name(),
+            MENU_W,
+            &entries,
+            Some(open.hot),
+            t,
+            |s: &mut State, i: usize, _: &mut Tx| {
+                if let Some(m) = s.settings.menu {
+                    s.settings.choose(m.kind, i);
+                }
+            },
+            |s: &mut State, i: usize| {
+                if let Some(m) = s.settings.menu {
+                    s.settings.menu = Some(Menu { kind: m.kind, hot: i });
+                }
+            },
+            |s: &mut State, _: &mut Tx| s.settings.menu = None,
+        )
+        .anchored(anchor, Side::Bottom, Align::End, 5.0),
+    )
 }
 
 /// Report a problem (DW-0782): what the support bundle holds and leaves out, before it is saved; the person sends the
