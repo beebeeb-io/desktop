@@ -412,6 +412,10 @@ const TICK: Duration = Duration::from_millis(10);
 const OPEN_WAIT_MS: u64 = 10_000;
 /// Every want answered within 5 s.
 const ANSWER_WAIT_MS: u64 = 5_000;
+#[cfg(test)]
+const OPENING_LIMIT_MS: u64 = 60_000;
+#[cfg(test)]
+const OPENING_WAITING_AFTER_MS: u64 = 5_000;
 /// The helper's first frame or PCM within 20 s: a cold decoder start on a slow PC took more than 5 s (the Windows test machine, RC1).
 const FIRST_ANSWER_WAIT_MS: u64 = 20_000;
 /// The longest recording or video the player accepts: 48 h.
@@ -1013,3 +1017,190 @@ fn with_item(item: MediaItem, mut queue: Vec<MediaItem>) -> (Vec<MediaItem>, usi
 #[cfg(test)]
 #[path = "player_tests.rs"]
 mod tests;
+
+/// win-13: what reaches the screen while the item opens and its first reads run (win-06's causes 1, 2 and 3).
+#[cfg(test)]
+mod opening_tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    use beebeeb_engine::account::SessionGeneration;
+
+    use super::*;
+
+    /// Guus's file: 367 MB, a phone `.MOV` with its index at the end.
+    const LEN: u64 = 367_000_000;
+
+    /// The wall clock, still until a test moves it.
+    #[derive(Default)]
+    struct Wall(AtomicU64);
+
+    impl Clock for Wall {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Holds the open (when asked) and every read until `go` (a read also ends on the run's cancel).
+    #[derive(Default)]
+    struct Gate {
+        go: AtomicBool,
+    }
+
+    struct HeldBytes(Arc<Gate>);
+
+    impl MediaBytes for HeldBytes {
+        fn len(&self) -> u64 {
+            LEN
+        }
+
+        fn read_at(&mut self, _offset: u64, len: u32, cancel: &AtomicBool) -> Result<Zeroizing<Vec<u8>>, ()> {
+            while !self.0.go.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Zeroizing::new(vec![0; len as usize]))
+        }
+    }
+
+    struct HeldOpener {
+        gate: Arc<Gate>,
+        hold_open: bool,
+    }
+
+    impl MediaOpener for HeldOpener {
+        fn open(&self, _file_id: &str) -> Result<Box<dyn MediaBytes>, Refusal> {
+            while self.hold_open && !self.gate.go.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Box::new(HeldBytes(Arc::clone(&self.gate))))
+        }
+    }
+
+    /// Counts the helpers asked for, and starts none.
+    struct NoHelper(Arc<AtomicUsize>);
+
+    impl LinkFactory for NoHelper {
+        fn start(&self) -> Result<Box<dyn Link>, Refusal> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Refusal::NoSandbox)
+        }
+    }
+
+    struct Mute;
+
+    impl AudioFactory for Mute {
+        fn start(&self, _rate_hint: u32) -> Result<Box<dyn AudioSink>, AudioError> {
+            Err(AudioError::NoDevice)
+        }
+    }
+
+    struct Rig {
+        handle: PlayerHandle,
+        wall: Arc<Wall>,
+        gate: Arc<Gate>,
+        helpers: Arc<AtomicUsize>,
+    }
+
+    fn rig(hold_open: bool) -> Rig {
+        let gate = Arc::new(Gate::default());
+        let helpers = Arc::new(AtomicUsize::new(0));
+        let wall = Arc::new(Wall::default());
+        let handle = PlayerHandle::new(
+            Arc::new(HeldOpener {
+                gate: Arc::clone(&gate),
+                hold_open,
+            }),
+            Arc::new(NoHelper(Arc::clone(&helpers))),
+            Arc::new(Mute),
+            None,
+            VideoSurface::new(),
+        );
+        handle.set_clock(wall.clone());
+        handle
+            .open(
+                MediaItem {
+                    file_id: "mov".into(),
+                    kind: KindHint::Video,
+                    length_ms: 0,
+                    press: Press {
+                        session: SessionGeneration::for_test(1),
+                        account: None,
+                    },
+                },
+                Vec::new(),
+            )
+            .expect("the worker starts");
+        Rig {
+            handle,
+            wall,
+            gate,
+            helpers,
+        }
+    }
+
+    impl Rig {
+        fn state(&self) -> PlayState {
+            self.handle.state().expect("a state")
+        }
+
+        fn wait_until(&self, what: &str, done: impl Fn(&PlayState) -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !done(&self.state()) {
+                assert!(Instant::now() < end, "timed out waiting for: {what}; {:?}", self.state());
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Cause 1: the size and the buffering line are on the screen while the first reads run, before the helper is
+    /// started; a quiet network then says so; the run goes on to the helper once the reads end.
+    #[test]
+    fn the_buffering_line_shows_while_the_first_reads_run() {
+        let r = rig(false);
+        r.wait_until("the size, before the first reads end", |state| state.net.total == LEN);
+        let state = r.state();
+        assert_eq!(r.handle.phase(), Phase::Opening);
+        assert!(state.buffering && state.refused.is_none());
+        assert_eq!(state.net.buffering_line(), "Buffering 0 MB of 8 MB");
+        assert_eq!(r.helpers.load(Ordering::SeqCst), 0, "no helper yet");
+        r.wall.0.store(OPENING_WAITING_AFTER_MS, Ordering::SeqCst);
+        r.wait_until("waiting for the network", |state| {
+            !state.buffering && state.net.stall_line().as_deref() == Some("Waiting for the network")
+        });
+        r.gate.go.store(true, Ordering::SeqCst);
+        r.wait_until("the helper asked for", |state| state.refused == Some(Refusal::NoSandbox));
+        assert_eq!(r.helpers.load(Ordering::SeqCst), 1);
+        r.handle.stop(StopReason::Closed);
+    }
+
+    /// Cause 3: an open that does not answer says "Waiting for the network" within a second, and is refused at its
+    /// limit; no helper is started for it.
+    #[test]
+    fn a_silent_open_waits_for_the_network_then_is_refused_at_its_limit() {
+        let r = rig(true);
+        r.wall.0.store(STALL_AFTER_MS, Ordering::SeqCst);
+        r.wait_until("waiting for the network", |state| {
+            state.net.total == 0 && state.net.stall_line().as_deref() == Some("Waiting for the network")
+        });
+        r.wall.0.store(OPENING_LIMIT_MS, Ordering::SeqCst);
+        r.wait_until("the refusal", |state| state.refused == Some(Refusal::CouldNotPlay));
+        assert_eq!(r.handle.phase(), Phase::Stopped(StopReason::Failed));
+        assert_eq!(r.helpers.load(Ordering::SeqCst), 0, "no helper for an item never opened");
+        r.gate.go.store(true, Ordering::SeqCst);
+    }
+
+    /// Cause 2: the index read at a `.MOV`'s end does not fill the bar; reads from the start do.
+    #[test]
+    fn the_index_read_at_a_movs_end_does_not_fill_the_bar() {
+        let mut net = Net::new(LEN);
+        net.record_read(0, 65_536, 10);
+        net.record_read(LEN - 1_000_000, 1_000_000, 10);
+        assert_eq!(net.fetched, 65_536);
+        assert!(net.buffered_part() < 0.01);
+        assert_eq!(net.buffering_line(), "Buffering 0 MB of 8 MB");
+        net.record_read(65_536, 4_000_000, 10);
+        assert_eq!(net.fetched, 4_065_536);
+    }
+}
