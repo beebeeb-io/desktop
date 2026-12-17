@@ -229,6 +229,10 @@ fn regression_1640_fetch(db: &StateDb, file_id: &str, version: i64, plaintext: &
 /// One tick's reconcile of a placeholder that is partly on disk (`RECALL_ON_DATA_ACCESS`):
 /// the decode reads it as cloud-only.
 fn regression_1640_tick_partly_on_disk(db: &StateDb, file_id: &str) {
+    // Win-20: a fetch whose transfer never ended stays `Downloading`; the tick's settle step reads the
+    // partly-on-disk placeholder as cloud-only (`syncflow::settle_ended_downloads`).
+    db.set_status_if(file_id, FileStatus::Downloading, FileStatus::CloudOnly)
+        .unwrap();
     let row = db.get_file(file_id).unwrap().unwrap();
     let (status, _) = crate::state_db::decode_os_state(0x0040_0000, row.status);
     assert_eq!(status, Some(FileStatus::CloudOnly), "precondition: the decode");
