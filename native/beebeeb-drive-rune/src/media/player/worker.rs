@@ -140,6 +140,9 @@ pub(super) struct Worker {
     /// The codec the first helper named in its `NoSystemDecoder` (the restart's reason): the second helper failing
     /// before `Opened` is this PC not playing that format, said as such (win-13), not "may be damaged".
     system_codec: Option<Codec>,
+    /// The wall-clock time of the press (taken on the press's thread): the open's limit and its waiting line count
+    /// from here.
+    pressed_ms: u64,
     slots: Arc<Slots>,
     commands: mpsc::Receiver<Cmd>,
     previous: Option<thread::JoinHandle<()>>,
@@ -195,6 +198,7 @@ impl Worker {
     pub(super) fn new(start: Start) -> Worker {
         let length_ms = start.item.length_ms;
         let video = start.item.kind == KindHint::Video;
+        let pressed_ms = start.clock.now_ms();
         Worker {
             generation: start.generation,
             player: start.player,
@@ -210,6 +214,7 @@ impl Worker {
             profile: Profile::default(),
             starts: 0,
             system_codec: None,
+            pressed_ms,
             slots: start.slots,
             commands: start.commands,
             previous: start.previous,
@@ -335,7 +340,7 @@ impl Worker {
     /// network" when nothing came for a while; at [`OPENING_LIMIT_MS`] "This file could not be played.". A stop is
     /// seen within a tick; the thread's reads end on the run's cancel, and what it opened is dropped with its answer.
     fn open_watched(&mut self) -> Result<(Box<dyn MediaBytes>, Option<u64>), Exit> {
-        let started = self.clock.now_ms();
+        let started = self.pressed_ms;
         let progress = Arc::new(Mutex::new(Progress {
             net: Net::default(),
             last_ms: started,
