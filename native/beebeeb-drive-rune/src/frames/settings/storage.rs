@@ -21,7 +21,7 @@ use crate::State;
 use rune::tok::Family;
 use rune::{col, el, row as hrow, El};
 
-use super::drive::{Control, Insights, Kept, KeptOnPc, UseKind};
+use super::drive::{Insights, Kept, UseKind};
 use super::{Dialog, SettingsUi};
 
 fn icon_of(kind: UseKind) -> &'static rune::Icon {
@@ -33,10 +33,43 @@ fn icon_of(kind: UseKind) -> &'static rune::Icon {
     }
 }
 
-/// The "Thumbnails and previews" row has a true figure only when previews report a size and a limit: otherwise it
-/// would read " of 0 GB", so it stays out.
-fn previews_row_shown(shows: bool, previews: &KeptOnPc) -> bool {
-    shows && !previews.used.is_empty() && previews.limit.max_gb > 0
+/// The title each kind has on the frame (A-storage): the source may word a kind its own way ("Photos and media",
+/// "Documents", "Other files", "Backups"), the page says the frame's words.
+fn title_of(kind: UseKind) -> &'static str {
+    match kind {
+        UseKind::Photos => "Photos and videos",
+        UseKind::Files => "Files",
+        UseKind::Previews => "Thumbnails and previews",
+        UseKind::Versions => "Older versions",
+    }
+}
+
+/// The rows of "What uses your space": one per kind, in the source's order, with the frame's words. "Thumbnails and
+/// previews" is always there (it opens its sub-page), after Files when the source did not list it; its size is the
+/// kind's own, else what previews report, else none.
+fn use_rows(st: &super::drive::Storage) -> Vec<(UseKind, &'static str, Option<String>)> {
+    let mut rows: Vec<(UseKind, &'static str, Option<String>)> = Vec::new();
+    for (kind, _, size) in &st.kinds {
+        if !rows.iter().any(|r| r.0 == *kind) {
+            rows.push((*kind, title_of(*kind), Some(size.clone())));
+        }
+    }
+    match rows.iter_mut().find(|r| r.0 == UseKind::Previews) {
+        Some(r) => {
+            if r.2.as_deref().is_some_and(str::is_empty) {
+                r.2 = None;
+            }
+        }
+        None => {
+            let at = rows
+                .iter()
+                .position(|r| r.0 == UseKind::Files)
+                .map_or(rows.len(), |i| i + 1);
+            let size = Some(st.previews.used.clone()).filter(|s| !s.is_empty());
+            rows.insert(at, (UseKind::Previews, title_of(UseKind::Previews), size));
+        }
+    }
+    rows
 }
 
 /// Whether the card has its two figures. Once it has, the pane draws.
@@ -121,9 +154,18 @@ fn card_line(ui: &SettingsUi) -> String {
         Insights::Ready(d) => format!(
             "{} \u{b7} {}",
             d.free_says,
-            d.plan.split(" \u{b7} ").next().unwrap_or(&d.plan)
+            plan_word(d.plan.split(" \u{b7} ").next().unwrap_or(&d.plan))
         ),
         _ => "Your Beebeeb storage".into(),
+    }
+}
+
+/// The frame says "Drive plan"; a plan named by its size ("1 TB plan") repeats the figure the card already has.
+fn plan_word(plan: &str) -> &str {
+    if plan.starts_with(|c: char| c.is_ascii_digit()) {
+        "Drive plan"
+    } else {
+        plan
     }
 }
 
@@ -186,25 +228,27 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         }
     } else {
         let mut rows = Vec::new();
-        for (i, (kind, title, size)) in st.kinds.iter().enumerate() {
+        for (i, (kind, title, size)) in use_rows(&st).into_iter().enumerate() {
             let key = format!("row-storage-use-{i}");
-            if *kind == UseKind::Previews {
-                if previews_row_shown(ui.drive.shows(Control::PreviewsRow), &st.previews) {
-                    rows.push(
-                        row(
-                            &key,
-                            Row::new(icon_of(*kind), *title, End::Arrow(Some(size.clone()))).description(concat!(
-                                "Size, format and the copies on ",
-                                beebeeb_engine::device_word!()
-                            )),
-                            t,
-                        )
-                        .on_press(|s: &mut State| super::go(s, "DW-0744")),
-                    );
-                }
+            if kind == UseKind::Previews {
+                rows.push(
+                    row(
+                        &key,
+                        Row::new(icon_of(kind), title, End::Arrow(size)).description(concat!(
+                            "Size, format and the copies on ",
+                            beebeeb_engine::device_word!()
+                        )),
+                        t,
+                    )
+                    .on_press(|s: &mut State| super::go(s, "DW-0744")),
+                );
                 continue;
             }
-            rows.push(row(&key, Row::new(icon_of(*kind), *title, End::Value(size.clone())), t));
+            rows.push(row(
+                &key,
+                Row::new(icon_of(kind), title, End::Value(size.unwrap_or_default())),
+                t,
+            ));
         }
         rows.push(
             row(
@@ -336,16 +380,28 @@ mod tests {
     use crate::frames::settings::drive::{BoardDrive, DriveSettings};
 
     #[test]
-    fn previews_row_stays_out_without_a_true_figure() {
-        let board = BoardDrive::new().storage().previews;
-        assert!(previews_row_shown(true, &board));
-        assert!(!previews_row_shown(false, &board));
-        let mut none = board.clone();
-        none.used = String::new();
-        assert!(!previews_row_shown(true, &none));
-        let mut no_limit = board;
-        no_limit.limit.max_gb = 0;
-        assert!(!previews_row_shown(true, &no_limit));
+    fn previews_row_is_always_there_with_the_frames_words() {
+        let mut st = BoardDrive::new().storage();
+        st.kinds = vec![
+            (UseKind::Photos, "Photos and media", "216 GB".into()),
+            (UseKind::Files, "Documents", "19 GB".into()),
+            (UseKind::Files, "Other files", "1 GB".into()),
+            (UseKind::Versions, "Backups", "1.2 GB".into()),
+        ];
+        st.previews.used = String::new();
+        let rows = use_rows(&st);
+        let titles: Vec<&str> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(
+            titles,
+            [
+                "Photos and videos",
+                "Files",
+                "Thumbnails and previews",
+                "Older versions"
+            ]
+        );
+        assert_eq!(rows[2].2, None);
+        assert_eq!(plan_word("1 TB plan"), "Drive plan");
     }
 
     fn keys_of(ui: impl FnOnce(&mut crate::State)) -> Vec<String> {

@@ -7,7 +7,7 @@ use super::drive::{BoardDrive, DriveSettings, Insights, Kept, Repair, Storage, S
 use super::{Dialog, Intent, Pane};
 use crate::shell::app::{Screen, SettingsPane};
 use crate::shell::host;
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 fn runtime(frame: &str) -> Runtime<State> {
@@ -476,10 +476,10 @@ fn a_section_not_built_yet_is_left_to_the_shell() {
     assert!(find(&rt, "set-main").is_none(), "no settings pane is drawn for it");
 }
 
-/// Storage > On this PC: the "Thumbnails and previews" row is drawn only for a source that can say what previews
-/// hold (`Control::PreviewsRow`); one that cannot leaves it out, never " of 0 GB".
+/// Storage: the "Thumbnails and previews" row is always drawn (it opens the sub-page), with no figure when the
+/// source cannot say what previews hold.
 #[test]
-fn the_previews_row_is_hidden_while_the_source_has_none() {
+fn the_previews_row_is_always_drawn() {
     use super::drive::Control;
     use super::tests_previews::Bare;
     struct NoRow(Bare);
@@ -555,7 +555,7 @@ fn the_previews_row_is_hidden_while_the_source_has_none() {
         "a source that shows it: the row is there"
     );
     assert!(
-        !rows(Box::new(NoRow(Bare(BoardDrive::new())))),
-        "a source with none: no row"
+        rows(Box::new(NoRow(Bare(BoardDrive::new())))),
+        "a source with none: the row is still there (it opens the sub-page)"
     );
 }
