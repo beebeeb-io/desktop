@@ -15,9 +15,10 @@ use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
 use crate::ui::button::{self, ButtonState, Variant};
 use crate::ui::settings_grid::{
-    group, notice, page as grid_page, row, skeleton, summary, End, Header, Notice, NoticeTone, Row, SkelGroup, Summary,
+    group, notice, page as grid_page, row, skeleton, summary_with_symbol, End, Header, Notice, NoticeTone, Row, SkelGroup, Summary,
 };
 use crate::State;
+use crate::ui::kit;
 use rune::{el, row as hrow, El};
 
 use super::sign_out::{self, SigningOut};
@@ -102,7 +103,16 @@ fn plan_card(plan: &Plan, share: Option<f32>, t: &Theme) -> El {
     )
     .label("Manage on beebeeb.io, opens in the browser")
     .on_press(|s: &mut State| s.settings.ask(Intent::Web(plan::PLAN_PAGE)));
-    let mut card = summary(
+    // The symbol is a small mark in the 40 grey tile, as Storage draws it.
+    let tile = el()
+        .key("summary-account-plan-symbol")
+        .a11y_hidden()
+        .size(40.0, 40.0)
+        .center()
+        .radius(10.0)
+        .fill(t.paper3)
+        .child(kit::glyph("summary-account-plan-mark", &ic::DATABASE, 20.0, t.text));
+    let card = summary_with_symbol(
         "summary-account-plan",
         Summary {
             symbol: &ic::DATABASE,
@@ -110,12 +120,11 @@ fn plan_card(plan: &Plan, share: Option<f32>, t: &Theme) -> El {
             line: format!("{} {}", plan.used, plan.rest),
             button: Some(manage),
         },
+        tile,
         t,
     );
-    if let Some(share) = share {
-        card = card.child(el().key("plan-meter-box").w_full().pt(12.0).child(bar(share, t)));
-    }
-    card
+    // The bar is always there, as the frame has it; a plan nobody read the share of shows the empty track.
+    card.child(el().key("plan-meter-box").w_full().pt(12.0).child(bar(share.unwrap_or(0.0), t)))
 }
 
 fn details(source: &dyn AccountSource, t: &Theme) -> El {
