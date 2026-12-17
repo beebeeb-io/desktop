@@ -17,12 +17,12 @@
 //! | One-time code, six boxes | `code_boxes(digits, t)` | `secure-code`, `code-label`, `code-<I>`, `code-caret` |
 
 use crate::theme::icons_settings as ic;
-use crate::theme::tokens::{Theme, radius, type_};
+use crate::theme::tokens::{radius, type_, Theme};
 use rune::tok::Family;
-use rune::{Color, El, Icon, Span, TextStyle, col, el, oklch, rich, row, text};
+use rune::{col, el, oklch, rich, row, text, Color, El, Icon, Span, TextStyle};
 
 use super::button::{self as btn, ButtonState, Size, Variant};
-use super::dialog::{self, Dialog, Foot, Head, scrim};
+use super::dialog::{self, scrim, Dialog, Foot, Head};
 use super::kit;
 use super::settings_shell::SUB;
 
@@ -219,8 +219,16 @@ pub fn row_item(list: usize, index: usize, it: RowItem, t: &Theme) -> El {
 /// A small button without fill or border (`.kit-btn-sm.bg-transparent.text-ink-2`): a quiet
 /// action in a row ("Remove"). Keys: `btn-<N>`, `btn-<N>-label`.
 pub fn ghost_button(index: usize, label: &str, name: &str, t: &Theme) -> El {
-    btn::button(btn::keys(&format!("btn-{index}")), label, None, Variant::Ghost, Size::Sm, ButtonState::Enabled, t)
-        .label(name)
+    btn::button(
+        btn::keys(&format!("btn-{index}")),
+        label,
+        None,
+        Variant::Ghost,
+        Size::Sm,
+        ButtonState::Enabled,
+        t,
+    )
+    .label(name)
 }
 
 /// How a dialog-size button looks.
@@ -245,7 +253,15 @@ pub fn button_md(index: usize, label: &str, icon: Option<&'static Icon>, kind: M
         Md::QuietRed | Md::Danger(true) => (Variant::Danger, ButtonState::Enabled),
         Md::Danger(false) => (Variant::Danger, ButtonState::Disabled),
     };
-    btn::button(btn::keys(&format!("btn-{index}")), label, icon, variant, Size::Md, state, t)
+    btn::button(
+        btn::keys(&format!("btn-{index}")),
+        label,
+        icon,
+        variant,
+        Size::Md,
+        state,
+        t,
+    )
 }
 
 /// A paragraph of a dialog's body at body size (`.wn-dlg-body > p.t-body`), with a machine's
@@ -273,6 +289,62 @@ pub fn alert(name: &str, tile: El, title: &str, sub: &str, buttons: Vec<El>, t: 
         ..Dialog::new("dlg", name, 420.0)
     };
     scrim(0.0, dialog::dialog(d, t), t)
+}
+
+/// The status card while a backup runs (A-backups-running-1440): the summary card of the settings grid (40 symbol,
+/// 17/600 title, 13/400 line, 16 inside) with its progress bar inside, in ink. Keys: `<key>`, `-symbol`, `-title`,
+/// `-line`, `-bar`, `-bar-fill`.
+pub fn running_card(
+    key: &str,
+    symbol: &'static Icon,
+    title: &str,
+    line: &str,
+    fraction: f32,
+    name: &str,
+    t: &Theme,
+) -> El {
+    use super::settings_grid::grid;
+    let bar = row()
+        .key(format!("{key}-bar"))
+        .role("progressbar")
+        .label(name)
+        .w_full()
+        .h(4.0)
+        .clip_rounded(2.0)
+        .fill(t.text.alpha(0.09))
+        .child(
+            el().key(format!("{key}-bar-fill"))
+                .w_frac(fraction.clamp(0.0, 1.0))
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.text),
+        );
+    col()
+        .key(key.to_string())
+        .w_full()
+        .radius(grid::CARD_RADIUS)
+        .fill(t.card)
+        .box_shadow(kit::ring(kit::HAIR, t.separator))
+        .px(grid::SUMMARY_PAD)
+        .py(grid::SUMMARY_PAD)
+        .gap(12.0)
+        .child(
+            row()
+                .key(format!("{key}-row"))
+                .w_full()
+                .gap(14.0)
+                .center_y()
+                .child(kit::glyph(format!("{key}-symbol"), symbol, grid::SYMBOL, t.text))
+                .child(
+                    col()
+                        .key(format!("{key}-text"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(kit::label(format!("{key}-title"), title, grid::SUMMARY_TITLE, t.text).truncate())
+                        .child(kit::label(format!("{key}-line"), line, grid::PAGE_DESC, t.text_secondary).truncate()),
+                ),
+        )
+        .child(bar)
 }
 
 /// How many digits a one-time code has.
