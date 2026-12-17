@@ -57,6 +57,7 @@ fn a_wrong_password_changes_nothing_and_says_the_wait_and_the_right_one_turns_it
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     assert_eq!(
         engine.set_app_lock_for_at(turn, false, Some(AppLockProof::Password(secret(WRONG))), T0),
@@ -125,6 +126,7 @@ fn the_automatic_lock_follows_app_lock_and_lock_now_locks_whatever_it_says() {
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     // On (absent): away locks the screen, once; every earlier answer is for another turn.
     let before = engine.session_turn();
     assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
@@ -234,6 +236,7 @@ fn the_default_follows_the_computer_and_nothing_else_does() {
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     assert_eq!(
         engine.app_lock_device(),
@@ -280,6 +283,7 @@ fn a_mac_that_has_had_touch_id_keeps_its_lock_when_its_sensor_goes() {
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     let touch_id = Arc::new(AtomicBool::new(true));
     let seen = touch_id.clone();
@@ -313,6 +317,7 @@ fn a_store_that_refuses_the_touch_id_mark_is_asked_again_and_the_run_remembers()
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     let touch_id = Arc::new(AtomicBool::new(true));
     let seen = touch_id.clone();
@@ -342,6 +347,7 @@ fn the_touch_id_mark_keeps_the_default_on_and_one_that_cannot_be_read_does_too()
     let api = server();
     for mark in [&b"1"[..], &b"maybe"[..]] {
         let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
         let turn = engine.session_turn();
         engine.ask_mac_touch_with(|| false);
         assert_eq!(engine.app_lock_for(turn), Ok(false), "never could: off");

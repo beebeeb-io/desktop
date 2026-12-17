@@ -436,6 +436,9 @@ mod contract {
         let routes = fake_api().routes();
         assert!(routes.iter().any(|r| r == "GET /api/v1/sync/snapshot"), "{routes:?}");
 
+        // The person turns app lock on (it is off until then), so the restart below is screen-locked.
+        let lock_turn = host.engine.session_turn();
+        assert_eq!(host.engine.set_app_lock_for(lock_turn, true, None), Ok(()));
         // The process ends: nothing of the engine is left running.
         drop(host);
         // A joined thread can show in /proc for a moment after the join returns; it must be gone soon, not stay.
@@ -1252,7 +1255,9 @@ mod contract {
         let credentials = MemoryCredentials::default();
         let host = open_vault(&credentials, EMAIL);
         let turn = host.engine.session_turn();
-        assert_eq!(host.engine.app_lock_for(turn), Ok(true), "on by default");
+        assert_eq!(host.engine.app_lock_for(turn), Ok(false), "off by default");
+        assert_eq!(host.engine.set_app_lock_for(turn, true, None), Ok(()), "on only by the person's choice");
+        assert_eq!(host.engine.app_lock_for(turn), Ok(true));
         assert_eq!(
             host.engine
                 .set_app_lock_for(turn, false, Some(AppLockProof::PlatformVerified)),
@@ -1303,10 +1308,10 @@ mod contract {
         assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
         drop(host);
 
-        // Every other computer (the host says nothing): screen-locked, as before.
+        // Every other computer (the host says nothing): open too, app lock is off until the person turns it on.
         let other = open(&credentials);
         assert_eq!(other.engine.app_lock_device(), AppLockDevice::Other);
-        assert_eq!(other.engine.restore(), GateState::ScreenLocked);
+        assert_eq!(other.engine.restore(), GateState::Ready);
         drop(other);
 
         // A Mac on which Touch ID cannot confirm and never could: open, nothing asked, a person's call runs, and
@@ -1357,6 +1362,8 @@ mod contract {
         let credentials = MemoryCredentials::default();
         let host = open_vault(&credentials, EMAIL);
         assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
+        let turn = host.engine.session_turn();
+        assert_eq!(host.engine.set_app_lock_for(turn, true, None), Ok(()), "the person turns it on");
         drop(host);
 
         // Touch ID confirms: screen-locked, as on every computer, and the engine keeps that it could.
@@ -1368,11 +1375,7 @@ mod contract {
             Some(&b"1"[..]),
             "kept beside the lock entries"
         );
-        assert_eq!(
-            flag(&credentials, LockFlag::AppLock),
-            None,
-            "the person still never chose"
-        );
+        assert_eq!(flag(&credentials, LockFlag::AppLock).as_deref(), Some(&b"1"[..]));
         drop(with_touch_id);
 
         // The next start finds no sensor within reach: still screen-locked, and nothing locks less by itself.
@@ -1429,6 +1432,7 @@ mod contract {
             "kept for the session that is stored now"
         );
         assert_eq!(flag(&credentials, LockFlag::AppLock), None, "nobody chose");
+        assert_eq!(host.engine.set_app_lock_for(turn, true, None), Ok(()), "the person turns it on");
         drop(host);
 
         // The restart, the sensor still out of reach: screen-locked, as in the run before.
@@ -1457,12 +1461,10 @@ mod contract {
             None,
             "cleared by the first sign-in"
         );
-        assert_eq!(host.engine.app_lock_for(host.engine.session_turn()), Ok(true));
+        assert_eq!(host.engine.app_lock_for(host.engine.session_turn()), Ok(false));
         drop(host);
         let again = open(&credentials);
-        assert_eq!(again.engine.restore(), GateState::ScreenLocked);
-        let asked = again.engine.session_turn();
-        assert_eq!(again.engine.unlock_screen_platform_verified(asked), Ok(()));
+        assert_eq!(again.engine.restore(), GateState::Ready);
         assert_eq!(again.engine.sign_out_keeping_local_data(), Ok(()));
         assert!(credentials.is_empty());
     }
