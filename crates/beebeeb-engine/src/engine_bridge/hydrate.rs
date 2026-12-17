@@ -785,10 +785,15 @@ impl EngineBridge {
     /// plaintext)`, for the check of a file of unknown content. Downloaded and decrypted a chunk at a
     /// time (at most one chunk of plaintext held, wiped), through the fetch path's own chunk download
     /// and decryptor, at the person's speed limit. Nothing is written: not the disk, not the row, not
-    /// its status. `Ok(None)`: no version can be named (`> 0`; a legacy download's is the row's,
-    /// read before the download, D4), so no match could be recorded. Stops between chunks when the
-    /// engine stops (an error: the check tries again later).
-    pub(super) async fn server_content_hash(&self, file_id: &str) -> Result<Option<(i64, String)>, EngineError> {
+    /// its status. [`ServerContent::NoVersion`]: no version can be named (`> 0`; a legacy download's is
+    /// the row's, read before the download, D4), so no match could be recorded. Win-20c: a pinned version
+    /// whose plaintext size is not `local_len` differs without a download ([`ServerContent::OtherSize`]).
+    /// Stops between chunks when the engine stops (an error: the check tries again later).
+    pub(super) async fn server_content_hash(
+        &self,
+        file_id: &str,
+        local_len: u64,
+    ) -> Result<ServerContent, EngineError> {
         use sha2::Digest;
         let legacy_version = self.legacy_download_version(file_id)?;
         let meta = self.api.get_file(file_id).await?;
@@ -797,9 +802,12 @@ impl EngineBridge {
             .or(legacy_version)
             .filter(|version| *version > 0)
         else {
-            return Ok(None);
+            return Ok(ServerContent::NoVersion);
         };
         let pin = crate::download_pin::PinnedVersion::from_metadata(&meta).map_err(EngineError::from)?;
+        if pin.as_ref().is_some_and(|pin| pin.plaintext_size_bytes != local_len) {
+            return Ok(ServerContent::OtherSize);
+        }
         let chunk_count = match &pin {
             Some(pin) => pin.chunk_count,
             None => meta.get("chunk_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -807,7 +815,7 @@ impl EngineBridge {
         if chunk_count == 0 {
             // No chunk layout to walk (an empty or very old file): the whole-file download.
             let (plain, _) = self.hydrate_whole_file(file_id, &meta, None).await?;
-            return Ok(Some((version, sha256_hex(&plain))));
+            return Ok(ServerContent::Hash(version, sha256_hex(&plain)));
         }
         let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
         let record = recorded_content_format(&name_key, &meta)?;
@@ -837,7 +845,7 @@ impl EngineBridge {
             }
         }
         reader.finish()?;
-        Ok(Some((version, format!("{:x}", hash.finalize()))))
+        Ok(ServerContent::Hash(version, format!("{:x}", hash.finalize())))
     }
 
     /// Task 1640 (self-review #1): a fetch of `file_id` starts ([`FetchTicket`]).
@@ -1459,6 +1467,17 @@ fn place_fingerprint(place: &Path) -> Option<ContentFingerprint> {
 /// A stride that is not one cannot be streamed chunk by chunk (each chunk is one transfer's offset).
 const STREAM_PAGE: u64 = 4096;
 
+/// Win-20c: what [`EngineBridge::server_content_hash`] found of a file's current version on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ServerContent {
+    /// No version can be named: no match could be recorded.
+    NoVersion,
+    /// Its plaintext size (the version's manifest) is not the file's here: it differs, found without a download.
+    OtherSize,
+    /// `(version, sha256 of its plaintext)`.
+    Hash(i64, String),
+}
+
 /// Drive-complete 169 (task 1640): the candidate hash a streamed fetch records before its first byte,
 /// when the real hash is not known yet. Not hex, so no content ever hashes to it: never promoted.
 const STREAMING_HASH: &str = "streaming:not-hashed-yet";
@@ -1652,9 +1671,35 @@ mod refetch_streaming_tests {
 
     /// Win-20 (2191 S2), the red test: a file downloaded by an older build (unknown content) that is
     /// the server's current version is never agreed on the base, so Free up space keeps it forever.
-    /// The check hashes it against the server's version and records it agreed: then it may be freed.
+    /// Win-20c, red on the base: the background pass never downloads a file's content (an account of 250 GB would
+    /// be downloaded whole). No file's metadata carries a hash of its content (the upload writes none), so the pass
+    /// reads no content: the file stays of unknown content, counted for the check before it is freed.
     #[test]
-    fn a_file_of_unknown_content_equal_to_the_server_is_agreed_after_the_check() {
+    fn the_background_pass_over_unknown_content_downloads_nothing() {
+        const MY_ID: &str = "20c0e000-0000-4000-8000-0000000000c1";
+        for pinned in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let plain = content(5 * STRIDE + 77);
+            let server = serve_id(MY_ID, &plain, pinned);
+            let bridge = bridge(dir.path(), &server);
+            seed_unknown(&bridge, MY_ID, plain.len(), FileStatus::Local);
+            std::fs::write(root.join("big.bin"), &plain).unwrap();
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+
+            assert_eq!(server.chunk_requests.lock().unwrap().len(), 0, "no chunk downloaded (pinned: {pinned})");
+            assert_eq!(pass, crate::engine_bridge::syncflow::UnknownCheckPass { no_hash: 1, ..Default::default() });
+            assert!(bridge.db.is_unknown_content(MY_ID).unwrap(), "still unknown: kept until it is checked");
+        }
+    }
+    /// The check hashes it against the server's version and records it agreed: then it may be freed.
+    /// Win-20c (way 2): only when Free up space picks it, downloaded and hashed once; then it is freed, and a
+    /// second Free up space downloads nothing.
+    #[test]
+    fn free_up_space_downloads_a_file_of_unknown_content_once_and_frees_it_when_equal() {
         const MY_ID: &str = "20a0e000-0000-4000-8000-0000000000a1";
         for pinned in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -1667,19 +1712,35 @@ mod refetch_streaming_tests {
             let path = root.join("big.bin");
             std::fs::write(&path, &plain).unwrap();
             assert!(!agreed(&bridge, MY_ID, &path, Some(true)), "unknown content is never agreed, even in sync");
+            let candidates = [(MY_ID.to_string(), "big.bin".to_string(), plain.len() as i64)];
 
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+            let checked = rt.block_on(crate::engine_bridge::syncflow::check_unknown_before_freeing(
+                &bridge,
+                &root,
+                &candidates,
+                &|| true,
+            ));
 
-            assert_eq!(pass.agreed, 1, "pinned: {pinned}");
+            assert_eq!(checked.agreed, 1, "pinned: {pinned}");
+            assert_eq!(server.chunk_requests.lock().unwrap().len(), 6, "one download (pinned: {pinned})");
             assert!(!bridge.db.is_unknown_content(MY_ID).unwrap());
-            assert!(agreed(&bridge, MY_ID, &path, None), "Free up space may free it now (pinned: {pinned})");
+            // What the reclaim asks of a file wholly on disk (`local_bytes_agreed`): agreed, so it is freed.
+            assert!(agreed(&bridge, MY_ID, &path, None), "Free up space frees it now (pinned: {pinned})");
             assert_eq!(bridge.db.get_file(MY_ID).unwrap().unwrap().status, FileStatus::Local, "nothing else moved");
+            let again = rt.block_on(crate::engine_bridge::syncflow::check_unknown_before_freeing(
+                &bridge,
+                &root,
+                &candidates,
+                &|| true,
+            ));
+            assert_eq!(again, Default::default(), "no longer of unknown content: not checked again");
+            assert_eq!(server.chunk_requests.lock().unwrap().len(), 6, "not downloaded again (pinned: {pinned})");
         }
     }
 
     /// Win-20: a file of unknown content that is not the server's version is left as it is (kept, never
-    /// agreed or freed), and is not downloaded again by the next pass.
+    /// agreed or freed), and is not downloaded again by the next Free up space.
     #[test]
     fn a_file_of_unknown_content_that_differs_is_kept_and_not_checked_again() {
         const MY_ID: &str = "20a0e000-0000-4000-8000-0000000000a2";
@@ -1694,18 +1755,53 @@ mod refetch_streaming_tests {
         let mut edited = plain.clone();
         edited[10] ^= 0xff;
         std::fs::write(&path, &edited).unwrap();
+        let candidates = [(MY_ID.to_string(), "big.bin".to_string(), plain.len() as i64)];
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
-        assert_eq!((pass.agreed, pass.kept), (0, 1));
+        let check = || {
+            rt.block_on(crate::engine_bridge::syncflow::check_unknown_before_freeing(
+                &bridge,
+                &root,
+                &candidates,
+                &|| true,
+            ))
+        };
+        let checked = check();
+        assert_eq!((checked.agreed, checked.kept), (0, 1));
         assert!(bridge.db.is_unknown_content(MY_ID).unwrap(), "still unknown: kept, never freed");
         assert!(!agreed(&bridge, MY_ID, &path, Some(true)));
         let downloads = server.chunk_requests.lock().unwrap().len();
-        let again = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
-        assert_eq!(again, Default::default());
+        assert_eq!(check(), Default::default());
         assert_eq!(server.chunk_requests.lock().unwrap().len(), downloads, "not downloaded again");
         assert_eq!(std::fs::read(&path).unwrap(), edited, "its bytes stay as they were");
     }
+
+    /// Win-20c: a pinned version whose plaintext size is not the file's differs: kept, with no chunk downloaded.
+    #[test]
+    fn a_file_of_unknown_content_of_another_size_is_kept_without_a_download() {
+        const MY_ID: &str = "20c0e000-0000-4000-8000-0000000000c2";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let plain = content(3 * STRIDE + 5);
+        let server = serve_id(MY_ID, &plain, true);
+        let bridge = bridge(dir.path(), &server);
+        seed_unknown(&bridge, MY_ID, plain.len(), FileStatus::Local);
+        std::fs::write(root.join("big.bin"), &plain[..plain.len() - 1]).unwrap();
+        let candidates = [(MY_ID.to_string(), "big.bin".to_string(), plain.len() as i64)];
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let checked = rt.block_on(crate::engine_bridge::syncflow::check_unknown_before_freeing(
+            &bridge,
+            &root,
+            &candidates,
+            &|| true,
+        ));
+        assert_eq!((checked.agreed, checked.kept), (0, 1));
+        assert_eq!(server.chunk_requests.lock().unwrap().len(), 0, "no chunk downloaded");
+        assert!(bridge.db.is_unknown_content(MY_ID).unwrap(), "still unknown: kept, never freed");
+    }
+
 
     /// Win-20 (2191 S3), red on the base: the whole-file fetch marked the row local (and counted its
     /// bytes) before its bytes were transferred into the placeholder, so a transfer cut off midway

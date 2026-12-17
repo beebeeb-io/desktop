@@ -445,6 +445,10 @@ fn dehydrate_these(
     let mut places =
         crate::drive_v2::case_place::PlaceCheck::new(db, sync_root, crate::drive_v2::case_place::CaseRule::host());
 
+    // Win-20c (way 2): a candidate of unknown content has no hash in its metadata to compare with, so it is
+    // downloaded and hashed now, and only now that Free up space picked it: equal, it is recorded agreed and freed
+    // below; different (or not decided), `local_bytes_agreed` keeps it local as before.
+    crate::engine_bridge::syncflow::check_unknown_before_freeing_blocking(sync_root, &candidates, go_on);
     let finished = each_while(candidates, go_on, |(file_id, rel_path, _size_bytes)| {
         // Task 2407 (core 2404): never another file this name reaches (an 8.3 short name; `canonicalize` below would
         // follow it to that file's long name), nor the entry of another row at this place (two server items with one

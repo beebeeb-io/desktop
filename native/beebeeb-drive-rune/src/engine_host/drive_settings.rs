@@ -582,6 +582,8 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     bandwidth: Option<(TransferLimits, Option<History>)>,
     /// The settings file's "pause on metered networks"; none until read.
     metered_pause: Option<bool>,
+    /// Win-20c: the files of unknown content Free up space checks before it frees them, as last drawn.
+    checking_before_freeing: usize,
     /// The engine's newest transfer rate (up, down bytes per second); none until read, and while nothing is
     /// recorded or the sample is old. Sampled only while Bandwidth is shown.
     rate: Option<(u64, u64)>,
@@ -717,6 +719,7 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             trash_bytes: None,
             bandwidth: None,
             metered_pause: None,
+            checking_before_freeing: 0,
             rate: None,
             rate_at: None,
             totals: None,
@@ -1353,6 +1356,9 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 Answer::Bundle(bundle) => self.bundle = bundle,
             }
         }
+        // Win-20c: Free up space's "Checking N files before freeing" is drawn again as its count changes.
+        let checking = beebeeb_engine::engine_bridge::syncflow::checking_before_freeing();
+        changed |= std::mem::replace(&mut self.checking_before_freeing, checking) != checking;
         changed |= self.previews.pump();
         changed |= self.thumb_repair.as_ref().is_some_and(|repair| repair.take_changed());
         // App activity: a sample every 2 seconds while Diagnostics is shown; the rates are the engine's newest
