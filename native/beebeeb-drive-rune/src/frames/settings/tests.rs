@@ -3,10 +3,10 @@
 //! Input is scripted: keys and presses go through Rune's `Runtime`, as a person's would.
 
 use super::source::{self, BoardSettings, Channel, Locations, SettingsSource, ThemeChoice, Unwired, UpdateCheck};
-use super::{Dialog, INTENT_LIMIT, Intent, Menu, MenuKind, Pane};
+use super::{Dialog, Intent, Menu, MenuKind, Pane, INTENT_LIMIT};
 use crate::shell::app::{Event, Screen, SettingsPane};
 use crate::shell::host;
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 /// A window showing board frame `frame` (`""`: the Files window, as the app starts).
@@ -121,7 +121,11 @@ fn part(rt: &Runtime<State>, row: &str, part: &str) -> String {
 
 /// A row names itself by its two lines: title, then description (or value).
 fn names(rt: &Runtime<State>, row: &str) -> String {
-    let second = if find(rt, &format!("{row}-desc")).is_some() { "desc" } else { "value" };
+    let second = if find(rt, &format!("{row}-desc")).is_some() {
+        "desc"
+    } else {
+        "value"
+    };
     format!("{}, {}", part(rt, row, "title"), part(rt, row, second))
 }
 
@@ -233,7 +237,11 @@ fn the_sidebar_is_navigation_of_links_with_the_current_one_selected() {
         assert!(row.focusable, "{label} takes focus");
     }
     assert!(info(&rt, "General-row").fill.a > 0.0, "General is selected");
-    assert_eq!(info(&rt, "settings-account-head").fill.a, 0.0, "the account head is not lit");
+    assert_eq!(
+        info(&rt, "settings-account-head").fill.a,
+        0.0,
+        "the account head is not lit"
+    );
     assert_eq!(info(&rt, "set-title").role, "heading");
 }
 
@@ -257,11 +265,35 @@ fn every_row_of_general_acts() {
         assert_eq!(rt.state.settings.intents, vec![intent], "{row} by keyboard");
     }
     let shows: [(&str, &str, Pane, Option<Dialog>, &str); 5] = [
-        ("DW-0701", "row-general-report", Pane::General, Some(Dialog::ReportProblem), "General"),
+        (
+            "DW-0701",
+            "row-general-report",
+            Pane::General,
+            Some(Dialog::ReportProblem),
+            "General",
+        ),
         ("DW-0701", "row-general-about", Pane::About, None, "About Beebeeb"),
-        ("DW-0701", "row-general-diagnostics", Pane::Diagnostics, None, "Diagnostics"),
-        ("DW-0701", "Notifications-row", Pane::Notifications, None, "Notifications"),
-        ("DW-0712", "row-storage-location", Pane::StorageLocation, None, "Storage location"),
+        (
+            "DW-0701",
+            "row-general-diagnostics",
+            Pane::Diagnostics,
+            None,
+            "Diagnostics",
+        ),
+        (
+            "DW-0701",
+            "Notifications-row",
+            Pane::Notifications,
+            None,
+            "Notifications",
+        ),
+        (
+            "DW-0712",
+            "row-storage-location",
+            Pane::StorageLocation,
+            None,
+            "Storage location",
+        ),
     ];
     for (frame, row, pane, dialog, title) in shows {
         let mut rt = runtime(frame);
@@ -284,7 +316,10 @@ fn rows_name_what_they_say() {
         "a row is named by its title and its line"
     );
     assert_eq!(part(&rt, theme, "title"), "Theme");
-    assert!(part(&rt, theme, "desc").starts_with("Follows "), "System follows the OS");
+    assert!(
+        part(&rt, theme, "desc").starts_with("Follows "),
+        "System follows the OS"
+    );
     assert_eq!(info(&rt, theme).role, "combobox", "a row that opens a menu of choices");
     let terms = "row-general-terms";
     assert_eq!(info(&rt, terms).label.as_deref(), Some(names(&rt, terms).as_str()));
@@ -491,7 +526,9 @@ fn about_goes_back_and_copies() {
     key(&mut rt, Key::Enter);
     assert_eq!(
         rt.state.settings.intents,
-        vec![Intent::Copy("Beebeeb Drive 0.9.1 (311)\nEncryption core 2084927".into())]
+        vec![Intent::Copy(
+            "Beebeeb Drive 0.9.1 (311)\nEncryption core 2084927".into()
+        )]
     );
     click(&mut rt, "set-back");
     assert_eq!(rt.state.settings.pane, Pane::General);
@@ -700,7 +737,9 @@ fn recent_alerts_lead_where_they_point_and_an_empty_list_says_so() {
     assert!(rt.state.settings.intents.is_empty());
     let rt = runtime("DW-0791");
     assert!(
-        info(&rt, "row-recent-0-0").label.is_some_and(|l| l.starts_with("New. ")),
+        info(&rt, "row-recent-0-0")
+            .label
+            .is_some_and(|l| l.starts_with("New. ")),
         "a new alert says so in words, not only with a pill"
     );
     let mut rt = runtime("DW-0791b");
@@ -731,7 +770,12 @@ fn the_fixture_is_the_board() {
 #[test]
 fn opened_by_the_shell_every_row_goes_where_it_points() {
     let rows: [(&str, Pane, &str, Option<SettingsPane>); 3] = [
-        ("row-general-about", Pane::About, "About Beebeeb", Some(SettingsPane::General)),
+        (
+            "row-general-about",
+            Pane::About,
+            "About Beebeeb",
+            Some(SettingsPane::General),
+        ),
         (
             "Notifications-row",
             Pane::Notifications,
@@ -858,7 +902,11 @@ fn a_pop_up_row_is_one_tab_stop_and_every_tab_stop_acts() {
     // lane's) come first under `Cx::web_focus`; Windows' own caption buttons are not Tab
     // stops. They need `.focusable(false)` there (the pull request asks for it).
     assert_eq!(stops[..3], ["cap-min", "cap-max", "cap-close"]);
-    let rows: Vec<&str> = stops[3..].iter().map(String::as_str).filter(|k| k.starts_with("row-")).collect();
+    let rows: Vec<&str> = stops[3..]
+        .iter()
+        .map(String::as_str)
+        .filter(|k| k.starts_with("row-"))
+        .collect();
     assert_eq!(
         rows,
         [
@@ -874,7 +922,10 @@ fn a_pop_up_row_is_one_tab_stop_and_every_tab_stop_acts() {
         ],
         "the Tab order of General: each row once, top to bottom, nothing twice ({stops:?})"
     );
-    assert!(stops[3..].contains(&"General-row".to_string()), "the sidebar's selected item");
+    assert!(
+        stops[3..].contains(&"General-row".to_string()),
+        "the sidebar's selected item"
+    );
     // The other pop-up row is the Release channel, on the same page.
     assert!(!info(&rt, "row-general-channel-menu").focusable);
     assert_eq!(
@@ -1023,7 +1074,9 @@ fn recent_alerts_are_new_until_the_page_has_been_opened() {
         "and nothing is marked the second time"
     );
     assert!(
-        !info(&rt, "row-recent-0-0").label.is_some_and(|l| l.starts_with("New. ")),
+        !info(&rt, "row-recent-0-0")
+            .label
+            .is_some_and(|l| l.starts_with("New. ")),
         "in words too"
     );
 }
@@ -1242,4 +1295,3 @@ fn an_index_outside_a_menu_chooses_nothing() {
     assert_eq!(rt.state.settings.source.general().theme, ThemeChoice::System);
     assert_eq!(rt.state.settings.menu, None);
 }
-

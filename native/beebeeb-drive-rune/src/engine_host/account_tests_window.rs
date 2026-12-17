@@ -25,15 +25,50 @@ fn window_on(engine: TestEngine, section: SettingsPane) -> Runtime<State> {
     rt
 }
 
-fn shows(rt: &Runtime<State>, words: &str) -> bool {
-    rt.elements().iter().any(|e| {
-        !e.exiting && (e.text.as_deref() == Some(words) || e.label.as_deref().is_some_and(|l| l.contains(words)))
-    })
-}
-
 fn says_anywhere(rt: &Runtime<State>, words: &str) -> bool {
     rt.elements().iter().any(|e| {
         e.text.as_deref().is_some_and(|t| t.contains(words)) || e.label.as_deref().is_some_and(|l| l.contains(words))
+    })
+}
+
+/// What the element keyed `key` says ("" when there is none).
+fn text(rt: &Runtime<State>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .and_then(|e| e.text)
+        .unwrap_or_default()
+}
+
+/// What the element keyed `key` is named.
+fn label(rt: &Runtime<State>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .and_then(|e| e.label)
+        .unwrap_or_default()
+}
+
+/// The pane's toast (`toast`) says these words.
+fn toast_says(rt: &Runtime<State>, words: &str) -> bool {
+    label(rt, "toast").contains(words)
+}
+
+/// The Account page has read the account: the email row says whose it is.
+fn account_loaded(rt: &Runtime<State>) -> bool {
+    text(rt, "row-account-email-value") == FIRST
+}
+
+/// A device row (`dev-<n>`, its `-title`) is drawn for this device name.
+fn device(rt: &Runtime<State>, who: &str) -> bool {
+    rt.elements().iter().any(|e| {
+        !e.exiting
+            && e.text.as_deref() == Some(who)
+            && e.key.as_deref().is_some_and(|k| {
+                k.strip_prefix("dev-")
+                    .and_then(|k| k.strip_suffix("-title"))
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            })
     })
 }
 
@@ -117,8 +152,9 @@ fn the_running_apps_account_draws_loading_then_the_account_and_never_a_sample() 
     let server = server();
     server.read_delay_ms.store(0, Ordering::SeqCst);
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
-    assert!(shows(&rt, FIRST_NAME) && shows(&rt, "240 GB"));
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    assert_eq!(text(&rt, "row-account-name-value"), FIRST_NAME);
+    assert!(text(&rt, "summary-account-plan-line").contains("240 GB"));
     assert!(!has(&rt, "not-built"));
     for sample in ["Anna", "northwind", "Pass", "VPN", "Chat", "Mail"] {
         assert!(!says_anywhere(&rt, sample), "a sample value shows: {sample}");
@@ -152,7 +188,7 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     // never waits on a read): the test waits on all of them, not on the count alone (that raced the account read:
     // RC5-3).
     wait_for(&mut rt, "the page", |rt| {
-        shows(rt, "3 signed in")
+        text(rt, "row-security-devices-value") == "3 signed in"
             && text(rt, "row-security-two-factor-value") == "On"
             && text(rt, "row-security-passkeys-value") == "2"
     });
@@ -160,9 +196,10 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     // What Beebeeb said: five steps, all done; the day of the password; the passkeys.
     assert_eq!(text(&rt, "summary-security-title"), "5 of 5 security steps done");
     assert_eq!(text(&rt, "row-security-password-desc"), "Changed on 4 May 2026");
-    assert!(!shows(&rt, "Security score not known yet") && !says_anywhere(&rt, "Last change not known"));
+    assert_ne!(text(&rt, "summary-security-title"), "Security score not known yet");
+    assert!(!says_anywhere(&rt, "Last change not known"));
     // A state that was read is said in words (no marks): two-factor is On, the passkeys are counted.
-    assert!(shows(&rt, "Two-factor authentication"));
+    assert_eq!(text(&rt, "row-security-two-factor-title"), "Two-factor authentication");
     for sample in [
         "Anna",
         "northwind",
@@ -197,7 +234,7 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
     );
     // Devices and sessions is bound: its row opens it.
     open_row(&mut rt, "row-security-devices");
-    wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
+    wait_for(&mut rt, "the sessions", |rt| device(rt, PHONE));
 }
 
 /// The page's own read failed, in the running window: the page says it could not read everything, with Try again
@@ -209,23 +246,27 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
     server.security_answers(SERVER_ERROR);
     let mut rt = window_on(signed_in(&server), SettingsPane::Security);
     wait_for(&mut rt, "the words and the button", |rt| {
-        shows(rt, "Couldn't read everything. Some of this is missing.") && has(rt, "toast-action")
+        toast_says(rt, "Couldn't read everything. Some of this is missing.") && has(rt, "toast-action")
     });
     assert!(
-        shows(&rt, TRY_AGAIN) && toast_is_failure(&rt),
+        label(&rt, "toast-action").contains(TRY_AGAIN) && toast_is_failure(&rt),
         "said as a failure, with the button"
     );
-    assert!(
-        shows(&rt, "Security score not known yet"),
+    assert_eq!(
+        text(&rt, "summary-security-title"),
+        "Security score not known yet",
         "no score from a read that failed"
     );
     assert!(!has(&rt, "group-security-todo"), "nothing counted as left to do");
     // Beebeeb answers now: the button asks again, and the page says what it answered.
     server.security_answers(ANSWER);
     click(&mut rt, "toast-action");
-    wait_for(&mut rt, "the page, read", |rt| shows(rt, "1 of 3 security steps done"));
+    wait_for(&mut rt, "the page, read", |rt| {
+        text(rt, "summary-security-title") == "1 of 3 security steps done"
+    });
     assert!(!says_anywhere(&rt, "Couldn't read everything") && !has(&rt, "toast-action"));
-    assert!(shows(&rt, "Changed on 4 May 2026") && shows(&rt, "None"));
+    assert_eq!(text(&rt, "row-security-password-desc"), "Changed on 4 May 2026");
+    assert_eq!(text(&rt, "row-security-passkeys-value"), "None");
     assert!(has(&rt, "row-security-todo-two-factor"), "what is left to do");
     // The second factor can be added here. A passkey can only where this PC has the system's passkey dialog
     // (Windows): only a step with an action is a to-do row, so on a Mac there is no passkey row at all.
@@ -253,21 +294,25 @@ fn the_security_page_drops_the_first_account_when_another_signs_in() {
     *server.two_factor.lock().unwrap() = [Some(true), Some(false)];
     let engine = signed_in(&server);
     let mut rt = window_on(engine.clone(), SettingsPane::Security);
-    wait_for(&mut rt, "the page", |rt| shows(rt, "3 signed in"));
+    wait_for(&mut rt, "the page", |rt| {
+        text(rt, "row-security-devices-value") == "3 signed in"
+    });
     engine.sign_out_keeping_local_data().expect("signs out");
     // Before any poll of the source: a draw alone shows nothing of the account.
     rt.poll = None;
     rt.update(|_, _| {});
     rt.frame(0.016);
     rt.frame(1.0);
-    assert!(shows(&rt, "Not signed in"));
+    assert_eq!(text(&rt, "account-state-title"), "Not signed in");
     assert!(!says_anywhere(&rt, "3 signed in"));
     sign_in(&engine, &server.people[1]);
     rt.poll = Some(|s: &mut State, _: f64, tx: &mut Tx| crate::frames::account::poll(s, tx));
-    wait_for(&mut rt, "the second account's page", |rt| shows(rt, "1 signed in"));
+    wait_for(&mut rt, "the second account's page", |rt| {
+        text(rt, "row-security-devices-value") == "1 signed in"
+    });
     // Two-factor has its own read after the sign-in: wait for it, as for the first account.
     wait_for(&mut rt, "the second account's two-factor read", |rt| {
-        shows(rt, "Your password alone signs you in")
+        label(rt, "row-security-two-factor").contains("Your password alone signs you in")
     });
     assert!(!says_anywhere(&rt, "3 signed in"));
 }
@@ -278,19 +323,21 @@ fn the_security_page_drops_the_first_account_when_another_signs_in() {
 fn the_name_and_the_email_rows_are_links_now_their_pages_answer() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
-    let row = |rt: &Runtime<State>, label: &str| {
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    let role = |rt: &Runtime<State>, key: &str| {
         rt.elements()
             .into_iter()
-            .find(|e| !e.exiting && e.label.as_deref() == Some(label))
-            .unwrap_or_else(|| panic!("no row labelled {label}"))
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no row keyed {key}"))
+            .role
     };
-    // The Name page and the email page answer: both rows are links.
-    assert_eq!(row(&rt, &format!("Name, {FIRST_NAME}")).role, "link");
-    assert_eq!(row(&rt, &format!("Sign-in email, {FIRST}")).role, "link");
+    // The Name page and the email page answer: both rows are links, and say what they hold.
+    assert_eq!(role(&rt, "row-account-name"), "link");
+    assert_eq!(text(&rt, "row-account-name-value"), FIRST_NAME);
+    assert_eq!(role(&rt, "row-account-email"), "link");
+    assert_eq!(text(&rt, "row-account-email-value"), FIRST);
     assert!(!has(&rt, "not-built"));
 }
-
 /// Going from Account to Security and back never ends on the shell's frame: only a section nothing answers for
 /// is. (Deleting the account's pages, DW-A58 and DW-A80 to DW-A83, answer since slice A6: their own tests are in
 /// `account_deletion_tests.rs`.)
@@ -298,7 +345,7 @@ fn the_name_and_the_email_rows_are_links_now_their_pages_answer() {
 fn no_route_from_a_live_pane_ends_on_the_not_built_frame() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
     // Security itself answers: its page, inside settings, with the sidebar.
     rt.update(|s, _| crate::frames::account::go(s, "DW-A52"));
     wait_for(&mut rt, "the Security page", |rt| has(rt, "summary-security"));
@@ -306,27 +353,31 @@ fn no_route_from_a_live_pane_ends_on_the_not_built_frame() {
     rt.frame(0.016);
     rt.frame(0.4);
     assert!(!has(&rt, "not-built"));
-    assert!(shows(&rt, "Back to Drive") && shows(&rt, "Search settings"));
+    assert!(
+        has(&rt, "Back to Drive-row") && has(&rt, "settings-search"),
+        "the settings sidebar"
+    );
     // (The sidebar's account head names the person, so the email is no sign of the Account page any more.)
     assert!(!says_anywhere(&rt, "deletion"));
     rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
     wait_for(&mut rt, "back on Account", |rt| {
-        shows(rt, FIRST) && !has(rt, "not-built")
+        account_loaded(rt) && !has(rt, "not-built")
     });
 }
 
-/// A plan that was cancelled: the card and the dialog say when it ends, and nowhere "renews".
+/// A plan that was cancelled: the card says when it ends, and nowhere "renews".
 #[test]
 fn a_cancelled_plan_is_drawn_as_ending_not_as_renewing() {
     let server = server();
     *server.plan_status.lock().unwrap() = "cancelling";
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
-    assert!(says_anywhere(&rt, "cancels on 14 Mar 2099"));
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    assert!(text(&rt, "summary-account-plan-line").contains("cancels on 14 Mar 2099"));
     rt.update(|s, _| crate::frames::account::go(s, "DW-0708"));
     rt.frame(0.016);
     rt.frame(0.4);
-    assert!(shows(&rt, "Cancels on"), "the dialog's row");
+    assert!(!has(&rt, "dlg"), "the plan has no dialog; the card says it (ACC-05)");
+    assert!(text(&rt, "summary-account-plan-line").contains("cancels on"));
     for words in ["renews", "Renews"] {
         assert!(!says_anywhere(&rt, words), "{words}");
     }
@@ -338,7 +389,7 @@ fn the_window_tells_the_source_when_no_account_pane_shows() {
     let server = server();
     let engine = signed_in(&server);
     let mut rt = window_on(engine.clone(), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
     assert_eq!(server.asked("GET /api/v1/me/profile"), 1);
     rt.update(|s, _| {
         host::dispatch(s, ShellEvent::Escape);
@@ -366,7 +417,7 @@ fn the_window_drops_the_first_account_when_another_signs_in() {
     let server = server();
     let engine = signed_in(&server);
     let mut rt = window_on(engine.clone(), SettingsPane::DevicesAndSessions);
-    wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
+    wait_for(&mut rt, "the sessions", |rt| device(rt, PHONE));
     engine.sign_out_keeping_local_data().expect("signs out");
     // Before any poll of the source: a draw alone shows nothing of the account.
     rt.poll = None;
@@ -376,11 +427,11 @@ fn the_window_drops_the_first_account_when_another_signs_in() {
     for words in [PHONE, BROWSER, THIS_PC, FIRST, FIRST_NAME] {
         assert!(!says_anywhere(&rt, words), "signed out, still shows {words}");
     }
-    assert!(shows(&rt, "Not signed in"));
+    assert_eq!(text(&rt, "account-state-title"), "Not signed in");
     sign_in(&engine, &server.people[1]);
     rt.poll = Some(|s: &mut State, _: f64, tx: &mut Tx| crate::frames::account::poll(s, tx));
     wait_for(&mut rt, "the second account's list", |rt| {
-        shows(rt, "Another invented PC")
+        text(rt, "dev-this-title") == "Another invented PC"
     });
     for words in [PHONE, BROWSER, THIS_PC, FIRST, FIRST_NAME] {
         assert!(!says_anywhere(&rt, words), "the second account sees {words}");
@@ -391,33 +442,37 @@ fn the_window_drops_the_first_account_when_another_signs_in() {
 fn a_sign_out_in_the_window_is_confirmed_sent_once_and_said() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::DevicesAndSessions);
-    wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
-    // The first row's button: nothing is sent before the confirm.
-    click(&mut rt, "btn-0");
-    assert!(shows(&rt, &format!("Sign out {PHONE}?")), "the confirm (DW-A56)");
+    wait_for(&mut rt, "the sessions", |rt| device(rt, PHONE));
+    // The first row is its own button: nothing is sent before the confirm.
+    click(&mut rt, "dev-0");
+    assert_eq!(
+        text(&rt, "dlg-title"),
+        format!("Sign out {PHONE}?"),
+        "the confirm (DW-A56)"
+    );
     assert!(server.deleted.lock().unwrap().is_empty());
-    // The confirm's own button, numbered after the rows' two.
-    click(&mut rt, "btn-2");
-    wait_for(&mut rt, "the toast", |rt| shows(rt, SIGNED_OUT));
+    // The confirm's own button.
+    click(&mut rt, "btn-0");
+    wait_for(&mut rt, "the toast", |rt| toast_says(rt, SIGNED_OUT));
     assert!(
         has(&rt, "toast") && !has(&rt, "toast-0"),
         "something that worked: the pane's toast, not the settings one"
     );
     assert_eq!(server.deleted.lock().unwrap().clone(), ["s-phone"]);
-    wait_for(&mut rt, "the row goes", |rt| !says_anywhere(rt, PHONE));
-    assert!(shows(&rt, BROWSER));
+    wait_for(&mut rt, "the row goes", |rt| !device(rt, PHONE));
+    assert!(device(&rt, BROWSER));
     // The toast goes by itself after its time.
     wait_long_for(&mut rt, "the toast fades", |rt| {
-        !shows(rt, SIGNED_OUT) && !has(rt, "toast")
+        !toast_says(rt, SIGNED_OUT) && !has(rt, "toast")
     });
 
     // A sign-out Beebeeb did not take is drawn with a way to send it again, and the row stands.
     server.change_mode.store(SERVER_ERROR, Ordering::SeqCst);
+    click(&mut rt, "dev-0");
     click(&mut rt, "btn-0");
-    click(&mut rt, "btn-1");
-    wait_for(&mut rt, "the refusal", |rt| shows(rt, NOT_SIGNED_OUT));
-    assert!(shows(&rt, BROWSER));
-    assert!(shows(&rt, TRY_AGAIN) && has(&rt, "toast-action"));
+    wait_for(&mut rt, "the refusal", |rt| toast_says(rt, NOT_SIGNED_OUT));
+    assert!(device(&rt, BROWSER));
+    assert!(label(&rt, "toast-action").contains(TRY_AGAIN));
     assert!(
         toast_is_failure(&rt),
         "something that was not done is drawn as a failure"
@@ -431,12 +486,12 @@ fn a_sign_out_in_the_window_is_confirmed_sent_once_and_said() {
         server.deleted.lock().unwrap().len() == 3 && server.asked("GET /api/v1/account/sessions") > lists
     });
     wait_for(&mut rt, "the refusal again", |rt| {
-        shows(rt, NOT_SIGNED_OUT) && has(rt, "toast-action")
+        toast_says(rt, NOT_SIGNED_OUT) && has(rt, "toast-action")
     });
     assert_eq!(server.deleted.lock().unwrap().clone(), ["s-phone", "s-web", "s-web"]);
     // The toast goes when the pane is left.
     rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
     // (It leaves with the toast's own fade: gone once that has run.)
     wait_for(&mut rt, "the toast is gone", |rt| !says_anywhere(rt, NOT_SIGNED_OUT));
     assert!(!has(&rt, "toast-action"));
@@ -448,12 +503,12 @@ fn a_failed_read_is_drawn_with_a_way_to_try_again() {
     let engine = signed_in(&server);
     server.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
     let mut rt = window_on(engine, SettingsPane::DevicesAndSessions);
-    wait_for(&mut rt, "the failure", |rt| shows(rt, "Couldn't load this"));
-    assert!(!says_anywhere(&rt, PHONE));
+    wait_for(&mut rt, "the failure", |rt| has(rt, "dev-failed"));
+    assert!(!device(&rt, PHONE));
     server.read_mode.store(ANSWER, Ordering::SeqCst);
-    click(&mut rt, "account-state-retry");
-    wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
-    assert!(!says_anywhere(&rt, "Couldn't load this"));
+    click(&mut rt, "dev-failed");
+    wait_for(&mut rt, "the sessions", |rt| device(rt, PHONE));
+    assert!(!has(&rt, "dev-failed"));
 }
 
 /// Something that was not done is drawn as a failure also when there is nothing to try again: a second press
@@ -462,16 +517,16 @@ fn a_failed_read_is_drawn_with_a_way_to_try_again() {
 fn a_refusal_with_nothing_to_try_again_is_still_drawn_as_a_failure() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::DevicesAndSessions);
-    wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
+    wait_for(&mut rt, "the sessions", |rt| device(rt, PHONE));
     server.change_delay_ms.store(1_500, Ordering::SeqCst);
     for _ in 0..2 {
+        click(&mut rt, "dev-0");
         click(&mut rt, "btn-0");
-        click(&mut rt, "btn-2");
     }
-    assert!(shows(&rt, STILL_SIGNING_OUT));
+    assert!(toast_says(&rt, STILL_SIGNING_OUT));
     assert!(toast_is_failure(&rt), "drawn as a failure");
     assert!(!has(&rt, "toast-action") && !has(&rt, "toast-0"));
-    wait_for(&mut rt, "the sign-out lands", |rt| shows(rt, SIGNED_OUT));
+    wait_for(&mut rt, "the sign-out lands", |rt| toast_says(rt, SIGNED_OUT));
     assert_eq!(server.deleted.lock().unwrap().clone(), ["s-phone"], "sent once");
 }
 
@@ -482,8 +537,11 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
         let server = server();
         *server.plan_mock.lock().unwrap() = mock;
         let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-        wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
-        assert!(says_anywhere(&rt, "Drive plan"), "{mock:?}: the card is drawn");
+        wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+        assert!(
+            text(&rt, "summary-account-plan-title").contains("Drive plan"),
+            "{mock:?}: the card is drawn"
+        );
         for words in ["renews", "Renews", "2099"] {
             assert!(!says_anywhere(&rt, words), "{mock:?}: {words}");
         }
@@ -491,8 +549,8 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
     // The control: a plan that is charged again says so.
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST));
-    assert!(says_anywhere(&rt, "renews 14 Mar 2099"));
+    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    assert!(text(&rt, "summary-account-plan-line").contains("renews 14 Mar 2099"));
 }
 
 /// An outage: the sign-out is refused and the list cannot be read again. The rows that were drawn stay, the
@@ -502,43 +560,43 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
 fn in_an_outage_the_list_stays_try_again_works_and_the_pane_says_it_could_not_refresh() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::DevicesAndSessions);
-    wait_for(&mut rt, "the sessions", |rt| shows(rt, PHONE));
+    wait_for(&mut rt, "the sessions", |rt| device(rt, PHONE));
     server.change_mode.store(SERVER_ERROR, Ordering::SeqCst);
     server.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
     let lists = server.asked("GET /api/v1/account/sessions");
+    click(&mut rt, "dev-0");
     click(&mut rt, "btn-0");
-    click(&mut rt, "btn-2");
     wait_for(&mut rt, "the refusal, and the list read after it", |rt| {
-        shows(rt, NOT_SIGNED_OUT) && server.asked("GET /api/v1/account/sessions") > lists
+        toast_says(rt, NOT_SIGNED_OUT) && server.asked("GET /api/v1/account/sessions") > lists
     });
     rt.frame(0.1);
     assert!(
-        shows(&rt, PHONE) && shows(&rt, BROWSER),
+        device(&rt, PHONE) && device(&rt, BROWSER),
         "the rows that were drawn stay"
     );
-    assert!(!says_anywhere(&rt, "Couldn't load this"));
+    assert!(!has(&rt, "dev-failed"));
     // Try again still sends that sign-out.
     click(&mut rt, "toast-action");
     wait_for(&mut rt, "sent again", |_| server.deleted.lock().unwrap().len() == 2);
     assert_eq!(server.deleted.lock().unwrap().clone(), ["s-phone", "s-phone"]);
     wait_for(&mut rt, "the refusal again", |rt| {
-        shows(rt, NOT_SIGNED_OUT) && has(rt, "toast-action")
+        toast_says(rt, NOT_SIGNED_OUT) && has(rt, "toast-action")
     });
     // The toast goes by itself. What is left is the pane's word about what it draws.
     wait_long_for(&mut rt, "the toast has had its time", |rt| {
-        !shows(rt, NOT_SIGNED_OUT) && shows(rt, NOT_REFRESHED)
+        !toast_says(rt, NOT_SIGNED_OUT) && toast_says(rt, NOT_REFRESHED)
     });
-    assert!(has(&rt, "toast-action") && shows(&rt, PHONE));
+    assert!(has(&rt, "toast-action") && device(&rt, PHONE));
     assert_eq!(server.deleted.lock().unwrap().len(), 2, "nothing more was sent");
     // Its Try again reads; Beebeeb answers; nothing is said any more.
     server.change_mode.store(ANSWER, Ordering::SeqCst);
     server.read_mode.store(ANSWER, Ordering::SeqCst);
     click(&mut rt, "toast-action");
     wait_for(&mut rt, "read again", |rt| {
-        !shows(rt, NOT_REFRESHED) && !has(rt, "toast-action")
+        !toast_says(rt, NOT_REFRESHED) && !has(rt, "toast-action")
     });
     assert_eq!(server.deleted.lock().unwrap().len(), 2, "a read, not a sign-out");
-    assert!(shows(&rt, PHONE));
+    assert!(device(&rt, PHONE));
 }
 
 // ---- The window ----------------------------------------------------------------------------------------------
@@ -549,13 +607,11 @@ fn the_running_app_signs_out_of_drive_from_its_confirm_and_has_no_all_apps_row()
     let engine = server.signed_in();
     let mut rt = window_on(engine.clone(), SettingsPane::Security);
     wait_for(&mut rt, "the page", |rt| has(rt, "group-security-devices"));
-    assert!(
-        !shows(&rt, "Sign out of all Beebeeb apps"),
-        "Drive is the one app on this PC"
-    );
-    // The row is below the window's edge; its frame opens the same confirm (the arrival check asks the source).
-    rt.update(|s, _| crate::frames::account::go(s, "DW-A57"));
-    rt.frame(0.4);
+    // The sign-out rows are Account's: Drive is the one app on this PC, so there is no all-apps row.
+    rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
+    wait_for(&mut rt, "the account", |rt| has(rt, "row-account-sign-out"));
+    assert!(!has(&rt, "row-account-sign-out-all"), "Drive is the one app on this PC");
+    open_row(&mut rt, "row-account-sign-out");
     assert!(has(&rt, "dlg"), "the confirm opens");
     click(&mut rt, "btn-1");
     wait_for(&mut rt, "the sign-out", |_| !engine.has_session());
@@ -570,12 +626,16 @@ fn offline_the_running_app_shows_the_security_page_and_can_sign_out_of_drive() {
     let engine = signed_in(&server);
     server.offline.store(true, Ordering::SeqCst);
     let mut rt = window_on(engine.clone(), SettingsPane::Security);
-    wait_for(&mut rt, "the page, offline", |rt| shows(rt, "Offline"));
+    wait_for(&mut rt, "the page, offline", |rt| {
+        text(rt, "row-security-password-value") == "Offline"
+    });
     assert!(!says_anywhere(&rt, "Couldn't load this"));
     assert!(!says_anywhere(&rt, "3 signed in"), "nothing guessed");
     let before = server.asked("POST /api/v1/auth/logout");
-    rt.update(|s, _| crate::frames::account::go(s, "DW-A57"));
-    rt.frame(0.4);
+    // Sign out of Drive is Account's row, and it is there offline too (its page says it could not read).
+    rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
+    wait_for(&mut rt, "the account", |rt| has(rt, "row-account-sign-out"));
+    open_row(&mut rt, "row-account-sign-out");
     assert!(has(&rt, "dlg"), "the confirm opens");
     click(&mut rt, "btn-1");
     wait_for(&mut rt, "the sign-out", |_| !engine.has_session());
@@ -590,8 +650,10 @@ fn the_running_app_saves_the_name_and_draws_it_after_beebeeb_has_it() {
     server.delay_ms.store(200, Ordering::SeqCst);
     let engine = server.signed_in();
     let mut rt = window_on(engine, SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| shows(rt, FIRST_NAME));
-    click(&mut rt, "item-0-0");
+    wait_for(&mut rt, "the account", |rt| {
+        text(rt, "row-account-name-value") == FIRST_NAME
+    });
+    click(&mut rt, "row-account-name");
     wait_for(&mut rt, "the Name page", |rt| rt.state.account.pane == Pane::Name);
     rt.update(|s, _| {
         let edit = &mut s.account.form.name;
@@ -601,7 +663,8 @@ fn the_running_app_saves_the_name_and_draws_it_after_beebeeb_has_it() {
     });
     rt.frame(0.016);
     click(&mut rt, "btn-1");
-    let named = format!("Name, {}", super::bound::NEW_NAME);
-    wait_for(&mut rt, "the new name on Account", |rt| shows(rt, &named));
+    wait_for(&mut rt, "the new name on Account", |rt| {
+        text(rt, "row-account-name-value") == super::bound::NEW_NAME
+    });
     assert_eq!(server.name.lock().unwrap().as_deref(), Some(super::bound::NEW_NAME));
 }

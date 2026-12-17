@@ -3,10 +3,10 @@
 //! and asks NOTHING: no other method stands in, no step-up, nothing on the wire, and the password leaves the field.
 
 use super::form;
-use super::source::{BOARD_CODE, BOARD_PASSWORD, BoardAccount, HeldCalls, Secret, Setup};
+use super::source::{BoardAccount, HeldCalls, Secret, Setup, BOARD_CODE, BOARD_PASSWORD};
 use super::tests::{click, find, settle, window};
 use super::{CodeFor, Dialog};
-use crate::{State, init};
+use crate::{init, State};
 use rune::Runtime;
 
 /// A page of `frame` on a source with no open session.
@@ -88,7 +88,7 @@ fn with_no_open_session_every_call_form_says_offline_and_asks_nothing() {
     verdict(
         &rt,
         "The set-up's key",
-        "code-msg",
+        "notice-two-factor-setup-text",
         "Could not start the set-up",
         &mut fails,
     );
@@ -114,7 +114,7 @@ fn with_no_open_session_every_call_form_says_offline_and_asks_nothing() {
     if sent(&rt).len() > before {
         fails.push(format!("Turn on: asked {:?}", &sent(&rt)[before..]));
     }
-    let said = words(&rt, "code-msg");
+    let said = words(&rt, "notice-two-factor-setup-text");
     if !said.contains("could not be reached") {
         fails.push(format!("Turn on: says {said:?}"));
     }

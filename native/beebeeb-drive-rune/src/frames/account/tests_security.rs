@@ -30,7 +30,7 @@ fn every_row_of_security_goes_where_it_points() {
     tab_to(&mut rt, "row-security-devices");
     key(&mut rt, Key::Enter);
     assert_eq!(section(&rt), Some(SettingsPane::DevicesAndSessions));
-    assert_eq!(says(&rt, "item-0-1-title"), "Anna's iPhone");
+    assert_eq!(says(&rt, "dev-0-title"), "Anna's iPhone");
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn the_summary_and_every_state_are_on_the_one_page() {
     );
     // The last sign-in is one row; the events are the Sign-in activity page's.
     assert_eq!(says(&rt, "row-security-activity-title"), "Sign-in activity");
-    assert!(find(&rt, "item-2-0").is_none(), "no event list on this page");
+    assert!(find(&rt, "row-activity-0-0").is_none(), "no event list on this page");
     // Sign out and Delete are Account's now (set-03): no row for them here.
     let text = every_text(&rt);
     for never in ["Sign out of Drive", "Delete your Beebeeb account"] {
@@ -98,7 +98,8 @@ fn one_thing_left_is_in_the_to_do_group_with_the_button_that_fixes_it() {
     tab_to(&mut rt, "row-security-todo-passkeys-btn");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Passkeys);
-    assert_eq!(says(&rt, "empty-title"), "No passkeys yet");
+    assert!(find(&rt, "passkeys-empty").is_some(), "the empty card");
+    assert_eq!(says(&rt, "passkeys-empty-what"), "No passkeys yet");
 }
 
 /// The Security page on a source that says only what `change` leaves.
@@ -283,7 +284,7 @@ fn a_page_opened_from_low_on_the_page_starts_at_its_top() {
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Activity);
     // The activity page is taller than this window: an offset it inherited would stay.
-    let last = info(&rt, "list-3-body").rect;
+    let last = info(&rt, "activity-2-note").rect;
     assert!(last[1] + last[3] > 360.0, "the activity page does not fit: {last:?}");
     // Where a pane's heading is (the Activity page's own, a few points off Security's): not the earlier scroll.
     assert!(
@@ -312,7 +313,7 @@ fn a_refused_sign_out_stays_on_the_confirm_and_says_why() {
     assert_eq!(rt.state.account.dialog, Some(Dialog::SignOutApp), "the confirm stays");
     assert_eq!(says(&rt, "dlg-text-0"), BOARD_SIGN_OUT_REFUSED);
     assert_eq!(asked(&rt), Vec::new(), "the sign-in screen was not asked for");
-    assert_eq!(section(&rt), Some(SettingsPane::Security));
+    assert_eq!(section(&rt), Some(SettingsPane::Account), "the confirm is over Account");
     // Cancel works; the next confirm starts with its own words again.
     click(&mut rt, "btn-2");
     assert_eq!(rt.state.account.dialog, None);
@@ -328,42 +329,35 @@ fn a_sign_out_on_its_way_waits_on_the_confirm() {
     click(&mut rt, "btn-1");
     assert_eq!(rt.state.account.signing_out.waiting, Some(false));
     assert_eq!(says(&rt, "dlg-text-0"), super::sign_out::SIGNING_OUT);
-    for press in ["btn-1", "btn-2"] {
-        click(&mut rt, press);
-        assert_eq!(
-            rt.state.account.dialog,
-            Some(Dialog::SignOutApp),
-            "{press}: the confirm stays"
-        );
-    }
-    key(&mut rt, Key::Escape);
+    // While it is out the action is disabled; the other button is Close, which hides the confirm only.
+    click(&mut rt, "btn-1");
     assert_eq!(
         rt.state.account.dialog,
         Some(Dialog::SignOutApp),
-        "Esc does not call it back"
+        "btn-1: the confirm stays"
     );
-    // The lane's own key handler too (the confirm's own Esc is another layer).
-    let escape = rune::KeyEvent {
-        key: Key::Escape,
-        mods: rune::Mods::default(),
-    };
-    rt.update(move |s, tx| assert!(super::on_key(s, &escape, tx)));
-    settle(&mut rt);
+    assert_eq!(says(&rt, "btn-2-label"), "Close");
+    assert_eq!(asked(&rt), Vec::new(), "nothing is shown as signed out");
+    click(&mut rt, "btn-2");
+    assert_eq!(rt.state.account.dialog, None, "Close hides the confirm");
     assert_eq!(
-        rt.state.account.dialog,
-        Some(Dialog::SignOutApp),
-        "nor through the lane's keys"
+        rt.state.account.signing_out.waiting,
+        Some(false),
+        "the sign-out goes on and ends as it ends"
     );
     assert_eq!(asked(&rt), Vec::new(), "nothing is shown as signed out");
-    assert_eq!(section(&rt), Some(SettingsPane::Security));
-    // The session ends under it (a lock, another account): the wait ends with the flow.
+    assert_eq!(section(&rt), Some(SettingsPane::Account), "the confirm is over Account");
+    // Asked for again, the busy confirm is drawn again; the session ends under it (a lock, another account):
+    // the wait ends with the flow.
+    rt.update(|s, _| super::go(s, "DW-A57"));
+    settle(&mut rt);
+    assert_eq!(says(&rt, "dlg-text-0"), super::sign_out::SIGNING_OUT);
     rt.update(|s, _| super::end_flows(s));
     settle(&mut rt);
     assert_eq!(rt.state.account.signing_out.waiting, None);
     assert!(find(&rt, "dlg").is_none());
     assert_eq!(asked(&rt), Vec::new());
 }
-
 /// The answer arrives later: only then does the window leave for the sign-in screen.
 #[test]
 fn a_sign_out_leaves_for_sign_in_only_when_its_answer_came() {
@@ -562,20 +556,35 @@ fn the_sign_out_confirm_says_what_the_sign_out_does_and_promises_no_other_app() 
 /// The "all apps" confirm (drawn only where a source can do it) promises Drive and Pass alone, and the same key rule.
 #[test]
 fn the_all_apps_confirm_promises_no_app_this_one_does_not_have() {
+    use super::source::{ProductKind, ProductState};
     let rt = super::tests::runtime("DW-S02a");
     let words = says(&rt, "dlg-text-0");
-    assert_eq!(
-        words,
-        beebeeb_engine::os_words::for_this_os(
-            "Drive and Pass on this PC are signed out. Their data stays encrypted on this PC; to open it again, sign in \
-             and enter your master key (12 words). Your other devices stay signed in."
+    let products = rt.state.account.source.as_deref().expect("the fixture").products();
+    // This app, and every other app that is signed in on this computer: those are the ones it names.
+    let named: Vec<&str> = std::iter::once("Drive")
+        .chain(
+            products
+                .iter()
+                .filter(|(kind, state)| *kind != ProductKind::Drive && *state == ProductState::SignedIn)
+                .map(|(kind, _)| kind.label()),
         )
+        .collect();
+    assert!(named.len() > 1, "the board has another app signed in: {products:?}");
+    assert!(
+        words.starts_with(&format!("{} on ", named.join(" and "))),
+        "it names the apps that are signed in: {words}"
     );
-    for product in ["VPN", "Chat", "Mail"] {
-        assert!(!words.contains(product), "{words}");
+    for kind in [
+        ProductKind::Pass,
+        ProductKind::Vpn,
+        ProductKind::Chat,
+        ProductKind::Mail,
+    ] {
+        if !named.contains(&kind.label()) {
+            assert!(!words.contains(kind.label()), "{words}");
+        }
     }
 }
-
 /// Fix-all 2, item 15c: "Confirm it's you" (the password step of Lock Beebeeb) is the account forms' field: a press on
 /// its edge, where no text goes, puts the keyboard in the input, as a press on the text does.
 #[test]
@@ -851,9 +860,19 @@ fn a_lock_menu_with_no_room_below_flips_above_its_button_and_never_covers_it() {
         let (button, menu) = (info(&rt, "row-security-lock-after-menu").rect, info(&rt, "menu-0").rect);
         let (b_top, b_bottom) = (button[1], button[1] + button[3]);
         let (m_top, m_bottom) = (menu[1], menu[1] + menu[3]);
-        let gap = if m_top >= b_bottom { m_top - b_bottom } else { b_top - m_bottom };
-        assert!(m_top >= b_bottom - 0.5 || m_bottom <= b_top + 0.5, "{height}: the menu covers its button {button:?} {menu:?}");
-        assert!((gap - 5.0).abs() < 1.0, "{height}: {gap} pt between the button and the menu");
+        let gap = if m_top >= b_bottom {
+            m_top - b_bottom
+        } else {
+            b_top - m_bottom
+        };
+        assert!(
+            m_top >= b_bottom - 0.5 || m_bottom <= b_top + 0.5,
+            "{height}: the menu covers its button {button:?} {menu:?}"
+        );
+        assert!(
+            (gap - 5.0).abs() < 1.0,
+            "{height}: {gap} pt between the button and the menu"
+        );
         flipped += usize::from(m_bottom <= b_top + 0.5);
     }
     assert!(flipped >= 1, "the low windows flip the menu");
