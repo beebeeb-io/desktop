@@ -565,8 +565,7 @@ pub fn summary_with_symbol(key: &str, s: Summary, symbol: El, t: &Theme) -> El {
                 .child(b),
         );
     }
-    let c = c.child(row);
-    c
+    c.child(row)
 }
 
 /// Buttons under a card: 12 below it (the page's 24 between groups, taken back by 12), right-aligned, the main one
