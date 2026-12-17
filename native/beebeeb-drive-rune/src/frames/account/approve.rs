@@ -21,15 +21,14 @@
 use crate::State;
 use crate::theme::tokens::Theme;
 use crate::ui::account_form::{self as fm, Field};
-use crate::ui::account_set::{self as set, Lead, Look, Row, Size, Tail};
-use crate::ui::au::{self, Keys, Tone};
+use crate::ui::account_set::{self as set, Look, Size};
+use crate::ui::au;
+use crate::ui::au_entry;
 use crate::ui::dialog::{self, Dialog as Card, Foot, Head};
-use crate::ui::au_entry::{self, FocusedSpec};
 use crate::ui::kit;
-use crate::ui::settings_dialog::DIALOG_TITLE;
-use crate::ui::settings_list as lists;
-use crate::ui::settings_shell::PANE_TITLE;
-use rune::{Align, El, TextEdit, Tx, col, el, row};
+use crate::ui::settings_grid as grid;
+use crate::ui::skin::{self, Skin};
+use rune::{El, TextEdit, Tx, col, el, row};
 
 use super::source::{AccountSource, Password};
 use super::{AccountUi, Dialog, Pane, icons};
@@ -118,7 +117,7 @@ pub fn board_request(id: &str, country: &str, unusual_place: bool) -> SignInRequ
         device: "Anna's iPhone",
         app: "Drive 1.0",
         country,
-        address: "203.0.113.47",
+        address: if unusual_place { "198.51.100.23" } else { "203.0.113.47" },
         asked_at: "09:41:12",
         unusual_place,
     })
@@ -491,26 +490,91 @@ fn field_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     ev.key == rune::Key::Escape && super::on_key(s, ev, tx)
 }
 
-/// The code field, at index 0 of its view.
-fn code_field(a: &Approve, label: &str, error: Option<&str>, t: &Theme) -> El {
-    let mut keys = Keys::new();
-    au_entry::focused_field(
-        &mut keys,
-        FocusedSpec {
-            label,
-            icon: None,
-            error,
-            mono: true,
-            pictured: a.pictured,
-        },
-        &a.code,
-        CODE_KEY,
-        |s: &mut State| &mut s.account.approve.code,
-        edited,
-        field_key,
-        None,
-        t,
-    )
+/// The code field as the end of a row (a 28 high well, as the board draws it). It is the ONLY place the typed code is
+/// drawn: Rune's secure text input, the gate's value node (a borrowed `&str`, never copied) and its width. `inert`: the
+/// copy under a dialog, which takes no keys, no focus and no edit.
+fn code_well(a: &Approve, label: &'static str, index: usize, input_key: &'static str, error: bool, inert: bool, t: &Theme) -> El {
+    let key = format!("field-{index}");
+    let style = au::type_au::FIELD_MONO;
+    let chars = a.code.text.chars().count();
+    let width = if chars > 0 {
+        kit::note_text(&format!("{key}-value"), &format!("{key}-value-box"), &a.code.text, style, t.text);
+        au_entry::mono_width(chars, style)
+    } else {
+        0.0
+    };
+    let input = rune::text_input(&a.code, style)
+        .key(input_key)
+        .label(label)
+        .single_line()
+        .color(t.text)
+        .caret(t.accent_deep, t.selection)
+        .invalid(error)
+        .grow(1.0)
+        .min_w(0.0);
+    let input = if inert {
+        input
+            .on_edit(|s: &mut State| &mut s.account.form.sink)
+            .disabled(true)
+            .focusable(false)
+    } else {
+        input
+            .on_edit(|s: &mut State| &mut s.account.approve.code)
+            .on_input_change(edited)
+            .on_input_key(field_key)
+    };
+    let mut well = row()
+        .key(key.clone())
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .border_layout();
+    well = if error {
+        well.fill(t.field)
+            .border(1.0, t.red)
+            .box_shadow(kit::ring(3.5, t.red.alpha(0.16)))
+    } else if a.pictured {
+        well.fill(t.card)
+            .border(1.0, t.accent_deep)
+            .box_shadow(kit::ring(3.0, t.accent.alpha(0.30)))
+    } else {
+        well.fill(t.field)
+            .border(1.0, rune::Color::TRANSPARENT)
+            .box_shadow(kit::ring_inset(t.separator))
+            .focus_within_ring(1.0, -1.0, t.accent_deep)
+    };
+    let mut typed = row().grow(1.0).min_w(0.0).h_full().center_y().child(input).child(
+        el().key(format!("{key}-value-box"))
+            .a11y_hidden()
+            .absolute(0.0, 0.0)
+            .w(width)
+            .h_full(),
+    );
+    if a.pictured && !error {
+        // The board's caret on a headless render (no keyboard focus there).
+        typed = typed.child(
+            el().key(format!("{key}-caret"))
+                .a11y_hidden()
+                .absolute(width + 1.0, 3.5)
+                .w(1.5)
+                .h(17.0)
+                .fill(t.accent_deep),
+        );
+    }
+    let ringed = if error || a.pictured || inert {
+        well.child(typed)
+    } else {
+        // The 3px ring follows real focus too: it is the wrap's, around the well's own 1px line.
+        return el()
+            .w_full()
+            .radius(6.0)
+            .focus_within_ring(3.0, 0.0, t.accent.alpha(0.30))
+            .child(well.child(typed));
+    };
+    ringed
 }
 
 fn problem_words(problem: Option<Problem>) -> Option<&'static str> {
@@ -523,154 +587,145 @@ fn problem_words(problem: Option<Problem>) -> Option<&'static str> {
     })
 }
 
-/// The account's password on the review (DW-A13): the passkey pane's field, at index 1 (the code is 0). Its error is
-/// a wrong password; every other problem is the review's banner.
-fn password_field(a: &Approve, t: &Theme) -> El {
+const CODE_TITLE: &str = "Code on the other device";
+
+/// The code's row: the scan symbol, its words and the field at the end (index 0 of its view).
+fn code_row(a: &Approve, key: &str, title: &'static str, desc: Option<&str>, error: bool, t: &Theme) -> El {
+    let mut r = grid::Row::new(&icons::SCAN, title, grid::End::Field(code_well(a, title, 0, CODE_KEY, error, false, t)));
+    if let Some(d) = desc {
+        r = r.description(d);
+    }
+    grid::row(key, r, t)
+}
+
+/// A line under a card in the error's ink, in line with the group titles.
+fn red_note(key: &str, words: &str, t: &Theme) -> El {
+    kit::label(key, words, grid::grid::ROW_DESC, crate::theme::tokens::red_text(t.dark))
+        .role("alert")
+        .wrap()
+        .w_full()
+        .px(grid::grid::GROUP_INSET)
+}
+
+/// DW-A12: type the code the other device shows.
+pub fn code_pane(a: &Approve, t: &Theme) -> El {
+    code_page(a, false, t)
+}
+
+/// The code page; `inert`: the one under a dialog, whose field is a picture of the typed code.
+fn code_page(a: &Approve, inert: bool, t: &Theme) -> El {
+    let error = if inert { None } else { problem_words(a.problem) };
+    let r = if inert {
+        let r = grid::Row::new(
+            &icons::SCAN,
+            CODE_TITLE,
+            grid::End::Field(code_well(a, CODE_TITLE, 9, "acct-approve-code-behind", false, true, t)),
+        )
+        .description("Eight characters, shown as XXXX-XXXX.");
+        grid::row("row-code", r, t)
+    } else {
+        code_row(a, "row-code", CODE_TITLE, Some("Eight characters, shown as XXXX-XXXX."), error.is_some(), t)
+    };
+    let note = if error.is_some() { None } else { Some("Or scan its QR code with your iPhone instead.") };
+    let mut card = col().key("approve-card").w_full().gap(8.0).child(grid::group("group-code", None, vec![r], note, t));
+    if let Some(words) = error {
+        card = card.child(red_note("field-0-msg", words, t));
+    }
+    let mut go_on = set::button(if inert { "btn-behind" } else { "btn-0" }, "Continue", None, Look::Primary, Size::Medium, false, t);
+    if !inert {
+        go_on = go_on.default_button().on_press(super::act(look_up));
+    }
+    grid::page(
+        grid::Header::new("Approve a sign-in")
+            .description("Type the code the other device is showing. Only approve a request you started yourself.")
+            .back(grid::Back {
+                label: "Security",
+                go: |s: &mut State| {
+                    super::go(s, "DW-A52");
+                },
+            }),
+        vec![card, grid::buttons_under("approve-actions", go_on, Vec::new(), t)],
+        t,
+    )
+}
+
+/// The password on the review: its own row in its own card, the field at the end; the keys-sharing words under it
+/// (a wrong password replaces them with its error).
+fn password_group(a: &Approve, t: &Theme) -> El {
     let wrong = a.problem == Some(Problem::WrongPassword);
-    fm::field(
+    let field = fm::bare_field(
         1,
         &Field {
             label: "Password",
-            icon: Some(&icons::PADLOCK),
-            message: Some(if wrong {
-                WRONG_PASSWORD
-            } else {
-                concat!("To confirm it's you. Used only after ", beebeeb_engine::unlock_name!(), " confirms it.")
-            }),
+            icon: None,
+            message: if wrong { Some(WRONG_PASSWORD) } else { None },
             error: wrong,
             input_key: PASSWORD_KEY,
         },
         &a.password,
         |s: &mut State| &mut s.account.approve.password,
         t,
-    )
-}
-
-/// DW-A12: type the code the other device shows.
-pub fn code_pane(a: &Approve, t: &Theme) -> El {
-    let error = problem_words(a.problem);
-    let mut field =
-        col()
-            .key("approve-field")
+    );
+    let r = grid::row(
+        "row-password",
+        grid::Row::new(&icons::PADLOCK, "Password", grid::End::Field(field)).description("To confirm it's you"),
+        t,
+    );
+    let words = concat!(
+        "Used only after ",
+        beebeeb_engine::unlock_name!(),
+        " confirms it. Approving shares the keys that unlock your Drive and Pass data with that device, encrypted for it alone. Beebeeb can't read them."
+    );
+    if wrong {
+        col().key("approve-password-group")
             .w_full()
-            .gap(crate::theme::scale::space::S6)
-            .child(code_field(a, "Code on the other device", error, t));
-    if error.is_none() {
-        field = field.child(
-            kit::label(
-                "field-0-msg",
-                "Eight characters, shown as XXXX-XXXX.",
-                au::type_au::FIELD_MSG,
-                t.text_tertiary,
-            )
-            .role("note")
-            .mx(4.0),
-        );
+            .gap(8.0)
+            .child(grid::group("group-password", None, vec![r], None, t))
+            .child(red_note("field-1-msg", WRONG_PASSWORD, t))
+    } else {
+        grid::group("group-password", None, vec![r], Some(words), t)
     }
-    let go_on = set::button(
-        "btn-0",
-        "Continue",
-        Some(&icons::CHECK),
-        Look::Primary,
-        Size::Medium,
-        false,
-        t,
-    )
-    .default_button()
-    .on_press(super::act(look_up));
-    set::pane(
-        vec![
-            set::heading(
-                "Approve a sign-in",
-                Some("Type the code the other device is showing. Only approve a request you started yourself."),
-                None,
-                t,
-            ),
-            field,
-            row()
-                .key("approve-actions")
-                .w_full()
-                .center_y()
-                .gap(crate::theme::scale::space::S10)
-                .child(go_on)
-                .child(kit::label(
-                    "row-note",
-                    "or scan its QR code with your iPhone instead",
-                    set::SUB,
-                    t.text_tertiary,
-                )),
-        ],
-        t,
-    )
 }
 
-/// What lies under the review and its results, as the board draws it: Sign-in and security,
-/// its Devices list. The number beside "Devices and sessions" is the one the Security page shows
-/// (`security_facts`): drawn only when the source has counted them, never a number nobody read.
-fn behind(source: &dyn AccountSource, t: &Theme) -> El {
-    let opens = |index: usize, it: Row, frame: &'static str| {
-        set::item(0, index, &it.link(true), Vec::new(), t).on_press(move |s: &mut State| super::go(s, frame))
+/// A dialog of this flow (`.au-scrim` + `.wn-dlg`, 440 wide) on the skin's own sheet: attached under the title bar on
+/// macOS, centred on Windows. A dialog taller than the window scrolls in its body; the head and the buttons stay in
+/// view. Modal: Tab stays inside, the pane behind takes no press, Esc is this flow's Esc.
+fn shell(alert: bool, name: &str, title: &str, sub: Option<&str>, body: Vec<El>, cancel: Option<El>, action: El, t: &Theme) -> El {
+    let skin = skin::current();
+    let foot = match cancel {
+        Some(cancel) => skin.dialog_buttons(cancel, action),
+        None => vec![action],
     };
-    let mut devices = Row::new(Lead::Icon(&icons::DEVICE_PHONE), "Devices and sessions");
-    if let super::source::Count::Known(count) = source.security_facts().sessions {
-        devices = devices.tail(Tail::Value(count.to_string()));
-    }
-    set::pane(
-        vec![
-            set::heading("Sign-in and security", None, None, t),
-            lists::list(
-                0,
-                Some("Devices"),
-                vec![
-                    opens(0, devices, "DW-A55"),
-                    opens(
-                        1,
-                        Row::new(Lead::Icon(&icons::SCAN), "Approve a sign-in").sub("Let another device sign in"),
-                        "DW-A12",
-                    ),
-                ],
-                None,
-                t,
-            ),
-        ],
-        t,
-    )
-}
-
-/// A dialog of this flow on its scrim (`.au-scrim` + `.wn-dlg`, 440 wide): the body's children
-/// 12 apart, and the foot's buttons sharing its width (`set::dialog_with`'s arithmetic).
-fn shell(role: &'static str, name: &str, children: Vec<El>, foot: Vec<(El, bool)>, t: &Theme) -> El {
-    let count = foot.len().max(1) as f32;
-    let fixed = |bordered: bool| 24.0 + if bordered { 2.0 } else { 0.0 };
-    let free = DIALOG_W - 48.0 - 8.0 * (count - 1.0) - foot.iter().map(|(_, bordered)| fixed(*bordered)).sum::<f32>();
-    let buttons: Vec<El> = foot
-        .into_iter()
-        .map(|(child, bordered)| child.w(free / count + fixed(bordered)))
-        .collect();
-    // Modal: Tab stays inside, the pane behind takes no press, and Esc is this flow's Esc
-    // (Deny on the review, the one button on a result).
-    dialog::modal(
-        0.0,
-        dialog::dialog(
-            Card {
-                alert: role == "alertdialog",
-                head: Head::None,
-                body: children,
-                body_top: Some(22.0),
-                foot: Foot::Row(buttons),
-                ..Card::new("dlg", name, DIALOG_W)
-            },
-            t,
-        ),
-        |s: &mut State| {
-            on_escape(s);
+    let d = Card {
+        alert,
+        attached: skin == Skin::Mac,
+        scroll: true,
+        head: Head::Title {
+            title,
+            sub: sub.map(dialog::Sub::Wrap),
         },
-        t,
-    )
+        body,
+        foot: Foot::Row(foot),
+        ..Card::new("dlg", name, DIALOG_W)
+    };
+    let card = dialog::dialog(d, t);
+    let scrim = match skin {
+        Skin::Windows => dialog::scrim(0.0, card, t),
+        // A column, so a card taller than the window shrinks (its body scrolls) instead of running off the window.
+        Skin::Mac => col()
+            .key("scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .items_center()
+            .fill(crate::ui::settings_dialog::scrim_color(t))
+            .child(card),
+    };
+    scrim.modal(false, |s: &mut State| {
+        on_escape(s);
+    })
 }
 
-fn foot_button(index: usize, label: &str, look: Look, dimmed: bool, t: &Theme) -> (El, bool) {
-    super::forms::button(index, label, look, dimmed, t)
+fn foot_button(index: usize, label: &str, look: Look, dimmed: bool, t: &Theme) -> El {
+    super::forms::button(index, label, look, dimmed, t).0
 }
 
 /// The question at the head of the review: the product and the device as it named itself.
@@ -678,280 +733,177 @@ fn question(request: &SignInRequest) -> String {
     format!("Allow {} on {}?", request.product(), request.device())
 }
 
-fn review_head(request: &SignInRequest, t: &Theme) -> El {
-    col()
-        .key("dlg-h")
-        .w_full()
-        .gap(crate::theme::scale::space::S6)
-        .child(
-            kit::label("dlg-title", question(request), PANE_TITLE, t.text)
-                .role("heading")
-                .level(2)
-                .wrap()
-                .w_full(),
-        )
-        .child(
-            kit::label(
-                "dlg-text-0",
-                "Someone asked to sign in to your Beebeeb account. Only approve it if that was you.",
-                set::SUB,
-                t.text_secondary,
-            )
-            .wrap()
-            .w_full(),
-        )
-}
+const REVIEW_SUB: &str = "Someone asked to sign in to your Beebeeb account. Only approve it if that was you.";
 
-fn review_foot(a: &Approve, waiting: bool, t: &Theme) -> Vec<(El, bool)> {
-    // Approve is the only amber; Deny is not styled as destructive (the board).
+/// The review's buttons as (Deny, Approve): Approve is the only amber; Deny is not styled as destructive.
+fn review_foot(a: &Approve, waiting: bool, t: &Theme) -> (El, El) {
     let live = a.matches && !waiting;
-    let (mut yes, yes_b) = foot_button(0, "Approve", Look::Primary, !a.matches, t);
+    let mut yes = foot_button(0, "Approve", Look::Primary, !a.matches, t);
     if live {
-        // Approve never holds the keyboard when the review opens, and it is the default (the
-        // board: "Enter is Approve only when the code matches") only once the code was typed
-        // here, under the facts. A review that opens with the code typed on DW-A12 takes no
-        // Enter: a second or a repeating Enter must not reach Windows Hello.
+        // Approve never holds the keyboard when the review opens, and it is the default (the board: "Enter is
+        // Approve only when the code matches") only once the code was typed here, under the facts. A review that
+        // opens with the code typed on DW-A12 takes no Enter: a second or a repeating Enter must not reach Windows
+        // Hello.
         yes = yes.on_press(approve);
         if a.typed_here {
             yes = yes.default_button();
         }
     }
-    let (mut no, no_b) = foot_button(1, "Deny", Look::Plain, false, t);
+    let mut no = foot_button(1, "Deny", Look::Plain, false, t);
     if waiting {
         // While Windows Hello is up Deny is the one thing this dialog can do.
         no = no.autofocus();
     }
-    vec![(yes, yes_b), (no.on_press(deny), no_b)]
+    (no.on_press(deny), yes)
 }
 
 /// DW-A13: everything the server knows about the request, the code, Approve and Deny.
 fn review(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
-    let fact = |list: usize, index: usize, icon: &'static rune::Icon, label: &str, tail: Tail| {
-        set::item(
-            list,
-            index,
-            &Row::new(Lead::Icon(icon), label).tail(tail),
-            Vec::new(),
+    let fact = |list: usize, index: usize, icon: &'static rune::Icon, label: &str, value: String| {
+        grid::row(
+            &format!("fact-{list}-{index}"),
+            grid::Row::new(icon, label, grid::End::Value(value)),
             t,
         )
     };
-    let mut children = vec![review_head(request, t)];
-    let mut keys = Keys::new();
+    let mut body = Vec::new();
     if request.unusual_place() {
-        children.push(au::banner(
-            &mut keys,
-            Tone::Red,
-            &crate::theme::icons_settings::INFO,
-            Some("Unusual place"),
-            // The country is derived from a network address: said as an estimate, never as a fact.
-            Some(&format!(
-                "This request appears to come from {}. Beebeeb has not seen a sign-in from there on this account before. The country is estimated from the network address. Don't approve it unless that is you.",
-                request.country()
-            )),
-            true,
+        body.push(grid::notice(
+            "notice-unusual",
+            grid::Notice {
+                tone: grid::NoticeTone::Error,
+                text: format!(
+                    "Unusual place. Beebeeb has not seen a sign-in from {} on this account before. Don't approve it unless that is you.",
+                    request.country()
+                ),
+                action: None,
+            },
             t,
         ));
     }
-    let banner = match a.problem {
+    if let Some(words) = match a.problem {
         Some(problem @ (Problem::Offline | Problem::NoHello | Problem::Refused)) => problem_words(Some(problem)),
         _ => None,
-    };
-    if let Some(words) = banner {
-        children.push(au::banner(
-            &mut keys,
-            Tone::Red,
-            &crate::theme::icons_settings::INFO,
-            None,
-            Some(words),
-            true,
+    } {
+        body.push(grid::notice(
+            "notice-problem",
+            grid::Notice {
+                tone: grid::NoticeTone::Error,
+                text: words.to_owned(),
+                action: None,
+            },
             t,
         ));
     }
-    let mut measured = lists::list(
-        1,
+    let mut measured = grid::group(
+        "group-measured",
         Some("Measured by Beebeeb"),
         vec![
-            fact(
-                1,
-                0,
-                &icons::GLOBE,
-                "Country",
-                Tail::Value(request.country().to_owned()),
-            ),
-            fact(
-                1,
-                1,
-                &icons::ACTIVITY,
-                "Network address",
-                Tail::Mono(request.address().to_owned()),
-            ),
-            fact(
-                1,
-                2,
-                &icons::CLOCK,
-                "Asked at",
-                Tail::Mono(request.asked_at().to_owned()),
-            ),
+            fact(1, 0, &icons::GLOBE, "Country", request.country().to_owned()),
+            fact(1, 1, &icons::ACTIVITY, "Network address", request.address().to_owned()),
+            fact(1, 2, &icons::CLOCK, "Asked at", request.asked_at().to_owned()),
         ],
         None,
         t,
     );
     if a.matches && !a.typed_here {
-        // The review opened with the code already typed: the keyboard starts on the facts, where
-        // Enter does nothing, never on Approve.
+        // The review opened with the code already typed: the keyboard starts on the facts, where Enter does
+        // nothing, never on Approve.
         measured = measured.focusable(true).autofocus();
     }
-    children.push(measured);
-    children.push(lists::list(
-        2,
+    body.push(measured);
+    body.push(grid::group(
+        "group-reported",
         Some("Reported by that device (it can be wrong)"),
         vec![
-            fact(
-                2,
-                0,
-                &icons::DEVICE_PHONE,
-                "Name",
-                Tail::Value(request.device().to_owned()),
-            ),
-            fact(2, 1, &icons::FOLDER, "App", Tail::Mono(request.app().to_owned())),
+            fact(2, 0, &icons::DEVICE_PHONE, "Name", request.device().to_owned()),
+            fact(2, 1, &icons::FOLDER, "App", request.app().to_owned()),
+            code_row(a, "row-dlg-code", "Code shown on that screen", None, false, t),
         ],
         None,
         t,
     ));
-    children.push(code_field(a, "Code shown on that screen", None, t));
-    children.push(password_field(a, t));
-    shell("dialog", &question(request), children, review_foot(a, false, t), t)
+    body.push(password_group(a, t));
+    let (deny_b, approve_b) = review_foot(a, false, t);
+    shell(false, "dialog", &question(request), Some(REVIEW_SUB), body, Some(deny_b), approve_b, t)
 }
 
-/// DW-A14: Windows Hello is asking (Windows draws its prompt over this). What approving shares
-/// is said in amber: it is encryption state.
+/// DW-A14: Windows Hello is asking (Windows draws its prompt over this). What approving shares is said under the code:
+/// it is encryption state.
 fn hello(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
-    let mut keys = Keys::new();
-    let children = vec![
-        review_head(request, t),
-        au::banner(
-            &mut keys,
-            Tone::Amber,
-            &icons::PADLOCK,
-            Some("Approving shares your keys with that device"),
-            Some(
-                "It receives the keys that unlock your Drive and Pass data, encrypted for it alone. Beebeeb can't read them.",
-            ),
-            false,
-            t,
-        ),
-        code_field(a, "Code shown on that screen", None, t),
-    ];
-    shell("dialog", &question(request), children, review_foot(a, true, t), t)
+    let body = vec![grid::group(
+        "group-hello",
+        None,
+        vec![code_row(a, "row-dlg-code", "Code shown on that screen", None, false, t)],
+        Some(concat!(
+            "Approving shares your keys with that device. It receives the keys that unlock your Drive and Pass data, encrypted for it alone. Beebeeb can't read them."
+        )),
+        t,
+    )];
+    let (deny_b, approve_b) = review_foot(a, true, t);
+    shell(false, "dialog", &question(request), Some(REVIEW_SUB), body, Some(deny_b), approve_b, t)
 }
 
-/// The head of a result: a toned tile, what happened, one sentence. All centred.
-fn result_head(icon: &'static rune::Icon, tone: Tone, title: &str, words: &str, t: &Theme) -> Vec<El> {
-    vec![
-        row()
-            .key("dlg-hero-row")
-            .w_full()
-            .center()
-            // `.au-hero`: 8 above the tile and 4 under it, inside the body's own 12 between children.
-            .pt(8.0)
-            .pb(4.0)
-            .child(
-                el().key("dlg-hero")
-                    .child(set::tile("dlg-tile", icon, 56.0, 16.0, tone, t)),
-            ),
-        col()
-            .key("dlg-h")
-            .w_full()
-            .gap(crate::theme::scale::space::S6)
-            .items_center()
-            .child(
-                kit::label("dlg-title", title, DIALOG_TITLE, t.text)
-                    .role("heading")
-                    .level(2),
-            )
-            .child(
-                // As wide as its words when they fit one line (DW-A16), the column when they wrap.
-                kit::label("dlg-text-0", words, set::SUB, t.text_secondary)
-                    .wrap()
-                    .max_w(DIALOG_W - 48.0)
-                    .align(Align::Center),
-            ),
-    ]
+/// A result: what happened in one sentence, an optional notice, and its buttons: the way on (plain) and the primary one
+/// (amber), in the skin's order. The primary is the Enter button.
+fn result(
+    title: &str,
+    words: &str,
+    body: Vec<El>,
+    plain: Option<(&str, fn(&mut State))>,
+    primary: (&str, fn(&mut State)),
+    t: &Theme,
+) -> El {
+    let cancel = plain.map(|(label, go)| foot_button(1, label, Look::Plain, false, t).on_press(go));
+    let action = foot_button(0, primary.0, Look::Primary, false, t)
+        .default_button()
+        .on_press(primary.1);
+    shell(true, title, title, Some(words), body, cancel, action, t)
 }
 
-fn one_button(label: &str, frame: &'static str, t: &Theme) -> Vec<(El, bool)> {
-    let (b, bordered) = foot_button(0, label, Look::Plain, false, t);
-    vec![(
-        b.default_button().on_press(move |s: &mut State| super::go(s, frame)),
-        bordered,
-    )]
+fn to_devices(s: &mut State) {
+    super::go(s, "DW-A55");
+}
+fn to_security(s: &mut State) {
+    super::go(s, "DW-A52");
+}
+fn to_account(s: &mut State) {
+    super::go(s, "DW-A51");
 }
 
 /// DW-A15: approved, and where to undo it (a normal sign-out of that session: no Undo here).
 fn approved(request: &SignInRequest, t: &Theme) -> El {
-    let mut children = result_head(
-        &icons::CHECK,
-        Tone::Green,
+    result(
         "Approved",
         &format!(
             "{} is signed in on {}. You can sign that device out any time in Devices and sessions.",
             request.product(),
             request.device()
         ),
-        t,
-    );
-    children.push(lists::list(
-        1,
-        None,
-        vec![set::item(
-            1,
-            0,
-            &Row::new(Lead::Icon(&icons::DEVICE_PHONE), request.device().to_owned())
-                .sub("New session, just now")
-                .tail(Tail::Pill {
-                    label: "Signed in".into(),
-                    tone: Tone::Green,
-                    dot: true,
-                }),
-            Vec::new(),
-            t,
-        )],
-        None,
-        t,
-    ));
-    shell(
-        "alertdialog",
-        "Approved",
-        children,
-        one_button("See devices and sessions", "DW-A55", t),
+        Vec::new(),
+        Some(("See devices and sessions", to_devices)),
+        ("Done", to_security),
         t,
     )
 }
 
 /// DW-A16: denied, what was and was not done, and what to check if it was not them.
 fn denied(request: &SignInRequest, t: &Theme) -> El {
-    let mut children = result_head(
-        &crate::ui::global_icons::CLOSE,
-        Tone::Neutral,
-        "Denied",
-        &format!("Nothing was signed in on {} and no keys were shared.", request.device()),
+    let notice = grid::notice(
+        "notice-denied",
+        grid::Notice {
+            tone: grid::NoticeTone::Error,
+            text: "Didn't start this? Someone may have your email. Change your password, and check Devices and sessions.".into(),
+            action: None,
+        },
         t,
     );
-    let mut keys = Keys::new();
-    children.push(au::banner(
-        &mut keys,
-        Tone::Red,
-        &crate::theme::icons_settings::INFO,
-        Some("Didn't start this?"),
-        Some("Someone may have your email. Change your password, and check Devices and sessions."),
-        true,
-        t,
-    ));
-    shell(
-        "alertdialog",
+    result(
         "Denied",
-        children,
-        one_button("Check devices and sessions", "DW-A55", t),
+        &format!("Nothing was signed in on {} and no keys were shared.", request.device()),
+        vec![notice],
+        Some(("Check devices and sessions", to_devices)),
+        ("Done", to_security),
         t,
     )
 }
@@ -969,73 +921,54 @@ fn expired(handled: bool, t: &Theme) -> El {
             "Requests last 5 minutes. Nothing was approved. If it was you, ask for a new code on the other device.",
         )
     };
-    let children = result_head(&icons::CLOCK, Tone::Neutral, title, words, t);
-    shell("alertdialog", title, children, one_button("Done", "DW-A51", t), t)
+    result(title, words, Vec::new(), None, ("Done", to_account), t)
 }
 
-/// No board frame. The server could not be reached, so this PC cannot say how the request
+/// No board frame of its own before this one. The server could not be reached, so this PC cannot say how the request
 /// ended, and says exactly that: never "nothing was approved".
 fn unsure(denying: bool, request: &SignInRequest, t: &Theme) -> El {
     if denying {
-        let children = result_head(
-            &icons::CLOCK,
-            Tone::Neutral,
+        return result(
             "Not denied",
             "Beebeeb can't be reached, so the request is still open. It closes by itself 5 minutes after it was asked.",
+            Vec::new(),
+            Some(("Close", to_account)),
+            ("Try again", |s: &mut State| deny(s)),
             t,
         );
-        let (again, again_b) = foot_button(0, "Try again", Look::Plain, false, t);
-        let (close, close_b) = foot_button(1, "Close", Look::Plain, false, t);
-        let foot = vec![
-            (again.on_press(deny), again_b),
-            (close.on_press(|s: &mut State| super::go(s, "DW-A51")), close_b),
-        ];
-        return shell("alertdialog", "Not denied", children, foot, t);
     }
-    let children = result_head(
-        &icons::CLOCK,
-        Tone::Neutral,
+    result(
         "Result not known",
         &format!(
             concat!("Beebeeb could not be reached after the keys were sent, so ", beebeeb_engine::device_word!(), " does not know whether {} was signed in. A new session in Devices and sessions means it was."),
             request.device()
         ),
-        t,
-    );
-    shell(
-        "alertdialog",
-        "Result not known",
-        children,
-        one_button("Check devices and sessions", "DW-A55", t),
+        Vec::new(),
+        Some(("Done", to_security)),
+        ("Check devices and sessions", to_devices),
         t,
     )
 }
 
-/// No board frame. Deny came after this PC's own approval had gone through: say what happened
-/// and where to undo it.
+/// Deny came after this PC's own approval had gone through: say what happened and where to undo it.
 fn too_late(request: &SignInRequest, t: &Theme) -> El {
-    let children = result_head(
-        &icons::CHECK,
-        Tone::Neutral,
+    result(
         "Already approved",
         &format!(
             concat!(beebeeb_engine::device_word_cap!(), "'s approval reached Beebeeb before the denial. {} is signed in on {}. Sign that device out in Devices and sessions if that was a mistake."),
             request.product(),
             request.device()
         ),
-        t,
-    );
-    shell(
-        "alertdialog",
-        "Already approved",
-        children,
-        one_button("See devices and sessions", "DW-A55", t),
+        Vec::new(),
+        Some(("Done", to_security)),
+        ("See devices and sessions", to_devices),
         t,
     )
 }
 
-/// The pane under this flow's dialogs, and the dialog that is open.
-pub fn review_pane(source: &dyn AccountSource, a: &Approve, dialog: Option<&Dialog>, t: &Theme) -> (El, Option<El>) {
+/// The page under this flow's dialogs (the code page, its field a picture of the typed code), and the dialog that is
+/// open.
+pub fn review_pane(_source: &dyn AccountSource, a: &Approve, dialog: Option<&Dialog>, t: &Theme) -> (El, Option<El>) {
     let over = match (dialog, a.request.as_ref()) {
         (Some(Dialog::ApproveReview), Some(request)) => Some(review(a, request, t)),
         (Some(Dialog::ApproveHello), Some(request)) => Some(hello(a, request, t)),
@@ -1046,7 +979,7 @@ pub fn review_pane(source: &dyn AccountSource, a: &Approve, dialog: Option<&Dial
         (Some(Dialog::ApproveTooLate), Some(request)) => Some(too_late(request, t)),
         _ => None,
     };
-    (behind(source, t), over)
+    (code_page(a, true, t), over)
 }
 
 /// The board's frames of this flow as scenes: `fill` is what the code field holds.
@@ -1087,6 +1020,52 @@ pub fn scene(s: &mut State, frame: &'static str) {
         }
         "DW-A16" => deny(s),
         "DW-A17" => finish(&mut s.account, Dialog::ApproveExpired { handled: false }),
+        _ => {}
+    }
+}
+
+/// The design frames of this page as scenes (`scenes/approve.rs`): `name` is the frame without its size and theme.
+pub fn scene_named(s: &mut State, name: &str) {
+    use super::source::BoardAccount;
+    // Which request the frame shows, and how far its flow has gone.
+    let (code, flow) = match name {
+        "A-approve" => (BOARD_REQUEST_CODE, "code"),
+        "A-approve-error" => ("K7QM-4WTB", "error"),
+        "A-approve-unusual" => (UNUSUAL_REQUEST_CODE, "review"),
+        _ => (BOARD_REQUEST_CODE, name),
+    };
+    s.account.source = Some(Box::new(BoardAccount::new()));
+    super::go(s, "DW-A12");
+    super::form::type_in(&mut s.account.approve.code, code);
+    s.account.approve.len_before = code.len();
+    if matches!(flow, "code" | "error") {
+        if flow == "code" {
+            // A headless render has no keyboard focus: the board's focused field is drawn as shapes.
+            s.account.approve.pictured = true;
+            s.account.approve.code.focused = false;
+        } else {
+            look_up(&mut s.account);
+            s.account.approve.code.focused = false;
+        }
+        return;
+    }
+    if let Some(next) = look_up(&mut s.account) {
+        super::go(s, next);
+    }
+    // The review holds a typed password (twelve masked characters), no field in focus.
+    super::form::type_in(&mut s.account.approve.password, "............");
+    s.account.approve.password.focused = false;
+    match flow {
+        "A-approve-done" => {
+            approve(s);
+            poll(s);
+        }
+        "A-approve-denied" => deny(s),
+        "A-approve-expired" => finish(&mut s.account, Dialog::ApproveExpired { handled: false }),
+        "A-approve-handled" => finish(&mut s.account, Dialog::ApproveExpired { handled: true }),
+        "A-approve-not-denied" => finish(&mut s.account, Dialog::ApproveUnsure { denying: true }),
+        "A-approve-unknown" => finish(&mut s.account, Dialog::ApproveUnsure { denying: false }),
+        "A-approve-too-late" => finish(&mut s.account, Dialog::ApproveTooLate),
         _ => {}
     }
 }
