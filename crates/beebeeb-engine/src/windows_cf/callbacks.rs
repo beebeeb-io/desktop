@@ -261,18 +261,15 @@ pub unsafe extern "system" fn fetch_data_callback(
     // save's staged copy, from this PC: never the server's bytes (it does not hold the save yet), and with no
     // request, so the save is in its place while offline too.
     // SAFETY: the keys come from this live callback.
-    if unsafe {
-        super::own_save::serve(
-            &bridge,
-            &file_id,
-            connection_key,
-            transfer_key,
-            request_key,
-            required_offset,
-            required_length,
-            file_size,
-        )
-    } {
+    let own = super::own_save::Fetch {
+        connection_key,
+        transfer_key,
+        request_key,
+        required_offset,
+        required_length,
+        file_size,
+    };
+    if unsafe { super::own_save::serve(&bridge, &file_id, own) } {
         return;
     }
 

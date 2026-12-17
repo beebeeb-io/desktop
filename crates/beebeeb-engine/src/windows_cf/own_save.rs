@@ -436,7 +436,7 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
 
 /// What [`revert`] did with the place of a save that is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reverted {
+pub(super) enum Reverted {
     /// The place holds nothing and carries the row's size and time; the record is gone. `kept`: fetch it again.
     Emptied { kept: bool },
     /// The record is gone and the place was left as it is (a change on top of the save, a plain file, a partly
@@ -447,7 +447,7 @@ enum Reverted {
 }
 
 /// The place of `dead` goes back to the row's version (the module doc, step 4).
-fn revert(db: &StateDb, dead: &DeadPlaceWrite, path: &Path) -> Reverted {
+pub(super) fn revert(db: &StateDb, dead: &DeadPlaceWrite, path: &Path) -> Reverted {
     let file_id = dead.write.file_id.as_str();
     let gives_up = [dead.write.hash.as_str()];
     let mut done = false;
@@ -539,41 +539,76 @@ fn staged_bytes(place: &PlaceWrite, file_size: i64) -> Result<zeroize::Zeroizing
     Ok(bytes)
 }
 
+/// One FETCH_DATA request, as its callback read it.
+#[derive(Clone, Copy)]
+pub(super) struct Fetch {
+    pub connection_key: CF_CONNECTION_KEY,
+    pub transfer_key: i64,
+    pub request_key: i64,
+    pub required_offset: i64,
+    pub required_length: i64,
+    pub file_size: i64,
+}
+
+/// What [`serve_record`] did with one fetch.
+pub(super) enum Served {
+    /// The placeholder carries no save of this PC's own: the fetch is the server's.
+    NoRecord,
+    /// It carries one and the fetch was failed (the record or the staged copy could not be read, the transfer
+    /// failed): never the server's bytes into a placeholder that has a save's size.
+    Failed,
+    /// The save's staged copy was sent: the required range, and (`whole`) the rest of the file too.
+    Sent { whole: bool, place: PlaceWrite },
+}
+
 /// The FETCH_DATA callback's first question: does the placeholder of `file_id` carry a save of this PC's own? Then
 /// the fetch is answered here, from the save's staged copy: the whole file (the required range first), with no
 /// request. `false`: no record; the callback goes on to the server as always.
 ///
 /// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn serve(
-    bridge: &CallbackLease<EngineBridge>,
+pub(super) unsafe fn serve(bridge: &CallbackLease<EngineBridge>, file_id: &str, fetch: Fetch) -> bool {
+    let cancelled = || bridge.is_revoked() || bridge.is_stopping();
+    // SAFETY: the caller's contract.
+    match unsafe { serve_record(bridge.db(), file_id, fetch, cancelled) } {
+        Served::NoRecord => false,
+        Served::Failed | Served::Sent { whole: false, .. } => true,
+        Served::Sent { whole: true, place } => {
+            if let Some(path) = super::callbacks::db_placeholder_path(bridge, file_id) {
+                settle_served(bridge.db(), file_id, &place, &path);
+            }
+            true
+        }
+    }
+}
+
+/// [`serve`] without the bridge: the record, the staged copy checked against it, the transfer.
+///
+/// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
+pub(super) unsafe fn serve_record(
+    db: &StateDb,
     file_id: &str,
-    connection_key: CF_CONNECTION_KEY,
-    transfer_key: i64,
-    request_key: i64,
-    required_offset: i64,
-    required_length: i64,
-    file_size: i64,
-) -> bool {
-    use super::callbacks::{db_placeholder_path, fail_transfer, rest_ranges, transfer_range};
-    let db = bridge.db();
+    fetch: Fetch,
+    cancelled: impl Fn() -> bool + Copy,
+) -> Served {
+    use super::callbacks::{fail_transfer, rest_ranges, transfer_range};
+    let Fetch {
+        connection_key,
+        transfer_key,
+        request_key,
+        required_offset,
+        required_length,
+        file_size,
+    } = fetch;
+    // SAFETY (both uses): the caller's contract.
+    let fail = || unsafe { fail_transfer(connection_key, transfer_key, request_key, required_offset, required_length) };
     let place = match db.place_write(file_id) {
         Ok(Some(place)) => place,
-        Ok(None) => return false,
+        Ok(None) => return Served::NoRecord,
         // Fails closed: a placeholder that may carry a save's size is never given the server's bytes.
         Err(e) => {
             tracing::warn!(file_id = %file_id, error = %e, "own save: the record could not be read; the fetch fails");
-            // SAFETY: the caller's contract.
-            unsafe {
-                fail_transfer(
-                    connection_key,
-                    transfer_key,
-                    request_key,
-                    required_offset,
-                    required_length,
-                )
-            };
-            return true;
+            fail();
+            return Served::Failed;
         }
     };
     let bytes = match staged_bytes(&place, file_size) {
@@ -582,23 +617,13 @@ pub(super) unsafe fn serve(
             // The landing took the record and released the staged copy between the two reads: the server holds the
             // save now, and the callback serves it.
             if matches!(db.place_write(file_id), Ok(None)) {
-                return false;
+                return Served::NoRecord;
             }
             tracing::warn!(file_id = %file_id, why, "own save: its staged copy cannot be served; the fetch fails");
-            // SAFETY: the caller's contract.
-            unsafe {
-                fail_transfer(
-                    connection_key,
-                    transfer_key,
-                    request_key,
-                    required_offset,
-                    required_length,
-                )
-            };
-            return true;
+            fail();
+            return Served::Failed;
         }
     };
-    let cancelled = || bridge.is_revoked() || bridge.is_stopping();
     // SAFETY: the caller's contract; `bytes` outlives every call.
     let required = unsafe {
         transfer_range(
@@ -613,17 +638,8 @@ pub(super) unsafe fn serve(
     };
     if let Err(e) = required {
         tracing::warn!(file_id = %file_id, error = %e, "own save: the transfer of its staged copy failed");
-        // SAFETY: the caller's contract.
-        unsafe {
-            fail_transfer(
-                connection_key,
-                transfer_key,
-                request_key,
-                required_offset,
-                required_length,
-            )
-        };
-        return true;
+        fail();
+        return Served::Failed;
     }
     // The reader is unblocked; the rest of the file goes in too (LD-0110), so the place holds the whole save.
     let whole = rest_ranges(required_offset, required_length, bytes.len() as i64)
@@ -631,30 +647,17 @@ pub(super) unsafe fn serve(
         .flatten()
         .all(|(offset, length)| {
             // SAFETY: the caller's contract; `bytes` outlives every call.
-            unsafe {
-                transfer_range(
-                    connection_key,
-                    transfer_key,
-                    request_key,
-                    &bytes,
-                    cancelled,
-                    offset,
-                    length,
-                )
-            }
-            .is_ok()
+            unsafe { transfer_range(connection_key, transfer_key, request_key, &bytes, cancelled, offset, length) }
+                .is_ok()
         });
     tracing::info!(file_id = %file_id, whole, "own save: the copy in the sync folder was served from this PC");
-    if whole && let Some(path) = db_placeholder_path(bridge, file_id) {
-        settle_served(db, file_id, &place, &path);
-    }
-    true
+    Served::Sent { whole, place }
 }
 
 /// The place holds `place`'s bytes whole. They are in sync only when the server holds them: the save landed
 /// meanwhile and they are the agreed content. Otherwise NOT in sync (the placeholder was in sync while it held
 /// nothing): Explorer shows them as waiting to be sent, and nothing may free them.
-fn settle_served(db: &StateDb, file_id: &str, place: &PlaceWrite, path: &Path) {
+pub(super) fn settle_served(db: &StateDb, file_id: &str, place: &PlaceWrite, path: &Path) {
     let landed_as_agreed = matches!(db.place_write(file_id), Ok(None))
         && db
             .get_file_contract_state(file_id)
