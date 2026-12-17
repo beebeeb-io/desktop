@@ -27,6 +27,8 @@ fn off(s: &mut State) {
     form::type_in(&mut s.account.form.code, BOARD_CODE);
     two_factor::press_confirm(&mut s.account);
     take_answers(s);
+    // The answer sends the person up to Security; the frame is the status page.
+    go(s, "DW-A71");
 }
 
 /// The set-up page, its key made, two digits typed.
