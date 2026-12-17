@@ -2,7 +2,7 @@
 
 use super::Tab;
 use crate::frames::Intent;
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 /// A window on a scene, wired as `main` wires the app: `AppSpec::on_key` gets the keys that arrive
@@ -406,7 +406,13 @@ fn in_the_menu_tab_and_the_pointer_move_the_one_lit_item() {
     assert_eq!(rt.state.frames.shared.menu.as_ref().map(|m| m.hot), Some(3));
     assert_eq!(
         focused(&rt).as_deref(),
-        Some(format!("mi-show-in-{}", crate::ui::settings_shell::slug(beebeeb_engine::os_words::file_manager())).as_str()),
+        Some(
+            format!(
+                "mi-show-in-{}",
+                crate::ui::settings_shell::slug(beebeeb_engine::os_words::file_manager())
+            )
+            .as_str()
+        ),
         "focus is on the lit item"
     );
     press(&mut rt, Key::Enter);
@@ -557,7 +563,10 @@ fn the_status_words_and_thumbnails_come_from_the_sources() {
     rt.state.frames.pc = Box::new(OtherPc);
     settle(&mut rt);
     assert_eq!(info(&rt, "status-text").text.as_deref(), Some("Syncing 3 items"));
-    assert_eq!(info(&rt, "status-details").text.as_deref(), Some(concat!("1 on ", beebeeb_engine::device_word!())));
+    assert_eq!(
+        info(&rt, "status-details").text.as_deref(),
+        Some(concat!("1 on ", beebeeb_engine::device_word!()))
+    );
 
     // A photo without a thumbnail draws the plain tile with a glyph, not the board's sample.
     use super::parts::table::{Kind, Thumb};
@@ -614,9 +623,9 @@ fn back_is_live_after_files_and_goes_back() {
 #[test]
 fn shared_with_me_details_and_preview() {
     use crate::frames::files::actions_data::Previewed;
-    use crate::frames::item::Origin;
     use crate::frames::item::source::ReadFrom;
     use crate::frames::item::tests::{facts, polled, previews};
+    use crate::frames::item::Origin;
     let mut rt = polled(super::scenes::dw_0505);
     let counts = previews(&mut rt, Previewed::NotYet);
     click(&mut rt, "mi-details");
@@ -635,7 +644,10 @@ fn shared_with_me_details_and_preview() {
             ("Size".to_string(), "2.4 MB".to_string()),
             ("Shared on".to_string(), "27 Oct 2026".to_string()),
             ("From".to_string(), "Priya Shah".to_string()),
-            (concat!("On ", beebeeb_engine::device_word!()).to_string(), "Yes".to_string()),
+            (
+                concat!("On ", beebeeb_engine::device_word!()).to_string(),
+                "Yes".to_string()
+            ),
             ("Encrypted".to_string(), "Yes, end to end".to_string()),
         ]
     );
@@ -868,4 +880,26 @@ mod reread {
         );
         assert!(rt.state.frames.shared.menu.is_none(), "the menu closes with it");
     }
+}
+
+/// Item F: a tab's count is '4' or '10+', none for 0, and joins the tab's name.
+#[test]
+fn the_tabs_show_counts_of_their_lists() {
+    use super::parts::controls::count_words;
+    assert_eq!(count_words(0), None);
+    assert_eq!(count_words(4).as_deref(), Some("4"));
+    assert_eq!(count_words(10).as_deref(), Some("10"));
+    assert_eq!(count_words(11).as_deref(), Some("10+"));
+    let mut rt = runtime(super::scenes::dw_0508);
+    click(&mut rt, "seg-0-requests");
+    let n = rt.state.frames.shared.snapshot().requests.len();
+    assert!(n > 0);
+    assert_eq!(
+        info(&rt, "seg-0-requests-count").text.as_deref(),
+        count_words(n).as_deref()
+    );
+    assert_eq!(
+        info(&rt, "seg-0-requests").label.as_deref(),
+        Some(format!("Requests, {}", count_words(n).unwrap()).as_str())
+    );
 }
