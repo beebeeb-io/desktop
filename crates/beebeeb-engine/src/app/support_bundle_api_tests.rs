@@ -279,8 +279,8 @@ fn the_bundle_names_the_build_the_system_and_what_the_app_is_doing() {
     assert_eq!(state["finder"], serde_json::json!({"setup": "ready", "reason": null}));
     assert_eq!(
         state["lock"],
-        serde_json::json!({"app_lock": "on", "after": "5 minutes"}),
-        "app lock on and the five minutes nothing stored means"
+        serde_json::json!({"app_lock": "off", "after": "5 minutes"}),
+        "app lock off (win-22: off until the person turns it on) and the five minutes nothing stored means"
     );
     let free = state["disk"]["free_gb"]
         .as_u64()
