@@ -19,7 +19,16 @@ const SAFE_SUFFIXES: &[&str] = &[
 ];
 
 /// Helper calls that map to fixed words or a count.
-const SAFE_CALLS: &[&str] = &["kind(", "words_of(", "refused_line(", "read_line(", "Shown::word("];
+const SAFE_CALLS: &[&str] = &[
+    "kind(",
+    "words_of(",
+    "refused_line(",
+    "read_line(",
+    "Shown::word(",
+    // The updater's lines (win-05): fixed words, a build's version, a channel name, a status number.
+    "&setup_words(",
+    "no_updater_words(",
+];
 
 /// Names that hold a count, a flag or a fixed word wherever they are formatted.
 const SAFE_NAMES: &[&str] = &[
@@ -74,6 +83,8 @@ const REVIEWED: &[(&str, &str)] = &[
     // Byte counts of a stalled download.
     ("viewer_office/mac_preview.rs", "done"),
     ("viewer_office/mac_preview.rs", "total"),
+    // The updater worker's lines, from `start_words`/`end_words` (win-05): fixed words, a version, a status number.
+    ("settings/updates_worker.rs", "&words"),
 ];
 
 fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
