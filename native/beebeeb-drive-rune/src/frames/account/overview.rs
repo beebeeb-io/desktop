@@ -110,7 +110,7 @@ fn plan_card(plan: &Plan, share: Option<f32>, t: &Theme) -> El {
         .a11y_hidden()
         .size(40.0, 40.0)
         .center()
-        .radius(10.0)
+        .radius(crate::theme::scale::radius::PANEL)
         .fill(t.paper3)
         .child(kit::glyph("summary-account-plan-mark", &ic::DATABASE, 20.0, t.text));
     let card = summary_with_symbol(

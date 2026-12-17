@@ -85,7 +85,7 @@ fn type_bar(i: usize, share: f32, t: &Theme) -> El {
             el().key(format!("{key}-fill"))
                 .w_frac(share.clamp(0.0, 1.0))
                 .h(4.0)
-                .radius(2.0)
+                .radius(crate::theme::scale::radius::PILL)
                 .fill(t.text_secondary),
         )
 }
