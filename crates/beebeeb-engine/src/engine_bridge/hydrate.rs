@@ -1528,6 +1528,117 @@ mod refetch_streaming_tests {
         }
     }
 
+    /// Win-20: a row for the served file as a build before task 1640 left it: `status`, at the served
+    /// version, nothing recorded of its content (`local_hash` NULL, `fetched_min_version` -1).
+    fn seed_unknown(bridge: &EngineBridge, size: usize, status: FileStatus) {
+        let entry = FileEntry {
+            file_id: ID.into(),
+            path: "big.bin".into(),
+            status,
+            size_bytes: size as i64,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: ItemKind::File,
+        };
+        bridge
+            .db
+            .upsert_file_with_contract(&entry, |contract| {
+                contract.item_kind = ItemKind::File;
+                contract.current_version = 3;
+            })
+            .unwrap();
+        assert!(bridge.db.is_unknown_content(ID).unwrap(), "the row starts of unknown content");
+    }
+
+    fn agreed(bridge: &EngineBridge, path: &Path, os_in_sync: Option<bool>) -> bool {
+        matches!(
+            sync_folder_content(&bridge.db, ID, path, os_in_sync).unwrap(),
+            SyncFolderContent::Agreed
+        )
+    }
+
+    /// Win-20 (2191 S2), the red test: a file downloaded by an older build (unknown content) that is
+    /// the server's current version is never agreed on the base, so Free up space keeps it forever.
+    /// The check hashes it against the server's version and records it agreed: then it may be freed.
+    #[test]
+    fn a_file_of_unknown_content_equal_to_the_server_is_agreed_after_the_check() {
+        for pinned in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let plain = content(5 * STRIDE + 77);
+            let server = serve(&plain, pinned);
+            let bridge = bridge(dir.path(), &server);
+            seed_unknown(&bridge, plain.len(), FileStatus::Local);
+            let path = root.join("big.bin");
+            std::fs::write(&path, &plain).unwrap();
+            assert!(!agreed(&bridge, &path, Some(true)), "unknown content is never agreed, even in sync");
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+
+            assert_eq!(pass.agreed, 1, "pinned: {pinned}");
+            assert!(!bridge.db.is_unknown_content(ID).unwrap());
+            assert!(agreed(&bridge, &path, None), "Free up space may free it now (pinned: {pinned})");
+            assert_eq!(bridge.db.get_file(ID).unwrap().unwrap().status, FileStatus::Local, "nothing else moved");
+        }
+    }
+
+    /// Win-20: a file of unknown content that is not the server's version is left as it is (kept, never
+    /// agreed or freed), and is not downloaded again by the next pass.
+    #[test]
+    fn a_file_of_unknown_content_that_differs_is_kept_and_not_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let plain = content(3 * STRIDE + 5);
+        let server = serve(&plain, true);
+        let bridge = bridge(dir.path(), &server);
+        seed_unknown(&bridge, plain.len(), FileStatus::Local);
+        let path = root.join("big.bin");
+        let mut edited = plain.clone();
+        edited[10] ^= 0xff;
+        std::fs::write(&path, &edited).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+        assert_eq!((pass.agreed, pass.kept), (0, 1));
+        assert!(bridge.db.is_unknown_content(ID).unwrap(), "still unknown: kept, never freed");
+        assert!(!agreed(&bridge, &path, Some(true)));
+        let downloads = server.chunk_requests.lock().unwrap().len();
+        let again = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+        assert_eq!(again, Default::default());
+        assert_eq!(server.chunk_requests.lock().unwrap().len(), downloads, "not downloaded again");
+        assert_eq!(std::fs::read(&path).unwrap(), edited, "its bytes stay as they were");
+    }
+
+    /// Win-20 (2191 S3), red on the base: the whole-file fetch marked the row local (and counted its
+    /// bytes) before its bytes were transferred into the placeholder, so a transfer cut off midway
+    /// left a file counted as local. Now it stays `Downloading` until the transfer ended whole.
+    #[test]
+    fn a_whole_file_fetch_counts_as_local_only_once_its_transfer_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = content(2 * STRIDE + 9);
+        let server = serve(&plain, true);
+        let bridge = bridge(dir.path(), &server);
+        seed_unknown(&bridge, plain.len(), FileStatus::CloudOnly);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let fetched = rt
+            .block_on(bridge.hydrate_file_to_memory_metered(ID, None))
+            .unwrap();
+        assert_eq!(&**fetched.bytes, plain.as_slice());
+        let status = bridge.db.get_file(ID).unwrap().unwrap().status;
+        assert_eq!(status, FileStatus::Downloading, "in memory, not transferred: not local yet");
+        assert_eq!(bridge.db.count_by_status(FileStatus::Local).unwrap(), 0);
+
+        let version = fetched.version.as_ref().expect("a pinned fetch names its version");
+        assert!(bridge.record_whole_fetch(ID, version, &fetched.ticket).unwrap());
+        assert_eq!(bridge.db.get_file(ID).unwrap().unwrap().status, FileStatus::Local, "transferred whole: local");
+    }
+
     /// A row for the served file: cloud-only, at the served version.
     #[cfg(not(target_os = "windows"))]
     fn seed_cloud_only(bridge: &EngineBridge, size: usize) {

@@ -234,6 +234,19 @@ pub async fn sync_tick_outcome(bridge: &EngineBridge, sync_root: &Path) -> anyho
     Ok(outcome)
 }
 
+/// Win-20 red-first stub: the check of files of unknown content does not exist yet.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownCheckPass {
+    pub agreed: usize,
+    pub kept: usize,
+    pub later: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn check_unknown_content(_bridge: &EngineBridge, _sync_root: &Path) -> UnknownCheckPass {
+    UnknownCheckPass::default()
+}
+
 async fn sync_tick_pull(
     bridge: &EngineBridge,
     // The on-disk vault root. Needed on Windows so the deletion-reconcile paths
