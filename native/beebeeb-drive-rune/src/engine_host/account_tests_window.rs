@@ -262,7 +262,7 @@ fn the_running_apps_security_page_says_it_could_not_read_and_try_again_fills_it(
     server.security_answers(ANSWER);
     click(&mut rt, "toast-action");
     wait_for(&mut rt, "the page, read", |rt| {
-        text(rt, "summary-security-title") == "1 of 3 security steps done"
+        text(rt, "summary-security-title") == "5 of 7 security steps done"
     });
     assert!(!says_anywhere(&rt, "Couldn't read everything") && !has(&rt, "toast-action"));
     assert_eq!(text(&rt, "row-security-password-desc"), "Changed on 4 May 2026");
