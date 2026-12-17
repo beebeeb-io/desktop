@@ -539,12 +539,6 @@ fn device_name(rt: &rune::Runtime<crate::State>, id: &str) -> Option<String> {
     find_key(rt, &format!("row-backups-device-{id}-title")).and_then(|e| e.text)
 }
 
-fn has_text(rt: &rune::Runtime<crate::State>, words: &str) -> bool {
-    rt.elements()
-        .into_iter()
-        .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(words)))
-}
-
 /// Poll and draw until no device worker runs and nothing more came in (a frame polls the section too, and may start a
 /// read of its own).
 fn settle_section(rt: &mut rune::Runtime<crate::State>, pending: &Arc<AtomicUsize>) {

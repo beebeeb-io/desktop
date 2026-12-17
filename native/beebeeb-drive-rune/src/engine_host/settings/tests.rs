@@ -885,12 +885,6 @@ fn place_drawn(rt: &Runtime<State>) -> bool {
     says(rt, "row-location-where-menu-label").as_deref() == Some("Germany")
 }
 
-fn shows(rt: &Runtime<State>, words: &str) -> bool {
-    rt.elements()
-        .iter()
-        .any(|e| !e.exiting && e.text.as_deref() == Some(words))
-}
-
 /// What `frames::settings::poll` returns on this window now, run as the shell's poll runs it.
 fn polled(rt: &mut Runtime<State>) -> bool {
     let out = Arc::new(Mutex::new(false));
