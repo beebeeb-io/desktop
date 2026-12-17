@@ -131,7 +131,7 @@ fn a_flat_layout_session_opens_signed_in_and_moves_into_the_accounts_slot() {
     // The engine's own rule for what follows the move: the move drops the slot's owner tags (task 2447), an untagged
     // key loads as it always did, and core's start rule (`LockFlow::at_start`) opens a stored session screen-locked
     // with the key in memory (the app lock is on when nothing says it is off).
-    assert_eq!(engine.restore(), GateState::ScreenLocked);
+    assert_eq!(engine.restore(), GateState::Ready);
     assert_eq!(engine.account_email().as_deref(), Some(OLD_EMAIL));
     assert_eq!(held(&slot(&credentials)), session(OLD_TOKEN, OLD_KEY, OLD_EMAIL));
     assert_eq!(held(&flat(&credentials)), NOTHING, "the flat layout is empty");
@@ -196,7 +196,7 @@ fn a_sign_out_after_a_failed_move_leaves_nothing_to_sign_back_in() {
     store_session(&flat(&credentials), OLD_TOKEN, NEW_KEY, NEW_EMAIL);
     assert_eq!(
         engine.restore(),
-        GateState::ScreenLocked,
+        GateState::Ready,
         "the precondition: signed in, so the sign-out reaches the clear"
     );
 
@@ -254,7 +254,7 @@ fn nothing_secret_reaches_the_log() {
         let credentials = MemoryCredentials::default();
         store_session(&flat(&credentials), OLD_TOKEN, OLD_KEY, OLD_EMAIL);
         let engine = opened(&credentials);
-        assert_eq!(engine.restore(), GateState::ScreenLocked);
+        assert_eq!(engine.restore(), GateState::Ready);
         store_session(&flat(&credentials), OLD_TOKEN, OLD_KEY, OLD_EMAIL);
         engine.sign_out_keeping_local_data().expect("the sign-out");
         drop(engine);
@@ -583,7 +583,7 @@ fn a_failed_flat_clear_then_the_next_open_does_not_bring_the_old_session_back() 
     store_session(&credentials.flat_items(), OLD_TOKEN, OLD_KEY, OLD_EMAIL);
     assert_eq!(
         engine.restore(),
-        GateState::ScreenLocked,
+        GateState::Ready,
         "the precondition: signed in, so the sign-out reaches the clear"
     );
 
@@ -625,7 +625,7 @@ fn the_retired_mark_is_written_before_the_flat_clear_is_tried() {
     store_session(&credentials.slot_items(), NEW_TOKEN, NEW_KEY, NEW_EMAIL);
     let engine = open_on(&credentials, NO_SERVER);
     store_session(&credentials.flat_items(), OLD_TOKEN, OLD_KEY, OLD_EMAIL);
-    assert_eq!(engine.restore(), GateState::ScreenLocked, "the precondition: signed in");
+    assert_eq!(engine.restore(), GateState::Ready, "the precondition: signed in");
     assert_eq!(
         credentials.asked(),
         Vec::<String>::new(),

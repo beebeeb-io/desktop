@@ -79,6 +79,10 @@ fn account(email: &str) -> Account {
     let count = Arc::new(AtomicU64::new(0));
     let (mode_in, paged_in, during_in, count_in) = (mode.clone(), paged.clone(), during.clone(), count.clone());
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
+        // The engine confirms a 401 with GET /auth/me before it calls the session ended (refusal_confirm).
+        if req.route() == "GET /api/v1/auth/me" && mode_in.load(Ordering::SeqCst) == SESSION_ENDED {
+            return Reply::json(401, json!({ "error": BODY_MARKER }));
+        }
         if req.route() == "GET /api/v1/files/count" {
             return match mode_in.load(Ordering::SeqCst) {
                 SERVER_ERROR => Reply::json(500, json!({ "error": BODY_MARKER })),

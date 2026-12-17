@@ -47,7 +47,7 @@ fn an_upgraded_pc_keeps_its_queue_for_the_account_whose_session_it_held() {
             let files = pc.put_the_0_8_25_image();
             assert_eq!(
                 pc.open_and_restore(),
-                beebeeb_engine::signin::gate::GateState::ScreenLocked,
+                beebeeb_engine::signin::gate::GateState::Ready,
                 "the premise: the stored key is A's and is in memory"
             );
             pc.unlock_the_screen();
@@ -91,7 +91,7 @@ fn another_account_on_an_upgraded_pc_is_refused_and_takes_nothing() {
         let files = pc.put_the_0_8_25_image();
         assert_eq!(
             pc.open_and_restore(),
-            GateState::ScreenLocked,
+            GateState::Ready,
             "the premise: A's key is in memory"
         );
         pc.unlock_the_screen();
@@ -185,7 +185,7 @@ fn no_vault_key_no_adoption_and_the_window_shuts_after_the_first_start() {
             // The next startup, with the complete store.
             assert_eq!(
                 pc.open_and_restore(),
-                GateState::ScreenLocked,
+                GateState::Ready,
                 "the stored key is in memory"
             );
             assert_eq!(
@@ -257,7 +257,7 @@ fn the_adoption_happens_in_the_start_before_any_engine() {
         let files = pc.put_the_0_8_25_image();
         assert_eq!(
             pc.open_and_restore(),
-            GateState::ScreenLocked,
+            GateState::Ready,
             "the premise: A's key is in memory"
         );
         assert_eq!(pc.owner(), None, "nobody before the start");
@@ -467,8 +467,11 @@ mod pc {
 
         /// The person opens the locked screen (Windows Hello's answer, as the lock screen's own tests give it).
         pub fn unlock_the_screen(&self) {
-            let asked = self.engine().session_turn();
-            assert_eq!(self.engine().unlock_screen_platform_verified(asked), Ok(()));
+            // App lock is off until the person turns it on (win-22): the screen is already open.
+            if self.engine().gate() == beebeeb_engine::signin::gate::GateState::ScreenLocked {
+                let asked = self.engine().session_turn();
+                assert_eq!(self.engine().unlock_screen_platform_verified(asked), Ok(()));
+            }
         }
 
         /// A signs in again on this handle: the password, then the 12 words (the sign-out removed the key).
