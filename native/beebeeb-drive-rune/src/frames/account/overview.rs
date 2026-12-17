@@ -14,11 +14,12 @@ use crate::frames::settings::Intent;
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
 use crate::ui::button::{self, ButtonState, Variant};
+use crate::ui::kit;
 use crate::ui::settings_grid::{
-    group, notice, page as grid_page, row, skeleton, summary_with_symbol, End, Header, Notice, NoticeTone, Row, SkelGroup, Summary,
+    group, notice, page as grid_page, row, skeleton, summary, summary_with_symbol, End, Header, Notice, NoticeTone,
+    Row, SkelGroup, Summary,
 };
 use crate::State;
-use crate::ui::kit;
 use rune::{el, row as hrow, El};
 
 use super::sign_out::{self, SigningOut};
@@ -124,7 +125,12 @@ fn plan_card(plan: &Plan, share: Option<f32>, t: &Theme) -> El {
         t,
     );
     // The bar is always there, as the frame has it; a plan nobody read the share of shows the empty track.
-    card.child(el().key("plan-meter-box").w_full().pt(12.0).child(bar(share.unwrap_or(0.0), t)))
+    card.child(
+        el().key("plan-meter-box")
+            .w_full()
+            .pt(12.0)
+            .child(bar(share.unwrap_or(0.0), t)),
+    )
 }
 
 fn details(source: &dyn AccountSource, t: &Theme) -> El {
