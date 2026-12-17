@@ -283,6 +283,8 @@ pub(super) struct DueOperations {
     pub(super) listings: usize,
     pub(super) folder_landed: bool,
     pub(super) upload_landed: bool,
+    /// When the pass began: a later listing asks at the time it is made ([`Self::present`]).
+    pub(super) began: std::time::Instant,
 }
 
 impl DueOperations {
@@ -293,6 +295,7 @@ impl DueOperations {
             listings: 1,
             folder_landed: false,
             upload_landed: false,
+            began: std::time::Instant::now(),
         }
     }
 
@@ -313,13 +316,25 @@ impl DueOperations {
             || (self.upload_landed && self.listings < DUE_LISTINGS_AFTER_UPLOAD)
     }
 
+    /// The time a later listing of the pass asks at: `now` is the second the pass began in, and a pass that sends
+    /// an upload takes seconds. A save queued meanwhile is due from its own, later, second: asked at `now` it was
+    /// not listed, and waited for the next tick, half a minute (drive-complete win-04, VM 401: the save typed a
+    /// second after the one before it landed 33 s late). So: `now`, moved on by what the pass took, and one second
+    /// more for the part of its second that `now` left out (never behind the present; a retry time may be met up to
+    /// a second early).
+    fn present(&self, now: i64) -> i64 {
+        let took = i64::try_from(self.began.elapsed().as_secs()).unwrap_or(i64::MAX);
+        now.saturating_add(took).saturating_add(1)
+    }
+
     pub(super) fn next(&mut self, db: &StateDb, now: i64) -> Result<Option<PendingOperation>, EngineError> {
         while self.queue.is_empty() && self.lists_again() {
             (self.folder_landed, self.upload_landed) = (false, false);
             self.listings += 1;
+            let present = self.present(now);
             let listed = &mut self.listed;
             self.queue = db
-                .list_due_operations(now)?
+                .list_due_operations(present)?
                 .into_iter()
                 .filter(|op| listed.insert(op.op_id.clone()))
                 .collect();
@@ -987,6 +1002,53 @@ pub(super) enum RowSource {
     /// op rows are always applied. Re-applying an op after a crash before the
     /// cursor persisted is idempotent: ops replay in order to the same state.
     Op,
+}
+
+#[cfg(test)]
+mod due_operations_tests {
+    use super::*;
+
+    fn upload(op_id: &str, queued_at: i64) -> PendingOperation {
+        PendingOperation {
+            op_id: op_id.into(),
+            kind: OperationKind::UploadVersion,
+            file_id: Some("04d0e000-0000-4000-8000-000000000001".into()),
+            parent_id: None,
+            target_path: None,
+            metadata_json: None,
+            payload_path: None,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 0,
+            max_attempts: 5,
+            next_retry_at: queued_at,
+            last_error: None,
+            backup_source_key: None,
+            created_at: queued_at,
+            updated_at: queued_at,
+        }
+    }
+
+    /// Drive-complete win-04: a save queued while the pass sent the save before it is listed when that one lands,
+    /// though its second is later than the one the pass began in; a change whose retry time is still ahead is not.
+    #[test]
+    fn due_operations_list_a_save_queued_while_the_pass_sent_the_one_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        let now = 1_000;
+        db.enqueue_operation(&upload("first", now)).unwrap();
+        let mut due = DueOperations::new(db.list_due_operations(now).unwrap());
+        assert_eq!(due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(), Some("first"));
+        // The pass sent "first" for three seconds; meanwhile a second save was queued, and a failed change waits.
+        due.began -= std::time::Duration::from_secs(3);
+        db.enqueue_operation(&upload("second", now + 2)).unwrap();
+        db.enqueue_operation(&upload("waits", now + 60)).unwrap();
+        // Nothing landed: the pass does not list again.
+        assert!(due.next(&db, now).unwrap().is_none());
+        due.upload_landed();
+        assert_eq!(due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(), Some("second"));
+        assert!(due.next(&db, now).unwrap().is_none(), "a retry time that is ahead is not due");
+    }
 }
 
 #[cfg(test)]

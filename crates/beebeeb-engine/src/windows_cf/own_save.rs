@@ -287,20 +287,6 @@ pub enum Bound {
     Later(&'static str),
 }
 
-impl Bound {
-    /// A word for the log (never a name or a path).
-    pub fn word(self) -> &'static str {
-        match self {
-            Bound::Taken { fetch: true } => "taken_fetch",
-            Bound::Taken { fetch: false } => "taken",
-            Bound::Landed { .. } => "landed",
-            Bound::Changed => "changed",
-            Bound::NotOurs => "not_a_placeholder",
-            Bound::Later(word) => word,
-        }
-    }
-}
-
 /// The place at `path` takes `write` (the save queued as `op_id`): see the module doc, step 1.
 pub fn bind(db: &StateDb, write: &PlaceWrite, op_id: &str, path: &Path) -> Bound {
     // What the place may hold and lose: the agreed content (the server holds it), and the bytes of this PC's
@@ -352,15 +338,14 @@ pub fn bind(db: &StateDb, write: &PlaceWrite, op_id: &str, path: &Path) -> Bound
 /// of the place, a fetch): off the save's thread and off the async workers.
 pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_id: &str, hash: &str, size_bytes: i64) {
     // Freeing work waits for the start-up guard's pass, as the stale-copy pass does (spec U4).
-    let skipped = if size_bytes > MAX_BYTES {
-        Some("too_large")
-    } else if !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
-        Some("start_up_pass")
-    } else {
-        None
-    };
-    if let Some(why) = skipped {
-        tracing::info!(file_id = %file_id, place = why, "own save: the copy in the sync folder follows after the landing");
+    // (A word reaches the app's log file only when a log call holds it, `log_file/vocabulary.txt`: the words of
+    // these lines are written out at the call.)
+    if size_bytes > MAX_BYTES {
+        tracing::info!(file_id = %file_id, place = "too_large", "own save: the copy in the sync folder follows after the landing");
+        return;
+    }
+    if !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+        tracing::info!(file_id = %file_id, place = "start_up_pass", "own save: the copy in the sync folder follows after the landing");
         return;
     }
     let Ok(Some(row)) = db.get_file(file_id) else {
@@ -399,7 +384,22 @@ pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_
         Ok(None) => Bound::Later("not_queued"),
         Err(_) => return,
     };
-    tracing::info!(file_id = %file_id, place = bound.word(), "own save: the copy in the sync folder");
+    tracing::info!(
+        file_id = %file_id,
+        place = match bound {
+            Bound::Taken { fetch: true } => "taken_fetch",
+            Bound::Taken { fetch: false } => "taken",
+            Bound::Landed { .. } => "landed",
+            Bound::Changed => "changed",
+            Bound::NotOurs => "not_a_placeholder",
+            Bound::Later("in_use") => "in_use",
+            Bound::Later("not_queued") => "not_queued",
+            Bound::Later("missing") => "missing",
+            Bound::Later("partly_on_disk") => "partly_on_disk",
+            Bound::Later(_) => "later",
+        },
+        "own save: the copy in the sync folder"
+    );
     match bound {
         Bound::Taken { fetch: true } | Bound::Landed { fetch: true } => fetch(&place, file_id),
         // Already landed (a small file on a fast line): the place follows the landing's own way, now.
@@ -533,7 +533,18 @@ pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
             continue;
         };
         let reverted = revert(db, &dead, &place);
-        tracing::info!(file_id = %dead.write.file_id, outcome = ?reverted, "own save: a save that was not sent left its place");
+        tracing::info!(
+            file_id = %dead.write.file_id,
+            outcome = match reverted {
+                Reverted::Emptied { kept: true } => "emptied_kept",
+                Reverted::Emptied { kept: false } => "emptied",
+                Reverted::Forgotten("changed") => "changed",
+                Reverted::Forgotten(_) => "forgotten",
+                Reverted::Later("in_use") => "in_use",
+                Reverted::Later(_) => "later",
+            },
+            "own save: a save that was not sent left its place"
+        );
         if let Reverted::Emptied { kept } = reverted
             && (kept || dead.pinned)
         {
