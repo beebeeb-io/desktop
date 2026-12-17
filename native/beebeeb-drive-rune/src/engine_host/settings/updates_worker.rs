@@ -87,7 +87,10 @@ impl Reports<'_> {
 /// settled in (its last report is `done` when `ends` says this event ends its order); `None`: the window's end is
 /// gone.
 fn run(updater: &mut dyn Drive, serial: u64, event: Event, ends: bool, to: &Reports) -> Option<State> {
-    let mut state = updater.step(event);
+    if let Some(words) = start_words(&event) {
+        log(&words);
+    }
+    let mut state = updater.step(event.clone());
     if !to.send(updater, serial, &state, ends && !busy(&state)) {
         return None;
     }
@@ -100,6 +103,9 @@ fn run(updater: &mut dyn Drive, serial: u64, event: Event, ends: bool, to: &Repo
             }
             said = Instant::now();
         }
+    }
+    if let Some(words) = end_words(&event, &state) {
+        log(&words);
     }
     Some(state)
 }

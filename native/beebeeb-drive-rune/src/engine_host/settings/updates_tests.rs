@@ -27,7 +27,7 @@ use beebeeb_updater::{
 };
 
 use super::*;
-use crate::engine_host::settings::{EngineSettingsSource, build_about};
+use crate::engine_host::settings::{build_about, EngineSettingsSource};
 use crate::frames::settings::source::SettingsSource;
 
 /// Every address the fake release server was asked for, in order.
@@ -40,11 +40,11 @@ pub(crate) struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
 impl Gate {
     pub(crate) fn close(&self) {
-        *self.0.0.lock().unwrap() = true;
+        *self.0 .0.lock().unwrap() = true;
     }
     pub(crate) fn open(&self) {
-        *self.0.0.lock().unwrap() = false;
-        self.0.1.notify_all();
+        *self.0 .0.lock().unwrap() = false;
+        self.0 .1.notify_all();
     }
     fn pass(&self) {
         let (closed, changed) = &*self.0;
@@ -1014,3 +1014,34 @@ mod handoff;
 
 #[path = "updates_session_tests.rs"]
 mod session;
+
+#[test]
+fn the_updater_says_what_it_does_in_fixed_words() {
+    let manual = Event::Check {
+        channel: Line::Beta,
+        intent: beebeeb_updater::Intent::Manual,
+    };
+    assert_eq!(
+        start_words(&manual).as_deref(),
+        Some("updater: check started, channel beta, by a person")
+    );
+    let missing = State::Failed {
+        failure: Failure::ServerStatus(404),
+        resume: None,
+    };
+    assert_eq!(
+        end_words(&manual, &missing).as_deref(),
+        Some("updater: check ended, failed: nothing published on this channel (status 404)")
+    );
+    let other = State::Failed {
+        failure: Failure::ServerStatus(503),
+        resume: None,
+    };
+    assert!(end_words(&manual, &other).unwrap().ends_with("status 503"));
+    let setup = release_setup(None, None, None);
+    assert_eq!(
+        setup_words(&setup, None, Channel::Stable, "the default"),
+        LOG_NO_UPDATER_TEST
+    );
+    assert_eq!(LOG_NO_UPDATER_TEST, "updater: no updater: test build");
+}
