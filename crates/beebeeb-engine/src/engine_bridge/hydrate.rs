@@ -248,6 +248,10 @@ impl EngineBridge {
         // leave the file in `Error`, not `Downloading`. We do that by
         // wrapping the body in an inner async fn whose Err branch we
         // catch.
+        // Win-20 (2191 S3): on Windows the tick settles a `Downloading` row that no fetch holds
+        // (`syncflow::settle_ended_downloads`), so this download is counted as one in flight while it runs.
+        #[cfg(target_os = "windows")]
+        let _in_flight = self.begin_fetch(file_id);
         let mut downloading_guard = touch_status.then(|| DownloadingStatusGuard::arm(&self.db, file_id));
         if touch_status {
             self.db.set_status(file_id, FileStatus::Downloading)?;
@@ -554,13 +558,11 @@ impl EngineBridge {
                     let _ = self.db.set_status(file_id, FileStatus::Error);
                     return Err(e.into());
                 }
-                self.db.set_status(file_id, FileStatus::Local)?;
-                // cache_path is empty: on Windows CF the hydrated bytes live
-                // INSIDE the placeholder (the CF runtime writes them there after
-                // our CfExecute(TRANSFER_DATA) calls). There is no separate temp
-                // file. Byte count is still recorded for smart-cache accounting.
-                self.db.mark_cached(file_id, "", buf.len() as i64, now_secs())?;
-                let _ = self.enforce_configured_cache_limit();
+                // Win-20 (2191 S3): the bytes are in memory, not on disk yet: the caller transfers them
+                // into the placeholder. The row stays `Downloading` (never counted as local) until that
+                // transfer ended whole ([`Self::record_whole_fetch`] marks it local and counts its bytes);
+                // a transfer cut off or refused leaves it to the tick, which reads the placeholder
+                // (`syncflow::settle_ended_downloads`).
                 Ok(FetchedBytes {
                     bytes: buf,
                     version: fetched,
@@ -747,13 +749,95 @@ impl EngineBridge {
         let fetches = FETCHES_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ticket.alone_in(&fetches) {
+        let alone = ticket.alone_in(&fetches);
+        if alone {
+            self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
+        } else {
             tracing::debug!(file_id = %file_id, "whole fetch overlapped by another fetch of the file; its candidate stays");
-            return Ok(false);
         }
-        self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
         drop(fetches);
-        Ok(true)
+        // Win-20 (2191 S3): every byte is in the placeholder now, so the file counts as local; only now.
+        self.mark_transferred_local(file_id)?;
+        Ok(alone)
+    }
+
+    /// Win-20 (2191 S3): a whole-file fetch's transfer ended whole: the row leaves its `Downloading`
+    /// for `Local`, and its bytes count for the smart cache. Only over `Downloading`: a save accepted
+    /// meanwhile (`Uploading`) or a resolution keeps its status. The cache path is empty: on Windows
+    /// the bytes live inside the placeholder, never in a separate file.
+    #[cfg_attr(
+        not(any(target_os = "windows", any(test, feature = "test-support"))),
+        allow(dead_code)
+    )]
+    pub(super) fn mark_transferred_local(&self, file_id: &str) -> Result<(), EngineError> {
+        if self
+            .db
+            .set_status_if(file_id, FileStatus::Downloading, FileStatus::Local)?
+        {
+            let size = self.db.get_file(file_id)?.map_or(0, |row| row.size_bytes);
+            self.db.mark_cached(file_id, "", size, now_secs())?;
+            let _ = self.enforce_configured_cache_limit();
+        }
+        Ok(())
+    }
+
+    /// Win-20 (2191 S2): the server's current content of `file_id`, as `(version, sha256 of its
+    /// plaintext)`, for the check of a file of unknown content. Downloaded and decrypted a chunk at a
+    /// time (at most one chunk of plaintext held, wiped), through the fetch path's own chunk download
+    /// and decryptor, at the person's speed limit. Nothing is written: not the disk, not the row, not
+    /// its status. `Ok(None)`: no version can be named (`> 0`; a legacy download's is the row's,
+    /// read before the download, D4), so no match could be recorded. Stops between chunks when the
+    /// engine stops (an error: the check tries again later).
+    pub(super) async fn server_content_hash(&self, file_id: &str) -> Result<Option<(i64, String)>, EngineError> {
+        use sha2::Digest;
+        let legacy_version = self.legacy_download_version(file_id)?;
+        let meta = self.api.get_file(file_id).await?;
+        let Some(version) = meta["download_version"]["version_number"]
+            .as_i64()
+            .or(legacy_version)
+            .filter(|version| *version > 0)
+        else {
+            return Ok(None);
+        };
+        let pin = crate::download_pin::PinnedVersion::from_metadata(&meta).map_err(EngineError::from)?;
+        let chunk_count = match &pin {
+            Some(pin) => pin.chunk_count,
+            None => meta.get("chunk_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        };
+        if chunk_count == 0 {
+            // No chunk layout to walk (an empty or very old file): the whole-file download.
+            let (plain, _) = self.hydrate_whole_file(file_id, &meta, None).await?;
+            return Ok(Some((version, sha256_hex(&plain))));
+        }
+        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let record = recorded_content_format(&name_key, &meta)?;
+        let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
+            .map(|c| c.download_kbps_limit)
+            .unwrap_or(0);
+        let mut hash = sha2::Sha256::new();
+        let mut reader = record.decryptor(beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes()), file_id);
+        for i in 0..chunk_count {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("the engine is stopping").into());
+            }
+            let started = std::time::Instant::now();
+            let wire = self.download_content_frame(file_id, i, pin.as_ref(), None, None).await?;
+            let wire_len = wire.len() as u64;
+            let mut plain = reader.push_frame(&content_frame(&wire)?)?.data;
+            drop(wire);
+            hash.update(&plain);
+            plain.zeroize();
+            self.wire.download_bytes.fetch_add(wire_len, Ordering::Relaxed);
+            if download_kbps_limit > 0 {
+                let budget = wire_len as f64 / (download_kbps_limit as f64 * 1024.0);
+                let spent = started.elapsed().as_secs_f64();
+                if budget > spent {
+                    tokio::time::sleep(Duration::from_secs_f64(budget - spent)).await;
+                }
+            }
+        }
+        reader.finish()?;
+        Ok(Some((version, format!("{:x}", hash.finalize()))))
     }
 
     /// Task 1640 (self-review #1): a fetch of `file_id` starts ([`FetchTicket`]).
@@ -1400,8 +1484,15 @@ mod refetch_streaming_tests {
     /// A loopback API: the file's metadata (pinned or legacy) and its chunks, one connection each.
     #[allow(deprecated)] // the name sealer the other download fixtures use
     fn serve(plain: &[u8], pinned: bool) -> Server {
+        serve_id(ID, plain, pinned)
+    }
+
+    /// [`serve`] for the file `id` (win-20: a test of its own file, so fetches of other tests' files
+    /// running at the same time never overlap it).
+    #[allow(deprecated)]
+    fn serve_id(id: &'static str, plain: &[u8], pinned: bool) -> Server {
         let mk = beebeeb_core::kdf::MasterKey::from_bytes(KEY);
-        let key = beebeeb_core::kdf::derive_file_key(&mk, ID.as_bytes());
+        let key = beebeeb_core::kdf::derive_file_key(&mk, id.as_bytes());
         let frames: Vec<Vec<u8>> = plain
             .chunks(STRIDE)
             .map(|c| {
@@ -1418,8 +1509,8 @@ mod refetch_streaming_tests {
             "chunks": frames.iter().enumerate().map(|(i, f)| serde_json::json!({"index": i, "size_bytes": f.len()})).collect::<Vec<_>>(),
         });
         let meta = serde_json::json!({
-            "id": ID, "size_bytes": plain.len(), "chunk_count": frames.len(), "chunk_size_bytes": STRIDE,
-            "name_encrypted": beebeeb_core::encrypt::encrypt_name(&mk, ID, "big.bin", None).unwrap(),
+            "id": id, "size_bytes": plain.len(), "chunk_count": frames.len(), "chunk_size_bytes": STRIDE,
+            "name_encrypted": beebeeb_core::encrypt::encrypt_name(&mk, id, "big.bin", None).unwrap(),
             "download_version": if pinned { manifest } else { serde_json::Value::Null },
         })
         .to_string();
@@ -1441,7 +1532,7 @@ mod refetch_streaming_tests {
                 let head = String::from_utf8_lossy(&head).to_string();
                 let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 let path = target.split('?').next().unwrap_or("").to_string();
-                let (kind, body) = match path.strip_prefix(&format!("/api/v1/files/{ID}/chunks/")) {
+                let (kind, body) = match path.strip_prefix(&format!("/api/v1/files/{id}/chunks/")) {
                     Some(i) => {
                         seen.lock().unwrap().push(target.clone());
                         ("application/octet-stream", frames[i.parse::<usize>().unwrap()].clone())
@@ -1526,6 +1617,120 @@ mod refetch_streaming_tests {
             // One download: every chunk fetched once (a legacy file's last chunk first, then reused).
             assert_eq!(server.chunk_requests.lock().unwrap().len(), 41, "pinned: {pinned}");
         }
+    }
+
+    /// Win-20: a row for the served file as a build before task 1640 left it: `status`, at the served
+    /// version, nothing recorded of its content (`local_hash` NULL, `fetched_min_version` -1).
+    fn seed_unknown(bridge: &EngineBridge, id: &str, size: usize, status: FileStatus) {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: "big.bin".into(),
+            status,
+            size_bytes: size as i64,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: ItemKind::File,
+        };
+        bridge
+            .db
+            .upsert_file_with_contract(&entry, |contract| {
+                contract.item_kind = ItemKind::File;
+                contract.current_version = 3;
+            })
+            .unwrap();
+        assert!(bridge.db.is_unknown_content(id).unwrap(), "the row starts of unknown content");
+    }
+
+    fn agreed(bridge: &EngineBridge, id: &str, path: &Path, os_in_sync: Option<bool>) -> bool {
+        matches!(
+            sync_folder_content(&bridge.db, id, path, os_in_sync).unwrap(),
+            SyncFolderContent::Agreed
+        )
+    }
+
+    /// Win-20 (2191 S2), the red test: a file downloaded by an older build (unknown content) that is
+    /// the server's current version is never agreed on the base, so Free up space keeps it forever.
+    /// The check hashes it against the server's version and records it agreed: then it may be freed.
+    #[test]
+    fn a_file_of_unknown_content_equal_to_the_server_is_agreed_after_the_check() {
+        const MY_ID: &str = "20a0e000-0000-4000-8000-0000000000a1";
+        for pinned in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let plain = content(5 * STRIDE + 77);
+            let server = serve_id(MY_ID, &plain, pinned);
+            let bridge = bridge(dir.path(), &server);
+            seed_unknown(&bridge, MY_ID, plain.len(), FileStatus::Local);
+            let path = root.join("big.bin");
+            std::fs::write(&path, &plain).unwrap();
+            assert!(!agreed(&bridge, MY_ID, &path, Some(true)), "unknown content is never agreed, even in sync");
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+
+            assert_eq!(pass.agreed, 1, "pinned: {pinned}");
+            assert!(!bridge.db.is_unknown_content(MY_ID).unwrap());
+            assert!(agreed(&bridge, MY_ID, &path, None), "Free up space may free it now (pinned: {pinned})");
+            assert_eq!(bridge.db.get_file(MY_ID).unwrap().unwrap().status, FileStatus::Local, "nothing else moved");
+        }
+    }
+
+    /// Win-20: a file of unknown content that is not the server's version is left as it is (kept, never
+    /// agreed or freed), and is not downloaded again by the next pass.
+    #[test]
+    fn a_file_of_unknown_content_that_differs_is_kept_and_not_checked_again() {
+        const MY_ID: &str = "20a0e000-0000-4000-8000-0000000000a2";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let plain = content(3 * STRIDE + 5);
+        let server = serve_id(MY_ID, &plain, true);
+        let bridge = bridge(dir.path(), &server);
+        seed_unknown(&bridge, MY_ID, plain.len(), FileStatus::Local);
+        let path = root.join("big.bin");
+        let mut edited = plain.clone();
+        edited[10] ^= 0xff;
+        std::fs::write(&path, &edited).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+        assert_eq!((pass.agreed, pass.kept), (0, 1));
+        assert!(bridge.db.is_unknown_content(MY_ID).unwrap(), "still unknown: kept, never freed");
+        assert!(!agreed(&bridge, MY_ID, &path, Some(true)));
+        let downloads = server.chunk_requests.lock().unwrap().len();
+        let again = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+        assert_eq!(again, Default::default());
+        assert_eq!(server.chunk_requests.lock().unwrap().len(), downloads, "not downloaded again");
+        assert_eq!(std::fs::read(&path).unwrap(), edited, "its bytes stay as they were");
+    }
+
+    /// Win-20 (2191 S3), red on the base: the whole-file fetch marked the row local (and counted its
+    /// bytes) before its bytes were transferred into the placeholder, so a transfer cut off midway
+    /// left a file counted as local. Now it stays `Downloading` until the transfer ended whole.
+    #[test]
+    fn a_whole_file_fetch_counts_as_local_only_once_its_transfer_ended() {
+        const MY_ID: &str = "20a0e000-0000-4000-8000-0000000000a3";
+        let dir = tempfile::tempdir().unwrap();
+        let plain = content(2 * STRIDE + 9);
+        let server = serve_id(MY_ID, &plain, true);
+        let bridge = bridge(dir.path(), &server);
+        seed_unknown(&bridge, MY_ID, plain.len(), FileStatus::CloudOnly);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let fetched = rt
+            .block_on(bridge.hydrate_file_to_memory_metered(MY_ID, None))
+            .unwrap();
+        assert_eq!(&**fetched.bytes, plain.as_slice());
+        let status = bridge.db.get_file(MY_ID).unwrap().unwrap().status;
+        assert_eq!(status, FileStatus::Downloading, "in memory, not transferred: not local yet");
+        assert_eq!(bridge.db.count_by_status(FileStatus::Local).unwrap(), 0);
+
+        let version = fetched.version.as_ref().expect("a pinned fetch names its version");
+        assert!(bridge.record_whole_fetch(MY_ID, version, &fetched.ticket).unwrap());
+        assert_eq!(bridge.db.get_file(MY_ID).unwrap().unwrap().status, FileStatus::Local, "transferred whole: local");
     }
 
     /// A row for the served file: cloud-only, at the served version.

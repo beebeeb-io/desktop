@@ -231,7 +231,315 @@ pub async fn sync_tick_outcome(bridge: &EngineBridge, sync_root: &Path) -> anyho
         // windows read their lists again (not only at the next slow refresh).
         outcome.rebuilt_agreed = bridge.check_after_rebuild(sync_root).await.agreed;
     }
+    #[cfg(target_os = "windows")]
+    {
+        settle_ended_downloads(bridge, sync_root);
+        if outcome.reached_server {
+            start_unknown_check(sync_root);
+        }
+    }
     Ok(outcome)
+}
+
+/// Win-20 (2191 S2): at most this many files of unknown content are checked by one background pass.
+pub const UNKNOWN_CHECKS_PER_PASS: usize = 50;
+
+/// Win-20: a background pass starts at most this often (each lists the guarded set once).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const UNKNOWN_CHECK_EVERY_SECS: i64 = 60;
+
+/// Win-20: a check that could not finish (the network, a file in use or changing) is tried again
+/// after this long; a file found to differ is not checked again until the app starts again.
+const UNKNOWN_CHECK_RETRY_SECS: i64 = 15 * 60;
+
+/// Win-20 (2191 S2): what one pass of [`check_unknown_content`] did. Counts only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownCheckPass {
+    /// Found equal to the server's current version: recorded as agreed (Free up space may free them).
+    pub agreed: usize,
+    /// Left as they are, with a reason (they differ, or no version could be named): kept, not freed.
+    pub kept: usize,
+    /// Not decided this pass (the network, in use, changed meanwhile): tried again later.
+    pub later: usize,
+}
+
+/// Win-20: why a file of unknown content is not checked again yet.
+enum UnknownSkip {
+    /// Tried again from this time on (unix seconds).
+    Until(i64),
+    /// Left as it is, for the reason given (in the log), until the app starts again.
+    Kept,
+}
+
+/// Win-20: the files of unknown content a check left, for this process. Keyed by sync root and file id.
+static UNKNOWN_CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<(PathBuf, String), UnknownSkip>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Win-20: one background check runs at a time; when the last one started.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+static UNKNOWN_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+static UNKNOWN_CHECK_STARTED_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Win-20 (2191 S2, D9): start the check of files of unknown content in the background, never
+/// awaited by the tick (the person's own syncing never waits for it), single-flight, at most every
+/// [`UNKNOWN_CHECK_EVERY_SECS`], and not while the start-up guard still walks the guarded set. It holds
+/// a lease on the engine, dropped with the check within milliseconds once the engine stops.
+#[cfg(target_os = "windows")]
+fn start_unknown_check(sync_root: &Path) {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            UNKNOWN_CHECK_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    if crate::unknown_check::STARTUP_GUARD.is_running() {
+        return;
+    }
+    let now = unix_now_secs();
+    if now.saturating_sub(UNKNOWN_CHECK_STARTED_AT.load(Ordering::SeqCst)) < UNKNOWN_CHECK_EVERY_SECS {
+        return;
+    }
+    if UNKNOWN_CHECK_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let running = Running;
+    let Some(lease) = crate::windows_cf::bridge() else {
+        return;
+    };
+    UNKNOWN_CHECK_STARTED_AT.store(now, Ordering::SeqCst);
+    let sync_root = sync_root.to_path_buf();
+    tokio::spawn(async move {
+        let _running = running;
+        // A lock or sign-out drains every lease within seconds: the check is dropped as soon as the
+        // engine stops (nothing is half-written: each record is one conditional write), and the lease
+        // goes with it. The local hash runs on a blocking thread, so it never holds this task.
+        tokio::select! {
+            biased;
+            _ = crate::windows_cf::cancelled(&lease) => {}
+            _ = check_unknown_content(&lease, &sync_root) => {}
+        }
+    });
+}
+
+/// Win-20 (2191 S2): check files of unknown content (synced before task 1640: `local_hash` NULL,
+/// `fetched_min_version` < 0) against the server. A file wholly on this PC, `local` or `cloud_only`,
+/// is hashed, and the server's current version is downloaded and hashed a chunk at a time (nothing is
+/// written while it is). Equal: that version becomes its agreed content, so Free up space may free it
+/// (`local_bytes_agreed`). Different, or no version to compare with: it is left as it is, kept and
+/// not freed, and the reason logged (the file id only). A file partly on disk, or not at all, is not
+/// this check's. At most [`UNKNOWN_CHECKS_PER_PASS`] files a pass.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Path) -> UnknownCheckPass {
+    let mut pass = UnknownCheckPass::default();
+    let rows = match bridge.db.list_guarded() {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "unknown content: the files to check could not be read; asked again later");
+            return pass;
+        }
+    };
+    let key = |file_id: &str| (sync_root.to_path_buf(), file_id.to_string());
+    let skip = |file_id: &str, now: i64| {
+        let checked = UNKNOWN_CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match checked.get(&key(file_id)) {
+            Some(UnknownSkip::Kept) => true,
+            Some(UnknownSkip::Until(at)) => now < *at,
+            None => false,
+        }
+    };
+    let remember = |file_id: &str, state: UnknownSkip| {
+        UNKNOWN_CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key(file_id), state);
+    };
+    let mut checked = 0;
+    for row in rows {
+        if checked >= UNKNOWN_CHECKS_PER_PASS || bridge.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        if !matches!(row.status, FileStatus::Local | FileStatus::CloudOnly) || skip(&row.file_id, unix_now_secs()) {
+            continue;
+        }
+        let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+            continue;
+        };
+        if !wholly_on_disk(&path) {
+            continue;
+        }
+        checked += 1;
+        match check_one_unknown(bridge, &row.file_id, &row.path, &path).await {
+            Ok(UnknownVerdict::Agreed) => {
+                pass.agreed += 1;
+                UNKNOWN_CHECKED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key(&row.file_id));
+                tracing::debug!(file_id = %row.file_id, "unknown content: the file on this PC is your account's current version");
+            }
+            Ok(UnknownVerdict::Kept(reason)) => {
+                pass.kept += 1;
+                remember(&row.file_id, UnknownSkip::Kept);
+                tracing::info!(file_id = %row.file_id, reason, "unknown content: file kept on this PC and not freed");
+            }
+            Ok(UnknownVerdict::Later(reason)) => {
+                pass.later += 1;
+                remember(&row.file_id, UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS));
+                tracing::debug!(file_id = %row.file_id, reason, "unknown content: file checked again later");
+            }
+            Err(e) => {
+                pass.later += 1;
+                remember(&row.file_id, UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS));
+                tracing::warn!(file_id = %row.file_id, error = %e, "unknown content: a file could not be checked; checked again later");
+            }
+        }
+    }
+    if pass != UnknownCheckPass::default() {
+        tracing::info!(
+            agreed = pass.agreed,
+            kept = pass.kept,
+            later = pass.later,
+            "unknown content: files on this PC checked against your account"
+        );
+    }
+    pass
+}
+
+/// Win-20: one file's outcome in [`check_unknown_content`].
+enum UnknownVerdict {
+    Agreed,
+    Kept(&'static str),
+    Later(&'static str),
+}
+
+/// Win-20: every byte of the file at `path` is on this PC (reading it fetches nothing).
+fn wholly_on_disk(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    if !crate::windows_cf::placeholders::fully_on_disk(path) {
+        return false;
+    }
+    true
+}
+
+/// Win-20: what tells a change of a file's bytes during the check: its size and last write time.
+fn file_stamp(path: &Path) -> std::io::Result<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.len(), meta.modified().ok()))
+}
+
+/// Win-20: one file of [`check_unknown_content`]. The content sequence is read while no fetch of the file
+/// is in flight, before the bytes are hashed; the agreed content is recorded only if no fetch is in flight
+/// then either, the row is still unknown at the same place with that sequence, and the bytes did not
+/// change meanwhile (size, last write time). A change after the hash reads as an edit on the recorded
+/// version: sent by the normal rules, never lost.
+async fn check_one_unknown(
+    bridge: &EngineBridge,
+    file_id: &str,
+    rel_path: &str,
+    path: &Path,
+) -> Result<UnknownVerdict, EngineError> {
+    if !matches!(
+        sync_folder_content(&bridge.db, file_id, path, None)?,
+        SyncFolderContent::Unknown
+    ) {
+        return Ok(UnknownVerdict::Later("queued or recorded meanwhile"));
+    }
+    let Some(seq) = content_seq_for_wipe(&bridge.db, file_id) else {
+        return Ok(UnknownVerdict::Later("a fetch of the file is in flight"));
+    };
+    let before = file_stamp(path)?;
+    let disk_hash = {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || sha256_file_hex(&path))
+            .await
+            .map_err(|e| EngineError::from(anyhow::anyhow!("the local hash did not finish: {e}")))??
+    };
+    if file_stamp(path)? != before {
+        return Ok(UnknownVerdict::Later("the file changed while it was read"));
+    }
+    let Some((version, server_hash)) = bridge.server_content_hash(file_id).await? else {
+        return Ok(UnknownVerdict::Kept("no server version to compare with"));
+    };
+    if disk_hash != server_hash {
+        return Ok(UnknownVerdict::Kept("it differs from your account's current version"));
+    }
+    if file_stamp(path)? != before {
+        return Ok(UnknownVerdict::Later("the file changed during the check"));
+    }
+    let recorded = {
+        let fetches = FETCHES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !fetches.contains_key(file_id)
+            && bridge
+                .db
+                .record_checked_baseline(file_id, rel_path, seq, version, &server_hash)?
+    };
+    if !recorded {
+        return Ok(UnknownVerdict::Later("the file was fetched, moved or recorded meanwhile"));
+    }
+    if let Err(e) = bridge.db.release_unsent_edit(file_id) {
+        tracing::warn!(file_id = %file_id, error = %e, "unknown content: could not clear a held edit");
+    }
+    Ok(UnknownVerdict::Agreed)
+}
+
+/// Win-20 (2191 S3): a whole-file fetch leaves its row `Downloading` until its transfer ended whole
+/// (`record_whole_fetch` marks it local). A transfer cut off, refused or not whole leaves it there; so
+/// does a crash. Each tick, a `Downloading` row that no fetch of this process holds is settled by what
+/// its placeholder holds: every byte on disk is `Local` (its bytes counted), anything less is
+/// `CloudOnly` (never counted as local). A placeholder that cannot be read is tried at the next tick.
+/// The status is written under the fetch tracker's lock, so no fetch can begin in between.
+#[cfg(target_os = "windows")]
+fn settle_ended_downloads(bridge: &EngineBridge, sync_root: &Path) {
+    let in_flight = |file_id: &str| {
+        FETCHES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(file_id)
+    };
+    let Ok(rows) = bridge.db.list_by_status(FileStatus::Downloading) else {
+        return;
+    };
+    for row in rows {
+        if in_flight(&row.file_id) {
+            continue;
+        }
+        let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+            continue;
+        };
+        if matches!(
+            crate::windows_cf::placeholders::placeholder_local_entry(&path),
+            LocalEntry::Unreadable
+        ) {
+            continue;
+        }
+        let whole = crate::windows_cf::placeholders::fully_on_disk(&path);
+        let settled = if whole { FileStatus::Local } else { FileStatus::CloudOnly };
+        let changed = {
+            let fetches = FETCHES_IN_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !fetches.contains_key(&row.file_id)
+                && bridge
+                    .db
+                    .set_status_if(&row.file_id, FileStatus::Downloading, settled.clone())
+                    .unwrap_or(false)
+        };
+        if changed {
+            tracing::info!(file_id = %row.file_id, whole, "a download that ended unfinished or unrecorded is settled");
+            if whole {
+                let _ = bridge.db.mark_cached(&row.file_id, "", row.size_bytes, now_secs());
+                let _ = bridge.enforce_configured_cache_limit();
+            }
+        }
+    }
 }
 
 async fn sync_tick_pull(

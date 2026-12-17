@@ -144,6 +144,29 @@ impl StateDb {
             |r| r.get(0),
         )
     }
+    /// Win-20 (2191 S2, D7): the check found the bytes of a file of unknown content equal to version
+    /// `version` (`> 0`), whose plaintext hashes to `hash`: that becomes its agreed content. Written
+    /// only while the row is still unknown, in the population (`local`, `cloud_only`), at the `path`
+    /// that was hashed, with no content write since `content_seq` was read before the hash.
+    /// `Ok(true)`: recorded.
+    pub fn record_checked_baseline(
+        &self,
+        file_id: &str,
+        path: &str,
+        content_seq: i64,
+        version: i64,
+        hash: &str,
+    ) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.execute(
+            &format!(
+                "UPDATE files SET local_base_version = ?4, local_hash = ?5, fetched_min_version = 0, fetched_hash = NULL
+                 WHERE file_id = ?1 AND path = ?2 AND content_seq = ?3 AND ?4 > 0
+                   AND status IN ('local', 'cloud_only') AND {GUARDED_SQL}"
+            ),
+            params![file_id, path, content_seq, version, hash],
+        )? == 1)
+    }
     /// Task 2191 (review-157 F7): `file_id` has agreed content recorded (`local_hash`).
     pub fn has_agreed_content(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
