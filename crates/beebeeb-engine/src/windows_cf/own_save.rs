@@ -49,6 +49,10 @@ pub const MAX_BYTES: i64 = 256 * 1024 * 1024;
 
 const SHARING_VIOLATION: i32 = 32;
 
+/// How often, and how far apart, [`follow`] tries a place that is open elsewhere.
+const IN_USE_TRIES: u32 = 5;
+const IN_USE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// What [`take`] is asked of one placeholder.
 struct Take<'a> {
     file_id: &'a str,
@@ -348,7 +352,15 @@ pub fn bind(db: &StateDb, write: &PlaceWrite, op_id: &str, path: &Path) -> Bound
 /// of the place, a fetch): off the save's thread and off the async workers.
 pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_id: &str, hash: &str, size_bytes: i64) {
     // Freeing work waits for the start-up guard's pass, as the stale-copy pass does (spec U4).
-    if size_bytes > MAX_BYTES || !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+    let skipped = if size_bytes > MAX_BYTES {
+        Some("too_large")
+    } else if !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+        Some("start_up_pass")
+    } else {
+        None
+    };
+    if let Some(why) = skipped {
+        tracing::info!(file_id = %file_id, place = why, "own save: the copy in the sync folder follows after the landing");
         return;
     }
     let Ok(Some(row)) = db.get_file(file_id) else {
@@ -358,23 +370,32 @@ pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_
         return;
     };
     let bound = match db.get_operation(op_id) {
-        Ok(Some(op)) => match op.payload_path {
-            Some(payload_path) => bind(
-                db,
-                &PlaceWrite {
-                    file_id: file_id.to_string(),
-                    write_id: write_id.to_string(),
-                    hash: hash.to_string(),
-                    payload_path,
-                    size_bytes,
-                    // The row's time is the save's (the accept wrote it).
-                    modified_at: row.modified_at,
-                },
-                op_id,
-                &place,
-            ),
-            None => return,
-        },
+        Ok(Some(op)) => {
+            let Some(payload_path) = op.payload_path else {
+                return;
+            };
+            let write = PlaceWrite {
+                file_id: file_id.to_string(),
+                write_id: write_id.to_string(),
+                hash: hash.to_string(),
+                payload_path,
+                size_bytes,
+                // The row's time is the save's (the accept wrote it).
+                modified_at: row.modified_at,
+            };
+            // Open elsewhere for a moment (the indexer, a virus scan, Explorer reading its columns): tried again,
+            // briefly. A program that holds the file (Word, LibreOffice) still holds it after that, and its place
+            // follows after the landing.
+            let mut bound = bind(db, &write, op_id, &place);
+            for _ in 1..IN_USE_TRIES {
+                if bound != Bound::Later("in_use") {
+                    break;
+                }
+                std::thread::sleep(IN_USE_WAIT);
+                bound = bind(db, &write, op_id, &place);
+            }
+            bound
+        }
         Ok(None) => Bound::Later("not_queued"),
         Err(_) => return,
     };
