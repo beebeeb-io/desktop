@@ -1,45 +1,117 @@
-//! Delete the account (DW-A58, DW-A80 to DW-A83): four steps, each with the board's own words.
-//! What goes, the time to undo, the password; the second factor; the email link; the
-//! schedule and how to undo it; and the screen that says the undo worked.
+//! Delete the account (DW-A58, DW-A80 to DW-A83): four steps on the settings kit of variant A
+//! (`design/desktop-settings-2026-12/A-delete-*`): what goes, the time to undo, the password; the second factor; the
+//! email link; the schedule and how to undo it; and the screen that says the undo worked. Words and server calls are
+//! the ones of today; the page is `settings_grid::page` with its back button, the steps line, groups of rows, and the
+//! buttons under the card (the main one last on macOS, first on Windows).
 //!
 //! The password goes into the OPAQUE step-up; its confirmation waits in the form between step
 //! 1 and step 2 and is consumed by `request_deletion`. Nothing is scheduled until the link in
 //! the email is used.
 //!
 //! Flagged deviations from the board (`FRAMES.md`): Cancel deletion (DW-A81) and Undo deletion
-//! (DW-A82) ask the account password first, in a dialog over the page, because core and the
+//! (DW-A82) ask the account password first, in the skin's dialog over the page, because core and the
 //! server require the step-up for a signed-in cancel (D-P40-11). The time to undo is Beebeeb's
 //! (the date the source names), never a length of time written here.
+//!
+//! States: Offline is the grey notice at the top and the page stays readable; a wrong password or code is said under
+//! the field, in the error's ink. Loading and error of the page itself are `state_pane`'s (the lane's `mod.rs`):
+//! this page is drawn only when the source answers.
 
-use crate::State;
-use crate::theme::tokens::Theme;
+use crate::theme::icons_settings as ic;
+use crate::theme::tokens::{red_text, Theme};
 use crate::ui::account_form::{self as fm, Field};
-use crate::ui::account_set::{self as set, Lead, Look, Row};
+use crate::ui::account_set::Look;
 use crate::ui::au::{self, ButtonKind, ButtonSize, ButtonState, Keys, Tone};
 use crate::ui::kit;
-use rune::{Cx, El, col};
+use crate::ui::settings_grid::{self as grid, Back, End, Header, Notice, NoticeTone};
+use crate::State;
+use rune::{col, row, Cx, El};
 
 use super::form::{self, Form, Problem};
 use super::forms::{button, code_error, refused, send_again};
 use super::source::{AccountSource, CodeRefused, Deletion, Password, Purpose, Refused};
-use super::{AccountUi, Dialog, Pane, icons};
+use super::{icons, AccountUi, Dialog, Pane};
 
 pub fn pane(pane: Pane, source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
     let email = source.identity().email;
     match (pane, source.deletion()) {
-        (Pane::DeleteFactor, _) if f.confirmation.is_some() => second_factor(f, t),
+        (Pane::DeleteFactor, _) if f.confirmation.is_some() => second_factor(source, f, t),
         (Pane::DeleteLink, Deletion::LinkSent) => link_sent(source, f, &email, t),
         (Pane::DeleteScheduled, Deletion::Scheduled { on }) | (Pane::DeleteLink, Deletion::Scheduled { on }) => {
-            scheduled(&on, &email, t)
+            scheduled(source, &on, &email, t)
         }
-        _ => what_goes(f, t),
+        _ => what_goes(source, f, t),
+    }
+}
+
+/// The grey notice above the first card while Beebeeb cannot be reached; the page stays readable.
+fn offline_notice(source: &dyn AccountSource, t: &Theme) -> Option<El> {
+    source.offline().then(|| {
+        grid::notice(
+            "notice-offline",
+            Notice {
+                tone: NoticeTone::Grey,
+                text: "Can't reach Beebeeb. What's shown here may be out of date.".into(),
+                action: None,
+            },
+            t,
+        )
+    })
+}
+
+/// The steps of the flow (`.steps`): `of` bars across the column, `done` of them in ink, then "2 of 4 · Step name".
+fn steps(done: usize, of: usize, label: &str, t: &Theme) -> El {
+    let mut bars = row().key("steps-bars").grow(1.0).min_w(0.0).gap(8.0).center_y();
+    for j in 0..of {
+        bars = bars.child(
+            rune::el()
+                .key(format!("step-{j}"))
+                .grow(1.0)
+                .h(3.0)
+                .radius(2.0)
+                .fill(if j < done { t.text } else { t.separator }),
+        );
+    }
+    let words = format!("{done} of {of} \u{b7} {label}");
+    row()
+        .key("steps")
+        .role("status")
+        .label(format!("Step {done} of {of}: {label}"))
+        .w_full()
+        .gap(20.0)
+        .center_y()
+        .child(bars)
+        .child(kit::label("steps-label", words, grid::grid::ROW_DESC, t.text_tertiary))
+}
+
+/// A sentence under a row or a card, in the error's ink; read at once.
+fn said(key: &str, words: &str, t: &Theme) -> El {
+    kit::label(key.to_string(), words, grid::grid::ROW_DESC, red_text(t.dark))
+        .role("alert")
+        .wrap()
+        .w_full()
+        .px(grid::grid::GROUP_INSET)
+}
+
+/// "Back to Account" (or the step before): the page's way up.
+fn up(label: &'static str, frame: &'static str) -> Back {
+    // A fn pointer cannot close over the frame: one per target.
+    match frame {
+        "DW-A58" => Back {
+            label,
+            go: |s: &mut State| super::go(s, "DW-A58"),
+        },
+        _ => Back {
+            label,
+            go: |s: &mut State| super::go(s, "DW-A51"),
+        },
     }
 }
 
 /// Step 1 of 4 (DW-A58): what goes, the time to undo, the password.
-fn what_goes(f: &Form, t: &Theme) -> El {
-    let goes = |index: usize, icon: &'static rune::Icon, title: &str, sub: &str| {
-        set::item(0, index, &Row::new(Lead::Icon(icon), title).sub(sub), Vec::new(), t)
+fn what_goes(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
+    let goes = |key: &str, icon: &'static rune::Icon, title: &str, value: &str| {
+        grid::row(key, grid::Row::new(icon, title, End::Value(value.into())), t)
     };
     let message = match f.problem {
         Some(Problem::WrongPassword) => (true, "Incorrect password. Nothing was deleted."),
@@ -47,56 +119,71 @@ fn what_goes(f: &Form, t: &Theme) -> El {
         Some(Problem::Locked) => (true, "Unlock first. Nothing was deleted."),
         _ => (false, "Enter your password to continue."),
     };
-    let (cancel, cancel_b) = button(0, "Cancel", Look::Plain, false, t);
-    let (next, next_b) = button(1, "Continue", Look::Danger, false, t);
-    set::pane(
+    let field = fm::bare_field(
+        0,
+        &Field {
+            label: "Password",
+            icon: None,
+            message: None,
+            error: message.0,
+            input_key: form::CURRENT_KEY,
+        },
+        &f.current,
+        |s: &mut State| &mut s.account.form.current,
+        t,
+    );
+    let mut body = Vec::new();
+    body.extend(offline_notice(source, t));
+    body.push(steps(1, 4, "What goes", t));
+    body.push(grid::group(
+        "group-goes",
+        Some("What gets deleted"),
         vec![
-            // The line about the time to undo is read before the list. How long it is, is Beebeeb's: the date is
-            // shown once the deletion is scheduled (DW-A82).
-            set::heading(
-                "Delete your Beebeeb account?",
-                Some(
-                    "After you confirm by email, you can still undo it until a date we show you. After that, it can't be undone.",
-                ),
-                None,
-                t,
+            goes(
+                "row-delete-data",
+                &icons::FOLDER,
+                "Every product's data",
+                "Drive and Pass",
             ),
-            fm::steps(1, 4, "What goes", t),
-            crate::ui::settings_list::list(
-                0,
-                Some("What gets deleted"),
-                vec![
-                    goes(0, &icons::FOLDER, "Every product's data", "Drive and Pass"),
-                    goes(1, &icons::LINK, "Shared links", "Stop working when it is deleted"),
-                    goes(2, &icons::PEOPLE, "Team access", "Memberships revoked"),
-                    goes(3, &icons::DEVICE_PHONE, "Every device", "Signed out"),
-                ],
-                Some("Audit logs are kept for 12 months."),
-                t,
-            ),
-            fm::field(
-                0,
-                &Field {
-                    label: "Password",
-                    icon: Some(&icons::PADLOCK),
-                    message: Some(message.1),
-                    error: message.0,
-                    input_key: form::CURRENT_KEY,
-                },
-                &f.current,
-                |s: &mut State| &mut s.account.form.current,
-                t,
-            ),
-            fm::actions(vec![
-                (cancel.on_press(|s: &mut State| super::go(s, "DW-A52")), cancel_b),
-                (
-                    next.label("Continue, destructive")
-                        .default_button()
-                        .on_press(super::act(check_password)),
-                    next_b,
-                ),
-            ]),
+            goes("row-delete-links", &icons::LINK, "Shared links", "Stop working"),
+            goes("row-delete-team", &icons::PEOPLE, "Team access", "Memberships revoked"),
+            goes("row-delete-devices", &icons::DEVICE_PHONE, "Every device", "Signed out"),
         ],
+        Some("Audit logs are kept for 12 months."),
+        t,
+    ));
+    let mut password = vec![grid::row(
+        "row-delete-password",
+        grid::Row::new(&icons::PADLOCK, "Password", End::Field(field)).description(message.1),
+        t,
+    )];
+    if message.0 {
+        password.push(said("field-0-msg", message.1, t));
+    }
+    body.push(grid::group("group-password", None, password, None, t));
+    // Faded and silent until a password is typed: no empty password is ever sent.
+    let empty = f.current.text.is_empty();
+    let (cancel, _) = button(0, "Cancel", Look::Plain, false, t);
+    let (next, _) = button(1, "Continue", Look::Danger, empty, t);
+    let next = next.label("Continue, destructive");
+    let next = if empty {
+        next
+    } else {
+        next.default_button().on_press(super::act(check_password))
+    };
+    body.push(grid::buttons_under(
+        "buttons-delete",
+        next,
+        vec![cancel.on_press(|s: &mut State| super::go(s, "DW-A51"))],
+        t,
+    ));
+    grid::page(
+        Header::new("Delete your Beebeeb account?")
+            .description(
+                "After you confirm by email, you can still undo it until a date we show you. After that, it can't be undone.",
+            )
+            .back(up("Account", "DW-A51")),
+        body,
         t,
     )
 }
@@ -125,11 +212,11 @@ pub(super) fn check_password(ui: &mut AccountUi) -> Option<&'static str> {
 }
 
 /// Step 2 of 4 (DW-A80): the second factor, so a stolen password alone can't delete the account.
-fn second_factor(f: &Form, t: &Theme) -> El {
+fn second_factor(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
     let count = if f.backup_code { 8 } else { 6 };
     let complete = form::code(f, count).len() == count;
-    let (back, back_b) = button(0, "Back", Look::Plain, false, t);
-    let (next, next_b) = button(1, "Continue", Look::Danger, !complete, t);
+    let (back, _) = button(0, "Back", Look::Plain, false, t);
+    let (next, _) = button(1, "Continue", Look::Danger, !complete, t);
     let next = next.label("Continue, destructive");
     let next = if complete {
         next.default_button().on_press(super::act(send_link))
@@ -143,7 +230,7 @@ fn second_factor(f: &Form, t: &Theme) -> El {
         } else {
             "Use a backup code"
         },
-        set::SUB,
+        grid::grid::ROW_DESC,
         false,
         t,
     )
@@ -155,44 +242,60 @@ fn second_factor(f: &Form, t: &Theme) -> El {
         ui.form.problem = None;
         form::focus(&mut ui.form, Some(form::CODE_KEY));
     });
-    let mut children = vec![
-        set::heading(
-            "Confirm it's you",
-            Some(if f.backup_code {
-                "Enter one of your backup codes."
-            } else {
-                "Enter a code from your authenticator app."
-            }),
-            None,
-            t,
-        ),
-        fm::steps(2, 4, "Confirm it's you", t),
-        fm::digits(
-            0,
-            count,
-            &f.code,
-            form::CODE_KEY,
+    let digits = fm::digits(
+        0,
+        count,
+        &f.code,
+        form::CODE_KEY,
+        if f.backup_code {
+            "8-digit backup code"
+        } else {
+            "6-digit code"
+        },
+        |s: &mut State| &mut s.account.form.code,
+        t,
+    );
+    let mut body = Vec::new();
+    body.extend(offline_notice(source, t));
+    body.push(steps(2, 4, "Confirm it's you", t));
+    let mut card = vec![grid::row(
+        "row-delete-code",
+        grid::Row::new(
+            &icons::SHIELD,
             if f.backup_code {
                 "8-digit backup code"
             } else {
                 "6-digit code"
             },
-            |s: &mut State| &mut s.account.form.code,
-            t,
+            End::Code(digits),
         ),
-    ];
+        t,
+    )];
     match f.problem {
-        Some(Problem::WrongCode) => children.push(code_error("Incorrect code. Nothing was deleted.", t)),
-        Some(Problem::Offline) => children.push(code_error("Beebeeb can't be reached. Nothing was deleted.", t)),
+        Some(Problem::WrongCode) => card.push(code_error("Incorrect code. Nothing was deleted.", t)),
+        Some(Problem::Offline) => card.push(code_error("Beebeeb can't be reached. Nothing was deleted.", t)),
         // Anything else is said by the source over the page (a toast), or is not about this page.
         _ => {}
     }
-    children.push(rune::row().key("other-way").w_full().child(other));
-    children.push(fm::actions(vec![
-        (back.on_press(|s: &mut State| super::go(s, "DW-A58")), back_b),
-        (next, next_b),
-    ]));
-    set::pane(children, t)
+    body.push(grid::group("group-code", None, card, None, t));
+    body.push(row().key("other-way").w_full().px(grid::grid::GROUP_INSET).child(other));
+    body.push(grid::buttons_under(
+        "buttons-delete",
+        next,
+        vec![back.on_press(|s: &mut State| super::go(s, "DW-A58"))],
+        t,
+    ));
+    grid::page(
+        Header::new("Confirm it's you")
+            .description(if f.backup_code {
+                "Enter one of your backup codes."
+            } else {
+                "Enter a code from your authenticator app."
+            })
+            .back(up("What goes", "DW-A58")),
+        body,
+        t,
+    )
 }
 
 /// Sends the confirmation link: the step-up's confirmation and the second factor together.
@@ -230,115 +333,113 @@ fn send_link(ui: &mut AccountUi) -> Option<&'static str> {
 /// Step 3 of 4 (DW-A81): nothing is deleted until the link in the email is used.
 fn link_sent(source: &dyn AccountSource, f: &Form, email: &str, t: &Theme) -> El {
     let mut keys = Keys::new();
-    let (opened, opened_b) = button(0, "I've opened the link", Look::Plain, false, t);
-    let (cancel, cancel_b) = button(1, "Cancel deletion", Look::Quiet, false, t);
-    let mut children = vec![
-        set::heading(
-            "Check your email",
-            Some(&format!("We sent a confirmation link to {email}.")),
-            None,
-            t,
-        ),
-        fm::steps(3, 4, "Confirm by email", t),
-        // Read first after the heading: a status, not an alert.
-        au::banner(
-            &mut keys,
-            Tone::Neutral,
-            &icons::MAIL,
-            Some("Nothing is deleted until you use that link"),
-            Some("If you didn't mean to do this, ignore the email: the link expires and nothing happens."),
-            false,
-            t,
-        ),
-    ];
+    let (opened, _) = button(0, "I've opened the link", Look::Primary, false, t);
+    let (cancel, _) = button(1, "Cancel deletion", Look::Plain, false, t);
+    let mut body = Vec::new();
+    body.extend(offline_notice(source, t));
+    body.push(steps(3, 4, "Confirm by email", t));
+    // Read first after the heading: a status, not an alert.
+    body.push(au::banner(
+        &mut keys,
+        Tone::Neutral,
+        &icons::MAIL,
+        Some("Nothing is deleted until you use that link"),
+        Some("If you didn't mean to do this, ignore the email: the link expires and nothing happens."),
+        false,
+        t,
+    ));
     if f.problem == Some(Problem::LinkNotUsed) {
-        children.push(
+        body.push(
             kit::label(
                 "link-msg",
                 "The link has not been used yet. Nothing is scheduled.",
-                au::type_au::FIELD_MSG,
+                grid::grid::ROW_DESC,
                 t.text_secondary,
             )
-            .role("status"),
+            .role("status")
+            .px(grid::grid::GROUP_INSET),
         );
     }
-    children.push(send_again(source, false, t));
-    children.push(fm::actions(vec![
-        (
-            opened.on_press(super::act(|ui: &mut AccountUi| {
-                let source = ui.source.as_deref_mut()?;
-                if source.deletion_link_used() {
-                    return Some("DW-A82");
-                }
-                // "Not used" only on Beebeeb's own answer: a check that failed is said by the source (a toast).
-                let answered = !source.notice_failed();
-                ui.form.problem = answered.then_some(Problem::LinkNotUsed);
-                None
-            })),
-            opened_b,
-        ),
-        (
+    body.push(send_again(source, false, t));
+    body.push(grid::buttons_under(
+        "buttons-delete",
+        opened.on_press(super::act(|ui: &mut AccountUi| {
+            let source = ui.source.as_deref_mut()?;
+            if source.deletion_link_used() {
+                return Some("DW-A82");
+            }
+            // "Not used" only on Beebeeb's own answer: a check that failed is said by the source (a toast).
+            let answered = !source.notice_failed();
+            ui.form.problem = answered.then_some(Problem::LinkNotUsed);
+            None
+        })),
+        vec![
             // The password first (D-P40-11): the dialog over this page does the cancel.
             cancel.on_press(|s: &mut State| super::ask(s, Dialog::DeletionPassword(DeletionAsk::Cancel))),
-            cancel_b,
-        ),
-    ]));
-    set::pane(children, t)
+        ],
+        t,
+    ));
+    grid::page(
+        Header::new("Check your email")
+            .description(&format!("We sent a confirmation link to {email}."))
+            .back(up("What goes", "DW-A58")),
+        body,
+        t,
+    )
 }
 
 /// Step 4 of 4 (DW-A82): scheduled, when, and how to undo it.
-fn scheduled(on: &str, email: &str, t: &Theme) -> El {
+fn scheduled(source: &dyn AccountSource, on: &str, email: &str, t: &Theme) -> El {
     let mut keys = Keys::new();
-    let (undo, undo_b) = button(0, "Undo deletion", Look::Primary, false, t);
-    let (sign_out, sign_out_b) = button(1, "Sign out", Look::Quiet, false, t);
-    set::pane(
+    let (undo, _) = button(0, "Undo deletion", Look::Primary, false, t);
+    let (sign_out, _) = button(1, "Sign out", Look::Plain, false, t);
+    let mut body = Vec::new();
+    body.extend(offline_notice(source, t));
+    body.push(steps(4, 4, "Scheduled", t));
+    body.push(au::banner(
+        &mut keys,
+        Tone::Neutral,
+        &icons::CLOCK,
+        Some("You can undo it until then"),
+        // Beebeeb sends no second email at the confirm: the link it sent first undoes it too.
+        Some(&format!(
+            "The link in the email we sent to {email} undoes it too. You can also undo it here or by signing in. Until then everything works as usual."
+        )),
+        false,
+        t,
+    ));
+    body.push(
+        kit::label(
+            "note-0",
+            "After that, every product's data is deleted and shredded. Then nothing can bring it back, not you, not Beebeeb.",
+            grid::grid::ROW_DESC,
+            t.text_tertiary,
+        )
+        .wrap()
+        .w_full()
+        .px(grid::grid::GROUP_INSET),
+    );
+    body.push(grid::buttons_under(
+        "buttons-delete",
+        // The password first (D-P40-11): the dialog over this page does the undo.
+        undo.default_button()
+            .on_press(|s: &mut State| super::ask(s, Dialog::DeletionPassword(DeletionAsk::Undo))),
         vec![
-            // The date is read in full. It is the last moment it can be undone, as Beebeeb says it; the account
-            // is deleted after it.
-            set::heading(
-                "Deletion scheduled",
-                Some(&format!("Your account will be deleted after {on}.")),
-                None,
-                t,
-            ),
-            fm::steps(4, 4, "Scheduled", t),
-            au::banner(
-                &mut keys,
-                Tone::Neutral,
-                &icons::CLOCK,
-                Some("You can undo it until then"),
-                // Beebeeb sends no second email at the confirm: the link it sent first undoes it too.
-                Some(&format!(
-                    "The link in the email we sent to {email} undoes it too. You can also undo it here or by signing in. Until then everything works as usual."
-                )),
-                false,
-                t,
-            ),
-            kit::label(
-                "note-0",
-                "After that, every product's data is deleted and shredded. Then nothing can bring it back, not you, not Beebeeb.",
-                set::SUB,
-                t.text_tertiary,
-            )
-            .wrap()
-            .w_full(),
-            fm::actions(vec![
-                (
-                    // The password first (D-P40-11): the dialog over this page does the undo.
-                    undo.default_button()
-                        .on_press(|s: &mut State| super::ask(s, Dialog::DeletionPassword(DeletionAsk::Undo))),
-                    undo_b,
-                ),
-                (
-                    // Signs out of this app; signing in again before that date offers the undo.
-                    sign_out.on_press(|s: &mut State| {
-                        super::go(s, "DW-A52");
-                        super::ask(s, Dialog::SignOutApp);
-                    }),
-                    sign_out_b,
-                ),
-            ]),
+            // Signs out of this app; signing in again before that date offers the undo.
+            sign_out.on_press(|s: &mut State| {
+                super::go(s, "DW-A52");
+                super::ask(s, Dialog::SignOutApp);
+            }),
         ],
+        t,
+    ));
+    // The date is read in full. It is the last moment it can be undone, as Beebeeb says it; the account is deleted
+    // after it.
+    grid::page(
+        Header::new("Deletion scheduled")
+            .description(&format!("Your account will be deleted after {on}."))
+            .back(up("Account", "DW-A51")),
+        body,
         t,
     )
 }
@@ -360,7 +461,8 @@ pub fn overlay(dialog: Option<&Dialog>, f: &Form, t: &Theme) -> Option<El> {
     }
 }
 
-/// The ask: the account password, then the change. The board draws no password here (D-P40-11, `FRAMES.md`).
+/// The ask: the account password, then the change. The board draws no password here (D-P40-11, `FRAMES.md`). On the
+/// skin's dialog: a sheet under the title bar on macOS, centred on Windows; Enter presses the action.
 fn password_ask(ask: DeletionAsk, f: &Form, t: &Theme) -> El {
     let message = match f.problem {
         Some(Problem::WrongPassword) => Some("Incorrect password. Nothing changed."),
@@ -381,12 +483,12 @@ fn password_ask(ask: DeletionAsk, f: &Form, t: &Theme) -> El {
             "Your account stays as it is, and nothing is deleted.",
         ),
     };
-    let field = fm::field(
+    let field = fm::bare_field(
         0,
         &Field {
             label: "Account password",
             icon: None,
-            message,
+            message: None,
             error: message.is_some(),
             input_key: form::CURRENT_KEY,
         },
@@ -394,28 +496,37 @@ fn password_ask(ask: DeletionAsk, f: &Form, t: &Theme) -> El {
         |s: &mut State| &mut s.account.form.current,
         t,
     );
-    let paragraph = fm::lead_paragraph("Enter your password to confirm it's you.", rest, t);
-    // Keys of their own: the page under the dialog has btn-0 and btn-1.
-    let (go, go_b) = button(4, action, Look::Primary, false, t);
-    let (back, back_b) = button(5, "Back", Look::Plain, false, t);
-    let mut go = go.on_press(super::act(confirm_ask));
-    if !f.current.text.is_empty() {
-        go = go.default_button();
+    let mut body = vec![grid::group(
+        "group-dlg-delete",
+        None,
+        vec![grid::row(
+            "row-dlg-delete",
+            grid::Row::new(&ic::PADLOCK, "Account password", End::FieldNarrow(field))
+                .description("To confirm it's you"),
+            t,
+        )],
+        None,
+        t,
+    )];
+    if let Some(message) = message {
+        body.push(said("field-0-msg", message, t));
     }
+    // Keys of their own: the page under the dialog has btn-0 and btn-1.
+    let empty = f.current.text.is_empty();
+    let (go, _) = button(4, action, Look::Primary, empty, t);
+    let (back, _) = button(5, "Back", Look::Plain, false, t);
+    let go = if empty {
+        go
+    } else {
+        go.default_button().on_press(super::act(confirm_ask))
+    };
     let close = |s: &mut State| {
         s.account.dialog = None;
         form::arrive(&mut s.account);
     };
-    set::dialog_with(
-        title,
-        440.0,
-        title,
-        paragraph,
-        vec![field],
-        vec![(go, go_b), (back.on_press(close), back_b)],
-        t,
-    )
-    .modal(false, close)
+    crate::ui::skin::current()
+        .dialog(title, 440.0, title, Some(rest), body, back.on_press(close), go, t)
+        .modal(false, close)
 }
 
 /// The ask's press: a real step-up through the source (as step 1 makes one), then the cancel or the undo with it.
@@ -443,7 +554,7 @@ fn confirm_ask(ui: &mut AccountUi) -> Option<&'static str> {
         Ok(Deletion::None) => {
             ui.dialog = None;
             Some(match ask {
-                DeletionAsk::Cancel => "DW-A52",
+                DeletionAsk::Cancel => "DW-A51",
                 DeletionAsk::Undo => "DW-A83",
             })
         }
@@ -487,19 +598,24 @@ pub fn undone(name: &str, t: &Theme, cx: &mut Cx<State>) -> El {
             t,
         ))
         .child(
-            col().key("au-actions").w_full().gap(crate::theme::scale::space::S6).mt(6.0).child(
-                au::button(
-                    &mut keys,
-                    "Continue to Drive",
-                    None,
-                    ButtonKind::Primary,
-                    ButtonSize::Lg,
-                    ButtonState::Enabled,
-                    t,
-                )
-                .default_button()
-                .on_press(|s: &mut State| super::go(s, "DW-0401")),
-            ),
+            col()
+                .key("au-actions")
+                .w_full()
+                .gap(crate::theme::scale::space::S6)
+                .mt(6.0)
+                .child(
+                    au::button(
+                        &mut keys,
+                        "Continue to Drive",
+                        None,
+                        ButtonKind::Primary,
+                        ButtonSize::Lg,
+                        ButtonState::Enabled,
+                        t,
+                    )
+                    .default_button()
+                    .on_press(|s: &mut State| super::go(s, "DW-0401")),
+                ),
         );
     au::page(name, "Drive", [&si::LOCK, &si::PEOPLE, &si::GLOBE], column, t, cx).on_key(super::on_key)
 }
