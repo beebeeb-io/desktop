@@ -22,7 +22,7 @@
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::{radius, type_, Theme};
 use crate::State;
-use rune::{col, el, row as hrow, Color, El, Icon, TextStyle};
+use rune::{col, el, row as hrow, Align, Color, El, Icon, TextStyle};
 
 use super::kit;
 use super::settings_list::danger_ink;
@@ -541,34 +541,31 @@ pub fn summary(key: &str, s: Summary, t: &Theme) -> El {
 /// [`summary`] with a symbol of the page's own drawing, 40 across (a progress ring with a mark inside): `s.symbol` is
 /// not drawn.
 pub fn summary_with_symbol(key: &str, s: Summary, symbol: El, t: &Theme) -> El {
-    let mut c = card(key.to_string(), t)
-        .px(grid::SUMMARY_PAD)
-        .py(grid::SUMMARY_PAD)
+    let c = card(key.to_string(), t).px(grid::SUMMARY_PAD).py(grid::SUMMARY_PAD);
+    let mut row = hrow()
+        .key(format!("{key}-row"))
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(symbol)
         .child(
-            hrow()
-                .key(format!("{key}-row"))
-                .w_full()
-                .gap(14.0)
-                .center_y()
-                .child(symbol)
-                .child(
-                    col()
-                        .key(format!("{key}-text"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(kit::label(format!("{key}-title"), s.title, grid::SUMMARY_TITLE, t.text).truncate())
-                        .child(kit::label(format!("{key}-line"), s.line, grid::PAGE_DESC, t.text_secondary).truncate()),
-                ),
+            col()
+                .key(format!("{key}-text"))
+                .grow(1.0)
+                .min_w(0.0)
+                .child(kit::label(format!("{key}-title"), s.title, grid::SUMMARY_TITLE, t.text).truncate())
+                .child(kit::label(format!("{key}-line"), s.line, grid::PAGE_DESC, t.text_secondary).truncate()),
         );
     if let Some(b) = s.button {
-        // The button ends at -16 of the card, centred on the symbol's row.
-        c = c.child(
+        // The button ends at the card's padding edge (the row's right edge), centred on the symbol+title row.
+        row = row.child(
             el().key(format!("{key}-button"))
-                .pin(None, Some(0.0), Some(grid::SUMMARY_PAD), Some(0.0))
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
                 .center_y()
                 .child(b),
         );
     }
+    let c = c.child(row);
     c
 }
 
@@ -712,11 +709,17 @@ pub fn empty_card(key: &str, symbol: &'static Icon, what: &str, how: &str, t: &T
                 .center()
                 .child(kit::glyph(format!("{key}-symbol"), symbol, 16.0, t.text)),
         )
-        .child(kit::label(format!("{key}-what"), what, grid::ROW_TITLE, t.text).wrap())
+        .child(
+            kit::label(format!("{key}-what"), what, grid::ROW_TITLE, t.text)
+                .wrap()
+                .w_full()
+                .align(Align::Center),
+        )
         .child(
             kit::label(format!("{key}-how"), how, grid::ROW_DESC, t.text_tertiary)
                 .wrap()
-                .max_w(360.0),
+                .max_w(380.0)
+                .align(Align::Center),
         )
 }
 
