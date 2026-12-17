@@ -174,10 +174,9 @@ impl<C: CredentialStores + 'static> Actions<C> {
                     return Err(ActionError::UnsavedEdits);
                 }
                 let removed = crate::engine_host::finder_setup::sign_out();
-                if let Err(message) = &removed {
-                    log(format!(
-                        "account: the Finder removal before the sign-out was not confirmed ({message})"
-                    ));
+                if removed.is_err() {
+                    // The removal's own message can name a location on this PC: it is not logged (win-24).
+                    log("account: the Finder removal before the sign-out was not confirmed");
                 }
                 let result = if discard_unsaved {
                     engine.sign_out_discarding_unsaved_for(session)

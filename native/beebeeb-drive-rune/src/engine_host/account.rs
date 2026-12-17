@@ -478,7 +478,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         let Some((session, _)) = made_for.filter(|(s, a)| self.is_now(*s, a)) else {
             return;
         };
-        log(format!("account: a read did not answer ({error})"));
+        log(format!("account: a read did not answer ({})", error.words()));
         if kind == Kind::Sessions {
             if self.sessions_as_of != self.taken {
                 self.sessions = None;
@@ -644,7 +644,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                     Ok(SessionEnd::AlreadyGone) => Said::checking(about),
                     Err(AccountCallError::NotSignedIn) if !sent => Said::failed(NOT_SENT, Some(about), true),
                     Err(error) => {
-                        log(format!("account: a sign-out was not confirmed ({error})"));
+                        log(format!("account: a sign-out was not confirmed ({})", error.words()));
                         let words = if ended > 0 {
                             NOT_ALL_SIGNED_OUT
                         } else {
