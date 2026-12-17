@@ -87,7 +87,11 @@ fn connection(rt: &Runtime<State>) -> Connection {
 #[test]
 fn every_mail_frame_shows_the_boards_words() {
     for (frame, title, sub) in [
-        ("DW-0740", "Mail Backup is on", beebeeb_engine::os_words::for_this_os("Runs on this PC (Anna-Laptop)")),
+        (
+            "DW-0740",
+            "Mail Backup is on",
+            beebeeb_engine::os_words::for_this_os("Runs on this PC (Anna-Laptop)"),
+        ),
         (
             "DW-0740b",
             "Mail Backup is off",
@@ -106,7 +110,11 @@ fn every_mail_frame_shows_the_boards_words() {
                 beebeeb_engine::os_words::for_this_os("The first backup takes longest. You can use your PC as normal.")
             },
         ),
-        ("DW-1406", "Mail Backup is on", beebeeb_engine::os_words::for_this_os("Runs on this PC (Anna-Laptop)")),
+        (
+            "DW-1406",
+            "Mail Backup is on",
+            beebeeb_engine::os_words::for_this_os("Runs on this PC (Anna-Laptop)"),
+        ),
     ] {
         let rt = runtime(frame);
         assert_eq!(rt.state.backups.page, Page::Mail, "{frame}");
@@ -143,21 +151,23 @@ fn every_mail_frame_shows_the_boards_words() {
     }
 }
 
+// Backups draws no Mail Backup row (BKP-11): the way in is `mail_backup()`, for the pages that still call it.
 #[test]
-fn the_services_row_shows_the_page_only_where_a_source_answers_for_mail() {
+fn mail_backup_opens_its_page_only_where_a_source_answers_for_mail() {
     // A source with Mail Backup behind it: the page, and nothing asked of the shell.
     let mut rt = runtime("DW-0740");
     rt.state.backups.show(Page::Section);
     settle(&mut rt);
-    assert_eq!(text(&rt, "item-2-0-value"), "On");
-    click(&mut rt, "item-2-0");
+    assert!(find(&rt, "row-backups-mail").is_none(), "no row for it on the page");
+    rt.state.backups.mail_backup();
     assert_eq!(rt.state.backups.page, Page::Mail);
     assert!(rt.state.backups.take_intents().is_empty());
-    // Off says Off on the row.
+    // Off: the page is there as well.
     let mut rt = runtime("DW-0740b");
     rt.state.backups.show(Page::Section);
     settle(&mut rt);
-    assert_eq!(text(&rt, "item-2-0-value"), "Off");
+    rt.state.backups.mail_backup();
+    assert_eq!(rt.state.backups.page, Page::Mail);
 
     // The trait's default (no mail engine): no page, by the row or by any other way in.
     let mut ui = BackupsUi::fixture(FixtureSource::board());

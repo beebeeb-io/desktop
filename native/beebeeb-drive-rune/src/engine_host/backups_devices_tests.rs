@@ -534,6 +534,11 @@ fn find_key(rt: &rune::Runtime<crate::State>, key: &str) -> Option<rune::Element
         .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
+/// The name a device's row says (its title), by the row's key.
+fn device_name(rt: &rune::Runtime<crate::State>, id: &str) -> Option<String> {
+    find_key(rt, &format!("row-backups-device-{id}-title")).and_then(|e| e.text)
+}
+
 fn has_text(rt: &rune::Runtime<crate::State>, words: &str) -> bool {
     rt.elements()
         .into_iter()
@@ -564,7 +569,10 @@ fn settle_section(rt: &mut rune::Runtime<crate::State>, pending: &Arc<AtomicUsiz
     }
 }
 
-const RETRY: &str = "backups-devices-failed-retry";
+/// The failed row: the row is the one control, and its end says Try again.
+const RETRY: &str = "row-backups-devices-failed";
+/// With an older list held, the page keeps it and puts Try again under it.
+const RETRY_UNDER_LIST: &str = "backups-devices-retry";
 
 #[test]
 fn backups_devices_try_again() {
@@ -606,12 +614,20 @@ fn backups_devices_try_again() {
     );
     let source = rt.state.backups.source().unwrap();
     assert_eq!(
-        (source.devices_note(), source.devices().len(), fake.reads.load(Ordering::SeqCst) - reads),
+        (
+            source.devices_note(),
+            source.devices().len(),
+            fake.reads.load(Ordering::SeqCst) - reads
+        ),
         (None, 4, 1),
         "the read after Try again answered"
     );
     assert!(find_key(&rt, RETRY).is_none());
-    assert!(has_text(&rt, "Invented Studio"), "the devices show after Try again");
+    assert_eq!(
+        device_name(&rt, "mac").as_deref(),
+        Some("Invented Studio"),
+        "the devices show after Try again"
+    );
 
     // A delete that may have reached Beebeeb reads the list again and that read fails: the older list stays, with Try
     // again under it, and a failed read is never fresh (Try again reads again at once).
@@ -620,8 +636,12 @@ fn backups_devices_try_again() {
     assert!(calls.borrow_mut().delete("mac", PASSWORD));
     settle_section(&mut rt, &pending);
     assert_eq!(calls.borrow().note(), Some(NOT_READ));
-    assert!(has_text(&rt, "Invented Studio"), "the older list stays");
-    assert!(find_key(&rt, RETRY).is_some());
+    assert_eq!(
+        device_name(&rt, "mac").as_deref(),
+        Some("Invented Studio"),
+        "the older list stays"
+    );
+    assert!(find_key(&rt, RETRY_UNDER_LIST).is_some());
     let reads = fake.reads.load(Ordering::SeqCst);
     rt.state.backups.read_again();
     settle_section(&mut rt, &pending);

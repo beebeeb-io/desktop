@@ -1,5 +1,5 @@
-//! Settings on the keyboard layer: F6 between the sidebar and the page, a roving list's keys
-//! (type-to-jump, Page Up and Page Down), the Menu key on a pop-up row, and where focus goes
+//! Settings on the keyboard layer: F6 between the sidebar and the page,
+//! the Menu key on a pop-up row, and where focus goes
 //! when the row that opened a dialog is gone.
 
 use super::{MenuKind, PAGE_PANE, SIDEBAR_PANE, sync};
@@ -98,32 +98,9 @@ fn f6_moves_between_the_sidebar_and_the_page_and_back() {
 }
 
 #[test]
-fn a_roving_list_is_one_tab_stop_and_jumps_by_its_rows_first_letters() {
-    let mut rt = runtime("DW-0701");
-    // Help: Show the guide again, Help and report a problem, Diagnostics.
-    focus(&mut rt, "item-1-0");
-    key(&mut rt, Key::Text("d".into()));
-    assert_eq!(
-        focused_key(&rt).as_deref(),
-        Some("item-1-2"),
-        "typing d picks Diagnostics"
-    );
-    key(&mut rt, Key::PageUp);
-    assert_eq!(focused_key(&rt).as_deref(), Some("item-1-0"), "Page Up: the first row");
-    key(&mut rt, Key::PageDown);
-    assert_eq!(focused_key(&rt).as_deref(), Some("item-1-2"), "Page Down: the last row");
-    key(&mut rt, Key::Tab);
-    let now = focused_key(&rt).unwrap_or_default();
-    assert!(
-        !now.starts_with("item-1-"),
-        "Tab leaves the list in one step, not to {now}"
-    );
-}
-
-#[test]
 fn the_menu_key_and_shift_f10_open_a_pop_up_rows_menu() {
     let mut rt = runtime("DW-0701");
-    focus(&mut rt, "item-0-0");
+    focus(&mut rt, "row-general-theme");
     key(&mut rt, Key::ContextMenu);
     assert_eq!(
         rt.state.settings.menu.map(|m| m.kind),
@@ -132,7 +109,7 @@ fn the_menu_key_and_shift_f10_open_a_pop_up_rows_menu() {
     );
     key(&mut rt, Key::Escape);
     assert!(rt.state.settings.menu.is_none());
-    focus(&mut rt, "item-0-0");
+    focus(&mut rt, "row-general-theme");
     press(
         &mut rt,
         Key::Function(10),

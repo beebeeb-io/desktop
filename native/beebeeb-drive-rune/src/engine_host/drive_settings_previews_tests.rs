@@ -15,7 +15,7 @@ fn on_engine(previews: Arc<FakePreviews>) -> Runtime<State> {
         .with_previews(PreviewsHost::new(previews, PreviewRun::new()));
     let mut rt = drawn("DW-0744", Box::new(drive));
     let began = Instant::now();
-    while !has(&rt, "item-0-0") {
+    while !has(&rt, "row-previews-on") {
         assert!(
             began.elapsed() < Duration::from_secs(10),
             "the pane never drew its read"
@@ -26,6 +26,14 @@ fn on_engine(previews: Arc<FakePreviews>) -> Runtime<State> {
     }
     rt
 }
+
+/// The rows the engine has no figure for: the fallback and grid figures, and the saved copies on this PC with their limit.
+const OTHER_ROWS: [&str; 4] = [
+    "row-previews-uses-fallback",
+    "row-previews-uses-grid",
+    "row-previews-saved",
+    "row-previews-limit",
+];
 
 #[test]
 fn previews_pane_is_wired_on_the_engine() {
@@ -60,8 +68,8 @@ fn engine_pane_draws_no_fallback_grid_or_on_pc_rows() {
     let rt = on_engine(fake);
     let texts = texts(&rt);
     // "What it uses": the previews row only; no "On this PC" list; no fallback preview row or sentence.
-    assert!(has(&rt, "item-3-0"));
-    for key in ["item-3-1", "item-3-2", "item-4-0", "item-5-1"] {
+    assert!(has(&rt, "row-previews-uses-previews"));
+    for key in OTHER_ROWS {
         assert!(!has(&rt, key), "draws {key}");
     }
     for words in [
@@ -77,7 +85,7 @@ fn engine_pane_draws_no_fallback_grid_or_on_pc_rows() {
     assert!(texts.iter().any(|t| t.contains(HEIC_NOTE)), "{texts:?}");
     // The board's fixture draws every one of them (the checks can fail).
     let board = drawn("DW-0744", Box::new(BoardDrive::new()));
-    for key in ["item-3-1", "item-3-2", "item-4-0", "item-5-1"] {
+    for key in OTHER_ROWS {
         assert!(has(&board, key), "the board draws {key}");
     }
     assert!(!super::texts(&board).iter().any(|t| t.contains(HEIC_NOTE)));

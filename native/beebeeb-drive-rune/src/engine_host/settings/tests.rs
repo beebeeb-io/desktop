@@ -871,6 +871,20 @@ fn window_on(engine: Arc<Engine<MemoryCredentials>>) -> Runtime<State> {
     rt
 }
 
+/// What the element keyed `key` says.
+fn says(rt: &Runtime<State>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .and_then(|e| e.text)
+}
+
+/// Storage location's "Where new files are stored" row names the country it chose (the label of its menu): the place the
+/// account's answer gives, drawn once the answer is in.
+fn place_drawn(rt: &Runtime<State>) -> bool {
+    says(rt, "row-location-where-menu-label").as_deref() == Some("Germany")
+}
+
 fn shows(rt: &Runtime<State>, words: &str) -> bool {
     rt.elements()
         .iter()
@@ -894,16 +908,18 @@ fn the_poll_draws_an_arriving_answer_and_asks_no_wake_when_idle() {
     account.delay_ms.store(3_000, Ordering::SeqCst);
     let mut rt = window_on(signed_in(&account));
     rt.poll = None; // only the polls below
+    rt.update(|s, _| crate::frames::settings::go(s, "DW-0788"));
+    rt.frame(0.016);
     assert!(!polled(&mut rt), "nothing arrived yet");
     assert!(rt.wake_deadline().is_some(), "an answer is out: the loop looks again");
-    assert!(!shows(&rt, "Germany"), "not known yet");
+    assert!(!place_drawn(&rt), "not known yet");
     let began = Instant::now();
     while !polled(&mut rt) {
         assert!(began.elapsed() < Duration::from_secs(10), "the answer never arrived");
         std::thread::sleep(Duration::from_millis(20));
     }
     rt.frame(0.1);
-    assert!(shows(&rt, "Germany"), "the arriving answer is drawn");
+    assert!(place_drawn(&rt), "the arriving answer is drawn");
     rt.frame(0.1);
     assert!(!polled(&mut rt), "an idle poll returns false");
     rt.frame(0.1);
@@ -916,12 +932,17 @@ fn the_poll_draws_an_arriving_answer_and_asks_no_wake_when_idle() {
 fn the_running_apps_settings_show_no_sample_value() {
     let account = account("settings-samples@example.eu");
     let mut rt = window_on(signed_in(&account));
+    // The place is drawn on Storage location: wait for it there, then look at General.
+    rt.update(|s, _| crate::frames::settings::go(s, "DW-0788"));
+    rt.frame(0.016);
     let began = Instant::now();
-    while !shows(&rt, "Germany") {
+    while !place_drawn(&rt) {
         assert!(began.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(20));
         rt.frame(0.1);
     }
+    rt.update(|s, _| crate::frames::settings::go(s, "DW-0701"));
+    rt.frame(0.016);
     let samples = [
         "0.9.1", "0.9.2", "311", "2084927", "09:12", "Anna", "Lotte", "Priya", "2 new", "240 GB",
     ];
@@ -943,7 +964,11 @@ fn the_running_apps_settings_show_no_sample_value() {
     // Notifications is the engine's (`settings::notifications`): drawn, with no sample value in it.
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0750"));
     rt.frame(0.016);
-    assert!(shows(&rt, "Allow notifications"), "Notifications is drawn");
+    assert_eq!(
+        says(&rt, "row-notifications-allow-title").as_deref(),
+        Some("Allow notifications"),
+        "Notifications is drawn"
+    );
     check(&rt, "Notifications");
     // About is the build's own (`build_about`): the real core revision is drawn, and no update row is.
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0751"));
@@ -952,10 +977,25 @@ fn the_running_apps_settings_show_no_sample_value() {
         !rt.elements().iter().any(|e| e.key.as_deref() == Some("not-built")),
         "About is drawn, not the shell's not-built frame"
     );
-    assert!(shows(&rt, "Encryption core"), "About draws the versions");
-    assert!(shows(&rt, "Check for updates"), "the Updates section is always drawn");
-    assert!(shows(&rt, crate::frames::settings::about::NO_UPDATER_LINE), "no updater runs: it says so");
+    assert_eq!(
+        says(&rt, "row-about-core-title").as_deref(),
+        Some("Encryption core"),
+        "About draws the versions"
+    );
     check_but(&rt, "About", &["311"]);
+    // The Updates section is General's: always drawn, and where no updater runs it says so.
+    rt.update(|s, _| crate::frames::settings::go(s, "DW-0701"));
+    rt.frame(0.016);
+    assert_eq!(
+        says(&rt, "row-general-check-title").as_deref(),
+        Some("Check for updates"),
+        "the Updates section is always drawn"
+    );
+    assert_eq!(
+        says(&rt, "group-general-updates-note").as_deref(),
+        Some(crate::frames::settings::about::NO_UPDATER_LINE),
+        "no updater runs: it says so"
+    );
     // Storage is wired (w15-storage-wired): drawn, with no sample value in it (the rows read nothing here).
     {
         let (frame, pane) = ("DW-0712", "Storage");
@@ -1018,17 +1058,12 @@ fn about_draws_the_updaters_answer_and_check_now_asks_again() {
     let source = EngineSettingsSource::for_identity(engine, &TEST).with_updates(Some(rig.part));
     rt.update(move |s, _| {
         s.settings.source = Box::new(source);
-        crate::frames::settings::go(s, "DW-0751");
+        crate::frames::settings::go(s, "DW-0701");
     });
     rt.frame(0.016);
-    let answered = |rt: &Runtime<State>| {
-        rt.elements().iter().any(|e| {
-            !e.exiting
-                && e.text
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with("0.9.1 is the newest version · checked "))
-        })
-    };
+    // General's Updates rows: Check for updates says where the check stands, Release channel what was chosen.
+    let up_to_date = format!("Version {} \u{b7} up to date", version_words());
+    let answered = |rt: &Runtime<State>| says(rt, "row-general-check-desc").as_deref() == Some(up_to_date.as_str());
     let wait = |rt: &mut Runtime<State>, what: &dyn Fn(&Runtime<State>) -> bool| {
         let began = Instant::now();
         while !what(rt) {
@@ -1038,15 +1073,27 @@ fn about_draws_the_updaters_answer_and_check_now_asks_again() {
         }
     };
     wait(&mut rt, &answered);
-    assert!(shows(&rt, "Release channel") && shows(&rt, "Stable"), "the channel row");
+    assert_eq!(
+        says(&rt, "row-general-channel-title").as_deref(),
+        Some("Release channel")
+    );
+    assert_eq!(
+        says(&rt, "row-general-channel-menu-label").as_deref(),
+        Some("Stable"),
+        "the channel row"
+    );
     assert_eq!(seen.lock().unwrap().len(), 2, "the launch check");
 
     rt.settle_all();
     rt.frame(0.016);
+    assert_eq!(
+        says(&rt, "row-general-check-button-label").as_deref(),
+        Some("Check now")
+    );
     let button = rt
         .elements()
         .into_iter()
-        .find(|e| !e.exiting && e.text.as_deref() == Some("Check now"))
+        .find(|e| !e.exiting && e.key.as_deref() == Some("row-general-check"))
         .expect("Check now is drawn");
     let (x, y) = (
         button.rect[0] + button.rect[2] / 2.0,
@@ -1057,7 +1104,11 @@ fn about_draws_the_updaters_answer_and_check_now_asks_again() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.016);
-    assert!(shows(&rt, "Checking…"), "the row says Checking… until it answers");
+    assert_eq!(
+        says(&rt, "row-general-check-desc").as_deref(),
+        Some("Checking…"),
+        "the row says Checking… until it answers"
+    );
     gate.open();
     wait(&mut rt, &answered);
     assert_eq!(seen.lock().unwrap().len(), 4, "Check now asked once more");

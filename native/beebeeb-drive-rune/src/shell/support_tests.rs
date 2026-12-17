@@ -76,10 +76,10 @@ fn copy_address_and_copy_message_put_their_text_on_the_clipboard() {
     settle(&mut rt);
     assert_eq!(rt.state.settings.dialog, Some(Dialog::ReportProblem));
 
-    click(&mut rt, "btn-2");
+    click(&mut rt, "row-support-8-address");
     assert_eq!(clipboard_text(&clipboard).as_deref(), Some("support@beebeeb.io"));
 
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-support-8-message");
     let message = clipboard_text(&clipboard).expect("the message is on the clipboard");
     assert_eq!(message, support_message(Topic::Problem, None).plain());
     assert!(
@@ -95,7 +95,7 @@ fn copy_address_and_copy_message_put_their_text_on_the_clipboard() {
         Some(Dialog::ReportProblem),
         "the dialog stays after the press"
     );
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-support-8-message");
     let message = clipboard_text(&clipboard).unwrap();
     assert!(message.contains("beebeeb-diagnostics-1793956320.json"), "{message}");
     click(&mut rt, "btn-0");
@@ -125,7 +125,13 @@ fn write_email_in_get_help_opens_the_draft_with_the_versions_in_it() {
     );
     // The dialog is still there for the person who comes back from "Add Account": they copy the same message.
     assert_eq!(rt.state.settings.dialog, Some(Dialog::GetHelp));
-    click(&mut rt, &format!("btn-{}", first + 3));
+    click(
+        &mut rt,
+        &format!(
+            "row-support-{}-message",
+            crate::frames::settings::diagnostics::GET_HELP_LIST
+        ),
+    );
     let copied = clipboard_text(&clipboard).unwrap();
     assert_eq!(copied, support_message(Topic::Help, None).plain());
 }
@@ -141,7 +147,6 @@ fn signed_in_the_help_menus_report_a_problem_opens_the_dialog() {
         opened().is_empty(),
         "no email app is opened by the menu any more: the dialog does it on its press"
     );
-
 }
 
 /// A platform whose question answers `answer` once.

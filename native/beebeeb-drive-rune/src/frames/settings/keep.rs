@@ -287,9 +287,9 @@ fn confirm(s: &mut State) {
 /// 13px/500 on a 17px line: a folder's name.
 const NAME: TextStyle = type_::LIST_ITEM;
 /// 13px/400 on a 17px line: what a choice does ("Leaves this Mac"), and "Some folders kept".
-const NOTE: TextStyle = TextStyle::new(13.0, 400.0).lh(17.0);
+const NOTE: TextStyle = crate::theme::scale::text::READ;
 /// 13px/400 on a 17px line: a folder's size ("48 items · 1.4 GB").
-const SIZE: TextStyle = TextStyle::new(13.0, 400.0).lh(17.0);
+const SIZE: TextStyle = crate::theme::scale::text::READ;
 /// A dialog row is 36 high, its content 16 from the card's edge: the End of a row ends at -16.
 const ROW_H: f32 = 36.0;
 const ROW_PAD: f32 = 16.0;

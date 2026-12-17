@@ -1,6 +1,6 @@
 //! Settings that must say what is true: a toast reaches the person on every pane (GEN-11).
 
-use crate::{init, view, State};
+use crate::{State, init, view};
 use rune::{Env, Runtime};
 
 fn runtime(frame: &str) -> Runtime<State> {
@@ -57,11 +57,17 @@ fn settled(mut rt: Runtime<State>) -> Runtime<State> {
     rt
 }
 
-use super::drive::{BoardDrive, Control};
 #[cfg(target_os = "macos")]
 use super::drive::SyncStatus;
+use super::drive::{BoardDrive, Control, DriveSettings};
 
-/// SYN-07: a Mac stores a limit nothing evicts to, so the "Limit 0 GB" row is not drawn where the source says so.
+fn drawn_key(rt: &Runtime<State>, key: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+}
+
+/// SYN-07: a Mac stores a limit nothing evicts to, so the "Limit for downloaded files" row is not drawn where the source says so.
 #[test]
 fn the_limit_row_is_not_drawn_where_the_source_hides_it() {
     let drawn = |hide: bool| {
@@ -72,7 +78,7 @@ fn the_limit_row_is_not_drawn_where_the_source_hides_it() {
         }
         rt.state.settings.drive = Box::new(drive);
         let rt = settled(rt);
-        all_words(&rt).iter().any(|w| w == "Limit")
+        drawn_key(&rt, "row-sync-limit")
     };
     assert!(drawn(false), "a source that honours it draws the row");
     assert!(!drawn(true), "a source that does not, does not");
@@ -89,10 +95,24 @@ fn the_metered_switch_is_not_drawn_where_the_source_hides_it() {
         }
         rt.state.settings.drive = Box::new(drive);
         let rt = settled(rt);
-        all_words(&rt).iter().any(|w| w == "Sync on metered connections")
+        drawn_key(&rt, "bw-metered")
     };
-    assert!(drawn(false), "a source that applies it draws the switch");
+    // Windows is where the switch lives (a Mac has no metered network to wait on): the source decides there.
+    if crate::ui::skin::current() == crate::ui::skin::Skin::Windows {
+        assert!(drawn(false), "a source that applies it draws the switch");
+    } else {
+        assert!(!drawn(false), "a Mac draws no such switch");
+        assert!(
+            BoardDrive::new().shows(Control::SyncOnMetered),
+            "the board's source applies it"
+        );
+    }
     assert!(!drawn(true), "a source that does not, does not");
+    assert!(
+        !BoardDrive::new()
+            .without(Control::SyncOnMetered)
+            .shows(Control::SyncOnMetered)
+    );
 }
 
 /// SYN-03 (a Mac): Repair only restarts sync, so the question says that and not what Windows does to its location.
@@ -119,13 +139,8 @@ fn the_finder_page_says_the_engines_sync_words() {
     let mut rt = runtime("DM-18-ready");
     rt.state.settings.drive = Box::new(BoardDrive::new().with_sync_status(SyncStatus::Running("Sync is off".into())));
     let rt = settled(rt);
-    let sub = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("item-1-0-sub") && !e.exiting)
-        .and_then(|e| e.text)
-        .unwrap_or_default();
-    assert_eq!(sub, "Sync is off");
+    let title = drawn(&rt, "summary-sync-title").unwrap_or_default();
+    assert_eq!(title, "Sync is off");
 }
 
 /// GEN-11: a failure line of the shell (a page that did not open) was stderr only; a launch from the Dock has no
