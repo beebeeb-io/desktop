@@ -701,10 +701,23 @@ pub fn empty_card(key: &str, symbol: &'static Icon, what: &str, how: &str, t: &T
         .items_center()
         .py(32.0)
         .px(24.0)
-        .gap(6.0)
-        .child(kit::glyph(format!("{key}-symbol"), symbol, 28.0, t.text_tertiary))
+        .gap(8.0)
+        .child(
+            // The symbol sits in a 40 tile (the frames), the glyph 16 inside it.
+            el().key(format!("{key}-tile"))
+                .w(40.0)
+                .h(40.0)
+                .radius(radius::MD)
+                .fill(if t.dark { t.paper3 } else { t.well })
+                .center()
+                .child(kit::glyph(format!("{key}-symbol"), symbol, 16.0, t.text)),
+        )
         .child(kit::label(format!("{key}-what"), what, grid::ROW_TITLE, t.text).wrap())
-        .child(kit::label(format!("{key}-how"), how, grid::ROW_DESC, t.text_tertiary).wrap())
+        .child(
+            kit::label(format!("{key}-how"), how, grid::ROW_DESC, t.text_tertiary)
+                .wrap()
+                .max_w(360.0),
+        )
 }
 
 /// A scene that does nothing: the filler of [`join_scenes`]'s array before it is filled.
