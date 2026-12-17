@@ -271,8 +271,8 @@ enum UnknownSkip {
     Kept,
 }
 
-/// Win-20: the files of unknown content a check left, for this process. Keyed by file id.
-static UNKNOWN_CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, UnknownSkip>>> =
+/// Win-20: the files of unknown content a check left, for this process. Keyed by sync root and file id.
+static UNKNOWN_CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<(PathBuf, String), UnknownSkip>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Win-20: one background check runs at a time; when the last one started.
@@ -332,11 +332,12 @@ pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Pat
             return pass;
         }
     };
+    let key = |file_id: &str| (sync_root.to_path_buf(), file_id.to_string());
     let skip = |file_id: &str, now: i64| {
         let checked = UNKNOWN_CHECKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match checked.get(file_id) {
+        match checked.get(&key(file_id)) {
             Some(UnknownSkip::Kept) => true,
             Some(UnknownSkip::Until(at)) => now < *at,
             None => false,
@@ -346,7 +347,7 @@ pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Pat
         UNKNOWN_CHECKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(file_id.to_string(), state);
+            .insert(key(file_id), state);
     };
     let mut checked = 0;
     for row in rows {
@@ -369,7 +370,7 @@ pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Pat
                 UNKNOWN_CHECKED
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&row.file_id);
+                    .remove(&key(&row.file_id));
                 tracing::debug!(file_id = %row.file_id, "unknown content: the file on this PC is your account's current version");
             }
             Ok(UnknownVerdict::Kept(reason)) => {
