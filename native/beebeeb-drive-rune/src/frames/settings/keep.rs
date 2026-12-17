@@ -88,7 +88,7 @@ impl Folder {
             self.mb
         } else {
             // fold from +0.0: `Sum` of nothing is -0.0, which prints as "-0.0 MB".
-            self.children.iter().map(Folder::kept_mb).sum()
+            self.children.iter().map(Folder::kept_mb).fold(0.0, |a, b| a + b)
         }
     }
 }
@@ -96,6 +96,7 @@ impl Folder {
 /// "1.4 GB", "27.8 MB": a size as the tree says it.
 pub fn size(mb: f32) -> String {
     // A size is never negative and never "-0.0" (rounding, an empty sum).
+    let mb = if mb > 0.0 { mb } else { 0.0 };
     if mb >= 1000.0 {
         format!("{:.1} GB", mb / 1000.0)
     } else {
@@ -222,7 +223,7 @@ impl KeepDraft {
         (keep, release)
     }
     pub fn kept_mb(&self) -> f32 {
-        self.folders.iter().map(Folder::kept_mb).sum()
+        self.folders.iter().map(Folder::kept_mb).fold(0.0, |a, b| a + b)
     }
 }
 
