@@ -110,8 +110,8 @@ fn saved_words(file: &str, draft_opened: bool) -> (String, String, String) {
     }
 }
 
-/// 12px/400 mono on a 15px line: a measure's value (`.font-mono.t-sub`).
-const VALUE: rune::TextStyle = text::MONO;
+/// 12px/400 Inter on a 15px line: a measure's value (mono is only for what you copy).
+const VALUE: rune::TextStyle = text::SUB;
 /// The width of a measure's value, so the sparklines of the four rows start at one x.
 const VALUE_W: f32 = 72.0;
 
@@ -243,7 +243,7 @@ fn activity_rows(d: &Diagnostics, t: &Theme) -> Vec<El> {
                 .child(spark(&format!("spark-{i}"), &a.samples, t))
                 .child(row().w(VALUE_W).justify_end().child(kit::label(
                     format!("spark-{i}-value"),
-                    a.now.clone(),
+                    a.now.replace(" %", "%"),
                     VALUE,
                     t.text_tertiary,
                 )));
@@ -322,7 +322,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             "group-diagnostics-activity",
             Some("App activity"),
             activity_rows(&d, t),
-            Some(concat!("Beebeeb's own use of ", beebeeb_engine::device_word!(), ", sampled every 2 seconds while this page is open. Upload and download are the latest bandwidth sample, not a live rate.")),
+            Some(concat!("Beebeeb's own use of ", beebeeb_engine::device_word!(), ", sampled every 2 seconds while this page is open. Upload and download are the latest sample, not a live rate.")),
             t,
         ));
     }
