@@ -436,6 +436,9 @@ mod contract {
         let routes = fake_api().routes();
         assert!(routes.iter().any(|r| r == "GET /api/v1/sync/snapshot"), "{routes:?}");
 
+        // The person turns app lock on (it is off until then), so the restart below is screen-locked.
+        let lock_turn = host.engine.session_turn();
+        assert_eq!(host.engine.set_app_lock_for(lock_turn, true, None), Ok(()));
         // The process ends: nothing of the engine is left running.
         drop(host);
         // A joined thread can show in /proc for a moment after the join returns; it must be gone soon, not stay.
@@ -811,9 +814,9 @@ mod contract {
         let new_token = store.load_session_token().unwrap().unwrap();
         assert_ne!(new_token.expose_for_request(), closed_token.expose_for_request());
         assert_eq!(sign_outs(), ended + 1, "the replaced session is ended at the server");
-        // The next start is the default one again: screen-locked, the key loaded.
+        // The next start is the default one again: app lock is off, so it opens directly, the key loaded.
         let next = open(&credentials);
-        assert_eq!(next.engine.restore(), GateState::ScreenLocked);
+        assert_eq!(next.engine.restore(), GateState::Ready);
         drop(next);
         assert_eq!(host.engine.sign_out_keeping_local_data(), Ok(()));
         assert!(credentials.is_empty(), "the lock's flags leave with the session");
@@ -838,6 +841,11 @@ mod contract {
             host.engine.keys_for_engine_start().map(|identity| identity.user_id),
             Ok(Some(USER_2FA.to_string()))
         );
+        // App lock is off until the person turns it on: this part is about a locked screen, so it is on.
+        credentials
+            .store_for("acct-host-contract")
+            .save_lock_flag(LockFlag::AppLock, b"1")
+            .unwrap();
         drop(host);
 
         // From a locked screen (a PC without Windows Hello): the same proof opens it. The session it replaces is
@@ -910,6 +918,7 @@ mod contract {
         let host = open_vault(&credentials, EMAIL);
         drop(host);
         let store = credentials.store_for("acct-host-contract");
+        store.save_lock_flag(LockFlag::AppLock, b"1").unwrap(); // the person turned app lock on
         let start = |expected: GateState| {
             let reads = credentials.key_reads();
             let host = open(&credentials);
@@ -1252,7 +1261,9 @@ mod contract {
         let credentials = MemoryCredentials::default();
         let host = open_vault(&credentials, EMAIL);
         let turn = host.engine.session_turn();
-        assert_eq!(host.engine.app_lock_for(turn), Ok(true), "on by default");
+        assert_eq!(host.engine.app_lock_for(turn), Ok(false), "off by default");
+        assert_eq!(host.engine.set_app_lock_for(turn, true, None), Ok(()), "on only by the person's choice");
+        assert_eq!(host.engine.app_lock_for(turn), Ok(true));
         assert_eq!(
             host.engine
                 .set_app_lock_for(turn, false, Some(AppLockProof::PlatformVerified)),
@@ -1303,10 +1314,10 @@ mod contract {
         assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
         drop(host);
 
-        // Every other computer (the host says nothing): screen-locked, as before.
+        // Every other computer (the host says nothing): open too, app lock is off until the person turns it on.
         let other = open(&credentials);
         assert_eq!(other.engine.app_lock_device(), AppLockDevice::Other);
-        assert_eq!(other.engine.restore(), GateState::ScreenLocked);
+        assert_eq!(other.engine.restore(), GateState::Ready);
         drop(other);
 
         // A Mac on which Touch ID cannot confirm and never could: open, nothing asked, a person's call runs, and
@@ -1347,100 +1358,6 @@ mod contract {
         assert_eq!(third.engine.sign_out_keeping_local_data(), Ok(()));
     }
 
-    /// Item 7a, the review of 2026-12-15 ("with Touch ID unchanged"): a Mac with Touch ID whose person never chose
-    /// starts screen-locked, and still does when its sensor is out of reach at the next start (the lid closed on a
-    /// dock, the keyboard switched off): what the sensor says at that moment must not open, with no proof, a lock
-    /// that was on. The mark that it could confirm goes with the session at a sign-out.
-    #[test]
-    fn a_mac_that_has_had_touch_id_starts_screen_locked_when_its_sensor_is_out_of_reach() {
-        let _serial = serial();
-        let credentials = MemoryCredentials::default();
-        let host = open_vault(&credentials, EMAIL);
-        assert_eq!(flag(&credentials, LockFlag::AppLock), None, "never chosen");
-        drop(host);
-
-        // Touch ID confirms: screen-locked, as on every computer, and the engine keeps that it could.
-        let with_touch_id = open(&credentials);
-        with_touch_id.engine.ask_mac_touch_with(|| true);
-        assert_eq!(with_touch_id.engine.restore(), GateState::ScreenLocked);
-        assert_eq!(
-            flag(&credentials, LockFlag::TouchSeen).as_deref(),
-            Some(&b"1"[..]),
-            "kept beside the lock entries"
-        );
-        assert_eq!(
-            flag(&credentials, LockFlag::AppLock),
-            None,
-            "the person still never chose"
-        );
-        drop(with_touch_id);
-
-        // The next start finds no sensor within reach: still screen-locked, and nothing locks less by itself.
-        let lid_closed = open(&credentials);
-        lid_closed.engine.ask_mac_touch_with(|| false);
-        assert_eq!(lid_closed.engine.app_lock_device(), AppLockDevice::Other);
-        assert_eq!(lid_closed.engine.restore(), GateState::ScreenLocked);
-        assert_eq!(lid_closed.engine.lock_state(), LockState::ScreenLocked);
-        let asked = lid_closed.engine.session_turn();
-        assert_eq!(lid_closed.engine.unlock_screen_platform_verified(asked), Ok(()));
-        let turn = lid_closed.engine.session_turn();
-        assert_eq!(lid_closed.engine.app_lock_for(turn), Ok(true));
-        assert_eq!(lid_closed.engine.sign_out_keeping_local_data(), Ok(()));
-        assert!(credentials.is_empty(), "the sign-out removes the mark with the session");
-        drop(lid_closed);
-
-        // The lock entries are a session's: a start with nobody signed in keeps nothing, with Touch ID too.
-        let signed_out = open(&credentials);
-        signed_out.engine.ask_mac_touch_with(|| true);
-        assert_eq!(signed_out.engine.restore(), GateState::SignedOut);
-        assert_eq!(signed_out.engine.app_lock_device(), AppLockDevice::Other);
-        assert!(credentials.is_empty(), "nothing is written with nobody signed in");
-    }
-
-    /// Item 7a, the second review read: what this run of the app saw of Touch ID is kept for the session that is
-    /// stored. Touch ID seen with nobody signed in (the sign-in form), the sensor then out of reach, the sign-in
-    /// after that: app lock is on in this run and after a restart, not on now and off then.
-    #[test]
-    fn touch_id_seen_before_the_sign_in_is_kept_for_the_session_that_signs_in() {
-        let _serial = serial();
-        let credentials = MemoryCredentials::default();
-        let touch_id = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let seen = touch_id.clone();
-        let host = open(&credentials);
-        host.engine.ask_mac_touch_with(move || seen.load(Ordering::SeqCst));
-        assert_eq!(host.engine.restore(), GateState::SignedOut);
-        assert!(
-            credentials.is_empty(),
-            "seen, and nothing written with nobody signed in"
-        );
-
-        // The lid closes, and then the person signs in.
-        touch_id.store(false, Ordering::SeqCst);
-        let host = sign_in_and_unlock(host, EMAIL);
-        let turn = host.engine.session_turn();
-        assert_eq!(
-            host.engine.app_lock_for(turn),
-            Ok(true),
-            "this Mac showed Touch ID in this run"
-        );
-        assert_eq!(
-            flag(&credentials, LockFlag::TouchSeen).as_deref(),
-            Some(&b"1"[..]),
-            "kept for the session that is stored now"
-        );
-        assert_eq!(flag(&credentials, LockFlag::AppLock), None, "nobody chose");
-        drop(host);
-
-        // The restart, the sensor still out of reach: screen-locked, as in the run before.
-        let again = open(&credentials);
-        again.engine.ask_mac_touch_with(|| false);
-        assert_eq!(again.engine.restore(), GateState::ScreenLocked);
-        let asked = again.engine.session_turn();
-        assert_eq!(again.engine.unlock_screen_platform_verified(asked), Ok(()));
-        assert_eq!(again.engine.sign_out_keeping_local_data(), Ok(()));
-        assert!(credentials.is_empty());
-    }
-
     /// A sign-out cut short may leave `lock.app_lock = 0` behind; an account's first sign-in on this computer carries
     /// nothing of a lock setting, so the next start is screen-locked again.
     #[test]
@@ -1457,12 +1374,10 @@ mod contract {
             None,
             "cleared by the first sign-in"
         );
-        assert_eq!(host.engine.app_lock_for(host.engine.session_turn()), Ok(true));
+        assert_eq!(host.engine.app_lock_for(host.engine.session_turn()), Ok(false));
         drop(host);
         let again = open(&credentials);
-        assert_eq!(again.engine.restore(), GateState::ScreenLocked);
-        let asked = again.engine.session_turn();
-        assert_eq!(again.engine.unlock_screen_platform_verified(asked), Ok(()));
+        assert_eq!(again.engine.restore(), GateState::Ready);
         assert_eq!(again.engine.sign_out_keeping_local_data(), Ok(()));
         assert!(credentials.is_empty());
     }

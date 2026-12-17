@@ -35,6 +35,7 @@ fn idle_past_the_delay_locks_the_screen_with_app_lock_on() {
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     // Short of five minutes: nothing locks, and the answer says when it could.
     assert_eq!(
@@ -120,6 +121,7 @@ fn the_operating_systems_lock_locks_with_app_lock_on_whatever_the_delay() {
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let measured = engine.session_turn();
     engine
         .set_lock_after_for_at(measured, LockAfter::Minutes60, Some(AppLockProof::PlatformVerified), T0)
@@ -135,6 +137,7 @@ fn a_shorter_delay_asks_nothing_and_takes_effect_at_once() {
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     assert_eq!(
         engine.set_lock_after_for_at(turn, LockAfter::Immediately, None, T0),
@@ -155,6 +158,7 @@ fn leaving_the_app_locks_only_with_immediately() {
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     assert_eq!(
         engine.away_for(turn, Away::LeftTheApp),
@@ -175,6 +179,7 @@ fn a_longer_delay_needs_a_proof_given_for_that_change() {
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     assert_eq!(
         engine.set_lock_after_for_at(turn, LockAfter::Minutes30, None, T0),
@@ -247,6 +252,7 @@ fn an_idle_time_measured_for_an_earlier_turn_locks_nothing() {
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let measured = engine.session_turn();
     // The screen locked and opened again after the host measured: its time is not of this turn.
     engine.lock_screen().unwrap();
@@ -270,6 +276,7 @@ fn an_entry_that_is_not_a_choice_is_not_known_and_counts_as_the_strictest() {
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     credentials
         .store_for(SLOT)
         .save_lock_flag(LockFlag::LockAfter, b"86400")

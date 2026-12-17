@@ -1,8 +1,8 @@
 //! App lock, the screen level's per-device switch (core #117: off, the app never
 //! locks by itself and opens directly for anyone signed in to this PC; on, it opens screen-locked).
 //!
-//! The default, for a person who never chose, is core's (`flows::app_lock_default`, fix-all 2, item 7a): on, and off
-//! on a Mac without Touch ID, where the lock opens with the typed account password alone. Which Mac that is, is core's
+//! The default, for a person who never chose, is OFF on every platform (`APP_LOCK_WHEN_NEVER_CHOSEN`, win-22; it was
+//! core's `flows::app_lock_default`, fix-all 2, item 7a: on, and off on a Mac without Touch ID, where the lock opens with the typed account password alone. Which Mac that is, is core's
 //! rule too (`flows::mac_app_lock_device`): one on which Touch ID cannot confirm the person now AND this engine does
 //! not remember that it could. A Mac's host says the first when asked ([`Engine::ask_mac_touch_with`]); the second is
 //! what this run of the app saw, and the entry `lock.touch_seen` beside the lock entries, written for the stored
@@ -40,7 +40,7 @@ use std::time::Duration;
 
 pub use beebeeb_api::flows::AppLockDevice;
 use beebeeb_api::flows::{
-    app_lock_default, app_lock_may_change, away_locks_screen, mac_app_lock_device, FlowError, LockState, ScreenProof,
+    app_lock_may_change, away_locks_screen, mac_app_lock_device, FlowError, LockState, ScreenProof,
 };
 use zeroize::Zeroizing;
 
@@ -223,6 +223,11 @@ fn screen_proof(proof: &AppLockProof) -> ScreenProof {
     }
 }
 
+/// App lock while the person never chose: OFF on every platform (Guus 12-15: "app lock: Off; on if the user turns it
+/// on"). Core's `flows::app_lock_default` said on (off only on a Mac without Touch ID); this engine no longer asks it,
+/// so a first run does not raise a Windows Hello prompt. A stored `1` (the person turned it on) is untouched.
+pub(crate) const APP_LOCK_WHEN_NEVER_CHOSEN: bool = false;
+
 impl<C: CredentialStores> Engine<C> {
     /// A Mac's host says how to ask whether Touch ID can confirm the person right now. Core's rules make this
     /// computer's kind of it (`flows::mac_app_lock_device`) and, of that, the app lock of a person who never chose
@@ -314,7 +319,7 @@ impl<C: CredentialStores> Engine<C> {
     /// for the mark of [`Self::app_lock_device_of`], which it may also write ([`Self::keep_touch_seen`]); everywhere
     /// else it reads nothing.
     pub fn app_lock_when_never_chosen(&self) -> bool {
-        app_lock_default(self.app_lock_device())
+        APP_LOCK_WHEN_NEVER_CHOSEN
     }
 
     /// The app lock as core's rules take it (`StartFacts::app_lock`, `away_locks_screen`), read from `vault`: the
@@ -322,7 +327,7 @@ impl<C: CredentialStores> Engine<C> {
     /// `None` for an entry that is neither value or cannot be read, which counts as on everywhere. The one place an
     /// absent entry gets its meaning: the start, the automatic lock and the switch all read it here.
     pub(in crate::app) fn app_lock_fact_of(&self, vault: &AuthVault<C::Store>) -> Option<bool> {
-        vault.lock_setting(LockFlag::AppLock, app_lock_default(self.app_lock_device_of(vault)))
+        vault.lock_setting(LockFlag::AppLock, APP_LOCK_WHEN_NEVER_CHOSEN)
     }
 
     /// [`Self::app_lock_fact_of`] this handle's own store.
