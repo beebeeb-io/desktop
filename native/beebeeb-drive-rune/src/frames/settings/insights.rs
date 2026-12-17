@@ -6,7 +6,6 @@ use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
 use crate::ui::kit;
 use crate::ui::settings_grid::{empty_card, grid, group, page, row, skeleton, Back, End, Header, Row, SkelGroup};
-use crate::ui::settings_meter as meters;
 use crate::ui::view_state::try_again;
 use crate::State;
 use rune::{col, el, row as hrow, El};
@@ -24,7 +23,7 @@ fn kind_icon(kind: &str) -> &'static rune::Icon {
 }
 
 /// A kind of file: its name over a bar against the largest kind's, its size at the end (no arrow: it opens nothing).
-fn kind_row(i: usize, kind: &KindShare, t: &Theme) -> El {
+fn kind_row(i: usize, kind: &KindShare, share: f32, t: &Theme) -> El {
     let key = format!("row-insights-type-{i}");
     let size = kind.says.split(" \u{b7} ").next().unwrap_or(&kind.says).to_string();
     hrow()
@@ -60,9 +59,102 @@ fn kind_row(i: usize, kind: &KindShare, t: &Theme) -> El {
                     grid::ROW_TITLE,
                     t.text,
                 ))
-                .child(meters::bar(i, kind.share, t.text_secondary, t)),
+                .child(type_bar(i, share, t)),
         )
-        .child(kit::label(format!("{key}-value"), size, grid::VALUE, t.text_tertiary))
+        .child(
+            hrow()
+                .key(format!("{key}-value-box"))
+                .min_w(VALUE_MIN_W)
+                .justify_end()
+                .child(kit::label(format!("{key}-value"), size, grid::VALUE, t.text_tertiary)),
+        )
+}
+
+/// The value column is at least this wide, so every bar above it is the same length.
+const VALUE_MIN_W: f32 = 64.0;
+
+/// A bar's track is 4 pt thick (the grid's), the same length in every row.
+fn type_bar(i: usize, share: f32, t: &Theme) -> El {
+    let key = format!("insbar-{i}");
+    el().key(key.clone())
+        .w_full()
+        .h(4.0)
+        .fill(t.text.alpha(0.08))
+        .clip_rounded(2.0)
+        .child(
+            el().key(format!("{key}-fill"))
+                .w_frac(share.clamp(0.0, 1.0))
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.text_secondary),
+        )
+}
+
+/// "221.6 GB · 3,140 files" -> (bytes, files); decimal units, as the board shows storage.
+fn parse_says(says: &str) -> Option<(f64, u64)> {
+    let mut parts = says.split(" \u{b7} ");
+    let mut size = parts.next()?.split_whitespace();
+    let n: f64 = size.next()?.replace(',', "").parse().ok()?;
+    let unit = match size.next()? {
+        "B" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    let files = parts
+        .next()
+        .and_then(|f| f.split_whitespace().next())
+        .and_then(|n| n.replace(',', "").parse().ok())
+        .unwrap_or(0);
+    Some((n * unit, files))
+}
+
+/// Each kind's bar against all the kinds together (the largest never fills its bar), by size.
+/// Falls back to the data's own share when a size does not read.
+fn shares(kinds: &[KindShare]) -> Vec<f32> {
+    let sizes: Vec<Option<f64>> = kinds.iter().map(|k| parse_says(&k.says).map(|s| s.0)).collect();
+    let total: f64 = sizes.iter().flatten().sum();
+    kinds
+        .iter()
+        .zip(&sizes)
+        .map(|(k, s)| match s {
+            Some(b) if total > 0.0 && sizes.iter().all(Option::is_some) => (b / total) as f32,
+            _ => k.share,
+        })
+        .collect()
+}
+
+/// "4,424 files: 3,140 media, 1,032 documents and 252 other."
+fn types_note(d: &InsightsData) -> String {
+    let files = d.totals.split(" \u{b7} ").next().unwrap_or(&d.totals);
+    let counts: Vec<String> = d
+        .kinds
+        .iter()
+        .filter_map(|k| parse_says(&k.says).map(|s| format!("{} {}", fmt_count(s.1), k.name.to_lowercase())))
+        .collect();
+    if counts.len() != d.kinds.len() || counts.is_empty() {
+        return files.to_string();
+    }
+    let (last, head) = counts.split_last().unwrap();
+    if head.is_empty() {
+        format!("{files}: {last}.")
+    } else {
+        format!("{files}: {} and {last}.", head.join(", "))
+    }
+}
+
+fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// "The 50 largest are listed, down to 48 MB. A file opens in its folder in Files."
@@ -84,6 +176,12 @@ fn largest_note(d: &InsightsData) -> String {
 
 fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
     let plan = d.plan.split(" \u{b7} ").next().unwrap_or(&d.plan);
+    // A plan named by its size ("1 TB plan") reads "Drive plan".
+    let plan = if plan.starts_with(|c: char| c.is_ascii_digit()) {
+        "Drive plan"
+    } else {
+        plan
+    };
     let usage = use_card(
         "summary-insights",
         &d.used,
@@ -92,8 +190,14 @@ fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
         d.share,
         t,
     );
-    let kinds = d.kinds.iter().enumerate().map(|(i, k)| kind_row(i, k, t)).collect();
-    let by_type = group("group-insights-type", Some("By type"), kinds, Some(&d.totals), t);
+    let bars = shares(&d.kinds);
+    let kinds = d
+        .kinds
+        .iter()
+        .enumerate()
+        .map(|(i, k)| kind_row(i, k, bars[i], t))
+        .collect();
+    let by_type = group("group-insights-type", Some("By type"), kinds, Some(&types_note(d)), t);
     // A file shows its name, its folders after it, and its size before the arrow; it opens in Files.
     let files = d
         .largest
