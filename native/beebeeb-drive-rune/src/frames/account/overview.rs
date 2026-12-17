@@ -103,7 +103,9 @@ fn plan_card(plan: &Plan, share: Option<f32>, t: &Theme) -> El {
         t,
     )
     .label("Manage on beebeeb.io, opens in the browser")
-    .on_press(|s: &mut State| s.settings.ask(Intent::Web(plan::PLAN_PAGE)));
+    .on_press(|s: &mut State| s.settings.ask(Intent::Web(plan::PLAN_PAGE)))
+    // It opens the browser: the button ends with the external-link mark (A-account-1440).
+    .child(kit::glyph("plan-manage-ext", &ic::EXTERNAL, 16.0, t.text));
     // The symbol is a small mark in the 40 grey tile, as Storage draws it.
     let tile = el()
         .key("summary-account-plan-symbol")
