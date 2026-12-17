@@ -205,7 +205,7 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
         "northwind",
         "3 weeks",
         "backup codes",
-        " of 7",
+        " of 3",
         &beebeeb_engine::os_words::for_this_os("anyone using this PC"),
     ] {
         assert!(!says_anywhere(&rt, sample), "a sample or a guess shows: {sample}");
