@@ -218,7 +218,7 @@ fn a_connection_that_drops_after_the_bulk_delete_left_is_not_confirmed() {
 /// anything is sent, also for a turn read while it was locked (an unlock does not move the turn).
 #[test]
 fn a_locked_screen_deletes_nothing_and_sends_nothing() {
-    use crate::test_api::fake_account::{account_handler, FakeAccount, TEST_PHRASE};
+    use crate::test_api::fake_account::{FakeAccount, TEST_PHRASE, account_handler};
     let (account, phrase) = FakeAccount::register("bulk-locked@example.eu", PASSWORD, TEST_PHRASE);
     let account = Arc::new(account);
     let api = FakeApi::start(account_handler(account.clone()));

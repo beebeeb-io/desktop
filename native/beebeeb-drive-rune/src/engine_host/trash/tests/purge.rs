@@ -353,7 +353,7 @@ fn a_delete_that_left_and_was_not_confirmed_is_said_so_for_one_item_and_for_all(
             } else {
                 // Many: Trash is read again before saying anything; this fake never deleted, so all are still listed.
                 let words = said(&notices[0]);
-                assert!(words.contains("still in Trash"), "{label}: {words}");
+                assert_eq!(words, "Nothing was deleted. Try Empty Trash again.", "{label}");
             }
         }
     }

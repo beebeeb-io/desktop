@@ -12,12 +12,12 @@
 //!
 //! Must not: log the password, a name, an id or a server's words; keep the password past the worker's call.
 
+use beebeeb_engine::app::CredentialStores;
 use beebeeb_engine::app::trash_bulk_api::{BulkPurged, MAX_BULK_IDS};
 use beebeeb_engine::app::trash_purge_api::{PurgeError, Purged};
-use beebeeb_engine::app::CredentialStores;
 use zeroize::Zeroizing;
 
-use super::{log, stamp, Answer, EngineTrashSource, Stamp};
+use super::{Answer, EngineTrashSource, Stamp, log, stamp};
 use crate::frames::trash::source::{Emptying, Notice, PurgeEnd, TrashSource, TrashTotals};
 
 /// A delete for good on its way.
@@ -217,7 +217,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             Some(PurgeError::NotConfirmed) if result.left.is_some() => {
                 self.notice = Some(Notice::PurgeStopped {
                     done: result.deleted.len(),
-                    why: format!("{} still in Trash.", result.left.unwrap_or(0)),
+                    why: "Try Empty Trash again.".to_string(),
                 });
                 PurgeEnd::Stopped
             }
