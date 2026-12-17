@@ -793,7 +793,7 @@ pub fn password(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
             }),
         vec![
             card,
-            au::banner(
+            au::banner_spaced(
                 &mut keys,
                 Tone::Neutral,
                 &icons::PADLOCK,
@@ -802,6 +802,7 @@ pub fn password(source: &dyn AccountSource, f: &Form, t: &Theme) -> El {
                     "Devices that never unlocked your data are signed out. The others stay signed in and get an alert.",
                 ),
                 false,
+                au::BannerSpacing::SETTINGS,
                 t,
             )
             .mt(gap),

@@ -11,21 +11,21 @@
 use std::collections::BTreeMap;
 
 use rune::{
-    Align, Color, Cx, El, Icon, LineCap, Shape, Span, TextEdit, TextStyle, canvas, col, el, oklch, row, text,
-    text_input,
+    canvas, col, el, oklch, row, text, text_input, Align, Color, Cx, El, Icon, LineCap, Shape, Span, TextEdit,
+    TextStyle,
 };
 
 use super::{button, caption, kit};
+use crate::theme::tokens::{type_, Theme};
 use crate::State;
-use crate::theme::tokens::{Theme, type_};
 
 // ---------------------------------------------------------------------------
 // Type (the board's `.kit-p-desktop` scale, where `tokens::type_` has no entry yet)
 // ---------------------------------------------------------------------------
 
 pub mod type_au {
-    use rune::TextStyle;
     use rune::tok::Family;
+    use rune::TextStyle;
 
     /// `.t-large`: 22px/650 on 28px, tracked -0.022em.
     pub const LARGE: TextStyle = TextStyle::new(22.0, 650.0).lh(28.0).tracking(-0.484);
@@ -139,7 +139,11 @@ impl Keys {
 
 /// The three plain facts of the brand panel. Copy says Europe, never a provider or a city.
 pub const FACTS: [&str; 3] = [
-    concat!("Encrypted on ", beebeeb_engine::device_word!(), " before anything syncs. Beebeeb can't read it."),
+    concat!(
+        "Encrypted on ",
+        beebeeb_engine::device_word!(),
+        " before anything syncs. Beebeeb can't read it."
+    ),
     "One Beebeeb account for Drive and Pass.",
     "Stored in Europe.",
 ];
@@ -481,6 +485,44 @@ pub fn banner(
     alert: bool,
     t: &Theme,
 ) -> El {
+    banner_spaced(keys, tone_, icon, title, body, alert, BannerSpacing::AU, t)
+}
+
+/// A banner's side padding, icon size and the gap between icon and words.
+#[derive(Clone, Copy)]
+pub struct BannerSpacing {
+    pub pad: f32,
+    pub icon: f32,
+    pub gap: f32,
+}
+
+impl BannerSpacing {
+    /// The sign-in screens: 13 / 16 / 10.
+    pub const AU: Self = Self {
+        pad: 13.0,
+        icon: 16.0,
+        gap: 10.0,
+    };
+    /// The settings notice (A-password-1440): the words start 48 from the card edge, icon 20.
+    pub const SETTINGS: Self = Self {
+        pad: 16.0,
+        icon: 20.0,
+        gap: 12.0,
+    };
+}
+
+/// [`banner`] with its own spacing.
+#[allow(clippy::too_many_arguments)]
+pub fn banner_spaced(
+    keys: &mut Keys,
+    tone_: Tone,
+    icon: &'static Icon,
+    title: Option<&str>,
+    body: Option<&str>,
+    alert: bool,
+    sp: BannerSpacing,
+    t: &Theme,
+) -> El {
     let key = keys.next("banner");
     let (mark, _, wash) = tone(tone_, t);
     let mut words = col().gap(2.0).grow(1.0).min_w(0.0);
@@ -507,13 +549,13 @@ pub fn banner(
             rune::LiveRegion::Polite
         })
         .w_full()
-        .px(13.0)
+        .px(sp.pad)
         .py(11.0)
-        .gap(10.0)
+        .gap(sp.gap)
         .items_start()
         .radius(13.0)
         .fill(wash)
-        .child(kit::glyph(format!("{key}-icon"), icon, 16.0, mark).mt(1.0))
+        .child(kit::glyph(format!("{key}-icon"), icon, sp.icon, mark).mt(1.0))
         .child(words)
 }
 
