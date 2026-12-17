@@ -1652,6 +1652,31 @@ mod refetch_streaming_tests {
 
     /// Win-20 (2191 S2), the red test: a file downloaded by an older build (unknown content) that is
     /// the server's current version is never agreed on the base, so Free up space keeps it forever.
+    /// Win-20c, red on the base: the background pass never downloads a file's content (an account of 250 GB would
+    /// be downloaded whole). No file's metadata carries a hash of its content (the upload writes none), so the pass
+    /// reads no content: the file stays of unknown content, counted for the check before it is freed.
+    #[test]
+    fn the_background_pass_over_unknown_content_downloads_nothing() {
+        const MY_ID: &str = "20c0e000-0000-4000-8000-0000000000c1";
+        for pinned in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let plain = content(5 * STRIDE + 77);
+            let server = serve_id(MY_ID, &plain, pinned);
+            let bridge = bridge(dir.path(), &server);
+            seed_unknown(&bridge, MY_ID, plain.len(), FileStatus::Local);
+            std::fs::write(root.join("big.bin"), &plain).unwrap();
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let pass = rt.block_on(crate::engine_bridge::syncflow::check_unknown_content(&bridge, &root));
+
+            assert_eq!(server.chunk_requests.lock().unwrap().len(), 0, "no chunk downloaded (pinned: {pinned})");
+            assert_eq!(pass.agreed, 0, "nothing agreed without a hash to compare with");
+            assert!(bridge.db.is_unknown_content(MY_ID).unwrap(), "still unknown: kept until it is checked");
+        }
+    }
+
     /// The check hashes it against the server's version and records it agreed: then it may be freed.
     #[test]
     fn a_file_of_unknown_content_equal_to_the_server_is_agreed_after_the_check() {
