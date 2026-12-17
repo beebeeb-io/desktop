@@ -9,6 +9,7 @@
 //! **Honest states.** A source nothing answers for (no figures at all) shows the page's own shape in grey. Nothing moving
 //! is a dash, never "0 B/s". A device that waits on a metered connection says so in a grey notice above the first card.
 
+use crate::shell::app::SettingsPage;
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::{radius as rad, Theme};
 use crate::ui::kit;
@@ -17,13 +18,12 @@ use crate::ui::settings_grid::{
     self as sg, empty_card, group, notice, page, row as grid_row, skeleton, Back, End, Header, Notice, NoticeTone, Row,
     SkelGroup,
 };
-use crate::ui::settings_shell::SettingsPage;
 use crate::ui::skin::{self, Skin};
 use crate::State;
 use rune::tok::Family;
 use rune::{canvas, col, el, row, Align, El, LineCap, Shape, Side, TextStyle, Tx};
 
-use super::bandwidth_data::{limit_label, Bandwidth, Direction, Flow, History, PRESET_LABELS, PRESETS};
+use super::bandwidth_data::{limit_label, Bandwidth, Direction, Flow, History, PRESETS, PRESET_LABELS};
 use super::drive::{BoardDrive, Control};
 use super::{Menu, MenuKind, SettingsUi};
 
@@ -77,7 +77,10 @@ pub fn scene(s: &mut State, frame: &'static str) {
         "DW-0785" | "DW-0785c" => (board, Crop::Whole),
         // The speed test is not drawn any more; its frames show the page.
         "DW-0786" => (board.with_speed_test_at(0.0), Crop::FromDevices),
-        "DW-0786b" => (board.with_speed_test_at(super::bandwidth_data::STEP_SECONDS), Crop::FromDevices),
+        "DW-0786b" => (
+            board.with_speed_test_at(super::bandwidth_data::STEP_SECONDS),
+            Crop::FromDevices,
+        ),
         "DW-0786c" => (
             board.with_speed_test_at(2.0 * super::bandwidth_data::STEP_SECONDS),
             Crop::FromDevices,
@@ -128,9 +131,9 @@ fn shows_metered(ui: &SettingsUi) -> bool {
     skin::current() == Skin::Windows && ui.drive.metered_control() && ui.drive.shows(Control::SyncOnMetered)
 }
 
-/// Up one level: to Sync and Finder.
+/// Up one level: to Sync and Finder (what Esc does).
 fn up(s: &mut State) {
-    super::up_inside(s);
+    crate::ui::settings_shell::esc_up(s);
 }
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
@@ -210,12 +213,17 @@ fn unit_words(unit: &str) -> &str {
 
 /// A figure and its unit on one baseline.
 fn figure(key: &str, value: &str, unit: &str, t: &Theme) -> El {
-    let mut line = row()
-        .key(format!("{key}-line"))
-        .items_start()
-        .child(kit::label(key.to_string(), value, FIG, t.text));
+    let mut line =
+        row()
+            .key(format!("{key}-line"))
+            .items_start()
+            .child(kit::label(key.to_string(), value, FIG, t.text));
     if !unit.is_empty() {
-        line = line.child(kit::label(format!("{key}-unit"), unit, FIG_UNIT, t.text_tertiary).ml(4.0).mt(7.8));
+        line = line.child(
+            kit::label(format!("{key}-unit"), unit, FIG_UNIT, t.text_tertiary)
+                .ml(4.0)
+                .mt(7.8),
+        );
     }
     line
 }
@@ -259,9 +267,14 @@ fn tile(i: usize, direction: Direction, flow: &Flow, t: &Theme) -> El {
                 .child(kit::label(format!("fig-{i}-name"), name, sg::grid::ROW_TITLE, t.text))
                 .child(el().key(format!("fig-{i}-value")).mt(10.0).child(value))
                 .child(
-                    kit::label(format!("fig-{i}-says"), flow.says.clone(), sg::grid::ROW_DESC, t.text_tertiary)
-                        .wrap()
-                        .mt(7.0),
+                    kit::label(
+                        format!("fig-{i}-says"),
+                        flow.says.clone(),
+                        sg::grid::ROW_DESC,
+                        t.text_tertiary,
+                    )
+                    .wrap()
+                    .mt(7.0),
                 ),
         )
 }
@@ -277,7 +290,12 @@ fn right_now(bw: &Bandwidth, t: &Theme) -> El {
     titled(
         "bw-now",
         "Right now",
-        Some(kit::label("bw-now-state", bw.now.clone(), sg::grid::VALUE, t.text_tertiary)),
+        Some(kit::label(
+            "bw-now-state",
+            bw.now.clone(),
+            sg::grid::VALUE,
+            t.text_tertiary,
+        )),
         group("bw-now-group", None, vec![tiles], None, t),
         t,
     )
@@ -394,12 +412,20 @@ fn chart(h: &History, tip: Option<usize>, t: &Theme) -> El {
         let x = plot_x(i, n) + PAD;
         let mut y = PLOT_TOP + PAD;
         while y < PLOT_H + PAD {
-            shape = shape.line([x, y], [x, (y + 3.0).min(PLOT_H + PAD)], 1.0, LineCap::Butt, t.text_tertiary);
+            shape = shape.line(
+                [x, y],
+                [x, (y + 3.0).min(PLOT_H + PAD)],
+                1.0,
+                LineCap::Butt,
+                t.text_tertiary,
+            );
             y += 6.0;
         }
     }
     // One strip per bucket takes the pointer.
-    let mut strips = row().key("chart-strips").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    let mut strips = row()
+        .key("chart-strips")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     for i in 0..n {
         strips = strips.child(
             el().key(format!("chart-at-{i}"))
@@ -446,7 +472,12 @@ fn chart(h: &History, tip: Option<usize>, t: &Theme) -> El {
         .items_end()
         .justify_between();
     for (j, mb) in [h.top_mb, h.top_mb / 2.0, 0.0].into_iter().enumerate() {
-        axis = axis.child(kit::label(format!("chart-y-{j}"), axis_mark(mb, j == 0), AXIS, t.text_tertiary));
+        axis = axis.child(kit::label(
+            format!("chart-y-{j}"),
+            axis_mark(mb, j == 0),
+            AXIS,
+            t.text_tertiary,
+        ));
     }
     row()
         .key("chart")
@@ -456,7 +487,7 @@ fn chart(h: &History, tip: Option<usize>, t: &Theme) -> El {
             h.up_total, h.down_total
         ))
         .w_full()
-        .p(16.0)
+        .padding(16.0)
         .gap(8.0)
         .items_start()
         .child(col().key("chart-main").grow(1.0).min_w(0.0).child(plot).child(times))
@@ -496,19 +527,22 @@ fn limits(bw: &Bandwidth, ui: &SettingsUi, t: &Theme) -> El {
         rows.push(
             grid_row(
                 "bw-metered",
-                Row::new(&ic::WIFI, "Sync on metered connections", End::Switch { on, enabled: true }).description(
-                    if on {
-                        format!(
-                            "Networks {} marks as metered, such as a phone's hotspot",
-                            super::source::os_name()
-                        )
-                    } else {
-                        format!(
-                            "Off: sync waits on networks {} marks as metered",
-                            super::source::os_name()
-                        )
-                    },
-                ),
+                Row::new(
+                    &ic::WIFI,
+                    "Sync on metered connections",
+                    End::Switch { on, enabled: true },
+                )
+                .description(if on {
+                    format!(
+                        "Networks {} marks as metered, such as a phone's hotspot",
+                        super::source::os_name()
+                    )
+                } else {
+                    format!(
+                        "Off: sync waits on networks {} marks as metered",
+                        super::source::os_name()
+                    )
+                }),
                 t,
             )
             .on_press(move |s: &mut State| s.settings.drive.set_sync_on_metered(!on)),
@@ -532,7 +566,10 @@ fn pick<const UP: bool>(s: &mut State, i: usize, _: &mut Tx) {
     s.settings.choose(kind_of(UP), i);
 }
 fn hover<const UP: bool>(s: &mut State, i: usize) {
-    s.settings.menu = Some(Menu { kind: kind_of(UP), hot: i });
+    s.settings.menu = Some(Menu {
+        kind: kind_of(UP),
+        hot: i,
+    });
 }
 fn close(s: &mut State, _: &mut Tx) {
     s.settings.menu = None;

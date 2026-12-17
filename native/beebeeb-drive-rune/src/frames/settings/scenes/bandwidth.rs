@@ -19,7 +19,9 @@ fn open(s: &mut State, drive: BoardDrive) {
 pub const SCENES: &[Scene<State>] = &[
     ("A-bandwidth", |s| open(s, BoardDrive::new())),
     ("A-bandwidth-idle", |s| open(s, BoardDrive::new().with_bandwidth_idle())),
-    ("A-bandwidth-empty", |s| open(s, BoardDrive::new().with_no_traffic_recorded())),
+    ("A-bandwidth-empty", |s| {
+        open(s, BoardDrive::new().with_no_traffic_recorded())
+    }),
     ("A-bandwidth-limit-menu", |s| {
         open(s, BoardDrive::new());
         let kind = MenuKind::SpeedLimit(Direction::Upload);
