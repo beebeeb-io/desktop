@@ -201,10 +201,7 @@ fn the_new_scenes_draw_their_states() {
     assert_eq!(text(&rt, "backups-empty-what"), "No folders are backed up");
     assert_eq!(text(&rt, "backups-devices-empty-what"), "No other devices");
     let rt = runtime("A-backups-error");
-    assert_eq!(
-        text(&rt, "summary-backups-failed-title").starts_with("Couldn't read"),
-        true
-    );
+    assert!(text(&rt, "summary-backups-failed-title").starts_with("Couldn't read"));
     assert!(has(&rt, "row-backups-device-iphone"), "what still works stays");
     let rt = runtime("A-backups-offline");
     assert_eq!(text(&rt, "summary-backups-offline-title"), "Can't reach Beebeeb");

@@ -88,6 +88,7 @@ pub enum Intent {
     /// The device's folder inside the Backups root, in Files (DW-0422).
     OpenInFiles(String),
     /// Mail Backup, asked of the shell while no source answers for it (DW-0740).
+    #[cfg_attr(not(test), allow(dead_code))] // the shell matches it; only a test raises it for now
     MailBackup,
     /// Mail Backup's protected folder inside the Backups root, in Files (DW-0424).
     OpenMailFolder,
@@ -359,6 +360,7 @@ impl BackupsUi {
     }
 
     /// The Mail Backup row: its page where a source answers for it, the shell otherwise.
+    #[cfg(test)]
     pub fn mail_backup(&mut self) {
         if self.source().is_some_and(|source| source.mail().is_some()) {
             self.show(Page::Mail);

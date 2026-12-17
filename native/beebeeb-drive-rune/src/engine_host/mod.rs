@@ -2075,7 +2075,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         #[cfg(not(target_os = "macos"))]
         {
             self.engine.list_new_file(&made);
-            return Ok(());
+            Ok(())
         }
     }
 

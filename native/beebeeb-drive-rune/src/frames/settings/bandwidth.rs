@@ -562,6 +562,9 @@ fn limits(bw: &Bandwidth, ui: &SettingsUi, t: &Theme) -> El {
 }
 
 /// The menu's own keys and presses, one set per direction (a menu's callbacks carry no state).
+type PickFn = fn(&mut State, usize, &mut Tx);
+type HoverFn = fn(&mut State, usize);
+
 fn pick<const UP: bool>(s: &mut State, i: usize, _: &mut Tx) {
     s.settings.choose(kind_of(UP), i);
 }
@@ -589,7 +592,7 @@ fn limit_menu(ui: &SettingsUi, direction: Direction, t: &Theme) -> Option<El> {
         .map(|(i, label)| Entry::check(label, label, checked == Some(i)))
         .collect();
     let up = direction == Direction::Upload;
-    let (pick, hover): (fn(&mut State, usize, &mut Tx), fn(&mut State, usize)) = if up {
+    let (pick, hover): (PickFn, HoverFn) = if up {
         (pick::<true>, hover::<true>)
     } else {
         (pick::<false>, hover::<false>)

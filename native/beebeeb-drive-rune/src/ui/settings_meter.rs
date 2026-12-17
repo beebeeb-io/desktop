@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! Measures on a settings pane: a meter, a share bar, a slider, a chip, a skeleton, and a
 //! line of words with a machine's value inside it.
 //!

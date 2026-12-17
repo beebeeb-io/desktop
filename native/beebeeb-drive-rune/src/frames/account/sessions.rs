@@ -3,7 +3,7 @@
 //! "Sign out…" at -16, and the red row "Sign out everywhere else". The two confirms (DW-A56) are as before.
 //!
 //! Loading, empty (only this Mac) and error follow index.md "Dialogs, menus, states". The window shows the loading and
-//! error states of a source that reads from Beebeeb itself through [`state_page`] (for the lane's `state_pane`); the
+//! error states of a source that reads from Beebeeb itself through `state_page` (for the lane's `state_pane`); the
 //! board's scenes draw them through [`render_as`].
 
 use std::cell::Cell;
@@ -17,7 +17,7 @@ use crate::ui::skin::{self, Skin};
 use crate::State;
 use rune::{col, El};
 
-use super::source::{AccountSource, DeviceKind, PaneState, Session};
+use super::source::{AccountSource, DeviceKind, Session};
 use super::{icons, Dialog};
 
 /// The key focus goes to when a confirm's opener went with its row: the back button, always there.
@@ -25,7 +25,7 @@ const FALLBACK: &str = "set-back";
 /// The key of the "Sign out everywhere else" row.
 const ALL: &str = "dev-all";
 
-/// What a scene draws instead of the list (the window's own states come from the source, [`state_page`]).
+/// What a scene draws instead of the list (the window's own states come from the source, `state_page`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RenderAs {
     List,
@@ -154,15 +154,6 @@ fn failed_page(t: &Theme) -> El {
         }
     });
     page(header(), vec![group("dev-error", None, vec![r], None, t)], t)
-}
-
-/// The page for a source that is still reading, or that could not read: `None` for any other state.
-pub fn state_page(state: PaneState, t: &Theme) -> Option<El> {
-    match state {
-        PaneState::Loading => Some(loading_page(t)),
-        PaneState::Failed => Some(failed_page(t)),
-        _ => None,
-    }
 }
 
 /// The pane, and the confirm over it when one is open.

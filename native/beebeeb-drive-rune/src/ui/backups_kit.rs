@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! What the Backups frames (DW-0737, DW-1411, DW-1410, DW-0739, DW-0742, DW-0741) draw beyond
 //! the settings kit. Every piece here is a VARIANT the board draws and `settings_*.rs` does not
 //! have; nothing here changes an existing component.

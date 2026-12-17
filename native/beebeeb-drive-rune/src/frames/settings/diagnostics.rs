@@ -95,7 +95,9 @@ pub fn bundle_says() -> String {
 
 /// What a note after an export says next, in general: the email app, and the way to write to support without one. The
 /// note itself names the file (`saved_words`).
+#[cfg(test)]
 pub const AFTER_SAVED_OPENED: &str = "Your email app is opening: attach the file to the draft.";
+#[cfg(test)]
 pub const AFTER_SAVED_NOT_OPENED: &str =
     "Your email app didn't open. Write to support yourself, below, and attach the file.";
 

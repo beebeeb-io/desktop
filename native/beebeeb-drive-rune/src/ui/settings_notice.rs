@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! What a settings pane says about its own state: a notice in the column, a toast over the
 //! pane, a toned tile, and the card for something that could not load.
 //!

@@ -56,12 +56,12 @@ use crate::State;
 use crate::shell::app::{Event, Screen, SettingsPage, SettingsPane};
 use crate::shell::{host, instance, placeholder, registry};
 use crate::theme::tokens::{self, Theme};
-use crate::ui::{caption, focus, settings_controls as controls, settings_shell as shell};
+use crate::ui::{caption, focus, settings_shell as shell};
 
 /// The F6 stops of the settings window: its sidebar and its page.
 pub const SIDEBAR_PANE: &str = "settings-sidebar";
 pub const PAGE_PANE: &str = "settings-page";
-use rune::{Align, Cx, El, Key, KeyEvent, Side, Tx, col, row};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, row};
 
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
 use drive::{DriveSettings, Kept};
@@ -426,28 +426,6 @@ pub fn menu_keys(row: El, kind: MenuKind) -> El {
         }
         asks
     })
-}
-
-/// The menu `kind`, when it is the open one: its top-left corner on the point its row marks
-/// (`MenuKind::anchor`), so it stays with its pop-up button wherever the row is drawn.
-pub fn menu_overlay(ui: &SettingsUi, kind: MenuKind, t: &Theme) -> Option<El> {
-    let open = ui.menu.filter(|m| m.kind == kind)?;
-    let chosen = ui.chosen(kind);
-    let items = kind
-        .labels()
-        .into_iter()
-        .enumerate()
-        .map(|(i, label)| {
-            controls::menu_item(0, i, label, i == chosen, i == open.hot, t)
-                .on_press(move |s: &mut State| s.settings.choose(kind, i))
-        })
-        .collect();
-    Some(
-        controls::menu(0, kind.name(), 130.0, items, t)
-            .focus_group()
-            .anchored(kind.anchor(), Side::Bottom, Align::Start, 0.0)
-            .modal(true, |s: &mut State| s.settings.menu = None),
-    )
 }
 
 /// The frames of this group that are built: the id, and what shows it on a fresh `State`.

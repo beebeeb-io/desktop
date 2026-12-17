@@ -564,17 +564,16 @@ fn code_well(a: &Approve, label: &'static str, index: usize, input_key: &'static
                 .fill(t.accent_deep),
         );
     }
-    let ringed = if error || a.pictured || inert {
+    if error || a.pictured || inert {
         well.child(typed)
     } else {
         // The 3px ring follows real focus too: it is the wrap's, around the well's own 1px line.
-        return el()
+        el()
             .w_full()
             .radius(6.0)
             .focus_within_ring(3.0, 0.0, t.accent.alpha(0.30))
-            .child(well.child(typed));
-    };
-    ringed
+            .child(well.child(typed))
+    }
 }
 
 fn problem_words(problem: Option<Problem>) -> Option<&'static str> {
@@ -687,10 +686,22 @@ fn password_group(a: &Approve, t: &Theme) -> El {
     }
 }
 
+/// What `shell` draws: the words, the body and the two buttons of one dialog.
+struct ShellSpec<'a> {
+    alert: bool,
+    name: &'a str,
+    title: &'a str,
+    sub: Option<&'a str>,
+    body: Vec<El>,
+    cancel: Option<El>,
+    action: El,
+}
+
 /// A dialog of this flow (`.au-scrim` + `.wn-dlg`, 440 wide) on the skin's own sheet: attached under the title bar on
 /// macOS, centred on Windows. A dialog taller than the window scrolls in its body; the head and the buttons stay in
 /// view. Modal: Tab stays inside, the pane behind takes no press, Esc is this flow's Esc.
-fn shell(alert: bool, name: &str, title: &str, sub: Option<&str>, body: Vec<El>, cancel: Option<El>, action: El, t: &Theme) -> El {
+fn shell(spec: ShellSpec, t: &Theme) -> El {
+    let ShellSpec { alert, name, title, sub, body, cancel, action } = spec;
     let skin = skin::current();
     let foot = match cancel {
         Some(cancel) => skin.dialog_buttons(cancel, action),
@@ -825,7 +836,18 @@ fn review(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
     ));
     body.push(password_group(a, t));
     let (deny_b, approve_b) = review_foot(a, false, t);
-    shell(false, "dialog", &question(request), Some(REVIEW_SUB), body, Some(deny_b), approve_b, t)
+    shell(
+        ShellSpec {
+            alert: false,
+            name: "dialog",
+            title: &question(request),
+            sub: Some(REVIEW_SUB),
+            body,
+            cancel: Some(deny_b),
+            action: approve_b,
+        },
+        t,
+    )
 }
 
 /// DW-A14: Windows Hello is asking (Windows draws its prompt over this). What approving shares is said under the code:
@@ -835,14 +857,26 @@ fn hello(a: &Approve, request: &SignInRequest, t: &Theme) -> El {
         "group-hello",
         None,
         vec![code_row(a, "row-dlg-code", "Code shown on that screen", None, false, t)],
-        Some(concat!(
-            "Approving shares your keys with that device. It receives the keys that unlock your Drive and Pass data, encrypted for it alone. Beebeeb can't read them."
-        )),
+        Some("Approving shares your keys with that device. It receives the keys that unlock your Drive and Pass data, encrypted for it alone. Beebeeb can't read them."),
         t,
     )];
     let (deny_b, approve_b) = review_foot(a, true, t);
-    shell(false, "dialog", &question(request), Some(REVIEW_SUB), body, Some(deny_b), approve_b, t)
+    shell(
+        ShellSpec {
+            alert: false,
+            name: "dialog",
+            title: &question(request),
+            sub: Some(REVIEW_SUB),
+            body,
+            cancel: Some(deny_b),
+            action: approve_b,
+        },
+        t,
+    )
 }
+
+/// A footer button of a result: its label and what a press does.
+type Button<'a> = (&'a str, fn(&mut State));
 
 /// A result: what happened in one sentence, an optional notice, and its buttons: the way on (plain) and the primary one
 /// (amber), in the skin's order. The primary is the Enter button.
@@ -850,15 +884,15 @@ fn result(
     title: &str,
     words: &str,
     body: Vec<El>,
-    plain: Option<(&str, fn(&mut State))>,
-    primary: (&str, fn(&mut State)),
+    plain: Option<Button<'_>>,
+    primary: Button<'_>,
     t: &Theme,
 ) -> El {
     let cancel = plain.map(|(label, go)| foot_button(1, label, Look::Plain, false, t).on_press(go));
     let action = foot_button(0, primary.0, Look::Primary, false, t)
         .default_button()
         .on_press(primary.1);
-    shell(true, title, title, Some(words), body, cancel, action, t)
+    shell(ShellSpec { alert: true, name: title, title, sub: Some(words), body, cancel, action }, t)
 }
 
 fn to_devices(s: &mut State) {

@@ -20,6 +20,7 @@ use super::{Dialog, Intent, MenuKind, SettingsUi};
 /// `packaging/licences/generate.sh`): every third-party licence, our own AGPL-3.0 text and the source locations.
 pub const LICENCES_FILE: &str = "THIRD-PARTY-LICENSES.md";
 /// Under the Open source list: the source-availability line (AGPL-3.0 section 13: the source is offered to every user).
+#[cfg(test)]
 pub const SOURCE_LINE: &str =
     "Beebeeb is free software under the AGPL-3.0-or-later. Source code: github.com/beebeeb-io/desktop";
 /// Shown when this build has no installed notice beside it (a development build, or a damaged install).
@@ -110,7 +111,12 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         "group-about-source",
         Some("Open source"),
         vec![
-            web("core", &ic::GLOBE, "Encryption core on GitHub", "encryption-core-on-github"),
+            web(
+                "core",
+                &ic::GLOBE,
+                "Encryption core on GitHub",
+                "encryption-core-on-github",
+            ),
             // Opens a file, so a button and not an arrow.
             grid_kit::row(
                 "row-about-licences",
@@ -125,7 +131,12 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 t,
             )
             .on_press(|s: &mut State| s.settings.ask(Intent::Open("open-source-licences"))),
-            web("code", &crate::theme::file_icon_art::CODE, "Source code for this version", "desktop-source"),
+            web(
+                "code",
+                &crate::theme::file_icon_art::CODE,
+                "Source code for this version",
+                "desktop-source",
+            ),
         ],
         None,
         t,
@@ -146,7 +157,10 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             go: |s: &mut State| super::go(s, "DW-0701"),
         });
     let overlay = ui.toast.map(|words| notices::toast(0, words, t));
-    (grid_kit::page(header, vec![product, versions, open_source, more], t), overlay)
+    (
+        grid_kit::page(header, vec![product, versions, open_source, more], t),
+        overlay,
+    )
 }
 
 /// What a version changes, before downloading it (DW-0789b).

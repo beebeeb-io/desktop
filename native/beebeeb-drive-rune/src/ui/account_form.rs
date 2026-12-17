@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! The forms of the account sections (`.au-set`, DW-A58 to DW-A83): what a page with a field,
 //! a code, a secret or a result is made of.
 //!
