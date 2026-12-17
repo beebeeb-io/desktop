@@ -643,6 +643,8 @@ pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
 // Task 2523: copies on this PC whose agreed content is behind the current version.
 mod stale_copies;
 pub use stale_copies::StaleCopy;
+mod place_writes;
+pub use place_writes::{DeadPlaceWrite, PlaceRecorded, PlaceWrite};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]

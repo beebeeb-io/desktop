@@ -10,11 +10,13 @@ use super::*;
 
 /// The rule, on a `files` row: wholly ours to refresh. `local`, a file, agreed content recorded at a known version
 /// that is behind the current one, nothing queued for the file (an upload, a hydrate this pass queued earlier, a
-/// rename) and no held edit.
+/// rename), no held edit, and no save of this PC's own in its place (drive-complete win-04: those bytes are not the
+/// agreed content; their own pass puts the place back, `place_writes`).
 const STALE_AGREED_COPY_SQL: &str = "status = 'local' AND item_kind = 'file'
      AND local_hash IS NOT NULL AND local_base_version > 0 AND current_version > local_base_version
      AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
-     AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)";
+     AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
+     AND NOT EXISTS (SELECT 1 FROM place_writes p WHERE p.file_id = files.file_id)";
 
 /// One copy behind its current version, as the rule read it: the caller re-checks the bytes against `local_hash`
 /// and acts only while the row still reads the same (`base`, `local_hash`).
@@ -54,6 +56,34 @@ impl StateDb {
             })
         })?;
         rows.collect()
+    }
+
+    /// The rule's answer for one file: `Some` when its copy is behind its current version and wholly the engine's
+    /// to refresh (drive-complete win-04: asked right after a save of this PC's own landed without its bytes at the
+    /// place, so the place follows now and not at a later tick).
+    pub fn stale_agreed_copy(&self, file_id: &str) -> Result<Option<StaleCopy>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            &format!(
+                "SELECT file_id, path, current_version, local_base_version, local_hash, size_bytes, modified_at,
+                        (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))
+                 FROM files WHERE file_id = ?1 AND {STALE_AGREED_COPY_SQL}"
+            ),
+            params![file_id],
+            |row| {
+                Ok(StaleCopy {
+                    file_id: row.get(0)?,
+                    path: row.get(1)?,
+                    current_version: row.get(2)?,
+                    local_base_version: row.get(3)?,
+                    local_hash: row.get(4)?,
+                    size_bytes: row.get(5)?,
+                    modified_at: row.get(6)?,
+                    pinned: row.get(7)?,
+                })
+            },
+        )
+        .optional()
     }
 
     /// The rule still names `copy`'s row, with the same agreed content: asked again right before the copy changes.

@@ -1,0 +1,669 @@
+//! Drive-complete win-04, Windows: the copy in the sync folder follows a save made in the app.
+//!
+//! A save made in the app's editor is durable the moment it is accepted: its bytes are in a staged copy on this PC
+//! and its upload is queued. On Windows the engine is the provider of the copy in the sync folder, and nothing made
+//! that copy follow the provider's own save: it kept the older bytes until a pass built for another device's change
+//! emptied it, half a minute or more later, never while offline, and reading it then cost a download of what this PC
+//! had just uploaded.
+//!
+//! Here the place takes the save at once, by the provider's own means. The engine never writes file content into the
+//! sync folder and never renames there, so no step can leave a torn file or a missing name:
+//!
+//! 1. [`bind`], right after the accept. Under ONE exclusive handle, in the order the stale-copy refresh measured
+//!    (`stale_copy.rs`): the placeholder is this row's; its bytes, read through that handle, are the agreed content
+//!    (the server holds them) or this PC's previous unsent save (its own staged copy or the server holds them); the
+//!    save is still queued; then the placeholder is emptied, given the save's size and time, and the row records the
+//!    save (`place_writes`). Bytes that are anything else are a change: nothing is touched.
+//! 2. While the record stands, a fetch of the file is served the save's staged copy ([`serve`], called first by the
+//!    FETCH_DATA callback): no request, so it works offline. A place that held bytes, or is kept on this PC, is
+//!    fetched at once, so the path holds the saved bytes again within the same second. Bytes served this way are
+//!    marked NOT in sync: the server does not hold them yet.
+//! 3. The landing of that save takes the record in its own transaction: the bytes are the agreed content of the
+//!    version that landed, and [`after_landing`] marks them in sync.
+//! 4. A save that left the queue without landing (refused as stale and settled by the person or the editor) leaves a
+//!    record no upload carries: [`sweep`], every tick, puts the place back to the row's version by the same step.
+//!    The save's bytes are the editor's (or were kept by the decision that dropped it); bytes changed on top of them
+//!    are a change and stay.
+//!
+//! A place that cannot be taken (open in another program, a change, a plain file) is left exactly as it is; the save
+//! goes through the queue all the same, and [`after_landing`] runs the stale-copy refresh for that one file right
+//! after its landing instead of at a later tick.
+//!
+//! Must not: log a name, a path or a byte.
+
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::CloudFilters::*;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
+
+use super::poison::{keep_lost_pin, set_pin, set_pin_by_path, standard_info};
+use crate::callback_gate::CallbackLease;
+use crate::engine_bridge::EngineBridge;
+use crate::state_db::{DeadPlaceWrite, PlaceRecorded, PlaceWrite, StateDb};
+
+/// A save larger than this does not take its place: a fetch of the place reads the staged copy whole. (The editors
+/// that save in the app hold documents; anything larger follows after its landing, as before.)
+pub const MAX_BYTES: i64 = 256 * 1024 * 1024;
+
+const SHARING_VIOLATION: i32 = 32;
+
+/// What [`take`] is asked of one placeholder.
+struct Take<'a> {
+    file_id: &'a str,
+    /// The SHA-256 of bytes the place may lose: each is held elsewhere (the server, a staged copy on this PC) or was
+    /// given up by the person.
+    gives_up: &'a [&'a str],
+    /// The size and time the emptied placeholder carries.
+    size_bytes: i64,
+    modified_at: i64,
+}
+
+/// What [`take`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Took {
+    /// The placeholder holds nothing and carries the new size and time; the caller's record step ran. `had_bytes`:
+    /// it held bytes before; `kept`: it is pinned, as its handle read it.
+    Emptied { had_bytes: bool, kept: bool },
+    /// Its bytes are none of `gives_up`: a change, left exactly as it is.
+    Changed,
+    /// Not this row's placeholder (a plain file, another file's): nothing here is the engine's to change.
+    NotOurs,
+    /// Not now; the word says why. Nothing the person has was changed.
+    Later(&'static str),
+}
+
+/// What a failed change step put back through the handle.
+#[derive(Default)]
+struct Undo {
+    failed: bool,
+    not_in_sync: bool,
+    pin_lost: Option<CF_PIN_STATE>,
+}
+
+/// Empty the placeholder at `path` and give it `ask`'s size and time, under ONE exclusive handle (see the module
+/// doc). `still_wanted` is asked after every check and before any change (`Some(word)`: not any more); `record` runs
+/// once the placeholder is empty and resized, before its pin goes back (a fetch the pin starts then finds the record).
+fn take(
+    db: &StateDb,
+    ask: &Take<'_>,
+    path: &Path,
+    still_wanted: &mut dyn FnMut() -> Option<&'static str>,
+    record: &mut dyn FnMut(),
+) -> Took {
+    if super::refuse_alias(path).is_err() {
+        return Took::Later("alias");
+    }
+    // This process's own fetch of the file is refused while the handle is held (task 2284 A1.2), and the open below
+    // is never a fetch: a placeholder not wholly on disk is opened without data access.
+    let _scope = crate::no_fetch_scope::enter(&[ask.file_id]);
+    // LD-0113 Amendment 7: a read-only Backups file is changed by the engine too; the attribute is set again after.
+    let _read_only = super::read_only::Lifted::new(path);
+    let wholly = super::placeholders::fully_on_disk(path);
+    let opened = if wholly {
+        super::placeholders::open_exclusive_without_write_data(path)
+    } else {
+        super::placeholders::open_exclusive_without_data(path)
+    };
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => return Took::Later("in_use"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Took::Later("missing"),
+        Err(_) => return Took::Later("open"),
+    };
+    let mut undo = Undo::default();
+    // SAFETY: the handle belongs to `file`, open for the whole call; `file` is closed right after, before anything
+    // below opens the path again.
+    let outcome = unsafe {
+        let handle = HANDLE(file.as_raw_handle());
+        take_under(ask, handle, &mut file, wholly, still_wanted, record, &mut undo)
+    };
+    drop(file);
+    if undo.failed && !undo.not_in_sync {
+        // A change step failed and NOT_IN_SYNC could not be put back through the handle: by path, so what is left on
+        // disk is never left marked in sync (LD-0105 I6). Agreed bytes are marked in sync again by the stamp pass.
+        let _ = super::placeholders::mark_not_in_sync_path(path);
+    }
+    // A pin the handle could not put back: by path, else recorded for the sweep to retry (`cf_pin_restore`).
+    keep_lost_pin(
+        db,
+        ask.file_id,
+        undo.pin_lost.filter(|pin| !set_pin_by_path(path, *pin)),
+    );
+    outcome
+}
+
+/// A change step failed while the placeholder held bytes: NOT_IN_SYNC, then the pin, through the handle, before it
+/// is released (LD-0105 step 6).
+///
+/// SAFETY: `handle` is open.
+unsafe fn fail(handle: HANDLE, step: &'static str, pin: CF_PIN_STATE, held_bytes: bool, undo: &mut Undo) -> Took {
+    undo.failed = held_bytes;
+    // SAFETY: the caller's contract; both calls only set state on the handle.
+    unsafe {
+        if held_bytes {
+            undo.not_in_sync =
+                CfSetInSyncState(handle, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None).is_ok();
+        }
+        if pin != CF_PIN_STATE_UNSPECIFIED && !set_pin(handle, pin) {
+            undo.pin_lost = Some(pin);
+        }
+    }
+    Took::Later(step)
+}
+
+/// The steps under `handle`, in the stale-copy refresh's order (`engine_bridge::REFRESH_ORDER`): identity, bytes,
+/// the row, the pin read, unpin, in sync, dehydrate, verify empty, the new size and time, the row's record, the pin.
+///
+/// SAFETY: `handle` must be `file`'s, open (exclusively) for the whole call; every step goes through it.
+unsafe fn take_under(
+    ask: &Take<'_>,
+    handle: HANDLE,
+    file: &mut std::fs::File,
+    wholly: bool,
+    still_wanted: &mut dyn FnMut() -> Option<&'static str>,
+    record: &mut dyn FnMut(),
+    undo: &mut Undo,
+) -> Took {
+    // Whose placeholder this is, and how much of it is on this PC.
+    let on_disk = match super::placeholders::read_standard_info(handle) {
+        Ok(Some((identity, on_disk))) if identity == ask.file_id.as_bytes() => on_disk,
+        Ok(_) => return Took::NotOurs,
+        Err(_) => return Took::Later("info"),
+    };
+    if wholly {
+        // Review F9 (as `stamp_if_agreed`): wholly on disk, read through the handle that then reads the bytes.
+        if !super::placeholders::held_fully_on_disk(file) {
+            return Took::Later("not_wholly_on_disk");
+        }
+        match super::stale_copy::hash_through(file) {
+            Some(hash) if ask.gives_up.iter().any(|given| *given == hash) => {}
+            Some(_) => return Took::Changed,
+            None => return Took::Later("read"),
+        }
+    } else if on_disk != 0 {
+        // Some of it is on disk: its bytes cannot be checked without fetching the rest.
+        return Took::Later("partly_on_disk");
+    }
+    if let Some(word) = still_wanted() {
+        return Took::Later(word);
+    }
+    let Some((pin, _)) = standard_info(handle) else {
+        return Took::Later("info");
+    };
+    let had_bytes = wholly && on_disk != 0;
+    // SAFETY (every call below): `handle` is open.
+    // A pinned placeholder refuses to dehydrate (`0x80070188`); the pin goes back last, as it was.
+    if pin != CF_PIN_STATE_UNSPECIFIED && !unsafe { set_pin(handle, CF_PIN_STATE_UNSPECIFIED) } {
+        return unsafe { fail(handle, "unpin", pin, had_bytes, undo) };
+    }
+    if had_bytes {
+        // A placeholder not in sync refuses to dehydrate (`0x80070179`). Only the connected provider may set it.
+        if unsafe { CfSetInSyncState(handle, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None) }.is_err() {
+            return unsafe { fail(handle, "in_sync", pin, true, undo) };
+        }
+        // Offset 0, length -1 is the whole file.
+        if unsafe { CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }.is_err() {
+            return unsafe { fail(handle, "dehydrate", pin, true, undo) };
+        }
+        match standard_info(handle) {
+            Some((_, 0)) => {}
+            Some(_) => return unsafe { fail(handle, "still_on_disk", pin, true, undo) },
+            None => return unsafe { fail(handle, "verify", pin, true, undo) },
+        }
+    }
+    // The placeholder holds nothing now. Without its new size nothing may be recorded for it: a fetch would be
+    // answered against the older length. It stays an empty placeholder of the version it was (the next fetch of it
+    // corrects the length, `callbacks.rs`), with its pin.
+    if let Err(e) = unsafe { set_metadata(handle, ask.size_bytes, ask.modified_at) } {
+        tracing::warn!(file_id = %ask.file_id, error = %e, "own save: the place is empty, but its new size was not set");
+        if pin != CF_PIN_STATE_UNSPECIFIED && !unsafe { set_pin(handle, pin) } {
+            undo.pin_lost = Some(pin);
+        }
+        return Took::Later("metadata");
+    }
+    record();
+    if pin != CF_PIN_STATE_UNSPECIFIED && !unsafe { set_pin(handle, pin) } {
+        undo.pin_lost = Some(pin);
+    }
+    Took::Emptied {
+        had_bytes,
+        kept: pin == CF_PIN_STATE_PINNED,
+    }
+}
+
+/// `size_bytes` and `modified_at` on the (empty) placeholder behind `handle`, marked in sync: it stands for content
+/// this PC or the server holds whole, and only a placeholder in sync is fetched by the provider's own call
+/// (`CfHydratePlaceholder`). The FileIdentity is kept.
+///
+/// SAFETY: `handle` is open.
+unsafe fn set_metadata(handle: HANDLE, size_bytes: i64, modified_at: i64) -> windows::core::Result<()> {
+    let metadata = CF_FS_METADATA {
+        BasicInfo: FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: super::placeholders::unix_to_filetime(modified_at),
+            ChangeTime: 0,
+            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+        },
+        FileSize: size_bytes.max(0),
+    };
+    // SAFETY: the caller's contract; `metadata` outlives the call, which copies what it needs.
+    unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            Some(&metadata as *const CF_FS_METADATA),
+            None,
+            0,
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        )
+    }
+}
+
+/// What [`bind`] did with the place of one save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// The place carries the save: it holds nothing, has the save's size and time, and a fetch of it is served the
+    /// save. `fetch`: it held bytes or is kept on this PC, so the caller fetches it now.
+    Taken { fetch: bool },
+    /// The save landed while the place was taken: the place is an empty copy of the version it became. `fetch`: as
+    /// for `Taken` (the server serves it).
+    Landed { fetch: bool },
+    /// The place holds bytes that are neither the agreed content nor this PC's previous unsent save: a change. It
+    /// is left exactly as it is.
+    Changed,
+    /// Nothing of this row's is at the path (a plain file another program left by replacing the file).
+    NotOurs,
+    /// Not taken; the word says why (`in_use`, `partly_on_disk`, `not_queued`, a failed step whose state was put
+    /// back). The place follows after the landing.
+    Later(&'static str),
+}
+
+impl Bound {
+    /// A word for the log (never a name or a path).
+    pub fn word(self) -> &'static str {
+        match self {
+            Bound::Taken { fetch: true } => "taken_fetch",
+            Bound::Taken { fetch: false } => "taken",
+            Bound::Landed { .. } => "landed",
+            Bound::Changed => "changed",
+            Bound::NotOurs => "not_a_placeholder",
+            Bound::Later(word) => word,
+        }
+    }
+}
+
+/// The place at `path` takes `write` (the save queued as `op_id`): see the module doc, step 1.
+pub fn bind(db: &StateDb, write: &PlaceWrite, op_id: &str, path: &Path) -> Bound {
+    // What the place may hold and lose: the agreed content (the server holds it), and the bytes of this PC's
+    // previous save in this place (its own staged copy holds them until it lands, the server after).
+    let agreed = db
+        .get_file_contract_state(&write.file_id)
+        .ok()
+        .flatten()
+        .and_then(|contract| contract.local_hash);
+    let previous = db.place_write(&write.file_id).ok().flatten().map(|place| place.hash);
+    let gives_up: Vec<&str> = agreed.iter().chain(previous.iter()).map(String::as_str).collect();
+    let mut recorded = None;
+    let took = take(
+        db,
+        &Take {
+            file_id: &write.file_id,
+            gives_up: &gives_up,
+            size_bytes: write.size_bytes,
+            modified_at: write.modified_at,
+        },
+        path,
+        // Only a save that is still queued takes the place: one that landed or was dropped meanwhile has no staged
+        // copy to serve.
+        &mut || match db.get_operation(op_id) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("not_queued"),
+            Err(_) => Some("row"),
+        },
+        &mut || recorded = db.record_place_write(write).ok(),
+    );
+    match (took, recorded) {
+        (Took::Emptied { had_bytes, kept }, Some(PlaceRecorded::Bound)) => Bound::Taken {
+            fetch: had_bytes || kept,
+        },
+        (Took::Emptied { had_bytes, kept }, Some(PlaceRecorded::Landed)) => Bound::Landed {
+            fetch: had_bytes || kept,
+        },
+        // Emptied, resized, and the row could not be written: an empty placeholder with no record. Its next fetch
+        // is the server's, which corrects the length.
+        (Took::Emptied { .. }, None) => Bound::Later("record"),
+        (Took::Changed, _) => Bound::Changed,
+        (Took::NotOurs, _) => Bound::NotOurs,
+        (Took::Later(word), _) => Bound::Later(word),
+    }
+}
+
+/// A save made in the app was accepted: its staged copy is durable and its upload `op_id` (write `write_id`) is
+/// queued. Its place takes it now ([`bind`]), and is fetched at once when it held bytes or is kept. Blocking (a hash
+/// of the place, a fetch): off the save's thread and off the async workers.
+pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_id: &str, hash: &str, size_bytes: i64) {
+    // Freeing work waits for the start-up guard's pass, as the stale-copy pass does (spec U4).
+    if size_bytes > MAX_BYTES || !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+        return;
+    }
+    let Ok(Some(row)) = db.get_file(file_id) else {
+        return;
+    };
+    let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
+        return;
+    };
+    let bound = match db.get_operation(op_id) {
+        Ok(Some(op)) => match op.payload_path {
+            Some(payload_path) => bind(
+                db,
+                &PlaceWrite {
+                    file_id: file_id.to_string(),
+                    write_id: write_id.to_string(),
+                    hash: hash.to_string(),
+                    payload_path,
+                    size_bytes,
+                    // The row's time is the save's (the accept wrote it).
+                    modified_at: row.modified_at,
+                },
+                op_id,
+                &place,
+            ),
+            None => return,
+        },
+        Ok(None) => Bound::Later("not_queued"),
+        Err(_) => return,
+    };
+    tracing::info!(file_id = %file_id, place = bound.word(), "own save: the copy in the sync folder");
+    match bound {
+        Bound::Taken { fetch: true } | Bound::Landed { fetch: true } => fetch(&place, file_id),
+        // Already landed (a small file on a fast line): the place follows the landing's own way, now.
+        Bound::Later("not_queued") if matches!(db.landed_write_version(write_id), Ok(Some(_))) => {
+            after_landing(db, sync_root, file_id, false)
+        }
+        _ => {}
+    }
+}
+
+/// Fetch the placeholder at `place` now (it holds nothing): the FETCH_DATA callback serves it, from the save's
+/// staged copy while its record stands.
+fn fetch(place: &Path, file_id: &str) {
+    if let Err(e) = super::placeholders::hydrate_placeholder(place) {
+        tracing::warn!(
+            file_id = %file_id,
+            reason = crate::engine_bridge::error_category(e.as_ref()),
+            "own save: the copy in the sync folder was not fetched; its next open fetches it"
+        );
+    }
+}
+
+/// An upload of `file_id` landed. `place_holds_it`: the bytes at its place are the version that landed (the place
+/// held the save, or the upload was sent from the place): they are marked in sync now, and a plain file a program
+/// left by replacing the file becomes the row's placeholder again (`stamp_if_agreed`); the stamp pass would do both
+/// at a later tick. Otherwise (a save made in the app whose place could not be taken) the stale-copy refresh runs
+/// for this one file now. Blocking: off the async workers.
+pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_it: bool) {
+    let Ok(Some(row)) = db.get_file(file_id) else {
+        return;
+    };
+    let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
+        return;
+    };
+    if place_holds_it {
+        if let Err(e) = super::placeholders::stamp_if_agreed(db, file_id, &place) {
+            tracing::debug!(file_id = %file_id, error = %e, "after a landing: the copy was not marked in sync yet");
+        }
+        return;
+    }
+    if !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+        return;
+    }
+    let Ok(Some(copy)) = db.stale_agreed_copy(file_id) else {
+        return;
+    };
+    let refreshed = super::stale_copy::refresh(db, &copy, &place);
+    tracing::info!(file_id = %file_id, outcome = ?refreshed, "own save: the copy in the sync folder after its landing");
+    if let super::stale_copy::Refreshed::Emptied { kept } = refreshed
+        && (kept || copy.pinned)
+    {
+        fetch(&place, file_id);
+    }
+}
+
+/// What [`revert`] did with the place of a save that is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reverted {
+    /// The place holds nothing and carries the row's size and time; the record is gone. `kept`: fetch it again.
+    Emptied { kept: bool },
+    /// The record is gone and the place was left as it is (a change on top of the save, a plain file, a partly
+    /// fetched copy handed to the poison step).
+    Forgotten(&'static str),
+    /// Not now.
+    Later(&'static str),
+}
+
+/// The place of `dead` goes back to the row's version (the module doc, step 4).
+fn revert(db: &StateDb, dead: &DeadPlaceWrite, path: &Path) -> Reverted {
+    let file_id = dead.write.file_id.as_str();
+    let gives_up = [dead.write.hash.as_str()];
+    let mut done = false;
+    let took = take(
+        db,
+        &Take {
+            file_id,
+            gives_up: &gives_up,
+            size_bytes: dead.current_size_bytes,
+            modified_at: dead.current_modified_at,
+        },
+        path,
+        // Still the record of a save nothing carries, with nothing else queued for the file.
+        &mut || match db.list_dead_place_writes() {
+            Ok(now) if now.iter().any(|other| other.write == dead.write) => None,
+            Ok(_) => Some("moved"),
+            Err(_) => Some("row"),
+        },
+        &mut || {
+            done = db
+                .record_place_write_reverted(&dead.write, dead.current_size_bytes)
+                .unwrap_or(false)
+        },
+    );
+    let forget = |why: &'static str| match db.forget_place_write(file_id, &dead.write.write_id) {
+        Ok(_) => Reverted::Forgotten(why),
+        Err(_) => Reverted::Later("row"),
+    };
+    match took {
+        Took::Emptied { kept, .. } if done => Reverted::Emptied { kept },
+        Took::Emptied { .. } => Reverted::Later("record"),
+        // Bytes that are not the save's: a change made on top of it. The scan judges them as any change.
+        Took::Changed => forget("changed"),
+        Took::NotOurs => forget("not_a_placeholder"),
+        // A fetch of the save was cut off and its staged copy is gone: bytes of an attempt that did not finish. The
+        // poison step empties them (LD-0105 S6), as after any failed fetch.
+        Took::Later("partly_on_disk") => {
+            super::poison::poison_now(db, file_id, path, "own_save_gone", super::poison::content_key(path));
+            forget("partly_on_disk")
+        }
+        Took::Later(word) => Reverted::Later(word),
+    }
+}
+
+/// Every tick: the places whose recorded save left the queue without landing go back to their row's version.
+/// Returns the kept files among them (`(file id, place)`), for the tick's kept fetch. Blocking.
+pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
+    let mut refetch = Vec::new();
+    // Freeing work waits for the start-up guard's pass (spec U4).
+    if !crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+        return refetch;
+    }
+    let dead = match db.list_dead_place_writes() {
+        Ok(dead) => dead,
+        Err(e) => {
+            tracing::warn!(error = %e, "own save: the records could not be read");
+            return refetch;
+        }
+    };
+    for dead in dead {
+        let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &dead.path) else {
+            continue;
+        };
+        let reverted = revert(db, &dead, &place);
+        tracing::info!(file_id = %dead.write.file_id, outcome = ?reverted, "own save: a save that was not sent left its place");
+        if let Reverted::Emptied { kept } = reverted
+            && (kept || dead.pinned)
+        {
+            refetch.push((dead.write.file_id.clone(), place));
+        }
+    }
+    refetch
+}
+
+/// The save's staged copy, whole, checked against its record: the size the placeholder carries and the hash taken
+/// when the save was made. `Err`: a word.
+fn staged_bytes(place: &PlaceWrite, file_size: i64) -> Result<zeroize::Zeroizing<Vec<u8>>, &'static str> {
+    use sha2::{Digest, Sha256};
+    if file_size != place.size_bytes {
+        return Err("size");
+    }
+    let bytes = zeroize::Zeroizing::new(std::fs::read(&place.payload_path).map_err(|_| "staged_copy")?);
+    if bytes.len() as i64 != place.size_bytes {
+        return Err("staged_size");
+    }
+    if format!("{:x}", Sha256::digest(bytes.as_slice())) != place.hash {
+        return Err("staged_hash");
+    }
+    Ok(bytes)
+}
+
+/// The FETCH_DATA callback's first question: does the placeholder of `file_id` carry a save of this PC's own? Then
+/// the fetch is answered here, from the save's staged copy: the whole file (the required range first), with no
+/// request. `false`: no record; the callback goes on to the server as always.
+///
+/// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn serve(
+    bridge: &CallbackLease<EngineBridge>,
+    file_id: &str,
+    connection_key: CF_CONNECTION_KEY,
+    transfer_key: i64,
+    request_key: i64,
+    required_offset: i64,
+    required_length: i64,
+    file_size: i64,
+) -> bool {
+    use super::callbacks::{db_placeholder_path, fail_transfer, rest_ranges, transfer_range};
+    let db = bridge.db();
+    let place = match db.place_write(file_id) {
+        Ok(Some(place)) => place,
+        Ok(None) => return false,
+        // Fails closed: a placeholder that may carry a save's size is never given the server's bytes.
+        Err(e) => {
+            tracing::warn!(file_id = %file_id, error = %e, "own save: the record could not be read; the fetch fails");
+            // SAFETY: the caller's contract.
+            unsafe {
+                fail_transfer(
+                    connection_key,
+                    transfer_key,
+                    request_key,
+                    required_offset,
+                    required_length,
+                )
+            };
+            return true;
+        }
+    };
+    let bytes = match staged_bytes(&place, file_size) {
+        Ok(bytes) => bytes,
+        Err(why) => {
+            // The landing took the record and released the staged copy between the two reads: the server holds the
+            // save now, and the callback serves it.
+            if matches!(db.place_write(file_id), Ok(None)) {
+                return false;
+            }
+            tracing::warn!(file_id = %file_id, why, "own save: its staged copy cannot be served; the fetch fails");
+            // SAFETY: the caller's contract.
+            unsafe {
+                fail_transfer(
+                    connection_key,
+                    transfer_key,
+                    request_key,
+                    required_offset,
+                    required_length,
+                )
+            };
+            return true;
+        }
+    };
+    let cancelled = || bridge.is_revoked() || bridge.is_stopping();
+    // SAFETY: the caller's contract; `bytes` outlives every call.
+    let required = unsafe {
+        transfer_range(
+            connection_key,
+            transfer_key,
+            request_key,
+            &bytes,
+            cancelled,
+            required_offset,
+            required_length,
+        )
+    };
+    if let Err(e) = required {
+        tracing::warn!(file_id = %file_id, error = %e, "own save: the transfer of its staged copy failed");
+        // SAFETY: the caller's contract.
+        unsafe {
+            fail_transfer(
+                connection_key,
+                transfer_key,
+                request_key,
+                required_offset,
+                required_length,
+            )
+        };
+        return true;
+    }
+    // The reader is unblocked; the rest of the file goes in too (LD-0110), so the place holds the whole save.
+    let whole = rest_ranges(required_offset, required_length, bytes.len() as i64)
+        .into_iter()
+        .flatten()
+        .all(|(offset, length)| {
+            // SAFETY: the caller's contract; `bytes` outlives every call.
+            unsafe {
+                transfer_range(
+                    connection_key,
+                    transfer_key,
+                    request_key,
+                    &bytes,
+                    cancelled,
+                    offset,
+                    length,
+                )
+            }
+            .is_ok()
+        });
+    tracing::info!(file_id = %file_id, whole, "own save: the copy in the sync folder was served from this PC");
+    if whole && let Some(path) = db_placeholder_path(bridge, file_id) {
+        settle_served(db, file_id, &place, &path);
+    }
+    true
+}
+
+/// The place holds `place`'s bytes whole. They are in sync only when the server holds them: the save landed
+/// meanwhile and they are the agreed content. Otherwise NOT in sync (the placeholder was in sync while it held
+/// nothing): Explorer shows them as waiting to be sent, and nothing may free them.
+fn settle_served(db: &StateDb, file_id: &str, place: &PlaceWrite, path: &Path) {
+    let landed_as_agreed = matches!(db.place_write(file_id), Ok(None))
+        && db
+            .get_file_contract_state(file_id)
+            .ok()
+            .flatten()
+            .and_then(|contract| contract.local_hash)
+            .as_deref()
+            == Some(place.hash.as_str());
+    if !landed_as_agreed && let Err(e) = super::placeholders::mark_not_in_sync_path(path) {
+        tracing::warn!(file_id = %file_id, error = %e, "own save: its bytes could not be marked as waiting to be sent");
+    }
+}

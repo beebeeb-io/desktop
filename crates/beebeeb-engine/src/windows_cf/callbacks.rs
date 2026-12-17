@@ -257,6 +257,25 @@ pub unsafe extern "system" fn fetch_data_callback(
         return;
     }
 
+    // Drive-complete win-04: a placeholder that carries a save of this PC's own (`place_writes`) is served that
+    // save's staged copy, from this PC: never the server's bytes (it does not hold the save yet), and with no
+    // request, so the save is in its place while offline too.
+    // SAFETY: the keys come from this live callback.
+    if unsafe {
+        super::own_save::serve(
+            &bridge,
+            &file_id,
+            connection_key,
+            transfer_key,
+            request_key,
+            required_offset,
+            required_length,
+            file_size,
+        )
+    } {
+        return;
+    }
+
     // Reach the daemon's tokio runtime. The filter-driver worker thread
     // we're on has no runtime attached, so `Handle::try_current()` would
     // fail — we use the handle stashed in `connect_root()` instead.
@@ -649,7 +668,7 @@ pub unsafe extern "system" fn fetch_data_callback(
 /// LD-0110: the parts of a `len`-byte file outside the required range `[offset, offset + length)`,
 /// in transfer order: the tail after it, then the head before it. `None` for an empty part. Cloud
 /// Files asks for page-aligned ranges, so each part starts and ends on a page boundary or at EOF.
-fn rest_ranges(offset: i64, length: i64, len: i64) -> [Option<(i64, i64)>; 2] {
+pub(super) fn rest_ranges(offset: i64, length: i64, len: i64) -> [Option<(i64, i64)>; 2] {
     let start = offset.clamp(0, len);
     let end = offset.saturating_add(length).clamp(start, len);
     [

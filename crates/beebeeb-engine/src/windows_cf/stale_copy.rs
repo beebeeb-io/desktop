@@ -246,7 +246,7 @@ unsafe fn refresh_under(
 
 /// The SHA-256 of `file`'s bytes, read through its handle from the start (the placeholder is wholly on disk, so
 /// nothing is fetched). `None` when it cannot be read.
-fn hash_through(file: &mut std::fs::File) -> Option<String> {
+pub(super) fn hash_through(file: &mut std::fs::File) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0)).ok()?;

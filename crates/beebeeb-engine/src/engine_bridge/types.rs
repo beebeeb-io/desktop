@@ -274,13 +274,15 @@ impl ThumbnailWait {
     }
 }
 
-/// The due work of one pass, in due order. It lists again only after a folder create of the pass landed (D7), at most
-/// `DUE_LISTINGS_PER_PASS` times in all, and an op listed earlier in the pass is not run again in it.
+/// The due work of one pass, in due order. It lists again only after a folder create of the pass landed (D7, at most
+/// `DUE_LISTINGS_PER_PASS` listings in all) or after an upload of the pass landed (at most `DUE_LISTINGS_AFTER_UPLOAD`),
+/// and an op listed earlier in the pass is not run again in it.
 pub(super) struct DueOperations {
     pub(super) queue: VecDeque<PendingOperation>,
     pub(super) listed: HashSet<String>,
     pub(super) listings: usize,
     pub(super) folder_landed: bool,
+    pub(super) upload_landed: bool,
 }
 
 impl DueOperations {
@@ -290,6 +292,7 @@ impl DueOperations {
             queue: operations.into(),
             listings: 1,
             folder_landed: false,
+            upload_landed: false,
         }
     }
 
@@ -298,9 +301,21 @@ impl DueOperations {
         self.folder_landed = true;
     }
 
+    /// An upload of this pass landed. A save of the same file queued behind it while it was sent (it was not in this
+    /// pass's list, or it was and could only wait) is due from this landing on: without another listing it waited
+    /// for the next tick, half a minute for a second Ctrl+S (drive-complete win-04).
+    pub(super) fn upload_landed(&mut self) {
+        self.upload_landed = true;
+    }
+
+    fn lists_again(&self) -> bool {
+        (self.folder_landed && self.listings < DUE_LISTINGS_PER_PASS)
+            || (self.upload_landed && self.listings < DUE_LISTINGS_AFTER_UPLOAD)
+    }
+
     pub(super) fn next(&mut self, db: &StateDb, now: i64) -> Result<Option<PendingOperation>, EngineError> {
-        while self.queue.is_empty() && self.folder_landed && self.listings < DUE_LISTINGS_PER_PASS {
-            self.folder_landed = false;
+        while self.queue.is_empty() && self.lists_again() {
+            (self.folder_landed, self.upload_landed) = (false, false);
             self.listings += 1;
             let listed = &mut self.listed;
             self.queue = db

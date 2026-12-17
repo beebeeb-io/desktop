@@ -12,6 +12,10 @@ pub(super) const DUE_LISTINGS_PER_PASS: usize = 1;
 #[cfg(not(target_os = "macos"))]
 pub(super) const DUE_LISTINGS_PER_PASS: usize = 16;
 
+/// How many times one pass may list its due work when uploads of the pass landed (every platform): a save queued
+/// behind an upload of its own file is due the moment that upload lands, and is sent by the pass that landed it.
+pub(super) const DUE_LISTINGS_AFTER_UPLOAD: usize = 16;
+
 pub fn sync_folder_content(
     db: &StateDb,
     file_id: &str,
@@ -25,6 +29,15 @@ pub fn sync_folder_content(
     // that 0.8.12 marked in sync, so the platform's in-sync state never makes it Agreed.
     if os_in_sync == Some(true) && !db.is_unknown_content(file_id)? {
         return Ok(SyncFolderContent::Agreed);
+    }
+    // Drive-complete win-04: the place holds the bytes of a save of this PC's own, put there by the engine
+    // (`place_writes`). They are that save's, queued under its own write: never a change to send a second time,
+    // and never agreed until the save has landed. Any other bytes are judged below, as always. (Read only here,
+    // where the callers have made sure the bytes are on disk: a placeholder in sync returned above.)
+    if let Some(own) = db.place_write(file_id)?
+        && cached_sha256_file_hex(file_id, path)? == own.hash
+    {
+        return Ok(SyncFolderContent::Queued);
     }
     let Some(contract) = db.get_file_contract_state(file_id)? else {
         return Ok(SyncFolderContent::Unknown);

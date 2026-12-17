@@ -631,6 +631,26 @@ impl EngineBridge {
         for (successor, reason) in &landed.parked_successors {
             log_parked(successor, Some(server_file_id.as_str()), *reason);
         }
+        // Drive-complete win-04 (Windows): the copy in the sync folder is settled with this landing, not at a later
+        // tick. A new version of a file this PC already had: when its place holds the bytes that landed (it held
+        // the save, or the upload was sent from it) they are marked in sync, and a file a program replaced becomes
+        // the row's placeholder again; when it does not (a save made in the app whose place could not be taken) the
+        // place is brought to the version now. Off the async workers (it hashes the copy); never a backup's source.
+        #[cfg(target_os = "windows")]
+        if op.kind == OperationKind::UploadVersion
+            && !matches!(claim.map(|claim| claim.origin), Some(crate::state_db::OpOrigin::Backup))
+        {
+            let write_keyed = claim.and_then(|c| c.write.as_ref()).is_some();
+            let place_holds_it = landed.place_held_the_write || !write_keyed;
+            let (db, root, file_id) = (
+                self.db.clone(),
+                sync_root.to_path_buf(),
+                server_file_id.as_str().to_string(),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::windows_cf::own_save::after_landing(&db, &root, &file_id, place_holds_it)
+            });
+        }
         self.record_transfer_done(
             crate::transfer_progress::Direction::Up,
             server_file_id.as_str(),
