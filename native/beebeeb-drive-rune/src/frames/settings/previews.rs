@@ -36,12 +36,8 @@ pub use crate::frames::signin::setup::{Compare, CompareMode};
 use super::drive::{Control, Kept};
 use super::{Dialog, Intent, SettingsUi};
 
-/// The compare view at 1440 (`A-previews-compare-1440`): 900 x 640, hanging from the caption. In a smaller window it
-/// keeps 80 free on each side and 48 under it (`A-previews-compare-960`: 800 x 554).
-pub const SHEET: (f32, f32) = (900.0, 640.0);
-/// Free space on each side of the compare view, and under it.
-const SHEET_SIDE: f32 = 80.0;
-const SHEET_BELOW: f32 = 48.0;
+/// The compare view fills the window's content area (win-18b: its larger view is the window; the board's 900 x 640
+/// sheet hung from the caption). The picture keeps 16:10 inside it.
 /// The photo in the compare view: 16:10, as large as the stage leaves room for.
 pub const PHOTO_RATIO: f32 = 1.6;
 /// One arrow key moves the wipe line this much of the photo's width.
@@ -1249,7 +1245,8 @@ fn compare_view(ui: &SettingsUi, p: &Previews, t: &Theme) -> El {
     let mut foot = row()
         .key("cmp-foot")
         .w_full()
-        .pt(21.0)
+        // Tighter than the 900 x 640 sheet drew it: the picture takes what the window gives.
+        .pt(10.0)
         .pb(12.0)
         .gap(sp::S24)
         .center()
@@ -1301,13 +1298,12 @@ fn compare_view(ui: &SettingsUi, p: &Previews, t: &Theme) -> El {
     // board draws them; the sheet hangs from the caption, centred across the window.
     let sheet = setup::sheet(
         "Compare a preview with the original",
-        SHEET.0,
-        SHEET.1,
+        0.0,
+        0.0,
         col()
             .key("cmp")
             .w_full()
             .h_full()
-            .corners([0.0, 0.0, 14.0, 14.0])
             .fill(stage(t))
             .child(head)
             .child(
@@ -1316,22 +1312,18 @@ fn compare_view(ui: &SettingsUi, p: &Previews, t: &Theme) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .px(48.0)
-                    .pt(6.0)
                     .center()
                     .child(photo(ui, p, t)),
             )
             .child(foot),
         t,
     )
-    // In a smaller window it keeps its free space on each side and under it.
+    // The view takes the whole content area, at any window size.
     .w_full()
-    .max_w(SHEET.0)
-    .shrink();
+    .h_full();
     col()
         .key("scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .px(SHEET_SIDE)
-        .pb(SHEET_BELOW)
         .items_center()
         // The sheet hangs from the caption: its shadow and ring never reach over it.
         .clip_rounded(0.0)
