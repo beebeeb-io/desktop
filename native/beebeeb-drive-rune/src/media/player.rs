@@ -313,7 +313,8 @@ pub const STALL_AFTER_MS: u64 = 500;
 pub struct Net {
     /// The file's size in bytes.
     pub total: u64,
-    /// The furthest byte the helper has had.
+    /// How far the bytes from the file's start were read without a gap of more than [`START_BYTES`]: a read
+    /// further on (the index a phone writes at a `.MOV`'s end, a seek) does not move it (win-13).
     pub fetched: u64,
     /// The rate of the last read, bytes a second; 0 before one.
     pub rate_bps: u64,
@@ -329,9 +330,13 @@ impl Net {
         }
     }
 
-    /// One read of `len` bytes at `offset` that took `took_ms`.
+    /// One read of `len` bytes at `offset` that took `took_ms`. Only a read that continues from the start counts in
+    /// `fetched` (within [`START_BYTES`] of it): before, the index read at a phone `.MOV`'s end set it to the
+    /// file's size, and the bar said the whole file was there while only its two ends were (win-06, cause 2).
     pub fn record_read(&mut self, offset: u64, len: u32, took_ms: u64) {
-        self.fetched = self.fetched.max(offset.saturating_add(u64::from(len))).min(self.total.max(1));
+        if offset <= self.fetched.saturating_add(START_BYTES) {
+            self.fetched = self.fetched.max(offset.saturating_add(u64::from(len))).min(self.total.max(1));
+        }
         let took = took_ms.max(1);
         self.rate_bps = u64::from(len).saturating_mul(1000) / took;
         self.stalled = took_ms >= STALL_AFTER_MS;
@@ -412,9 +417,11 @@ const TICK: Duration = Duration::from_millis(10);
 const OPEN_WAIT_MS: u64 = 10_000;
 /// Every want answered within 5 s.
 const ANSWER_WAIT_MS: u64 = 5_000;
-#[cfg(test)]
+/// The open and the first reads (before the helper starts) within 60 s of the press, else "This file could not be
+/// played." (win-06, cause 1: these had no limit; one took 189 s on a busy PC).
 const OPENING_LIMIT_MS: u64 = 60_000;
-#[cfg(test)]
+/// While the open and the first reads run: no step ended for this long and the line says "Waiting for the network"
+/// in place of the buffering line. Before the size is known, [`STALL_AFTER_MS`] (the buffering line needs it).
 const OPENING_WAITING_AFTER_MS: u64 = 5_000;
 /// The helper's first frame or PCM within 20 s: a cold decoder start on a slow PC took more than 5 s (the Windows test machine, RC1).
 const FIRST_ANSWER_WAIT_MS: u64 = 20_000;

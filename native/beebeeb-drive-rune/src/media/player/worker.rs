@@ -8,17 +8,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use beebeeb_media_protocol::{
-    ErrorCode, FromHelper, KindHint, MAX_ART, MAX_AUDIO_FRAMES, MAX_CHANNELS, MAX_FRAME_H, MAX_FRAME_W,
+    Codec, ErrorCode, FromHelper, KindHint, MAX_ART, MAX_AUDIO_FRAMES, MAX_CHANNELS, MAX_FRAME_H, MAX_FRAME_W,
     MAX_IN_FLIGHT_READS, MAX_RATE, MAX_READ, MAX_SOURCE_SIDE, Opened, Tags, ToHelper, cut_text,
 };
 use beebeeb_office_sandbox::Profile;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::ranged::{self, Progress};
 use super::{
     ANSWER_WAIT_MS, AUDIO_PARTS_PER_SECOND, AudioFactory, BATCH_MAX, Clock, Cmd, DEFAULT_FRAME_MS,
     FIRST_ANSWER_WAIT_MS, HELD_FRAMES, LinkFactory, MAX_DURATION_MS, MediaBytes, MediaItem, MediaOpener,
-    NOW_PLAYING_EVERY_MS, Net, NoSound, OPEN_WAIT_MS, Phase, Player, PlayerHandle, Refusal, SHOW_LATE_AFTER_MS, Slots, TICK,
-    Waker, lock,
+    NOW_PLAYING_EVERY_MS, Net, NoSound, OPEN_WAIT_MS, OPENING_LIMIT_MS, OPENING_WAITING_AFTER_MS, Phase, Player,
+    PlayerHandle, Refusal, SHOW_LATE_AFTER_MS, STALL_AFTER_MS, Slots, TICK, Waker, lock,
 };
 use crate::media::os_controls::{NowPlaying, OsButton};
 use crate::media::refusal_log::{self, Broke};
@@ -136,6 +137,9 @@ pub(super) struct Worker {
     profile: Profile,
     /// How many helpers were started for this item (at most 2).
     starts: u32,
+    /// The codec the first helper named in its `NoSystemDecoder` (the restart's reason): the second helper failing
+    /// before `Opened` is this PC not playing that format, said as such (win-13), not "may be damaged".
+    system_codec: Option<Codec>,
     slots: Arc<Slots>,
     commands: mpsc::Receiver<Cmd>,
     previous: Option<thread::JoinHandle<()>>,
@@ -205,6 +209,7 @@ impl Worker {
             system_on: start.system_on,
             profile: Profile::default(),
             starts: 0,
+            system_codec: None,
             slots: start.slots,
             commands: start.commands,
             previous: start.previous,
@@ -306,12 +311,10 @@ impl Worker {
         if self.slots.cancelled() {
             return Err(Exit::Done);
         }
-        let mut bytes = self.opener.open(&self.item.file_id)?;
-        self.len = bytes.len();
-        self.net = Net::new(self.len);
-        // RE-d: the file's two ends first (the tail chunk, then the head), so a `moov` written at the end gives the
+        // RE-d: the file's two ends first (the head, then the tail chunk), so a `moov` written at the end gives the
         // length now, and the helper's first reads come from the reader's cache (`super::ranged`).
-        let probed = super::ranged::prime_and_probe(bytes.as_mut(), &self.slots.cancel);
+        let (bytes, probed) = self.open_watched()?;
+        self.len = bytes.len();
         self.bytes = Some(bytes);
         self.trace.mark("bytes");
         if self.slots.cancelled() {
@@ -323,6 +326,92 @@ impl Worker {
         self.start_helper()?;
         loop {
             self.tick()?;
+        }
+    }
+
+    /// Opens the item and reads its two ends on a thread of their own ([`ranged::open_and_prime`]) while this one
+    /// shows how far they are (win-06, cause 1: before, the screen stayed black at 0:00 with no line until the helper
+    /// started): the size and the reads as the buffering line as soon as the open answered; "Waiting for the
+    /// network" when nothing came for a while; at [`OPENING_LIMIT_MS`] "This file could not be played.". A stop is
+    /// seen within a tick; the thread's reads end on the run's cancel, and what it opened is dropped with its answer.
+    fn open_watched(&mut self) -> Result<(Box<dyn MediaBytes>, Option<u64>), Exit> {
+        let started = self.clock.now_ms();
+        let progress = Arc::new(Mutex::new(Progress {
+            net: Net::default(),
+            last_ms: started,
+        }));
+        let (done, answer) = mpsc::channel();
+        let (opener, clock, slots, shared) = (
+            Arc::clone(&self.opener),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.slots),
+            Arc::clone(&progress),
+        );
+        let file_id = self.item.file_id.clone();
+        thread::Builder::new()
+            .name("media-open".into())
+            .spawn(move || {
+                let got = ranged::open_and_prime(opener.as_ref(), &file_id, clock.as_ref(), &shared, &slots.cancel);
+                // A run that gave up is gone: what was opened is dropped here.
+                let _ = done.send(got);
+            })
+            .map_err(|_| Exit::Refused(Refusal::CouldNotPlay))?;
+        let mut shown: Option<(Net, bool)> = None;
+        loop {
+            match answer.recv_timeout(TICK) {
+                Ok(got) => {
+                    let (bytes, probed) = got?;
+                    let net = Net {
+                        stalled: false,
+                        ..lock(&progress).net
+                    };
+                    self.net = net;
+                    // The size is on the screen before the helper starts (which can take a while on Windows).
+                    self.publish(|player| {
+                        if let Some(state) = player.shown.as_mut() {
+                            state.net = Net { rate_bps: 0, ..net };
+                            state.buffering = true;
+                        }
+                    })
+                    .ok_or(Exit::Done)?;
+                    self.wake();
+                    return Ok((bytes, probed));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(broke_as(Broke::Read)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if self.slots.cancelled() {
+                return Err(Exit::Done);
+            }
+            let now = self.clock.now_ms();
+            if now.saturating_sub(started) >= OPENING_LIMIT_MS {
+                return Err(broke_as(Broke::Timeout));
+            }
+            let Progress { net, last_ms } = *lock(&progress);
+            let wait = if net.total == 0 {
+                STALL_AFTER_MS
+            } else {
+                OPENING_WAITING_AFTER_MS
+            };
+            let waiting = now.saturating_sub(last_ms) >= wait;
+            // The view draws the buffering line while `buffering` and the size is known, else the stall line.
+            let net = Net {
+                rate_bps: 0,
+                stalled: waiting,
+                ..net
+            };
+            let buffering = !(waiting && net.total > 0);
+            if shown != Some((net, buffering)) {
+                shown = Some((net, buffering));
+                self.publish(|player| {
+                    if let Some(state) = player.shown.as_mut() {
+                        state.net = net;
+                        state.buffering = buffering;
+                    }
+                })
+                .ok_or(Exit::Done)?;
+                self.wake();
+            }
         }
     }
 
@@ -370,11 +459,30 @@ impl Worker {
             && let Some(profile) = profile_for_file_with(self.system_on, Some(codec))
         {
             refusal_log::started_again(matches!(profile, Profile::SystemDecoder { hevc: true }));
+            self.system_codec = Some(codec);
             return self.restart_in(profile);
         }
         refusal_log::helper_error(code);
         refusal_log::helper_error_at(self.profile != Profile::NoCapabilities, self.opened.is_some());
-        Err(Exit::Refused(refusal_of(code)))
+        match code {
+            // This side's read failed: not the format's fault.
+            ErrorCode::ReadFailed => Err(Exit::Refused(refusal_of(code))),
+            code => Err(self.helper_failed(Exit::Refused(refusal_of(code)))),
+        }
+    }
+
+    /// `failed`, unless it says "could not be played" of the helper restarted in the system decoder's profile for a
+    /// codec, failing before `Opened` (an error, an exit, no `Opened` in time): then this PC cannot play that format,
+    /// and the refusal says so with "Open in default app" (win-13: "can't play this format", not "may be damaged").
+    fn helper_failed(&self, failed: Exit) -> Exit {
+        match (&failed, self.system_codec) {
+            (Exit::Refused(Refusal::CouldNotPlay), Some(codec))
+                if self.opened.is_none() && self.profile != Profile::NoCapabilities =>
+            {
+                Exit::Refused(Refusal::NoSystemDecoder(codec))
+            }
+            _ => failed,
+        }
     }
 
     /// Kills the helper, then starts the new one in `profile` and sends `Open` again: the same length and hint, the
@@ -456,11 +564,10 @@ impl Worker {
                 Err(LinkError::Timeout) => break,
                 Err(gone @ (LinkError::Gone | LinkError::Protocol(_))) => {
                     batch.iter_mut().for_each(wipe_answer);
-                    return Err(broke_as(if gone == LinkError::Gone {
-                        Broke::Gone
-                    } else {
-                        Broke::Protocol
-                    }));
+                    if gone == LinkError::Gone {
+                        return Err(self.helper_failed(broke_as(Broke::Gone)));
+                    }
+                    return Err(broke_as(Broke::Protocol));
                 }
             }
             wait = Duration::ZERO;
@@ -793,7 +900,10 @@ impl Worker {
         let opened_late = self.opened_by.is_some_and(|by| now > by);
         let video_late = self.want_video.as_ref().is_some_and(|want| now > want.by);
         let audio_late = self.want_audio.as_ref().is_some_and(|want| now > want.by);
-        if opened_late || video_late || audio_late {
+        if opened_late {
+            return Err(self.helper_failed(broke_as(Broke::Timeout)));
+        }
+        if video_late || audio_late {
             return Err(broke_as(Broke::Timeout));
         }
         Ok(())
