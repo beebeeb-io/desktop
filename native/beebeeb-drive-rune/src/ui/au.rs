@@ -494,6 +494,8 @@ pub struct BannerSpacing {
     pub pad: f32,
     pub icon: f32,
     pub gap: f32,
+    /// The body text style.
+    pub text: TextStyle,
 }
 
 impl BannerSpacing {
@@ -502,12 +504,14 @@ impl BannerSpacing {
         pad: 13.0,
         icon: 16.0,
         gap: 10.0,
+        text: type_au::BANNER_TEXT,
     };
     /// The settings notice (A-password-1440): the words start 48 from the card edge, icon 20.
     pub const SETTINGS: Self = Self {
         pad: 16.0,
         icon: 20.0,
         gap: 12.0,
+        text: TextStyle::new(12.0, 400.0).lh(17.0),
     };
 }
 
@@ -535,7 +539,7 @@ pub fn banner_spaced(
     }
     if let Some(body) = body {
         words = words.child(
-            kit::label(format!("{key}-text"), body, type_au::BANNER_TEXT, t.text_secondary)
+            kit::label(format!("{key}-text"), body, sp.text, t.text_secondary)
                 .wrap()
                 .w_full(),
         );
