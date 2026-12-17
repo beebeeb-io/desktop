@@ -409,6 +409,46 @@ fn the_compare_view_stacks_wipes_and_flips() {
     assert!(find(&rt, "cmp-tag-0").is_some() && find(&rt, "cmp-tag-1").is_none());
 }
 
+/// Item I: pressing or dragging on the picture moves the wipe line to the pointer, also past the picture's edge.
+#[test]
+fn the_wipe_line_follows_the_pointer_over_the_picture() {
+    let mut state = init();
+    assert!(super::scene("A-previews-compare", &mut state));
+    let env = Env {
+        system_dark: false,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(state, view, (1440.0, 900.0), env);
+    rt.on_key = Some(host::on_key);
+    rt.poll = Some(host::poll);
+    rt.frame(0.0);
+    settle(&mut rt);
+    let photo = rect(&rt, "cmp-photo");
+    let at = |share: f32| (photo[0] + photo[2] * share, photo[1] + photo[3] * 0.5);
+    let wipe = |rt: &Runtime<State>| rt.state.settings.previews.compare.wipe;
+    let (x0, y0) = at(0.5);
+    rt.pointer_move(x0, y0);
+    rt.frame(0.0);
+    rt.pointer_down(x0, y0);
+    rt.frame(0.0);
+    for share in [0.4, 0.3, 0.2] {
+        let (x, y) = at(share);
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!((wipe(&rt) - share).abs() < 0.01, "line at {share}: {}", wipe(&rt));
+    }
+    // Out of the picture on the left: the line stops at its edge.
+    rt.pointer_move(photo[0] - 60.0, y0);
+    rt.frame(0.0);
+    assert!(wipe(&rt) < 0.01, "left of the picture: {}", wipe(&rt));
+    let (x, y) = at(0.8);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!((wipe(&rt) - 0.8).abs() < 0.01, "{}", wipe(&rt));
+}
+
 /// A-previews-compare-1440 and -960: the sheet is 900 x 640 and keeps 80 free on each side and 48 under it in a small
 /// window (800 x 554); the photo is 16:10 and the wipe line sits at half of it.
 #[test]
