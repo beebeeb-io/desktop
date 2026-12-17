@@ -66,26 +66,6 @@ fn answered(source: &dyn AccountSource, pane: Pane) -> bool {
     source.pane_state(pane) != PaneState::Unwired
 }
 
-/// The page asked for with the confirm over it, as the window draws it today: the page only (the confirm is
-/// [`page`]'s second part).
-pub fn pane(source: &dyn AccountSource, t: &Theme) -> El {
-    let render = RENDER.with(Cell::get);
-    if let Some(forced) = render.state {
-        return state(source, forced, t);
-    }
-    page(
-        source,
-        None,
-        &SigningOut::default(),
-        "",
-        &Local {
-            deletion_cancelled: render.cancelled,
-        },
-        t,
-    )
-    .0
-}
-
 fn header() -> Header<'static> {
     Header::new("Account").description("Your details, your plan and the apps that use this account.")
 }
@@ -312,6 +292,10 @@ pub fn page(
     t: &Theme,
 ) -> (El, Option<El>) {
     let render = RENDER.with(Cell::get);
+    // A scene's forced state (A-account-loading, -error, -ended) is the page's own state, as in [`pane`].
+    if let Some(forced) = render.state {
+        return (state(source, forced, t), None);
+    }
     let products = source.products();
     let apps_signed_in: Vec<&str> = products
         .iter()
@@ -338,7 +322,7 @@ pub fn page(
             t,
         ));
     }
-    if local.deletion_cancelled {
+    if local.deletion_cancelled || render.cancelled {
         body.push(notice(
             "notice-account-cancelled",
             Notice {

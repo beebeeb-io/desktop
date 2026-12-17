@@ -553,6 +553,10 @@ fn confirm_ask(ui: &mut AccountUi) -> Option<&'static str> {
     match answer {
         Ok(Deletion::None) => {
             ui.dialog = None;
+            // Cancelled: Account says so above its first card until the person leaves it.
+            if ask == DeletionAsk::Cancel {
+                ui.pages.overview.deletion_cancelled = true;
+            }
             Some(match ask {
                 DeletionAsk::Cancel => "DW-A51",
                 DeletionAsk::Undo => "DW-A83",

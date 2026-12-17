@@ -56,12 +56,12 @@ use crate::State;
 use crate::shell::app::{Event, Screen, SettingsPage, SettingsPane};
 use crate::shell::{host, instance, placeholder, registry};
 use crate::theme::tokens::{self, Theme};
-use crate::ui::{caption, focus, settings_controls as controls, settings_shell as shell};
+use crate::ui::{caption, focus, settings_shell as shell};
 
 /// The F6 stops of the settings window: its sidebar and its page.
 pub const SIDEBAR_PANE: &str = "settings-sidebar";
 pub const PAGE_PANE: &str = "settings-page";
-use rune::{Align, Cx, El, Key, KeyEvent, Side, Tx, col, row};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, row};
 
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
 use drive::{DriveSettings, Kept};
@@ -104,6 +104,10 @@ pub enum MenuKind {
     Channel,
     /// Bandwidth › Limits › Upload, Download (DW-0785d).
     SpeedLimit(bandwidth_data::Direction),
+    /// Storage › Storage location › Store new files in (DW-0788): the places menu. The page draws it from its own
+    /// state (`pages.storage_location`, the places come from the source), so it has no labels here;
+    /// `toggle_menu`, `choose` and the keys in `on_key` work on that state.
+    Location,
 }
 
 impl MenuKind {
@@ -112,6 +116,7 @@ impl MenuKind {
             Self::Theme => ThemeChoice::ALL.iter().map(|c| c.label()).collect(),
             Self::Channel => Channel::ALL.iter().map(|c| c.label()).collect(),
             Self::SpeedLimit(_) => bandwidth_data::PRESET_LABELS.to_vec(),
+            Self::Location => Vec::new(),
         }
     }
     pub fn name(self) -> &'static str {
@@ -120,6 +125,7 @@ impl MenuKind {
             Self::Channel => "Release channel",
             Self::SpeedLimit(bandwidth_data::Direction::Upload) => "Upload limit",
             Self::SpeedLimit(bandwidth_data::Direction::Download) => "Download limit",
+            Self::Location => "Store new files in",
         }
     }
     /// The key of the point in the menu's own row where its top-left corner goes
@@ -131,6 +137,7 @@ impl MenuKind {
             Self::Channel => "item-1-1-menu-at",
             Self::SpeedLimit(bandwidth_data::Direction::Upload) => bandwidth::UPLOAD_MENU_AT,
             Self::SpeedLimit(bandwidth_data::Direction::Download) => bandwidth::DOWNLOAD_MENU_AT,
+            Self::Location => "row-location-where-menu-at",
         }
     }
 }
@@ -284,6 +291,7 @@ impl SettingsUi {
         self.pane = pane;
         self.bandwidth.tip = None;
         self.menu = None;
+        self.pages.storage_location.open = false;
         self.dialog = None;
         self.toast = None;
         self.more.help = support::HelpUi::default();
@@ -374,11 +382,19 @@ impl SettingsUi {
             MenuKind::SpeedLimit(direction) => {
                 bandwidth::chosen(self, direction).unwrap_or(bandwidth_data::PRESETS.len())
             }
+            MenuKind::Location => self.source.locations().map_or(0, |l| l.chosen),
         }
     }
 
     /// Open the menu on its current choice, or close it.
     pub fn toggle_menu(&mut self, kind: MenuKind) {
+        // The places menu is the page's own state.
+        if kind == MenuKind::Location {
+            let hot = self.chosen(kind);
+            let page = &mut self.pages.storage_location;
+            (page.open, page.hot) = (!page.open, hot);
+            return;
+        }
         self.menu = match self.menu {
             Some(open) if open.kind == kind => None,
             _ => Some(Menu {
@@ -406,48 +422,61 @@ impl SettingsUi {
                     self.drive.set_speed_limit(direction, *limit);
                 }
             }
+            // A place that cannot take files is no choice: the source refuses it.
+            MenuKind::Location => self.choose_location(index),
         }
+        self.pages.storage_location.open = false;
         self.menu = None;
     }
+}
+
+/// The Menu key and Shift+F10: the keys that open the menu of the control in hand.
+fn asks_menu(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    match ev.key {
+        Key::ContextMenu => true,
+        Key::Function(10) => m.shift && !m.ctrl && !m.alt && !m.cmd,
+        _ => false,
+    }
+}
+
+/// The places menu's keys while it is open: arrows, Home, End, Enter (a live place), Esc and Tab close it.
+fn location_key(ui: &mut SettingsUi, ev: &KeyEvent) -> bool {
+    let last = ui.source.locations().map_or(0, |l| l.choices.len().saturating_sub(1));
+    let hot = ui.pages.storage_location.hot;
+    let hot = match ev.key {
+        Key::Down => (hot + 1).min(last),
+        Key::Up => hot.saturating_sub(1),
+        Key::Home => 0,
+        Key::End => last,
+        Key::Enter => {
+            ui.choose(MenuKind::Location, hot);
+            return true;
+        }
+        Key::Escape => {
+            ui.pages.storage_location.open = false;
+            return true;
+        }
+        Key::Tab => {
+            ui.pages.storage_location.open = false;
+            return false;
+        }
+        _ => return false,
+    };
+    ui.pages.storage_location.hot = hot;
+    true
 }
 
 /// A pop-up row's keys beyond its press: the Menu key and Shift+F10 open its menu (the row's
 /// choices), as on Windows.
 pub fn menu_keys(row: El, kind: MenuKind) -> El {
     row.on_key(move |s: &mut State, ev: &KeyEvent, _: &mut Tx| {
-        let m = ev.mods;
-        let asks = match ev.key {
-            Key::ContextMenu => true,
-            Key::Function(10) => m.shift && !m.ctrl && !m.alt && !m.cmd,
-            _ => false,
-        };
+        let asks = asks_menu(ev);
         if asks && s.settings.menu.is_none_or(|open| open.kind != kind) {
             s.settings.toggle_menu(kind);
         }
         asks
     })
-}
-
-/// The menu `kind`, when it is the open one: its top-left corner on the point its row marks
-/// (`MenuKind::anchor`), so it stays with its pop-up button wherever the row is drawn.
-pub fn menu_overlay(ui: &SettingsUi, kind: MenuKind, t: &Theme) -> Option<El> {
-    let open = ui.menu.filter(|m| m.kind == kind)?;
-    let chosen = ui.chosen(kind);
-    let items = kind
-        .labels()
-        .into_iter()
-        .enumerate()
-        .map(|(i, label)| {
-            controls::menu_item(0, i, label, i == chosen, i == open.hot, t)
-                .on_press(move |s: &mut State| s.settings.choose(kind, i))
-        })
-        .collect();
-    Some(
-        controls::menu(0, kind.name(), 130.0, items, t)
-            .focus_group()
-            .anchored(kind.anchor(), Side::Bottom, Align::Start, 0.0)
-            .modal(true, |s: &mut State| s.settings.menu = None),
-    )
 }
 
 /// The frames of this group that are built: the id, and what shows it on a fresh `State`.
@@ -595,6 +624,8 @@ const BOARD_FRAMES: &[(&str, fn(&mut State))] = &[
         open_on(s, "DW-0744");
         // The board asks about 2K, the format as it is.
         s.settings.choose_previews(Some(previews::PreviewSize::K2), None);
+        // The question with the cost, as the board draws it.
+        s.settings.ask_apply();
     }),
     ("DW-0745", |s| {
         open_on(s, "DW-0744");
@@ -612,6 +643,7 @@ pub const FRAMES: &[(&str, fn(&mut State))] = crate::join_scenes!(
     scenes::finder::SCENES,
     scenes::general::SCENES,
     scenes::insights::SCENES,
+    scenes::keep::SCENES,
     scenes::notifications::SCENES,
     scenes::previews::SCENES,
     scenes::recent::SCENES,
@@ -752,7 +784,7 @@ pub fn frame_of(target: AlertTarget) -> &'static str {
 fn shell_pane(section: Pane) -> SettingsPane {
     match section {
         Pane::Notifications | Pane::Recent => SettingsPane::Notifications,
-        Pane::Storage | Pane::Insights => SettingsPane::Storage,
+        Pane::Storage | Pane::Insights | Pane::StorageLocation => SettingsPane::Storage,
         Pane::Sync | Pane::Finder => SettingsPane::SyncAndFileExplorer,
         Pane::Bandwidth => SettingsPane::Bandwidth,
         Pane::Previews => SettingsPane::ThumbnailsAndPreviews,
@@ -873,9 +905,9 @@ impl Pane {
     /// The sidebar section a pane belongs to (a pane opened from General stays under General).
     pub fn section(self) -> Pane {
         match self {
-            Pane::General | Pane::About | Pane::StorageLocation | Pane::Diagnostics => Pane::General,
+            Pane::General | Pane::About | Pane::Diagnostics => Pane::General,
             Pane::Notifications | Pane::Recent => Pane::Notifications,
-            Pane::Storage | Pane::Insights => Pane::Storage,
+            Pane::Storage | Pane::Insights | Pane::StorageLocation => Pane::Storage,
             Pane::Sync | Pane::Finder => Pane::Sync,
             Pane::Bandwidth => Pane::Bandwidth,
             Pane::Previews => Pane::Previews,
@@ -991,8 +1023,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     sync(s);
     let ui = &mut s.settings;
+    if ui.pane == Pane::StorageLocation {
+        if ui.pages.storage_location.open {
+            return location_key(ui, ev);
+        }
+        // The page's one pop-up: the Menu key opens it (when the places are known).
+        if asks_menu(ev) && ui.source.locations().is_some() {
+            ui.toggle_menu(MenuKind::Location);
+            return true;
+        }
+    }
     if let Some(Menu { kind, hot }) = ui.menu {
-        let last = kind.labels().len() - 1;
+        let last = kind.labels().len().saturating_sub(1);
         let hot = match ev.key {
             Key::Down => (hot + 1).min(last),
             Key::Up => hot.saturating_sub(1),
@@ -1016,6 +1058,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     match ev.key {
+        // The report and Get help close as their Cancel does: a crash record already saved is not kept for the next.
+        Key::Escape if matches!(ui.dialog, Some(Dialog::ReportProblem | Dialog::GetHelp)) => {
+            diagnostics::close(s);
+            true
+        }
         Key::Escape if ui.dialog.is_some() => {
             ui.dialog = None;
             true

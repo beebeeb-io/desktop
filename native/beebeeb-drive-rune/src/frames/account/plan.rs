@@ -1,12 +1,7 @@
 //! The plan has no dialog any more (ACC-05): the plan card on Account shows the facts and ends with Manage on
-//! beebeeb.io. `DW-0708` still arrives (a link to it lands on Account), so `arrive` closes it; `PLAN_PAGE` is the
-//! address name the card opens. `overlay` stays only until the lane's `mod.rs` stops calling it; `arrive` never
-//! leaves `Dialog::Plan` open, so it is never drawn.
+//! beebeeb.io. `DW-0708` still arrives (a link to it lands on Account), so `arrive` closes `Dialog::Plan` if a
+//! caller left it open; `PLAN_PAGE` is the address name the card opens.
 
-use crate::theme::tokens::Theme;
-use rune::{el, El};
-
-use super::source::PlanDetails;
 use super::{AccountUi, Dialog};
 
 /// The name the shell holds the plan page's address under (`Intent::Web`).
@@ -18,9 +13,4 @@ pub fn arrive(ui: &mut AccountUi) -> bool {
         ui.dialog = None;
     }
     false
-}
-
-/// Nothing: the plan dialog is gone.
-pub fn overlay(_plan: &PlanDetails, _t: &Theme) -> El {
-    el().key("plan-dialog-gone")
 }

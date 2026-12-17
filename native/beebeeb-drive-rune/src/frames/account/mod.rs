@@ -102,7 +102,15 @@ impl Pane {
     /// The sidebar section a pane belongs to.
     pub fn section(self) -> SettingsPane {
         match self {
-            Pane::Account | Pane::Name | Pane::Email | Pane::EmailCode => SettingsPane::Account,
+            Pane::Account
+            | Pane::Name
+            | Pane::Email
+            | Pane::EmailCode
+            | Pane::Delete
+            | Pane::DeleteFactor
+            | Pane::DeleteLink
+            | Pane::DeleteScheduled
+            | Pane::DeleteUndone => SettingsPane::Account,
             Pane::Sessions => SettingsPane::DevicesAndSessions,
             _ => SettingsPane::Security,
         }
@@ -156,7 +164,8 @@ impl Pane {
     pub fn parent(self) -> Option<&'static str> {
         match self {
             Pane::Account | Pane::Security | Pane::Sessions => None,
-            Pane::Name | Pane::Email => Some("DW-A51"),
+            // The delete steps are under Account (their sidebar page lights Account), not under Sign-in and security.
+            Pane::Name | Pane::Email | Pane::Delete | Pane::DeleteLink | Pane::DeleteScheduled => Some("DW-A51"),
             Pane::EmailCode => Some("DW-A65"),
             Pane::BackupCodes => Some("DW-A71"),
             Pane::DeleteFactor => Some("DW-A58"),
@@ -186,7 +195,9 @@ pub enum Dialog {
     RemovePasskey(String),
     /// Leaving the backup codes without "I've saved them" (DW-A70's rule).
     LeaveCodes,
-    /// The plan, read only, over Account (DW-0708).
+    /// No longer opens or draws: the plan card is on the Account page (`DW-0708` lands on Account). Kept only until
+    /// the tests that name it are rewritten.
+    #[allow(dead_code)]
     Plan,
     /// The menu of App lock's delays (DW-0716): the item under the pointer or the keys.
     LockDelay(Option<usize>),
@@ -354,8 +365,14 @@ impl AccountUi {
     }
 
     pub fn show(&mut self, pane: Pane) {
+        // "Deletion cancelled" is said above Account's first card until the person leaves the page.
+        if pane != Pane::Account {
+            self.pages.overview.deletion_cancelled = false;
+        }
         self.pane = pane;
         self.dialog = None;
+        // Passkeys' "Add a passkey" dialog is open only on its page.
+        passkeys::set_adding(false);
     }
 }
 
@@ -583,6 +600,34 @@ fn unbuilt_pane(pane: Pane, t: &Theme) -> El {
     set::pane(vec![set::heading(title, None, None, t), notice], t)
 }
 
+/// The pane in a state that is not its content, in the page's own shape where it has one (Account, Devices and
+/// sessions, Sign-in activity), else the lane's generic one ([`state_pane`]).
+fn state_page(pane: Pane, state: source::PaneState, source: &dyn AccountSource, form: &form::Form, t: &Theme) -> El {
+    // Pages with a state of their own: Account's, the devices' and the sign-in activity's, each in its own shape.
+    match pane {
+        Pane::Account => return overview::state(source, state, t),
+        Pane::Sessions => {
+            if let Some(page) = sessions::state_page(state, t) {
+                return page;
+            }
+        }
+        Pane::Activity if matches!(state, source::PaneState::Loading | source::PaneState::Failed) => {
+            let shown = if state == source::PaneState::Loading {
+                activity::Shown::Loading
+            } else {
+                activity::Shown::Failed
+            };
+            // The page draws what its switch says: set for this draw, then back to the log.
+            activity::render_as(shown);
+            let (page, _) = activity::pane(source, form, None, t);
+            activity::render_as(activity::Shown::Log);
+            return page;
+        }
+        _ => {}
+    }
+    state_pane(pane, state, t)
+}
+
 /// The pane in a state that is not its content: asked and not answered, nobody signed in, the session ended,
 /// or the read failed. Nothing of an account is in it.
 fn state_pane(pane: Pane, state: source::PaneState, t: &Theme) -> El {
@@ -639,8 +684,9 @@ fn local(frame: &str) -> Option<(Pane, Option<Dialog>)> {
     Some(match frame {
         "DW-A51" => (Pane::Account, None),
         "DW-A52" => (Pane::Security, None),
-        "DW-A57" => (Pane::Security, Some(Dialog::SignOutApp)),
-        "DW-A57a" => (Pane::Security, Some(Dialog::SignOutAllApps)),
+        // The sign-out rows are on Account now: their confirms open over it (A-account-signout*).
+        "DW-A57" => (Pane::Account, Some(Dialog::SignOutApp)),
+        "DW-A57a" => (Pane::Account, Some(Dialog::SignOutAllApps)),
         // The checkup is on the page itself now: its ids lead there, so a link to one still arrives.
         "DW-A84" | "DW-A84a" => (Pane::Security, None),
         "DW-A55" => (Pane::Sessions, None),
@@ -660,7 +706,8 @@ fn local(frame: &str) -> Option<(Pane, Option<Dialog>)> {
         "DW-A81" => (Pane::DeleteLink, None),
         "DW-A82" => (Pane::DeleteScheduled, None),
         "DW-A83" => (Pane::DeleteUndone, None),
-        "DW-0708" => (Pane::Account, Some(Dialog::Plan)),
+        // The plan has no dialog: its card is on the Account page.
+        "DW-0708" => (Pane::Account, None),
         // The menu opens on the current choice (`app_lock::arrive`).
         "DW-0716" => (Pane::Security, Some(Dialog::LockDelay(None))),
         "DW-0716b" => (Pane::Security, None),
@@ -903,11 +950,11 @@ const BOARD_FRAMES: &[(&str, SceneFn)] = &[
 /// The board frames, then each page's own scenes (`scenes/<page>.rs`), as one list.
 pub const FRAMES: &[(&str, SceneFn)] = crate::join_scenes!(
     BOARD_FRAMES,
+    scenes::account::SCENES,
     scenes::activity::SCENES,
     scenes::approve::SCENES,
     scenes::delete::SCENES,
     scenes::forms::SCENES,
-    scenes::overview::SCENES,
     scenes::passkeys::SCENES,
     scenes::security_overview::SCENES,
     scenes::sessions::SCENES,
@@ -1003,14 +1050,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (pane_el, overlay) = match pane {
         // Nothing answers for it: said inside the settings shell, where the sidebar leads back.
         _ if state == source::PaneState::Unwired => (unbuilt_pane(pane, &t), None),
-        _ if state != source::PaneState::Ready => (state_pane(pane, state, &t), None),
-        Pane::Account => (
-            overview::pane(source, &t),
-            dialog
-                .filter(|d| **d == Dialog::Plan)
-                .and_then(|_| source.plan_details())
-                .map(|plan| plan::overlay(&plan, &t)),
-        ),
+        _ if state != source::PaneState::Ready => (state_page(pane, state, source, form, &t), None),
+        Pane::Account => overview::page(source, dialog, &ui.signing_out, &ui.unsaved_name, &ui.pages.overview, &t),
         Pane::Security => {
             let (page, over) = security_overview::pane(source, dialog, &ui.signing_out, &ui.unsaved_name, s.shell.hide_from_capture(), &t);
             (page, over.or_else(|| app_lock_password::over(source, form, dialog, &t)))
@@ -1139,6 +1180,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return true;
     }
     if s.account.form.renaming.take().is_some() {
+        return true;
+    }
+    // Passkeys' "Add a passkey" dialog: Esc closes it and wipes the password typed into it.
+    if s.account.pane == Pane::Passkeys && passkeys::adding() {
+        passkeys::set_adding(false);
+        form::arrive(&mut s.account);
         return true;
     }
     if s.account.pane == Pane::BackupCodes {

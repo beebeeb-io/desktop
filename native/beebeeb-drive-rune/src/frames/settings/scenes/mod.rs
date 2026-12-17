@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod finder;
 pub mod general;
 pub mod insights;
+pub mod keep;
 pub mod notifications;
 pub mod previews;
 pub mod recent;

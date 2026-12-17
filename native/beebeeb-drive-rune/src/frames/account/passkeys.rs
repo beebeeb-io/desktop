@@ -37,11 +37,11 @@ thread_local! {
     static RENDER_PASSWORD: Cell<bool> = const { Cell::new(false) };
 }
 
-fn adding() -> bool {
+pub(super) fn adding() -> bool {
     ADDING.with(Cell::get)
 }
 
-fn set_adding(on: bool) {
+pub(super) fn set_adding(on: bool) {
     ADDING.with(|c| c.set(on));
 }
 
