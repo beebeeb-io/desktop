@@ -86,7 +86,7 @@ fn a_flat_session_of_another_account_never_takes_the_local_data() {
 
     assert_eq!(
         gate,
-        GateState::ScreenLocked,
+        GateState::Ready,
         "the precondition: the flat session moved into the slot and opened with its key"
     );
     assert_eq!(start, Err(SyncStartRefused::OtherAccountsData));
