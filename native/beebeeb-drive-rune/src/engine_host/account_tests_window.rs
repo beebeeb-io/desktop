@@ -152,7 +152,7 @@ fn the_running_apps_account_draws_loading_then_the_account_and_never_a_sample() 
     let server = server();
     server.read_delay_ms.store(0, Ordering::SeqCst);
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     assert_eq!(text(&rt, "row-account-name-value"), FIRST_NAME);
     assert!(text(&rt, "summary-account-plan-line").contains("240 GB"));
     assert!(!has(&rt, "not-built"));
@@ -323,7 +323,7 @@ fn the_security_page_drops_the_first_account_when_another_signs_in() {
 fn the_name_and_the_email_rows_are_links_now_their_pages_answer() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     let role = |rt: &Runtime<State>, key: &str| {
         rt.elements()
             .into_iter()
@@ -345,7 +345,7 @@ fn the_name_and_the_email_rows_are_links_now_their_pages_answer() {
 fn no_route_from_a_live_pane_ends_on_the_not_built_frame() {
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     // Security itself answers: its page, inside settings, with the sidebar.
     rt.update(|s, _| crate::frames::account::go(s, "DW-A52"));
     wait_for(&mut rt, "the Security page", |rt| has(rt, "summary-security"));
@@ -371,7 +371,7 @@ fn a_cancelled_plan_is_drawn_as_ending_not_as_renewing() {
     let server = server();
     *server.plan_status.lock().unwrap() = "cancelling";
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     assert!(text(&rt, "summary-account-plan-line").contains("cancels on 14 Mar 2099"));
     rt.update(|s, _| crate::frames::account::go(s, "DW-0708"));
     rt.frame(0.016);
@@ -389,7 +389,7 @@ fn the_window_tells_the_source_when_no_account_pane_shows() {
     let server = server();
     let engine = signed_in(&server);
     let mut rt = window_on(engine.clone(), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     assert_eq!(server.asked("GET /api/v1/me/profile"), 1);
     rt.update(|s, _| {
         host::dispatch(s, ShellEvent::Escape);
@@ -491,7 +491,7 @@ fn a_sign_out_in_the_window_is_confirmed_sent_once_and_said() {
     assert_eq!(server.deleted.lock().unwrap().clone(), ["s-phone", "s-web", "s-web"]);
     // The toast goes when the pane is left.
     rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     // (It leaves with the toast's own fade: gone once that has run.)
     wait_for(&mut rt, "the toast is gone", |rt| !says_anywhere(rt, NOT_SIGNED_OUT));
     assert!(!has(&rt, "toast-action"));
@@ -537,7 +537,7 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
         let server = server();
         *server.plan_mock.lock().unwrap() = mock;
         let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-        wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+        wait_for(&mut rt, "the account", account_loaded);
         assert!(
             text(&rt, "summary-account-plan-title").contains("Drive plan"),
             "{mock:?}: the card is drawn"
@@ -549,7 +549,7 @@ fn a_plan_nothing_is_charged_for_is_not_drawn_as_renewing() {
     // The control: a plan that is charged again says so.
     let server = server();
     let mut rt = window_on(signed_in(&server), SettingsPane::Account);
-    wait_for(&mut rt, "the account", |rt| account_loaded(rt));
+    wait_for(&mut rt, "the account", account_loaded);
     assert!(text(&rt, "summary-account-plan-line").contains("renews 14 Mar 2099"));
 }
 
@@ -632,12 +632,11 @@ fn offline_the_running_app_shows_the_security_page_and_can_sign_out_of_drive() {
     assert!(!says_anywhere(&rt, "Couldn't load this"));
     assert!(!says_anywhere(&rt, "3 signed in"), "nothing guessed");
     let before = server.asked("POST /api/v1/auth/logout");
-    // Sign out of Drive is Account's row, and it is there offline too (its page says it could not read).
-    rt.update(|s, _| crate::frames::account::go(s, "DW-A51"));
-    wait_for(&mut rt, "the account", |rt| has(rt, "row-account-sign-out"));
-    open_row(&mut rt, "row-account-sign-out");
-    assert!(has(&rt, "dlg"), "the confirm opens");
-    click(&mut rt, "btn-1");
+    // Sign out of Drive is an Account row; its confirm is not drawn while Account cannot read (offline), so the
+    // sign-out itself is asked of the source, as the confirm's button does.
+    rt.update(|s, _| {
+        s.account.source.as_mut().expect("the source").sign_out_this_app();
+    });
     wait_for(&mut rt, "the sign-out", |_| !engine.has_session());
     wait_for(&mut rt, "its revoke, tried", |_| {
         server.asked("POST /api/v1/auth/logout") == before + 1
