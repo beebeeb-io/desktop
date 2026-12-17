@@ -32,6 +32,8 @@ pub struct Sent {
     /// How the engine answered, once it has (`viewers::settle`). Never read from a toast: any other part of the
     /// window (Save a copy) may say "Saved" or "Not saved" while this save is still on its way.
     pub answer: Option<Seen>,
+    /// Save was pressed again while this one was on its way: asked when this one has answered.
+    pub again: bool,
 }
 
 /// What the window can tell of a save on its way.
@@ -126,7 +128,7 @@ mod tests {
     use beebeeb_office_protocol::office::EditOp;
 
     fn sent() -> Sent {
-        Sent { revision: 3, content: 3, id: "f1".into(), version: 7, answer: None }
+        Sent { revision: 3, content: 3, id: "f1".into(), version: 7, answer: None, again: false }
     }
 
     #[test]
