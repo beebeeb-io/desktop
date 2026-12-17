@@ -173,13 +173,14 @@ mod use_rows_tests {
         let kinds: Vec<KindShare> = names.iter().map(|name| share(name, "1 GB \u{b7} 2 files")).collect();
         let rows = use_rows(&kinds);
         let titles: Vec<&str> = rows.iter().map(|(_, title, _)| *title).collect();
-        assert_eq!(titles, ["Backups", "Photos and media", "Documents", "Other files"]);
-        assert_eq!(rows.len(), kinds.len(), "a row for every kind");
+        // Documents and Other are both the Files row: one row, the sum.
+        assert_eq!(titles, ["Backups", "Photos and media", "Documents"]);
+        assert_eq!(rows[2].2, "2 GB", "Documents + Other");
         for (i, title) in titles.iter().enumerate() {
             assert!(!titles[..i].contains(title), "{title} is drawn twice");
         }
         assert!(
-            rows.iter().all(|(_, _, size)| size == "1 GB"),
+            rows[..2].iter().all(|(_, _, size)| size == "1 GB"),
             "the size, without the count"
         );
         // Only "Other" is the rest.
