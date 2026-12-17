@@ -383,6 +383,8 @@ async fn regression_1640_range_fetches_across_a_tick_and_a_web_save_never_replac
     let fetch = bridge.hydrate_file_to_memory(file).await.unwrap();
     assert_eq!(fetch.version.as_ref().unwrap().version, 2);
     drop(fetch);
+    // Win-20: the row is local only once the transfer into the placeholder ended whole.
+    bridge.mark_transferred_local(file).unwrap();
     assert_eq!(bridge.db.fetched_content(file).unwrap(), Some((1, None)));
     let local = sync_root.join("notes.txt");
     std::fs::write(&local, b"ranges of one and two, then edited").unwrap();
