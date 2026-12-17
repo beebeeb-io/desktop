@@ -136,7 +136,7 @@ pub(crate) fn words_of(notice: &Notice) -> Words {
 }
 
 /// Whether `notice` is shown under `switches`, and the words if so: the one decision both OSes act on.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn to_show(notice: &Notice, switches: &Switches) -> Option<Words> {
     let kind = kind_of(notice);
     wanted(kind, switches).then(|| words(kind))
