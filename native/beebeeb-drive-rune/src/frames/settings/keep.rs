@@ -87,6 +87,7 @@ impl Folder {
         if self.kept {
             self.mb
         } else {
+            // fold from +0.0: `Sum` of nothing is -0.0, which prints as "-0.0 MB".
             self.children.iter().map(Folder::kept_mb).sum()
         }
     }
@@ -94,6 +95,7 @@ impl Folder {
 
 /// "1.4 GB", "27.8 MB": a size as the tree says it.
 pub fn size(mb: f32) -> String {
+    // A size is never negative and never "-0.0" (rounding, an empty sum).
     if mb >= 1000.0 {
         format!("{:.1} GB", mb / 1000.0)
     } else {
@@ -685,4 +687,33 @@ pub fn question(ui: &SettingsUi, first: usize, t: &Theme) -> El {
         t,
     )
     .modal(false, |s: &mut State| s.settings.dialog = Some(Dialog::Keep))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(id: &str, mb: f32) -> Folder {
+        Folder {
+            id: id.into(),
+            name: id.into(),
+            count: String::new(),
+            mb,
+            kept: false,
+            expandable: false,
+            open: false,
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn keeping_and_unkeeping_a_folder_reads_zero_mb_never_negative() {
+        let mut d = KeepDraft::of(vec![folder("a", 12.3), folder("b", 4.0)], 16.3);
+        d.toggle("a");
+        d.toggle("a");
+        assert_eq!(size(d.kept_mb()), "0.0 MB");
+        assert_eq!(size(16.3 - d.kept_mb()), "16.3 MB");
+        assert_eq!(size(-0.0), "0.0 MB");
+        assert_eq!(size(-0.04), "0.0 MB");
+    }
 }
