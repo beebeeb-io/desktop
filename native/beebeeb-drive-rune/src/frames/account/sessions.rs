@@ -17,7 +17,7 @@ use crate::ui::skin::{self, Skin};
 use crate::State;
 use rune::{col, El};
 
-use super::source::{AccountSource, DeviceKind, Session};
+use super::source::{AccountSource, DeviceKind, PaneState, Session};
 use super::{icons, Dialog};
 
 /// The key focus goes to when a confirm's opener went with its row: the back button, always there.
@@ -154,6 +154,15 @@ fn failed_page(t: &Theme) -> El {
         }
     });
     page(header(), vec![group("dev-error", None, vec![r], None, t)], t)
+}
+
+/// The page for a source that is still reading, or that could not read: `None` for any other state.
+pub fn state_page(state: PaneState, t: &Theme) -> Option<El> {
+    match state {
+        PaneState::Loading => Some(loading_page(t)),
+        PaneState::Failed => Some(failed_page(t)),
+        _ => None,
+    }
 }
 
 /// The pane, and the confirm over it when one is open.
