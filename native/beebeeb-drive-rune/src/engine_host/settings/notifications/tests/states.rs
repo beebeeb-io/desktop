@@ -61,11 +61,48 @@ fn window_sized(engine: &Arc<Engine<MemoryCredentials>>, size: (f32, f32)) -> Ru
     rt
 }
 
-/// The rows of the three groups as the pane keys them (lists 3, 4, 5), each with its rect.
+/// A title as the page's rows slug it into their keys.
+fn slug(words: &str) -> String {
+    let mut out = String::new();
+    for c in words.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// The key of alert `i` of group `g`: `row-notifications-<group>-<title>`, the title being the source's.
+fn alert_key(rt: &Runtime<State>, g: usize, i: usize) -> String {
+    let n = rt.state.settings.source.notifications();
+    format!("row-notifications-{g}-{}", slug(&n.groups[g].1[i].title))
+}
+
+/// The rows stand where they stood, one under the other, as far apart: a notice above the first card pushes them all
+/// down by its height and no more.
+fn assert_moved_together(now: &[(String, [f32; 4])], before: &[(String, [f32; 4])], what: &str) {
+    assert_eq!(now.len(), before.len(), "{what}");
+    let shift = now[0].1[1] - before[0].1[1];
+    for ((key, a), (before_key, b)) in now.iter().zip(before) {
+        assert_eq!(key, before_key, "{what}");
+        assert_eq!((a[0], a[2], a[3]), (b[0], b[2], b[3]), "{what}: {key} kept its place across and its size");
+        assert!((a[1] - b[1] - shift).abs() < 0.5, "{what}: {key} moved by itself");
+    }
+}
+
+/// A switch is drawn on a row only when its value is read: the row's track is the picture of it.
+fn switch_key(rt: &Runtime<State>, g: usize, i: usize) -> String {
+    format!("{}-track", alert_key(rt, g, i))
+}
+
+/// The rows of the three groups as the pane keys them, each with its rect.
 fn row_rects(rt: &Runtime<State>) -> Vec<(String, [f32; 4])> {
-    [(3, 3), (4, 4), (5, 2)]
+    [(0, 3), (1, 4), (2, 2)]
         .into_iter()
-        .flat_map(|(list, rows)| (0..rows).map(move |i| format!("item-{list}-{i}")))
+        .flat_map(|(group, rows)| (0..rows).map(move |i| (group, i)))
+        .map(|(g, i)| alert_key(rt, g, i))
         .map(|key| {
             let rect = find(rt, &key).unwrap_or_else(|| panic!("no row keyed {key}")).rect;
             (key, rect)
@@ -77,7 +114,8 @@ fn row_rects(rt: &Runtime<State>) -> Vec<(String, [f32; 4])> {
 fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     let fake = fake("aim");
     let engine = signed_in(&fake);
-    let mut rt = window(&engine);
+    // Tall: the page is longer than the default window now, and the press below is aimed at a row of its third group.
+    let mut rt = window_sized(&engine, (958.0, 1100.0));
     // Drawn with the read on its way (or answered and not yet taken in: the same to the pane).
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0750"));
     draw(&mut rt);
@@ -89,24 +127,24 @@ fn a_press_aimed_before_the_read_lands_hits_the_same_switch_after() {
     assert!(seen.contains("Loading"), "and say they are loading: {seen}");
     for i in 0..3 {
         assert!(
-            find(&rt, &format!("item-3-{i}-switch")).is_none(),
+            find(&rt, &switch_key(&rt, 0, i)).is_none(),
             "an unread account switch is not drawn"
         );
     }
     let before = row_rects(&rt);
-    let aim = centre(&rt, "item-4-0-switch");
-    let unread = centre(&rt, "item-3-0-value");
+    let aim = centre(&rt, &switch_key(&rt, 1, 0));
+    let unread = centre(&rt, &format!("{}-value", alert_key(&rt, 0, 0)));
     // A press where an unread row says "Loading": nothing to press.
     click_at(&mut rt, unread);
 
     poll(&mut rt);
     assert!(
-        find(&rt, "item-3-0-switch").is_some(),
+        find(&rt, &switch_key(&rt, 0, 0)).is_some(),
         "the read landed: the account's switches are drawn"
     );
     assert_eq!(row_rects(&rt), before, "no row moved when the read landed");
     assert_eq!(
-        centre(&rt, "item-4-0-switch"),
+        centre(&rt, &switch_key(&rt, 1, 0)),
         aim,
         "Sync stopped is where it was aimed at"
     );
@@ -148,8 +186,8 @@ fn recent_says_loading_then_could_not_load_and_never_no_notifications_unread() {
     draw(&mut rt);
     let seen = words(&rt);
     assert!(
-        seen.contains("Loading your notifications"),
-        "the read is on its way: {seen}"
+        find(&rt, "skeleton").is_some() && find(&rt, "recent-empty").is_none(),
+        "the read is on its way: the page's own shape, never an empty list: {seen}"
     );
     assert!(!seen.contains("No notifications"), "nothing was read yet: {seen}");
 
@@ -679,11 +717,25 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     let engine = signed_in(&fake);
     let mut rt = window(&engine);
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0750"));
-    poll_until(&mut rt, "the read never failed", |rt| find(rt, "notice-line").is_some());
+    poll_until(&mut rt, "the read never failed", |rt| find(rt, "notice").is_some());
     let seen = words(&rt);
     assert!(seen.contains("Couldn't load"), "the rows say it: {seen}");
-    assert_eq!(text_of(&rt, "notice-text").as_deref(), Some(NOT_READ), "{seen}");
-    assert!(find(&rt, "item-3-0-switch").is_none(), "no switch without a value");
+    assert!(NOT_READ.starts_with("Couldn't load"), "{NOT_READ}");
+    assert_eq!(
+        text_of(&rt, "notice-text").as_deref(),
+        Some(
+            concat!(
+                "Couldn't load your account's alerts. The alerts on ",
+                beebeeb_engine::device_word!(),
+                " still work."
+            )
+        ),
+        "{seen}"
+    );
+    assert!(
+        find(&rt, &switch_key(&rt, 0, 0)).is_none(),
+        "no switch without a value"
+    );
     let rows = row_rects(&rt);
     let last = rows.last().unwrap().1;
     assert!(
@@ -695,25 +747,22 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
         find(&rt, "toast-0").is_none(),
         "the pane says it: the failed read is not a toast as well"
     );
-    assert!(
-        find(&rt, "toast-room").is_some(),
-        "room under the last row to scroll it clear of the notice"
-    );
+    // (The notice stands above the first card now, in the page: there is no room kept under the last row for it.)
 
     // "Try again", pressed where it is drawn: one read, and its answer is drawn where the rows already were.
     fake.read_mode.store(ANSWER, Ordering::SeqCst);
     let lists = asked(&fake.fake, LIST);
     press_in_view(&mut rt, "notice-action");
     poll_until(&mut rt, "the read never answered", |rt| {
-        find(rt, "item-3-0-switch").is_some()
+        find(rt, &switch_key(rt, 0, 0)).is_some()
     });
     assert_eq!(asked(&fake.fake, LIST), lists + 1, "one read for the one press");
-    assert!(find(&rt, "notice-line").is_none(), "nothing left to say");
-    assert!(find(&rt, "toast-room").is_none());
-    assert_eq!(row_rects(&rt), rows, "no row moved when the notice went");
+    assert!(find(&rt, "notice").is_none(), "nothing left to say");
+    assert_moved_together(&row_rects(&rt), &rows, "no row moved by itself when the notice went");
 
     // A switch Beebeeb takes: said where the toast sits.
-    press_in_view(&mut rt, "item-3-1-switch");
+    let second = alert_key(&rt, 0, 1);
+    press_in_view(&mut rt, &second);
     poll_until(&mut rt, "the change was never said", |rt| find(rt, "toast-0").is_some());
     assert_eq!(text_of(&rt, "toast-0-text").as_deref(), Some(ALERT_SAVED));
     assert_eq!(find(&rt, "toast-0").map(|e| e.role), Some("status"));
@@ -725,16 +774,16 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     // the way to ask again in view; what the press itself came to is said above it.
     fake.put_mode.store(UNREADABLE, Ordering::SeqCst);
     fake.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
-    press_in_view(&mut rt, "item-3-1-switch");
+    press_in_view(&mut rt, &second);
     poll_until(&mut rt, "never said to be unsure", |rt| {
-        find(rt, "notice-line").is_some()
+        find(rt, "notice").is_some()
     });
     assert_eq!(puts(&fake), 2, "the press was sent");
     let seen = words(&rt);
     assert_eq!(text_of(&rt, "notice-text").as_deref(), Some(UNCONFIRMED), "{seen}");
     assert!(!seen.contains("Couldn't load"), "nothing was dropped: {seen}");
-    assert!(find(&rt, "item-3-1-switch").is_some(), "the switches stay drawn");
-    assert_eq!(row_rects(&rt), rows, "no row moved when the notice came");
+    assert!(find(&rt, &switch_key(&rt, 0, 1)).is_some(), "the switches stay drawn");
+    assert_moved_together(&row_rects(&rt), &rows, "no row moved by itself when the notice came");
     assert!(
         find(&rt, "toast-0").is_none(),
         "\"checking\" is over with the check: it does not stay beside its failure: {seen}"
@@ -750,7 +799,7 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     assert_eq!(find(&rt, "toast-0").map(|e| e.role), Some("alert"));
     // A press Beebeeb refuses while that stands: said above the notice, both in view.
     fake.put_mode.store(SERVER_ERROR, Ordering::SeqCst);
-    press_in_view(&mut rt, "item-3-1-switch");
+    press_in_view(&mut rt, &second);
     poll_until(&mut rt, "the refusal was never said", |rt| {
         find(rt, "toast-0").is_some()
     });
@@ -762,13 +811,13 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     );
     let (notice, toast) = (in_view(&rt, "notice"), in_view(&rt, "toast-0"));
     assert!(
-        toast[1] + toast[3] <= notice[1],
-        "above the notice, not over it: {toast:?} {notice:?}"
+        toast[1] + toast[3] <= notice[1] || notice[1] + notice[3] <= toast[1],
+        "the toast does not cover the notice: {toast:?} {notice:?}"
     );
     in_view(&rt, "notice-action");
     // With both up, a row still takes a press (this PC's switch at the top of the pane).
     let allow = rt.state.settings.source.notifications().allow;
-    press_in_view(&mut rt, "item-0-0-switch");
+    press_in_view(&mut rt, "row-notifications-allow");
     assert_eq!(rt.state.settings.source.notifications().allow, !allow);
     // Recent says the same over its list, which stays.
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0791"));
@@ -780,7 +829,7 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     draw(&mut rt);
     // (Leaving the pane took the toast.) A refusal again, so one is up when "Try again" is pressed.
     assert!(find(&rt, "toast-0").is_none());
-    press_in_view(&mut rt, "item-3-1-switch");
+    press_in_view(&mut rt, &second);
     poll_until(&mut rt, "the refusal was never said", |rt| {
         find(rt, "toast-0").is_some()
     });
@@ -788,7 +837,7 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
     // "Try again" with an answer: what Beebeeb has, and the notice goes.
     fake.read_mode.store(ANSWER, Ordering::SeqCst);
     press_in_view(&mut rt, "notice-action");
-    poll_until(&mut rt, "never confirmed", |rt| find(rt, "notice-line").is_none());
+    poll_until(&mut rt, "never confirmed", |rt| find(rt, "notice").is_none());
     assert!(
         find(&rt, "toast-0").is_none(),
         "the refusal's toast went with the press"
@@ -798,14 +847,14 @@ fn the_pane_says_it_in_view_with_try_again_and_no_row_moves() {
         on.map(|on| !on),
         "the change had landed"
     );
-    assert_eq!(row_rects(&rt), rows);
+    assert_moved_together(&row_rects(&rt), &rows, "the rows after the notice went");
 
     // A change answered after the person went to another pane: its toast is these panes' own, and is not
     // said over General.
     fake.put_mode.store(ANSWER, Ordering::SeqCst);
     fake.put_delay_ms.store(300, Ordering::SeqCst);
     let now = rt.state.settings.source.notifications().groups[0].1[1].on;
-    press_in_view(&mut rt, "item-3-1-switch");
+    press_in_view(&mut rt, &second);
     rt.update(|s, _| crate::frames::settings::go(s, "DW-0701"));
     poll_until(&mut rt, "the change was never answered", |rt| {
         rt.state.settings.source.notifications().groups[0].1[1].on != now

@@ -624,7 +624,7 @@ fn the_keyboard_is_the_cards_tab_stays_in_it_and_enter_steps() {
     let mut state = init();
     host::dispatch(&mut state, Event::OpenSettings(SettingsPane::General));
     let mut rt = window(state);
-    click(&mut rt, "item-1-0");
+    click(&mut rt, "row-general-guide");
     tick(&mut rt);
     tray_tip_dismissed(&mut rt);
     tick(&mut rt);
@@ -964,8 +964,11 @@ fn show_the_guide_again_in_settings_runs_it_on_files() {
     let mut state = init();
     host::dispatch(&mut state, Event::OpenSettings(SettingsPane::General));
     let mut rt = window(state);
-    assert_eq!(text(&rt, "item-1-0-title").as_deref(), Some("Show the guide again"));
-    click(&mut rt, "item-1-0");
+    assert_eq!(
+        text(&rt, "row-general-guide-title").as_deref(),
+        Some("Show the guide again")
+    );
+    click(&mut rt, "row-general-guide");
     assert_eq!(section(&rt), Some(Section::Files), "settings closed");
     assert_eq!(rt.state.guide.step, Some(Step::Tray));
     assert_eq!(text(&rt, "coach-title"), None, "DW-0380 is the tray tip's own window");

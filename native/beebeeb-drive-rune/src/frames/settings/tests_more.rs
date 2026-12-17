@@ -10,6 +10,7 @@ use super::more::board_folders;
 use super::{Dialog, Intent, Pane};
 use crate::shell::app::{Screen, SettingsPane};
 use crate::shell::host;
+use crate::ui::skin::{self, Skin};
 use crate::{State, init, view};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -77,6 +78,30 @@ fn tab_to(rt: &mut Runtime<State>, target: &str) {
     super::tests_keys::tab_to(rt, target);
 }
 
+/// A dialog's action and its Cancel, numbered from 0 in the order the skin draws them (macOS: Cancel first).
+fn apply_btn() -> &'static str {
+    match skin::current() {
+        Skin::Mac => "btn-1",
+        Skin::Windows => "btn-0",
+    }
+}
+
+fn cancel_btn() -> &'static str {
+    match skin::current() {
+        Skin::Mac => "btn-0",
+        Skin::Windows => "btn-1",
+    }
+}
+
+/// What the tree's sum line says: the figures, then what stays on this PC until it has uploaded.
+fn sum(on_pc: &str, online: &str) -> String {
+    beebeeb_engine::os_words::for_this_os(&format!(
+        "After Apply: {on_pc} on this PC \u{b7} {online} online only. Changes that haven't uploaded yet stay on this PC until they have."
+    ))
+    .as_str()
+    .to_string()
+}
+
 fn ui(rt: &Runtime<State>) -> &super::SettingsUi {
     &rt.state.settings
 }
@@ -106,7 +131,7 @@ fn folder<'a>(folders: &'a [Folder], id: &str) -> &'a Folder {
 #[test]
 fn diagnostics_opens_from_general_and_the_way_back_leads_there() {
     let mut rt = runtime("DW-0701");
-    tab_to(&mut rt, "item-1-2");
+    tab_to(&mut rt, "row-general-diagnostics");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).pane, Pane::Diagnostics);
     assert_eq!(
@@ -118,7 +143,7 @@ fn diagnostics_opens_from_general_and_the_way_back_leads_there() {
     assert_eq!(says(&rt, "set-title"), "Diagnostics");
     assert_eq!(info(&rt, "set-title").role, "heading");
     assert_eq!(ui(&rt).intents, Vec::new(), "nothing is asked of the shell");
-    tab_to(&mut rt, "crumb-row");
+    tab_to(&mut rt, "set-back");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).pane, Pane::General);
 }
@@ -126,7 +151,10 @@ fn diagnostics_opens_from_general_and_the_way_back_leads_there() {
 #[test]
 fn app_activity_is_four_measures_each_with_its_value_in_words() {
     let rt = runtime("DW-0790");
-    let rows: Vec<String> = (0..4).map(|i| named(&rt, &format!("item-0-{i}"))).collect();
+    let rows: Vec<String> = ["cpu", "memory", "upload", "download"]
+        .iter()
+        .map(|m| named(&rt, &format!("row-diagnostics-{m}")))
+        .collect();
     assert_eq!(
         rows,
         vec!["CPU, 3.1 %", "Memory, 212 MB", "Upload, 3.2 MB/s", "Download, 410 KB/s"]
@@ -140,20 +168,16 @@ fn app_activity_is_four_measures_each_with_its_value_in_words() {
 
 #[test]
 fn every_help_row_of_diagnostics_goes_where_it_points() {
-    // Bandwidth is built in this group since the two lanes merged: the row shows it, and asks nothing of the shell.
+    // (Bandwidth is no row of this group now: it is the Bandwidth row of Sync and File Explorer.)
     let mut rt = runtime("DW-0790");
-    click(&mut rt, "item-2-0");
-    assert_eq!(ui(&rt).intents, Vec::new());
-    assert_eq!(ui(&rt).pane, Pane::Bandwidth);
-    let mut rt = runtime("DW-0790");
-    assert_eq!(info(&rt, "item-2-1").role, "link");
-    click(&mut rt, "item-2-1");
+    assert_eq!(info(&rt, "row-diagnostics-help").role, "button");
+    click(&mut rt, "row-diagnostics-help");
     // Get help opens its own dialog (the address and the buttons that copy it, then Write email), not an email app.
     assert_eq!(ui(&rt).intents, Vec::new());
     assert_eq!(ui(&rt).dialog, Some(Dialog::GetHelp));
     assert_eq!(ui(&rt).pane, Pane::Diagnostics, "the page stays");
     let mut rt = runtime("DW-0790");
-    tab_to(&mut rt, "item-2-2");
+    tab_to(&mut rt, "row-diagnostics-report");
     key(&mut rt, Key::Enter);
     assert_eq!(
         ui(&rt).dialog,
@@ -166,22 +190,22 @@ fn every_help_row_of_diagnostics_goes_where_it_points() {
 #[test]
 fn export_asks_for_the_bundle_and_the_banner_says_where_it_went() {
     let mut rt = runtime("DW-0790");
-    assert_eq!(says(&rt, "btn-0-label"), "Export…");
-    tab_to(&mut rt, "btn-0");
+    assert_eq!(says(&rt, "row-diagnostics-export-button-label"), "Export…");
+    tab_to(&mut rt, "row-diagnostics-export");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).intents, vec![Intent::SaveBundleAndWriteEmail]);
     assert_eq!(ui(&rt).pane, Pane::Diagnostics);
     let banner = named(&rt, "note-0");
     assert_eq!(info(&rt, "note-0").role, "status");
     assert!(
-        banner.starts_with("Support bundle saved. Saved to %LOCALAPPDATA%"),
+        banner.starts_with("Support bundle saved. Your email app is opening: attach beebeeb-diagnostics-"),
         "{banner}"
     );
     assert!(banner.contains("beebeeb-diagnostics-1793956320.json"), "{banner}");
-    assert!(banner.ends_with(super::diagnostics::AFTER_SAVED_OPENED), "{banner}");
-    // The banner's button comes first; Export… is still there, for another one.
+    assert!(banner.ends_with(" to the draft."), "{banner}");
+    // The banner's button comes first; the Export row is still there, for another one.
     assert_eq!(says(&rt, "btn-0-label"), beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str());
-    assert_eq!(says(&rt, "btn-1-label"), "Export…");
+    assert_eq!(says(&rt, "row-diagnostics-export-button-label"), "Export…");
     click(&mut rt, "btn-0");
     assert_eq!(
         ui(&rt).intents,
@@ -213,10 +237,9 @@ fn the_banner_says_so_when_no_email_app_opened_and_when_nothing_was_saved() {
         draft_opened: false,
         path: std::path::PathBuf::new(),
     });
-    assert!(
-        named(&rt, "note-0").ends_with(super::diagnostics::AFTER_SAVED_NOT_OPENED),
-        "{}",
-        named(&rt, "note-0")
+    assert_eq!(
+        named(&rt, "note-0"),
+        "Support bundle saved. Your email app didn't open. Write to support yourself, below, and attach beebeeb-diagnostics-1.json."
     );
     assert_eq!(says(&rt, "btn-0-label"), beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str());
     let rt = with(Bundle::Failed("The disk is full.".into()));
@@ -226,8 +249,8 @@ fn the_banner_says_so_when_no_email_app_opened_and_when_nothing_was_saved() {
     );
     assert_eq!(
         says(&rt, "btn-0-label"),
-        "Export…",
-        "no file, so nothing to show in File Explorer"
+        "Try again",
+        "no file, so nothing to show in File Explorer: the banner asks again"
     );
     assert!(find(&rt, "btn-1").is_none());
 }
@@ -306,8 +329,8 @@ fn unchecking_one_folder_inside_a_kept_folder_keeps_the_others() {
 #[test]
 fn choose_folders_opens_the_tree_on_the_stored_choices_with_apply_dimmed() {
     let mut rt = runtime("DW-0746");
-    tab_to(&mut rt, "btn-3");
-    assert_eq!(named(&rt, "btn-3"), "Choose folders…");
+    tab_to(&mut rt, "row-sync-keep");
+    assert_eq!(says(&rt, "row-sync-keep-button-label"), "Choose folders…");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep));
     assert_eq!(ui(&rt).intents, Vec::new(), "nothing is asked of the shell");
@@ -331,10 +354,10 @@ fn choose_folders_opens_the_tree_on_the_stored_choices_with_apply_dimmed() {
     assert_eq!(says(&rt, "tree-backups-size"), "4 devices · 18.2 GB");
     assert_eq!(
         says(&rt, "dlg-sum"),
-        beebeeb_engine::os_words::for_this_os("After Apply: 1.4 GB on this PC · 27.8 GB online only").as_str()
+        sum("1.4 GB", "27.8 GB")
     );
     // Nothing changed: Apply does nothing, by pointer and by Enter.
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "Apply is dimmed");
     assert!(folder(&stored(&rt), "documents").kept);
@@ -343,7 +366,7 @@ fn choose_folders_opens_the_tree_on_the_stored_choices_with_apply_dimmed() {
 #[test]
 fn the_disclosure_opens_a_folder_and_a_box_checks_by_keyboard() {
     let mut rt = runtime("DW-0746");
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     assert!(find(&rt, "tree-lisbon/day-1").is_none(), "closed");
     assert!(
         find(&rt, "tree-invoices-2026-disc-icon").is_none(),
@@ -362,10 +385,10 @@ fn the_disclosure_opens_a_folder_and_a_box_checks_by_keyboard() {
     assert_eq!(named(&rt, "tree-lisbon/day-1-check"), beebeeb_engine::os_words::for_this_os("Day 1, kept on this PC").as_str());
     assert_eq!(named(&rt, "tree-lisbon-check"), "Lisbon trip, mixed");
     assert_eq!(says(&rt, "tree-lisbon-mixed"), "Some folders kept");
-    assert_eq!(says(&rt, "tree-lisbon/day-1-note-text"), "Downloads · 1.3 GB");
+    assert_eq!(says(&rt, "tree-lisbon/day-1-note-text"), "Downloads");
     assert_eq!(
         says(&rt, "dlg-sum"),
-        beebeeb_engine::os_words::for_this_os("After Apply: 2.7 GB on this PC · 26.5 GB online only").as_str()
+        sum("2.7 GB", "26.5 GB")
     );
     // Nothing reached the source yet.
     assert!(
@@ -373,7 +396,7 @@ fn the_disclosure_opens_a_folder_and_a_box_checks_by_keyboard() {
         "nothing changes until Apply"
     );
     // Only checking: Apply applies without a question.
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, None, "back on Sync and File Explorer (DW-0746)");
     assert_eq!(ui(&rt).pane, Pane::Sync);
     assert!(folder(&stored(&rt), "lisbon/day-1").kept);
@@ -383,44 +406,46 @@ fn the_disclosure_opens_a_folder_and_a_box_checks_by_keyboard() {
 #[test]
 fn the_board_scene_is_two_choices_in_and_says_what_each_does() {
     let rt = runtime("DW-0784");
-    assert_eq!(says(&rt, "tree-documents-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC · 1.4 GB").as_str());
-    assert_eq!(says(&rt, "tree-lisbon/day-1-note-text"), "Downloads · 1.3 GB");
+    assert_eq!(says(&rt, "tree-documents-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str());
+    assert!(says(&rt, "tree-documents-size").ends_with("1.4 GB"));
+    assert_eq!(says(&rt, "tree-lisbon/day-1-note-text"), "Downloads");
     assert_eq!(named(&rt, "tree-documents-check"), "Documents, online only");
     assert_eq!(
         says(&rt, "dlg-sum"),
-        beebeeb_engine::os_words::for_this_os("After Apply: 1.3 GB on this PC · 27.9 GB online only").as_str()
+        sum("1.3 GB", "27.9 GB")
     );
-    // The tree is the board's: a head and eight rows of 32 pt in a 552 pt card.
+    // The tree is the board's: a head and eight rows of 36 pt in a 560 pt card.
     let tree = info(&rt, "tree").rect;
-    assert_eq!((tree[2], tree[3]), (552.0, 282.0));
+    assert_eq!((tree[2], tree[3]), (560.0, 288.0));
 }
 
 #[test]
 fn unchecking_asks_first_and_cancel_returns_with_the_choices_kept() {
     let mut rt = runtime("DW-0784");
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, Some(Dialog::KeepConfirm), "DW-0784b");
-    assert_eq!(info(&rt, "dlg").role, "alertdialog");
+    // The question is a sheet of the skin now (set-15), not an alert dialog.
+    assert_eq!(info(&rt, "dlg").role, "dialog");
     assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Stop keeping Documents on this PC?").as_str());
     assert_eq!(
         says(&rt, "dlg-sub"),
         beebeeb_engine::os_words::for_this_os("Its 48 items (1.4 GB) become online only. They stay in Beebeeb and download again when you open them. Changes that haven't uploaded yet stay on this PC until they have. Day 1 (1.3 GB) downloads now.").as_str()
     );
     assert!(folder(&stored(&rt), "documents").kept, "asked, not done");
-    click(&mut rt, "btn-6");
+    click(&mut rt, cancel_btn());
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "back to the dialog (DW-0784)");
     assert_eq!(
         says(&rt, "tree-documents-note-text"),
-        beebeeb_engine::os_words::for_this_os("Leaves this PC · 1.4 GB").as_str(),
+        beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str(),
         "the choices are kept"
     );
     // Esc in the question is Cancel too.
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     key(&mut rt, Key::Escape);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep));
     // Apply, then Apply: both changes reach the source, and the dialog closes.
-    click(&mut rt, "btn-5");
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).pane, Pane::Sync, "DW-0746");
     let now = stored(&rt);
@@ -429,7 +454,7 @@ fn unchecking_asks_first_and_cancel_returns_with_the_choices_kept() {
     assert!(folder(&now, "lisbon/day-1").kept);
     assert!(folder(&now, "invoices-2026").kept, "untouched");
     // Opened again, the tree shows the new state with nothing pending.
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     assert!(find(&rt, "tree-documents-note-text").is_none());
     assert_eq!(named(&rt, "tree-documents-check"), "Documents, online only");
 }
@@ -439,7 +464,7 @@ fn cancel_and_esc_change_nothing_and_the_next_visit_starts_fresh() {
     for leave in ["cancel", "esc"] {
         let mut rt = runtime("DW-0784");
         if leave == "cancel" {
-            click(&mut rt, "btn-6");
+            click(&mut rt, cancel_btn());
         } else {
             key(&mut rt, Key::Escape);
         }
@@ -448,7 +473,7 @@ fn cancel_and_esc_change_nothing_and_the_next_visit_starts_fresh() {
         let now = stored(&rt);
         assert!(folder(&now, "documents").kept, "{leave}");
         assert!(!folder(&now, "lisbon/day-1").kept, "{leave}");
-        click(&mut rt, "btn-3");
+        click(&mut rt, "row-sync-keep");
         assert!(
             find(&rt, "tree-documents-note-text").is_none(),
             "{leave}: unapplied choices are gone"
@@ -460,7 +485,7 @@ fn cancel_and_esc_change_nothing_and_the_next_visit_starts_fresh() {
 fn a_list_that_could_not_load_says_so_and_try_again_loads_it() {
     let mut rt = runtime("DW-0784c");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep));
-    assert_eq!(says(&rt, "tree-state-title"), "Couldn't load your folders.");
+    assert_eq!(says(&rt, "tree-state-title"), "Couldn't load your folders");
     assert_eq!(
         says(&rt, "tree-state-text"),
         beebeeb_engine::os_words::for_this_os("Nothing was changed. The folders you keep stay on this PC.").as_str()
@@ -468,7 +493,7 @@ fn a_list_that_could_not_load_says_so_and_try_again_loads_it() {
     assert!(find(&rt, "tree-rows").is_none());
     assert_eq!(says(&rt, "tree-state-retry-label"), "Try again");
     // Apply (the second button here) is dimmed: it does nothing.
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep));
     tab_to(&mut rt, "tree-state-retry");
     key(&mut rt, Key::Enter);
@@ -482,10 +507,10 @@ fn no_folders_yet_says_where_single_files_are_kept_and_cancel_closes() {
     let mut rt = runtime("DW-0784d");
     assert_eq!(says(&rt, "tree-state-title"), "No folders yet");
     assert!(says(&rt, "tree-state-text").ends_with("Files you keep one by one are in Available offline."));
-    assert!(find(&rt, "btn-7").is_none(), "Apply and Cancel only");
-    click(&mut rt, "btn-5");
-    assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "Apply is dimmed");
-    click(&mut rt, "btn-6");
+    // Nothing to choose: Close is the one button, there is no Apply to dim.
+    assert_eq!(says(&rt, "btn-0-label"), "Close");
+    assert!(find(&rt, "btn-1").is_none(), "Close only");
+    click(&mut rt, "btn-0");
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).pane, Pane::Sync, "DW-0746");
 }
@@ -520,17 +545,17 @@ fn a_source_that_does_not_know_these_pages_shows_no_sample_values() {
     super::go(&mut state, "DW-0790b");
     let rt = window(state);
     assert_eq!(
-        says(&rt, "activity-empty-title"),
+        says(&rt, "activity-empty-what"),
         "No measurements yet",
         "no App activity without a measurement: the page says so"
     );
     assert!(find(&rt, "note-0").is_none(), "no banner without a saved file");
-    assert_eq!(says(&rt, "btn-0-label"), "Export…");
+    assert_eq!(says(&rt, "row-diagnostics-export-button-label"), "Export…");
     let mut state = init();
     state.settings.drive = Box::new(Bare(BoardDrive::new()));
     super::go(&mut state, "DW-0784");
     let rt = window(state);
-    assert_eq!(says(&rt, "tree-state-title"), "Couldn't load your folders.");
+    assert_eq!(says(&rt, "tree-state-title"), "Couldn't load your folders");
     assert!(find(&rt, "tree-rows").is_none());
 }
 
@@ -610,10 +635,10 @@ fn apply_tells_the_source_only_the_folder_that_was_checked() {
     // Backups is not loaded: whatever is kept inside it is not in the tree. Documents and
     // Invoices 2026 are kept and untouched. None of them is the person's change.
     let (mut rt, _, told) = recording(board_folders());
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     click(&mut rt, "tree-lisbon-disc");
     click(&mut rt, "tree-lisbon/day-1-check");
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(
         told.borrow().keeps,
@@ -625,7 +650,7 @@ fn apply_tells_the_source_only_the_folder_that_was_checked() {
 #[test]
 fn a_folder_kept_elsewhere_while_the_dialog_is_open_is_not_released() {
     let (mut rt, folders, told) = recording(board_folders());
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     click(&mut rt, "tree-lisbon-disc");
     // Another device keeps Shoot selects while this dialog is open.
     folders
@@ -640,7 +665,7 @@ fn a_folder_kept_elsewhere_while_the_dialog_is_open_is_not_released() {
         find(&rt, "tree-shoot-selects-note-text").is_none(),
         "not the person's change: no \"Leaves this PC\" on it"
     );
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, None, "checking alone: no question");
     assert_eq!(told.borrow().keeps, vec![(ids(&["lisbon/day-1"]), Vec::new())]);
 }
@@ -648,21 +673,22 @@ fn a_folder_kept_elsewhere_while_the_dialog_is_open_is_not_released() {
 #[test]
 fn unchecking_one_folder_inside_releases_that_folder_and_not_the_one_above() {
     let (mut rt, _, told) = recording(board_folders());
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     click(&mut rt, "tree-documents-disc");
     // By pointer: a box is unchecked.
     click(&mut rt, "tree-documents/taxes-check");
     assert_eq!(named(&rt, "tree-documents-check"), "Documents, mixed");
-    assert_eq!(says(&rt, "tree-documents/taxes-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC · 600.0 MB").as_str());
+    assert_eq!(says(&rt, "tree-documents/taxes-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str());
+    assert!(says(&rt, "tree-documents/taxes-size").ends_with("600.0 MB"));
     assert!(
         find(&rt, "tree-documents-note-text").is_none(),
         "Documents itself does not leave"
     );
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, Some(Dialog::KeepConfirm), "copies leave: asked first");
     assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Stop keeping Taxes on this PC?").as_str());
     assert!(told.borrow().keeps.is_empty(), "asked, not done");
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(
         told.borrow().keeps,
         vec![(Vec::new(), ids(&["documents/taxes"]))],
@@ -676,7 +702,7 @@ fn a_source_that_marks_only_the_folder_above_as_kept_draws_its_folders_checked()
     let mut tree = board_folders();
     tree.iter_mut().find(|f| f.id == "lisbon").unwrap().kept = true;
     let (mut rt, _, told) = recording(tree);
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     click(&mut rt, "tree-lisbon-disc");
     for day in ["day-1", "day-2", "day-3"] {
         assert!(
@@ -687,14 +713,15 @@ fn a_source_that_marks_only_the_folder_above_as_kept_draws_its_folders_checked()
     click(&mut rt, "tree-lisbon/day-2-check");
     assert_eq!(named(&rt, "tree-lisbon/day-2-check"), "Day 2, online only");
     assert_eq!(named(&rt, "tree-lisbon/day-1-check"), beebeeb_engine::os_words::for_this_os("Day 1, kept on this PC").as_str());
-    assert_eq!(says(&rt, "tree-lisbon/day-2-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC · 1.6 GB").as_str());
+    assert_eq!(says(&rt, "tree-lisbon/day-2-note-text"), beebeeb_engine::os_words::for_this_os("Leaves this PC").as_str());
+    assert!(says(&rt, "tree-lisbon/day-2-size").ends_with("1.6 GB"));
     assert!(
         find(&rt, "tree-lisbon/day-1-note-text").is_none(),
         "Day 1 stays, and says nothing"
     );
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(ui(&rt).dialog, Some(Dialog::KeepConfirm));
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     assert_eq!(told.borrow().keeps, vec![(Vec::new(), ids(&["lisbon/day-2"]))]);
 }
 
@@ -705,7 +732,7 @@ fn the_question_by_its_frame_id_without_a_choice_asks_nothing_and_tells_nothing(
     settle(&mut rt);
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "nothing to ask: the tree opens");
     assert_eq!(says(&rt, "dlg-title"), beebeeb_engine::os_words::for_this_os("Keep on this PC").as_str());
-    click(&mut rt, "btn-5");
+    click(&mut rt, apply_btn());
     key(&mut rt, Key::Enter);
     assert!(told.borrow().keeps.is_empty(), "no choice, no call");
 }
@@ -713,14 +740,14 @@ fn the_question_by_its_frame_id_without_a_choice_asks_nothing_and_tells_nothing(
 #[test]
 fn a_list_that_arrives_after_the_dialog_opened_is_adopted_at_the_first_press() {
     let (mut rt, folders, told) = recording(Vec::new());
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     assert_eq!(says(&rt, "tree-state-title"), "No folders yet");
     *folders.borrow_mut() = board_folders();
     settle(&mut rt);
     assert_eq!(named(&rt, "tree-documents-check"), beebeeb_engine::os_words::for_this_os("Documents, kept on this PC").as_str());
     click(&mut rt, "tree-shoot-selects-check");
-    assert_eq!(says(&rt, "tree-shoot-selects-note-text"), "Downloads · 2.4 GB");
-    click(&mut rt, "btn-5");
+    assert_eq!(says(&rt, "tree-shoot-selects-note-text"), "Downloads");
+    click(&mut rt, apply_btn());
     assert_eq!(told.borrow().keeps, vec![(ids(&["shoot-selects"]), Vec::new())]);
 }
 
@@ -731,11 +758,11 @@ fn choose_folders_shows_the_state_the_source_is_in() {
     state.settings.drive = Box::new(BoardDrive::new().with_keep(Keep::Failed));
     super::go(&mut state, "DW-0746");
     let mut rt = window(state);
-    tab_to(&mut rt, "btn-3");
+    tab_to(&mut rt, "row-sync-keep");
     key(&mut rt, Key::Enter);
-    assert_eq!(says(&rt, "tree-state-title"), "Couldn't load your folders.");
+    assert_eq!(says(&rt, "tree-state-title"), "Couldn't load your folders");
     let (mut rt, _, _) = recording(Vec::new());
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-sync-keep");
     assert_eq!(says(&rt, "tree-state-title"), "No folders yet");
 }
 
@@ -751,7 +778,7 @@ fn showing_the_saved_page_exports_nothing_and_a_press_exports_once() {
     rt.update(|s, _| super::go(s, "DW-0790"));
     settle(&mut rt);
     assert_eq!(told.borrow().exports, 0);
-    click(&mut rt, "btn-0");
+    click(&mut rt, "row-diagnostics-export");
     assert_eq!(told.borrow().exports, 1, "Export…: once");
     assert_eq!(ui(&rt).intents, vec![Intent::SaveBundleAndWriteEmail]);
     // Report a problem's "Save and write email": once too.
