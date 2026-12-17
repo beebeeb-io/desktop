@@ -145,6 +145,11 @@ struct Stored {
     held: Mutex<u64>,
     caps: Mutex<Vec<u64>>,
     clears: AtomicUsize,
+    /// The settings file's limit on downloaded copies (0: none), the Beebeeb folder's disk's free space, and what
+    /// Free up space answers.
+    download_limit: Mutex<i64>,
+    disk_free: Mutex<Option<u64>>,
+    freed: Mutex<Result<u64, String>>,
 }
 
 impl DriveEngine for Stored {
@@ -173,10 +178,14 @@ impl DriveEngine for Stored {
         self.fake.set_kept(id, kept)
     }
     fn free_up_space(&self) -> Result<u64, String> {
-        self.fake.free_up_space()
+        self.fake.free_up_space()?;
+        self.freed.lock().unwrap().clone()
     }
     fn local_settings(&self) -> Result<(i64, bool), String> {
-        self.fake.local_settings()
+        Ok((*self.download_limit.lock().unwrap(), true))
+    }
+    fn sync_disk_free(&self) -> Option<u64> {
+        *self.disk_free.lock().unwrap()
     }
     fn session(&self) -> SessionGeneration {
         DriveEngine::session(&*self.fake)
@@ -233,6 +242,9 @@ fn stored_source() -> (Arc<Stored>, EngineDriveSettings<Stored>) {
         held: Mutex::new(8 * GIB),
         caps: Mutex::new(Vec::new()),
         clears: AtomicUsize::new(0),
+        download_limit: Mutex::new(50 * GB),
+        disk_free: Mutex::new(Some(372 * GB as u64)),
+        freed: Mutex::new(Ok(0)),
     });
     let mut source = EngineDriveSettings::new(engine.clone(), Arc::new(FakePlatform::default()));
     source.opened(Pane::Storage);
@@ -422,4 +434,117 @@ fn app_activity_shows_the_transfers_the_board_counts() {
     let rows = source.activity.rows();
     assert_eq!(rows[2].now, "2.0 MB/s", "upload");
     assert_eq!(rows[3].now, "500 KB/s", "download");
+}
+
+/// Limit for downloaded files: 0 is no limit, and the slider runs from 1 GB to the free space of the disk that holds the
+/// Beebeeb folder (A-win-sync-limit: 1 GB to 372 GB). Before: a limit of 0 drew a slider from 1 GB to 1 GB.
+#[test]
+fn the_download_limit_runs_from_1_gb_to_the_free_space_and_0_is_no_limit() {
+    let (engine, mut source) = stored_source();
+    let l = source.storage().downloaded.limit;
+    assert_eq!((l.gb, l.min_gb, l.max_gb), (50, 1, 372), "50 GB on a slider to the free space");
+    assert!(l.says.contains("372 GB free"), "it says what is free: {}", l.says);
+
+    *engine.download_limit.lock().unwrap() = 0;
+    source.reload_keep();
+    settle_stored(&mut source);
+    let l = source.storage().downloaded.limit;
+    assert_eq!((l.gb, l.min_gb, l.max_gb), (0, 1, 372), "no limit: the range is still 1 GB to the free space");
+    assert_eq!(source.sync().limit_gb, 0, "the row says No limit, not 0 GB");
+
+    // A disk with less than a GB free: the range is never one point.
+    *engine.disk_free.lock().unwrap() = Some(GB as u64 / 2);
+    source.reload_keep();
+    settle_stored(&mut source);
+    let l = source.storage().downloaded.limit;
+    assert!(l.max_gb > l.min_gb, "min {} = max {}", l.min_gb, l.max_gb);
+
+    // No limit is stored as 0 through the engine.
+    source.set_limit(Kept::Downloaded, 0);
+    settle_stored(&mut source);
+    assert_eq!(
+        engine.fake.limit_changes.lock().unwrap().last().and_then(|c| c.downloaded_copies_bytes),
+        Some(0)
+    );
+}
+
+#[test]
+fn an_unknown_free_space_still_gives_a_range_and_a_limit_above_it_keeps_its_knob() {
+    let l = download_limit(0, 0, None);
+    assert!(l.max_gb > l.min_gb && l.min_gb == 1);
+    let l = download_limit(500 * GB, 0, Some(100 * GB as u64));
+    assert_eq!((l.gb, l.max_gb), (500, 500));
+    assert!((l.at - 1.0).abs() < f32::EPSILON);
+}
+
+/// Free up space keeps the bytes it freed and says them; with nothing freed it says so, never a success.
+#[test]
+fn free_up_space_says_the_bytes_it_freed_and_never_success_for_none() {
+    let (engine, mut source) = stored_source();
+    source.clear(Kept::Downloaded);
+    settle_stored(&mut source);
+    assert_eq!(source.take_said().as_deref(), Some(NOTHING_FREED), "0 bytes freed: nothing was freed");
+    assert_eq!(source.take_toast(), None);
+    assert!(!NOTHING_FREED.contains("Freed"));
+
+    *engine.freed.lock().unwrap() = Ok(18_400_000_000);
+    source.clear(Kept::Downloaded);
+    settle_stored(&mut source);
+    assert_eq!(
+        source.take_said(),
+        Some(concat!("Freed 18.4 GB on ", beebeeb_engine::device_word!()).to_string())
+    );
+    assert_eq!(source.take_said(), None, "said once");
+
+    *engine.freed.lock().unwrap() = Err("refused".into());
+    source.clear(Kept::Downloaded);
+    settle_stored(&mut source);
+    assert_eq!(source.take_said(), None);
+    assert_eq!(source.take_toast(), Some(FREE_UP_FAILED));
+}
+
+/// Storage's figures are worked out behind the window after an unlock, so the page shows them the moment it opens;
+/// a lock drops them at once (task 2488).
+#[test]
+fn storage_figures_are_held_from_the_unlock_and_dropped_at_the_lock() {
+    let fake = Fake::new();
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    fake.view.lock().unwrap().gate = GateState::Locked;
+    settle(&mut source);
+    assert!(source.storage().used.is_empty());
+    fake.view.lock().unwrap().gate = GateState::Ready;
+    settle(&mut source);
+    // No pane was opened: the figures are there already.
+    let st = source.storage();
+    assert_eq!((st.used.as_str(), st.total.as_str()), ("240 GB", "1 TB"));
+    assert!(matches!(source.insights(), Insights::Ready(_)), "the rows by type and the largest files too");
+    assert!(!source.sync().downloaded.is_empty(), "and what this PC holds");
+    // The page opens: what is held shows at once, before any answer.
+    source.opened(Pane::Storage);
+    assert_eq!(source.storage().used, "240 GB");
+    settle(&mut source);
+
+    fake.view.lock().unwrap().gate = GateState::Locked;
+    assert!(source.storage().used.is_empty(), "locked: nothing is handed out, even before a pump");
+    source.pump(0.0);
+    fake.view.lock().unwrap().gate = GateState::Ready;
+    assert!(source.storage().used.is_empty(), "nothing of before the lock is kept");
+    settle(&mut source);
+}
+
+/// A sync that ended works the figures out again behind the window.
+#[test]
+fn a_sync_that_ended_works_the_figures_out_again() {
+    use beebeeb_engine::engine_status::State as Reported;
+    let fake = Fake::new();
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    settle(&mut source);
+    let before = fake.in_usage.passes.load(Ordering::SeqCst);
+    fake.view.lock().unwrap().reported = Some(Reported::Syncing);
+    settle(&mut source);
+    assert_eq!(fake.in_usage.passes.load(Ordering::SeqCst), before, "nothing while it syncs");
+    fake.view.lock().unwrap().reported = Some(Reported::Idle);
+    settle(&mut source);
+    assert!(fake.in_usage.passes.load(Ordering::SeqCst) > before, "read again once it ended");
+    assert_eq!(source.storage().used, "240 GB");
 }

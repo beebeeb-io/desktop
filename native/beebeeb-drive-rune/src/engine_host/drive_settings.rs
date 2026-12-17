@@ -15,8 +15,9 @@
 //!   registry write of its own), the downloaded and kept sizes, Free up space
 //!   ([`Engine::free_up_space`], in the signed-in account's local state through the account-bound handle).
 //!   The limit on downloaded copies is stored through the engine ([`Engine::set_transfer_limits_for`]; eviction
-//!   works to it). Missing: a repair and a turn-off of File Explorer in the engine crate, a pane that can say "no
-//!   limit" (the engine's default), an engine that honours "Show sync status".
+//!   works to it; 0 is no limit, and the slider runs from 1 GB to the free space of the Beebeeb folder's disk). Free up
+//!   space says the bytes it freed, or that nothing was. Missing: a repair and a turn-off of File Explorer in the
+//!   engine crate, an engine that honours "Show sync status".
 //! - Keep on this PC (a dialog of Sync and Storage): the folder tree with sizes and the kept set from the local
 //!   state, and Apply through the pin change ([`Engine::set_kept`]), refused while sync does not run.
 //! - Bandwidth: the two speed limits, read from and stored in this PC's settings file through the engine (its
@@ -48,8 +49,10 @@
 //! keeps local data. Nothing is read from it unless its recorded owner is the signed-in account
 //! ([`DriveEngine::owns`]); otherwise the local sizes and the folder tree answer empty.
 //!
-//! When it reads (P2-3): when the gate or the account changes, and when Insights opens and what is held is older than
-//! [`INSIGHTS_FRESH_FOR`]. No periodic timer.
+//! When it reads (P2-3): Storage's, Insights' and Sync's figures are worked out behind the window when the gate or the
+//! account changes to an open vault (a sign-in, an unlock) and when a sync ended, whichever pane is open, so a page
+//! shows the last figures the moment it opens; a page that opens reads again behind them when what is held is older
+//! than [`INSIGHTS_FRESH_FOR`]. Not at launch, no periodic timer. A lock, a sign-out or another account drops them.
 //!
 //! Must not: log a name, a path or an id; keep a name in memory while the vault is locked or no one is signed in;
 //! draw a value it has not read.
@@ -254,6 +257,24 @@ pub const OPEN_AT_LOGIN_FAILED: &str = "Couldn't change Open at login. Try again
 pub const CHANGE_LOCKED: &str = "Unlock Beebeeb to change this.";
 pub const PREVIEWS_CLEAR_FAILED: &str = "Couldn't clear thumbnails and previews. Try again.";
 pub const LIMIT_FAILED: &str = "Couldn't change the limit. Try again.";
+/// Free up space ended and removed nothing: never said as a success.
+pub const NOTHING_FREED: &str = concat!(
+    "Nothing was freed. Files that are kept, open or not uploaded yet stay on ",
+    beebeeb_engine::device_word!(),
+    "."
+);
+
+/// What Free up space says once it ended: the bytes that left this PC, or that nothing did.
+pub fn freed_words(bytes: u64) -> String {
+    if bytes == 0 {
+        return NOTHING_FREED.to_string();
+    }
+    format!(
+        "Freed {} on {}",
+        size_words(i64::try_from(bytes).unwrap_or(i64::MAX)),
+        beebeeb_engine::device_word!()
+    )
+}
 /// A press on a control this version does not draw: said, never done.
 pub const METERED_FAILED: &str = "Couldn't change the setting. Try again.";
 /// How far back the Bandwidth pane's traffic goes, and how long one of its buckets is.
@@ -298,6 +319,11 @@ pub trait DriveEngine: Send + Sync + 'static {
     }
     /// The settings file's limit on downloaded copies (0: no limit) and its "Show sync status on files".
     fn local_settings(&self) -> Result<(i64, bool), String>;
+    /// The free space of the disk that holds the Beebeeb folder, in bytes (`None`: not known). The limit for
+    /// downloaded files runs from 1 GB to this.
+    fn sync_disk_free(&self) -> Option<u64> {
+        None
+    }
     /// The engine's session, which moves on at every sign-in, lock and sign-out (`Engine::session_turn`). Never
     /// waits.
     fn session(&self) -> SessionGeneration;
@@ -393,6 +419,13 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
         let config = DesktopConfig::load_for(crate::shell::identity::engine_identity())?;
         Ok((config.local_cache_limit_bytes, config.sync_overlays.unwrap_or(true)))
     }
+    fn sync_disk_free(&self) -> Option<u64> {
+        let root = self.sync_root().ok()?;
+        // The folder may not be made yet: the nearest folder above it that is lies on the same disk.
+        root.ancestors()
+            .find_map(beebeeb_engine::preview_store::disk_space)
+            .map(|(_, free)| free)
+    }
     fn session(&self) -> SessionGeneration {
         self.session_turn()
     }
@@ -475,6 +508,42 @@ fn read_previews<E: DriveEngine>(engine: &E, session: SessionGeneration) -> Opti
     Some(PreviewFigures { used, cap, low, high })
 }
 
+/// The stored limit on downloaded copies in whole GB (the pane's unit, as the engine stores `gb * 10^9`); 0: none.
+fn limit_gb(bytes: i64) -> u32 {
+    u32::try_from(bytes.max(0) / 1_000_000_000).unwrap_or(u32::MAX)
+}
+
+/// Where the slider for downloaded files stops when the disk's free space is not known.
+const UNKNOWN_FREE_GB: u32 = 100;
+
+/// The limit for downloaded files (A-win-sync-limit): `gb` 0 is no limit. The slider runs from 1 GB to the free space
+/// of the disk that holds the Beebeeb folder (a stored limit above it widens the range so its knob stands on it),
+/// never a range of one point. What it says: what is used now and what is free.
+fn download_limit(limit_bytes: i64, downloaded: i64, free: Option<u64>) -> Limit {
+    let gb = limit_gb(limit_bytes);
+    let free_gb = free.map(|f| u32::try_from(f / 1_000_000_000).unwrap_or(u32::MAX));
+    let min_gb = 1;
+    let max_gb = free_gb.unwrap_or(UNKNOWN_FREE_GB.max(gb)).max(gb).max(min_gb + 1);
+    let at = if gb == 0 {
+        0.0
+    } else {
+        (gb.saturating_sub(min_gb) as f32 / (max_gb - min_gb) as f32).clamp(0.0, 1.0)
+    };
+    let free_part = free.map_or_else(String::new, |f| {
+        format!(
+            ", {} free on {}",
+            size_words(i64::try_from(f).unwrap_or(i64::MAX)),
+            beebeeb_engine::device_word!()
+        )
+    });
+    let says = format!(
+        "Using {} now{free_part}. Files you open are kept here so they open faster. Over the limit, the oldest are \
+         removed.",
+        size_words(downloaded)
+    );
+    Limit { gb, min_gb, max_gb, at, says }
+}
+
 /// What this PC holds, as last read.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct OnThisPc {
@@ -485,6 +554,8 @@ struct OnThisPc {
     status_on_files: bool,
     /// Unix seconds of the newest change in this PC's history (`None`: none yet), for the Sync card's line.
     last_change: Option<i64>,
+    /// The free space of the disk that holds the Beebeeb folder (`None`: not known): the limit slider's top.
+    disk_free: Option<u64>,
 }
 
 enum Ask {
@@ -547,6 +618,8 @@ enum Answer {
     Trash(Option<u64>, Option<u64>),
     /// A change that did not happen, in words the window says (P2-6).
     Refused(&'static str),
+    /// Free up space ended: the bytes it removed from this PC.
+    Freed(u64),
     /// Where a repair ended.
     Repaired(Repair),
     /// Where the speed test stands.
@@ -607,6 +680,10 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     loading: Insights,
     /// A refused change: the window's toast says it once.
     toast: Option<&'static str>,
+    /// Words built from figures (what Free up space freed): the window says them once.
+    said: Option<String>,
+    /// The engine's last report of itself: a sync that ended (it leaves Syncing) works the figures out again.
+    reported: Option<beebeeb_engine::engine_status::State>,
     /// Where a repair of File Explorer stands.
     repair: Repair,
     /// Where the speed test stands (nothing until pressed).
@@ -711,7 +788,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
     /// The source of the running app. Starts nothing: a pane reads when it opens.
     pub fn new(engine: Arc<E>, platform: Arc<dyn Platform>) -> Self {
         let (answers, inbox) = mpsc::channel();
-        let gate = engine.view().gate;
+        let view = engine.view();
+        let (gate, reported) = (view.gate, view.reported);
         let account = engine.account();
         let source = Self {
             engine,
@@ -741,6 +819,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             locked: Insights::Failed(INSIGHTS_LOCKED.into()),
             loading: Insights::Loading,
             toast: None,
+            said: None,
+            reported,
             repair: Repair::Idle,
             speed: SpeedTest::Idle,
             bundle: Bundle::None,
@@ -888,6 +968,23 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         if self.usage.is_none() {
             self.send(Ask::Usage);
         }
+    }
+
+    /// Storage's, Storage insights' and Sync's figures, worked out behind the window on this PC: the use and the
+    /// Trash from Beebeeb, the kinds and the largest files from the local file list, what this PC holds. What is held
+    /// stays drawn until the new figures land, so a page that opens shows them at once. Asked after a sign-in or an
+    /// unlock and after a sync changed something; never while the vault is locked (what is held went at the lock).
+    fn warm(&mut self) {
+        if self.seen.0 != GateState::Ready || self.seen.1.is_none() {
+            return;
+        }
+        self.send(Ask::Usage);
+        self.send(Ask::Trash);
+        self.ask_insights();
+        if !self.local_reading {
+            self.local_reading = self.send(Ask::Read);
+        }
+        self.send(Ask::Previews);
     }
 
     fn ask_insights(&mut self) {
@@ -1190,9 +1287,15 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
             }
         },
         Ask::FreeUp => {
-            if free_up(engine, super::macos_downloaded::system()) {
-                log("drive settings: free up space did not finish");
-                refuse(FREE_UP_FAILED);
+            match freed_by(engine, super::macos_downloaded::system()) {
+                Some(bytes) => {
+                    log(format!("drive settings: free up space removed {bytes} bytes"));
+                    send(Answer::Freed(bytes));
+                }
+                None => {
+                    log("drive settings: free up space did not finish");
+                    refuse(FREE_UP_FAILED);
+                }
             }
             read_local(engine, platform, &account, &send);
         }
@@ -1231,11 +1334,21 @@ fn took(what: &str, waited: Duration, started: Instant) {
 
 /// Free up space; `true` when it did not finish. A Mac (`system`): each materialised copy that is not kept goes
 /// cloud-only through the File Provider. Elsewhere: the engine's own.
+#[cfg(test)]
 fn free_up<E: DriveEngine>(engine: &E, system: Option<&dyn super::macos_downloaded::Materialisation>) -> bool {
+    freed_by(engine, system).is_none()
+}
+
+/// Free up space: the bytes it removed from this PC (`None`: it did not finish). A Mac: the materialised copies it
+/// made cloud-only, all or nothing said. Elsewhere: what the engine's own says it removed.
+fn freed_by<E: DriveEngine>(engine: &E, system: Option<&dyn super::macos_downloaded::Materialisation>) -> Option<u64> {
     match system {
-        Some(source) => super::macos_downloaded::copies(engine, source)
-            .map_or(true, |copies| super::macos_downloaded::evict_all(source, &copies) > 0),
-        None => engine.free_up_space().is_err(),
+        Some(source) => {
+            let copies = super::macos_downloaded::copies(engine, source).ok()?;
+            (super::macos_downloaded::evict_all(source, &copies) == 0)
+                .then(|| u64::try_from(super::macos_downloaded::bytes_of(&copies)).unwrap_or(0))
+        }
+        None => engine.free_up_space().ok(),
     }
 }
 
@@ -1268,7 +1381,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     /// the account the window sees.
     fn pump(&mut self, _seconds: f64) -> (bool, bool) {
         let mut changed = false;
-        let now = (self.engine.view().gate, self.engine.account());
+        let view = self.engine.view();
+        let now = (view.gate, self.engine.account());
         if now != self.seen {
             self.seen = now;
             self.generation += 1;
@@ -1290,29 +1404,30 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.repair = Repair::Idle;
             self.speed = SpeedTest::Idle;
             self.bundle = Bundle::None;
+            self.said = None;
             self.insights = if self.seen.0 == GateState::Ready {
                 Insights::Loading
             } else {
                 Insights::Failed(INSIGHTS_LOCKED.into())
             };
-            // Only what the open pane shows is read again for the new account.
-            match self.open {
-                Some(Pane::Insights) => self.ask_insights(),
-                // The bar's figures first, then the rows by type, then what this PC holds.
-                Some(Pane::Storage) => {
-                    self.ask_usage();
-                    self.send(Ask::Trash);
-                    self.ask_insights();
-                    self.ask_local();
-                    self.send(Ask::Previews);
-                }
-                Some(Pane::Sync) => self.ask_local(),
-                Some(Pane::Bandwidth) => {
-                    self.send(Ask::Bandwidth);
-                }
-                _ => {}
+            // Signed in or unlocked: Storage's, Insights' and Sync's figures are worked out now, behind the window,
+            // whichever pane is open (the bar's figures first, then the rows by type, then what this PC holds).
+            self.warm();
+            if self.open == Some(Pane::Bandwidth) {
+                self.send(Ask::Bandwidth);
             }
             changed = true;
+        }
+        // A sync that ended (the engine's report leaves Syncing, or its first report) may have changed the figures:
+        // they are worked out again behind the window.
+        if view.reported != self.reported {
+            use beebeeb_engine::engine_status::State as Reported;
+            let ended = view.reported.is_some_and(|r| r != Reported::Syncing)
+                && matches!(self.reported, None | Some(Reported::Syncing));
+            self.reported = view.reported;
+            if ended && self.mine() {
+                self.warm();
+            }
         }
         while let Ok(Tagged {
             generation,
@@ -1333,7 +1448,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     if mine {
                         self.insights_at = Some(Instant::now());
                         self.insights = insights;
-                        self.usage = usage;
+                        // A use Beebeeb did not say this time keeps the last one: the card stays drawn.
+                        if usage.is_some() {
+                            self.usage = usage;
+                        }
                     } else {
                         // The account left while it was worked out: nothing of it is kept; Try again asks anew.
                         self.insights = Insights::Failed(INSIGHTS_FAILED.into());
@@ -1348,6 +1466,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     }
                 }
                 _ if !mine => {}
+                Answer::Freed(bytes) => self.said = Some(freed_words(bytes)),
                 Answer::Trash(count, bytes) => {
                     self.trash = count;
                     self.trash_bytes = bytes;
@@ -1436,13 +1555,14 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         self.toast.take().or_else(|| self.previews.take_toast())
     }
 
+    fn take_said(&mut self) -> Option<String> {
+        self.said.take()
+    }
+
     fn storage(&self) -> Storage {
         let mine = self.mine();
         let on_pc = self.on_pc.filter(|_| mine);
         let usage = self.usage.filter(|_| mine);
-        let limit_gb = on_pc.map_or(0, |p| {
-            u32::try_from(p.limit_bytes.max(0) / 1_000_000_000).unwrap_or(u32::MAX)
-        });
         Storage {
             used: usage.map(|(used, _)| size_words(used)).unwrap_or_default(),
             total: usage.map(|(_, quota)| size_words(quota)).unwrap_or_default(),
@@ -1463,13 +1583,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             }),
             downloaded: KeptOnPc {
                 used: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
-                limit: Limit {
-                    gb: limit_gb,
-                    min_gb: 1,
-                    max_gb: limit_gb.max(1),
-                    at: 1.0,
-                    says: String::new(),
-                },
+                limit: on_pc.map_or_else(
+                    || download_limit(0, 0, None),
+                    |p| download_limit(p.limit_bytes, p.downloaded, p.disk_free),
+                ),
             },
             previews: self.previews_fig.filter(|_| mine).map_or_else(
                 || KeptOnPc {
@@ -1527,9 +1644,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             },
             open_at_login: self.open_at_login.filter(|_| mine).unwrap_or(false),
             downloaded: on_pc.map(|p| size_words(p.downloaded)).unwrap_or_default(),
-            limit_gb: on_pc.map_or(0, |p| {
-                u32::try_from(p.limit_bytes.max(0) / 1_000_000_000).unwrap_or(u32::MAX)
-            }),
+            limit_gb: on_pc.map_or(0, |p| limit_gb(p.limit_bytes)),
             offline: on_pc
                 .map(|p| {
                     format!(
