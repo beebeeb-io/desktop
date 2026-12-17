@@ -1068,8 +1068,12 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         }
         Ask::Trash => {
             let count = engine.trash_count(session).ok();
-            // The size only when there is something in it: an empty Trash is not listed.
-            let bytes = count.filter(|n| *n > 0).and_then(|_| engine.trash_bytes(session));
+            // An empty Trash holds 0 bytes (it is not listed); otherwise the server's listed size, if it gave one.
+            let bytes = match count {
+                Some(0) => Some(0),
+                Some(_) => engine.trash_bytes(session),
+                None => None,
+            };
             send(Answer::Trash(count, bytes));
         }
         Ask::Pause(paused) => {
@@ -1437,7 +1441,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             kinds: self.use_kinds(mine),
             // The size of what is in it (the frame's); the item count when the server listed no size.
             trash: self.trash.filter(|_| mine).map_or_else(String::new, |n| {
-                match self.trash_bytes.filter(|b| *b > 0) {
+                match self.trash_bytes {
+                    Some(0) => binary_words(0),
                     Some(bytes) => size_words(i64::try_from(bytes).unwrap_or(i64::MAX)),
                     None => count_words(n as usize, "item", "items"),
                 }
