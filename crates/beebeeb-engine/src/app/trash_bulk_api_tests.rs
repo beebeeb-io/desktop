@@ -218,7 +218,7 @@ fn a_connection_that_drops_after_the_bulk_delete_left_is_not_confirmed() {
 /// anything is sent, also for a turn read while it was locked (an unlock does not move the turn).
 #[test]
 fn a_locked_screen_deletes_nothing_and_sends_nothing() {
-    use crate::test_api::fake_account::{FakeAccount, TEST_PHRASE, account_handler};
+    use crate::test_api::fake_account::{account_handler, FakeAccount, TEST_PHRASE};
     let (account, phrase) = FakeAccount::register("bulk-locked@example.eu", PASSWORD, TEST_PHRASE);
     let account = Arc::new(account);
     let api = FakeApi::start(account_handler(account.clone()));
@@ -252,5 +252,69 @@ fn a_locked_screen_deletes_nothing_and_sends_nothing() {
         api.routes()[before..].to_vec(),
         Vec::<String>::new(),
         "nothing is sent under a locked screen"
+    );
+}
+
+/// A server that deletes but answers after the call's timeout: the call reads as unconfirmed, and one read of Trash
+/// afterwards turns it into the normal success (all gone) or "N deleted, M still in Trash".
+#[test]
+fn a_late_answer_is_settled_by_reading_trash_again() {
+    let account = account();
+    let tokens = Arc::new(ConfirmTokens::default());
+    let deleted_log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = deleted_log.clone();
+    let api = FakeApi::start(Arc::new(move |request: &Request| match request.route().as_str() {
+        "POST /api/v1/auth/confirm-opaque-start" => account.login_start(&request.json()),
+        "POST /api/v1/auth/confirm-opaque-finish" => {
+            account.login_finish(&request.json());
+            Reply::ok(serde_json::json!({ "confirmation_token": tokens.mint(), "expires_at": "soon" }))
+        }
+        "POST /api/v1/files/permanent" => {
+            let ids = request.json()["ids"].clone();
+            log.lock().unwrap().push(ids.to_string());
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            Reply::ok(serde_json::json!({ "deleted": ids }))
+        }
+        _ => Reply::error(404, "not_found"),
+    }));
+    let ids: Vec<String> = (1..=3).map(id).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = auth_transport::client().unwrap();
+    let mut out = runtime.block_on(purge_many_within(
+        &api.base,
+        &client,
+        SESSION,
+        &ids,
+        PASSWORD.as_bytes(),
+        std::time::Duration::from_millis(200),
+    ));
+    assert_eq!(out.error, Some(PurgeError::NotConfirmed));
+    assert_eq!(deleted_log.lock().unwrap().len(), 1, "the delete did leave");
+
+    // All pressed ids gone from Trash: the normal success.
+    let mut all_gone = out.clone();
+    settle_unconfirmed(&mut all_gone, &ids, Some(&std::collections::HashSet::new()));
+    assert_eq!((all_gone.error, all_gone.deleted.len(), all_gone.left), (None, 3, None));
+
+    // Some left: how many went and how many stay.
+    let still: std::collections::HashSet<String> = [id(2)].into();
+    settle_unconfirmed(&mut out, &ids, Some(&still));
+    assert_eq!(
+        (out.error, out.deleted.len(), out.left),
+        (Some(PurgeError::NotConfirmed), 2, Some(1))
+    );
+
+    // The read failed too: today's sentence, nothing known.
+    let mut unknown = BulkPurged {
+        error: Some(PurgeError::NotConfirmed),
+        ..BulkPurged::default()
+    };
+    settle_unconfirmed(&mut unknown, &ids, None);
+    assert_eq!(
+        (unknown.error, unknown.left, unknown.deleted.len()),
+        (Some(PurgeError::NotConfirmed), None, 0)
     );
 }

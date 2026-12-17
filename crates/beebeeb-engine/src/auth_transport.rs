@@ -40,6 +40,18 @@ pub async fn send_to(
     session: Option<&str>,
     req: HttpRequest,
 ) -> Result<HttpResponse, String> {
+    send_to_within(api_base, client, session, req, None).await
+}
+
+/// [`send_to`] with its own timeout for this one request instead of the client's 30 s (a call that legitimately takes
+/// longer, like the bulk delete from Trash).
+pub async fn send_to_within(
+    api_base: &str,
+    client: &reqwest::Client,
+    session: Option<&str>,
+    req: HttpRequest,
+    timeout: Option<std::time::Duration>,
+) -> Result<HttpResponse, String> {
     let url = format!("{api_base}{}", req.path);
     let mut builder = match req.method {
         Method::Get => client.get(&url),
@@ -59,6 +71,9 @@ pub async fn send_to(
     }
     if let Some(body) = req.body.as_ref() {
         builder = builder.json(body);
+    }
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
     }
     let resp = builder.send().await.map_err(|_| OFFLINE.to_string())?;
     let status = resp.status().as_u16();
