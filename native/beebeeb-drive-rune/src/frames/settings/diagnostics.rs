@@ -5,23 +5,19 @@
 //! A page of General (General › Help › Diagnostics). Nothing is sent by Beebeeb: the person
 //! attaches the file to the draft.
 
-use crate::State;
 use crate::engine_host::drive_settings::tools::Topic;
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::{space as sp, text};
 use crate::theme::tokens::Theme;
-use crate::theme::tokens::radius as rad;
 use crate::ui::kit;
 use crate::ui::settings_controls::{self as controls, Emphasis};
 use crate::ui::settings_dialog::{self as dialogs, Weight};
-use crate::ui::settings_list::{self as lists, Item};
+use crate::ui::settings_grid::{self as grid, empty_card, group, row as grow, Back, End, Header, Row};
 use crate::ui::settings_notice::{self as notices, NOTE};
-use crate::ui::settings_shell as shell;
-use crate::ui::view_state::{ViewState, view_state};
-use rune::{El, Shape, Span, canvas, el, rich, row};
+use crate::State;
+use rune::{canvas, col, el, rich, row, El, Shape, Span};
 
-use super::drive::Control;
-use super::{Dialog, Intent, SettingsUi, support};
+use super::{support, Dialog, Intent, SettingsUi};
 
 /// What one row of App activity measures.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,47 +85,41 @@ pub struct Diagnostics {
     pub bundle: Bundle,
 }
 
-/// The section of the bundle whose words start with the product's name, which keeps its capital in a sentence.
-pub(super) const STARTS_WITH_THE_NAME: &str = "app";
+/// What the page says under the log file and the export: what the bundle holds and what is taken out (index.md "New
+/// wording"; made shorter than the engine's section list, which the report dialog still draws row by row).
+pub const BUNDLE_SAYS: &str = "You can read the bundle before you send it. It holds versions, the state of sync, an error code and the last lines of Beebeeb's log. File names, sign-in tokens, keys, recovery words and email addresses are removed.";
 
-/// A sentence's first letter in lower case, for a row of the list that goes on after a colon.
-fn lower_first(words: &str) -> String {
-    let mut chars = words.chars();
-    match chars.next() {
-        Some(first) => first.to_lowercase().chain(chars).collect(),
-        None => String::new(),
+pub fn bundle_says() -> String {
+    BUNDLE_SAYS.to_string()
+}
+
+/// What a note after an export says next, in general: the email app, and the way to write to support without one. The
+/// note itself names the file (`saved_words`).
+pub const AFTER_SAVED_OPENED: &str = "Your email app is opening: attach the file to the draft.";
+pub const AFTER_SAVED_NOT_OPENED: &str =
+    "Your email app didn't open. Write to support yourself, below, and attach the file.";
+
+/// The words under "Support bundle saved", split at the file's name (which is drawn bold): before, the file, after.
+fn saved_words(file: &str, draft_opened: bool) -> (String, String, String) {
+    if draft_opened {
+        (
+            "Your email app is opening: attach ".into(),
+            file.into(),
+            " to the draft.".into(),
+        )
+    } else {
+        (
+            "Your email app didn't open. Write to support yourself, below, and attach ".into(),
+            file.into(),
+            ".".into(),
+        )
     }
 }
 
-/// The sentences under Export…: made from the engine's own words for what the bundle holds, what is removed and what
-/// stays (`support_bundle_api::{HOLDS, REMOVED, KEPT}`), so what the page says is what the file is: a test pins that
-/// the words are the sections the writer writes.
-pub fn bundle_says() -> String {
-    use beebeeb_engine::app::support_bundle_api::{HOLDS, KEPT, REMOVED};
-    let holds: Vec<String> = HOLDS
-        .iter()
-        .map(|(section, words)| {
-            if *section == STARTS_WITH_THE_NAME {
-                words.to_string()
-            } else {
-                lower_first(words)
-            }
-        })
-        .collect();
-    format!(
-        "Saves a support bundle you can read before you send it: {}. {} are removed. {KEPT}",
-        holds.join("; "),
-        REMOVED.join("; "),
-    )
-}
-
-/// What a note after an export says next (the page's banner and the dialog's note): the email app, and the way to
-/// write to support without one.
-pub const AFTER_SAVED_OPENED: &str = "Your email app is opening: attach the file to the draft. If it asks you to add an account, or you use webmail, write to support yourself, below.";
-pub const AFTER_SAVED_NOT_OPENED: &str = "Your email app didn't open. Write to support yourself, below, and attach the file.";
-
 /// 12px/400 mono on a 15px line: a measure's value (`.font-mono.t-sub`).
 const VALUE: rune::TextStyle = text::MONO;
+/// The width of a measure's value, so the sparklines of the four rows start at one x.
+const VALUE_W: f32 = 72.0;
 
 /// A sparkline (`.kit-spark.tone-ink`), 72 x 20: the samples left to right, the lowest 2 pt
 /// above the foot and the highest 2 pt under the top, a faint wash under the line.
@@ -155,249 +145,302 @@ pub fn spark(key: &str, samples: &[f32], t: &Theme) -> El {
     canvas(shape).key(key.to_string()).a11y_hidden().size(W, H)
 }
 
-/// The note once an export ended (`.mk-banner`): where the file is and what happens next, or why there is no file.
-/// `show`: the number of its "Show in File Explorer" button. Keys: `note-0`, `note-0-icon`, `note-0-text`,
-/// `btn-<show>`.
-pub fn note(bundle: &Bundle, show: usize, t: &Theme) -> Option<El> {
-    let (icon, strong, rest, mono): (&'static rune::Icon, &str, String, Vec<String>) = match bundle {
-        Bundle::None | Bundle::Saving => return None,
-        Bundle::Saved {
-            folder,
-            file,
-            draft_opened,
-            ..
-        } => (
-            &ic::CHECK,
-            "Support bundle saved.",
-            if *draft_opened {
-                AFTER_SAVED_OPENED.into()
-            } else {
-                AFTER_SAVED_NOT_OPENED.into()
-            },
-            vec![folder.clone(), file.clone()],
-        ),
-        Bundle::Failed(reason) => (
-            &ic::WARN_CIRCLE,
-            "Couldn't save the support bundle.",
-            reason.clone(),
-            Vec::new(),
-        ),
-    };
-    // One text, as the board's: the strong sentence, "Saved to", the folder and the file each
-    // on a line of their own in mono, then what happens next.
-    let mut words = strong.to_string();
-    let mut spans = vec![Span::new(0, strong.len()).weight(600.0).color(t.text)];
-    if !mono.is_empty() {
-        words.push_str(" Saved to");
-        for line in &mono {
-            words.push('\n');
-            let from = words.len();
-            words.push_str(line);
-            spans.push(Span::new(from, words.len()).mono());
-        }
-        words.push('\n');
-    } else {
-        words.push(' ');
-    }
-    words.push_str(&rest);
+/// The note once an export ended: where the file is and what happens next, or why there is no file. `action` ends it
+/// (Show in Finder, Try again). Keys: `note-0`, `note-0-icon`, `note-0-text`, `note-0-title`.
+fn note_with(bundle: &Bundle, action: Option<El>, t: &Theme) -> Option<El> {
+    let grey = (t.selection, t.separator);
+    let red = (t.red.alpha(0.08), t.red.alpha(0.30));
+    let (icon, icon_ink, (fill, line), strong, words, spans): (&'static rune::Icon, _, _, &str, String, Vec<Span>) =
+        match bundle {
+            Bundle::None | Bundle::Saving => return None,
+            Bundle::Saved { file, draft_opened, .. } => {
+                let (a, f, b) = saved_words(file, *draft_opened);
+                let spans = vec![Span::new(a.len(), a.len() + f.len()).weight(600.0).color(t.text)];
+                (
+                    &ic::CHECK,
+                    t.text_secondary,
+                    grey,
+                    "Support bundle saved",
+                    format!("{a}{f}{b}"),
+                    spans,
+                )
+            }
+            Bundle::Failed(reason) => (
+                &ic::WARN_CIRCLE,
+                crate::theme::tokens::red_text(t.dark),
+                red,
+                "Couldn't save the support bundle",
+                reason.clone(),
+                Vec::new(),
+            ),
+        };
     kit::note_text("note-0-text", "note-0-text", &words, NOTE, t.text_secondary);
     let mut line = row()
         .key("note-0")
         .role("status")
-        .label(words.replace('\n', " "))
+        .label(format!("{strong}. {words}"))
         .w_full()
+        .min_h(grid::grid::ROW_H_SHORT)
         .center_y()
-        .gap(sp::S10)
-        .py(sp::S9)
-        .pl(12.0)
-        .pr(10.0)
-        .radius(rad::LG)
-        .fill(t.text.alpha(0.06))
-        .child(kit::glyph("note-0-icon", icon, 16.0, t.text_secondary))
+        .gap(grid::grid::ROW_GAP)
+        .py(10.0)
+        .px(grid::grid::ROW_PAD)
+        .radius(grid::grid::CARD_RADIUS)
+        .fill(fill)
+        .box_shadow(kit::ring(kit::HAIR, line))
+        .child(kit::glyph("note-0-icon", icon, 20.0, icon_ink))
         .child(
-            rich(words, spans)
-                .key("note-0-text")
-                .font(NOTE)
-                .color(t.text_secondary)
+            col()
+                .key("note-0-body")
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .gap(grid::grid::TITLE_TO_DESC)
+                .child(kit::label("note-0-title", strong, grid::grid::ROW_TITLE, t.text))
+                .child(
+                    rich(words, spans)
+                        .key("note-0-text")
+                        .font(grid::grid::ROW_DESC)
+                        .color(t.text_secondary)
+                        .w_full(),
+                ),
         );
-    if matches!(bundle, Bundle::Saved { .. }) {
-        line = line.child(
-            controls::button(show, concat!("Show in ", beebeeb_engine::file_manager!()), None, Emphasis::Plain, t)
-                .on_press(|s: &mut State| s.settings.ask(Intent::Open("support-bundle"))),
-        );
+    if let Some(a) = action {
+        line = line.child(a);
     }
     Some(line)
 }
 
-/// The banner over the page once an export ended: [`note`] in its margin. Keys: `note-0-margin`, and the note's.
-fn banner(bundle: &Bundle, t: &Theme) -> Option<El> {
-    note(bundle, 0, t).map(|line| el().key("note-0-margin").w_full().pt(10.0).px(sp::S14).child(line))
+/// The note of an export that ended (the report dialog's too): a saved bundle has Show in Finder, numbered `show`.
+pub fn note(bundle: &Bundle, show: usize, t: &Theme) -> Option<El> {
+    let action = matches!(bundle, Bundle::Saved { .. }).then(|| {
+        controls::button(
+            show,
+            concat!("Show in ", beebeeb_engine::file_manager!()),
+            None,
+            Emphasis::Plain,
+            t,
+        )
+        .on_press(|s: &mut State| s.settings.ask(Intent::Open("support-bundle")))
+    });
+    note_with(bundle, action, t)
+}
+
+/// A press of Export… (and of Try again): the export runs once; showing the page (`go`) never does.
+fn export(s: &mut State) {
+    s.settings.ask(Intent::SaveBundleAndWriteEmail);
+    s.settings.drive.export_bundle();
+    super::go(s, "DW-0790b");
+}
+
+fn up(s: &mut State) {
+    super::go(s, "DW-0701");
+}
+
+/// The measures, as rows of one group: a sparkline and the value at the end (-16).
+fn activity_rows(d: &Diagnostics, t: &Theme) -> Vec<El> {
+    d.activity
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let figure = row()
+                .key(format!("spark-{i}-box"))
+                .center_y()
+                .gap(sp::S12)
+                .child(spark(&format!("spark-{i}"), &a.samples, t))
+                .child(row().w(VALUE_W).justify_end().child(kit::label(
+                    format!("spark-{i}-value"),
+                    a.now.clone(),
+                    VALUE,
+                    t.text_tertiary,
+                )));
+            grow(
+                &format!("row-diagnostics-{}", a.measure.title().to_lowercase()),
+                Row::new(a.measure.icon(), a.measure.title(), End::Code(figure)),
+                t,
+            )
+            .label(format!("{}, {}", a.measure.title(), a.now))
+        })
+        .collect()
+}
+
+/// The empty card under "App activity": nothing is measured yet.
+fn activity_empty(t: &Theme) -> El {
+    col()
+        .key("group-diagnostics-activity")
+        .w_full()
+        .child(
+            el().key("group-diagnostics-activity-title-box")
+                .w_full()
+                .px(grid::grid::GROUP_INSET)
+                .pb(grid::grid::TITLE_TO_CARD)
+                .child(
+                    kit::label(
+                        "group-diagnostics-activity-title",
+                        "App activity",
+                        grid::grid::GROUP_TITLE,
+                        t.text,
+                    )
+                    .role("heading")
+                    .level(2),
+                ),
+        )
+        .child(empty_card(
+            "activity-empty",
+            &ic::ACTIVITY,
+            "No measurements yet",
+            "They appear about 2 seconds after this page opens, and stop when you leave it.",
+            t,
+        ))
 }
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
-    let d = ui.drive.diagnostics();
-    let mut children = vec![
-        shell::crumb("General", t, |s: &mut State| super::go(s, "DW-0701")),
-        shell::heading(
-            "Diagnostics",
-            Some(concat!("What Beebeeb is doing on ", beebeeb_engine::device_word!(), ", and a file you can read before you send it to support.")),
-            t,
-        ),
-    ];
-    let note = banner(&d.bundle, t);
-    // Buttons are numbered in the order the page draws them: the banner's comes first.
-    let export = usize::from(matches!(d.bundle, Bundle::Saved { .. }));
-    children.extend(note);
+    // A state the render scenes hold (`scenes/diagnostics.rs`); the app itself never sets it.
+    let d = ui
+        .pages
+        .diagnostics
+        .shown
+        .clone()
+        .unwrap_or_else(|| ui.drive.diagnostics());
+    let mut body: Vec<El> = Vec::new();
+
+    let retry = matches!(d.bundle, Bundle::Failed(_))
+        .then(|| controls::button(0, "Try again", None, Emphasis::Plain, t).on_press(export));
+    // Buttons are numbered in the order the page draws them: the banner's comes first (Show in Finder is `btn-0`).
+    let notice = match &d.bundle {
+        Bundle::Failed(_) => note_with(&d.bundle, retry, t),
+        _ => note(&d.bundle, 0, t),
+    };
+    body.extend(notice);
     // An export that ended (saved or not) is followed by the way to support that needs no email app: the email app a
     // press opened may have asked for an account, or a person may use webmail.
     match &d.bundle {
-        Bundle::Saved { file, .. } => children.push(support::block(
-            8,
-            2,
-            Topic::Problem,
-            Some(file),
-            ui.more.help.copied,
-            t,
-        )),
-        Bundle::Failed(_) => children.push(support::block(8, 2, Topic::Problem, None, ui.more.help.copied, t)),
+        Bundle::Saved { file, .. } => {
+            body.push(support::block(8, 2, Topic::Problem, Some(file), ui.more.help.copied, t))
+        }
+        Bundle::Failed(_) => body.push(support::block(8, 2, Topic::Problem, None, ui.more.help.copied, t)),
         Bundle::None | Bundle::Saving => {}
     }
 
-    if !d.activity.is_empty() {
-        let rows = d
-            .activity
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let mut it = Item::new(Some(a.measure.icon()), a.measure.title());
-                if i > 0 {
-                    it = it.ruled();
-                }
-                let figure = row()
-                    .key(format!("spark-{i}-box"))
-                    .center_y()
-                    .gap(sp::S12)
-                    .child(spark(&format!("spark-{i}"), &a.samples, t))
-                    .child(kit::label(
-                        format!("spark-{i}-value"),
-                        a.now.clone(),
-                        VALUE,
-                        t.text_tertiary,
-                    ));
-                lists::item_with(0, i, &it, vec![figure], t).label(format!("{}, {}", a.measure.title(), a.now))
-            })
-            .collect();
-        children.push(lists::list(
-            0,
+    if d.activity.is_empty() {
+        body.push(activity_empty(t));
+    } else {
+        body.push(group(
+            "group-diagnostics-activity",
             Some("App activity"),
-            rows,
+            activity_rows(&d, t),
             Some(concat!("Beebeeb's own use of ", beebeeb_engine::device_word!(), ", sampled every 2 seconds while this page is open. Upload and download are the latest bandwidth sample, not a live rate.")),
             t,
         ));
     }
 
-    if d.activity.is_empty() {
-        // The sampler fills this about 2 seconds after the page opens: said, with what will show.
-        children.push(lists::list(
-            0,
-            Some("App activity"),
-            vec![view_state(
-                ViewState::Empty {
-                    key: "activity-empty",
-                    icon: &ic::GAUGE,
-                    title: "No measurements yet",
-                    body: "CPU, memory, upload and download appear here about 2 seconds after this page opens, and stop when you leave it.",
-                    action: None,
+    // Export a support bundle, then the log file (LD-0087): where the rotating, redacted log lives, with Open folder.
+    let saving = matches!(d.bundle, Bundle::Saving);
+    let export_row = grow(
+        "row-diagnostics-export",
+        Row::new(
+            &ic::BOX,
+            "Export a support bundle",
+            End::Button {
+                label: if saving { "Saving".into() } else { "Export".into() },
+                asks: true,
+            },
+        )
+        .description(concat!(
+            "A file on ",
+            beebeeb_engine::device_word!(),
+            ", then a draft to support"
+        )),
+        t,
+    )
+    .on_press(export);
+    let log_row = if ui.pages.diagnostics.no_log || crate::log_file::dir().is_none() {
+        grow(
+            "row-diagnostics-log",
+            Row::new(&ic::FOLDER, "Log file", End::Value("None".into()))
+                .description("Beebeeb could not make its log folder, so nothing is written"),
+            t,
+        )
+    } else {
+        grow(
+            "row-diagnostics-log",
+            Row::new(
+                &ic::FOLDER,
+                "Log file",
+                End::Button {
+                    label: "Open folder".into(),
+                    asks: false,
                 },
-                t,
-            )],
-            None,
+            )
+            .description("Two files of 5 MB at most, without sign-in tokens or file names"),
             t,
-        ));
-    }
-
-    // The log file (LD-0087): where the rotating, redacted log lives, with Open folder.
-    let log_row = match crate::log_file::dir() {
-        Some(dir) => lists::item_with(
-            3,
-            0,
-            &Item::new(Some(&ic::BOX), "Log file").sub(format!(
-                "{} in {}. Kept to two files of 5 MB; sign-in tokens and file names are removed.",
-                crate::log_file::FILE_NAME,
-                dir.display()
-            )),
-            vec![
-                controls::button(9, "Open folder", None, Emphasis::Plain, t)
-                    .on_press(|s: &mut State| s.settings.ask(Intent::Open("log-folder"))),
-            ],
-            t,
-        ),
-        None => lists::item(
-            3,
-            0,
-            &Item::new(Some(&ic::WARN_CIRCLE), concat!("No log file on ", beebeeb_engine::device_word!()))
-                .sub("Beebeeb could not make its log folder when it started, so nothing is being written."),
-            t,
-        ),
+        )
+        .on_press(|s: &mut State| s.settings.ask(Intent::Open("log-folder")))
     };
-    children.push(lists::list(3, Some("Log file"), vec![log_row], None, t));
-
-    children.push(lists::list(
-        1,
+    body.push(group(
+        "group-diagnostics-bundle",
         Some("Support bundle"),
-        vec![lists::item_with(
-            1,
-            0,
-            &Item::new(Some(&ic::BOX), "Export a support bundle").sub(concat!("A file on ", beebeeb_engine::device_word!(), ", then a draft to support")),
-            vec![
-                controls::button(export, "Export…", None, Emphasis::Plain, t).on_press(|s: &mut State| {
-                    s.settings.ask(Intent::SaveBundleAndWriteEmail);
-                    // The press exports, once; showing the page (`go`) never does.
-                    s.settings.drive.export_bundle();
-                    super::go(s, "DW-0790b");
-                }),
-            ],
-            t,
-        )],
+        vec![export_row, log_row],
         Some(&bundle_says()),
         t,
     ));
 
-    let mut help = Vec::new();
-    if ui.drive.shows(Control::SpeedTest) {
-        help.push(
-            lists::item(
-                2,
-                0,
-                &Item::new(Some(&ic::GAUGE), "Test connection speed")
-                    .sub("In Bandwidth")
-                    .opens(),
+    // Test connection speed stays hidden (DIA-08): the speed test is not drawn.
+    body.push(group(
+        "group-diagnostics-help",
+        Some("Help"),
+        vec![
+            grow(
+                "row-diagnostics-help",
+                Row::new(
+                    &ic::CHAT,
+                    "Get help",
+                    End::Button {
+                        label: "Write".into(),
+                        asks: true,
+                    },
+                )
+                .description("Write to support, or copy its address"),
                 t,
             )
-            .on_press(|s: &mut State| super::go(s, "DW-0785")),
-        );
-    }
-    help.extend([
-        lists::item(
-            2,
-            1,
-            &Item::new(Some(&ic::CHAT), "Get help")
-                .sub("Write to support, or copy its address")
-                .opens(),
-            t,
-        )
-        .on_press(|s: &mut State| super::go(s, "DW-0782c")),
-        lists::item(2, 2, &Item::new(Some(&ic::INFO), "Report a problem").opens(), t)
+            .on_press(|s: &mut State| super::go(s, "DW-0782c")),
+            grow(
+                "row-diagnostics-report",
+                Row::new(
+                    &ic::INFO,
+                    "Report a problem",
+                    End::Button {
+                        label: "Report".into(),
+                        asks: true,
+                    },
+                )
+                .description("Saves the bundle and opens an email"),
+                t,
+            )
             .on_press(|s: &mut State| super::go(s, "DW-0782")),
-    ]);
-    children.push(lists::roving_list(2, Some("Help"), help, None, t));
+        ],
+        None,
+        t,
+    ));
+
     let overlay = match ui.dialog {
         Some(Dialog::GetHelp) => Some(get_help(ui, t)),
         _ => ui.toast.map(|words| notices::toast(0, words, t)),
     };
-    (shell::pane(children, t), overlay)
+    let page = grid::page(
+        Header::new("Diagnostics")
+            .description(concat!(
+                "What Beebeeb is doing on ",
+                beebeeb_engine::device_word!(),
+                ", and a file you can read before you send it to support."
+            ))
+            .back(Back {
+                label: "General",
+                go: up,
+            }),
+        body,
+        t,
+    );
+    (page, overlay)
 }
 
 /// Close a dialog of this group: Done, Close, Cancel and Esc. Nothing says "Copied" the next time, and a toast that
@@ -413,7 +456,8 @@ pub fn close(s: &mut State) {
 }
 
 /// What Get help says when Write email opened no email app.
-pub const NOT_OPENED: &str = "Your email app didn't open. Copy the address and the message below and write from any email app or webmail.";
+pub const NOT_OPENED: &str =
+    "Your email app didn't open. Copy the address and the message below and write from any email app or webmail.";
 
 /// Get help's list and its first button: numbers the Diagnostics page under it does not use.
 pub const GET_HELP_LIST: usize = 10;
@@ -422,7 +466,7 @@ pub const GET_HELP_BUTTONS: usize = 5;
 /// Get help (fa2-support): the way to write to support. Write email opens a draft in the person's email app; the
 /// address and the message can be copied for an email app that is not set up, or for webmail.
 fn get_help(ui: &SettingsUi, t: &Theme) -> El {
-    const WORDS: &str = "Write to support@beebeeb.io and say what you need. Beebeeb opens a draft in your email app, with the version of Beebeeb and of the system in it. Support sees the address you send it from, as with any email.";
+    const WORDS: &str = "Write to support@beebeeb.io and say what you need. Beebeeb opens a draft in your email app, with the version of Beebeeb and of the system in it.";
     let at = WORDS.find(support::ADDRESS).unwrap_or(0);
     let address = at..at + support::ADDRESS.len();
     let mut body = vec![dialogs::para_rich(0, WORDS, std::slice::from_ref(&address), t).selectable(true)];
@@ -432,7 +476,14 @@ fn get_help(ui: &SettingsUi, t: &Theme) -> El {
     body.push(
         // Over the page: its own buttons are 0, 1 and 9, and its address block (after an export) is list 8 with the
         // buttons 2 and 3.
-        support::block(GET_HELP_LIST, GET_HELP_BUTTONS + 2, Topic::Help, None, ui.more.help.copied, t),
+        support::block(
+            GET_HELP_LIST,
+            GET_HELP_BUTTONS + 2,
+            Topic::Help,
+            None,
+            ui.more.help.copied,
+            t,
+        ),
     );
     let foot = vec![
         dialogs::button(GET_HELP_BUTTONS, "Write email", Weight::Primary, t)
@@ -446,4 +497,9 @@ fn get_help(ui: &SettingsUi, t: &Theme) -> El {
 
 /// This page's own state (set-01's slot: a page task keeps what it holds open here).
 #[derive(Default)]
-pub struct Local;
+pub struct Local {
+    /// A state the render scenes show instead of the engine's (the failed export, no measurements).
+    pub shown: Option<Diagnostics>,
+    /// The scenes' no-log-folder state.
+    pub no_log: bool,
+}

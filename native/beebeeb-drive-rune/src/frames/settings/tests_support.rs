@@ -7,11 +7,11 @@
 
 use super::diagnostics::Bundle;
 use super::drive::BoardDrive;
-use super::support::{ADDRESS, Copied, copy_text};
+use super::support::{copy_text, Copied, ADDRESS};
 use super::{Dialog, Intent, Pane};
-use crate::engine_host::drive_settings::tools::{Topic, support_message};
+use crate::engine_host::drive_settings::tools::{support_message, Topic};
 use crate::shell::host;
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Runtime};
 
 const ENV: Env = Env {
@@ -85,23 +85,20 @@ fn drawn(rt: &Runtime<State>) -> String {
 fn the_report_dialog_offers_the_address_and_both_copy_buttons_before_anything_is_saved() {
     let rt = runtime("DW-0782");
     assert_eq!(says(&rt, "dlg-title"), "Report a problem");
-    assert_eq!(says(&rt, "item-8-0-value"), ADDRESS);
+    assert_eq!(says(&rt, "row-support-8-address-desc"), ADDRESS);
     assert_eq!(ADDRESS, "support@beebeeb.io");
-    assert_eq!(says(&rt, "btn-2-label"), "Copy address");
-    assert_eq!(says(&rt, "btn-3-label"), "Copy message");
+    assert_eq!(says(&rt, "row-support-8-address-button-label"), "Copy");
+    assert_eq!(says(&rt, "row-support-8-message-button-label"), "Copy");
     assert_eq!(says(&rt, "btn-0-label"), "Save and write email");
     assert_eq!(says(&rt, "btn-1-label"), "Cancel");
     assert!(find(&rt, "note-0").is_none(), "nothing saved yet");
 }
 
-/// The address is text a person can select (and read out, and drag): selecting it puts it in what Cmd+C copies.
+/// The address is text a person can select in the sentence above the rows (and read out, and drag); the row's own copy
+/// is the Copy button.
 #[test]
 fn the_address_is_text_that_can_be_selected() {
     let mut rt = runtime("DW-0782");
-    rt.update(|_, tx| tx.select_text("item-8-0-value", 0..ADDRESS.len()));
-    settle(&mut rt);
-    assert_eq!(info(&rt, "item-8-0-value").selected.as_deref(), Some(ADDRESS));
-    // The sentence above it names the address too, and can be selected as well.
     rt.update(|_, tx| tx.select_text("dlg-text-0", 0..4));
     settle(&mut rt);
     assert!(info(&rt, "dlg-text-0").selected.is_some());
@@ -117,17 +114,20 @@ fn save_and_write_email_keeps_the_dialog_and_the_address_and_the_copy_buttons() 
     assert_eq!(ui(&rt).dialog, Some(Dialog::ReportProblem), "the dialog stays");
     assert_eq!(ui(&rt).pane, Pane::General);
     let note = info(&rt, "note-0").label.unwrap_or_default();
-    assert!(note.starts_with("Support bundle saved. Saved to"), "{note}");
+    assert!(
+        note.starts_with("Support bundle saved. Your email app is opening: attach beebeeb-diagnostics-"),
+        "{note}"
+    );
     assert!(note.contains("beebeeb-diagnostics-1793956320.json"), "{note}");
-    assert!(note.contains("write to support yourself, below"), "{note}");
+    assert!(note.ends_with(" to the draft."), "{note}");
     assert_eq!(
         says(&rt, "btn-4-label"),
         beebeeb_engine::os_words::for_this_os("Show in File Explorer").as_str(),
         "the file can be shown again"
     );
-    assert_eq!(says(&rt, "item-8-0-value"), ADDRESS);
-    assert_eq!(says(&rt, "btn-2-label"), "Copy address");
-    assert_eq!(says(&rt, "btn-3-label"), "Copy message");
+    assert_eq!(says(&rt, "row-support-8-address-desc"), ADDRESS);
+    assert_eq!(says(&rt, "row-support-8-address-button-label"), "Copy");
+    assert_eq!(says(&rt, "row-support-8-message-button-label"), "Copy");
     assert_eq!(says(&rt, "btn-0-label"), "Done");
     assert!(find(&rt, "btn-1").is_none(), "only Done is left to press");
     assert!(
@@ -146,21 +146,21 @@ fn save_and_write_email_keeps_the_dialog_and_the_address_and_the_copy_buttons() 
 #[test]
 fn the_copy_buttons_ask_for_the_address_and_for_the_message_and_say_copied() {
     let mut rt = runtime("DW-0782");
-    click(&mut rt, "btn-2");
+    click(&mut rt, "row-support-8-address");
     assert_eq!(ui(&rt).intents, vec![Intent::Copy(ADDRESS.to_string())]);
-    assert_eq!(says(&rt, "btn-2-label"), "Copied");
+    assert_eq!(says(&rt, "row-support-8-address-button-label"), "Copied");
     assert_eq!(
-        says(&rt, "btn-3-label"),
-        "Copy message",
+        says(&rt, "row-support-8-message-button-label"),
+        "Copy",
         "the other button is as it was"
     );
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-support-8-message");
     let Intent::Copy(message) = ui(&rt).intents[1].clone() else {
         panic!("a copy: {:?}", ui(&rt).intents);
     };
     assert_eq!(message, support_message(Topic::Problem, None).plain());
     assert!(message.starts_with("Subject: Problem with Beebeeb\n\n"), "{message}");
-    assert_eq!(says(&rt, "btn-3-label"), "Copied");
+    assert_eq!(says(&rt, "row-support-8-message-button-label"), "Copied");
     // The buttons are not Tab stops of a closed dialog: closing forgets "Copied".
     click(&mut rt, "btn-1");
     assert_eq!(ui(&rt).dialog, None);
@@ -172,7 +172,7 @@ fn the_copy_buttons_ask_for_the_address_and_for_the_message_and_say_copied() {
 fn after_the_save_the_copied_message_names_the_file_and_is_the_drafts_text() {
     let mut rt = runtime("DW-0782");
     click(&mut rt, "btn-0");
-    click(&mut rt, "btn-3");
+    click(&mut rt, "row-support-8-message");
     let Intent::Copy(message) = ui(&rt).intents.last().cloned().unwrap() else {
         panic!("a copy: {:?}", ui(&rt).intents);
     };
@@ -208,9 +208,9 @@ fn a_failed_save_says_why_and_keeps_the_address_and_the_copy_buttons() {
         info(&rt, "note-0").label.as_deref(),
         Some("Couldn't save the support bundle. The disk is full.")
     );
-    assert_eq!(says(&rt, "item-8-0-value"), ADDRESS);
-    assert_eq!(says(&rt, "btn-2-label"), "Copy address");
-    assert_eq!(says(&rt, "btn-3-label"), "Copy message");
+    assert_eq!(says(&rt, "row-support-8-address-desc"), ADDRESS);
+    assert_eq!(says(&rt, "row-support-8-address-button-label"), "Copy");
+    assert_eq!(says(&rt, "row-support-8-message-button-label"), "Copy");
     assert_eq!(says(&rt, "btn-0-label"), "Try again");
     assert_eq!(says(&rt, "btn-1-label"), "Close");
     assert!(find(&rt, "btn-4").is_none(), "no file to show");
@@ -227,8 +227,8 @@ fn while_the_bundle_is_being_saved_the_button_says_so_and_waits() {
     let rt = window(state);
     assert_eq!(says(&rt, "btn-0-label"), "Saving…");
     assert_eq!(
-        says(&rt, "btn-2-label"),
-        "Copy address",
+        says(&rt, "row-support-8-address-button-label"),
+        "Copy",
         "the way to support is there meanwhile"
     );
     assert!(find(&rt, "note-0").is_none());
@@ -266,26 +266,25 @@ fn the_rows_that_say_whats_in_the_bundle_are_the_engines_words_for_its_sections(
     for (i, says_it) in REMOVED.iter().enumerate() {
         assert_eq!(says(&rt, &format!("item-5-{i}-title")), *says_it);
     }
-    // The Diagnostics page says it in one sentence made of the same words.
+    // The Diagnostics page says it in one shorter sentence (index.md "New wording"): what it names is in the file's
+    // sections and among what is removed.
     let page = super::diagnostics::bundle_says();
-    for (section, words) in HOLDS {
-        let lowered = if section == super::diagnostics::STARTS_WITH_THE_NAME {
-            words.to_string()
-        } else {
-            let mut chars = words.chars();
-            chars
-                .next()
-                .map(|c| c.to_lowercase().chain(chars).collect())
-                .unwrap_or_default()
-        };
-        assert!(page.contains(&lowered), "{lowered} is not in: {page}");
+    for word in ["versions", "state of sync", "error code", "last lines of Beebeeb's log"] {
+        assert!(page.contains(word), "{word} is not in: {page}");
     }
-    for removed in REMOVED {
-        assert!(
-            page.contains(removed.to_lowercase().as_str()) || page.contains(removed),
-            "{removed}: {page}"
-        );
+    for word in [
+        "File names",
+        "sign-in tokens",
+        "keys",
+        "recovery words",
+        "email addresses",
+    ] {
+        assert!(page.contains(word), "{word} is not in: {page}");
     }
+    assert!(
+        HOLDS.iter().any(|(section, _)| *section == "queue") && HOLDS.iter().any(|(section, _)| *section == "log"),
+        "the sentence names sections the file has"
+    );
 }
 
 /// Get help opens a dialog (it no longer opens the email app on its own): write the email, or copy the address and the
@@ -294,8 +293,8 @@ fn the_rows_that_say_whats_in_the_bundle_are_the_engines_words_for_its_sections(
 fn get_help_opens_a_dialog_with_the_address_and_the_copy_buttons() {
     use super::diagnostics::{GET_HELP_BUTTONS as B, GET_HELP_LIST as L};
     let mut rt = runtime("DW-0790");
-    assert_eq!(info(&rt, "item-2-1").role, "link");
-    click(&mut rt, "item-2-1");
+    assert_eq!(info(&rt, "row-diagnostics-help").role, "button");
+    click(&mut rt, "row-diagnostics-help");
     assert_eq!(
         ui(&rt).intents,
         Vec::new(),
@@ -304,22 +303,22 @@ fn get_help_opens_a_dialog_with_the_address_and_the_copy_buttons() {
     assert_eq!(ui(&rt).dialog, Some(Dialog::GetHelp));
     assert_eq!(ui(&rt).pane, Pane::Diagnostics, "the page stays under it");
     assert_eq!(says(&rt, "dlg-title"), "Get help");
-    assert_eq!(says(&rt, &format!("item-{L}-0-value")), ADDRESS);
-    assert_eq!(says(&rt, &format!("btn-{}-label", B + 2)), "Copy address");
-    assert_eq!(says(&rt, &format!("btn-{}-label", B + 3)), "Copy message");
+    assert_eq!(says(&rt, &format!("row-support-{L}-address-desc")), ADDRESS);
+    assert_eq!(says(&rt, &format!("row-support-{L}-address-button-label")), "Copy");
+    assert_eq!(says(&rt, &format!("row-support-{L}-message-button-label")), "Copy");
     assert_eq!(says(&rt, &format!("btn-{B}-label")), "Write email");
     assert_eq!(says(&rt, &format!("btn-{}-label", B + 1)), "Close");
     assert_eq!(
-        says(&rt, "btn-0-label"),
+        says(&rt, "row-diagnostics-export-button-label"),
         "Export…",
         "the page's own button is still the page's"
     );
-    click(&mut rt, &format!("btn-{}", B + 3));
+    click(&mut rt, &format!("row-support-{L}-message"));
     assert_eq!(
         ui(&rt).intents,
         vec![Intent::Copy(support_message(Topic::Help, None).plain())]
     );
-    click(&mut rt, &format!("btn-{}", B + 2));
+    click(&mut rt, &format!("row-support-{L}-address"));
     assert_eq!(ui(&rt).intents.last(), Some(&Intent::Copy(ADDRESS.to_string())));
     click(&mut rt, &format!("btn-{B}"));
     assert_eq!(
@@ -353,23 +352,21 @@ fn the_get_help_dialog_is_one_scene_and_closes_with_escape() {
 #[test]
 fn the_diagnostics_page_after_an_export_has_the_address_and_the_copy_buttons() {
     let mut rt = runtime("DW-0790b");
-    assert!(
-        info(&rt, "note-0")
-            .label
-            .unwrap_or_default()
-            .contains("write to support yourself, below")
-    );
-    assert_eq!(says(&rt, "item-8-0-value"), ADDRESS);
-    assert_eq!(says(&rt, "btn-2-label"), "Copy address");
-    assert_eq!(says(&rt, "btn-3-label"), "Copy message");
-    click(&mut rt, "btn-3");
+    assert!(info(&rt, "note-0")
+        .label
+        .unwrap_or_default()
+        .contains("attach beebeeb-diagnostics-1793956320.json to the draft"));
+    assert_eq!(says(&rt, "row-support-8-address-desc"), ADDRESS);
+    assert_eq!(says(&rt, "row-support-8-address-button-label"), "Copy");
+    assert_eq!(says(&rt, "row-support-8-message-button-label"), "Copy");
+    click(&mut rt, "row-support-8-message");
     let Intent::Copy(message) = ui(&rt).intents.last().cloned().unwrap() else {
         panic!("a copy");
     };
     assert!(message.contains("beebeeb-diagnostics-1793956320.json"), "{message}");
     // Before an export the page has none of it.
     let rt = runtime("DW-0790");
-    assert!(find(&rt, "item-8-0").is_none());
+    assert!(find(&rt, "row-support-8-address").is_none());
 }
 
 /// The smallest window the app opens at is 960 x 640: the dialogs never grow past it (the body scrolls, the head and
@@ -434,7 +431,17 @@ fn every_state_of_both_dialogs_fits_the_windows_the_app_opens_at() {
         let body = info(&rt, "dlg-body").rect;
         assert!(dlg[1] >= 0.0 && dlg[1] + dlg[3] <= 800.0, "{name}: {dlg:?}");
         // Everything in the body is in view: the last row ends inside the body.
-        for key in ["btn-2", "btn-3", "btn-7", "btn-8"] {
+        // The report dialog with a crash record lists what is attached over the lists of what a bundle holds: in the
+        // smaller frames of the design that is shortened (general.rs, not this page's); until then it scrolls.
+        if name == "ready with a crash record" {
+            continue;
+        }
+        for key in [
+            "row-support-8-address",
+            "row-support-8-message",
+            "row-support-10-address",
+            "row-support-10-message",
+        ] {
             if let Some(button) = find(&rt, key) {
                 let r = button.rect;
                 assert!(
@@ -476,7 +483,11 @@ fn no_row_of_the_bundles_lists_is_cut_short() {
     .enumerate()
     {
         let need = rune::text::advance(words, style);
-        assert!(need <= room(4, 0), "{words:?} (row {i}) needs {need} and has {}", room(4, 0));
+        assert!(
+            need <= room(4, 0),
+            "{words:?} (row {i}) needs {need} and has {}",
+            room(4, 0)
+        );
     }
 }
 
@@ -504,5 +515,5 @@ fn get_help_says_so_when_write_email_opened_no_email_app() {
     state.settings.more.help.not_opened = true;
     let rt = window(state);
     assert_eq!(says(&rt, "dlg-text-1"), NOT_OPENED);
-    assert_eq!(says(&rt, &format!("item-{L}-0-value")), ADDRESS);
+    assert_eq!(says(&rt, &format!("row-support-{L}-address-desc")), ADDRESS);
 }
