@@ -41,6 +41,7 @@ fn a_toast_is_drawn_on_general_about_and_diagnostics() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn all_words(rt: &Runtime<State>) -> Vec<String> {
     rt.elements()
         .into_iter()
