@@ -396,7 +396,8 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
             t,
         ));
     } else {
-        if source.wired(Part::Status) {
+        // The frame has no status card when no folder is backed up (its words, "Nothing is backing up", are the engine's).
+        if source.wired(Part::Status) && !folders.is_empty() {
             body.push(status_card(&source.status(), t));
         }
         if let Some(words) = refusal {
