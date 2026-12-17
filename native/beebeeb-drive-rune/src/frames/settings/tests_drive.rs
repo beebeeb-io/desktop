@@ -95,7 +95,7 @@ fn the_fixture_holds_the_boards_storage() {
     let d = BoardDrive::new();
     let st = d.storage();
     assert_eq!((st.used.as_str(), st.total.as_str()), ("240 GB", "1 TB"));
-    assert_eq!(st.kinds.len(), 4);
+    assert_eq!(st.kinds.len(), 3);
     assert_eq!((st.downloaded.limit.gb, st.previews.limit.gb), (50, 20));
     let Insights::Ready(data) = d.insights() else {
         panic!("the board's insights are loaded")

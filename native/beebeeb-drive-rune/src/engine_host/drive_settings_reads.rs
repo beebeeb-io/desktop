@@ -104,6 +104,12 @@ pub(super) fn read_local_with<E: DriveEngine>(
             kept_bytes: summary.bytes,
             limit_bytes,
             status_on_files,
+            // The tray's own read of the history: its newest row is the last change.
+            last_change: super::tray::local_of(db, chrono::Utc::now().timestamp(), false)
+                .rows
+                .iter()
+                .map(|row| row.at)
+                .max(),
         };
         Ok(Some((on_pc, keep_of(&rows))))
     });

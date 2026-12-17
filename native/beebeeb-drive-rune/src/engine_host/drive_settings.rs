@@ -483,6 +483,8 @@ struct OnThisPc {
     kept_bytes: i64,
     limit_bytes: i64,
     status_on_files: bool,
+    /// Unix seconds of the newest change in this PC's history (`None`: none yet), for the Sync card's line.
+    last_change: Option<i64>,
 }
 
 enum Ask {
@@ -534,8 +536,6 @@ enum Answer {
     /// Whether sync pauses on a metered network, as the settings file holds it (`None`: not readable).
     Metered(Option<bool>),
     OnThisPc(Option<OnThisPc>),
-    /// The newest change in this PC's history (unix seconds), for the Sync card's "Last change" line.
-    LastChange(Option<i64>),
     /// The preview store's figures (`None`: it does not answer).
     Previews(Option<PreviewFigures>),
     OpenAtLogin(Option<bool>),
@@ -578,8 +578,6 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     trash: Option<u64>,
     /// The bytes of the files in the Trash as the server listed them (`None`: not read, or not said).
     trash_bytes: Option<u64>,
-    /// Unix seconds of the newest change in this PC's history, as last read (`None`: none yet, or not read).
-    last_change: Option<i64>,
     /// The Bandwidth pane's limits and traffic, as last read (`None`: not read yet, or not readable).
     bandwidth: Option<(TransferLimits, Option<History>)>,
     /// The settings file's "pause on metered networks"; none until read.
@@ -717,7 +715,6 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             usage: None,
             trash: None,
             trash_bytes: None,
-            last_change: None,
             bandwidth: None,
             metered_pause: None,
             rate: None,
@@ -1055,17 +1052,6 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         Ask::Read => {
             let started = Instant::now();
             read_local(engine, platform, &account, &send);
-            // The tray's own read of the history; the newest row is the last change.
-            let at = still_for(engine, &account)
-                .then(|| {
-                    let now = chrono::Utc::now().timestamp();
-                    engine
-                        .local_state(|db| super::tray::local_of(db, now, false).rows.iter().map(|r| r.at).max())
-                        .ok()
-                        .flatten()
-                })
-                .flatten();
-            send(Answer::LastChange(at));
             took("the local sizes and the folder tree", waited, started);
         }
         Ask::Usage => {
@@ -1272,7 +1258,6 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.seen = now;
             self.generation += 1;
             self.on_pc = None;
-            self.last_change = None;
             self.trash_bytes = None;
             self.previews_fig = None;
             self.open_at_login = None;
@@ -1361,7 +1346,6 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 Answer::Bandwidth(read) => self.bandwidth = read,
                 Answer::Metered(read) => self.metered_pause = read,
                 Answer::OnThisPc(on_pc) => self.on_pc = on_pc,
-                Answer::LastChange(at) => self.last_change = at,
                 Answer::Previews(fig) => self.previews_fig = fig,
                 Answer::OpenAtLogin(on) => self.open_at_login = on,
                 Answer::Repaired(repair) => self.repair = repair,
@@ -1509,7 +1493,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         let view = self.engine.view();
         let mine = self.mine();
         let on_pc = self.on_pc.filter(|_| mine);
-        let says = super::sync::sync_line(&view, self.last_change.filter(|_| mine), chrono::Local::now());
+        let says = super::sync::sync_line(&view, on_pc.and_then(|p| p.last_change), chrono::Local::now());
         SyncPane {
             in_explorer: view.explorer == Explorer::Added,
             finder_ready: self.engine.finder_ready(),
