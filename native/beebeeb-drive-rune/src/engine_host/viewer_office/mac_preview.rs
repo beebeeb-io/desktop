@@ -797,10 +797,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 self.media.mac.end();
                 return Some(match stop {
                     // Dm-75: both land on the file's page (dm-73's), with the reason on it and the other ways out.
-                    Stop::Refused(why) => {
-                        log(format!(
-                            "viewer: the system refused to download a file to Finder ({why}); the page says so"
-                        ));
+                    Stop::Refused(_) => {
+                        // The system's own text is not logged: it can name the file (win-24).
+                        log("viewer: the system refused to download a file to Finder; the page says so");
                         unsupported::set_note(file_id, Some(Note::Failed(NOT_DOWNLOADED.to_string())));
                         Some(Body::NotPreviewable(NoPreview::NoViewer))
                     }

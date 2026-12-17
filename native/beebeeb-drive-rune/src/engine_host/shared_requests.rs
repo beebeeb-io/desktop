@@ -62,7 +62,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     Ok(())
                 }
                 Err(why) => {
-                    log(format!("shared: a request was not made ({why:?})"));
+                    log(format!("shared: a request was not made ({})", why.words()));
                     Err(ShareChangeError::Refused)
                 }
             };

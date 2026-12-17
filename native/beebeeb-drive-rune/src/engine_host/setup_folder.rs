@@ -20,6 +20,7 @@ use beebeeb_engine::sync_folder_rule::SyncFolderRefused;
 
 use super::{Answer, EngineSetupSource, FirstRun, SetupEngine, log};
 use crate::frames::signin::setup::source::{FolderAsk, FolderSaid};
+use crate::shell::platform::PlatformError;
 
 /// The picker's title.
 pub const PICKER_TITLE: &str = "Choose Beebeeb's folder";
@@ -293,8 +294,13 @@ impl<E: SetupEngine> EngineSetupSource<E> {
                             Ok(Some(folder)) => Ok(folder),
                             Ok(None) => Err(Found::Closed),
                             Err(error) => {
-                                // The platform's own words: no path is in them.
-                                log(format!("first run: the folder picker did not open ({error})"));
+                                // Which kind of refusal, never the OS's own text (win-24: it can carry a path).
+                                let kind = match error {
+                                    PlatformError::NotBuilt(_) => "not built",
+                                    PlatformError::NotOurs(_) => "left alone",
+                                    PlatformError::Os(_) => "the system refused",
+                                };
+                                log(format!("first run: the folder picker did not open ({kind})"));
                                 Err(Found::Refused(FolderSaid::NoPicker))
                             }
                         }

@@ -201,8 +201,9 @@ impl<C: CredentialStores> TraySource for EngineTraySource<C> {
             return;
         }
         let mut files = EngineFilesSource::new(self.live.engine.clone());
-        if let Err(error) = files.show_in_file_explorer(&[row_item(id)]) {
-            log(format!("the flyout could not show a file in File Explorer ({error:?})"));
+        if files.show_in_file_explorer(&[row_item(id)]).is_err() {
+            // No reason is logged: a file's place, its name, or an OS message could ride along (win-24).
+            log("the flyout could not show a file in File Explorer");
         }
     }
 

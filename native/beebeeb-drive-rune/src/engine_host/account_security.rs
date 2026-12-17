@@ -326,7 +326,7 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
                 self.asked_for = None;
             }
             Err(error) => {
-                log(format!("security: a read did not answer ({error})"));
+                log(format!("security: a read did not answer ({})", error.words()));
                 self.failed_for = Some(made_for.0);
                 self.offline = error == AccountCallError::Offline;
             }
