@@ -97,7 +97,7 @@ impl Act {
                 s.settings.drive.sync_anyway();
                 s.settings.ask(Intent::Show("DW-1203"));
             }
-            Act::Review => s.settings.ask(Intent::Open("sync-review")),
+            Act::Review => super::go(s, "DW-0791"),
             Act::None => {}
         }
     }
