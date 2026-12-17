@@ -34,12 +34,12 @@ pub const DOWNLOAD_MENU_AT: &str = "bw-download-menu-at";
 /// What the live figure says: 24 / 650 on a 26 line, and its unit beside it.
 const FIG: TextStyle = TextStyle::new(24.0, 650.0).lh(26.0).tracking(-0.48);
 const FIG_UNIT: TextStyle = TextStyle::new(13.0, 400.0).lh(17.0);
-/// The chart's axis and its times: the row description's size, in mono for the figures.
-const AXIS: TextStyle = TextStyle::new(12.0, 400.0).lh(15.0).family(Family::Mono);
+/// The chart's axis and its times: the row description's size.
+const AXIS: TextStyle = TextStyle::new(12.0, 400.0).lh(15.0);
 const TIP: TextStyle = TextStyle::new(11.0, 500.0).family(Family::Mono).lh(15.0);
 
 /// The chart's plot: its height in points, and the box its shape is drawn in (it stretches to the card's width).
-const PLOT_H: f32 = 118.0;
+const PLOT_H: f32 = 146.0;
 const VIEW_W: f32 = 640.0;
 const PLOT_TOP: f32 = 4.0;
 /// Room for "400 MB" at the right of the plot.
