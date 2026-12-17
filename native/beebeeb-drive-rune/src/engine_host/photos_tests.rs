@@ -592,9 +592,9 @@ fn a_thumbnail_arrives_in_memory_once_and_a_file_without_one_is_not_asked_again(
     assert!(source.thumbnail(harbour, Shape::Square).is_some());
     assert_eq!(thumbnail_requests(&fake), 1, "held: not asked again");
 
-    // The preview is the whole stored picture.
+    // The preview is the whole stored picture; win-14: until it is in, the grid's tile shows at once.
     fetch(&store, HARBOUR, || {
-        assert!(source.thumbnail(harbour, Shape::Preview).is_none())
+        assert!(source.thumbnail(harbour, Shape::Preview).is_some_and(|p| p.size() == (20, 20)))
     });
     // dm-172: the viewer asks for the medium picture too, whole, and shows it until the large one is in.
     draw_until(&mut source, harbour, |_, picture| {
@@ -2018,4 +2018,24 @@ fn fa2_a_held_original_of_a_file_that_changed_is_read_anew() {
         answered.contains(&OriginalAnswer::Done(harbour))
     });
     assert!(source.fetch_says.is_none(), "the new version was read anew");
+}
+
+/// win-14: a photo opened from the grid shows the tile the grid holds at its first draw (never an empty box while a
+/// thumbnail exists); the whole picture replaces it once it is in.
+#[test]
+fn win_14_an_opened_photo_shows_the_held_thumbnail_at_the_first_draw_then_the_whole_one() {
+    let fake = fake("open-at-once");
+    let (_engine, mut source, store, _dir) = signed_in(&fake);
+    open(&mut source);
+    let harbour = shown(&source)[0][0];
+    settle(&mut source);
+    fetch(&store, HARBOUR, || assert!(source.thumbnail(harbour, Shape::Square).is_none()));
+    assert!(source.thumbnail(harbour, Shape::Square).is_some(), "the grid holds its tile");
+
+    // The first draw of the open photo: nothing whole is here yet, the tile shows.
+    let first = source.thumbnail(harbour, Shape::Preview).expect("a picture at the first draw");
+    assert_eq!(first.size(), (20, 20), "the grid's tile");
+    draw_until(&mut source, harbour, |_, picture| {
+        picture.is_some_and(|p| p.size() != (20, 20))
+    });
 }

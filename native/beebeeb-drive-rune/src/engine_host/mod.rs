@@ -219,6 +219,7 @@ fn phrase_problem(words: &str) -> PhraseProblem {
 
 fn log(message: impl AsRef<str>) {
     eprintln!("beebeeb engine_host: {}", message.as_ref());
+    tracing::info!("{}", message.as_ref());
 }
 
 // ---------------------------------------------------------------------------
