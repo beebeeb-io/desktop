@@ -57,7 +57,8 @@ fn clean_quit_leaves_no_record_and_a_killed_run_leaves_one() {
 
 #[test]
 fn a_panic_after_the_quit_began_writes_no_record() {
-    assert!(!quitting());
+    // The flag is the process's: the host's quit-path tests set it too, so whether it starts unset depends on the order
+    // the tests run in (win-30: red in a full Windows run). What counts is that a begun quit is seen.
     note_quitting();
     assert!(quitting());
 }

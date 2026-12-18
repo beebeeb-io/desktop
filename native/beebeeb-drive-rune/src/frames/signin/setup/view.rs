@@ -183,19 +183,18 @@ fn switch(row_key: &str, name: &str, on: bool, t: &Theme, to: impl Fn(&mut Ui) +
 
 /// The App lock row's line, said as it is on this computer (item 7a). With Touch ID the account password is the way in
 /// when it does not recognise a finger (the lock screen's "Use your password"; macOS offers no password of its own
-/// there), and on a Mac with none it is the only way in. A PC keeps Windows' own sentence (Windows Hello's PIN).
+/// there), and on a Mac with none it is the only way in. A PC with Windows Hello keeps Windows' own sentence (Windows
+/// Hello's PIN); one without it names no Windows Hello (win-30: the step's first line already says the account password).
 fn lock_row_words() -> String {
-    if cfg!(target_os = "macos") {
-        if crate::shell::biometrics::available() {
-            concat!(
-                "Your account password works if ",
-                beebeeb_engine::unlock_name!(),
-                " doesn't"
-            )
-            .to_string()
-        } else {
-            "Opens with your account password".to_string()
-        }
+    if !crate::shell::biometrics::available() {
+        "Opens with your account password".to_string()
+    } else if cfg!(target_os = "macos") {
+        concat!(
+            "Your account password works if ",
+            beebeeb_engine::unlock_name!(),
+            " doesn't"
+        )
+        .to_string()
     } else {
         concat!(
             "Your PC's password works if ",
