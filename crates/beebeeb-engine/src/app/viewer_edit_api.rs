@@ -163,7 +163,12 @@ impl ViewerSavesStore {
         if let Ok(mut all) = self.0.lock() {
             all.clear();
         }
-        //REDX
+        if let Ok(mut watchers) = self.1.lock() {
+            for watcher in watchers.drain(..) {
+                watcher.abort();
+            }
+        }
+        clear_saved_copy();
     }
 
     /// A landing watch started for this store: [`Self::clear`] stops it.
