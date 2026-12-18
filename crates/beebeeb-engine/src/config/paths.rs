@@ -36,7 +36,29 @@ pub(super) fn user_visible_home_dir() -> Option<PathBuf> {
 pub fn default_sync_root_suggestion(identity: &'static crate::identity::EngineIdentity) -> PathBuf {
     // Under the App Sandbox `dirs::data_dir()` is `~/Library/Application Support` of the app's container
     // (HOME is the container), so this is container-relative and never `~/Beebeeb`.
-    macos_state_root(dirs::data_dir(), dirs::config_dir(), identity.config_dir_name())
+    macos_state_root(macos_data_dir(), macos_config_dir(), identity.config_dir_name())
+}
+
+/// The OS data dir. A test build never uses the real `~/Library/Application Support` (a developer Mac runs
+/// the real app there): it is the per-process `crate::test_sandbox`, as on the other platforms.
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+fn macos_data_dir() -> Option<PathBuf> {
+    dirs::data_dir()
+}
+
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+fn macos_data_dir() -> Option<PathBuf> {
+    crate::test_sandbox::dir("data").ok()
+}
+
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+fn macos_config_dir() -> Option<PathBuf> {
+    dirs::config_dir()
+}
+
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+fn macos_config_dir() -> Option<PathBuf> {
+    crate::test_sandbox::dir("config").ok()
 }
 
 /// The macOS state root from the OS data dir (or config dir, or nothing): `<base>/<name>/file-provider-state`.
@@ -87,6 +109,19 @@ mod tests {
         let fallback = macos_state_root(None, Some(PathBuf::from("/cfg")), "x");
         assert!(fallback.starts_with("/cfg"));
         assert!(!root.ends_with("Beebeeb"));
+    }
+
+    /// In a test build no default path (sync root suggestion, state root, config) is outside the test sandbox,
+    /// on every platform: a test must never reach a real app's state.
+    #[test]
+    fn test_build_default_paths_are_inside_the_sandbox() {
+        let sandbox = crate::test_sandbox::dir("probe").unwrap().parent().unwrap().to_path_buf();
+        let id = &crate::identity::REAL;
+        let sync = default_sync_root_suggestion(id);
+        let config = DesktopConfig::path_for(id).unwrap();
+        for (what, p) in [("sync root suggestion / state root", &sync), ("config", &config)] {
+            assert!(p.starts_with(&sandbox), "{what} {p:?} is outside the test sandbox {sandbox:?}");
+        }
     }
 
     #[cfg(target_os = "macos")]
