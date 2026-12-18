@@ -24,6 +24,10 @@ fn rename_when_free(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Re
 fn remove_when_free(path: impl AsRef<Path>) -> std::io::Result<()> {
     when_free(|| std::fs::remove_file(path.as_ref()))
 }
+
+fn write_when_free(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    when_free(|| std::fs::write(path.as_ref(), bytes.as_ref()))
+}
 /// Every start of 0.8.17 on the maintainer's PC wrote one WARN line per held file of unknown content
 /// (28,224 in ~100 s), burying every other warning. Each held edit is listed for review (task 2190), so
 /// the log needs only the count: one line for a pass that holds new edits, the per-file line at DEBUG,
@@ -35,14 +39,14 @@ async fn task_2244_a_pass_that_holds_edits_logs_one_count_not_a_line_per_file() 
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     let names = ["a.txt", "b.txt", "c.txt"];
     for name in names.iter().chain(&["draft.txt"]) {
-        std::fs::write(sync_root.join(name), name.as_bytes()).unwrap();
+        write_when_free(sync_root.join(name), name.as_bytes()).unwrap();
     }
     let mut memo = crate::watcher::ScanMemo::default();
     regression_2229_pass(&bridge, &sync_root, &mut memo);
     drain_upload_queue(&bridge, &sync_root).await;
     let draft = sync_root.join("draft.txt");
     let draft_row = bridge.db.get_file_by_path("draft.txt").unwrap().unwrap();
-    std::fs::write(&draft, b"an edit made while the base was lost").unwrap();
+    write_when_free(&draft, b"an edit made while the base was lost").unwrap();
     bridge
         .db
         .test_execute(&format!(
@@ -121,7 +125,7 @@ async fn regression_2229_a_settled_file_is_classified_again_only_when_it_or_its_
     let master_key = [191u8; 32];
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let local = sync_root.join("kept.txt");
-    std::fs::write(&local, b"made on this PC").unwrap();
+    write_when_free(&local, b"made on this PC").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
     assert_eq!(
         regression_2229_pass(&bridge, &sync_root, &mut memo),
@@ -214,7 +218,7 @@ async fn regression_2229_a_settled_file_is_classified_again_only_when_it_or_its_
 
     // An atomic save: the new bytes written elsewhere, then renamed over the file.
     let saved = sync_root.join("kept.txt.part");
-    std::fs::write(&saved, b"saved by an editor").unwrap();
+    write_when_free(&saved, b"saved by an editor").unwrap();
     rename_when_free(&saved, &local).unwrap();
     assert_eq!(
         regression_2229_pass(&bridge, &sync_root, &mut memo),
@@ -250,7 +254,7 @@ async fn regression_2229_a_settled_file_is_classified_again_only_when_it_or_its_
 #[tokio::test]
 async fn regression_2229_a_file_passed_over_for_now_is_asked_about_every_pass() {
     let (_dir, sync_root, _server, bridge) = rule3_setup([192u8; 32]);
-    std::fs::write(sync_root.join("~$draft.docx"), b"owner file").unwrap();
+    write_when_free(sync_root.join("~$draft.docx"), b"owner file").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
     for pass in 0..3 {
         assert_eq!(
@@ -275,7 +279,7 @@ async fn regression_2229_a_file_of_unknown_content_is_skipped_until_its_bytes_or
     let master_key = [193u8; 32];
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let local = sync_root.join("old.txt");
-    std::fs::write(&local, b"synced before 0.8.13").unwrap();
+    write_when_free(&local, b"synced before 0.8.13").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
     regression_2229_pass(&bridge, &sync_root, &mut memo);
     drain_upload_queue(&bridge, &sync_root).await;
@@ -303,7 +307,7 @@ async fn regression_2229_a_file_of_unknown_content_is_skipped_until_its_bytes_or
         "held, unchanged: skipped"
     );
 
-    std::fs::write(&local, b"edited after 0.8.13, kept on this PC").unwrap();
+    write_when_free(&local, b"edited after 0.8.13, kept on this PC").unwrap();
     assert_eq!(
         regression_2229_pass(&bridge, &sync_root, &mut memo),
         (1, 0),
@@ -352,12 +356,12 @@ async fn regression_2229_an_edit_with_no_known_base_is_skipped_until_its_row_rec
     let master_key = [195u8; 32];
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let local = sync_root.join("draft.txt");
-    std::fs::write(&local, b"first version").unwrap();
+    write_when_free(&local, b"first version").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
     regression_2229_pass(&bridge, &sync_root, &mut memo);
     drain_upload_queue(&bridge, &sync_root).await;
     let row = bridge.db.get_file_by_path("draft.txt").unwrap().unwrap();
-    std::fs::write(&local, b"an edit made while the base was lost").unwrap();
+    write_when_free(&local, b"an edit made while the base was lost").unwrap();
     bridge
         .db
         .test_execute(&format!(
@@ -429,7 +433,7 @@ async fn regression_2229_an_equal_length_edit_that_restores_the_mtime_is_sent() 
     let master_key = [194u8; 32];
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let local = sync_root.join("ledger.txt");
-    std::fs::write(&local, b"balance: 100").unwrap();
+    write_when_free(&local, b"balance: 100").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
     regression_2229_pass(&bridge, &sync_root, &mut memo);
     drain_upload_queue(&bridge, &sync_root).await;
@@ -444,7 +448,7 @@ async fn regression_2229_an_equal_length_edit_that_restores_the_mtime_is_sent() 
         "settled: its bytes are the agreed content"
     );
 
-    std::fs::write(&local, b"balance: 999").unwrap();
+    write_when_free(&local, b"balance: 999").unwrap();
     regression_2229_set_modified(&local, hour_ago);
     memo.age_by(std::time::Duration::from_secs(61 * 60));
     assert_eq!(
@@ -469,7 +473,7 @@ fn task_2232_a_cached_hash_is_not_reused_for_an_equal_length_rewrite_that_restor
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("same-length.bin");
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    std::fs::write(&path, b"AAAA").unwrap();
+    write_when_free(&path, b"AAAA").unwrap();
     regression_2229_set_modified(&path, hour_ago);
     std::thread::sleep(HASH_CACHE_SETTLED + std::time::Duration::from_millis(200));
     assert_eq!(cached_sha256_file_hex("task-2232", &path).unwrap(), sha256_hex(b"AAAA"));
@@ -480,7 +484,7 @@ fn task_2232_a_cached_hash_is_not_reused_for_an_equal_length_rewrite_that_restor
         reads,
         "precondition: the cached hash is reused"
     );
-    std::fs::write(&path, b"BBBB").unwrap();
+    write_when_free(&path, b"BBBB").unwrap();
     regression_2229_set_modified(&path, hour_ago);
     assert_eq!(
         cached_sha256_file_hex("task-2232", &path).unwrap(),
@@ -514,7 +518,7 @@ async fn task_2204_rename_then_a_new_file_at_the_old_name(window: Task2204Window
     let master_key = [204u8; 32];
     let (dir, sync_root, server, mut bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
-    std::fs::write(&a, b"old bytes").unwrap();
+    write_when_free(&a, b"old bytes").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     assert_eq!(
         regression_1640_uploads_queued_for(&bridge, "a.txt"),
@@ -550,7 +554,7 @@ async fn task_2204_rename_then_a_new_file_at_the_old_name(window: Task2204Window
     }
     // Another length than the renamed file's, so the scan's size and modification-time
     // fingerprint can never hide a misrouted edit.
-    std::fs::write(&a, b"the new file's bytes").unwrap();
+    write_when_free(&a, b"the new file's bytes").unwrap();
     if window == Task2204Window::Offline {
         crate::watcher::run_one_scan(&bridge, &sync_root);
     }
@@ -629,7 +633,7 @@ async fn task_2204_the_pull_holds_a_renamed_row() {
     let master_key = [205u8; 32];
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
-    std::fs::write(&a, b"bytes").unwrap();
+    write_when_free(&a, b"bytes").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -705,13 +709,13 @@ async fn task_2204_an_excel_save_is_an_edit_of_the_file() {
         sync_root.join("3F2A9B1C"),
         sync_root.join("~tmp1.tmp"),
     );
-    std::fs::write(&original, b"version one").unwrap();
+    write_when_free(&original, b"version one").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.xlsx").unwrap().unwrap().file_id;
     rename_when_free(&original, &hex).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &original, &hex).await;
-    std::fs::write(&temp, b"version two, longer").unwrap();
+    write_when_free(&temp, b"version two, longer").unwrap();
     rename_when_free(&temp, &original).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &temp, &original).await;
     assert_eq!(
@@ -754,7 +758,7 @@ async fn task_2204_a_delete_after_a_rename_or_a_swap_is_a_delete() {
     let master_key = [209u8; 32];
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     for name in ["gone.txt", "report.txt", "final.txt"] {
-        std::fs::write(sync_root.join(name), name.as_bytes()).unwrap();
+        write_when_free(sync_root.join(name), name.as_bytes()).unwrap();
     }
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
@@ -800,7 +804,7 @@ async fn task_2204_a_queued_hydrate_follows_the_rename() {
     let master_key = [210u8; 32];
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
-    std::fs::write(&a, b"bytes").unwrap();
+    write_when_free(&a, b"bytes").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -837,7 +841,7 @@ async fn task_2204_a_safe_save_of_a_file_of_unknown_content_keeps_the_delete() {
         sync_root.join("3F2A9B1C"),
         sync_root.join("~tmp2.tmp"),
     );
-    std::fs::write(&original, b"version one").unwrap();
+    write_when_free(&original, b"version one").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.xlsx").unwrap().unwrap().file_id;
@@ -849,7 +853,7 @@ async fn task_2204_a_safe_save_of_a_file_of_unknown_content_keeps_the_delete() {
         .unwrap();
     rename_when_free(&original, &hex).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &original, &hex).await;
-    std::fs::write(&temp, b"version two, longer").unwrap();
+    write_when_free(&temp, b"version two, longer").unwrap();
     rename_when_free(&temp, &original).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &temp, &original).await;
     remove_when_free(&hex).unwrap();
@@ -883,11 +887,11 @@ async fn task_2204_an_edit_queued_before_a_rename_lands_first() {
     let master_key = [212u8; 32];
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
-    std::fs::write(&a, b"first").unwrap();
+    write_when_free(&a, b"first").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
-    std::fs::write(&a, b"an edit of the file").unwrap();
+    write_when_free(&a, b"an edit of the file").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     server
         .state
@@ -917,7 +921,7 @@ async fn task_2204_an_edit_queued_before_a_rename_lands_first() {
             .any(|op| op.kind == OperationKind::RenameFile),
         "the rename is due but waits for the edit"
     );
-    std::fs::write(&a, b"a new file at the old name").unwrap();
+    write_when_free(&a, b"a new file at the old name").unwrap();
     drain_upload_queue(&bridge, &sync_root).await;
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
@@ -944,7 +948,7 @@ async fn task_2204_a_trash_after_a_rename_waits_for_it() {
     let master_key = [213u8; 32];
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let (a, b) = (sync_root.join("a.txt"), sync_root.join("b.txt"));
-    std::fs::write(&a, b"bytes").unwrap();
+    write_when_free(&a, b"bytes").unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
@@ -986,7 +990,7 @@ async fn task_2204_a_malformed_op_does_not_stop_classify() {
         )
         .unwrap();
     let path = sync_root.join("new.txt");
-    std::fs::write(&path, b"a new file").unwrap();
+    write_when_free(&path, b"a new file").unwrap();
     assert!(
         bridge.classify_local_path(&sync_root, &path).is_some(),
         "a new file is still classified"
@@ -1001,7 +1005,7 @@ async fn task_2204_folders_replaces_and_unresolved_parents_are_not_rekeyed() {
     let master_key = [207u8; 32];
     let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
     for name in ["a.txt", "t.txt", "m.txt"] {
-        std::fs::write(sync_root.join(name), name.as_bytes()).unwrap();
+        write_when_free(sync_root.join(name), name.as_bytes()).unwrap();
     }
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
@@ -1217,7 +1221,7 @@ pub(super) async fn task_2190_fu1_tick_after(
     bridge.hydrate_file(file, &local, &[sync_root.as_path()]).await.unwrap();
     let before = bridge.db.get_file(file).unwrap().unwrap();
     if let Some(edit) = edit {
-        std::fs::write(&local, edit).unwrap();
+        write_when_free(&local, edit).unwrap();
     }
     task_2190_web_saves(&server, master_key, file, b"edited on the web");
     let reads = HASH_READS.with(std::cell::Cell::get);
