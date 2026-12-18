@@ -180,8 +180,8 @@ const NAMING_ALLOWED: [(&str, usize, &str); 3] = [
 const TEST_REAL_ALLOWED: [(&str, usize, &str); 19] = [
     (
         "crates/beebeeb-engine/src/config/paths.rs",
-        2,
-        "the default sync root suggestion is asserted against REAL's user-facing folder name (macOS container-relative, elsewhere the home folder)",
+        3,
+        "the default sync root suggestion is asserted against REAL's user-facing folder name (macOS container-relative, elsewhere the home folder), and a test build's default paths are asserted inside the sandbox for REAL (mac-286)",
     ),
     (
         "crates/beebeeb-engine/src/backup/device.rs",
