@@ -72,6 +72,12 @@ fn use_rows(st: &super::drive::Storage) -> Vec<(UseKind, &'static str, Option<St
             rows.insert(at, (UseKind::Previews, title_of(UseKind::Previews), size));
         }
     }
+    // The frame's order whatever the source's: Photos and videos, Files, Thumbnails and previews.
+    rows.sort_by_key(|r| match r.0 {
+        UseKind::Photos => 0,
+        UseKind::Files => 1,
+        UseKind::Previews => 2,
+    });
     rows
 }
 

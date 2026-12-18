@@ -380,8 +380,8 @@ pub fn group(key: &str, title: Option<&str>, rows: Vec<El>, note: Option<&str>, 
 /// The picture of a button or a menu: 28 high, raised a little off the card (dark: the raised `field` step, not the
 /// page's own near-black). A menu has its words at the left and its caret at the right, 12 from each edge; a button
 /// has its words in the middle.
-fn control(key: String, words: String, caret: bool, min_w: f32, t: &Theme) -> El {
-    let label = kit::label(format!("{key}-label"), words, super::button::LABEL_MD, t.text);
+fn control(key: String, words: String, caret: bool, min_w: f32, ink: rune::Color, t: &Theme) -> El {
+    let label = kit::label(format!("{key}-label"), words, super::button::LABEL_MD, ink);
     let mut c = hrow()
         .key(key.clone())
         .h(grid::CONTROL_H)
@@ -408,7 +408,16 @@ fn control(key: String, words: String, caret: bool, min_w: f32, t: &Theme) -> El
 }
 
 /// The end of a row, and what the row is as a control (role, whether it takes the press).
-fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
+/// The label ink of a button end: red in a danger row (the Sync "Turn off…" frame), plain text otherwise.
+pub(crate) fn button_ink(tone: Tone, t: &Theme) -> rune::Color {
+    if tone == Tone::Danger {
+        danger_ink(t)
+    } else {
+        t.text
+    }
+}
+
+fn end_of(key: &str, end: End, tone: Tone, t: &Theme) -> (El, Option<&'static str>) {
     let end_key = format!("{key}-end");
     match end {
         End::Arrow(value) => {
@@ -456,7 +465,14 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
         End::Menu { choice, menu_at } => {
             let e = hrow()
                 .key(end_key)
-                .child(control(format!("{key}-menu"), choice, true, grid::MENU_MIN_W, t))
+                .child(control(
+                    format!("{key}-menu"),
+                    choice,
+                    true,
+                    grid::MENU_MIN_W,
+                    t.text,
+                    t,
+                ))
                 // The open menu hangs from here: this is the control's whole rect, so a menu that has no room under
                 // it and flips goes above the control with the same gap, never over it.
                 .child(
@@ -469,9 +485,14 @@ fn end_of(key: &str, end: End, t: &Theme) -> (El, Option<&'static str>) {
         End::Button { label, asks } => {
             let words = if asks { format!("{label}\u{2026}") } else { label };
             (
-                hrow()
-                    .key(end_key)
-                    .child(control(format!("{key}-button"), words, false, 0.0, t)),
+                hrow().key(end_key).child(control(
+                    format!("{key}-button"),
+                    words,
+                    false,
+                    0.0,
+                    button_ink(tone, t),
+                    t,
+                )),
                 Some("button"),
             )
         }
@@ -517,7 +538,7 @@ pub fn row(key: &str, r: Row, t: &Theme) -> El {
     } else {
         grid::ROW_H_SHORT
     };
-    let (end, kind) = end_of(key, r.end, t);
+    let (end, kind) = end_of(key, r.end, r.tone, t);
     let mut words = col()
         .key(format!("{key}-text"))
         .grow(1.0)

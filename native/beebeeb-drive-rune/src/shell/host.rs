@@ -1487,6 +1487,7 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
 /// sends `TrayEvent::ShutdownCancelled`, which resumes the engine. The icon is finally removed
 /// when the shell is dropped with the root state.
 pub fn on_quit(s: &mut State, _tx: &mut Tx) {
+    crate::log_file::crash::note_quitting(); // a panic from here on is teardown, not a crash (mac-280)
     let started = Instant::now();
     let event = unpoisoned(&QUIT_EVENT).take();
     s.shell.save_window_place();
@@ -1560,6 +1561,7 @@ fn quit_now(tx: &mut Tx) {
 
 /// The quit began: stamped once, by the first caller.
 pub(crate) fn note_quit_event() {
+    crate::log_file::crash::note_quitting();
     unpoisoned(&QUIT_EVENT).get_or_insert_with(Instant::now);
 }
 
@@ -1588,6 +1590,7 @@ fn log_quit_phases(event_to_hook: Option<u128>, hook: u128, loop_end: u128, tota
 }
 
 fn end_process(code: i32) -> ! {
+    crate::log_file::crash::clean_end(); // the run ended on purpose: no "closed unexpectedly" next time (mac-280)
     #[cfg(test)]
     QUIT_STEPS.with(|steps| steps.borrow_mut().push("exit"));
     // macOS (mac-262): `std::process::exit` ran the thread-local destructors while AppKit's terminate stack still

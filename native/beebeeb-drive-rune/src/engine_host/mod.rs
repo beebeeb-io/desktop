@@ -910,7 +910,7 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         let engine = self.engine.clone();
         let started = std::time::Instant::now();
         let done = bounded(QUIT_STOP_BUDGET, move || {
-            let _ = engine.stop();
+            let _ = engine.stop_for_quit();
         });
         let ms = started.elapsed().as_millis() as u64;
         eprintln!("beebeeb shell: quit: engine stop {} after {ms} ms", if done { "done" } else { "still running, quitting anyway" });
@@ -955,7 +955,7 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
 }
 
 /// How long the UI thread waits for the engine's stop at quit.
-const QUIT_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(900);
+const QUIT_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Runs `job` on its own thread and waits at most `budget` for it. True: it finished in time.
 fn bounded(budget: std::time::Duration, job: impl FnOnce() + Send + 'static) -> bool {

@@ -22,14 +22,27 @@ pub const WORDS: &str = "Beebeeb closed unexpectedly last time";
 
 /// The poll: the record found at start comes into the window once.
 pub fn poll(s: &mut State) -> bool {
-    match crash::take_at_start() {
-        Some(record) => {
-            s.crash = Some(record);
-            true
-        }
-        None => false,
+    if let Some(record) = crash::take_at_start() {
+        // Said once: the file goes now (Send a report keeps the text in memory), so it never comes back next start.
+        let _ = std::fs::remove_file(&record.path);
+        s.crash = Some(record);
+        *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+        return true;
     }
+    // Auto-hide: it does not stand over content for minutes.
+    let shown = *SHOWN_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if s.crash.is_some() && shown.is_some_and(|at| at.elapsed() >= AUTO_HIDE) {
+        s.crash = None;
+        return true;
+    }
+    false
 }
+
+/// How long the notice stands before it hides by itself.
+pub const AUTO_HIDE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// When the notice came into the window.
+static SHOWN_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// Send a report: Report a problem opens with the record attached (deleted once a bundle holding it is saved).
 pub fn send(s: &mut State) {

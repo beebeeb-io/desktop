@@ -1248,9 +1248,14 @@ async fn run(
     // truthful terminal state a frontend follow-up can honor for an immediate
     // flip. (We deliberately do NOT send `error`, which WOULD flip offline now
     // but would mislabel a clean logout as a failure.)
+    // mac-282: a quit ends the process within the hour of its hook: no network round trip (the final beat; the
+    // server marks the device offline by its heartbeat TTL) and no 2 s waits on a peer (the File Provider extension
+    // holds its IPC connection open while the domain is registered).
+    let quitting = quit_in_progress();
     if let Some((hb_cancel_tx, hb_handle, session_id)) = heartbeat.take() {
         let _ = hb_cancel_tx.send(());
-        if tokio::time::timeout(Duration::from_secs(1), hb_handle).await.is_err() {
+        let hb_wait = if quitting { Duration::from_millis(100) } else { Duration::from_secs(1) };
+        if tokio::time::timeout(hb_wait, hb_handle).await.is_err() {
             tracing::debug!("heartbeat producer did not stop within 1s; abandoning");
         }
 
@@ -1258,6 +1263,8 @@ async fn run(
         // vault after its refusals sends nothing more with the refused token.
         if auth_health.is_expired() {
             tracing::debug!("no final 'stopped' heartbeat: the server no longer accepts this session");
+        } else if quitting {
+            tracing::debug!("no final 'stopped' heartbeat: the app is quitting");
         } else {
             let final_beat = HeartbeatBody {
                 status: "stopped".to_string(),
@@ -1285,7 +1292,8 @@ async fn run(
     #[cfg(unix)]
     {
         let _ = ipc_cancel_tx.send(());
-        if tokio::time::timeout(Duration::from_secs(2), &mut ipc_task)
+        let ipc_wait = if quitting { Duration::from_millis(50) } else { Duration::from_secs(2) };
+        if tokio::time::timeout(ipc_wait, &mut ipc_task)
             .await
             .is_err()
         {
@@ -1295,6 +1303,18 @@ async fn run(
         }
     }
     // _lock + bridge drop here; SQLite closes, lock file deleted.
+}
+
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mac-282: the app is quitting (the process ends right after the engine's stop); the runner's teardown skips its
+/// network and peer waits. Never cleared: the process ends.
+pub fn mark_quitting() {
+    QUITTING.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn quit_in_progress() -> bool {
+    QUITTING.load(Ordering::SeqCst)
 }
 
 #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]

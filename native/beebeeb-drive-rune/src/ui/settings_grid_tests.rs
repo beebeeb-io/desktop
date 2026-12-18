@@ -54,6 +54,14 @@ fn view(_: &(), _: &mut Cx<()>) -> El {
     )
 }
 
+#[test]
+fn button_label_is_red_only_in_a_danger_row() {
+    let t = theme(false);
+    assert_eq!(button_ink(Tone::Danger, &t), danger_ink(&t));
+    assert_ne!(button_ink(Tone::Danger, &t), t.text);
+    assert_eq!(button_ink(Tone::Normal, &t), t.text);
+}
+
 fn at(w: f32, h: f32) -> Runtime<()> {
     let env = Env {
         system_dark: false,

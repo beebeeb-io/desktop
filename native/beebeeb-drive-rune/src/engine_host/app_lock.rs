@@ -63,6 +63,10 @@ const AFTER_NOT_CHANGED: &str = "The lock delay was not changed.";
 const AFTER_OFFLINE: &str = concat!("The lock delay was not changed: Beebeeb can't be reached, and ", beebeeb_engine::device_word!(), " can't check your password offline yet. Connect to the internet or use ", beebeeb_engine::unlock_name!(), ".");
 const AFTER_UPGRADE_NEEDED: &str = "The lock delay was not changed: sign in again to finish updating your account.";
 
+/// How long a password check may take before the step says "couldn't check" (core's own check takes seconds on a busy
+/// PC; a cut API must not leave "Checking…" for good).
+const CHECK_LIMIT: Duration = Duration::from_secs(15);
+
 /// A stored delay that is not one of the menu's: the button says so and no row of the menu is checked.
 const AFTER_NOT_KNOWN: &str = "Not known";
 
@@ -111,6 +115,8 @@ pub(super) struct Offer {
     not_set_up: bool,
     /// The password is with the engine.
     checking: bool,
+    /// When the password went to the engine: a check that outlasts [`CHECK_LIMIT`] ends as "couldn't check".
+    checking_since: Option<Instant>,
     /// The last answer that kept the step open.
     said: Option<AppLockRefused>,
 }
@@ -122,6 +128,7 @@ impl Offer {
             change,
             not_set_up,
             checking: false,
+            checking_since: None,
             said: None,
         }
     }
@@ -489,6 +496,7 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
         };
         if let Some(offer) = self.offer.as_mut() {
             offer.checking = true;
+            offer.checking_since = Some(Instant::now());
             offer.said = None;
         }
         self.said = None;
@@ -551,6 +559,7 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
                 && let Some(offer) = self.offer.as_mut()
             {
                 offer.checking = false;
+                offer.checking_since = None;
                 offer.said = Some(refused);
                 return;
             }
@@ -603,16 +612,37 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
         while let Ok(answer) = self.rx.try_recv() {
             changed |= self.take_in(answer);
         }
+        // The password check never answered (API cut, a hung call): the step ends in "couldn't check", never stays on
+        // "Checking…". The worker's late answer, if it comes, is dropped (`take_in`).
+        let overdue = self
+            .offer
+            .as_ref()
+            .filter(|offer| offer.checking && offer.checking_since.is_some_and(|at| at.elapsed() >= CHECK_LIMIT))
+            .map(|offer| (offer.made_for.clone(), offer.change));
+        if let Some((made_for, change)) = overdue {
+            if self.changing.as_ref() == Some(&made_for) {
+                self.changing = None;
+            }
+            self.refused(change, Proved::Password, AppLockRefused::CouldNotCheck);
+            changed = true;
+        }
         // A new session while the page shows: read once for it.
         if self.showing && self.open() && self.reading.is_none() && self.known().is_none() {
             self.read();
             changed = true;
         }
-        let wake_in = self
+        let toast_in = self
             .said
             .as_ref()
             .map(|said| STAYS.saturating_sub(said.at.elapsed()))
             .filter(|left| !left.is_zero());
+        let limit_in = self
+            .offer
+            .as_ref()
+            .filter(|offer| offer.checking)
+            .and_then(|offer| offer.checking_since)
+            .map(|at| CHECK_LIMIT.saturating_sub(at.elapsed()).max(Duration::from_millis(50)));
+        let wake_in = [toast_in, limit_in].into_iter().flatten().min();
         (changed, self.reading.is_some() || self.changing.is_some(), wake_in)
     }
 
@@ -677,6 +707,11 @@ impl<C: CredentialStores + 'static> AppLockPart<C> {
                     self.changing = None;
                 }
                 if !self.is_now(&made_for) {
+                    return true;
+                }
+                // A password check that was already ended as "couldn't check" (`CHECK_LIMIT`): its late answer is
+                // dropped, the step has moved on.
+                if proved == Proved::Password && !self.offer.as_ref().is_some_and(|offer| offer.checking) {
                     return true;
                 }
                 // What the page held was stale: the engine wants a proof for a change it thought needed none.
