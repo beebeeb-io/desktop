@@ -76,6 +76,9 @@ pub mod registration_teardown;
 mod registration_ledger;
 #[cfg(test)]
 mod registration_ledger_tests;
+// win-38: the keep-guard's lookup, on a QA root.
+#[cfg(test)]
+mod shell_lookup_native_tests;
 #[cfg(test)]
 mod reconcile_tests;
 // w36: an idle tick keeps no handle and does no per-row work.
@@ -565,6 +568,18 @@ pub fn register_shell_sync_root(identity: &'static EngineIdentity, sync_root: &s
     Ok(())
 }
 
+/// The Explorer registration of `sync_root`, if any: `None` when there is none, else its recorded version
+/// (`None` inside when unreadable).
+#[cfg(target_os = "windows")]
+pub(crate) fn existing_shell_registration(sync_root: &std::path::Path, provider: &SyncProvider) -> Option<Option<String>> {
+    use windows::Storage::Provider::StorageProviderSyncRootManager;
+    use windows::core::HSTRING;
+    let id = shell_sync_root_id_as(sync_root, provider.name);
+    StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id.as_str()))
+        .ok()
+        .map(|existing| existing.Version().ok().map(|h| h.to_string_lossy()))
+}
+
 /// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]).
 pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider: &SyncProvider) -> anyhow::Result<()> {
     use windows::Foundation::Collections::IVector;
@@ -591,9 +606,7 @@ pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider:
 
     // Idempotency guard (LD-0105 S7): an existing registration is kept, whatever version it
     // recorded; see [`shell_step`]. Only a root with no registration is registered below.
-    let registered = StorageProviderSyncRootManager::GetSyncRootInformationForId(&id_h)
-        .ok()
-        .map(|existing| existing.Version().ok().map(|h| h.to_string_lossy()));
+    let registered = existing_shell_registration(sync_root, provider);
     let step = shell_step(registered.as_ref().map(|v| v.as_deref()));
     if let ShellStep::Keep(status) = step {
         tracing::info!(status, "Explorer shell sync root already registered; kept as it is");
