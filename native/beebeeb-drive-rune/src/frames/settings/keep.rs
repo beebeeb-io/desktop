@@ -485,6 +485,8 @@ fn single(skin: Skin, name: &str, title: &str, sub: &str, body: Vec<El>, close: 
     let d = Card {
         enter: Some(0),
         attached: skin == Skin::Mac,
+        // Both skins keep 20 from the card's edge: the tree is 560 in the 600 card (win-26).
+        side: Some(crate::ui::dialog::SETTINGS_SIDE),
         head: Head::Title {
             title,
             sub: Some(Sub::Wrap(sub)),

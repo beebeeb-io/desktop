@@ -30,6 +30,9 @@ pub const SHEET_CORNERS: [f32; 4] = [0.0, 0.0, 14.0, 14.0];
 pub const ATTACHED_CORNERS: [f32; 4] = [0.0, 0.0, 10.0, 10.0];
 /// The side padding of a Settings sheet's head, body and foot.
 pub const ATTACHED_PAD: f32 = 20.0;
+/// The side padding of a Settings dialog on both skins (board A: `A-keep-1440`, `A-win-keep-1440`, `A-win-sync-limit-1440`
+/// all keep 20 from the card's edge; win-26).
+pub const SETTINGS_SIDE: f32 = 20.0;
 /// The line under a Settings sheet's title: 13 / 400 / 17, second ink.
 pub const ATTACHED_SUB: rune::TextStyle = rune::TextStyle::new(13.0, 400.0).lh(17.0);
 
@@ -112,6 +115,8 @@ pub struct Dialog<'a> {
     /// the title at 13 in the second ink, and the buttons on the card itself: no band and no line above them (the
     /// band is the Windows dialog's). Only a Card is attached.
     pub attached: bool,
+    /// The side padding of the head, the body and the foot. `None`: 20 for an attached sheet, else 24.
+    pub side: Option<f32>,
 }
 
 impl<'a> Dialog<'a> {
@@ -132,6 +137,7 @@ impl<'a> Dialog<'a> {
             height: None,
             scroll: false,
             attached: false,
+            side: None,
         }
     }
 }
@@ -219,7 +225,7 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
     let p = d.prefix;
     let card = d.surface == Surface::Card;
     let attached = card && d.attached;
-    let side = if attached { ATTACHED_PAD } else { 24.0 };
+    let side = d.side.unwrap_or(if attached { ATTACHED_PAD } else { 24.0 });
     let k = |part: &str| format!("{p}-{part}");
 
     let head = match d.head {
