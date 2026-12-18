@@ -287,6 +287,28 @@ fn the_pane_answers_without_averages_when_the_media_read_is_429_and_fails_withou
     assert_eq!(engine.photo_previews_for(session).unwrap_err(), PreviewsRefused::Failed);
 }
 
+/// win-39: after Photo previews was switched on, the page said "Couldn't reach Beebeeb" although the setting and the
+/// summary answered at once: the slow media list (the averages) was inside the page's one wait and turned all of it Offline.
+#[test]
+fn a_slow_media_list_does_not_fail_the_pane_that_has_its_setting() {
+    let api = FakeApi::start(Arc::new(move |req: &Request| {
+        if req.path.starts_with("/api/v1/files/media") {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            return Reply::ok(serde_json::json!({ "files": [] }));
+        }
+        if req.path.starts_with("/api/v1/files/previews/summary") {
+            return Reply::ok(serde_json::json!({ "count": 3, "total_bytes": 300, "by_setting": [] }));
+        }
+        Reply::ok(serde_json::json!({ "value": { "enabled": true, "format": "heic", "px": 2560 } }))
+    }));
+    let engine = engine_at(&api.base, "an-invented-pane-slow-media");
+    let session = engine.acct.session_generation();
+    let facts = engine.photo_previews_for(session).expect("the pane has its setting");
+    assert!(facts.setting.enabled);
+    assert_eq!(facts.summary.count, 3);
+    assert!(facts.averages.is_empty());
+}
+
 fn http_status(code: u16, retry_after_secs: Option<u64>) -> anyhow::Error {
     anyhow::Error::from(crate::api_client::DesktopApiError::HttpStatus {
         status: reqwest::StatusCode::from_u16(code).unwrap(),
@@ -392,7 +414,11 @@ fn c4_a_media_read_that_failed_is_not_asked_again_until_its_wait_is_over() {
     // The server answers again: the list, kept as any answer is, and the next failure starts at a minute again.
     cut.store(false, Ordering::SeqCst);
     engine.preview_states_for(session).unwrap_err();
-    assert_eq!(hits.load(Ordering::SeqCst), 12 * ATTEMPTS, "still waiting: the server is not asked");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        12 * ATTEMPTS,
+        "still waiting: the server is not asked"
+    );
     engine.age_media_failure(session, minute * 10);
     assert!(engine.preview_states_for(session).expect("the list").is_empty());
     engine.preview_states_for(session).expect("kept");
@@ -402,7 +428,11 @@ fn c4_a_media_read_that_failed_is_not_asked_again_until_its_wait_is_over() {
     engine.preview_states_for(session).unwrap_err();
     engine.age_media_failure(session, minute);
     engine.preview_states_for(session).unwrap_err();
-    assert_eq!(hits.load(Ordering::SeqCst), 12 * ATTEMPTS + 1 + 2 * ATTEMPTS, "the wait starts at a minute again");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        12 * ATTEMPTS + 1 + 2 * ATTEMPTS,
+        "the wait starts at a minute again"
+    );
 }
 
 /// fixall C4: a session Beebeeb refuses (401) is not a failure to wait out: nothing of it is kept.
@@ -426,7 +456,11 @@ fn c4_a_refused_session_is_not_kept_as_a_failed_media_read() {
     };
     assert_eq!(read().unwrap_err(), AccountCallError::SessionEnded);
     assert_eq!(read().unwrap_err(), AccountCallError::SessionEnded);
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "each ask reaches the server: its 401 is the session's news");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "each ask reaches the server: its 401 is the session's news"
+    );
 }
 
 /// fixall C4 follow-up: a media read that never reached the server (Offline) is not a failure to wait out: when the
@@ -435,7 +469,10 @@ fn c4_a_refused_session_is_not_kept_as_a_failed_media_read() {
 fn c4_an_offline_media_read_is_not_kept_after_the_link_is_back() {
     use std::io::{Read, Write};
     // Nothing listens on the port first (connection refused: the call never reached a server).
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let engine = engine_at(&format!("http://{addr}"), "an-invented-media-offline");
     let session = engine.acct.session_generation();
     let first = engine.preview_states_for(session).unwrap_err();
@@ -452,6 +489,8 @@ fn c4_an_offline_media_read_is_not_kept_after_the_link_is_back() {
             );
         }
     });
-    let states = engine.preview_states_for(session).expect("asked again at once: Offline was not kept");
+    let states = engine
+        .preview_states_for(session)
+        .expect("asked again at once: Offline was not kept");
     assert!(states.is_empty());
 }

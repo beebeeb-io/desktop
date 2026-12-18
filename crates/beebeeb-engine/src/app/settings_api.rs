@@ -259,7 +259,11 @@ impl<C: CredentialStores> Engine<C> {
 }
 
 /// How long an account call waits for Beebeeb before it is a failed call (`Offline`).
+#[cfg(not(test))]
 pub(super) const ACCOUNT_CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+/// Short under test, so a test can show a slow answer cut.
+#[cfg(test)]
+pub(super) const ACCOUNT_CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// The wait of a call that moves a lot by design (`account_call_for_within`): past the API client's own ceiling for a
 /// bulk read (15 minutes), so the client's limits decide, not this one.
 pub(super) const LONG_CALL_WITHIN: std::time::Duration = std::time::Duration::from_secs(16 * 60);
