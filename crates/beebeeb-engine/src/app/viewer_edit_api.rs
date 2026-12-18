@@ -1483,8 +1483,9 @@ mod queued_save_tests {
 
             acct.advance_session_generation_holding_session_write_lock(transition);
 
+            let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), watcher).await });
             assert!(
-                rt.block_on(watcher).unwrap_err().is_cancelled(),
+                matches!(ended, Ok(Err(ref e)) if e.is_cancelled()),
                 "the watch was stopped"
             );
             assert_eq!(Arc::strong_count(&credentials), 1, "its token and key were dropped");
