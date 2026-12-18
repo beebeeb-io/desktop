@@ -603,11 +603,11 @@ pub struct LiveEngine<C: CredentialStores> {
     sign_in_watch: Mutex<SignInWatch>,
 }
 
-/// win-35: whether the gate was Ready in this run, and a sign-out followed (the next Ready is a sign-in).
+/// win-35: whether the window showed the sign-in in this run (the next Ready is then a sign-in, also after the app
+/// was reopened signed out). The app opening on a stored session never shows it.
 #[derive(Default)]
 struct SignInWatch {
-    was_ready: bool,
-    signed_out_since: bool,
+    signed_out_seen: bool,
 }
 
 impl<C: CredentialStores> LiveEngine<C> {
@@ -624,21 +624,18 @@ impl<C: CredentialStores> LiveEngine<C> {
         }
     }
 
-    /// win-35: a sign-in after a sign-out in this run, with the sync folder gone: the first run's folder step asks
+    /// win-35: a sign-in (the sign-in form was shown in this run), with the sync folder gone: the first run's folder step asks
     /// for a folder (the lost one is let go of first, nothing is deleted). Never at the app's start, where the
     /// refusal modal offers the same way out. On the start worker (the disk and the engine's turn).
     fn note_gate(&self, gate: &ShellGate) {
         let sign_in = {
             let mut watch = self.sign_in_watch.lock().unwrap_or_else(PoisonError::into_inner);
             match gate {
-                ShellGate::SignedOut if watch.was_ready => {
-                    watch.signed_out_since = true;
+                ShellGate::SignedOut => {
+                    watch.signed_out_seen = true;
                     false
                 }
-                ShellGate::Ready | ShellGate::FirstRun => {
-                    watch.was_ready = true;
-                    std::mem::take(&mut watch.signed_out_since)
-                }
+                ShellGate::Ready | ShellGate::FirstRun => std::mem::take(&mut watch.signed_out_seen),
                 _ => false,
             }
         };
