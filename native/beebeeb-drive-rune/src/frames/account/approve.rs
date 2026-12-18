@@ -710,6 +710,7 @@ fn shell(spec: ShellSpec, t: &Theme) -> El {
     let d = Card {
         alert,
         attached: skin == Skin::Mac,
+        side: Some(dialog::SETTINGS_SIDE),
         scroll: true,
         head: Head::Title {
             title,
