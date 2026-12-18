@@ -210,7 +210,11 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
 
 /// "12 files · 48 MB left": the files and the size still to go.
 fn left_words(p: SyncProgress) -> String {
-    let files = if p.files == 1 { "1 file".to_string() } else { format!("{} files", p.files) };
+    let files = if p.files == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", p.files)
+    };
     let b = p.bytes_left as f64;
     let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
         .into_iter()
@@ -416,7 +420,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     }
 
     // The sync card.
-    let progress = sy.progress.filter(|_| matches!(&sy.status, SyncStatus::Running(s) if s.starts_with(crate::ui::status_bar::SYNCING)));
+    let progress = sy
+        .progress
+        .filter(|_| matches!(&sy.status, SyncStatus::Running(s) if s.starts_with(crate::ui::status_bar::SYNCING)));
     let c = card(&sy.status, off, progress);
     let button = (c.act != Act::None).then(|| {
         let act = c.act;
