@@ -449,52 +449,47 @@ fn the_wipe_line_follows_the_pointer_over_the_picture() {
     assert!((wipe(&rt) - 0.8).abs() < 0.01, "{}", wipe(&rt));
 }
 
-/// A-previews-compare-1440 and -960: the sheet is 900 x 640 and keeps 80 free on each side and 48 under it in a small
-/// window (800 x 554); the photo is 16:10 and the wipe line sits at half of it.
+/// Compare's larger view (win-18b): the view fills the window's content area and its picture, 16:10, takes at least
+/// 80 % of that area's width or height, at 1440 x 900 and 960 x 640, light and dark; the wipe line sits at half of it.
 #[test]
-fn the_compare_sheet_and_its_photo_follow_the_window() {
-    let compare = |w: f32, h: f32| {
-        let mut state = init();
-        assert!(super::scene("A-previews-compare", &mut state));
-        let env = Env {
-            system_dark: false,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state, view, (w, h), env);
-        rt.on_key = Some(host::on_key);
-        rt.poll = Some(host::poll);
-        rt.frame(0.0);
-        settle(&mut rt);
-        rt
-    };
-    let big = compare(1440.0, 900.0);
-    let sheet = rect(&big, "cmp");
-    assert!(
-        (sheet[2] - 900.0).abs() < 1.0 && (sheet[3] - 640.0).abs() < 1.0,
-        "{sheet:?}"
-    );
-    let photo = rect(&big, "cmp-photo");
-    assert!((photo[2] / photo[3] - 1.6).abs() < 0.02, "16:10: {photo:?}");
-    assert!(
-        (photo[2] - 806.0).abs() < 4.0 && (photo[3] - 504.0).abs() < 4.0,
-        "{photo:?}"
-    );
-    let line = rect(&big, "cmp-wipe");
-    assert!(
-        ((line[0] + line[2] / 2.0) - (photo[0] + photo[2] / 2.0)).abs() < 1.5,
-        "wiped at half"
-    );
-
-    let small = compare(960.0, 640.0);
-    let sheet = rect(&small, "cmp");
-    assert!((sheet[2] - 800.0).abs() < 1.0, "{sheet:?}");
-    assert!(sheet[1] + sheet[3] <= 640.0 - 48.0 + 1.0, "48 free under it: {sheet:?}");
-    let photo = rect(&small, "cmp-photo");
-    assert!((photo[2] / photo[3] - 1.6).abs() < 0.02, "16:10: {photo:?}");
-    assert!(
-        photo[0] >= sheet[0] && photo[0] + photo[2] <= sheet[0] + sheet[2],
-        "inside the sheet"
-    );
+fn the_compare_view_fills_the_window_and_its_photo_is_large() {
+    for (w, h) in [(1440.0, 900.0), (960.0, 640.0)] {
+        for dark in [false, true] {
+            let mut state = init();
+            assert!(super::scene("A-previews-compare", &mut state));
+            let env = Env {
+                system_dark: dark,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(state, view, (w, h), env);
+            rt.on_key = Some(host::on_key);
+            rt.poll = Some(host::poll);
+            rt.frame(0.0);
+            settle(&mut rt);
+            let body = rect(&rt, "body");
+            let sheet = rect(&rt, "cmp");
+            assert!(
+                (sheet[2] - body[2]).abs() < 1.0 && (sheet[3] - body[3]).abs() < 1.0,
+                "{w}: the view fills the content area: {sheet:?} in {body:?}"
+            );
+            let photo = rect(&rt, "cmp-photo");
+            assert!((photo[2] / photo[3] - 1.6).abs() < 0.02, "16:10: {photo:?}");
+            assert!(
+                photo[2] >= 0.8 * body[2] - 0.5 || photo[3] >= 0.8 * body[3] - 0.5,
+                "{w} x {h} dark {dark}: the photo {photo:?} is under 80 % of {body:?}"
+            );
+            assert!(
+                photo[0] >= body[0] && photo[0] + photo[2] <= body[0] + body[2],
+                "inside the window"
+            );
+            let line = rect(&rt, "cmp-wipe");
+            assert!(
+                ((line[0] + line[2] / 2.0) - (photo[0] + photo[2] / 2.0)).abs() < 1.5,
+                "wiped at half"
+            );
+            assert!(find(&rt, "cmp-seg").is_some() && find(&rt, "btn-1").is_some());
+        }
+    }
 }
 
 #[test]
