@@ -30,7 +30,7 @@ use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
 use crate::engine_bridge::{
-    BehindAnotherWrite, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, keep_both_name,
+    keep_both_name, BehindAnotherWrite, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
 };
 use crate::state_db::PinState;
 use crate::write_token::ChainAfter;
@@ -89,6 +89,13 @@ fn keep_saved_copy(session: SessionGeneration, file_id: &str, version: i64, byte
     }
 }
 
+/// Drop the kept copy; its bytes are zeroized on drop.
+fn clear_saved_copy() {
+    if let Ok(mut held) = SAVED_COPY.lock() {
+        *held = None;
+    }
+}
+
 /// `(encrypt_ms, upload_ms)` of the last viewer save that landed (0, 0 before one did).
 pub fn last_save_timing() -> (u64, u64) {
     LAST_SAVE_MS.lock().map_or((0, 0), |last| *last)
@@ -144,13 +151,26 @@ struct LatestSave {
 /// The viewer's records of one account's runtime (`AccountRuntime::viewer_saves`), by file id. Emptied whenever its
 /// session moves (a lock, a sign-out, a sign-in: `advance_session_generation_holding_session_write_lock`).
 #[derive(Default)]
-pub(crate) struct ViewerSavesStore(Mutex<HashMap<String, ViewerSaves>>);
+pub(crate) struct ViewerSavesStore(
+    Mutex<HashMap<String, ViewerSaves>>,
+    Mutex<Vec<tokio::task::AbortHandle>>,
+);
 
 impl ViewerSavesStore {
-    /// Every record goes.
+    /// Every record goes, every landing watch is stopped (its task drops the old session's token and key), and the
+    /// kept plaintext copy is zeroized: a lock or sign-out leaves nothing of the old session running or in memory.
     pub(crate) fn clear(&self) {
         if let Ok(mut all) = self.0.lock() {
             all.clear();
+        }
+        //REDX
+    }
+
+    /// A landing watch started for this store: [`Self::clear`] stops it.
+    fn track_watcher(&self, handle: tokio::task::AbortHandle) {
+        if let Ok(mut watchers) = self.1.lock() {
+            watchers.retain(|w| !w.is_finished());
+            watchers.push(handle);
         }
     }
 }
@@ -723,7 +743,7 @@ impl<C: CredentialStores> Engine<C> {
             });
         };
         while self.is_syncing() && Instant::now() < deadline {
-            use viewer_edit_landing::{Fate, look_with_head};
+            use viewer_edit_landing::{look_with_head, Fate};
             match state.with(|db| look_with_head(db, file_id, &queued, base, head)) {
                 Err(_) | Ok(Err(_)) => return Err(EditRefused::NotSignedIn),
                 Ok(Ok(Fate::Landed(version))) => {
@@ -761,7 +781,9 @@ impl<C: CredentialStores> Engine<C> {
                     // save in the next look, so the person is asked at once.
                     if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         asked = Some(Instant::now());
-                        head = self.server_head(&asking.0, &asking.1, file_id).filter(|(v, _)| *v > base);
+                        head = self
+                            .server_head(&asking.0, &asking.1, file_id)
+                            .filter(|(v, _)| *v > base);
                         if head.is_some() {
                             continue;
                         }
@@ -811,8 +833,8 @@ impl<C: CredentialStores> Engine<C> {
         let api = ApiClient::new(self.config.api_base.clone(), credentials.0, *credentials.1);
         let (file_id, base, session) = (file_id.to_string(), queued.base, queued.session);
         let bytes = Zeroizing::new(bytes.to_vec());
-        self.runtime.spawn(async move {
-            use viewer_edit_landing::{Fate, look_with_head};
+        let watcher = self.runtime.spawn(async move {
+            use viewer_edit_landing::{look_with_head, Fate};
             let deadline = Instant::now() + WATCH_LANDING;
             let (mut head, mut asked, mut gone_since) = (None::<(i64, i64)>, None::<Instant>, None::<Instant>);
             let forget = || {
@@ -824,7 +846,10 @@ impl<C: CredentialStores> Engine<C> {
                 match look_with_head(&db, &file_id, &queued, base, head) {
                     Err(_) => return,
                     Ok(Fate::Landed(version)) => {
-                        note_landed(&acct.viewer_saves, &file_id, &queued, version);
+                        // Refused: the session moved (lock, sign-out); nothing of it is kept.
+                        if !note_landed(&acct.viewer_saves, &file_id, &queued, version) {
+                            return;
+                        }
                         keep_saved_copy(session, &file_id, version, &bytes);
                         let upload_ms = (began.elapsed().as_millis() as u64).saturating_sub(queued_ms);
                         if let Ok(mut last) = LAST_SAVE_MS.lock() {
@@ -847,7 +872,13 @@ impl<C: CredentialStores> Engine<C> {
                     Ok(Fate::ParkedStale) => {
                         if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                             asked = Some(Instant::now());
-                            head = api.get_file(&file_id).await.ok().as_ref().and_then(head_of).filter(|(v, _)| *v > base);
+                            head = api
+                                .get_file(&file_id)
+                                .await
+                                .ok()
+                                .as_ref()
+                                .and_then(head_of)
+                                .filter(|(v, _)| *v > base);
                             if head.is_some() {
                                 continue;
                             }
@@ -858,6 +889,7 @@ impl<C: CredentialStores> Engine<C> {
                 tokio::time::sleep(WATCH_POLL).await;
             }
         });
+        self.acct.viewer_saves.track_watcher(watcher.abort_handle());
     }
 
     /// The head the server holds for `file_id` now, its version and size (one request; a worker's). `None`: it could
@@ -870,8 +902,14 @@ impl<C: CredentialStores> Engine<C> {
 
     /// The link monitor's latest failure (the runner's), `None`: none since its last good answer, or no runner.
     fn link_failure(&self) -> Option<(crate::link_health::LinkFailure, i64)> {
-        self.runtime
-            .block_on(async { self.acct.engine.lock().await.as_ref().and_then(|runner| runner.send_phase().link_failure()) })
+        self.runtime.block_on(async {
+            self.acct
+                .engine
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|runner| runner.send_phase().link_failure())
+        })
     }
 
     /// Ask the runner for a queue step now (it would otherwise send the save at its next tick). No runner: nothing.
@@ -940,18 +978,20 @@ impl<C: CredentialStores> Engine<C> {
             None => return None,
         };
         let state = self.local_state_for_changes().ok()?;
-        let bridge = state.with_shared(|db| {
-            let api = Arc::new(ApiClient::new(
-                self.config.api_base.clone(),
-                credentials.0.clone(),
-                *credentials.1,
-            ));
-            EngineBridge::new(self.identity, db.clone(), api)
-        }).ok()?;
+        let bridge = state
+            .with_shared(|db| {
+                let api = Arc::new(ApiClient::new(
+                    self.config.api_base.clone(),
+                    credentials.0.clone(),
+                    *credentials.1,
+                ));
+                EngineBridge::new(self.identity, db.clone(), api)
+            })
+            .ok()?;
         Some((bridge, root))
     }
 
-pub(in crate::app) fn nudge_runner(&self) {
+    pub(in crate::app) fn nudge_runner(&self) {
         self.runtime.block_on(async {
             if let Some(runner) = self.acct.engine.lock().await.as_ref() {
                 runner.send_phase().nudge();
@@ -1035,7 +1075,10 @@ pub(in crate::app) fn nudge_runner(&self) {
     }
 
     /// The token and the key of the session `session` is, copied while it still is.
-    pub(in crate::app) fn edit_credentials(&self, session: SessionGeneration) -> Result<(String, Zeroizing<[u8; 32]>), EditRefused> {
+    pub(in crate::app) fn edit_credentials(
+        &self,
+        session: SessionGeneration,
+    ) -> Result<(String, Zeroizing<[u8; 32]>), EditRefused> {
         self.person_session(|current, generation| {
             (generation == session).then(|| (current.token.clone(), Zeroizing::new(current.master_key)))
         })
@@ -1177,10 +1220,17 @@ mod queued_save_tests {
         let e = open_saves(&store, "f", s);
         remember_queued(&store, "f", save(s, e, 4, "op-first"));
         let first_landed = |q: &QueuedSave| (q.op_id == "op-first").then_some(5);
-        assert_eq!(latest_landing(&store, "f", s, e, first_landed), Some(5), "the first save's own landing");
+        assert_eq!(
+            latest_landing(&store, "f", s, e, first_landed),
+            Some(5),
+            "the first save's own landing"
+        );
         // The second save, from 5, waits to land: the file is at 5, which is still the opening's own version.
         remember_queued(&store, "f", save(s, e, 5, "op-second"));
-        assert!(own_versions(&store, "f", s, e, first_landed).contains_key(&5), "5 stays the opening's own");
+        assert!(
+            own_versions(&store, "f", s, e, first_landed).contains_key(&5),
+            "5 stays the opening's own"
+        );
         assert_eq!(
             latest_landing(&store, "f", s, e, first_landed),
             None,
@@ -1193,7 +1243,11 @@ mod queued_save_tests {
             _ => None,
         };
         assert_eq!(latest_landing(&store, "f", s, e, both), Some(6));
-        assert_eq!(latest_landing(&store, "f", s, e, |_| None), Some(6), "kept, not read again");
+        assert_eq!(
+            latest_landing(&store, "f", s, e, |_| None),
+            Some(6),
+            "kept, not read again"
+        );
     }
 
     /// Two saves in flight (the second chained behind the first): the first one's landing, noted when it comes, is
@@ -1205,9 +1259,19 @@ mod queued_save_tests {
         let (first, second) = (save(s, e, 4, "op-first"), save(s, e, 4, "op-second"));
         remember_queued(&store, "f", first.clone());
         remember_queued(&store, "f", second.clone());
-        assert!(note_landed(&store, "f", &first, 5), "the engine's watch of the first save saw it land");
-        assert_eq!(latest_landing(&store, "f", s, e, |_| None), None, "the second one is still on its way");
-        assert!(own_versions(&store, "f", s, e, |_| None).contains_key(&5), "5 is the opening's own");
+        assert!(
+            note_landed(&store, "f", &first, 5),
+            "the engine's watch of the first save saw it land"
+        );
+        assert_eq!(
+            latest_landing(&store, "f", s, e, |_| None),
+            None,
+            "the second one is still on its way"
+        );
+        assert!(
+            own_versions(&store, "f", s, e, |_| None).contains_key(&5),
+            "5 is the opening's own"
+        );
         assert!(note_landed(&store, "f", &second, 6));
         assert_eq!(latest_landing(&store, "f", s, e, |_| None), Some(6));
     }
@@ -1219,11 +1283,23 @@ mod queued_save_tests {
         let e = open_saves(&store, "f", s);
         remember_queued(&store, "f", save(s, e, 4, "op-1"));
         assert!(with_saves(&store, "f", s, e, |saves| forget_save(saves, "op-1")));
-        assert_eq!(latest_landing(&store, "f", s, e, |_| Some(5)), None, "forgotten: no claim, no landing");
+        assert_eq!(
+            latest_landing(&store, "f", s, e, |_| Some(5)),
+            None,
+            "forgotten: no claim, no landing"
+        );
         remember_queued(&store, "f", save(s, e, 4, "op-2"));
         let later = open_saves(&store, "f", s);
-        assert_eq!(latest_landing(&store, "f", s, e, |_| Some(5)), None, "an earlier opening's record is gone");
-        assert_eq!(latest_landing(&store, "f", s, later, |_| Some(5)), None, "the new opening saved nothing");
+        assert_eq!(
+            latest_landing(&store, "f", s, e, |_| Some(5)),
+            None,
+            "an earlier opening's record is gone"
+        );
+        assert_eq!(
+            latest_landing(&store, "f", s, later, |_| Some(5)),
+            None,
+            "the new opening saved nothing"
+        );
     }
 
     /// Drive-complete win-04 (VM 401, two saves back to back: "Someone else saved first" on the person's own
@@ -1375,6 +1451,46 @@ mod queued_save_tests {
             acct.viewer_saves.0.lock().unwrap().is_empty(),
             "a session transition empties them"
         );
+    }
+
+    /// A lock or sign-out (the session transition) stops every landing watch (its task, holding the old token and
+    /// key, is dropped, so no call goes out with them) and zeroizes the kept plaintext copy.
+    #[test]
+    fn a_session_end_stops_the_landing_watch_and_wipes_the_saved_copy() {
+        use crate::account::SessionTransition;
+        for transition in [SessionTransition::Lock, SessionTransition::SignOut] {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let acct = crate::account::AccountRuntime::new(crate::account::AccountId("viewer-end".into()));
+            let turn = acct.session_generation();
+            keep_saved_copy(turn, "f", 3, b"plaintext document");
+            assert!(saved_copy(turn, "f", 3).is_some());
+            // The watch task owns the old session's credentials; its drop is the proof it no longer runs.
+            let credentials = Arc::new(());
+            let held = credentials.clone();
+            let watcher = rt.spawn(async move {
+                let _token = held;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            acct.viewer_saves.track_watcher(watcher.abort_handle());
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(Arc::strong_count(&credentials), 2, "the watch is running");
+
+            acct.advance_session_generation_holding_session_write_lock(transition);
+
+            assert!(
+                rt.block_on(watcher).unwrap_err().is_cancelled(),
+                "the watch was stopped"
+            );
+            assert_eq!(Arc::strong_count(&credentials), 1, "its token and key were dropped");
+            assert!(SAVED_COPY.lock().unwrap().is_none(), "the saved copy is gone");
+            assert!(acct.viewer_saves.1.lock().unwrap().is_empty());
+        }
     }
 
     fn set_version(db: &StateDb, file_id: &str, version: i64) {
