@@ -660,6 +660,7 @@ longest_rows
 looked
 looked_at
 lookup
+lost
 loop
 loop_end_ms
 mac
