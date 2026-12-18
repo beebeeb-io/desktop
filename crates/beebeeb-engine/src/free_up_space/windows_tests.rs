@@ -129,9 +129,9 @@ fn win16_the_limit_frees_the_oldest_files_bytes_on_disk() {
         "all four downloaded"
     );
 
-    // 16 KiB counted, a limit of 7 KiB: the two oldest go (8 KiB); the third oldest is not needed, and the file
+    // 16 KiB counted, a limit of 8 KiB: the two oldest go (8 KiB); the third oldest is not needed, and the file
     // opened a moment ago is never picked while its fetch may still be writing.
-    let (result, freed) = free_over_limit_now(&crate::identity::TEST, &r.db, &r.root, 7 * 1024, NOW, &|| true).unwrap();
+    let (result, freed) = free_over_limit_now(&crate::identity::TEST, &r.db, &r.root, 8 * 1024, NOW, &|| true).unwrap();
 
     assert_eq!(freed, vec!["a/older.bin".to_string(), "a/old.bin".to_string()]);
     assert_eq!(result.bytes_freed, 8192, "the real bytes, not a figure");
