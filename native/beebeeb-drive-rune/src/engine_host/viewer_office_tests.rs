@@ -2587,6 +2587,22 @@ fn a_restart_says_the_content_id_of_the_snapshot_it_reopened() {
     ));
 }
 
+/// A helper crash restarts the content ids at 0: a draft flushed after edits made on the restarted helper is not
+/// stamped with the saved content, so the next open offers it instead of dropping it as the opened document.
+#[test]
+fn a_draft_flushed_after_a_helper_restart_is_offered_at_the_next_open() {
+    let mut e = editor("Invented.docx", false);
+    e.fake.answer(HostEdit::Restored { at: "14:32".into() });
+    let _ = e.source.poll_edit("f1");
+    let sink = e.fake.flush_sink().expect("the door");
+    sink(&Zeroizing::new(b"TYPED-AFTER-CRASH".to_vec()), Some(0));
+    assert!(e.engine.s().blobs.contains_key("f1"));
+    let engine = e.engine.clone();
+    drop(e);
+    let again = editor_over(engine, "Invented.docx");
+    assert!(again.source.office_recovery("f1").is_some(), "the draft is offered");
+}
+
 /// A save confirmed later does not delete a blob kept after the person pressed Save: it may hold what was typed since.
 #[test]
 fn a_save_confirmed_later_keeps_a_blob_made_after_the_press() {

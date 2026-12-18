@@ -259,16 +259,21 @@ fn tap_a_save_not_confirmed_keeps_the_draft_and_a_queued_one_leaves_it_to_the_la
     assert!(fake.blobs.lock().unwrap().contains_key(FILE), "queued: the landing check drops it");
 }
 
+/// An older draft (a crash's) is the person's to Restore or Discard: the first caret move (content 0 again), closing
+/// the editor and a late snapshot of the saved content do not delete it. Only Discard does.
 #[test]
-fn tap_back_at_saved_drops_a_draft_it_did_not_write() {
+fn tap_a_pending_older_draft_stays_until_restore_or_discard() {
     let (fake, recovery) = store();
     recovery.keep(FILE, 1, &bytes("older crash"));
     let mut tap = Tap::new(recovery, FILE, 1);
     tap.edited(0);
+    tap.closing();
     assert!(
-        fake.blobs.lock().unwrap().is_empty(),
-        "back at the saved content: the older draft goes too"
+        fake.blobs.lock().unwrap().contains_key(FILE),
+        "a caret move at the saved content keeps the older draft"
     );
+    tap.discarded();
+    assert!(fake.blobs.lock().unwrap().is_empty(), "Discard deletes it");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
