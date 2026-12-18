@@ -930,7 +930,8 @@ fn the_delete_row_opens_the_page_for_where_the_deletion_stands() {
         assert!(super::scene("DW-A51", &mut state));
         state.account.source = Some(Box::new(BoardAccount::new().with_deletion(deletion.clone())));
         let mut rt = window(state);
-        click(&mut rt, "row-account-delete");
+        tab_to(&mut rt, "row-account-delete");
+        key(&mut rt, Key::Enter);
         assert_eq!(rt.state.account.pane, pane, "{deletion:?}");
     }
 }
