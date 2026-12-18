@@ -722,6 +722,11 @@ fn a_change_of_account_clears_the_held_answer() {
     assert!(matches!(source.keep(), Keep::Ready { .. }));
     assert!(source.usage.is_some());
 
+    // B's first read is held inside its use call (one worker, the use asked first): nothing of B can answer inside
+    // the pump below, which asks B's reads and drains the answers in one call. Unheld, a worker quicker than that
+    // drain under load filled B's use before the checks of A's (win-30, 1 in 200 under load).
+    fake.in_usage.arm_at(fake.in_usage.passes.load(Ordering::SeqCst) + 1);
+
     // Switch to account B.
     *fake.account.lock().unwrap() = Some("other@beebeeb.io".into());
     assert_eq!(
@@ -738,6 +743,8 @@ fn a_change_of_account_clears_the_held_answer() {
     assert_eq!(source.insights, Insights::Loading, "A's insights are gone from memory");
 
     // The source asked a new read; B's state DB is A's, so nothing shows (task 2488).
+    fake.in_usage.reached();
+    fake.in_usage.release();
     settle(&mut source);
     assert!(source.on_pc.is_none(), "B owns no local state");
 }
