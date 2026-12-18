@@ -14,8 +14,9 @@ use crate::ui::kit;
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_grid::{group, page, row, skeleton, summary_with_symbol, End, Header, Row, SkelGroup, Summary};
 use crate::ui::settings_meter as meters;
-use crate::ui::settings_notice::{self as notices, Tone};
+use crate::ui::settings_notice as notices;
 use crate::ui::settings_shell::{PANE_TITLE, SUB};
+use crate::ui::skin;
 use crate::ui::view_state::try_again;
 use crate::State;
 use rune::tok::Family;
@@ -443,32 +444,35 @@ pub fn limit(ui: &SettingsUi, which: Kept, first: usize, t: &Theme) -> El {
     }
 }
 
-/// Free up space (DW-0780): asked before the downloaded copies leave this PC.
+/// Free up space (DW-0780, A-sync-free-up): asked before the downloaded copies leave this PC. The frames' plain
+/// dialog, like the Sync page's questions (`sync::question`): 440 wide, the words from the left, a bordered Cancel
+/// and the action at the right in this skin's order. Enter frees up space. `first` numbers its two buttons.
 pub fn free_up(ui: &SettingsUi, first: usize, t: &Theme) -> El {
     let used = ui.drive.storage().downloaded.used;
-    let foot = vec![
-        dialogs::button(first, "Free up space", Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| {
-                s.settings.drive.clear(Kept::Downloaded);
-                s.settings.dialog = None;
-                // What was freed is said when Free up space ends (`DriveSettings::take_said`), never before.
-                s.settings.said = None;
-                s.settings.toast = Some("Freeing up space\u{2026}");
-            }),
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    dialogs::pane::alert(
+    let skin = skin::current();
+    let action = dialogs::button(first + skin.action_index(), "Free up space", Weight::Primary, t)
+        .default_button()
+        .on_press(|s: &mut State| {
+            s.settings.drive.clear(Kept::Downloaded);
+            s.settings.dialog = None;
+            // What was freed is said when Free up space ends (`DriveSettings::take_said`), never before.
+            s.settings.said = None;
+            s.settings.toast = Some("Freeing up space\u{2026}");
+        });
+    let cancel = dialogs::button(first + 1 - skin.action_index(), "Cancel", Weight::Secondary, t)
+        .on_press(|s: &mut State| s.settings.dialog = None);
+    skin.question(
         "Free up space",
-        380.0,
-        notices::tile(0, Tone::Neutral, &ic::DOWNLOAD_TRAY, t),
+        super::sync::QUESTION_W,
         &format!("Free up {used}?"),
-        concat!(
+        Some(concat!(
             "Downloaded copies are removed from ",
             beebeeb_engine::device_word!(),
             ". Your files stay in Beebeeb and download again when you open them. Available offline files stay."
-        ),
-        foot,
+        )),
+        Vec::new(),
+        cancel,
+        action,
         t,
     )
     .modal(false, |s: &mut State| s.settings.dialog = None)

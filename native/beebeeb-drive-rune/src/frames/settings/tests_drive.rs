@@ -190,8 +190,9 @@ fn clearing_downloads_asks_first_and_clearing_previews_says_so() {
     assert_eq!(ui(&rt).dialog, Some(Dialog::FreeUp));
     assert_eq!(info(&rt, "dlg").role, "alertdialog");
     assert_eq!(info(&rt, "dlg-title").text.as_deref(), Some("Free up 18.4 GB?"));
-    // Cancel changes nothing.
-    press(&mut rt, "btn-1");
+    // Cancel changes nothing (the buttons are in this skin's order, win-29).
+    let cancel = format!("btn-{}", 1 - crate::ui::skin::current().action_index());
+    press(&mut rt, &cancel);
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).drive.storage().downloaded.used, "18.4 GB");
     // Enter is the dialog's primary button.
@@ -600,7 +601,7 @@ fn the_download_limit_can_be_none_and_its_row_says_no_limit() {
 fn free_up_space_says_what_it_freed() {
     let mut rt = runtime("DW-0746");
     press(&mut rt, "row-sync-downloaded");
-    press(&mut rt, "btn-0");
+    press(&mut rt, &format!("btn-{}", crate::ui::skin::current().action_index()));
     assert_eq!(
         info(&rt, "toast-0-text").text.as_deref(),
         Some(concat!("Freed 18.4 GB on ", beebeeb_engine::device_word!()))

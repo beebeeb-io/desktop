@@ -824,8 +824,8 @@ mod turn_off_tests {
     }
 }
 
-/// win-29: the five questions are the frames' plain dialogs (A-sync-restart, A-sync-repair, A-win-sync-repair,
-/// A-sync-turn-off, A-sync-turn-off-unsent): 440 wide, the words from the left 20 pt in, the buttons at the right in
+/// win-29: the page's questions are the frames' plain dialogs (A-sync-restart, A-sync-repair, A-win-sync-repair,
+/// A-sync-turn-off, A-sync-turn-off-unsent, A-sync-free-up): 440 wide, the words from the left 20 pt in, the buttons at the right in
 /// this skin's order. Not the alert with a tile and two even buttons.
 #[cfg(test)]
 mod question_layout_tests {
@@ -910,6 +910,11 @@ mod question_layout_tests {
     #[test]
     fn repair_is_the_frames_plain_dialog() {
         plain(&scene("A-sync-repair"), "Repair", "A-sync-repair");
+    }
+
+    #[test]
+    fn free_up_space_is_the_frames_plain_dialog() {
+        plain(&scene("A-sync-free-up"), "Free up space", "A-sync-free-up");
     }
 
     #[test]
