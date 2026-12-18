@@ -45,6 +45,15 @@ use crate::keychain::{AuthVault, LockFlag};
 /// A request that gets no answer in this long is an offline one.
 const WAIT: Duration = Duration::from_secs(30);
 
+/// The whole online judgement (both legs and the stale retry) ends by this, inside the app lock dialog's own 15 s
+/// limit: a connection that is accepted and never answered is "could not check", and the try is not counted.
+const JUDGE_LIMIT: Duration = Duration::from_secs(12);
+
+/// `work`, or `None` when it has not finished by `limit` (it is dropped).
+async fn within<T>(limit: Duration, work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(limit, work).await.ok()
+}
+
 /// The 409 the server answers when the proof's start was used up or timed out (the server's header table); core's
 /// constants at the pinned revision do not name it.
 const PROOF_STALE: &str = "password_proof_stale";
@@ -452,7 +461,9 @@ impl<C: CredentialStores> Engine<C> {
         };
         let counted = before.counting_try(now_ms);
         store_attempts(&vault, &counted)?;
-        let judged = self.judge_password(password, &owner, &vault, local_allowed).await;
+        let judged = within(JUDGE_LIMIT, self.judge_password(password, &owner, &vault, local_allowed))
+            .await
+            .unwrap_or(Err(CheckStopped::Failed));
         match &judged {
             Ok(Judgement::Accepted) => {
                 // A count that cannot be removed stays: it only makes the next wait longer.

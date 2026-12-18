@@ -622,3 +622,24 @@ fn nothing_in_the_password_path_logs() {
 
 #[path = "screen_unlock_ask_tests.rs"]
 mod screen_unlock_ask;
+
+/// A server that takes the connection and never answers: the judgement ends by its limit (as "could not check"), not
+/// at the request's own 30 s.
+#[tokio::test]
+async fn a_connection_that_is_accepted_and_never_answered_ends_by_the_limit() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let held = std::thread::spawn(move || {
+        let kept = listener.accept().map(|(stream, _)| stream);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(kept);
+    });
+    let started = std::time::Instant::now();
+    let answer = within(std::time::Duration::from_millis(300), async {
+        reqwest::Client::new().post(url).timeout(WAIT).send().await.map(|_| ())
+    })
+    .await;
+    assert!(answer.is_none(), "a hung call must not answer");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    held.join().unwrap();
+}
