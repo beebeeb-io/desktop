@@ -36,6 +36,8 @@ pub enum Weight {
     Primary,
     /// The way out (Cancel, Close): words only, a tint under the pointer.
     Quiet,
+    /// The way out as the Settings frames draw it: paper with a 1 pt border.
+    Secondary,
 }
 
 /// A dialog-size button. Keys: `btn-<N>`, `btn-<N>-label`.
@@ -43,6 +45,7 @@ pub fn button(index: usize, label: &str, weight: Weight, t: &Theme) -> El {
     let variant = match weight {
         Weight::Primary => Variant::Primary,
         Weight::Quiet => Variant::Ghost,
+        Weight::Secondary => Variant::Secondary,
     };
     btn::button(btn::keys(&format!("btn-{index}")), label, None, variant, Size::Md, ButtonState::Enabled, t)
 }

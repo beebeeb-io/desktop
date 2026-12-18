@@ -182,8 +182,13 @@ pub fn modal_back<S: 'static>(
     dismiss: impl Fn(&mut S) + 'static,
     t: &Theme,
 ) -> El {
+    focus_back(scrim(top, card, t), opener, fallback, dismiss)
+}
+
+/// [`modal_back`] for a scrim the caller built (`Skin::dialog`'s sheet or card).
+pub fn focus_back<S: 'static>(scrim: El, opener: &str, fallback: &str, dismiss: impl Fn(&mut S) + 'static) -> El {
     let back = el().size(0.0, 0.0).pin(Some(0.0), Some(0.0), None, None).focus_return(opener);
-    scrim(top, card, t).child(back).modal(false, dismiss).focus_return(fallback)
+    scrim.child(back).modal(false, dismiss).focus_return(fallback)
 }
 
 /// A dialog's card. `foot`: the buttons in the caller's layout, the primary first, the way out
