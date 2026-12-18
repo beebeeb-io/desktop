@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 31] = [
+pub(super) const ACCOUNT_TABLES: [&str; 34] = [
     "owned_key_records",
     "files",
     "operation_queue",
@@ -55,6 +55,11 @@ pub(super) const ACCOUNT_TABLES: [&str; 31] = [
     "backup_scan_stats",
     // LD-142: "Back this up anyway" folders (source and relative path): the account's.
     "backup_skip_overrides",
+    // win-04: what each write became, the save whose bytes a sync-folder copy holds, and copies the engine placed
+    // itself (file ids, hashes, staging paths): the account's.
+    "landed_writes",
+    "place_writes",
+    "own_placements",
 ];
 
 /// Task 2191: a file row of unknown content (synced before task 1640: no agreed content and no
