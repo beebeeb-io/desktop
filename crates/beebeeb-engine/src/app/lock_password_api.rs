@@ -19,15 +19,15 @@
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use beebeeb_api::flows::LockedAction;
 use beebeeb_api::proposed::{self, password_proof_codes};
 use beebeeb_core::api_error::ServerError;
-use beebeeb_core::opaque_protocol::{LoginFinishError, client_login_finish_judged, client_login_start};
+use beebeeb_core::opaque_protocol::{client_login_finish_judged, client_login_start, LoginFinishError};
 use beebeeb_core::screen_lock::{
-    self, AttemptState, CheckOutcome, LOCAL_CHECK_OFF_AT, PendingScreenCheck, ScreenCheckRecord, TryDecision, next_try,
-    wait_after_ms,
+    self, next_try, wait_after_ms, AttemptState, CheckOutcome, PendingScreenCheck, ScreenCheckRecord, TryDecision,
+    LOCAL_CHECK_OFF_AT,
 };
 use zeroize::Zeroizing;
 
@@ -45,9 +45,13 @@ use crate::keychain::{AuthVault, LockFlag};
 /// A request that gets no answer in this long is an offline one.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// The whole online judgement (both legs and the stale retry) ends by this, inside the app lock dialog's own 15 s
-/// limit: a connection that is accepted and never answered is "could not check", and the try is not counted.
+/// The whole judgement ends by this, inside the app lock dialog's own 15 s limit.
 const JUDGE_LIMIT: Duration = Duration::from_secs(12);
+
+/// The online proof (both legs and the stale retry) gets this long; a server that is accepted and never answers is
+/// then "cannot be reached", exactly like an offline one: the local record decides. It leaves room inside
+/// [`JUDGE_LIMIT`] for that local check and for the 401 question.
+const ONLINE_LIMIT: Duration = Duration::from_secs(9);
 
 /// `work`, or `None` when it has not finished by `limit` (it is dropped).
 async fn within<T>(limit: Duration, work: impl std::future::Future<Output = T>) -> Option<T> {
@@ -461,9 +465,12 @@ impl<C: CredentialStores> Engine<C> {
         };
         let counted = before.counting_try(now_ms);
         store_attempts(&vault, &counted)?;
-        let judged = within(JUDGE_LIMIT, self.judge_password(password, &owner, &vault, local_allowed))
-            .await
-            .unwrap_or(Err(CheckStopped::Failed));
+        let judged = within(
+            JUDGE_LIMIT,
+            self.judge_password(password, &owner, &vault, local_allowed),
+        )
+        .await
+        .unwrap_or(Err(CheckStopped::Failed));
         match &judged {
             Ok(Judgement::Accepted) => {
                 // A count that cannot be removed stays: it only makes the next wait longer.
@@ -495,7 +502,10 @@ impl<C: CredentialStores> Engine<C> {
         vault: &AuthVault<C::Store>,
         local_allowed: bool,
     ) -> Result<Judgement, CheckStopped> {
-        match self.prove_password_online(password).await {
+        let online = within(ONLINE_LIMIT, self.prove_password_online(password))
+            .await
+            .unwrap_or(OnlineProof::Unreachable);
+        match online {
             OnlineProof::Proven { password_counter } => {
                 // The server has just accepted this exact password: the record is made again from it, every time.
                 let record = screen_lock::enroll(password, owner, password_counter.unwrap_or(0)).ok();
