@@ -81,9 +81,6 @@ pub struct Storage {
     pub shares: [f32; 2],
     pub kinds: Vec<(UseKind, &'static str, String)>,
     pub trash: String,
-    /// The bytes the older versions of files take, "1.2 GB"; empty when the source cannot say (the row is then not
-    /// drawn: no number is made up).
-    pub older_versions: String,
     pub downloaded: KeptOnPc,
     pub previews: KeptOnPc,
     pub offline: String,
@@ -417,7 +414,6 @@ impl BoardDrive {
                     (UseKind::Previews, "Thumbnails and previews", "3.1 GB".into()),
                 ],
                 trash: "240 MB".into(),
-                older_versions: "1.2 GB".into(),
                 downloaded: KeptOnPc {
                     used: "18.4 GB".into(),
                     limit: Limit {

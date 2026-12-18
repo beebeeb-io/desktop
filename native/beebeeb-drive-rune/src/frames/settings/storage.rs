@@ -1,5 +1,5 @@
 //! Storage on the settings kit of variant A (`design/desktop-settings-2026-12/A-storage-*`): the use card, what uses
-//! your space (the kinds, Thumbnails and previews, Older versions when the engine can say, Trash), and the way to Storage insights and Storage location. Also the
+//! your space (the kinds, Thumbnails and previews, Trash), and the way to Storage insights and Storage location. Also the
 //! two limit dialogs (DW-0713, DW-0714) and the question before downloaded copies are removed (DW-0780), which the Sync
 //! page opens.
 //!
@@ -251,13 +251,6 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             rows.push(row(
                 &key,
                 Row::new(icon_of(kind), title, End::Value(size.unwrap_or_default())),
-                t,
-            ));
-        }
-        if !st.older_versions.is_empty() {
-            rows.push(row(
-                "row-storage-older-versions",
-                Row::new(&ic::CLOCK, "Older versions", End::Value(st.older_versions.clone())),
                 t,
             ));
         }
