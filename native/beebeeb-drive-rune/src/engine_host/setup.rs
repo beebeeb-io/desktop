@@ -53,7 +53,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
-use beebeeb_engine::app::setup_api::SetupRefused;
+use beebeeb_engine::app::setup_api::{LostFolderRefused, SetupRefused};
 use beebeeb_engine::app::{CredentialStores, Engine, SyncStart, SyncStartRefused};
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::signin::gate::GateState;
@@ -82,7 +82,7 @@ mod setup_passkey;
 #[path = "setup_tests.rs"]
 mod tests;
 
-pub use folder::start_now;
+pub use folder::{choose_another_after_loss, reopen_after_sign_in_without_folder, make_new_after_loss, start_now};
 pub use setup_passkey::SetupPasskeyEngine;
 
 /// Whether this PC still has its first run to do, as the shell's gate reads it on every frame: in memory, set
@@ -174,6 +174,21 @@ impl FirstRun {
 
     fn end(&self) {
         self.due.store(false, Ordering::SeqCst);
+    }
+
+    /// win-35: the sync folder was lost and let go of, and the folder step asks again: the first run is due, and
+    /// what this run knew of the folder (a start that worked, a choice, an unsaved folder) is forgotten.
+    pub fn reopen(&self) {
+        self.forget_folder();
+        self.due.store(true, Ordering::SeqCst);
+    }
+
+    /// win-35: what this run knew of the sync folder is forgotten (see [`Self::reopen`]).
+    fn forget_folder(&self) {
+        *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut turn = self.turn();
+        turn.started.clear();
+        turn.unsaved = None;
     }
 
     fn turn(&self) -> MutexGuard<'_, Turn> {
@@ -310,6 +325,11 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     fn keep_folder(&self, folder: &Path) -> Result<bool, SetupRefused>;
     /// Ask Windows again for the folder's entry in File Explorer; never stops or starts sync. BLOCKS.
     fn ask_explorer_again(&self);
+    /// win-35: let go of the sync folder the settings name when it is gone (`Engine::release_lost_sync_folder`).
+    /// BLOCKS. A fake that does not bind it lets go of nothing.
+    fn release_lost_folder(&self, _reopen_setup: bool) -> Result<(), LostFolderRefused> {
+        Err(LostFolderRefused::NotLost)
+    }
     /// The known folders this PC has, for step 3 (`Engine::backups_overview`). BLOCKS (a disk walk). Empty when
     /// they cannot be read: `None`, and the step then says it could not read them (never "not in this version").
     fn backup_choices(&self) -> Option<Vec<BackupChoice>> {
@@ -461,6 +481,9 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     }
     fn ask_explorer_again(&self) {
         let _ = self.add_to_file_explorer_again();
+    }
+    fn release_lost_folder(&self, reopen_setup: bool) -> Result<(), LostFolderRefused> {
+        self.release_lost_sync_folder(reopen_setup)
     }
     fn backup_choices(&self) -> Option<Vec<BackupChoice>> {
         use beebeeb_engine::app::backups_api::FolderState;

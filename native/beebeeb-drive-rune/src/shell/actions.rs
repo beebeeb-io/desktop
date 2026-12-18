@@ -117,6 +117,16 @@ pub trait EngineActions: Send + Sync {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("keep aside"))
     }
+    /// win-35: the sync folder is gone. Make a new, empty one at the old path (the engine lets go of its record of the
+    /// lost one, nothing is deleted anywhere) and start: sync fills it from Beebeeb. On a worker; `Ok` means "asked".
+    fn make_new_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("make a new sync folder"))
+    }
+    /// win-35: the sync folder is gone. Let go of it and show the first run's folder step again. On a worker; `Ok`
+    /// means "asked".
+    fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("choose another sync folder"))
+    }
     /// The away lock's look at `seen`, as a job for a worker ([`AwayJob`]). `None`: this engine has no automatic
     /// lock (the fixture), and the shell asks nothing more.
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
@@ -178,6 +188,14 @@ pub trait ShellActions: Send + Sync {
     /// See [`EngineActions::keep_aside_and_switch`].
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("keep aside"))
+    }
+    /// See [`EngineActions::make_new_sync_folder`].
+    fn make_new_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("make a new sync folder"))
+    }
+    /// See [`EngineActions::choose_another_sync_folder`].
+    fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("choose another sync folder"))
     }
     /// See [`EngineActions::away_job`].
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
@@ -267,6 +285,12 @@ impl ShellActions for HostActions {
     }
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         self.engine.keep_aside_and_switch()
+    }
+    fn make_new_sync_folder(&self) -> Result<(), ActionError> {
+        self.engine.make_new_sync_folder()
+    }
+    fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
+        self.engine.choose_another_sync_folder()
     }
     fn away_job(&self, seen: Away) -> Option<AwayJob> {
         self.engine.away_job(seen)

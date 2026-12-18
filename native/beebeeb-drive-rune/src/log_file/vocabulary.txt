@@ -662,6 +662,7 @@ looked_at
 lookup
 loop
 loop_end_ms
+lost
 mac
 machine
 macos

@@ -1135,6 +1135,19 @@ fn open_sync_refusal(s: &mut State) -> bool {
     dispatch(s, Event::OpenDialog(Dialog::SyncOff)) == Outcome::Changed
 }
 
+/// win-35: Settings' "Sync is off" asks for the refusal modal again (the way out of a lost sync folder: make a new
+/// folder, choose another). Only while a start's refusal stands and no other dialog is open.
+pub fn reopen_sync_refusal(s: &mut State) {
+    let Some(refusal) = s.shell.actions.sync_refusal() else {
+        return;
+    };
+    if s.shell.app.dialog().is_some() {
+        return;
+    }
+    s.shell.sync_off = Some(refusal);
+    dispatch(s, Event::OpenDialog(Dialog::SyncOff));
+}
+
 /// Each check the running engine finishes (the b's engine state turns Idle) reads the folder the Files window shows
 /// again, so what arrived since (synced from this PC's folder, or from another device), was renamed or left shows
 /// without a click, and so do the first sync's files (R1.1 of the sync-start contract: the gate opened before anything

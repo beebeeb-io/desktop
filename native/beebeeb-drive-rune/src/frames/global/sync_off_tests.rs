@@ -59,6 +59,12 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
             Refused::StopUnconfirmed => &[Action::Quit, Action::Close],
             Refused::UnsentFileOfAnotherAccount => &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount => &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close],
+            Refused::FolderMissing => &[
+                Action::MakeNewFolder,
+                Action::ChooseAnotherFolder,
+                Action::TryAgain,
+                Action::Close,
+            ],
             _ => &[Action::TryAgain, Action::Close],
         };
         assert_eq!(words.actions, expected, "{kind:?}");
@@ -89,6 +95,18 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
         ..off(1, Refused::FolderMissing)
     };
     assert!(words(&unnamed, PRODUCT).happened.contains("the sync folder"));
+}
+
+/// win-35: a lost sync folder is no dead end. The modal offers a new folder at the old place and another folder, and
+/// its words no longer say that sync does not start in a new, empty folder (it does, when the person asks).
+#[test]
+fn a_lost_sync_folder_offers_a_new_folder_and_another_and_the_words_match() {
+    let w = words(&off(1, Refused::FolderMissing), PRODUCT);
+    assert!(w.actions.contains(&Action::MakeNewFolder) && w.actions.contains(&Action::ChooseAnotherFolder));
+    let all = format!("{} {}", w.happened, w.fix);
+    assert!(!all.contains("doesn\u{2019}t start again"), "{all}");
+    assert!(all.contains("new folder") && all.contains("choose another"), "{all}");
+    assert_eq!(Action::MakeNewFolder.label(), "Make a new folder");
 }
 
 /// Row fx-stop-words (mutant SW-R: the sentence says "restarts" again): a start refused while a stopped proof still

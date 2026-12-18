@@ -425,6 +425,11 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
+    /// win-35: the read handles kept on `state.db` end (a handle on the file keeps Windows from moving it aside).
+    pub(in crate::app) fn forget_kept_read_handles(&self) {
+        read_handles::forget(&self.acct);
+    }
+
     fn owned_state(&self, mode: Mode, call: Call) -> Result<OwnedState<'_>, LocalStateRefused> {
         self.owned_state_as(mode, call, Ended::Refused)
     }

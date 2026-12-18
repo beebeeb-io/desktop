@@ -599,6 +599,15 @@ pub struct LiveEngine<C: CredentialStores> {
     first_run: Arc<setup::FirstRun>,
     /// The menu's and the tray's Open in File Explorer start here, never on the window's thread (R-OW1).
     launcher: launcher::Launcher,
+    /// win-35: where the gate has been in this run, to tell a sign-in from the app opening on a stored session.
+    sign_in_watch: Mutex<SignInWatch>,
+}
+
+/// win-35: whether the window showed the sign-in in this run (the next Ready is then a sign-in, also after the app
+/// was reopened signed out). The app opening on a stored session never shows it.
+#[derive(Default)]
+struct SignInWatch {
+    signed_out_seen: bool,
 }
 
 impl<C: CredentialStores> LiveEngine<C> {
@@ -611,6 +620,32 @@ impl<C: CredentialStores> LiveEngine<C> {
             starts: sync::StartWorker::default(),
             first_run: Arc::default(),
             launcher: launcher::Launcher::default(),
+            sign_in_watch: Mutex::default(),
+        }
+    }
+
+    /// win-35: a sign-in (the sign-in form was shown in this run), with the sync folder gone: the first run's folder step asks
+    /// for a folder (the lost one is let go of first, nothing is deleted). Never at the app's start, where the
+    /// refusal modal offers the same way out. On a thread of its own (the disk and the engine's turn).
+    fn note_gate(&self, gate: &ShellGate) {
+        let sign_in = {
+            let mut watch = self.sign_in_watch.lock().unwrap_or_else(PoisonError::into_inner);
+            match gate {
+                ShellGate::SignedOut => {
+                    watch.signed_out_seen = true;
+                    false
+                }
+                ShellGate::Ready | ShellGate::FirstRun => std::mem::take(&mut watch.signed_out_seen),
+                _ => false,
+            }
+        };
+        if sign_in {
+            let (engine, first_run) = (self.engine.clone(), self.first_run.clone());
+            // Its own thread: the start worker drops a request while one start runs, and this must not be dropped. The
+            // engine's turn orders it with that start.
+            let _ = std::thread::Builder::new()
+                .name("lost-folder".into())
+                .spawn(move || setup::reopen_after_sign_in_without_folder(&*engine, &first_run));
         }
     }
 
@@ -775,6 +810,7 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
             ShellGate::Ready if self.first_run.due() => ShellGate::FirstRun,
             gate => gate,
         };
+        self.note_gate(&gate);
         // Whose session: the email is known from the stored session at start, the user id only once the
         // server named it in this run. One of them, always the same one for one account in one run.
         let account = self
@@ -898,6 +934,24 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
                     sync::start_sync_now(&engine, &name, &first_run);
                 }
             })
+            .map(|_| ())
+            .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
+    }
+
+    /// win-35: "Make a new folder" on the start worker (see `setup::make_new_after_loss`).
+    fn make_new_sync_folder(&self) -> Result<(), actions::ActionError> {
+        let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
+        self.starts
+            .ask(move || setup::make_new_after_loss(&*engine, &name, &first_run))
+            .map(|_| ())
+            .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
+    }
+
+    /// win-35: "Choose another folder" on the start worker (see `setup::choose_another_after_loss`).
+    fn choose_another_sync_folder(&self) -> Result<(), actions::ActionError> {
+        let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
+        self.starts
+            .ask(move || setup::choose_another_after_loss(&*engine, &name, &first_run))
             .map(|_| ())
             .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
     }
