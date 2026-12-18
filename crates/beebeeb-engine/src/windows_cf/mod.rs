@@ -406,7 +406,32 @@ pub fn runtime() -> Option<tokio::runtime::Handle> {
 /// same provider id returns success.
 pub fn register_sync_root(identity: &'static EngineIdentity, sync_root_path: &std::path::Path) -> anyhow::Result<()> {
     crate::sync_root_owner::check(identity, sync_root_path).map_err(|refusal| anyhow::anyhow!(refusal))?;
+    note_shell_version_before(sync_root_path, &app_provider(identity));
     register_sync_root_with(sync_root_path, &app_provider(identity), HYDRATION_POLICY)
+}
+
+/// win-38: the Explorer registration of a root as it was BEFORE this process's first Win32 registration of
+/// it (that registration, with UPDATE, rewrites the ProviderVersion the Explorer lookup reports). The
+/// Explorer step takes it ([`register_shell_sync_root_seen`]). The first read wins until it is taken.
+static SHELL_SEEN_BEFORE: std::sync::Mutex<Option<(std::path::PathBuf, Option<Option<String>>)>> =
+    std::sync::Mutex::new(None);
+
+fn note_shell_version_before(sync_root: &std::path::Path, provider: &SyncProvider) {
+    let mut seen = SHELL_SEEN_BEFORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.as_ref().is_none_or(|(path, _)| path != sync_root) {
+        *seen = Some((sync_root.to_path_buf(), existing_shell_registration(sync_root, provider)));
+    }
+}
+
+fn take_shell_version_before(sync_root: &std::path::Path) -> Option<Option<Option<String>>> {
+    let mut seen = SHELL_SEEN_BEFORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match seen.take() {
+        Some((path, registered)) if path == sync_root => Some(registered),
+        other => {
+            *seen = other;
+            None
+        }
+    }
 }
 
 /// [`register_sync_root`] as `provider`, with the Win32 hydration policy `hydration` (a test passes
@@ -566,9 +591,10 @@ pub fn register_shell_sync_root(identity: &'static EngineIdentity, sync_root: &s
 }
 
 /// [`register_shell_sync_root`] with the registration as read BEFORE this start's Win32 registration
-/// (`seen`; `None`: read it now). win-38: the Win32 `CF_REGISTER_FLAG_UPDATE` registration that precedes it
-/// writes the same ProviderVersion the Explorer registration reports, so read after it the version always
-/// equals the current one and a changed version would never be seen. [`connect_root`] reads it first.
+/// (`seen`; else the one [`register_sync_root`] stashed; else read now). win-38: the Win32
+/// `CF_REGISTER_FLAG_UPDATE` registration that precedes it writes the same ProviderVersion the Explorer
+/// registration reports, so read after it the version always equals the current one and a changed version
+/// would never be seen.
 #[cfg(target_os = "windows")]
 pub(crate) fn register_shell_sync_root_seen(
     identity: &'static EngineIdentity,
@@ -576,7 +602,10 @@ pub(crate) fn register_shell_sync_root_seen(
     seen: Option<Option<Option<String>>>,
 ) -> anyhow::Result<()> {
     let provider = app_provider(identity);
-    let registered = seen.unwrap_or_else(|| existing_shell_registration(sync_root, &provider));
+    let stashed = take_shell_version_before(sync_root);
+    let registered = seen
+        .or(stashed)
+        .unwrap_or_else(|| existing_shell_registration(sync_root, &provider));
     register_shell_sync_root_inner(sync_root, &provider, false, registered)?;
     #[cfg(any(test, feature = "test-support"))]
     registration_ledger::note_identity(sync_root, identity);
@@ -1227,8 +1256,6 @@ pub fn connect_root(
     // `NormalizedPath` is unavailable (task 0783 resolve-or-error fallback).
     *SYNC_ROOT.write().unwrap() = Some(sync_root.to_path_buf());
 
-    // win-38: the Explorer registration's version as it is NOW, before the Win32 UPDATE below rewrites it.
-    let shell_seen = existing_shell_registration(sync_root, &app_provider(identity));
     if let Err(e) = register_sync_root(identity, sync_root) {
         tracing::error!(error = %e, "Cloud Files sync root registration failed; connect skipped");
         return Err(crate::sync_root_port::hresult_of(&e));
@@ -1240,7 +1267,7 @@ pub fn connect_root(
     // NOT abort the connect/hydration path (which runs entirely off the Win32
     // registration), so we log-and-continue exactly like a Cloud Files hiccup.
     // Re-running on every engine spawn makes a re-login reconverge the shell entry.
-    let explorer = match register_shell_sync_root_seen(identity, sync_root, Some(shell_seen)) {
+    let explorer = match register_shell_sync_root(identity, sync_root) {
         Ok(()) => Explorer::Added,
         Err(e) => {
             tracing::warn!(error = %e, "Explorer shell sync-root registration failed; overlays/column/sidebar may be absent (hydration unaffected)");
