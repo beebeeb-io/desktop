@@ -98,8 +98,8 @@ pub(crate) struct Tap {
     clean: Option<u64>,
     /// The content id the editor last answered.
     last: Option<u64>,
-    /// A draft of the file may be on disk: this session wrote one, or the file had one when it opened (an older
-    /// session's, a crash's). Back at the saved content, any such draft is dropped. Not set for a restored session.
+    /// This session wrote a draft of the file. Back at the saved content, that draft is dropped. An older one (a
+    /// crash's) found at open is not this flag's: it stays until Restore or Discard.
     kept: bool,
     /// The one lock every writer of this session's draft and a Discard share ([`Gate`]).
     gate: Arc<Gate>,
@@ -134,7 +134,9 @@ impl Tap {
             base,
             clean: Some(0),
             last: None,
-            kept: true,
+            // A draft found at open is an older one: the person's to Restore or Discard, never dropped by a caret move
+            // at the saved content. Only a draft this session writes is its own to drop.
+            kept: false,
             gate: Arc::new(Gate::new()),
         }
     }
@@ -178,6 +180,13 @@ impl Tap {
     /// The session's document is the restored draft: no content id of it is a saved one.
     pub(crate) fn not_clean(&mut self) {
         self.clean = None;
+    }
+
+    /// The editor's helper restarted: its content ids start again at 0 on the bytes it reopened (the last snapshot), so
+    /// no id of this session means the saved document any more, and the draft is no longer stamped with one.
+    pub(crate) fn helper_restarted(&mut self) {
+        self.clean = None;
+        self.last = None;
     }
 
     fn is_clean(&self) -> bool {
