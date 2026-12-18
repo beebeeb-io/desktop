@@ -202,7 +202,8 @@ fn an_account_is_created_and_signed_in_through_every_step_of_the_screens() {
     assert!(store.len() >= 2, "the session and the key are in the credential store");
     assert_eq!(requests(&server, "/auth/logout"), 0);
     assert_eq!(slot.load_lock_flag(LockFlag::AppLock).unwrap(), None);
-    assert_eq!(engine.app_lock_for(engine.session_turn()), Ok(true));
+    // Never chosen: off until the person turns it on (win-22, Guus 12-15).
+    assert_eq!(engine.app_lock_for(engine.session_turn()), Ok(false));
 }
 
 #[test]

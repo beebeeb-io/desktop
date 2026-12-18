@@ -26,6 +26,7 @@ fn password(text: &str) -> LockPassword {
 /// A source on the engine with no Windows Hello prompt on this PC (`NoHello`), Sign-in and security open.
 fn without_hello(server: &Server) -> (TestEngine, Source) {
     let engine = signed_in(server);
+    lock_on(&engine);
     let mut source = Source::new(engine.clone());
     opened(&mut source, Pane::Security);
     (engine, source)
@@ -443,6 +444,7 @@ fn click(rt: &mut Runtime<State>, key: &str) {
 fn in_the_window_the_password_step_turns_app_lock_off() {
     let server = server();
     let engine = signed_in(&server);
+    lock_on(&engine);
     let mut rt = window_on(engine.clone());
     wait_for(&mut rt, "the switch", |rt| has(rt, "row-security-lock"));
     assert!(!has(&rt, LINK_KEY), "not offered before Windows Hello was asked");

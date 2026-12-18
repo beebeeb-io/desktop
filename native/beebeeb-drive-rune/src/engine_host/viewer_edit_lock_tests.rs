@@ -114,6 +114,8 @@ fn an_edit_kept_across_a_screen_lock_is_saved_after_the_unlock_from_its_own_vers
 #[test]
 fn an_edit_kept_across_the_idle_lock_is_saved_after_the_unlock() {
     let mut w = signed_in_editing("edit-idle");
+    // Only a lock that is on locks when idle; it is off until the person turns it on (win-22).
+    w.engine.set_app_lock_for(w.engine.session_turn(), true, None).unwrap();
     let locked = w
         .engine
         .away_for(w.engine.session_turn(), Away::Idle(Duration::from_secs(3_600)));
