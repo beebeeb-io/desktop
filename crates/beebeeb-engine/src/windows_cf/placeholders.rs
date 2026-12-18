@@ -608,8 +608,11 @@ pub fn dehydrate_placeholder(path: &std::path::Path) -> anyhow::Result<u64> {
     // SAFETY: `path_wide` is alive for the whole call; the handle is closed on
     // every exit path.
     unsafe {
-        let handle = open_cf_least_access(path, &path_wide)
-            .map_err(|e| anyhow::anyhow!("CfOpenFileWithOplock (dehydrate): {e}"))?;
+        // The platform's error stays inside (`dehydrate_refused_in_use` reads its code).
+        let handle = open_cf_least_access(path, &path_wide).map_err(|e| {
+            let words = format!("CfOpenFileWithOplock (dehydrate): {e}");
+            anyhow::Error::new(e).context(words)
+        })?;
 
         // length = -1 → dehydrate from `startingoffset` to EOF. NONE flags =
         // synchronous foreground dehydration (we want the bytes gone now so
@@ -630,7 +633,8 @@ pub fn dehydrate_placeholder(path: &std::path::Path) -> anyhow::Result<u64> {
             if e.code() == NOT_IN_SYNC || e.code() == NOT_A_CLOUD_FILE {
                 return Ok(0);
             }
-            return Err(anyhow::anyhow!("CfDehydratePlaceholder: {e}"));
+            let words = format!("CfDehydratePlaceholder: {e}");
+            return Err(anyhow::Error::new(e).context(words));
         }
     }
 
@@ -956,20 +960,64 @@ pub fn placeholder_in_sync(path: &std::path::Path) -> Option<bool> {
     Some(info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC)
 }
 
+/// Why [`local_bytes_agreed`] keeps the bytes of a file (win-16: Free up space says it per file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NotAgreed {
+    /// Not in sync and only part of the file is on disk: its bytes cannot be compared.
+    Partly,
+    /// An upload of the file's content is queued: the bytes are not sent yet.
+    Queued,
+    /// The bytes differ from the agreed content and nothing is queued: a change that is not sent.
+    Changed,
+    /// No agreed content is recorded (a file of unknown content).
+    Unknown,
+    /// The engine's own placement that failed (`SyncFolderContent::OwnPlacement`).
+    OwnPlacement,
+    /// The state database could not answer.
+    CheckFailed,
+}
+
 /// Whether the engine may mark the placeholder at `path` in sync or free its bytes:
 /// they are the content this device last agreed with the server on. A placeholder in sync is;
 /// one that is not is agreed only when it is wholly on disk and its hash is the agreed one.
 /// Anything not known to be agreed (an unsent edit, a queued upload, no agreed content
-/// recorded) is not: its bytes stay.
-pub fn local_bytes_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std::path::Path) -> bool {
+/// recorded) is not: its bytes stay, and the answer says why.
+pub fn local_bytes_agreed(
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    path: &std::path::Path,
+) -> Result<(), NotAgreed> {
+    use crate::engine_bridge::SyncFolderContent;
     let in_sync = placeholder_in_sync(path);
     if in_sync != Some(true) && !fully_on_disk(path) {
-        return false;
+        return Err(NotAgreed::Partly);
     }
-    matches!(
-        crate::engine_bridge::sync_folder_content(db, file_id, path, in_sync),
-        Ok(crate::engine_bridge::SyncFolderContent::Agreed)
-    )
+    match crate::engine_bridge::sync_folder_content(db, file_id, path, in_sync) {
+        Ok(SyncFolderContent::Agreed) => Ok(()),
+        Ok(SyncFolderContent::Queued) => Err(NotAgreed::Queued),
+        Ok(SyncFolderContent::Changed { .. }) => Err(NotAgreed::Changed),
+        Ok(SyncFolderContent::Unknown) => Err(NotAgreed::Unknown),
+        Ok(SyncFolderContent::OwnPlacement) => Err(NotAgreed::OwnPlacement),
+        Err(_) => Err(NotAgreed::CheckFailed),
+    }
+}
+
+/// Win-16: whether [`dehydrate_placeholder`] failed because another program has the file open (the exclusive
+/// open was refused, or the platform says the file is in use), not for another reason.
+pub fn dehydrate_refused_in_use(error: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_CLOUD_FILE_IN_USE, ERROR_LOCK_VIOLATION, ERROR_OPLOCK_NOT_GRANTED, ERROR_SHARING_VIOLATION,
+    };
+    error.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+        [
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+            ERROR_OPLOCK_NOT_GRANTED,
+            ERROR_CLOUD_FILE_IN_USE,
+        ]
+        .iter()
+        .any(|code| e.code() == code.to_hresult())
+    })
 }
 
 /// Task 1640 (review N2, N6): what the entry at `path` holds, as the platform reports it: in sync

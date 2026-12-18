@@ -8,8 +8,9 @@ use std::path::PathBuf;
 #[derive(Debug, serde::Serialize)]
 pub struct FreeUpSpaceResult {
     pub bytes_freed: u64,
-    /// Copies the reclaim left on this computer because their bytes could not be shown to equal the synced
-    /// content (non-Windows: [`free_up_space_unix`]); each with its plain words. Empty on Windows.
+    /// Copies the reclaim left on this computer, each with its plain words: on Windows every file Free up space
+    /// picked and did not make online only (win-16), elsewhere those whose bytes could not be shown to equal the
+    /// synced content ([`free_up_space_unix`]).
     pub not_freed: Vec<NotFreed>,
 }
 
@@ -421,9 +422,142 @@ pub(crate) fn free_up_space_windows_while(
     Ok(dehydrate_these(identity, db, sync_root, candidates, go_on).0)
 }
 
+/// Win-16: why [`dehydrate_these`] left a file on this PC. One log line per file, the counts in one line, and the
+/// words a person sees in `not_freed` ([`Left::words`]).
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// `name_alias::reclaim_place_of`: the place is another row's entry, or the check could not finish.
+    NoPlace,
+    /// Nothing at the file's place on disk: nothing to free.
+    Missing,
+    /// The place resolves outside the sync root.
+    OutsideRoot,
+    /// Kept (pinned) since the list was read.
+    PinnedSince,
+    /// Pinned on disk (a pin made in Explorer the state database does not show yet).
+    PinnedOnDisk,
+    /// The file's attributes could not be read.
+    Unreadable,
+    /// Its bytes are not known to be the agreed content.
+    Bytes(crate::windows_cf::placeholders::NotAgreed),
+    /// Another program has the file open.
+    OpenElsewhere,
+    /// The platform refused to make it online only.
+    DehydrateFailed,
+}
+
+#[cfg(target_os = "windows")]
+impl Left {
+    /// The words a person sees for this file in `not_freed`; `None`: not listed. A file with nothing on disk holds
+    /// no space, and a file pinned on disk is kept, as every kept file the list leaves out.
+    fn words(self) -> Option<&'static str> {
+        use crate::windows_cf::placeholders::NotAgreed;
+        Some(match self {
+            Left::Missing | Left::PinnedOnDisk => return None,
+            Left::NoPlace | Left::OutsideRoot | Left::Bytes(NotAgreed::CheckFailed) => KEPT_CHECK_FAILED,
+            Left::PinnedSince => KEPT_NOW_KEPT,
+            Left::Unreadable => KEPT_UNREADABLE,
+            Left::Bytes(NotAgreed::Queued) => KEPT_UPLOAD_QUEUED,
+            Left::Bytes(NotAgreed::Changed) => KEPT_EDITED,
+            Left::Bytes(NotAgreed::Partly | NotAgreed::Unknown | NotAgreed::OwnPlacement) => KEPT_NO_AGREED,
+            Left::OpenElsewhere => KEPT_OPEN_ELSEWHERE,
+            Left::DehydrateFailed => KEPT_REMOVE_FAILED,
+        })
+    }
+
+    /// The file's one log line: its id and the reason, never its name or path.
+    fn log(self, file_id: &str) {
+        use crate::windows_cf::placeholders::NotAgreed;
+        match self {
+            Left::NoPlace => {
+                tracing::info!(file_id = %file_id, "free_up_space: its place could not be checked; keeping it local")
+            }
+            Left::Missing => tracing::info!(file_id = %file_id, "free_up_space: nothing on disk at its place; skipped"),
+            Left::OutsideRoot => {
+                tracing::warn!(file_id = %file_id, "free_up_space: its place is outside the sync root; skipped")
+            }
+            Left::PinnedSince => {
+                tracing::info!(file_id = %file_id, "free_up_space: file pinned after enumeration; keeping local")
+            }
+            Left::PinnedOnDisk => {
+                tracing::info!(file_id = %file_id, "free_up_space: the file is pinned on disk; keeping it local")
+            }
+            Left::Unreadable => {
+                tracing::info!(file_id = %file_id, "free_up_space: the file's state could not be read; keeping it local")
+            }
+            Left::Bytes(NotAgreed::Partly) => {
+                tracing::info!(file_id = %file_id, "free_up_space: the file is partly on disk and not in sync; keeping it local")
+            }
+            Left::Bytes(NotAgreed::Queued) => {
+                tracing::info!(file_id = %file_id, "free_up_space: an upload of the file is queued; keeping it local")
+            }
+            Left::Bytes(NotAgreed::Changed) => {
+                tracing::warn!(file_id = %file_id, "free_up_space: the file holds a change that is not sent; keeping it local")
+            }
+            Left::Bytes(NotAgreed::Unknown) => {
+                tracing::info!(file_id = %file_id, "free_up_space: the file's content is unknown; keeping it local")
+            }
+            Left::Bytes(NotAgreed::OwnPlacement) => {
+                tracing::warn!(file_id = %file_id, "free_up_space: the file holds the engine's own failed placement; keeping it local")
+            }
+            Left::Bytes(NotAgreed::CheckFailed) => {
+                tracing::warn!(file_id = %file_id, "free_up_space: the file could not be checked; keeping it local")
+            }
+            Left::OpenElsewhere => {
+                tracing::info!(file_id = %file_id, "free_up_space: the file is open in another program; keeping it local")
+            }
+            // Logged where the platform's error is known (`dehydrate_these`).
+            Left::DehydrateFailed => {}
+        }
+    }
+}
+
+/// Win-16: how many files [`dehydrate_these`] left, per reason (one log line).
+#[cfg(target_os = "windows")]
+#[derive(Debug, Default)]
+struct LeftCounts {
+    no_place: usize,
+    missing: usize,
+    outside_root: usize,
+    pinned: usize,
+    unreadable: usize,
+    partly: usize,
+    queued: usize,
+    unsent: usize,
+    unknown: usize,
+    own_placement: usize,
+    check_failed: usize,
+    open_elsewhere: usize,
+    failed: usize,
+}
+
+#[cfg(target_os = "windows")]
+impl LeftCounts {
+    fn add(&mut self, left: Left) {
+        use crate::windows_cf::placeholders::NotAgreed;
+        let count = match left {
+            Left::NoPlace => &mut self.no_place,
+            Left::Missing => &mut self.missing,
+            Left::OutsideRoot => &mut self.outside_root,
+            Left::PinnedSince | Left::PinnedOnDisk => &mut self.pinned,
+            Left::Unreadable => &mut self.unreadable,
+            Left::Bytes(NotAgreed::Partly) => &mut self.partly,
+            Left::Bytes(NotAgreed::Queued) => &mut self.queued,
+            Left::Bytes(NotAgreed::Changed) => &mut self.unsent,
+            Left::Bytes(NotAgreed::Unknown) => &mut self.unknown,
+            Left::Bytes(NotAgreed::OwnPlacement) => &mut self.own_placement,
+            Left::Bytes(NotAgreed::CheckFailed) => &mut self.check_failed,
+            Left::OpenElsewhere => &mut self.open_elsewhere,
+            Left::DehydrateFailed => &mut self.failed,
+        };
+        *count += 1;
+    }
+}
+
 /// The reclaim of `candidates` (rows of `StateDb::unpinned_local_files_for_dehydration`, all of them or the ones a
-/// selection names): the bytes freed, and the ids of the files that are online only now. Every guard is here, once,
-/// for both callers.
+/// selection names): the bytes freed and the files left here with their reasons, and the ids of the files that are
+/// online only now. Every guard is here, once, for every caller (also the downloaded limit, [`free_over_limit_now`]).
 #[cfg(target_os = "windows")]
 fn dehydrate_these(
     identity: &crate::identity::EngineIdentity,
@@ -441,6 +575,10 @@ fn dehydrate_these(
     let allowed_roots = free_up_space_allowed_roots(identity, sync_root);
     let mut bytes_freed: u64 = 0;
     let mut dehydrated_ids: Vec<String> = Vec::new();
+    let mut not_freed: Vec<NotFreed> = Vec::new();
+    let mut counts = LeftCounts::default();
+    let total = candidates.len();
+    let mut reached = 0usize;
     // One pass over the places: each folder on the way is read once.
     let mut places =
         crate::drive_v2::case_place::PlaceCheck::new(db, sync_root, crate::drive_v2::case_place::CaseRule::host());
@@ -450,109 +588,30 @@ fn dehydrate_these(
     // below; different (or not decided), `local_bytes_agreed` keeps it local as before.
     crate::engine_bridge::syncflow::check_unknown_before_freeing_blocking(sync_root, &candidates, go_on);
     let finished = each_while(candidates, go_on, |(file_id, rel_path, _size_bytes)| {
-        // Task 2407 (core 2404): never another file this name reaches (an 8.3 short name; `canonicalize` below would
-        // follow it to that file's long name), nor the entry of another row at this place (two server items with one
-        // name, or one name but for case). A check that cannot finish keeps the file local.
-        let Some(local_path) = crate::name_alias::reclaim_place_of(&mut places, &file_id, &rel_path) else {
-            return;
-        };
-        // Path-safety: only dehydrate placeholders that actually resolve under
-        // an allowed engine root (the sync root). A corrupt `path` row can
-        // never point us at a file outside the vault.
-        let Ok(canonical) = local_path.canonicalize() else {
-            // Placeholder missing on disk — nothing to reclaim; leave the row
-            // for the next reconcile to re-seed.
-            return;
-        };
-        if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
-            return;
-        }
-        // Pin TOCTOU re-check: `unpinned_local_files_for_dehydration()` filtered
-        // on pin state at query time, but the user could have PINNED this file in
-        // the window between that query and now. Dehydrating it would evict bytes
-        // the user just asked to keep offline. `mark_cloud_only_after_dehydrate`
-        // already re-applies the pin predicate (so a newly-pinned file is never
-        // flipped to cloud_only — it self-heals on next open), but that runs
-        // AFTER the destructive dehydrate. Re-read the row's effective pin state
-        // immediately before dehydrating and skip if it is now pinned, so we
-        // never reclaim a pinned file's bytes in the first place. A read error
-        // here is non-fatal: fall through to the existing dehydrate + the
-        // post-dehydrate predicate guard.
-        if let Ok(Some(contract)) = db.get_file_contract_state(&file_id)
-            && contract.effective_pin_state() == crate::state_db::PinState::Pinned
-        {
-            tracing::debug!(file_id = %file_id, "free_up_space: file pinned after enumeration; keeping local");
-            return;
-        }
-        // Task 2240 (spec D2, the lead's ruling on self-review #1): confirm before evict. A pin made in Explorer
-        // reaches the DB only when the tick's folder listing shows it, and a listing can lag while another process
-        // holds the file open, so the DB's "unpinned" may be stale. The file's own attributes decide: pinned on disk
-        // (or unreadable) keeps it local, and its OS pin is never cleared below.
-        let direct = crate::windows_cf::placeholders::read_os_placeholder_state(&canonical);
-        let pinned_on_disk = |attrs: u32| {
-            crate::state_db::decode_os_state(attrs, crate::state_db::FileStatus::Local).1
-                == Some(crate::state_db::PinState::Pinned)
-        };
-        if direct.is_none_or(pinned_on_disk) {
-            tracing::info!(file_id = %file_id, "free_up_space: the file is pinned on disk (or unreadable); keeping it local");
-            return;
-        }
-        // OS-level unpin BEFORE dehydrating. This file passed both pin checks
-        // above, so it is MEANT to be reclaimed — but its placeholder may still
-        // carry a pin it inherits from a pinned folder, which the DB does not
-        // reflect (an explicit pin on the file itself was refused just above).
-        // `CfDehydratePlaceholder` fails with ERROR_CLOUD_FILE_PINNED on
-        // any OS-pinned placeholder, so we clear the OS pin first (non-recursive —
-        // this is a single file). Best-effort: a failure here is logged (never the
-        // path) and we still attempt the dehydrate, which simply no-ops/errors if
-        // the file was genuinely pinned.
-        // Task 1640: never free a file whose bytes are a change that is not sent (an edit, a
-        // queued upload) or are not known to be the agreed content: they are the only copy.
-        if !crate::windows_cf::placeholders::local_bytes_agreed(db, &file_id, &canonical) {
-            tracing::warn!(file_id = %file_id, "free_up_space: the file holds a change that is not sent; keeping it local");
-            return;
-        }
-        if let Err(error) = crate::windows_cf::placeholders::set_pin_state(&canonical, false, false) {
-            tracing::warn!(file_id = %file_id, error = %error, "free_up_space: OS unpin before dehydrate failed; attempting dehydrate anyway");
-        }
-        // Task 2199 (dc-103b): read before the dehydrate, so a fetch recorded after it keeps its candidate.
-        let seq_before = crate::engine_bridge::content_seq_for_wipe(db, &file_id);
-        match crate::windows_cf::placeholders::dehydrate_placeholder(&canonical) {
+        reached += 1;
+        match dehydrate_one(db, &allowed_roots, &mut places, &file_id, &rel_path) {
             Ok(freed) => {
                 bytes_freed = bytes_freed.saturating_add(freed);
-                // Task 2199 (dc-103b; design 1640 "Not done" (a)): the dehydrate removed every byte (it reported
-                // bytes freed and the platform now shows nothing on disk), so the record of what was fetched is
-                // wiped to empty, unless a fetch was recorded since `seq_before`. The next range fetch then names
-                // one version instead of mixing in versions whose bytes are gone.
-                let nothing_left = freed > 0
-                    && matches!(
-                        crate::windows_cf::placeholders::platform_view(&canonical),
-                        crate::unknown_check::PlatformView::Placeholder {
-                            on_disk: crate::unknown_check::OnDisk::Nothing,
-                            ..
-                        }
-                    );
-                if let Some(seq_before) = seq_before.filter(|_| nothing_left)
-                    && let Err(error) = db.wipe_fetched_content_if_unchanged(&file_id, seq_before)
-                {
-                    tracing::warn!(file_id = %file_id, error = %error, "free_up_space: could not wipe the fetch record");
-                }
                 // Only NOW is this file genuinely cloud-only on disk — record
                 // it so the DB flip below applies ONLY to files we actually
                 // dehydrated. (`freed == 0` still means "successfully cloud-only
                 // / already dehydrated", a valid end state.)
                 dehydrated_ids.push(file_id);
             }
-            Err(error) => {
-                // Leave the DB row `local` so the next sweep retries; never
-                // claim space we did not actually reclaim. Zero-knowledge: log
-                // the file_id only.
-                tracing::warn!(file_id = %file_id, error = %error, "free_up_space: CfDehydratePlaceholder failed; keeping file local");
+            Err(left) => {
+                left.log(&file_id);
+                counts.add(left);
+                if let Some(reason) = left.words() {
+                    not_freed.push(NotFreed { file_id, reason });
+                }
             }
         }
     });
     if !finished {
-        tracing::info!("free_up_space: stopped before the last file (the session that asked is gone)");
+        tracing::info!(
+            left = total - reached,
+            "free_up_space: stopped before the last file (the session that asked is gone)"
+        );
     }
 
     // Mark cloud_only ONLY for the files we actually dehydrated.
@@ -561,14 +620,200 @@ fn dehydrate_these(
         tracing::warn!(error = %e, "free_up_space: could not mark dehydrated files cloud_only");
     }
 
-    tracing::info!(bytes_freed, "free_up_space dehydrated unpinned placeholders");
-    (
-        FreeUpSpaceResult {
-            bytes_freed,
-            not_freed: Vec::new(),
-        },
-        dehydrated_ids,
-    )
+    let LeftCounts {
+        no_place,
+        missing,
+        outside_root,
+        pinned,
+        unreadable,
+        partly,
+        queued,
+        unsent,
+        unknown,
+        own_placement,
+        check_failed,
+        open_elsewhere,
+        failed,
+    } = counts;
+    tracing::info!(
+        bytes_freed,
+        freed = dehydrated_ids.len(),
+        no_place,
+        missing,
+        outside_root,
+        pinned,
+        unreadable,
+        partly,
+        queued,
+        unsent,
+        unknown,
+        own_placement,
+        check_failed,
+        open_elsewhere,
+        failed,
+        "free_up_space dehydrated unpinned placeholders"
+    );
+    (FreeUpSpaceResult { bytes_freed, not_freed }, dehydrated_ids)
+}
+
+/// One candidate of [`dehydrate_these`]: the bytes freed, or why it stays.
+#[cfg(target_os = "windows")]
+fn dehydrate_one(
+    db: &crate::state_db::StateDb,
+    allowed_roots: &[std::path::PathBuf],
+    places: &mut crate::drive_v2::case_place::PlaceCheck<'_>,
+    file_id: &str,
+    rel_path: &str,
+) -> Result<u64, Left> {
+    // Task 2407 (core 2404): never another file this name reaches (an 8.3 short name; `canonicalize` below would
+    // follow it to that file's long name), nor the entry of another row at this place (two server items with one
+    // name, or one name but for case). A check that cannot finish keeps the file local.
+    let local_path = crate::name_alias::reclaim_place_of(places, file_id, rel_path).ok_or(Left::NoPlace)?;
+    // Path-safety: only dehydrate placeholders that actually resolve under an allowed engine root (the sync root).
+    // A corrupt `path` row can never point us at a file outside the vault. A placeholder missing on disk has
+    // nothing to reclaim: the row is left for the next reconcile to re-seed.
+    let canonical = local_path.canonicalize().map_err(|_| Left::Missing)?;
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(Left::OutsideRoot);
+    }
+    // Pin TOCTOU re-check: the list filtered on pin state when it was read, but the user could have PINNED this
+    // file since. Re-read the row's effective pin state immediately before dehydrating and keep it if it is
+    // pinned now. A read error here is non-fatal: the file's own attributes below and the post-dehydrate
+    // predicate (`mark_cloud_only_after_dehydrate`) still guard it.
+    if let Ok(Some(contract)) = db.get_file_contract_state(file_id)
+        && contract.effective_pin_state() == crate::state_db::PinState::Pinned
+    {
+        return Err(Left::PinnedSince);
+    }
+    // Task 2240 (spec D2, the lead's ruling on self-review #1): confirm before evict. A pin made in Explorer
+    // reaches the DB only when the tick's folder listing shows it, and a listing can lag while another process
+    // holds the file open, so the DB's "unpinned" may be stale. The file's own attributes decide: pinned on disk
+    // (or unreadable) keeps it local, and its OS pin is never cleared below.
+    let attrs = crate::windows_cf::placeholders::read_os_placeholder_state(&canonical).ok_or(Left::Unreadable)?;
+    if crate::state_db::decode_os_state(attrs, crate::state_db::FileStatus::Local).1
+        == Some(crate::state_db::PinState::Pinned)
+    {
+        return Err(Left::PinnedOnDisk);
+    }
+    // Task 1640: never free a file whose bytes are a change that is not sent (an edit, a queued upload) or are not
+    // known to be the agreed content: they are the only copy.
+    crate::windows_cf::placeholders::local_bytes_agreed(db, file_id, &canonical).map_err(Left::Bytes)?;
+    // OS-level unpin BEFORE dehydrating. This file passed both pin checks above, so it is MEANT to be reclaimed —
+    // but its placeholder may still carry a pin it inherits from a pinned folder, which the DB does not reflect.
+    // `CfDehydratePlaceholder` fails with ERROR_CLOUD_FILE_PINNED on any OS-pinned placeholder, so we clear the OS
+    // pin first (non-recursive — this is a single file). Best-effort: a failure here is logged (never the path) and
+    // we still attempt the dehydrate, which simply no-ops/errors if the file was genuinely pinned.
+    if let Err(error) = crate::windows_cf::placeholders::set_pin_state(&canonical, false, false) {
+        tracing::warn!(file_id = %file_id, error = %error, "free_up_space: OS unpin before dehydrate failed; attempting dehydrate anyway");
+    }
+    // Task 2199 (dc-103b): read before the dehydrate, so a fetch recorded after it keeps its candidate.
+    let seq_before = crate::engine_bridge::content_seq_for_wipe(db, file_id);
+    match crate::windows_cf::placeholders::dehydrate_placeholder(&canonical) {
+        Ok(freed) => {
+            // Task 2199 (dc-103b; design 1640 "Not done" (a)): the dehydrate removed every byte (it reported bytes
+            // freed and the platform now shows nothing on disk), so the record of what was fetched is wiped to
+            // empty, unless a fetch was recorded since `seq_before`. The next range fetch then names one version
+            // instead of mixing in versions whose bytes are gone.
+            let nothing_left = freed > 0
+                && matches!(
+                    crate::windows_cf::placeholders::platform_view(&canonical),
+                    crate::unknown_check::PlatformView::Placeholder {
+                        on_disk: crate::unknown_check::OnDisk::Nothing,
+                        ..
+                    }
+                );
+            if let Some(seq_before) = seq_before.filter(|_| nothing_left)
+                && let Err(error) = db.wipe_fetched_content_if_unchanged(file_id, seq_before)
+            {
+                tracing::warn!(file_id = %file_id, error = %error, "free_up_space: could not wipe the fetch record");
+            }
+            Ok(freed)
+        }
+        Err(error) if crate::windows_cf::placeholders::dehydrate_refused_in_use(&error) => Err(Left::OpenElsewhere),
+        Err(error) => {
+            // Leave the DB row `local` so the next sweep retries; never claim space we did not actually reclaim.
+            // Zero-knowledge: log the file_id only.
+            tracing::warn!(file_id = %file_id, error = %error, "free_up_space: CfDehydratePlaceholder failed; keeping file local");
+            Err(Left::DehydrateFailed)
+        }
+    }
+}
+
+/// Win-16: how long after a file was opened the downloaded limit leaves it alone: its fetch may still be writing.
+#[cfg(target_os = "windows")]
+pub(crate) const LIMIT_SPARES_OPENED_SECS: i64 = 30;
+
+/// Win-16 (old task 1651): the downloaded limit on Windows. The files over `max_unpinned_cache_bytes`, oldest opened
+/// first ([`crate::state_db::StateDb::unpinned_local_files_over_limit`]), go through [`dehydrate_these`]: the bytes
+/// really leave the disk, and every guard of Free up space holds (a kept file, an unsent change, a file open in
+/// another program, a file of unknown content until its check says it is agreed).
+#[cfg(target_os = "windows")]
+pub(crate) fn free_over_limit_now(
+    identity: &crate::identity::EngineIdentity,
+    db: &crate::state_db::StateDb,
+    sync_root: &std::path::Path,
+    max_unpinned_cache_bytes: i64,
+    now: i64,
+    go_on: &dyn Fn() -> bool,
+) -> Result<(FreeUpSpaceResult, Vec<String>), String> {
+    let over = db
+        .unpinned_local_files_over_limit(max_unpinned_cache_bytes, now.saturating_sub(LIMIT_SPARES_OPENED_SECS))
+        .map_err(|e| format!("list the files over the limit: {e}"))?;
+    if over.is_empty() {
+        return Ok((
+            FreeUpSpaceResult {
+                bytes_freed: 0,
+                not_freed: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+    Ok(dehydrate_these(identity, db, sync_root, over, go_on))
+}
+
+/// One limit pass at a time ([`free_over_limit`]).
+#[cfg(target_os = "windows")]
+static LIMIT_PASS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Win-16: [`free_over_limit_now`] on a thread of its own, outside the engine's runtime: the limit is asked right
+/// after a fetch (inside it) and on every tick, and a reclaim blocks (it dehydrates, and checks files of unknown
+/// content through the engine's runtime). While a pass runs, another ask does nothing. The pass stops when the
+/// engine stops (a lock, a sign-out).
+#[cfg(target_os = "windows")]
+pub(crate) fn free_over_limit(
+    identity: &'static crate::identity::EngineIdentity,
+    db: std::sync::Arc<crate::state_db::StateDb>,
+    max_unpinned_cache_bytes: i64,
+) {
+    use std::sync::atomic::Ordering;
+    let Some(sync_root) = crate::windows_cf::sync_root() else {
+        return;
+    };
+    if LIMIT_PASS_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("beebeeb-limit".into()).spawn(move || {
+        let go_on = || crate::windows_cf::bridge().is_some();
+        match free_over_limit_now(
+            identity,
+            &db,
+            &sync_root,
+            max_unpinned_cache_bytes,
+            now_unix_seconds(),
+            &go_on,
+        ) {
+            Ok((_, freed)) if !freed.is_empty() => {
+                tracing::info!(evicted = freed.len(), "smart cache cleanup evicted unpinned files");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "smart cache cleanup failed"),
+        }
+        LIMIT_PASS_RUNNING.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        LIMIT_PASS_RUNNING.store(false, Ordering::SeqCst);
+        tracing::warn!("smart cache cleanup failed");
+    }
 }
 
 fn now_unix_seconds() -> i64 {
@@ -586,6 +831,8 @@ pub use unix::free_up_space_unix;
 pub(crate) use unix::{Seams, reclaim_unix};
 #[cfg(all(test, unix))]
 mod unix_tests;
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests;
 
 #[cfg(test)]
 mod selection_tests {
