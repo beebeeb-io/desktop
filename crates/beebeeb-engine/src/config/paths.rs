@@ -115,12 +115,19 @@ mod tests {
     /// on every platform: a test must never reach a real app's state.
     #[test]
     fn test_build_default_paths_are_inside_the_sandbox() {
-        let sandbox = crate::test_sandbox::dir("probe").unwrap().parent().unwrap().to_path_buf();
+        let sandbox = crate::test_sandbox::dir("probe")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let id = &crate::identity::REAL;
         let sync = default_sync_root_suggestion(id);
         let config = DesktopConfig::path_for(id).unwrap();
         for (what, p) in [("sync root suggestion / state root", &sync), ("config", &config)] {
-            assert!(p.starts_with(&sandbox), "{what} {p:?} is outside the test sandbox {sandbox:?}");
+            assert!(
+                p.starts_with(&sandbox),
+                "{what} {p:?} is outside the test sandbox {sandbox:?}"
+            );
         }
     }
 
