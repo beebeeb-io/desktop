@@ -129,10 +129,11 @@ use crate::identity::EngineIdentity;
 /// LD-0105 S7 (0.8.22): bumping it NO LONGER re-registers anything. Up to 0.8.21 a
 /// version that differed from (or could not be read back as) this constant made
 /// `register_shell_sync_root` run the WinRT `Unregister`, and an unregister deletes
-/// every cloud-only placeholder of the root. An existing registration is now kept as
-/// it is ([`shell_step`]); a policy change reaches existing installs through the Win32
-/// registration, which is re-applied with `CF_REGISTER_FLAG_UPDATE` on every start.
-/// A change that really needs a new Explorer registration needs its own migration.
+/// every cloud-only placeholder of the root. An existing registration is never unregistered
+/// ([`shell_step`]): one of another version is updated in place by Register over its Id (win-38,
+/// measured: placeholders and pins unchanged), an unreadable one is kept; a policy change also
+/// reaches existing installs through the Win32 registration, re-applied with
+/// `CF_REGISTER_FLAG_UPDATE` on every start.
 ///
 /// `1.0.0` → `1.1.0`: dropped `AutoDehydrationAllowed` from the hydration modifier.
 pub const PROVIDER_VERSION: &str = "1.1.0";
@@ -687,8 +688,9 @@ pub(crate) fn register_shell_sync_root_inner(
         .get()
         .map_err(|e| anyhow::anyhow!("GetFolderFromPathAsync failed for sync root: {e}"))?;
 
-    // Idempotency guard (LD-0105 S7): an existing registration is kept, whatever version it
-    // recorded; see [`shell_step`]. Only a root with no registration is registered below.
+    // Idempotency guard (LD-0105 S7, win-38): an existing registration is never unregistered; see
+    // [`shell_step`]. One of the current version, or of an unreadable one, is kept; one of another
+    // version is registered over in place below.
     let step = shell_step(registered.as_ref().map(|v| v.as_deref()));
     if let ShellStep::Keep(status) = step {
         // win-38: a registration of another version is updated IN PLACE: Register over the existing Id

@@ -272,7 +272,8 @@ pub fn mark_for_deletion(handle: HANDLE) -> windows::core::Result<()> {
 }
 
 /// The "Read-only" custom state's definition, for the Explorer registration (`label`: core's
-/// `MSG_BADGE`). Only a new registration takes it: an existing one is kept as it is (LD-0105 S7).
+/// `MSG_BADGE`). A new registration takes it, and one of another version updated in place (win-38);
+/// an existing one of the current version is kept as it is (LD-0105 S7).
 pub fn read_only_state_definition(
     label: &str,
 ) -> windows::core::Result<windows::Storage::Provider::StorageProviderItemPropertyDefinition> {
