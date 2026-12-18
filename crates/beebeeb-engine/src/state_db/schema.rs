@@ -6,6 +6,11 @@ use super::*;
 #[cfg(any(test, feature = "test-support"))]
 static READ_WRITE_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How long a save made in the app waits for the database's write lock ([`StateDb::open_for_save`]): longer than
+/// any stretch the engine's own work holds it, and short enough that a lock that is never given back still ends as
+/// "Not saved". The save runs on a worker; the window says "Saving." meanwhile.
+pub(crate) const SAVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl StateDb {
     /// Tests only: how many read-write opens this process has started (each is the journal mode, a write lock and the
     /// schema migration). A proof counts them around a path that must only read.
@@ -28,11 +33,21 @@ impl StateDb {
     pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_at(path.as_ref())
     }
+    /// [`Self::open`] for a save a person made in the app: it waits [`SAVE_LOCK_WAIT`] for the write lock, not the
+    /// usual 5 s. Drive-complete win-04: the engine's own connection holds that lock for seconds at a stretch while
+    /// it works (VM 401, a probe from outside the app: 4.2, 5.8 and 6.3 s in the first minute after a sign-in), and a
+    /// save that met such a stretch gave up after 5 s and told the person "Not saved", with nothing wrong.
+    pub(crate) fn open_for_save(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_waiting(path.as_ref(), SAVE_LOCK_WAIT)
+    }
     fn open_at(path: &Path) -> Result<Self> {
+        Self::open_waiting(path, std::time::Duration::from_secs(5))
+    }
+    fn open_waiting(path: &Path, lock_wait: std::time::Duration) -> Result<Self> {
         #[cfg(any(test, feature = "test-support"))]
         READ_WRITE_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(lock_wait)?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.
         enable_wal(&conn)?;
         // Task 2278: the schema and every column migration run under ONE write lock. Two connections opening a
@@ -594,6 +609,8 @@ impl StateDb {
         ensure_column(conn, "files", "minted_format", "TEXT")?;
         ensure_column(conn, "files", "minted_version_id", "TEXT")?;
         Self::migrate_backup_schema(conn)?;
+        // Drive-complete win-04: what each write became, and the save whose bytes a place holds.
+        super::place_writes::create_tables(conn)?;
         super::folder_digests::create_table(conn)?;
         super::backup_digest_cache::create_table(conn)?;
         super::backup_scan_stats::create_table(conn)?;
@@ -751,5 +768,35 @@ impl StateDb {
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod save_lock_wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Drive-complete win-04: a save's connection waits for a writer that holds the database, as long as it is told
+    /// to; a connection told to wait less gives up, which is what told the person "Not saved".
+    #[test]
+    fn a_saves_open_waits_for_the_writer_that_holds_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateDb::open(&path).unwrap());
+        // The engine's own connection, in the middle of a stretch of work.
+        let engine = Connection::open(&path).unwrap();
+        engine.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let gave_up = StateDb::open_waiting(&path, Duration::from_millis(50));
+        assert!(gave_up.is_err(), "a wait shorter than the writer's hold gives up");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            engine.execute_batch("COMMIT").unwrap();
+        });
+        let began = std::time::Instant::now();
+        let waited = StateDb::open_waiting(&path, Duration::from_secs(20));
+        assert!(waited.is_ok(), "a wait longer than the writer's hold gets the database");
+        assert!(began.elapsed() >= Duration::from_millis(300), "and it waited for it");
+        release.join().unwrap();
+        assert!(SAVE_LOCK_WAIT > Duration::from_secs(5), "a save waits longer than every other connection");
     }
 }

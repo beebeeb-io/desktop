@@ -1039,6 +1039,9 @@ pub struct LandingOutcome {
     pub parked_successors: Vec<(String, ParkReason)>,
     /// Successors the chain step gave the produced version.
     pub resolved_successors: usize,
+    /// Drive-complete win-04: the copy in the sync folder held this write's bytes (its `place_writes` record, taken
+    /// by this landing): those bytes are now the agreed content of the version that landed.
+    pub place_held_the_write: bool,
 }
 
 /// What a snapshot node's version did to the row (spec §6.3.2, the fill and the raise).

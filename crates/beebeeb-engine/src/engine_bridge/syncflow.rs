@@ -12,7 +12,58 @@ pub(super) const DUE_LISTINGS_PER_PASS: usize = 1;
 #[cfg(not(target_os = "macos"))]
 pub(super) const DUE_LISTINGS_PER_PASS: usize = 16;
 
+/// How many times one pass may list its due work when uploads of the pass landed (every platform): a save queued
+/// behind an upload of its own file is due the moment that upload lands, and is sent by the pass that landed it.
+pub(super) const DUE_LISTINGS_AFTER_UPLOAD: usize = 16;
+
 pub fn sync_folder_content(
+    db: &StateDb,
+    file_id: &str,
+    path: &Path,
+    os_in_sync: Option<bool>,
+) -> Result<SyncFolderContent, EngineError> {
+    let content = content_against_agreed(db, file_id, path, os_in_sync)?;
+    // The guard of the data loss of 2026-12-17 (`state_db/place_writes.rs`, `own_placements`): bytes that differ from
+    // the agreed content are the person's change only when the engine did not put them there itself. Every upload
+    // of a synced file's bytes from the sync folder starts at a `Changed` answer of this function.
+    if matches!(content, SyncFolderContent::Changed { .. }) && is_failed_own_placement(db, file_id, path)? {
+        return Ok(SyncFolderContent::OwnPlacement);
+    }
+    Ok(content)
+}
+
+/// Is the copy at `path` a placement of the engine's own that failed? One is recorded for the file, the file still
+/// has the size and write time the engine left on its placeholder (so nobody else has written to it: a write moves
+/// the time, at the latest when its handle closes), and its bytes are not the save's.
+pub fn is_failed_own_placement(db: &StateDb, file_id: &str, path: &Path) -> Result<bool, EngineError> {
+    let Some(own) = db.own_placement(file_id)? else {
+        return Ok(false);
+    };
+    if place_key(path) != Some((own.write_ticks, own.size_bytes)) {
+        return Ok(false);
+    }
+    Ok(cached_sha256_file_hex(file_id, path)? != own.hash)
+}
+
+/// The content key of the file at `path`, `(write time in 100 ns ticks since 1970, size)`: on Windows the one
+/// function the poison step and the own-save step read it with.
+#[cfg(target_os = "windows")]
+pub(super) fn place_key(path: &Path) -> Option<(i64, i64)> {
+    crate::windows_cf::poison::content_key(path)
+}
+
+/// Only Windows records an own placement; elsewhere the key is read for the rule's own tests.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn place_key(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((
+        i64::try_from(since.as_nanos() / 100).ok()?,
+        i64::try_from(meta.len()).ok()?,
+    ))
+}
+
+fn content_against_agreed(
     db: &StateDb,
     file_id: &str,
     path: &Path,
@@ -25,6 +76,15 @@ pub fn sync_folder_content(
     // that 0.8.12 marked in sync, so the platform's in-sync state never makes it Agreed.
     if os_in_sync == Some(true) && !db.is_unknown_content(file_id)? {
         return Ok(SyncFolderContent::Agreed);
+    }
+    // Drive-complete win-04: the place holds the bytes of a save of this PC's own, put there by the engine
+    // (`place_writes`). They are that save's, queued under its own write: never a change to send a second time,
+    // and never agreed until the save has landed. Any other bytes are judged below, as always. (Read only here,
+    // where the callers have made sure the bytes are on disk: a placeholder in sync returned above.)
+    if let Some(own) = db.place_write(file_id)?
+        && cached_sha256_file_hex(file_id, path)? == own.hash
+    {
+        return Ok(SyncFolderContent::Queued);
     }
     let Some(contract) = db.get_file_contract_state(file_id)? else {
         return Ok(SyncFolderContent::Unknown);

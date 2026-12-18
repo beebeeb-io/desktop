@@ -371,6 +371,7 @@ eligible
 elsewhere
 email
 emptied
+emptied_kept
 empty
 encoded
 encrypt_ms
@@ -407,6 +408,7 @@ explorer
 factory
 failed
 failing
+fails
 failure
 failure-report
 failures
@@ -519,6 +521,7 @@ here
 hevc
 history
 hit
+hold
 holds
 home
 home_dir
@@ -545,9 +548,12 @@ in-flight
 in-progress
 in-sync
 in_flux
+in_sync
+in_use
 incoming
 index
 indexed_file_count
+info
 ingest
 ingest_ms
 init
@@ -732,11 +738,14 @@ non-utf8
 none
 not
 not-in-sync
+not_a_placeholder
 not_found
 not_here
 not_in_sync
 not_moved
+not_queued
 not_there
+not_wholly_on_disk
 nothing
 notices
 notification
@@ -837,6 +846,7 @@ parent_resolved
 parked
 parked_op_id
 parking
+partly_on_disk
 parts
 pass
 passes
@@ -1186,6 +1196,7 @@ stamp_local_files_in_sync
 stamped
 start
 start-up
+start_up_pass
 started
 starting
 starts
@@ -1206,6 +1217,7 @@ stays_held
 step
 still
 still_on
+still_on_disk
 stop
 stopped
 stops
@@ -1233,6 +1245,7 @@ t
 t_ms
 take
 taken
+taken_fetch
 takes
 target
 task
@@ -1276,6 +1289,7 @@ token
 tokio
 toml
 too
+too_large
 took
 top-level
 torn

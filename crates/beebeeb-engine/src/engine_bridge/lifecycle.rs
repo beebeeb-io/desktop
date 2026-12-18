@@ -493,6 +493,9 @@ impl EngineBridge {
                     if op.kind == OperationKind::CreateFolder {
                         due.folder_landed();
                     }
+                    if matches!(op.kind, OperationKind::UploadVersion | OperationKind::UploadFile) {
+                        due.upload_landed();
+                    }
                     outcome.completed_op_ids.push(op.op_id);
                 }
                 // The attempt already logged the step that found the op gone.

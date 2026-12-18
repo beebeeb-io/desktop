@@ -284,6 +284,8 @@ mod tests {
     mod shared_2;
     // Task 2523: another device's version reaches the copy on this PC; a held edit is never hydrated over.
     mod stale_2523;
+    // The data loss of 2026-12-17: bytes the engine placed itself are never the person's change.
+    mod own_placement;
     // S6: a hydrate's start look; a save made after it is never replaced (Linux).
     mod start_look_s6;
     mod cursor_2272; // Task 2272: a failed op apply holds the cursor, retries, then parks.
@@ -572,4 +574,6 @@ mod drift_check;
 pub use syncflow::sync_tick;
 pub use syncflow::sync_tick_outcome;
 use syncflow::*;
-pub use syncflow::{init_conflict_class, local_file_path_under_sync_root, sync_folder_content};
+pub use syncflow::{
+    init_conflict_class, is_failed_own_placement, local_file_path_under_sync_root, sync_folder_content,
+};

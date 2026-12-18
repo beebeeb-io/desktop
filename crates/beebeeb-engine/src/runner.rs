@@ -944,6 +944,26 @@ async fn run(
                                 }
                             }
                         }
+                        // Drive-complete win-04: the place of a save made in the app that left the queue without
+                        // landing (refused as stale and settled) goes back to its row's version. Every tick; a kept
+                        // file among them joins the kept files' step below.
+                        #[cfg(target_os = "windows")]
+                        {
+                            let (sweep_bridge, sweep_root) = (bridge.clone(), sync_root.clone());
+                            match tokio::task::spawn_blocking(move || {
+                                crate::windows_cf::own_save::sweep(sweep_bridge.db(), &sweep_root)
+                            })
+                            .await
+                            {
+                                Ok(kept) => stale_refetch.extend(
+                                    kept.into_iter()
+                                        .map(|(file_id, place)| crate::engine_bridge::KeptPlace { file_id, place }),
+                                ),
+                                Err(error) => {
+                                    tracing::warn!(%error, "own save: the sweep panicked; next tick retries")
+                                }
+                            }
+                        }
                         // S6: a kept file this PC does not hold is fetched again, at the speed limit; none is started
                         // while a sign-out's send phase is armed (a paused tick returned above). Windows: off the tick.
                         #[cfg(target_os = "windows")]

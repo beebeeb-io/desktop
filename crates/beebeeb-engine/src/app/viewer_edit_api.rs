@@ -108,9 +108,12 @@ struct QueuedSave {
     token: Option<String>,
 }
 
-/// What one opening of a file in the viewer saved of it: the latest save answered [`SaveEnd::Queued`] whose landing
-/// is not known yet, and every version its saves became, with the base each was saved from. Each version is one
-/// write's own landing, so keeping them is safe: a version another device made is never one of them.
+/// What one opening of a file in the viewer saved of it: every save answered [`SaveEnd::Queued`] or
+/// [`SaveEnd::Uploading`] whose end is not known yet, and every version its saves became, with the base each was
+/// saved from. Each version is one write's own landing (the landing records it for that write, `landed_writes`), so
+/// keeping them is safe: a version another device made is never one of them. Every unsettled save is kept, not
+/// only the latest (drive-complete win-04): a save pressed while the one before it was still uploading left that
+/// earlier save with no record, so the version it became read as another device's.
 ///
 /// The record belongs to ONE opening (`epoch`): a new opening of the file
 /// ([`Engine::viewer_opening`]) replaces it with an empty one of a new epoch, and every write to it
@@ -120,7 +123,8 @@ struct QueuedSave {
 pub(crate) struct ViewerSaves {
     session: SessionGeneration,
     epoch: u64,
-    queued: Option<QueuedSave>,
+    /// The saves whose end is not known yet, oldest first. Each leaves by its own end alone.
+    queued: Vec<QueuedSave>,
     /// The version a save became → the base it was saved from.
     became: BTreeMap<i64, i64>,
     /// The latest save of this opening that was answered queued or uploading, and the version ITS upload became once
@@ -165,7 +169,7 @@ fn open_saves(store: &ViewerSavesStore, file_id: &str, session: SessionGeneratio
             ViewerSaves {
                 session,
                 epoch,
-                queued: None,
+                queued: Vec::new(),
                 became: BTreeMap::new(),
                 latest: None,
             },
@@ -198,8 +202,8 @@ fn with_saves(
     }
 }
 
-/// The latest queued save of its opening (an earlier one of the same opening can no longer be told apart once a
-/// later write holds the file).
+/// A save of its opening that is on its way: the opening's latest from now on. The earlier ones that have not
+/// ended stay, each with its own write.
 fn remember_queued(store: &ViewerSavesStore, file_id: &str, record: QueuedSave) -> bool {
     let (session, epoch) = (record.session, record.epoch);
     with_saves(store, file_id, session, epoch, |saves| {
@@ -208,14 +212,19 @@ fn remember_queued(store: &ViewerSavesStore, file_id: &str, record: QueuedSave) 
             op_id: record.op_id.clone(),
             landed: None,
         });
-        saves.queued = Some(record);
+        saves.queued.retain(|queued| queued.op_id != record.op_id);
+        saves.queued.push(record);
     })
 }
 
-/// A save that is not saved leaves no claim on the file, and nothing to wait for.
-fn forget_queued(saves: &mut ViewerSaves) {
-    saves.queued = None;
-    saves.latest = None;
+/// The save `op_id` is not saved: it leaves no claim on the file, and nothing to wait for. Only that save: a
+/// later save of the opening keeps its own record (drive-complete win-04: the end of one save wiped the next one's,
+/// and the window then took its own version for another device's).
+fn forget_save(saves: &mut ViewerSaves, op_id: &str) {
+    saves.queued.retain(|queued| queued.op_id != op_id);
+    if saves.latest.as_ref().is_some_and(|latest| latest.op_id == op_id) {
+        saves.latest = None;
+    }
 }
 
 /// `queued` landed as `version`: from now on `version` is its opening's own (noted before the record is let go, so
@@ -223,9 +232,7 @@ fn forget_queued(saves: &mut ViewerSaves) {
 fn note_landed(store: &ViewerSavesStore, file_id: &str, queued: &QueuedSave, version: i64) -> bool {
     with_saves(store, file_id, queued.session, queued.epoch, |saves| {
         saves.became.insert(version, queued.base);
-        if saves.queued.as_ref().is_some_and(|q| q.op_id == queued.op_id) {
-            saves.queued = None;
-        }
+        saves.queued.retain(|q| q.op_id != queued.op_id);
         // Only the latest save's landing is kept for the window: an earlier save that lands after a later one was
         // queued (it chained behind it) must not be taken for the later one's.
         if let Some(latest) = saves.latest.as_mut().filter(|latest| latest.op_id == queued.op_id) {
@@ -247,9 +254,9 @@ fn record_of<T>(
     (saves.session == session && saves.epoch == epoch).then(|| what(saves))
 }
 
-/// The versions the saves of the opening `epoch` made of `file_id` became, each with its base. Its queued save, when
-/// its landing is known now (`landed_as`, asked with the record copied out: no lock is held while the local state is
-/// read), is noted first, under that same opening only.
+/// The versions the saves of the opening `epoch` made of `file_id` became, each with its base. Each of its queued
+/// saves whose landing is known now (`landed_as`, asked with the records copied out: no lock is held while the local
+/// state is read) is noted first, under that same opening only.
 fn own_versions(
     store: &ViewerSavesStore,
     file_id: &str,
@@ -257,10 +264,10 @@ fn own_versions(
     epoch: u64,
     landed_as: impl Fn(&QueuedSave) -> Option<i64>,
 ) -> BTreeMap<i64, i64> {
-    if let Some(record) = record_of(store, file_id, session, epoch, |saves| saves.queued.clone()).flatten()
-        && let Some(version) = landed_as(&record).filter(|version| *version > record.base)
-    {
-        note_landed(store, file_id, &record, version);
+    for record in record_of(store, file_id, session, epoch, |saves| saves.queued.clone()).unwrap_or_default() {
+        if let Some(version) = landed_as(&record).filter(|version| *version > record.base) {
+            note_landed(store, file_id, &record, version);
+        }
     }
     record_of(store, file_id, session, epoch, |saves| saves.became.clone()).unwrap_or_default()
 }
@@ -284,26 +291,22 @@ fn latest_landing(
     .flatten()
 }
 
-/// The version that landing recorded for `queued`'s write, from the local state: once its op has left the queue,
-/// while the file's held write is still this save's. `None` when that is not known: still queued, a later save's
-/// write, or an op that left the queue without landing.
-fn landed_version(db: &crate::state_db::StateDb, file_id: &str, queued: &QueuedSave) -> Option<i64> {
-    let token = queued.token.as_deref()?;
-    let gone = db.get_operation(&queued.op_id).ok().is_some_and(|op| op.is_none());
-    if !gone {
-        return None;
-    }
-    let held = db.held_write(file_id).ok().flatten()?;
-    if held.token() != token {
-        return None;
-    }
-    held.version
+/// The version the landing recorded for `queued`'s own write (`landed_writes`, written in the landing's transaction
+/// with the op's removal). `None`: still queued, or an op that left the queue without landing. Asked per write, never
+/// of the file's held write: that names the file's NEWEST save, so an earlier save of the same opening, landing
+/// while a later one was queued, had no answer here (drive-complete win-04).
+fn landed_version(db: &crate::state_db::StateDb, _file_id: &str, queued: &QueuedSave) -> Option<i64> {
+    let write = crate::write_token::parse_token(queued.token.as_deref()?)?;
+    db.landed_write_version(&write.write_id).ok().flatten()
 }
 
-/// The base a save from `base` continues from: `base`, or, when `current` (read by the caller from the local state)
-/// is a version a save of this same opening (`epoch`) made from `base` became, that version. Anything else stays
-/// `base`, so the save answers Conflict: another device's version after the own one, an op
-/// that left the queue without landing, a save of an earlier opening.
+/// The base a save from `base` continues from: `base`, or `current` (read by the caller from the local state) when
+/// every version after `base` up to `current` is one a save of this same opening (`epoch`) became: nobody else wrote
+/// in between. Anything else stays `base`, so the save answers Conflict: another device's version, before or after
+/// an own one, an op that left the queue without landing, a save of an earlier opening. The same question
+/// [`EditFacts::own`] asks of the head (drive-complete win-04: this one used to want the head saved from exactly
+/// `base`, which a second save pressed before the first one landed is not, so the person's own version read as a
+/// conflict).
 fn base_after_own_landed_save(
     store: &ViewerSavesStore,
     file_id: &str,
@@ -317,7 +320,7 @@ fn base_after_own_landed_save(
         return base;
     }
     let own = own_versions(store, file_id, session, epoch, landed_as);
-    if own.get(&current) == Some(&base) {
+    if (base + 1..=current).all(|version| own.contains_key(&version)) {
         current
     } else {
         base
@@ -569,7 +572,8 @@ impl<C: CredentialStores> Engine<C> {
         let began = Instant::now();
         let (token, key) = self.edit_credentials(session)?;
         let asking = (token.clone(), key.clone());
-        let state = self.local_state_for_changes().map_err(|_| EditRefused::Unavailable)?;
+        // Win-04: the save waits for the engine's own writes (`local_state_for_save`); it gave up after 5 s.
+        let state = self.local_state_for_save().map_err(|_| EditRefused::Unavailable)?;
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
@@ -633,7 +637,7 @@ impl<C: CredentialStores> Engine<C> {
         let own_write = record_of(saves, file_id, session, opening, |saves| {
             saves
                 .queued
-                .as_ref()
+                .last()
                 .and_then(|queued| queued.token.as_deref())
                 .and_then(crate::write_token::parse_token)
                 .map(|token| token.write_id)
@@ -675,6 +679,13 @@ impl<C: CredentialStores> Engine<C> {
         // this viewer's own by its read of the version (`EditFacts::own`), also one between the last look below and
         // the Queued answer.
         remember_queued(saves, file_id, queued.clone());
+        // Drive-complete win-04 (Windows): the copy in the sync folder takes this save now, from its staged copy on
+        // this PC: not after the upload, and not only when the server can be reached. Off this thread (it hashes the
+        // copy and may fetch it). A sealed save has no plain staged copy to serve; its place follows the landing.
+        #[cfg(target_os = "windows")]
+        if seal_kind.is_none() {
+            self.place_follows(&state, file_id, &queued, bytes);
+        }
         let queued_ms = began.elapsed().as_millis() as u64;
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
@@ -707,7 +718,9 @@ impl<C: CredentialStores> Engine<C> {
         // A save that is not saved leaves no claim on the file: the next save of this opening is judged by what is
         // really queued (an unsent write of the file refuses it), never queued behind a refused one.
         let forget = || {
-            with_saves(saves, file_id, session, opening, forget_queued);
+            with_saves(saves, file_id, session, opening, |saves| {
+                forget_save(saves, &queued.op_id)
+            });
         };
         while self.is_syncing() && Instant::now() < deadline {
             use viewer_edit_landing::{Fate, look_with_head};
@@ -803,7 +816,9 @@ impl<C: CredentialStores> Engine<C> {
             let deadline = Instant::now() + WATCH_LANDING;
             let (mut head, mut asked, mut gone_since) = (None::<(i64, i64)>, None::<Instant>, None::<Instant>);
             let forget = || {
-                with_saves(&acct.viewer_saves, &file_id, session, queued.epoch, forget_queued);
+                with_saves(&acct.viewer_saves, &file_id, session, queued.epoch, |saves| {
+                    forget_save(saves, &queued.op_id)
+                });
             };
             while Instant::now() < deadline {
                 match look_with_head(&db, &file_id, &queued, base, head) {
@@ -880,6 +895,31 @@ impl<C: CredentialStores> Engine<C> {
             if let Err(error) = bridge.process_due_changes(&root, unix_now()).await {
                 tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
             }
+        });
+    }
+
+    /// Drive-complete win-04 (Windows): the copy of `file_id` in the sync folder takes the save `queued` (its bytes
+    /// are `bytes`, staged plain), on the runtime's blocking workers (`windows_cf::own_save::follow`). Only under a
+    /// connected sync root (the engine is running): its provider answers the fetch that brings the bytes to the path.
+    #[cfg(target_os = "windows")]
+    fn place_follows(
+        &self,
+        state: &super::owned_state::OwnedState<'_>,
+        file_id: &str,
+        queued: &QueuedSave,
+        bytes: &[u8],
+    ) {
+        let Some(write) = queued.token.as_deref().and_then(crate::write_token::parse_token) else {
+            return;
+        };
+        let (Some(root), Ok(db)) = (crate::windows_cf::sync_root(), state.with_shared(|db| db)) else {
+            return;
+        };
+        let hash = crate::engine_bridge::sha256_hex(bytes);
+        let size_bytes = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+        let (file_id, op_id) = (file_id.to_string(), queued.op_id.clone());
+        self.runtime.spawn_blocking(move || {
+            crate::windows_cf::own_save::follow(&db, &root, &file_id, &op_id, &write.write_id, &hash, size_bytes)
         });
     }
 
@@ -1178,12 +1218,55 @@ mod queued_save_tests {
         let (store, s) = (ViewerSavesStore::default(), session());
         let e = open_saves(&store, "f", s);
         remember_queued(&store, "f", save(s, e, 4, "op-1"));
-        assert!(with_saves(&store, "f", s, e, forget_queued));
+        assert!(with_saves(&store, "f", s, e, |saves| forget_save(saves, "op-1")));
         assert_eq!(latest_landing(&store, "f", s, e, |_| Some(5)), None, "forgotten: no claim, no landing");
         remember_queued(&store, "f", save(s, e, 4, "op-2"));
         let later = open_saves(&store, "f", s);
         assert_eq!(latest_landing(&store, "f", s, e, |_| Some(5)), None, "an earlier opening's record is gone");
         assert_eq!(latest_landing(&store, "f", s, later, |_| Some(5)), None, "the new opening saved nothing");
+    }
+
+    /// Drive-complete win-04 (VM 401, two saves back to back: "Someone else saved first" on the person's own
+    /// version): the first save's wait ends (it gave up, or it landed) while the second is on its way. The second
+    /// keeps its record, so its landing is read as the opening's own; and a save from the version the view still
+    /// shows continues from the head when every version in between is one of this opening's.
+    #[test]
+    fn the_end_of_one_save_leaves_the_next_ones_record() {
+        let (store, s) = (ViewerSavesStore::default(), session());
+        let e = open_saves(&store, "f", s);
+        remember_queued(&store, "f", save(s, e, 4, "op-first"));
+        remember_queued(&store, "f", save(s, e, 4, "op-second"));
+        // The first save's wait gives up on it (its own record only).
+        assert!(with_saves(&store, "f", s, e, |saves| forget_save(saves, "op-first")));
+        let landed = |q: &QueuedSave| match q.op_id.as_str() {
+            "op-first" => Some(5),
+            "op-second" => Some(6),
+            _ => None,
+        };
+        assert_eq!(
+            latest_landing(&store, "f", s, e, landed),
+            Some(6),
+            "the second save is still the latest"
+        );
+        assert!(
+            own_versions(&store, "f", s, e, landed).contains_key(&6),
+            "and its version the opening's own"
+        );
+        // Both landed (5 from 4, then 6 chained behind it), with nobody else in between: a third save from the 4 the
+        // view was opened at continues from 6. With another device's 5 in between it does not.
+        let (other, t) = (ViewerSavesStore::default(), session());
+        let o = open_saves(&other, "f", t);
+        remember_queued(&other, "f", save(t, o, 4, "op-first"));
+        remember_queued(&other, "f", save(t, o, 4, "op-second"));
+        assert_eq!(base_after_own_landed_save(&other, "f", t, o, 4, 6, landed), 6);
+        let (third, u) = (ViewerSavesStore::default(), session());
+        let x = open_saves(&third, "f", u);
+        remember_queued(&third, "f", save(u, x, 4, "op-second"));
+        assert_eq!(
+            base_after_own_landed_save(&third, "f", u, x, 4, 6, landed),
+            4,
+            "5 is not this opening's: a conflict"
+        );
     }
 
     /// the file opened again while the earlier opening's save waited to land.
@@ -1265,21 +1348,18 @@ mod queued_save_tests {
     }
 
     /// a new opening drops the records of other sessions; a session transition of
-    /// the account's runtime empties them all; a queued save keeps only its latest record.
+    /// the account's runtime empties them all; every save that has not ended keeps its own record.
     #[test]
-    fn the_records_go_with_their_session_and_keep_the_latest_queued_save() {
+    fn the_records_go_with_their_session_and_every_unsettled_save_keeps_its_own() {
         let (store, s) = (ViewerSavesStore::default(), session());
         let e = open_saves(&store, "f", s);
         remember_queued(&store, "f", save(s, e, 4, "op-1"));
         remember_queued(&store, "f", save(s, e, 4, "op-2"));
+        let ops = |saves: &ViewerSaves| saves.queued.iter().map(|q| q.op_id.clone()).collect::<Vec<_>>();
         assert_eq!(
-            record_of(&store, "f", s, e, |saves| saves
-                .queued
-                .as_ref()
-                .map(|q| q.op_id.clone()))
-            .flatten(),
-            Some("op-2".to_string()),
-            "the latest only"
+            record_of(&store, "f", s, e, ops),
+            Some(vec!["op-1".to_string(), "op-2".to_string()]),
+            "both: the first one's landing is still to be read for its own write"
         );
         let other = SessionGeneration::for_test(1_000_004);
         open_saves(&store, "g", other);
@@ -1448,12 +1528,43 @@ mod queued_save_tests {
             5,
             "the own landed version: continued from"
         );
-        // Another save's write took the file's held write: the first save's version is no longer known.
+        // A write that did not land has no version.
         let other = QueuedSave {
-            token: Some("another-write".into()),
+            token: Some(format!("5:w{}", "0".repeat(32))),
             ..record()
         };
         assert_eq!(landed_version(&db, "f", &other), None);
+        // Drive-complete win-04: a later save takes the file's one held write. The first save's version is still
+        // read from its own landing (it used to be read from the held write, and so was lost to the next save).
+        db.track_staged_payload("/staged/viewer-2", None, false).unwrap();
+        let next = db
+            .accept_finder_write(
+                &FinderAccept {
+                    retire_parked: None,
+                    op_id: "viewer-op-2",
+                    file_id: "f",
+                    kind: FinderAcceptKind::Modify {
+                        incoming_base: Some("6"),
+                    },
+                    parent_id: None,
+                    target_path: Some("f.txt"),
+                    metadata_json: "{}",
+                    payload_path: "/staged/viewer-2",
+                    size_bytes: 4,
+                    modified_at: 30,
+                    backup_source_key: None,
+                    now: 30,
+                },
+                &|_, _| Vec::new(),
+            )
+            .unwrap();
+        assert!(matches!(next, AcceptOutcome::Queued { .. }), "the next save is queued");
+        assert_ne!(
+            db.held_write("f").unwrap().map(|held| held.token().to_string()),
+            Some(token.clone()),
+            "the held write is the next save's now"
+        );
+        assert_eq!(landed_version(&db, "f", &record()), Some(5));
     }
 
     /// w27: the file's detail answers `download_version.version_number`; no `current_version` key exists.

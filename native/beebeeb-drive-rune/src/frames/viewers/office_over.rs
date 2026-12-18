@@ -126,7 +126,7 @@ impl Ui {
     }
 
     /// Save (the ribbon's Save, Ctrl+S): asked of the source, and drawn as what it answers. A
-    /// document with nothing to save, or one whose save is on its way, asks nothing.
+    /// document with nothing to save asks nothing; one whose save is on its way asks when that save answers.
     pub fn office_save(&mut self) {
         if self.office.edit.is_some() {
             self.office_ask(None);
@@ -156,8 +156,16 @@ impl Ui {
     /// until the answer comes, so what is typed meanwhile stays unsaved.
     fn office_ask(&mut self, keep: Option<Keep>) {
         let Some(edit) = self.office.edit.as_ref() else { return };
-        // A conflict's answer is asked of an edit that is unsaved by definition; a second save is never asked.
-        if edit.saving || edit.stopped || (keep.is_none() && (!save::can_begin(edit) || self.office.over.is_some())) {
+        // One save at a time (the source refuses a second). A Save pressed meanwhile is kept on the one on its way and
+        // asked when that one answers (`office_settle_save`): it was dropped here, and what was typed stayed unsaved.
+        if edit.saving {
+            if let Some(sent) = self.office.save.as_mut().filter(|_| keep.is_none()) {
+                sent.again = true;
+            }
+            return;
+        }
+        // A conflict's answer is asked of an edit that is unsaved by definition.
+        if edit.stopped || (keep.is_none() && (!save::can_begin(edit) || self.office.over.is_some())) {
             return;
         }
         let sent = Sent {
@@ -166,6 +174,7 @@ impl Ui {
             id: self.file.id.clone(),
             version: self.file.version,
             answer: None,
+            again: false,
         };
         let version = self.file.version;
         let (source, id) = self.edit_source();
@@ -229,8 +238,19 @@ impl Ui {
     }
 
     /// What a save that left the window's thread became, read from the window's file and toast (`viewers::settle`
-    /// applied it). `true`: something changed, the view must run again.
+    /// applied it). A Save pressed while it was on its way is asked now, if anything is still unsaved; a question that
+    /// opened instead (a newer version in the way) holds the whole edit, so that press goes with it. `true`: something
+    /// changed, the view must run again.
     pub fn office_settle_save(&mut self) -> bool {
+        let again = self.office.save.as_ref().is_some_and(|sent| sent.again);
+        let settled = self.office_settle_sent();
+        if settled && again {
+            self.office_ask(None);
+        }
+        settled
+    }
+
+    fn office_settle_sent(&mut self) -> bool {
         let Some(sent) = self.office.save.clone() else { return false };
         // A newer version in the way: `settle` asked the text editor's question; the office editor's is this one.
         if let Some(super::Dialog::Conflict(other)) = &self.dialog {
@@ -1449,6 +1469,29 @@ mod tests {
         assert!(ui.office.edit.as_ref().is_some_and(|e| e.saving));
         assert_eq!(ui.toast.as_deref(), Some(save::SAVING));
         assert!(unsaved(&ui), "nothing is drawn as saved before it lands");
+    }
+
+    /// win-25: Save pressed for what was typed while a save is still being stored is kept, and asked when that save
+    /// answers. With nothing typed since the first press there is nothing more to save, so it asks no second version.
+    #[test]
+    fn a_save_pressed_during_a_save_is_sent_when_the_first_answers() {
+        let uploading = |ui: &Ui| Settled::Uploading { body: ui.file.body.clone(), version: ui.file.version };
+        let (mut ui, saves, settled) = live();
+        ui.office_save();
+        ui.office.edit.as_mut().expect("edit").revision = 2;
+        ui.office.edit.as_mut().expect("edit").content = 2;
+        ui.office_save();
+        assert_eq!(*saves.borrow(), 1, "one save at a time");
+        settled.borrow_mut().push_back(uploading(&ui));
+        assert!(ui.pump() && ui.office_settle_save());
+        assert_eq!(*saves.borrow(), 2, "the kept press is asked as soon as the first save answered");
+        assert!(ui.office.edit.as_ref().is_some_and(|e| e.saving), "no moment in between that looks not saved");
+        // Pressed again with nothing typed since: this save already holds everything.
+        ui.office_save();
+        settled.borrow_mut().push_back(uploading(&ui));
+        assert!(ui.pump() && ui.office_settle_save());
+        assert!(!unsaved(&ui), "both edits are kept, nothing is left unsaved");
+        assert_eq!(*saves.borrow(), 2, "nothing new to save asks nothing");
     }
 
     #[test]

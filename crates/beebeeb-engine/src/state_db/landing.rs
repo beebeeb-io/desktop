@@ -462,6 +462,19 @@ impl StateDb {
                 return Ok(None);
             }
         }
+        // Drive-complete win-04: what this write became is recorded for the write itself (the held columns name only
+        // the file's newest write), and the place's record of this write, if the place holds its bytes, is taken.
+        let place_of_write = match input.write_id {
+            Some(write_id) => super::place_writes::land_write_conn(
+                &tx,
+                write_id,
+                local.as_str(),
+                server.as_str(),
+                input.produced_version,
+                input.now,
+            )?,
+            None => None,
+        };
         // Spec §7.2: a later Finder save of the file, parked or not, applied its own name and
         // parent in its accept, after this one's; the row keeps them. Read before the rekey
         // loop moves the file's ops to the server id: `EARLIER_IN_QUEUE_SQL`, with this op as
@@ -543,23 +556,44 @@ impl StateDb {
         // the version that landed (the stale-copy pass brings them to it; an edit made first is sent on its own
         // version and parks as the two-versions question). Before, the place was recorded at the new version with no
         // content, and an edit there was held as "content unknown" and never sent.
-        let place_keeps_its_content = !input.place_written && contract.local_hash.is_some();
+        // Drive-complete win-04: a save whose bytes the place holds by the engine's own doing (its record,
+        // `place_writes`) did write the place: those bytes are the version that landed.
+        let place_written = input.place_written || place_of_write.is_some();
+        let landed_hash = input
+            .completed_payload_hash
+            .or(place_of_write.as_ref().map(|place| place.hash.as_str()));
+        let place_keeps_its_content = !place_written && contract.local_hash.is_some();
         if !place_keeps_its_content {
             contract.local_base_version = input.produced_version;
             // Task 1640 (review-151d P3-6): a landing that could not hash what it sent records no agreed
             // content: the previous hash would pair the new version with the old bytes (a revert to them
             // would read as agreed). For a sync-folder upload the content is mixed at that version below.
-            contract.local_hash = input.completed_payload_hash.map(str::to_string);
+            contract.local_hash = landed_hash.map(str::to_string);
         }
         contract.current_object_version_id = Some(produced_version_id.as_str().to_string());
         contract.last_sync_at = input.now;
         set_file_contract_state_conn(&tx, &contract)?;
         // Task 1640 (review F1): what it sent is the whole file, so nothing fetched is left on disk.
-        if input.completed_payload_hash.is_some() {
+        if landed_hash.is_some() {
             tx.execute(
                 "UPDATE files SET fetched_min_version = 0, fetched_hash = NULL WHERE file_id = ?1",
                 params![server.as_str()],
             )?;
+            // The placeholder was given this save's size when it took the save's bytes: the version that landed is
+            // the one it was made for (as at a mint), so a fetch of it asks for that version.
+            if let Some(place) = &place_of_write {
+                tx.execute(
+                    "UPDATE files SET minted_object_version_id = CASE WHEN ?2 = ?3 THEN ?4 ELSE NULL END,
+                                      minted_format = NULL, minted_version_id = NULL
+                     WHERE file_id = ?1",
+                    params![
+                        server.as_str(),
+                        place.size_bytes,
+                        input.size_bytes,
+                        produced_version_id.as_str()
+                    ],
+                )?;
+            }
         } else if input.write_id.is_none() {
             // Review-151d P3-6: not hashed: never agreed; a change is sent on the version that landed.
             tx.execute(
@@ -576,6 +610,7 @@ impl StateDb {
         let mut outcome = LandingOutcome {
             parked_successors: Vec::new(),
             resolved_successors: 0,
+            place_held_the_write: place_of_write.is_some(),
         };
         if local.as_str() != server.as_str() {
             // §5.4 row 14: S takes P's held columns; the alias; P's queued ops move to S.
@@ -626,6 +661,7 @@ impl StateDb {
                     Err(error) => return Err(rusqlite::Error::ToSqlConversionFailure(error.into_boxed())),
                 }
             }
+            super::place_writes::move_place_write_conn(&tx, local.as_str(), server.as_str())?;
             delete_file_conn(&tx, local.as_str())?;
         }
         // §9.1–§9.2: read after the rekey loop, which can park a successor.
