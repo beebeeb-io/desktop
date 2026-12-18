@@ -330,3 +330,45 @@ mod on_windows {
         });
     }
 }
+
+#[test]
+fn a_sync_folder_that_is_there_or_not_named_is_not_let_go_of() {
+    let dir = tempfile::tempdir().unwrap();
+    CONFIG_DIR_OVERRIDE.sync_scope(dir.path().to_path_buf(), || {
+        let (engine, _) = engine();
+        assert_eq!(
+            engine.release_lost_sync_folder(true),
+            Err(super::LostFolderRefused::NotLost),
+            "none named"
+        );
+        let there = tempfile::tempdir().unwrap();
+        DesktopConfig::update_for(&TEST, |config| {
+            config.sync_root = Some(there.path().to_path_buf());
+            (true, ())
+        })
+        .unwrap();
+        assert_eq!(
+            engine.release_lost_sync_folder(true),
+            Err(super::LostFolderRefused::NotLost),
+            "the folder is there"
+        );
+        assert_eq!(file().sync_root.as_deref(), Some(there.path()), "nothing changed");
+    });
+}
+
+#[test]
+fn the_local_list_of_a_lost_folder_is_moved_aside_never_deleted() {
+    let state = tempfile::tempdir().unwrap();
+    let db = crate::state_paths::state_db_path_from_state_dir(state.path());
+    std::fs::write(&db, b"the list").unwrap();
+    super::move_state_db_aside(state.path()).unwrap();
+    assert!(!db.exists());
+    assert_eq!(std::fs::read(state.path().join("state.db.lost-folder")).unwrap(), b"the list");
+    // A second loss keeps the first one's list.
+    std::fs::write(&db, b"newer").unwrap();
+    super::move_state_db_aside(state.path()).unwrap();
+    assert_eq!(std::fs::read(state.path().join("state.db.lost-folder")).unwrap(), b"the list");
+    assert_eq!(std::fs::read(state.path().join("state.db.lost-folder-1")).unwrap(), b"newer");
+    // Nothing to move: fine.
+    super::move_state_db_aside(state.path()).unwrap();
+}
