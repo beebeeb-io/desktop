@@ -705,6 +705,10 @@ pub use types::{
 mod types_surface;
 pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
 
+// Win-27: the one-time repair of the copies 0.9.x left with a zero tail (`windows_cf::repair_zero_tail`).
+mod zero_tail;
+pub use zero_tail::ZeroTailCandidate;
+
 mod sql;
 use sql::*;
 pub use sql::{ALIAS_MAX_AGE_SECS, GuardedRow, LOCAL_ACTIVITY_MAX_ROWS, TRANSFER_ACTIVITY_MAX_ROWS, decode_os_state};
