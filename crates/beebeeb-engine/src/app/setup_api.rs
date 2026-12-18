@@ -194,6 +194,93 @@ impl<C: CredentialStores> Engine<C> {
     }
 }
 
+/// Why [`Engine::release_lost_sync_folder`] released nothing. Nothing was changed in any case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostFolderRefused {
+    /// The settings name no sync folder, or the folder is there: there is nothing lost to let go of.
+    NotLost,
+    /// Sync is running: its folder is not let go of under it.
+    Running,
+    /// The settings, or the local data, could not be read or written.
+    Failed,
+}
+
+impl LostFolderRefused {
+    /// The refusal's name, for a log line.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::NotLost => "not_lost",
+            Self::Running => "running",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl<C: CredentialStores> Engine<C> {
+    /// win-35: the way out of "The sync folder is gone". Only while the folder the settings name is really not on
+    /// this PC, and no sync runs: this computer's record of that folder is let go of, so the first-run folder step
+    /// asks for a folder again (a new one at the old path, or another). The local list (`state.db`, with its `-wal`
+    /// and `-shm`) is MOVED aside, never deleted, and the check of the files on disk against Beebeeb's is owed
+    /// (as after a rebuilt list), so the new folder fills from the server and the empty folder is never read as
+    /// "the person deleted everything". Nothing is sent to Beebeeb, nothing is deleted there or here. WRITES the
+    /// settings (`sync_root` empty; with `reopen_setup`, the first run due again). BLOCKS (the disk, the start's turn): a worker's.
+    pub fn release_lost_sync_folder(&self, reopen_setup: bool) -> Result<(), LostFolderRefused> {
+        let root = match self.settings_sync_root() {
+            Ok(Some(root)) => root,
+            Ok(None) => return Err(LostFolderRefused::NotLost),
+            Err(_) => return Err(LostFolderRefused::Failed),
+        };
+        match std::fs::symlink_metadata(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(LostFolderRefused::NotLost),
+            Err(_) => return Err(LostFolderRefused::Failed),
+        }
+        self.runtime.block_on(async {
+            let _step = self.transition.lock().await;
+            let slot = self.acct.engine.lock().await;
+            if slot.as_ref().is_some_and(|runner| runner.is_running()) {
+                return Err(LostFolderRefused::Running);
+            }
+            move_state_db_aside(&self.config.state_dir).map_err(|_| LostFolderRefused::Failed)?;
+            DesktopConfig::update_for(self.identity, |config| {
+                config.sync_root = None;
+                if reopen_setup {
+                    config.native_setup_done = Some(false);
+                }
+                (true, ())
+            })
+            .map_err(|_| LostFolderRefused::Failed)
+        })
+    }
+}
+
+/// Moves `state.db` and its `-wal` and `-shm` to a free `state.db.lost-folder[-n]` name (never deletes), and owes the
+/// check of the files on disk. No `state.db`: nothing to move.
+fn move_state_db_aside(state_dir: &Path) -> Result<(), String> {
+    let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let aside = (0..1000)
+        .map(|n| match n {
+            0 => state_dir.join("state.db.lost-folder"),
+            n => state_dir.join(format!("state.db.lost-folder-{n}")),
+        })
+        .find(|candidate| !candidate.exists())
+        .ok_or("no free name")?;
+    std::fs::rename(&path, &aside).map_err(|e| format!("move state.db aside: {e}"))?;
+    for suffix in ["-wal", "-shm"] {
+        let (mut from, mut to) = (path.clone().into_os_string(), aside.clone().into_os_string());
+        from.push(suffix);
+        to.push(suffix);
+        let _ = std::fs::rename(from, to);
+    }
+    if let Err(error) = crate::local_state::RebuiltCheck::owe(state_dir) {
+        tracing::warn!(%error, "lost folder: the check of the files on disk could not be asked for");
+    }
+    Ok(())
+}
+
 /// The places a sync folder must stay out of, as paths (the rule reads their final form). A test passes its own.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Places {

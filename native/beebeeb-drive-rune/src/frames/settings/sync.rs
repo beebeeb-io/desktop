@@ -74,6 +74,8 @@ enum Act {
     SyncAnyway,
     Review,
     TryAgain,
+    /// win-35: sync is off after a refused start: the refusal's way out (its dialog) opens again.
+    Fix,
     None,
 }
 
@@ -85,6 +87,7 @@ impl Act {
             Act::SyncAnyway => "Sync anyway",
             Act::Review => "Review…",
             Act::TryAgain => "Try again",
+            Act::Fix => "What can I do?",
             Act::None => "",
         }
     }
@@ -102,6 +105,7 @@ impl Act {
                 s.settings.ask(Intent::Show("DW-1203"));
             }
             Act::Review => super::go(s, "DW-0791"),
+            Act::Fix => crate::shell::host::reopen_sync_refusal(s),
             Act::None => {}
         }
     }
@@ -178,6 +182,14 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
                     title: head.into(),
                     line,
                     act: Act::Review,
+                }
+            } else if head == crate::ui::status_bar::SYNC_IS_OFF {
+                Card {
+                    icon: &ic::WARN_CIRCLE,
+                    red: true,
+                    title: head.into(),
+                    line: "Nothing syncs. If the sync folder is gone, make a new one or choose another.".into(),
+                    act: Act::Fix,
                 }
             } else if head == SYNCING {
                 // The engine's totals when it sent them ("12 files · 48 MB left"); never a number it did not send.
