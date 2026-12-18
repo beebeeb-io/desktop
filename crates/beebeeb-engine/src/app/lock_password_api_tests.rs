@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::*;
 use crate::account::SessionTransition;
-use crate::app::EngineConfig;
 use crate::app::lock_api::SessionMoved;
+use crate::app::EngineConfig;
 use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::keychain::{AuthSecretStore, SecretBytes, SessionToken};

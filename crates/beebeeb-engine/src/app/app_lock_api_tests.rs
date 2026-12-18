@@ -4,7 +4,7 @@
 
 use beebeeb_core::screen_lock::wait_after_ms;
 
-use super::super::tests::{PASSWORD, SLOT, T0, WRONG, entry, open_engine, requests, secret, serial, server};
+use super::super::tests::{entry, open_engine, requests, secret, serial, server, PASSWORD, SLOT, T0, WRONG};
 use super::*;
 use crate::keychain::AuthSecretStore;
 use crate::signin::memory_store::MemoryCredentials;
@@ -66,7 +66,11 @@ fn a_wrong_password_changes_nothing_and_says_the_wait_and_the_right_one_turns_it
             local_check_off: false
         })
     );
-    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]), "a wrong password changes nothing");
+    assert_eq!(
+        stored(&credentials).as_deref(),
+        Some(&b"1"[..]),
+        "a wrong password changes nothing"
+    );
     assert_eq!(engine.app_lock_for(turn), Ok(true));
     let after_the_wait = T0 + wait_after_ms(1) + 1;
     assert_eq!(
@@ -127,7 +131,7 @@ fn the_automatic_lock_follows_app_lock_and_lock_now_locks_whatever_it_says() {
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
     engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
-    // On (absent): away locks the screen, once; every earlier answer is for another turn.
+                                                                         // On (absent): away locks the screen, once; every earlier answer is for another turn.
     let before = engine.session_turn();
     assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
     let locked = engine.session_turn();
@@ -225,14 +229,13 @@ fn on_a_mac_without_touch_id_app_lock_is_off_until_the_person_turns_it_on() {
     );
 }
 
-
 /// win-22 (Guus 12-15: "app lock: Off; on if the user turns it on"): a person who never chose has app lock OFF on
 /// every computer, whatever Touch ID says now or said before and whatever mark is stored; nothing is written for it;
 /// only the person's own choice (or an entry already stored as on) turns it on.
 #[test]
 fn the_default_is_off_on_every_computer_and_only_the_persons_choice_turns_it_on() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     let _serial = serial();
     let api = server();
@@ -251,7 +254,11 @@ fn the_default_is_off_on_every_computer_and_only_the_persons_choice_turns_it_on(
         .store_for(SLOT)
         .save_lock_flag(LockFlag::TouchSeen, b"1")
         .unwrap();
-    assert_eq!(engine.app_lock_for(turn), Ok(false), "a mark that it could confirm: still off");
+    assert_eq!(
+        engine.app_lock_for(turn),
+        Ok(false),
+        "a mark that it could confirm: still off"
+    );
     assert_eq!(engine.app_lock_source(), AppLockSource::Default);
     assert_eq!(stored(&credentials), None, "the default writes nothing");
     assert_eq!(engine.lock_after_away(), LockState::Open, "nothing locks by itself");

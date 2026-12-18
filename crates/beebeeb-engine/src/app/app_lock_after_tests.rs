@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use super::super::tests::{PASSWORD, SLOT, T0, WRONG, entry, open_engine, secret, serial, server};
+use super::super::tests::{entry, open_engine, secret, serial, server, PASSWORD, SLOT, T0, WRONG};
 use super::*;
 use crate::keychain::AuthSecretStore;
 use crate::signin::memory_store::MemoryCredentials;
