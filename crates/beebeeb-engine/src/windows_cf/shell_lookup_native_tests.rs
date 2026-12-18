@@ -65,3 +65,41 @@ fn win38_record_register_over_an_existing_id() {
         .map(|v| v.to_string_lossy());
     println!("win38-record: Register over existing Id with version 9.9.9: {again:?}; version afterwards {after:?}");
 }
+
+/// What Register over an existing Id costs: no placeholder, no pin (a cloud-only and a pinned one before
+/// and after, read without fetching anything).
+#[test]
+fn win38_register_over_costs_no_placeholder_and_no_pin() {
+    use crate::windows_cf::placeholders;
+    use std::os::windows::fs::MetadataExt;
+    let dir = visible_root();
+    let root = dir.path().to_path_buf();
+    register_test_sync_root(&root).unwrap();
+    register_shell_sync_root_as(&root, &QA_PROVIDER).unwrap();
+    for (id, name) in [("qa-w38-a", "a.bin"), ("qa-w38-b", "b.bin")] {
+        assert!(placeholders::create_placeholder(&root, id, name, 1 << 20, 1_700_000_000, false).unwrap());
+    }
+    placeholders::set_pin_state(&root.join("b.bin"), true, false).unwrap();
+    let census = || -> Vec<String> {
+        ["a.bin", "b.bin"]
+            .iter()
+            .map(|n| {
+                let p = root.join(n);
+                let attrs = std::fs::symlink_metadata(&p).map(|m| m.file_attributes()).unwrap_or(0);
+                format!("{n} attrs={attrs:#x} {:?}", placeholders::platform_view(&p))
+            })
+            .collect()
+    };
+    let before = census();
+    let newer = SyncProvider {
+        version: "9.9.9",
+        ..QA_PROVIDER
+    };
+    register_shell_sync_root_inner(&root, &newer, true).unwrap();
+    let after = census();
+    println!("win38-record: before {before:?}\nwin38-record: after  {after:?}");
+    assert_eq!(
+        before, after,
+        "Register over an existing Id must change no placeholder and no pin"
+    );
+}
