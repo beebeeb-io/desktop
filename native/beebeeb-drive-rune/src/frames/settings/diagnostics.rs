@@ -486,7 +486,7 @@ fn get_help(ui: &SettingsUi, t: &Theme) -> El {
             .on_press(|s: &mut State| s.settings.ask(Intent::WriteToSupport)),
         dialogs::button(GET_HELP_BUTTONS + 1, "Close", Weight::Quiet, t).on_press(close),
     ];
-    dialogs::dialog_scrolling("Get help", 460.0, "Get help", None, body, foot, t).modal(false, close)
+    dialogs::pane::dialog_scrolling("Get help", 480.0, "Get help", None, body, foot, t).modal(false, close)
 }
 
 /// This page's own state (set-01's slot: a page task keeps what it holds open here).

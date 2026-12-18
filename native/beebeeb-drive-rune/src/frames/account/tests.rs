@@ -863,9 +863,15 @@ fn a_passkey_is_removed_only_after_its_confirm() {
     click(&mut rt, "pop-0-item-1");
     click(&mut rt, "btn-0");
     assert_eq!(source(&rt).passkeys().len(), 1);
-    // KNOWN GAP: adding a passkey (Windows Hello) needs the Windows skin, a process-wide override
-    // (`ui::skin::set_override`) that a parallel test must not flip; the Mac page says it cannot add.
-    assert!(find(&rt, "passkeys-add").is_none(), "this Mac cannot add a passkey");
+    // Adding a passkey (Windows Hello) is offered only in the Windows skin, where the source can add one: the
+    // skin is the platform's own here (a process-wide override a parallel test must not flip), so the page offers
+    // it on Windows and not on a Mac (win-28).
+    let can_add = crate::ui::skin::current() == crate::ui::skin::Skin::Windows && source(&rt).can_add_passkey();
+    assert_eq!(
+        find(&rt, "passkeys-add").is_some(),
+        can_add,
+        "Add a passkey is offered exactly where this PC can add one"
+    );
 }
 /// Deleting the account: every step in order, nothing scheduled until the link is used, a
 /// wrong code keeps the proof of the password, and the undo asks the password (D-P40-11) and

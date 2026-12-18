@@ -401,7 +401,7 @@ pub(super) fn repair_question(first: usize, t: &Theme) -> El {
             .on_press(|s: &mut State| press(s, Press::RepairNow)),
         dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::alert(
+    dialogs::pane::alert(
         "Repair Beebeeb in Finder",
         380.0,
         notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),

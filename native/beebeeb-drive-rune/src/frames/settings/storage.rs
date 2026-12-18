@@ -427,7 +427,7 @@ pub fn limit(ui: &SettingsUi, which: Kept, first: usize, t: &Theme) -> El {
         Kept::Downloaded => "Limit for downloaded files",
         Kept::Previews => which.title(),
     };
-    let dialog = dialogs::dialog(title, 440.0, title, None, body, foot, t).modal(false, |s: &mut State| {
+    let dialog = dialogs::pane::dialog(title, 440.0, title, None, body, foot, t).modal(false, |s: &mut State| {
         s.settings.dialog = None;
         s.settings.menu = None;
     });
@@ -452,7 +452,7 @@ pub fn free_up(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             }),
         dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::alert(
+    dialogs::pane::alert(
         "Free up space",
         380.0,
         notices::tile(0, Tone::Neutral, &ic::DOWNLOAD_TRAY, t),

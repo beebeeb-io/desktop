@@ -200,7 +200,7 @@ pub(super) fn release_notes(ui: &SettingsUi, t: &Theme) -> El {
         action,
         dialogs::button(3, "Close", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::dialog(&title, 480.0, &title, Some(&sub), body, foot, t)
+    dialogs::pane::dialog(&title, 480.0, &title, Some(&sub), body, foot, t)
         .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 

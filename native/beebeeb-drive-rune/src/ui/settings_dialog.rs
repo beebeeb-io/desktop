@@ -82,9 +82,9 @@ pub fn dialog(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<
     dialog_enter(name, width, title, sub, body, foot, None, t)
 }
 
-/// [`dialog`] for a body that may be taller than a low window: the body scrolls, the head and the foot stay, and the
-/// card keeps 24 pt clear of the window's top and bottom.
-pub fn dialog_scrolling(
+#[allow(clippy::too_many_arguments)]
+fn scrolling_on(
+    side: Option<f32>,
     name: &str,
     width: f32,
     title: &str,
@@ -94,6 +94,7 @@ pub fn dialog_scrolling(
     t: &Theme,
 ) -> El {
     let d = Dialog {
+        side,
         scroll: true,
         head: Head::Title { title, sub: sub.map(Sub::Wrap) },
         body,
@@ -115,7 +116,23 @@ pub fn dialog_enter(
     enter: Option<usize>,
     t: &Theme,
 ) -> El {
+    enter_on(None, name, width, title, sub, body, foot, enter, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_on(
+    side: Option<f32>,
+    name: &str,
+    width: f32,
+    title: &str,
+    sub: Option<&str>,
+    body: Vec<El>,
+    foot: Vec<El>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
     let d = Dialog {
+        side,
         enter,
         head: Head::Title { title, sub: sub.map(Sub::Wrap) },
         body,
@@ -144,7 +161,23 @@ pub fn alert_enter(
     enter: Option<usize>,
     t: &Theme,
 ) -> El {
+    alert_on(None, name, width, tile, title, sub, foot, enter, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alert_on(
+    side: Option<f32>,
+    name: &str,
+    width: f32,
+    tile: El,
+    title: &str,
+    sub: &str,
+    foot: Vec<El>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
     let d = Dialog {
+        side,
         enter,
         alert: true,
         head: Head::Alert { tile, title, sub },
@@ -158,4 +191,44 @@ pub fn alert_enter(
 /// same in both themes. Keys: `btn-<N>`, `btn-<N>-label`.
 pub fn button_danger(index: usize, label: &str, t: &Theme) -> El {
     btn::button(btn::keys(&format!("btn-{index}")), label, None, Variant::Danger, Size::Md, ButtonState::Enabled, t)
+}
+
+/// The same dialogs over a Settings pane: the Settings frames keep 20 pt from the card's edge on both skins
+/// (`dialog::SETTINGS_SIDE`), where the board's other dialogs keep 24.
+pub mod pane {
+    use super::*;
+
+    const SIDE: Option<f32> = Some(dialog::SETTINGS_SIDE);
+
+    /// [`super::dialog`] over a Settings pane.
+    pub fn dialog(
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        foot: Vec<El>,
+        t: &Theme,
+    ) -> El {
+        enter_on(SIDE, name, width, title, sub, body, foot, None, t)
+    }
+
+    /// [`dialog`] for a body that may be taller than a low window: the body scrolls, the head and the foot stay,
+    /// and the card keeps 24 pt clear of the window's top and bottom.
+    pub fn dialog_scrolling(
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        foot: Vec<El>,
+        t: &Theme,
+    ) -> El {
+        scrolling_on(SIDE, name, width, title, sub, body, foot, t)
+    }
+
+    /// [`super::alert`] over a Settings pane.
+    pub fn alert(name: &str, width: f32, tile: El, title: &str, sub: &str, foot: Vec<El>, t: &Theme) -> El {
+        alert_on(SIDE, name, width, tile, title, sub, foot, None, t)
+    }
 }

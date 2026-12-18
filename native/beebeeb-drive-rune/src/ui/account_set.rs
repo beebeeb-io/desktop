@@ -453,6 +453,9 @@ pub fn button(
 /// `foot`: each button, and whether it has a drawn border. The board shares the foot's free
 /// width evenly AFTER each button's own padding and border (CSS `flex: 1` on content boxes), so
 /// a bordered button comes out 2 pt wider than a borderless one: the widths are set to that.
+///
+/// [`dialog`] and [`dialog_with`] sit over an account pane in Settings and keep 20 pt from the card's edge, as the
+/// Settings frames draw them; the `_enter` forms keep the board's 24 (the unsaved-changes guard uses them).
 pub fn dialog(
     name: &str,
     width: f32,
@@ -462,7 +465,18 @@ pub fn dialog(
     foot: Vec<(El, bool)>,
     t: &Theme,
 ) -> El {
-    dialog_enter(name, width, title, words, extra, foot, None, t)
+    let paragraph = kit::label("dlg-text-0", words, SUB, t.text_secondary).wrap().w_full();
+    build(
+        dialog::SETTINGS_SIDE,
+        name,
+        width,
+        title,
+        paragraph,
+        extra,
+        foot,
+        None,
+        t,
+    )
 }
 
 /// [`dialog`] where Enter presses foot button `enter` (never a destructive one).
@@ -492,12 +506,37 @@ pub fn dialog_with(
     foot: Vec<(El, bool)>,
     t: &Theme,
 ) -> El {
-    dialog_with_enter(name, width, title, paragraph, extra, foot, None, t)
+    build(
+        dialog::SETTINGS_SIDE,
+        name,
+        width,
+        title,
+        paragraph,
+        extra,
+        foot,
+        None,
+        t,
+    )
 }
 
 /// [`dialog_with`] where Enter presses foot button `enter` (never a destructive one).
 #[allow(clippy::too_many_arguments)] // one slot per board element; the callers are outside these files
 pub fn dialog_with_enter(
+    name: &str,
+    width: f32,
+    title: &str,
+    paragraph: El,
+    extra: Vec<El>,
+    foot: Vec<(El, bool)>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
+    build(24.0, name, width, title, paragraph, extra, foot, enter, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build(
+    side: f32,
     name: &str,
     width: f32,
     title: &str,
@@ -522,7 +561,8 @@ pub fn dialog_with_enter(
     body.extend(extra);
     let count = foot.len().max(1) as f32;
     let fixed = |bordered: bool| 24.0 + if bordered { 2.0 } else { 0.0 };
-    let free = width - 48.0 - 8.0 * (count - 1.0) - foot.iter().map(|(_, bordered)| fixed(*bordered)).sum::<f32>();
+    let free =
+        width - 2.0 * side - 8.0 * (count - 1.0) - foot.iter().map(|(_, bordered)| fixed(*bordered)).sum::<f32>();
     let buttons = foot
         .into_iter()
         .map(|(child, bordered)| child.w(free / count + fixed(bordered)))
@@ -536,6 +576,7 @@ pub fn dialog_with_enter(
                 body_top: Some(22.0),
                 foot: Foot::Row(buttons),
                 enter,
+                side: Some(side),
                 ..Dialog::new("dlg", name, width)
             },
             t,
