@@ -1066,6 +1066,18 @@ impl<C: CredentialStores> Engine<C> {
         stopped
     }
 
+    /// mac-282: the stop for a quit. The runner's teardown skips the final heartbeat and the peer waits (the process
+    /// ends right after), then the stop is the normal one. Each phase is timed on stderr and in the log.
+    pub fn stop_for_quit(&self) -> SyncStop {
+        crate::runner::mark_quitting();
+        let started = std::time::Instant::now();
+        let stopped = self.stop();
+        let ms = started.elapsed().as_millis() as u64;
+        eprintln!("beebeeb shell: quit: runner teardown + stop took {ms} ms");
+        tracing::info!(ms, "quit: runner teardown + stop");
+        stopped
+    }
+
     /// The engine's stop, then Explorer's "Free up space" binding is removed (task 2490), whether an engine ran or not
     /// and whether its end was confirmed: the binding outlives a restart. A lock and a sign-out stop through here.
     async fn stop_holding_step(&self) -> SyncStop {
