@@ -677,7 +677,7 @@ pub fn question(ui: &SettingsUi, first: usize, t: &Theme) -> El {
         .default_button()
         .on_press(confirm);
     // Back to the dialog, with the choices kept.
-    let cancel = dialogs::button(cancel_n, "Cancel", Weight::Quiet, t)
+    let cancel = dialogs::button(cancel_n, "Cancel", Weight::Secondary, t)
         .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Keep));
     skin.dialog(
         concat!("Stop keeping folders on ", beebeeb_engine::device_word!()),
