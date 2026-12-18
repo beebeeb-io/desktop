@@ -1,9 +1,9 @@
 //! win-38: the "keep the existing registration" guard must find a root right after Register.
 //! Windows-native, on a QA temp root (QA_PROVIDER); the ledger removes the registration with the folder.
 
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING};
 use windows::Storage::Provider::StorageProviderSyncRootManager;
-use windows::Storage::StorageFolder;
+use windows::Storage::{IStorageFolder, StorageFolder};
 
 use crate::windows_cf::{register_shell_sync_root_as, register_test_sync_root, shell_sync_root_id_as, QA_PROVIDER};
 
