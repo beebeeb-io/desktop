@@ -1390,9 +1390,18 @@ fn dm_172_no_large_and_no_stored_preview_shows_the_medium_picture_whole_and_says
     fake.no_large.store(false, Ordering::SeqCst);
     store.drop_file(HARBOUR);
     let mut size = None;
-    draw_until(&mut source, harbour, |_, picture| {
+    // As above, the chip is read once the load has settled: the picture can be drawn a moment before it is (win-30:
+    // 1 in 9 Windows runs read "Loading preview" here).
+    draw_until(&mut source, harbour, |source, picture| {
         size = picture.map(|p| p.size());
         size == Some((80, 40))
+            && !source.thumbs.busy()
+            && source
+                .preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.loading.is_none())
     });
     assert_eq!(
         source.viewing(harbour).unwrap().preview_format,
