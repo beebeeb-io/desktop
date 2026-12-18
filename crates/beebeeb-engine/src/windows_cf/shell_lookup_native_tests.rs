@@ -26,7 +26,8 @@ fn the_guard_finds_a_root_right_after_register() {
         .unwrap()
         .get()
         .unwrap();
-    let by_folder = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder);
+    let by_folder =
+        StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder.cast::<IStorageFolder>().unwrap());
     println!(
         "win38 by folder: {:?}",
         by_folder
