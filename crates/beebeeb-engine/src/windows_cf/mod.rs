@@ -72,6 +72,8 @@ pub use registration::*;
 // drive-complete-006b: the uninstaller's teardown of this identity's sync folders (keep downloaded files, or remove).
 pub mod registration_teardown;
 #[cfg(test)]
+mod registration_ledger_tests;
+#[cfg(test)]
 mod reconcile_tests;
 // w36: an idle tick keeps no handle and does no per-row work.
 #[cfg(test)]
