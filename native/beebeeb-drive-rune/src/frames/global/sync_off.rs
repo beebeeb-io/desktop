@@ -314,7 +314,9 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
                 }
             }),
             Action::DiscardAndSwitch => button.on_press(|s: &mut State| {
-                let Some(attempt) = s.shell.sync_off().map(|off| off.attempt) else { return };
+                let Some(attempt) = s.shell.sync_off().map(|off| off.attempt) else {
+                    return;
+                };
                 let actions = s.shell.actions.clone();
                 // dc-175: with nothing to discard (what kept the switch out is gone, or only empty folders are left,
                 // which the start removes itself) the press is a plain start rather than nothing at all.
@@ -346,7 +348,16 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
             }),
         });
     }
-    dialog::card(&words.title, if words.actions.len() > 3 { WIDE } else { WIDTH }, &words.title, None, body, foot, &t).key("sync-off")
+    dialog::card(
+        &words.title,
+        if words.actions.len() > 3 { WIDE } else { WIDTH },
+        &words.title,
+        None,
+        body,
+        foot,
+        &t,
+    )
+    .key("sync-off")
 }
 
 #[cfg(test)]

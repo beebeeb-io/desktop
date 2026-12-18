@@ -363,12 +363,21 @@ fn the_local_list_of_a_lost_folder_is_moved_aside_never_deleted() {
     std::fs::write(&db, b"the list").unwrap();
     super::move_state_db_aside(state.path()).unwrap();
     assert!(!db.exists());
-    assert_eq!(std::fs::read(state.path().join("state.db.lost-folder")).unwrap(), b"the list");
+    assert_eq!(
+        std::fs::read(state.path().join("state.db.lost-folder")).unwrap(),
+        b"the list"
+    );
     // A second loss keeps the first one's list.
     std::fs::write(&db, b"newer").unwrap();
     super::move_state_db_aside(state.path()).unwrap();
-    assert_eq!(std::fs::read(state.path().join("state.db.lost-folder")).unwrap(), b"the list");
-    assert_eq!(std::fs::read(state.path().join("state.db.lost-folder-1")).unwrap(), b"newer");
+    assert_eq!(
+        std::fs::read(state.path().join("state.db.lost-folder")).unwrap(),
+        b"the list"
+    );
+    assert_eq!(
+        std::fs::read(state.path().join("state.db.lost-folder-1")).unwrap(),
+        b"newer"
+    );
     // Nothing to move: fine.
     super::move_state_db_aside(state.path()).unwrap();
 }

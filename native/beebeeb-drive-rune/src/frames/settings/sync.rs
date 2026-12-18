@@ -7,16 +7,16 @@
 //! pane's repair (`finder::Press::Repair`; on Windows the File Explorer repair), Restart syncing… is the old Sync
 //! repair (`Drive::repair`), told apart by `Local::restart` because both use `Dialog::Repair`.
 
+use crate::State;
 use crate::theme::icons_settings as ic;
-use crate::theme::tokens::{red_text, Theme};
+use crate::theme::tokens::{Theme, red_text};
 use crate::ui::button::{self, ButtonState, Variant};
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_grid::{self as g, End, Header, Notice, NoticeTone, Row, Summary};
 use crate::ui::skin::{self, Skin};
 use crate::ui::{dialog, kit};
-use crate::State;
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
-use rune::{el, row as hrow, El, Icon};
+use rune::{El, Icon, el, row as hrow};
 
 use super::drive::{Control, Kept, Repair, SyncProgress, SyncStatus};
 use super::finder::{self, Press, Work};
@@ -131,7 +131,7 @@ fn capital(words: &str) -> String {
 /// the part before " · " is the title, the rest the line. Never "Up to date" the engine did not say.
 fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -> Card {
     use crate::frames::global::samples::OFFLINE;
-    use crate::ui::status_bar::{SYNCING, SYNC_STOPPED};
+    use crate::ui::status_bar::{SYNC_STOPPED, SYNCING};
     if finder_off {
         return Card {
             icon: &ic::WARN_CIRCLE,
@@ -576,23 +576,25 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     ));
 
     // Files on this Mac.
-    let mut files = vec![press_row(
-        "row-sync-downloaded",
-        &ic::DOWNLOAD_TRAY,
-        "Downloaded files",
-        &if let n @ 1.. = beebeeb_engine::engine_bridge::syncflow::checking_before_freeing() {
-            // Win-20c: files of unknown content are downloaded and compared before Free up space frees them.
-            format!("Checking {n} {} before freeing", if n == 1 { "file" } else { "files" })
-        } else if sy.downloaded.is_empty() {
-            "Working out how much space they use…".to_string()
-        } else {
-            format!("{}. Free up space removes copies, files stay in Beebeeb", sy.downloaded)
-        },
-        "Free up space",
-        true,
-        t,
-    )
-    .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::FreeUp))];
+    let mut files = vec![
+        press_row(
+            "row-sync-downloaded",
+            &ic::DOWNLOAD_TRAY,
+            "Downloaded files",
+            &if let n @ 1.. = beebeeb_engine::engine_bridge::syncflow::checking_before_freeing() {
+                // Win-20c: files of unknown content are downloaded and compared before Free up space frees them.
+                format!("Checking {n} {} before freeing", if n == 1 { "file" } else { "files" })
+            } else if sy.downloaded.is_empty() {
+                "Working out how much space they use…".to_string()
+            } else {
+                format!("{}. Free up space removes copies, files stay in Beebeeb", sy.downloaded)
+            },
+            "Free up space",
+            true,
+            t,
+        )
+        .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::FreeUp)),
+    ];
     // Hidden where nothing evicts to it (a Mac's downloaded copies are the system's): SYN-07.
     if ui.drive.shows(Control::DownloadLimit) {
         files.push(
@@ -657,16 +659,18 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     body.push(g::group(
         "group-sync-connection",
         Some("Connection"),
-        vec![g::row(
-            "row-sync-bandwidth",
-            Row::new(&ic::GAUGE, "Bandwidth", End::Arrow(Some(limits.into()))).description(if metered_off {
-                "Sync on metered connections is off"
-            } else {
-                "Speed now, and limits"
-            }),
-            t,
-        )
-        .on_press(|s: &mut State| super::go(s, "DW-0785"))],
+        vec![
+            g::row(
+                "row-sync-bandwidth",
+                Row::new(&ic::GAUGE, "Bandwidth", End::Arrow(Some(limits.into()))).description(if metered_off {
+                    "Sync on metered connections is off"
+                } else {
+                    "Speed now, and limits"
+                }),
+                t,
+            )
+            .on_press(|s: &mut State| super::go(s, "DW-0785")),
+        ],
         (waiting || metered_off).then_some(METERED_FOOT),
         t,
     ));
