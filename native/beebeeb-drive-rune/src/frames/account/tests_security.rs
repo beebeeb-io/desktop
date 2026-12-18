@@ -915,3 +915,22 @@ fn the_scenes_of_the_page_say_their_state() {
     let rt = scene("A-security-lock-password");
     assert_eq!(says(&rt, "dlg-title"), super::app_lock_password::TITLE);
 }
+
+/// The "Delete your Beebeeb account" row follows where the deletion stands: no request opens DW-A58; a sent link
+/// opens DW-A81 (Cancel), a scheduled deletion DW-A82 (Undo). Settings never loses the way to either.
+#[test]
+fn the_delete_row_opens_the_page_for_where_the_deletion_stands() {
+    use super::source::Deletion;
+    for (deletion, pane) in [
+        (Deletion::None, Pane::Delete),
+        (Deletion::LinkSent, Pane::DeleteLink),
+        (Deletion::Scheduled { on: "5 December at 18:42".into() }, Pane::DeleteScheduled),
+    ] {
+        let mut state = init();
+        assert!(super::scene("DW-A51", &mut state));
+        state.account.source = Some(Box::new(BoardAccount::new().with_deletion(deletion.clone())));
+        let mut rt = window(state);
+        click(&mut rt, "row-account-delete");
+        assert_eq!(rt.state.account.pane, pane, "{deletion:?}");
+    }
+}
