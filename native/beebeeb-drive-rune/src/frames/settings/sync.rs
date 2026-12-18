@@ -635,7 +635,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         Some(Dialog::Limit(which)) => Some(super::storage::limit(ui, which, 0, t)),
         Some(Dialog::Keep) => Some(super::keep::dialog(ui, 0, t)),
         Some(Dialog::KeepConfirm) => Some(super::keep::question(ui, 0, t)),
-        _ => super::storage::toast(ui, t),
+        _ => super::storage::pane_notice(ui, t),
     };
     (g::page(Header::new(TITLE).description(SUB), body, t), overlay)
 }

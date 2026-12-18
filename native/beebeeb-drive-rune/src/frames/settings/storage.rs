@@ -283,13 +283,13 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let overlay = match ui.dialog {
         Some(Dialog::Limit(which)) => Some(limit(ui, which, 4, t)),
         Some(Dialog::FreeUp) => Some(free_up(ui, 4, t)),
-        _ => toast(ui, t),
+        _ => pane_notice(ui, t),
     };
     (page(header, body, t), overlay)
 }
 
 /// The toast over the pane: a fixed sentence, else words built from figures (what Free up space freed).
-pub(super) fn toast(ui: &SettingsUi, t: &Theme) -> Option<El> {
+pub(super) fn pane_notice(ui: &SettingsUi, t: &Theme) -> Option<El> {
     ui.toast
         .or(ui.said.as_deref())
         .map(|words| notices::toast(0, words, t))
