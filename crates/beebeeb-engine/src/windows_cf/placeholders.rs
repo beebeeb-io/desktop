@@ -1275,12 +1275,14 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
     // Marked in sync only when it already was. A placeholder out of sync may hold
     // local writes in ranges the failed fetch did not cover; marking it in sync would let the
     // platform free them.
-    // In sync: with the dehydrate flag first ([`set_emptied_metadata`]: a file that was fetched once and freed, given
-    // a smaller size without it, got the last page of its next fetch as zeros). What an in-sync placeholder holds is
-    // the server's, of the version the failed fetch just found replaced (the caller marked it mixed), and the next
-    // fetch brings the current version whole. A kept file is unpinned for the update (below); where the platform
-    // still refuses the flag, the size goes in as it always did, with a warning. Out of sync nothing may be freed, so
-    // the size goes in alone.
+    // The size only ever goes in with the dehydrate flag ([`set_emptied_metadata`]: a file that was fetched once and
+    // freed, given a smaller size without it, got the last page of its next fetch as zeros; also right after a
+    // `CfDehydratePlaceholder`, so emptying first is no way round it). In sync: what the placeholder holds is the
+    // server's, of the version the failed fetch just found replaced (the caller marked it mixed), and the next fetch
+    // brings the current version whole. Out of sync with nothing on disk: there is no write to lose, so it is the
+    // same update. Out of sync with bytes on disk: they may be a change, which is never emptied; the size is left as
+    // it is and the resize refused with its reason (win-32), as when the platform refuses the flag. The callers keep
+    // the correction pending and retry it, then show the file as an error. A kept file is unpinned for the update.
     let in_sync = placeholder_in_sync(path) == Some(true);
     let path_wide: Vec<u16> = path
         .to_string_lossy()
@@ -1345,16 +1347,18 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
         if let (Some(win32), Some(_)) = (win32, pin) {
             let _ = super::poison::set_pin(win32, CF_PIN_STATE_UNSPECIFIED);
         }
-        let result = if in_sync {
+        // Out of sync: emptied only when it holds nothing (read through the handle; unreadable is not nothing).
+        let holds_nothing = || win32.and_then(super::poison::standard_info).is_some_and(|(_, held)| held == 0);
+        let result = if in_sync || holds_nothing() {
             // MARK_IN_SYNC: the corrected metadata IS the latest truth, so don't let Windows read the
             // resize as a local modification.
-            update(EMPTIED_UPDATE_FLAGS).or_else(|e| {
-                // As before the fix: the next fetch of a smaller size may lose its last page, so it is said.
-                tracing::warn!(error = %e, reason = "dehydrate", "resize: the platform refused to empty the copy; the size went in without it");
-                update(CF_UPDATE_FLAG_MARK_IN_SYNC)
+            update(EMPTIED_UPDATE_FLAGS).map_err(|e| {
+                tracing::warn!(error = %e, reason = "dehydrate", "resize: the platform refused to empty the copy; its size is left as it was");
+                ResizeRefused::Dehydrate(e)
             })
         } else {
-            update(CF_UPDATE_FLAG_NONE)
+            tracing::warn!(reason = "not_in_sync", "resize: the copy is not in sync and holds bytes; its size is left as it was");
+            Err(ResizeRefused::HoldsChange)
         };
         let pin_lost = match (win32, pin) {
             (Some(win32), Some(pin)) if !super::poison::set_pin(win32, pin) => Some(pin),
@@ -1371,21 +1375,36 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
             tracing::warn!("resize: the pin could not be put back");
         }
 
-        if let Err(e) = result {
+        match result {
+            Ok(()) => {}
             // ERROR_NOT_A_CLOUD_FILE (0x80070178) — the path isn't a placeholder
             // (e.g. it was hydrated to a plain file or removed). Nothing to
             // resize; treat as the end state rather than erroring the sweep.
-            const NOT_A_CLOUD_FILE: windows::core::HRESULT = windows::core::HRESULT(0x80070178u32 as i32);
-            if e.code() == NOT_A_CLOUD_FILE {
+            Err(ResizeRefused::Dehydrate(e)) if e.code() == windows::core::HRESULT(0x80070178u32 as i32) => {
                 return Ok(());
             }
-            return Err(anyhow::anyhow!("CfUpdatePlaceholder (resize): {e}"));
+            Err(ResizeRefused::Dehydrate(e)) => {
+                return Err(anyhow::anyhow!("CfUpdatePlaceholder (resize): {e}"));
+            }
+            Err(ResizeRefused::HoldsChange) => {
+                return Err(anyhow::anyhow!(
+                    "resize refused: the copy is not in sync and holds bytes, which are never emptied"
+                ));
+            }
         }
     }
 
     // Zero-knowledge: log the corrected size only, never the decrypted path.
     tracing::debug!(true_size_bytes, "resized cloud placeholder to decrypted length");
     Ok(())
+}
+
+/// Why [`resize_placeholder`] left the size as it was.
+enum ResizeRefused {
+    /// The platform refused the update with the dehydrate flag.
+    Dehydrate(windows::core::Error),
+    /// Out of sync with bytes on disk.
+    HoldsChange,
 }
 
 /// `size_bytes` and `modified_at` on the EMPTY placeholder behind `handle`, marked in sync (it stands for content

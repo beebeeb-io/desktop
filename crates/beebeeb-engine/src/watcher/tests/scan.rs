@@ -276,3 +276,61 @@ fn re_e_a_real_placeholder_folder_is_never_created_on_the_server() {
     assert!(minted.is_ok(), "the folder placeholder is minted: {minted:?}");
     assert_eq!(creates, vec![Some("Mine".to_string())], "only the folder made on this PC");
 }
+
+/// Win-32 (rig-repair-5, 12-18): a document deleted in the sync folder waits for the server's trash as a `Trashing`
+/// row; a new file written at its path 7 s later, of the same size, was judged by that row and settled. The trash
+/// landing and the row's prune name no path in the change journal, so the scan did not ask again until its hourly
+/// walk. Now the path is asked again every pass while the row is `Trashing`, and the file is sent once it is gone.
+#[test]
+fn win32_a_file_written_over_a_path_deleted_here_is_sent_once_the_trash_lands() {
+    let temp = tempfile::tempdir().unwrap();
+    let sync_root = temp.path().join("sync-root");
+    fs::create_dir_all(&sync_root).unwrap();
+    let (db, bridge) = test_bridge(&temp.path().join("state.db"));
+    db.set_sync_cursor(1).unwrap();
+    db.upsert_file(&crate::state_db::FileEntry {
+        file_id: "00000000-0000-4000-8000-0000000032aa".into(),
+        path: "Edit me.docx".into(),
+        status: FileStatus::Trashing,
+        size_bytes: 17,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: crate::state_db::ItemKind::File,
+    })
+    .unwrap();
+    let path = sync_root.join("Edit me.docx");
+    fs::write(&path, b"seventeen bytes!!").unwrap();
+
+    struct Feed(Vec<crate::watcher::Changes>);
+    impl crate::watcher::ChangeFeed for Feed {
+        fn take(&mut self) -> crate::watcher::Changes {
+            if self.0.is_empty() {
+                crate::watcher::Changes::Nothing
+            } else {
+                self.0.remove(0)
+            }
+        }
+    }
+    let named: std::collections::BTreeSet<std::path::PathBuf> = [path.clone()].into();
+    let mut feed = Feed(vec![crate::watcher::Changes::Paths(named)]);
+    let mut memo = ScanMemo::default();
+    let uploads = |db: &StateDb| {
+        db.list_due_operations(i64::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.target_path.as_deref() == Some("Edit me.docx"))
+            .count()
+    };
+
+    // The journal names the new file while the deleted row still holds the path: nothing is sent yet.
+    scan_tick(&bridge, &sync_root, &mut memo, &mut feed);
+    assert_eq!(uploads(&db), 0, "judged by the row waiting for its trash");
+
+    // The trash lands and the row is pruned; the journal names nothing more.
+    db.delete_file("00000000-0000-4000-8000-0000000032aa").unwrap();
+    scan_tick(&bridge, &sync_root, &mut memo, &mut feed);
+
+    assert_uploading_row(&db, "Edit me.docx", 17);
+}
