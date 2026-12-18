@@ -322,7 +322,7 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
             f.pt(10.0).pb(16.0).px(side)
         } else if card {
             f.py(16.0)
-                .px(24.0)
+                .px(side)
                 .fill(t.surface)
                 .border_sides([kit::HAIR, 0.0, 0.0, 0.0], t.separator)
                 .border_layout()
