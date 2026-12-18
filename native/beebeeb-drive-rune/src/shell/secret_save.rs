@@ -105,6 +105,27 @@ mod tests {
         assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
+    /// The sandboxed Mac app is granted the chosen file only, not its folder: nothing beside it can be created.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_needs_nothing_beside_the_chosen_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("keys.txt");
+        std::fs::write(&dest, "old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.path().join("probe");
+        let can_create = std::fs::write(&probe, "").is_ok(); // root ignores the mode
+        let done = write_private(&dest, b"twelve words");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if can_create {
+            return;
+        }
+        done.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"twelve words");
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
     #[test]
     fn an_unreadable_old_file_is_never_emptied_by_a_failed_write() {
         let dir = tempfile::tempdir().unwrap();
