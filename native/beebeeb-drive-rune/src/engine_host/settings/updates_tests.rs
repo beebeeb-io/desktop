@@ -171,6 +171,27 @@ impl Rig {
     }
 }
 
+/// The presence of `engine` for a test: its turn, its lock, its session steps, and a stop left unconfirmed by any of
+/// ITS accounts. Not the process-wide Windows start fence (`windows_cf::ensure_reactivation_allowed`): any test in
+/// this binary that locks a vault raises it while its revoke runs, and a press read in that moment was dropped as
+/// "a stop was not confirmed", so the download was never said (win-30). The fence's part of the check is
+/// `unconfirmed_by`'s own test.
+pub(crate) fn presence_of(engine: &Arc<Engine<MemoryCredentials>>) -> Arc<Presence> {
+    use beebeeb_engine::app::lock_api::LockState;
+    let (now, steps, stops) = (engine.clone(), engine.clone(), engine.clone());
+    Presence::from_fns(
+        move || (Some(now.session_turn()), now.lock_state() == LockState::Open),
+        move || steps.session_steps_asked(),
+        move || {
+            stops.accounts().accounts.lock().map_or(true, |accounts| {
+                accounts
+                    .iter()
+                    .any(|account| account.engine_stop_unconfirmed.load(Ordering::SeqCst))
+            })
+        },
+    )
+}
+
 /// How a rig is built beyond its key, version, channel and server.
 struct Options {
     base: String,
