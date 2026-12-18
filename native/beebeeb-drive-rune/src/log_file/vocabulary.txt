@@ -45,6 +45,7 @@ against
 age-bound
 agent
 agreed
+agreed_by_metadata
 ahead
 alac
 alias
@@ -162,6 +163,7 @@ call
 callback
 callbacks
 called
+came
 can
 cancelled
 candidate
@@ -227,6 +229,7 @@ commit
 commits
 committed
 compare
+compared
 complete
 complete_ms
 completed
@@ -316,6 +319,7 @@ device_folder_id
 device_id
 did
 differ
+differ_by_metadata
 different
 differing
 differs
@@ -729,6 +733,7 @@ newer
 next
 no
 no-fetch
+no_hash_in_metadata
 node
 non-absolute
 non-empty
@@ -1336,6 +1341,7 @@ unpin
 unpinned
 unproven
 unreadable
+unrecorded
 unregistered
 unresolved
 unsafe
