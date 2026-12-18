@@ -60,6 +60,8 @@ pub mod stale_copy;
 pub mod own_save;
 // dc-103c: a placeholder holding ranges of a version the server moved past, emptied so the next open fetches the new one.
 pub mod stale_ranges;
+// Win-27: the one-time repair at start of the copies 0.9.x left with a zero tail.
+pub mod repair_zero_tail;
 // LD-0105 W2: the streaming fetch (range sessions, cancel, open completion, W3's decline).
 pub mod streaming;
 // LD-0105 S0: a fetch's byte progress reported to Cloud Files.
