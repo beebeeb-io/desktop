@@ -58,7 +58,7 @@ fn win38_record_register_over_an_existing_id() {
         version: "9.9.9",
         ..QA_PROVIDER
     };
-    let again = register_shell_sync_root_inner(&root, &newer, true);
+    let again = register_shell_sync_root_inner(&root, &newer, true, existing_shell_registration(&root, &QA_PROVIDER));
     let id = shell_sync_root_id_as(&root, QA_PROVIDER.name);
     let after = StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id.as_str()))
         .and_then(|i| i.Version())
@@ -101,11 +101,38 @@ fn win38_register_over_costs_no_placeholder_and_no_pin() {
         version: "9.9.9",
         ..QA_PROVIDER
     };
-    register_shell_sync_root_inner(&root, &newer, true).unwrap();
+    register_shell_sync_root_inner(&root, &newer, true, existing_shell_registration(&root, &QA_PROVIDER)).unwrap();
     let after = census();
     println!("win38-record: before {before:?}\nwin38-record: after  {after:?}");
     assert_eq!(
         before, after,
         "Register over an existing Id must change no placeholder and no pin"
+    );
+}
+
+/// The app's start: the version is read BEFORE the Win32 registration (which rewrites it), then the Explorer
+/// step compares it. A different version updates the registration in place; the same one keeps it.
+#[test]
+fn win38_a_version_seen_before_the_win32_update_decides() {
+    use crate::windows_cf::{register_sync_root_with, HYDRATION_POLICY};
+    let dir = visible_root();
+    let root = dir.path().to_path_buf();
+    let older = SyncProvider {
+        version: "0.0.1",
+        ..QA_PROVIDER
+    };
+    register_sync_root_with(&root, &older, HYDRATION_POLICY).unwrap();
+    register_shell_sync_root_as(&root, &older).unwrap();
+    let seen = existing_shell_registration(&root, &QA_PROVIDER);
+    assert_eq!(seen, Some(Some("0.0.1".to_string())));
+    // The Win32 UPDATE of the new build's start: afterwards the Explorer lookup already says the new version.
+    register_sync_root_with(&root, &QA_PROVIDER, HYDRATION_POLICY).unwrap();
+    let after_win32 = existing_shell_registration(&root, &QA_PROVIDER);
+    println!("win38-record: version read after the Win32 UPDATE: {after_win32:?}");
+    // The Explorer step with what was seen before: updates, no Unregister.
+    register_shell_sync_root_inner(&root, &QA_PROVIDER, false, seen).unwrap();
+    assert_eq!(
+        existing_shell_registration(&root, &QA_PROVIDER),
+        Some(Some(PROVIDER_VERSION.to_string()))
     );
 }

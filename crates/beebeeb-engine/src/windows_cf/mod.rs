@@ -562,7 +562,22 @@ pub(crate) fn register_sync_root_with(
 /// "already registered" error is swallowed as success.
 #[cfg(target_os = "windows")]
 pub fn register_shell_sync_root(identity: &'static EngineIdentity, sync_root: &std::path::Path) -> anyhow::Result<()> {
-    register_shell_sync_root_as(sync_root, &app_provider(identity))?;
+    register_shell_sync_root_seen(identity, sync_root, None)
+}
+
+/// [`register_shell_sync_root`] with the registration as read BEFORE this start's Win32 registration
+/// (`seen`; `None`: read it now). win-38: the Win32 `CF_REGISTER_FLAG_UPDATE` registration that precedes it
+/// writes the same ProviderVersion the Explorer registration reports, so read after it the version always
+/// equals the current one and a changed version would never be seen. [`connect_root`] reads it first.
+#[cfg(target_os = "windows")]
+pub(crate) fn register_shell_sync_root_seen(
+    identity: &'static EngineIdentity,
+    sync_root: &std::path::Path,
+    seen: Option<Option<Option<String>>>,
+) -> anyhow::Result<()> {
+    let provider = app_provider(identity);
+    let registered = seen.unwrap_or_else(|| existing_shell_registration(sync_root, &provider));
+    register_shell_sync_root_inner(sync_root, &provider, false, registered)?;
     #[cfg(any(test, feature = "test-support"))]
     registration_ledger::note_identity(sync_root, identity);
     Ok(())
@@ -609,7 +624,8 @@ fn shell_key_exists(id: &str) -> bool {
 
 /// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]).
 pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider: &SyncProvider) -> anyhow::Result<()> {
-    register_shell_sync_root_inner(sync_root, provider, false)
+    let registered = existing_shell_registration(sync_root, provider);
+    register_shell_sync_root_inner(sync_root, provider, false, registered)
 }
 
 /// `register_over`: skip the keep guard and call Register even when a registration exists (a measurement
@@ -618,6 +634,7 @@ pub(crate) fn register_shell_sync_root_inner(
     sync_root: &std::path::Path,
     provider: &SyncProvider,
     register_over: bool,
+    registered: Option<Option<String>>,
 ) -> anyhow::Result<()> {
     use windows::Foundation::Collections::IVector;
     use windows::Security::Cryptography::CryptographicBuffer;
@@ -643,7 +660,6 @@ pub(crate) fn register_shell_sync_root_inner(
 
     // Idempotency guard (LD-0105 S7): an existing registration is kept, whatever version it
     // recorded; see [`shell_step`]. Only a root with no registration is registered below.
-    let registered = existing_shell_registration(sync_root, provider);
     let step = shell_step(registered.as_ref().map(|v| v.as_deref()));
     if let ShellStep::Keep(status) = step {
         // win-38: a registration of another version is updated IN PLACE: Register over the existing Id
@@ -1211,6 +1227,8 @@ pub fn connect_root(
     // `NormalizedPath` is unavailable (task 0783 resolve-or-error fallback).
     *SYNC_ROOT.write().unwrap() = Some(sync_root.to_path_buf());
 
+    // win-38: the Explorer registration's version as it is NOW, before the Win32 UPDATE below rewrites it.
+    let shell_seen = existing_shell_registration(sync_root, &app_provider(identity));
     if let Err(e) = register_sync_root(identity, sync_root) {
         tracing::error!(error = %e, "Cloud Files sync root registration failed; connect skipped");
         return Err(crate::sync_root_port::hresult_of(&e));
@@ -1222,7 +1240,7 @@ pub fn connect_root(
     // NOT abort the connect/hydration path (which runs entirely off the Win32
     // registration), so we log-and-continue exactly like a Cloud Files hiccup.
     // Re-running on every engine spawn makes a re-login reconverge the shell entry.
-    let explorer = match register_shell_sync_root(identity, sync_root) {
+    let explorer = match register_shell_sync_root_seen(identity, sync_root, Some(shell_seen)) {
         Ok(()) => Explorer::Added,
         Err(e) => {
             tracing::warn!(error = %e, "Explorer shell sync-root registration failed; overlays/column/sidebar may be absent (hydration unaffected)");
