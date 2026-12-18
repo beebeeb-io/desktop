@@ -159,9 +159,20 @@ pub enum Repair {
     Failed,
 }
 
+/// Files and bytes still to go, and the batch's bytes in all (the bar's whole).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyncProgress {
+    pub files: u32,
+    pub bytes_left: u64,
+    pub bytes_total: u64,
+}
+
 /// Sync and File Explorer (DW-0746).
 #[derive(Clone, PartialEq, Debug)]
 pub struct SyncPane {
+    /// What the running engine says is still to go, only while it moves files: the Syncing card's
+    /// "12 files · 48 MB left" and its bar.
+    pub progress: Option<SyncProgress>,
     /// Beebeeb has its location in File Explorer's navigation pane.
     pub in_explorer: bool,
     /// A Mac: Beebeeb's Finder location is set up and ready (`finder_setup`). `in_explorer` is Windows' fact and
@@ -444,6 +455,7 @@ impl BoardDrive {
                 offline: "1.4 GB".into(),
             },
             sync: SyncPane {
+                progress: None,
                 in_explorer: true,
                 finder_ready: false,
                 status_on_files: true,

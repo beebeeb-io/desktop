@@ -18,7 +18,7 @@ use crate::State;
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
 use rune::{el, row as hrow, El, Icon};
 
-use super::drive::{Control, Kept, Repair, SyncStatus};
+use super::drive::{Control, Kept, Repair, SyncProgress, SyncStatus};
 use super::finder::{self, Press, Work};
 use super::{Dialog, Intent, SettingsUi};
 
@@ -125,7 +125,7 @@ fn capital(words: &str) -> String {
 
 /// Where sync stands, as the card says it. The words come from the engine ("Up to date · last change 2 min ago"):
 /// the part before " · " is the title, the rest the line. Never "Up to date" the engine did not say.
-fn card(status: &SyncStatus, finder_off: bool) -> Card {
+fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -> Card {
     use crate::frames::global::samples::OFFLINE;
     use crate::ui::status_bar::{SYNCING, SYNC_STOPPED};
     if finder_off {
@@ -180,7 +180,10 @@ fn card(status: &SyncStatus, finder_off: bool) -> Card {
                     act: Act::Review,
                 }
             } else if head == SYNCING {
-                let line = if tail.is_empty() {
+                // The engine's totals when it sent them ("12 files · 48 MB left"); never a number it did not send.
+                let line = if let Some(p) = progress {
+                    left_words(p)
+                } else if tail.is_empty() {
                     "Changes are on their way".into()
                 } else {
                     tail
@@ -203,6 +206,52 @@ fn card(status: &SyncStatus, finder_off: bool) -> Card {
             }
         }
     }
+}
+
+/// "12 files · 48 MB left": the files and the size still to go.
+fn left_words(p: SyncProgress) -> String {
+    let files = if p.files == 1 { "1 file".to_string() } else { format!("{} files", p.files) };
+    let b = p.bytes_left as f64;
+    let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
+        .into_iter()
+        .find(|(size, _)| b >= *size)
+        .map_or((b, "bytes"), |(size, unit)| (b / size, unit));
+    let size = if unit == "bytes" {
+        format!("{} bytes", value as u64)
+    } else {
+        let r = (value * 10.0).round() / 10.0;
+        if r.fract() == 0.0 || r >= 1000.0 {
+            format!("{} {unit}", r.round() as u64)
+        } else {
+            format!("{r:.1} {unit}")
+        }
+    };
+    format!("{files} \u{b7} {size} left")
+}
+
+/// The card's bar (the frame's `.bar`: 6 high, 14 under the line, ink on paper 3): how much of the batch is done.
+fn progress_bar(p: SyncProgress, t: &Theme) -> El {
+    let done = if p.bytes_total == 0 {
+        0.0
+    } else {
+        (1.0 - p.bytes_left as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+    };
+    hrow()
+        .key("summary-sync-bar")
+        .role("progressbar")
+        .label("Sync progress")
+        .w_full()
+        .h(6.0)
+        .mt(14.0)
+        .clip_rounded(3.0)
+        .fill(t.paper3)
+        .child(
+            el().key("summary-sync-bar-fill")
+                .w_frac(done)
+                .h(6.0)
+                .radius(3.0)
+                .fill(t.text),
+        )
 }
 
 /// A 28-high button (the notice's and the card's).
@@ -367,13 +416,14 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     }
 
     // The sync card.
-    let c = card(&sy.status, off);
+    let progress = sy.progress.filter(|_| matches!(&sy.status, SyncStatus::Running(s) if s.starts_with(crate::ui::status_bar::SYNCING)));
+    let c = card(&sy.status, off, progress);
     let button = (c.act != Act::None).then(|| {
         let act = c.act;
         btn("summary-sync-action", act.label(), matches!(act, Act::Resume), t)
             .on_press(move |s: &mut State| act.press(s))
     });
-    body.push(g::summary_with_symbol(
+    let mut summary = g::summary_with_symbol(
         "summary-sync",
         Summary {
             symbol: c.icon,
@@ -383,7 +433,13 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         },
         symbol(c.icon, c.red, t),
         t,
-    ));
+    );
+    if !off {
+        if let Some(p) = progress {
+            summary = summary.child(progress_bar(p, t));
+        }
+    }
+    body.push(summary);
 
     // Finder / File Explorer.
     let mut place = Vec::new();

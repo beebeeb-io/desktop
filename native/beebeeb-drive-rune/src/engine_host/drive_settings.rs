@@ -81,7 +81,7 @@ use crate::frames::settings::bandwidth_data::{live_flows, Bandwidth, Direction, 
 use crate::frames::settings::diagnostics::{Bundle, Diagnostics};
 use crate::frames::settings::drive::{
     Control, DriveSettings, Insights, InsightsData, Kept, KeptOnPc, KindShare, LargeFile, Limit, Repair, Storage,
-    SyncPane, SyncStatus, UseKind,
+    SyncPane, SyncProgress, SyncStatus, UseKind,
 };
 use crate::frames::settings::keep::{Folder, Keep};
 use crate::shell::platform::Platform;
@@ -1631,6 +1631,11 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         let on_pc = self.on_pc.filter(|_| mine);
         let says = super::sync::sync_line(&view, on_pc.and_then(|p| p.last_change), chrono::Local::now());
         SyncPane {
+            progress: view.left.map(|l| SyncProgress {
+                files: l.files,
+                bytes_left: l.bytes_left,
+                bytes_total: l.bytes_total,
+            }),
             in_explorer: view.explorer == Explorer::Added,
             finder_ready: self.engine.finder_ready(),
             status_on_files: on_pc.is_some_and(|p| p.status_on_files),

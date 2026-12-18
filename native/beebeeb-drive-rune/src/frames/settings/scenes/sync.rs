@@ -63,7 +63,16 @@ pub const SCENES: &[Scene<State>] = &[
     }),
     ("A-sync-paused", |s| status(s, SyncStatus::Paused)),
     ("A-sync-syncing", |s| {
-        status(s, SyncStatus::Running("Syncing · 3 files left".into()))
+        mac(s, |d| {
+            std::mem::take(d).with_sync(|p| {
+                p.status = SyncStatus::Running("Syncing".into());
+                p.progress = Some(super::super::drive::SyncProgress {
+                    files: 12,
+                    bytes_left: 48_000_000,
+                    bytes_total: 165_000_000,
+                });
+            })
+        })
     }),
     ("A-sync-stopped", |s| {
         status(

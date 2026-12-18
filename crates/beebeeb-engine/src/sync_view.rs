@@ -43,6 +43,15 @@ pub enum Explorer {
     },
 }
 
+/// What the running engine last said is still to go (`engine-status`: `files_remaining`, `bytes_total`,
+/// `bytes_done`): only while it has files to move. Counts and sizes, nothing of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    pub files: u32,
+    pub bytes_left: u64,
+    pub bytes_total: u64,
+}
+
 /// One copy of the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncView {
@@ -62,6 +71,8 @@ pub struct SyncView {
     /// When the running engine's last finished check reached the server (Unix seconds), as its last report said;
     /// `None` before its first finished check.
     pub last_check_at: Option<i64>,
+    /// What is still to go, as the running engine last reported it; `None` when nothing is moving or it said no totals.
+    pub left: Option<Left>,
 }
 
 impl Default for SyncView {
@@ -77,6 +88,7 @@ impl Default for SyncView {
             session_ended: false,
             reported: None,
             last_check_at: None,
+            left: None,
         }
     }
 }
@@ -142,10 +154,16 @@ impl EngineHost for ViewHost {
     fn event(&self, event: EngineEvent) {
         if let EngineEvent::Status(status) = &event {
             let (state, checked_at) = (status.status.state, status.status.last_tick_ok_at);
+            let left = status.status.activity.filter(|a| a.files_remaining > 0).map(|a| Left {
+                files: a.files_remaining,
+                bytes_left: a.bytes_total.saturating_sub(a.bytes_done),
+                bytes_total: a.bytes_total,
+            });
             self.cell.write(|view| {
                 view.offline = state == State::Offline;
                 view.reported = Some(state);
                 view.last_check_at = checked_at;
+                view.left = left;
             });
         }
         self.inner.event(event);

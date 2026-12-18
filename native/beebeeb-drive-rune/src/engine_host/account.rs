@@ -807,6 +807,17 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         }
     }
 
+    fn head_shown(&mut self) {
+        let turn = self.engine.session_turn();
+        if self.open()
+            && self.current(&self.overview).is_none()
+            && self.overview_reads.reading.is_none()
+            && self.overview_reads.asked_for != Some(turn)
+        {
+            self.read(Kind::Overview);
+        }
+    }
+
     fn closed(&mut self) {
         self.activity.closed();
         self.two_factor_status.closed();

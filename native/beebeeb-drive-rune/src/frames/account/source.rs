@@ -667,6 +667,9 @@ pub trait AccountSource {
     fn opened(&mut self, _pane: super::Pane) {}
     /// The window shows no account pane any more: nothing is read again until one opens.
     fn closed(&mut self) {}
+    /// The settings window shows (any page): its sidebar head needs the name and email, so a source that reads
+    /// them asks once per session when it holds none (a lock and an unlock drop them, and no account pane need open).
+    fn head_shown(&mut self) {}
     /// "Try again" on a pane that failed to load.
     fn reload(&mut self, _pane: super::Pane) {}
     /// The window's poll: take in what arrived, drop what belongs to a session that is over.

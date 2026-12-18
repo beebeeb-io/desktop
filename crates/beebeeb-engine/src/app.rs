@@ -988,6 +988,7 @@ impl<C: CredentialStores> Engine<C> {
                 view.offline = false;
                 view.reported = None;
                 view.last_check_at = None;
+                view.left = None;
             });
             let (token, key) = keys;
             *slot = Some(EngineRunner::spawn(

@@ -461,6 +461,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     // Save asked by a sign-out's question: wait for the editor, then sign out.
     let followed = security_overview::follow_save(s, tx);
     let now = showing(s);
+    let in_settings = matches!(s.shell.app.screen(), Screen::Settings(_));
     let ui = &mut s.account;
     let Some(source) = ui.source.as_mut() else {
         ui.told_open = None;
@@ -475,6 +476,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             // No account pane shows: the source reads nothing more until one opens.
             None => source.closed(),
         }
+    }
+    if now.is_none() && in_settings {
+        source.head_shown();
     }
     let pumped = source.pump();
     let call = source.call_answer();
