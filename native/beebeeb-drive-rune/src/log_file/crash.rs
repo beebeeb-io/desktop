@@ -137,8 +137,52 @@ pub fn attach_to_bundle(bundle: &Path, record: &CrashRecord) -> bool {
 /// The record found at start, before this run could write one ([`remember_pending`]); the window takes it once.
 static AT_START: std::sync::Mutex<Option<CrashRecord>> = std::sync::Mutex::new(None);
 
+/// File: `<log folder>/beebeeb-drive-running.txt`. Present while a run is alive; a clean end removes it, so one found
+/// at start means the last run was killed (SIGKILL, power loss) or crashed.
+pub const RUN_MARKER_NAME: &str = "beebeeb-drive-running.txt";
+
+/// Set once a quit began (menu, Cmd-Q, AppleEvent, logout, update install): a panic after that is teardown noise,
+/// not a crash, and writes no record.
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The quit began: panics from now on leave no crash record.
+pub fn note_quitting() {
+    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a quit began in this run.
+pub fn quitting() -> bool {
+    QUITTING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Start of a run: when the last run left its marker and no panic record, that run was killed, so a record for it is
+/// written; then this run's marker is laid down.
+pub fn begin_run(dir: &Path, version: &str, when: &str) {
+    let marker = dir.join(RUN_MARKER_NAME);
+    if marker.exists() && !dir.join(CRASH_FILE_NAME).exists() {
+        write(dir, &render(version, None, "", 0, when));
+    }
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(marker, "running\n");
+}
+
+/// The run ends the clean way: the marker goes.
+pub fn end_run_clean(dir: &Path) {
+    let _ = fs::remove_file(dir.join(RUN_MARKER_NAME));
+}
+
+/// The real app's clean end (called where the process ends after a quit).
+pub fn clean_end() {
+    note_quitting();
+    if let Some(dir) = super::dir() {
+        end_run_clean(dir);
+    }
+}
+
 /// Reads what a previous run left in `dir`, once, at start (right after the file log is installed).
 pub fn remember_pending(dir: &Path) {
+    let when = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    begin_run(dir, &crate::engine_host::settings::version_words(), &when);
     let found = take_pending(dir);
     *AT_START.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
 }
@@ -162,7 +206,7 @@ pub fn clear(dir: &Path) {
 pub fn install_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(dir) = super::dir() {
+        if let (Some(dir), false) = (super::dir(), quitting()) {
             let when = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             write(dir, &record_for(info, &when));
         }
