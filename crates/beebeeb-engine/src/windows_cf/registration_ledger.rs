@@ -3,8 +3,9 @@
 //! In a test build (the engine's own tests, or a crate that depends on it with `test-support`, such as the
 //! drive-rune tests) every registration this process makes is written down here: the Win32 one by path, the
 //! Explorer one by its Id. A temp folder that is gone means its test is over, so its registrations are removed:
-//! when the next registration is made, when a thread that registered ends, and by a once-a-second sweep. Without
-//! this the SyncRootManager key of every test root stays behind (263 of them on the build VM, 2026-12-18).
+//! when the next registration is made, and by a once-a-second sweep. Never from a thread's end: on Windows a
+//! thread-local destructor runs under the loader lock, where the sweep's COM calls or a helper thread deadlock.
+//! Without this the SyncRootManager key of every test root stays behind (263 on the build VM, 2026-12-18).
 //!
 //! Only what THIS process registered is ever removed, by its own Id and path: a registration that was already
 //! there (the lane app's, a real install's) is never written down, so it is never touched.
@@ -29,24 +30,11 @@ struct Entry {
 static LEDGER: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static WATCHER: std::sync::Once = std::sync::Once::new();
 
-thread_local! {
-    static THREAD_END: ThreadEnd = const { ThreadEnd };
-}
-
-/// Dropped when a thread that registered ends (a test's thread: its temp folder is already gone by then).
-struct ThreadEnd;
-impl Drop for ThreadEnd {
-    fn drop(&mut self) {
-        sweep_on_helper_thread();
-    }
-}
-
 fn lock() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn arm() {
-    THREAD_END.with(|_| {});
     WATCHER.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("sync-root-ledger".into())
@@ -97,16 +85,6 @@ pub(super) fn note_identity(path: &Path, identity: &'static EngineIdentity) {
 /// Was `path` registered with Cloud Files before this process touched it? Then it is not ours to remove.
 pub(super) fn already_registered(path: &Path) -> bool {
     super::registered_provider_name(path).is_ok()
-}
-
-fn sweep_on_helper_thread() {
-    // COM and WinRT are not safe to enter from a thread-local destructor: do it on a fresh thread.
-    if let Ok(handle) = std::thread::Builder::new()
-        .name("sync-root-ledger-sweep".into())
-        .spawn(sweep)
-    {
-        let _ = handle.join();
-    }
 }
 
 /// Remove every written-down registration whose folder no longer exists. Returns how many entries it removed.
