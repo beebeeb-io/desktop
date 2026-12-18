@@ -85,6 +85,12 @@ const SETTING_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600
 type SettingRead = ((SessionGeneration, String, String), std::time::Instant, PreviewSetting);
 static SETTING_READ: std::sync::Mutex<Option<SettingRead>> = std::sync::Mutex::new(None);
 
+/// How long the pane waits for the media list (its averages); the page's whole read is cut at `ACCOUNT_CALL_WITHIN`.
+#[cfg(not(test))]
+const MEDIA_FOR_THE_PANE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const MEDIA_FOR_THE_PANE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long one media read answers every asker of its session (dm-170).
 const MEDIA_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -380,7 +386,12 @@ impl<C: CredentialStores> Engine<C> {
                     error
                 })?;
                 // The averages come from the media read when it answers; the pane draws without them when it fails.
-                let states = self.shared_media_read(session, &api, false).await.ok();
+                // The averages are an extra: a media list that is slow must not turn the page's read into "offline"
+                // (the setting and the summary answered). It gets its own, shorter wait inside the call's.
+                let states = tokio::time::timeout(MEDIA_FOR_THE_PANE_WITHIN, self.shared_media_read(session, &api, false))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
                 Ok((setting, summary, states))
             })
             .map_err(from_call)?;
