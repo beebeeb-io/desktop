@@ -646,7 +646,18 @@ pub(crate) fn register_shell_sync_root_inner(
     let registered = existing_shell_registration(sync_root, provider);
     let step = shell_step(registered.as_ref().map(|v| v.as_deref()));
     if let ShellStep::Keep(status) = step {
-        if !register_over {
+        // win-38: a registration of another version is updated IN PLACE: Register over the existing Id
+        // replaces it, never an Unregister (which deletes the root's cloud-only placeholders). Measured on
+        // the Windows test machine (QA root): Register over an existing Id returns Ok, the version read
+        // back is the new one, and every placeholder and pin is unchanged. An unreadable version stays
+        // kept: nothing says it differs.
+        if status == "other_version_kept" {
+            tracing::info!(
+                registered = registered.as_ref().and_then(|v| v.as_deref()).unwrap_or(""),
+                current = provider.version,
+                "Explorer shell sync root registration version differs; updating it in place"
+            );
+        } else if !register_over {
             tracing::info!(status, "Explorer shell sync root already registered; kept as it is");
             return Ok(());
         }
@@ -764,8 +775,12 @@ pub(crate) fn register_shell_sync_root_inner(
             tracing::info!(
                 sync_root = %sync_root.display(),
                 shell_id = %id,
+                updated = matches!(step, ShellStep::Keep(_)),
                 "Explorer shell sync root registered (Status column + overlays + sidebar)"
             );
+            if matches!(step, ShellStep::Keep(_)) {
+                tracing::info!(sync_root = %sync_root.display(), "Explorer shell sync root registration updated");
+            }
             Ok(())
         }
         Err(e) => {
