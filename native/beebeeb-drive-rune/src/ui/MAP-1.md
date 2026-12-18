@@ -48,5 +48,5 @@ Modules 1–44, sorted by path.
 | `settings_card.rs` | A card on a settings pane (`.kit-card`): a raised panel for one thing that is not a list. | — |
 | `settings_controls.rs` | Controls the settings panes share beyond rows: buttons, the inline notice, the drop-down menu. | — |
 | `settings_dialog.rs` | A dialog over a settings pane (`.mk-scrim` + `.wn-dlg`), and the dialog-size button. | — |
-| `settings_list.rs` | Settings lists (`.kit-list`): a small heading, a card of rows, a foot note. | — |
-| `settings_list_tests.rs` | Settings lists in a runtime: each list numbers its own rows, a `roving_list` is one Tab stop that roves and type-selects, and a plain `list` | — |
+| `settings_grid.rs` | The settings kit of variant A (`design/desktop-settings-2026-12`, index.md "The grid" and "Text"): every page of Settings is built from thes | — |
+| `settings_grid_tests.rs` | The grid pinned (index.md "The grid"): on a rendered row the icon starts at 16, the text at 48, every End ends at -16 (a value in front of a | — |

@@ -38,9 +38,9 @@ Modules 138–175, sorted by path.
 | `thumbs_tests.rs` | The thumbnail store's own rules, without an engine call: how much it holds and what goes first. | — |
 | `trash.rs` | Trash on the real engine: [`EngineTrashSource`], the `TrashSource` of the running app. | — |
 | `tray.rs` | The flyout of the running app on the real engine (`frames::tray::on_engine` puts it in place of the board's fixture). | — |
-| `tray/tests.rs` | The flyout on the real engine (`EngineTraySource`): the host's fold of the engine's reports, what the state database says, and real engine h | — |
 | `viewer.rs` | An open file on the real engine: [`EngineViewerSource`], the `ViewerSource` of the running app. | — |
 | `viewer_change.rs` | The viewer's changes that leave the window's thread: Available offline and saving a text. | — |
 | `viewer_change_tests.rs` | Available offline and saving a text, against the engine of the test's own: the press is answered later, by `settled`, and only while it is s | — |
 | `viewer_edit_lock_tests.rs` | Review of #452 (P1-2): an edit kept open across a lock of the screen (Lock now, Windows' lock, the idle lock) is saved after the unlock, fro | — |
 | `viewer_find.rs` | Find in a PDF (DW-1506), from the PDF's own text. | — |
+| `viewer_find_tests.rs` | Find in a PDF (DW-1506) on PDFs built here (Helvetica, which the file names and does not carry; a few objects, an xref table). | — |

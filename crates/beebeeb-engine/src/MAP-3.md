@@ -25,7 +25,7 @@ Modules 70–108, sorted by path.
 | `source_census.rs` | The one walker the source censuses share: every `.rs` file of the engine crate (`crates/beebeeb-engine/src`), and, for the rules that hold f | — |
 | `source_pin.rs` | Test-only helper for the tests that read this crate's own source text. | — |
 | `staged_payload.rs` | Durable ownership of plaintext copies, including work cancelled before an upload session exists. | — |
-| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), KeptRow (3), KeptSummary (2), MarkKind (3), is_unreadable_mark, normalized_email, StaleCopy (8), StaleRanges (5), unlock_key_tag, BackupScanRow (4), ParkExit (5), ParkedSettle (2), … (+90 more) |
+| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), KeptRow (3), KeptSummary (2), MarkKind (3), is_unreadable_mark, normalized_email, StaleCopy (8), DeadPlaceWrite (5), OwnPlacement (4), PlaceRecorded (2), PlaceWrite (6), StaleRanges (5), … (+95 more) |
 | `state_paths.rs` | Where `state.db`, the lock and the device identity live, and the one-way move out of the legacy `.beebeeb` dir. | — |
 | `status_views.rs` | What the status surfaces list from the state database and the transfer board: the recent files, the overview's rows, the transfers a locked | — |
 | `surfaces.rs` | The parts of the shell's `surfaces` module the engine names: the connectivity and failure phases. | — |

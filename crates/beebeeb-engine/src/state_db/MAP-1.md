@@ -32,6 +32,7 @@ Modules 1–45, sorted by path.
 | `ops.rs` | The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`). | — |
 | `parked_exit.rs` | Task 2530 (wave 2, slice S3): the ways out of a parked upload that This PC's Sync history offers, beyond the stale base the conflict window | — |
 | `photo_folders.rs` | Photo sources' "Folders from Files" (DW-0604): one `sync_state` row per folder an account added, `photo_folder:{user id}:{file id}`, its val | — |
+| `place_writes.rs` | Drive-complete win-04: two records an in-app save needs, each written where the fact becomes true. | — |
 | `read_only.rs` | Why a state database could not be opened for reading only ([`StateDb::open_read_only`]): one reason per case a viewer tells apart. | — |
 | `reconcile.rs` | `reconcile` items split out of `state_db.rs`. | — |
 | `reconcile_tests/pass.rs` | The reconcile pass against a real database (tasks 1888 + 2226). | — |
@@ -50,4 +51,3 @@ Modules 1–45, sorted by path.
 | `test_hooks.rs` | Test-only hooks: failing landings and direct SQL (split out of `state_db.rs`). | — |
 | `thumbnail_flag.rs` | dc-168: the server's `has_thumbnail` of a row, kept in `files.has_thumbnail` with the `current_version` it was stored at (`files.has_thumbna | — |
 | `types.rs` | `types` items split out of `state_db.rs`. | — |
-| `types_surface.rs` | `types` items a surface reads (queue summary, selective-sync row, bandwidth point), split out of `types.rs` for the file-size ratchet. | — |

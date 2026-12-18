@@ -28,7 +28,7 @@ Modules 68–101, sorted by path.
 | `found_while_paused_tests.rs` | What the found-while-paused card shows, and what each press asks of the engine (a double records the asks). | — |
 | `guide.rs` | The first-time guide's "done" mark on the real engine (`frames::signin::setup::guide_marks`): once per account on this PC, kept in the accou | — |
 | `guide_tests.rs` | The first-time guide's mark on the real engine (`EngineGuideMarks`), against the engine's fake accounts on loopback and a local state databa | — |
-| `hello.rs` | The Windows Hello prompt as the lock binding asks for it: one seam, so the source that opens the screen lock (`signin::EngineSignInSource::b | HelloResult (4) |
+| `hello.rs` | The Windows Hello prompt as the lock binding asks for it: one seam, so the source that opens the screen lock (`signin::EngineSignInSource::b | HelloResult (5) |
 | `item_preview.rs` | An item's read-only Preview on the real engine ([`EngineItemPreview`], the `ItemPreviewSource` of the running app): the panel over Trash and | — |
 | `item_preview_tests.rs` | An item's read-only Preview on the engine seam (`Readers`, behind `EngineItemPreview`): the two doors. | — |
 | `launch.rs` | Every process the app starts is started under ONE lock (#460 review F11). | — |

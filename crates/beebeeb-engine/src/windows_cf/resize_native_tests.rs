@@ -103,7 +103,7 @@ fn win32_an_in_sync_copy_is_resized_with_the_dehydrate_flag() {
 /// followed by an update without it.
 #[test]
 fn win32_no_resize_path_uses_the_lossy_order() {
-    let source = include_str!("placeholders.rs").replace("\r\n", "\n");
+    let source = include_str!("placeholder_resize.rs").replace("\r\n", "\n");
     let start = source.find("pub fn resize_placeholder(").unwrap();
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
     let calls = body.matches("update(").count();
