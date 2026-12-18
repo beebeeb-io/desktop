@@ -113,6 +113,8 @@ impl Skin {
             enter: Some(self.action_index()),
             // The Mac sheet hangs from the title bar with no band behind its buttons; Windows keeps the card.
             attached: self == Skin::Mac,
+            // Both skins keep 20 from the card's edge, as the board draws (win-26).
+            side: Some(dialog::SETTINGS_SIDE),
             head: Head::Title {
                 title,
                 sub: sub.map(Sub::Wrap),
