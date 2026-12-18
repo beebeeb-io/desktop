@@ -1690,6 +1690,13 @@ impl OfficeView {
                 // The restarted helper's content ids start again at 0 on what it reopened.
                 HostEdit::Restored { at } => {
                     let content = self.held.replace(0);
+                    if let Some(tap) = &mut self.tap {
+                        tap.helper_restarted();
+                        // The flush stamps nothing from here: the restarted ids mean nothing against a saved version.
+                        if let Some(host) = self.host.get_mut() {
+                            host.set_flush_sink(tap.sink(false));
+                        }
+                    }
                     self.edit_out.push_back(EditAnswer::Restored { at, content });
                 }
                 HostEdit::ReadOnly => self.edit_out.push_back(EditAnswer::Stopped),
