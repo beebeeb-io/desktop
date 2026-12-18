@@ -21,7 +21,6 @@ use std::os::windows::io::AsRawHandle;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::*;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
 
 use super::poison::{identity_of_handle, keep_lost_pin, set_pin, set_pin_by_path, standard_info};
 use crate::engine_bridge::{ContentFingerprint, REFRESH_ORDER, RefreshStep};
@@ -218,7 +217,9 @@ unsafe fn refresh_under(
                 // The bytes are gone: a failure here leaves the older length, which the first fetch corrects (a
                 // failed fetch, then a resize), so it is logged, not undone.
                 // SAFETY: `handle` is open.
-                if let Err(e) = unsafe { set_current_metadata(handle, copy) } {
+                if let Err(e) =
+                    unsafe { super::placeholders::set_emptied_metadata(handle, copy.size_bytes, copy.modified_at) }
+                {
                     tracing::warn!(file_id = %copy.file_id, error = %e, "stale copy: emptied, but its new size was not set");
                 }
             }
@@ -253,34 +254,4 @@ pub(super) fn hash_through(file: &mut std::fs::File) -> Option<String> {
     let mut hasher = Sha256::new();
     std::io::copy(file, &mut hasher).ok()?;
     Some(format!("{:x}", hasher.finalize()))
-}
-
-/// The current version's size and time on the (empty) placeholder behind `handle`, marked in sync: the metadata IS
-/// the server's truth, never a local change. The FileIdentity is kept.
-///
-/// SAFETY: `handle` is open.
-unsafe fn set_current_metadata(handle: HANDLE, copy: &StaleCopy) -> windows::core::Result<()> {
-    let metadata = CF_FS_METADATA {
-        BasicInfo: FILE_BASIC_INFO {
-            CreationTime: 0,
-            LastAccessTime: 0,
-            LastWriteTime: super::placeholders::unix_to_filetime(copy.modified_at),
-            ChangeTime: 0,
-            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
-        },
-        FileSize: copy.size_bytes.max(0),
-    };
-    // SAFETY: the caller's contract; `metadata` outlives the call, which copies what it needs.
-    unsafe {
-        CfUpdatePlaceholder(
-            handle,
-            Some(&metadata as *const CF_FS_METADATA),
-            None,
-            0,
-            None,
-            CF_UPDATE_FLAG_MARK_IN_SYNC,
-            None,
-            None,
-        )
-    }
 }

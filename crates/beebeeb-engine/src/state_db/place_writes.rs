@@ -10,6 +10,14 @@
 //!   The landing of that write removes the row and records the bytes as the agreed content of the version it
 //!   became; a write that left the queue without landing leaves a row no op carries, which the next tick puts back
 //!   ([`StateDb::list_dead_place_writes`]).
+//! - **`own_placements`: a copy the engine placed itself and has not read back.** Written with the `place_writes`
+//!   row, under the handle that emptied the placeholder: the save's hash, and the size and write time the engine
+//!   left on the placeholder. While the file still has that size and write time nobody else has written to it, so
+//!   bytes at the place that are not that save's are the engine's own failed placement: never a change to send
+//!   (`engine_bridge::sync_folder_content`), and emptied by the poison step (`windows_cf::own_save::verify`). The
+//!   row outlives the landing: it goes when the place was read back whole, when someone else wrote to the file, or
+//!   with the file. (The data loss of 2026-12-17: the landing took a place nobody had read back for the save's
+//!   bytes, and the watcher then sent its broken bytes as the person's edit.)
 //!
 //! Nothing here is secret: ids, a content hash, a path inside the app's own staging folder, sizes and times.
 
@@ -30,6 +38,18 @@ pub struct PlaceWrite {
     pub size_bytes: i64,
     /// Unix seconds: the time the placeholder was given.
     pub modified_at: i64,
+}
+
+/// A copy in the sync folder that the engine placed itself and has not read back: see the module doc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPlacement {
+    pub file_id: String,
+    /// SHA-256 (hex) of the save the place was given.
+    pub hash: String,
+    /// The write time the engine left on the placeholder, in 100 ns ticks since 1970, and its size: the file's
+    /// content key (`windows_cf::poison::content_key`) for as long as nobody else writes to it.
+    pub write_ticks: i64,
+    pub size_bytes: i64,
 }
 
 /// What [`StateDb::record_place_write`] found.
@@ -74,6 +94,17 @@ pub(super) fn create_tables(conn: &Connection) -> Result<()> {
          AFTER DELETE ON files
          BEGIN
              DELETE FROM place_writes WHERE file_id = OLD.file_id;
+         END;
+         CREATE TABLE IF NOT EXISTS own_placements (
+             file_id TEXT PRIMARY KEY,
+             hash TEXT NOT NULL,
+             write_ticks INTEGER NOT NULL,
+             size_bytes INTEGER NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS files_own_placement_follows_delete
+         AFTER DELETE ON files
+         BEGIN
+             DELETE FROM own_placements WHERE file_id = OLD.file_id;
          END;",
     )
 }
@@ -117,6 +148,10 @@ pub(super) fn move_place_write_conn(conn: &Connection, provisional: &str, server
         "UPDATE OR REPLACE place_writes SET file_id = ?2 WHERE file_id = ?1",
         params![provisional, server],
     )?;
+    conn.execute(
+        "UPDATE OR REPLACE own_placements SET file_id = ?2 WHERE file_id = ?1",
+        params![provisional, server],
+    )?;
     Ok(())
 }
 
@@ -127,6 +162,15 @@ fn place_write_conn(conn: &Connection, file_id: &str) -> Result<Option<PlaceWrit
         place_write_from_row,
     )
     .optional()
+}
+
+fn own_placement_from_row(row: &rusqlite::Row<'_>) -> Result<OwnPlacement> {
+    Ok(OwnPlacement {
+        file_id: row.get(0)?,
+        hash: row.get(1)?,
+        write_ticks: row.get(2)?,
+        size_bytes: row.get(3)?,
+    })
 }
 
 fn place_write_from_row(row: &rusqlite::Row<'_>) -> Result<PlaceWrite> {
@@ -162,9 +206,15 @@ impl StateDb {
     /// exclusively): one transaction says what that means. The save is still queued, or left the queue without
     /// landing (its row is then put back by the next tick): its bytes are the place's. It landed meanwhile: the
     /// place is an empty copy of the version it became, as the stale-copy pass leaves one.
-    pub fn record_place_write(&self, write: &PlaceWrite) -> Result<PlaceRecorded> {
+    ///
+    /// `placed` is the content key the caller read through that handle, `(write time in ticks, size)`: with the
+    /// save's record goes the record of the engine's own placement ([`OwnPlacement`]), in the same transaction, so
+    /// no save is ever served into a place without it.
+    pub fn record_place_write(&self, write: &PlaceWrite, placed: (i64, i64)) -> Result<PlaceRecorded> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The place holds nothing now: an earlier placement's record has nothing left to describe.
+        tx.execute("DELETE FROM own_placements WHERE file_id = ?1", params![write.file_id])?;
         let landed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM landed_writes WHERE write_id = ?1)",
             params![write.write_id],
@@ -196,8 +246,43 @@ impl StateDb {
                 write.modified_at
             ],
         )?;
+        tx.execute(
+            "INSERT INTO own_placements (file_id, hash, write_ticks, size_bytes) VALUES (?1, ?2, ?3, ?4)",
+            params![write.file_id, write.hash, placed.0, placed.1],
+        )?;
         tx.commit()?;
         Ok(PlaceRecorded::Bound)
+    }
+
+    /// The engine's own placement at the place of `file_id` that nothing has read back yet, if one is recorded.
+    pub fn own_placement(&self, file_id: &str) -> Result<Option<OwnPlacement>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT file_id, hash, write_ticks, size_bytes FROM own_placements WHERE file_id = ?1",
+            params![file_id],
+            own_placement_from_row,
+        )
+        .optional()
+    }
+
+    /// Every recorded placement with its row's path, oldest first: what the tick reads back.
+    pub fn list_own_placements(&self) -> Result<Vec<(OwnPlacement, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT o.file_id, o.hash, o.write_ticks, o.size_bytes, f.path
+             FROM own_placements o JOIN files f ON f.file_id = o.file_id ORDER BY o.rowid",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((own_placement_from_row(row)?, row.get(4)?)))?;
+        rows.collect()
+    }
+
+    /// The record of the placement of `hash` at `file_id` goes (a later save's stays). `true`: it was there.
+    pub fn forget_own_placement(&self, file_id: &str, hash: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM own_placements WHERE file_id = ?1 AND hash = ?2",
+            params![file_id, hash],
+        )? == 1)
     }
 
     /// The record of `write_id` for `file_id` goes (another save's stays). `true`: it was there.
@@ -223,6 +308,8 @@ impl StateDb {
         if removed != 1 {
             return Ok(false);
         }
+        // The place holds nothing and is the row's version again: what it is fetched next is the server's.
+        tx.execute("DELETE FROM own_placements WHERE file_id = ?1", params![dead.file_id])?;
         tx.execute(
             "UPDATE files SET
                  minted_object_version_id = CASE WHEN size_bytes = ?2 THEN current_object_version_id ELSE NULL END,
@@ -303,7 +390,10 @@ mod tests {
             "INSERT INTO operation_queue (op_id, kind, file_id, write_id) VALUES ('op', 'upload_version', 'f', 'w1')",
         )
         .unwrap();
-        assert_eq!(db.record_place_write(&write("w1")).unwrap(), PlaceRecorded::Bound);
+        assert_eq!(
+            db.record_place_write(&write("w1"), (7, 12)).unwrap(),
+            PlaceRecorded::Bound
+        );
         assert_eq!(db.place_write("f").unwrap(), Some(write("w1")));
         assert!(db.list_dead_place_writes().unwrap().is_empty());
         db.test_execute("DELETE FROM operation_queue WHERE op_id = 'op'")
@@ -312,10 +402,19 @@ mod tests {
         assert_eq!(dead.len(), 1);
         assert_eq!((dead[0].write.clone(), dead[0].current_size_bytes), (write("w1"), 10));
         // A later save took the place: the earlier write's revert writes nothing.
-        assert_eq!(db.record_place_write(&write("w2")).unwrap(), PlaceRecorded::Bound);
+        assert_eq!(
+            db.record_place_write(&write("w2"), (8, 12)).unwrap(),
+            PlaceRecorded::Bound
+        );
         assert!(!db.record_place_write_reverted(&write("w1"), 10).unwrap());
+        assert_eq!(
+            db.own_placement("f").unwrap().map(|own| own.hash),
+            Some("hash-w2".to_string())
+        );
         assert!(db.record_place_write_reverted(&write("w2"), 10).unwrap());
         assert_eq!(db.place_write("f").unwrap(), None);
+        // The place went back to the row's version: nothing of the engine's own is left to read back.
+        assert_eq!(db.own_placement("f").unwrap(), None);
         assert_eq!(db.get_file("f").unwrap().unwrap().status, FileStatus::CloudOnly);
     }
 
@@ -325,9 +424,64 @@ mod tests {
         let (_dir, db) = db();
         db.test_execute("INSERT INTO landed_writes (write_id, file_id, version, landed_at) VALUES ('w1', 'f', 4, 1)")
             .unwrap();
-        assert_eq!(db.record_place_write(&write("w1")).unwrap(), PlaceRecorded::Landed);
+        assert_eq!(
+            db.record_place_write(&write("w1"), (7, 12)).unwrap(),
+            PlaceRecorded::Landed
+        );
         assert_eq!(db.place_write("f").unwrap(), None);
+        assert_eq!(db.own_placement("f").unwrap(), None);
         assert_eq!(db.landed_write_version("w1").unwrap(), Some(4));
         assert_eq!(db.landed_write_version("other").unwrap(), None);
+    }
+
+    /// The record of the engine's own placement is written with the save's, outlives the save's landing (nothing
+    /// has read the place back yet), is replaced by the next save's, and goes only for the save it names, or with
+    /// the file.
+    #[test]
+    fn the_record_of_an_own_placement_outlives_the_landing_and_goes_with_its_save_or_its_file() {
+        let (_dir, db) = db();
+        assert_eq!(
+            db.record_place_write(&write("w1"), (17_000, 12)).unwrap(),
+            PlaceRecorded::Bound
+        );
+        let own = OwnPlacement {
+            file_id: "f".into(),
+            hash: "hash-w1".into(),
+            write_ticks: 17_000,
+            size_bytes: 12,
+        };
+        assert_eq!(db.own_placement("f").unwrap(), Some(own.clone()));
+        assert_eq!(
+            db.list_own_placements().unwrap(),
+            vec![(own.clone(), "a.docx".to_string())]
+        );
+        // The landing takes the save's record; the placement's stays until the place is read back.
+        {
+            let conn = db.0.lock().unwrap();
+            assert_eq!(land_write_conn(&conn, "w1", "f", "f", 4, 1).unwrap(), Some(write("w1")));
+        }
+        assert_eq!(db.place_write("f").unwrap(), None);
+        assert_eq!(db.own_placement("f").unwrap(), Some(own));
+        // A read-back of an earlier save's placement never removes a later save's record.
+        assert_eq!(
+            db.record_place_write(&write("w2"), (18_000, 12)).unwrap(),
+            PlaceRecorded::Bound
+        );
+        assert!(!db.forget_own_placement("f", "hash-w1").unwrap());
+        assert_eq!(db.own_placement("f").unwrap().map(|own| own.write_ticks), Some(18_000));
+        // A landing that swaps the file's id takes the record along.
+        {
+            let conn = db.0.lock().unwrap();
+            move_place_write_conn(&conn, "f", "server-id").unwrap();
+        }
+        assert_eq!(db.own_placement("f").unwrap(), None);
+        assert!(db.forget_own_placement("server-id", "hash-w2").unwrap());
+        // With the file: its row's delete takes the record.
+        assert_eq!(
+            db.record_place_write(&write("w3"), (19_000, 12)).unwrap(),
+            PlaceRecorded::Bound
+        );
+        db.test_execute("DELETE FROM files WHERE file_id = 'f'").unwrap();
+        assert_eq!(db.own_placement("f").unwrap(), None);
     }
 }

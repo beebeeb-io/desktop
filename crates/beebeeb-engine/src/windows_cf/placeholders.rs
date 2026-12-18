@@ -1275,11 +1275,13 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
     // Marked in sync only when it already was. A placeholder out of sync may hold
     // local writes in ranges the failed fetch did not cover; marking it in sync would let the
     // platform free them.
-    let flags = if placeholder_in_sync(path) == Some(true) {
-        CF_UPDATE_FLAG_MARK_IN_SYNC
-    } else {
-        CF_UPDATE_FLAG_NONE
-    };
+    // In sync: with the dehydrate flag first ([`set_emptied_metadata`]: a file that was fetched once and freed, given
+    // a smaller size without it, got the last page of its next fetch as zeros). What an in-sync placeholder holds is
+    // the server's, of the version the failed fetch just found replaced (the caller marked it mixed), and the next
+    // fetch brings the current version whole. A kept file is unpinned for the update (below); where the platform
+    // still refuses the flag, the size goes in as it always did, with a warning. Out of sync nothing may be freed, so
+    // the size goes in alone.
+    let in_sync = placeholder_in_sync(path) == Some(true);
     let path_wide: Vec<u16> = path
         .to_string_lossy()
         .encode_utf16()
@@ -1312,25 +1314,62 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
             FileSize: true_size_bytes.max(0),
         };
 
-        let result = CfUpdatePlaceholder(
-            handle,
-            Some(&metadata as *const CF_FS_METADATA),
-            // Keep the existing FileIdentity blob (the UTF-8 file_id) — passing
-            // None means "do not touch the identity".
-            None,
-            0,
-            // No dehydrate range. The failed fetch delivered nothing, but ranges an
-            // earlier fetch put on disk may stay (task 1640 review F1/F8): the caller
-            // marks the file's local content mixed before this resize.
-            None,
-            // MARK_IN_SYNC (when it was in sync): the corrected metadata IS the latest
-            // truth, so don't let Windows read the resize as a local modification.
-            flags,
-            None,
-            None,
-        );
+        let update = |flags: CF_UPDATE_FLAGS| {
+            CfUpdatePlaceholder(
+                handle,
+                Some(&metadata as *const CF_FS_METADATA),
+                // Keep the existing FileIdentity blob (the UTF-8 file_id) — passing
+                // None means "do not touch the identity".
+                None,
+                0,
+                // No dehydrate range. The failed fetch delivered nothing, but ranges an
+                // earlier fetch put on disk may stay (task 1640 review F1/F8): the caller
+                // marks the file's local content mixed before this resize.
+                None,
+                flags,
+                None,
+                None,
+            )
+        };
+        // A file kept on this PC: the update writes FILE_ATTRIBUTE_NORMAL, which drops its pin (measured
+        // 2026-12-18: a size correction left a kept file unpinned), and with the dehydrate flag the platform
+        // refuses a pinned file (0x80070188). So the pin comes off for the update and goes back right after it,
+        // as the stale-copy refresh does; a pin the handle cannot put back is set by path once it is closed.
+        let win32 = CfReferenceProtectedHandle(handle)
+            .as_bool()
+            .then(|| CfGetWin32HandleFromProtectedHandle(handle));
+        let pin = win32
+            .and_then(super::poison::standard_info)
+            .map(|(pin, _)| pin)
+            .filter(|pin| *pin != CF_PIN_STATE_UNSPECIFIED);
+        if let (Some(win32), Some(_)) = (win32, pin) {
+            let _ = super::poison::set_pin(win32, CF_PIN_STATE_UNSPECIFIED);
+        }
+        let result = if in_sync {
+            // MARK_IN_SYNC: the corrected metadata IS the latest truth, so don't let Windows read the
+            // resize as a local modification.
+            update(EMPTIED_UPDATE_FLAGS).or_else(|e| {
+                // As before the fix: the next fetch of a smaller size may lose its last page, so it is said.
+                tracing::warn!(error = %e, reason = "dehydrate", "resize: the platform refused to empty the copy; the size went in without it");
+                update(CF_UPDATE_FLAG_MARK_IN_SYNC)
+            })
+        } else {
+            update(CF_UPDATE_FLAG_NONE)
+        };
+        let pin_lost = match (win32, pin) {
+            (Some(win32), Some(pin)) if !super::poison::set_pin(win32, pin) => Some(pin),
+            _ => None,
+        };
+        if win32.is_some() {
+            CfReleaseProtectedHandle(handle);
+        }
 
         CfCloseHandle(handle);
+        if let Some(pin) = pin_lost
+            && !super::poison::set_pin_by_path(path, pin)
+        {
+            tracing::warn!("resize: the pin could not be put back");
+        }
 
         if let Err(e) = result {
             // ERROR_NOT_A_CLOUD_FILE (0x80070178) — the path isn't a placeholder
@@ -1348,6 +1387,56 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
     tracing::debug!(true_size_bytes, "resized cloud placeholder to decrypted length");
     Ok(())
 }
+
+/// `size_bytes` and `modified_at` on the EMPTY placeholder behind `handle`, marked in sync (it stands for content
+/// this PC or the server holds whole). The FileIdentity is kept. The ONE way the engine gives an emptied placeholder
+/// another size: the stale-copy and stale-ranges passes and the place of a save made in the app all call it.
+///
+/// The size goes in with `CF_UPDATE_FLAG_DEHYDRATE`, in the same call. Measured on Windows 11 (the data loss of
+/// 2026-12-17, `board/evidence/drive-complete/win/a-docx/dataloss/`): a placeholder that held bytes once and is then
+/// given a SMALLER size by an update without that flag stores the last, partial 4 KiB page of its next fetch as
+/// zeros, while every transfer succeeds and the platform reports the file wholly on disk (every size that is not a
+/// multiple of 4096: 17611 to 17525, 47 to 11, 9000000 to 17525; right after `CfDehydratePlaceholder` or long after
+/// the file was freed). With the flag the next fetch is whole: after a `CfDehydratePlaceholder` or without one,
+/// larger, smaller or the same size, and for a placeholder that never held bytes (26 of 26 size pairs each).
+///
+/// The flag asks what the callers have anyway: an exclusive handle (the platform does not check it), no pin, and
+/// nothing on disk that the platform could lose (they checked that nothing is).
+///
+/// SAFETY: `handle` is open, exclusively.
+pub(super) unsafe fn set_emptied_metadata(
+    handle: windows::Win32::Foundation::HANDLE,
+    size_bytes: i64,
+    modified_at: i64,
+) -> windows::core::Result<()> {
+    let metadata = CF_FS_METADATA {
+        BasicInfo: FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: unix_to_filetime(modified_at),
+            ChangeTime: 0,
+            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+        },
+        FileSize: size_bytes.max(0),
+    };
+    // SAFETY: the caller's contract; `metadata` outlives the call, which copies what it needs.
+    unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            Some(&metadata as *const CF_FS_METADATA),
+            None,
+            0,
+            None,
+            EMPTIED_UPDATE_FLAGS,
+            None,
+            None,
+        )
+    }
+}
+
+/// The flags of [`set_emptied_metadata`]: never without the dehydrate flag (see there).
+pub(super) const EMPTIED_UPDATE_FLAGS: CF_UPDATE_FLAGS =
+    CF_UPDATE_FLAGS(CF_UPDATE_FLAG_MARK_IN_SYNC.0 | CF_UPDATE_FLAG_DEHYDRATE.0);
 
 /// Number of seconds between the Windows FILETIME epoch (1601-01-01) and
 /// the Unix epoch (1970-01-01).

@@ -520,6 +520,11 @@ pub enum SyncFolderContent {
     Changed { base: Option<i64> },
     /// No agreed content is recorded (a file hydrated before task 1640).
     Unknown,
+    /// The bytes are the engine's own and not what it meant to place: it gave this copy a save made in the app
+    /// (`own_placements`), nobody has written to the file since (it still has the size and write time the engine
+    /// left on it), and its bytes are not that save's. A placement that failed: never a change, so never sent;
+    /// never agreed, so never marked in sync. Windows empties it (`windows_cf::own_save::verify`).
+    OwnPlacement,
 }
 
 /// Task 2204 S0.4: a Windows rename is sent this long after it is queued, so a safe save

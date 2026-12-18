@@ -18,7 +18,6 @@ use std::path::Path;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::*;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
 
 use super::poison::{identity_of_handle, standard_info};
 use crate::state_db::{StaleRanges, StateDb};
@@ -86,7 +85,7 @@ unsafe fn wipe_under(db: &StateDb, stale: &StaleRanges, handle: HANDLE, seq_befo
     // The bytes are gone: a failure here leaves the older length, which the first fetch corrects (a failed fetch,
     // then a resize), so it is logged, not undone.
     // SAFETY: `handle` is open.
-    if let Err(e) = unsafe { set_current_metadata(handle, stale) } {
+    if let Err(e) = unsafe { super::placeholders::set_emptied_metadata(handle, stale.size_bytes, stale.modified_at) } {
         tracing::warn!(file_id = %stale.file_id, error = %e, "stale ranges: emptied, but the new size was not set");
     }
     match db.record_stale_ranges_wiped(stale, seq_before) {
@@ -101,35 +100,5 @@ unsafe fn wipe_under(db: &StateDb, stale: &StaleRanges, handle: HANDLE, seq_befo
             tracing::warn!(file_id = %stale.file_id, error = %e, "stale ranges: emptied, but the row was not written");
             Wiped::Later("row")
         }
-    }
-}
-
-/// The current version's size and time on the (empty) placeholder behind `handle`, marked in sync (the server's
-/// truth, never a local change). The FileIdentity is kept.
-///
-/// SAFETY: `handle` is open.
-unsafe fn set_current_metadata(handle: HANDLE, stale: &StaleRanges) -> windows::core::Result<()> {
-    let metadata = CF_FS_METADATA {
-        BasicInfo: FILE_BASIC_INFO {
-            CreationTime: 0,
-            LastAccessTime: 0,
-            LastWriteTime: super::placeholders::unix_to_filetime(stale.modified_at),
-            ChangeTime: 0,
-            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
-        },
-        FileSize: stale.size_bytes.max(0),
-    };
-    // SAFETY: the caller's contract; `metadata` outlives the call, which copies what it needs.
-    unsafe {
-        CfUpdatePlaceholder(
-            handle,
-            Some(&metadata as *const CF_FS_METADATA),
-            None,
-            0,
-            None,
-            CF_UPDATE_FLAG_MARK_IN_SYNC,
-            None,
-            None,
-        )
     }
 }

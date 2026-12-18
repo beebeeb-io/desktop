@@ -588,6 +588,9 @@ impl EngineBridge {
                 self.release_unsent_edit(&existing.file_id);
                 return LocalPathVerdict::Skip;
             }
+            // The engine's own placement of a save made in the app, and not that save's bytes: never an edit, so
+            // never sent and never held as one. Its own pass empties it; the next look judges what is there then.
+            Ok(SyncFolderContent::OwnPlacement) => return LocalPathVerdict::Skip,
             Err(e) => {
                 tracing::warn!(file_id = %existing.file_id, error = %e, "sync folder: could not compare a synced file with its agreed content");
                 return LocalPathVerdict::Skip;
