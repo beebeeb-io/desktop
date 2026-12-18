@@ -302,7 +302,7 @@ fn symbol(icon: &'static Icon, red: bool, t: &Theme) -> El {
         .w(g::grid::SYMBOL)
         .h(g::grid::SYMBOL)
         .center()
-        .radius(10.0)
+        .radius(g::grid::CARD_RADIUS)
         .fill(fill)
         .child(kit::glyph("summary-sync-symbol-icon", icon, 20.0, ink))
 }
