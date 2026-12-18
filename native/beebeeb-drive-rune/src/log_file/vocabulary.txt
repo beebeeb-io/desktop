@@ -1370,6 +1370,7 @@ up
 update
 updated
 updates
+updating
 upgrade
 upload
 upload-staging
