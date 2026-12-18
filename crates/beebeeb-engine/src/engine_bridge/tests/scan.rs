@@ -1,6 +1,29 @@
 //! `scan` engine tests, split out of `engine_bridge.rs`.
 
 use super::*;
+
+/// Win-30: on Windows another process (the virus scanner, the search indexer) may hold a file the test just wrote
+/// for a moment, and a rename or delete is then refused (`ERROR_SHARING_VIOLATION`, 32). The test's own step is
+/// retried for up to five seconds; anything else fails at once.
+fn when_free(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match step() {
+            Err(e) if e.raw_os_error() == Some(32) && cfg!(windows) && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn rename_when_free(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    when_free(|| std::fs::rename(from.as_ref(), to.as_ref()))
+}
+
+fn remove_when_free(path: impl AsRef<Path>) -> std::io::Result<()> {
+    when_free(|| std::fs::remove_file(path.as_ref()))
+}
 /// Every start of 0.8.17 on the maintainer's PC wrote one WARN line per held file of unknown content
 /// (28,224 in ~100 s), burying every other warning. Each held edit is listed for review (task 2190), so
 /// the log needs only the count: one line for a pass that holds new edits, the per-file line at DEBUG,
@@ -192,7 +215,7 @@ async fn regression_2229_a_settled_file_is_classified_again_only_when_it_or_its_
     // An atomic save: the new bytes written elsewhere, then renamed over the file.
     let saved = sync_root.join("kept.txt.part");
     std::fs::write(&saved, b"saved by an editor").unwrap();
-    std::fs::rename(&saved, &local).unwrap();
+    rename_when_free(&saved, &local).unwrap();
     assert_eq!(
         regression_2229_pass(&bridge, &sync_root, &mut memo),
         (1, 0),
@@ -506,7 +529,7 @@ async fn task_2204_rename_then_a_new_file_at_the_old_name(window: Task2204Window
         );
     }
     let renamed_id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
-    std::fs::rename(&a, &b).unwrap();
+    rename_when_free(&a, &b).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &b).await;
     assert_eq!(
         bridge.db.get_file_by_path("b.txt").unwrap().map(|row| row.file_id),
@@ -610,7 +633,7 @@ async fn task_2204_the_pull_holds_a_renamed_row() {
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
-    std::fs::rename(&a, &b).unwrap();
+    rename_when_free(&a, &b).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &b).await;
     let mk = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
     let snapshot_row = |name: &str| {
@@ -686,17 +709,17 @@ async fn task_2204_an_excel_save_is_an_edit_of_the_file() {
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.xlsx").unwrap().unwrap().file_id;
-    std::fs::rename(&original, &hex).unwrap();
+    rename_when_free(&original, &hex).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &original, &hex).await;
     std::fs::write(&temp, b"version two, longer").unwrap();
-    std::fs::rename(&temp, &original).unwrap();
+    rename_when_free(&temp, &original).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &temp, &original).await;
     assert_eq!(
         regression_1640_uploads_queued_for(&bridge, "a.xlsx"),
         0,
         "the new bytes wait while the rename is unsent"
     );
-    std::fs::remove_file(&hex).unwrap();
+    remove_when_free(&hex).unwrap();
     crate::watcher::handle_delete(&bridge, &sync_root, &hex).await;
     crate::watcher::run_one_scan(&bridge, &sync_root);
     let row = bridge
@@ -748,9 +771,9 @@ async fn task_2204_a_delete_after_a_rename_or_a_swap_is_a_delete() {
     // Rename, then delete.
     let gone = id("gone.txt");
     let (g, g2) = (sync_root.join("gone.txt"), sync_root.join("gone2.txt"));
-    std::fs::rename(&g, &g2).unwrap();
+    rename_when_free(&g, &g2).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &g, &g2).await;
-    std::fs::remove_file(&g2).unwrap();
+    remove_when_free(&g2).unwrap();
     crate::watcher::handle_delete(&bridge, &sync_root, &g2).await;
     assert_eq!(trashes(&gone), 1, "a rename then a delete is a delete");
     // A manual swap: report -> old, final -> report, delete old.
@@ -760,11 +783,11 @@ async fn task_2204_a_delete_after_a_rename_or_a_swap_is_a_delete() {
         sync_root.join("old.txt"),
         sync_root.join("final.txt"),
     );
-    std::fs::rename(&r, &old).unwrap();
+    rename_when_free(&r, &old).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &r, &old).await;
-    std::fs::rename(&f, &r).unwrap();
+    rename_when_free(&f, &r).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &f, &r).await;
-    std::fs::remove_file(&old).unwrap();
+    remove_when_free(&old).unwrap();
     crate::watcher::handle_delete(&bridge, &sync_root, &old).await;
     assert_eq!(trashes(&report), 1, "the old report is deleted");
     assert_eq!(id("report.txt"), fin, "the final file holds the name");
@@ -788,7 +811,7 @@ async fn task_2204_a_queued_hydrate_follows_the_rename() {
                  VALUES ('hydrate-a', 'hydrate_file', '{id}', 'a.txt', '{{}}', 0, 25)"
         ))
         .unwrap();
-    std::fs::rename(&a, &b).unwrap();
+    rename_when_free(&a, &b).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &b).await;
     assert_eq!(
         bridge
@@ -824,12 +847,12 @@ async fn task_2204_a_safe_save_of_a_file_of_unknown_content_keeps_the_delete() {
             "UPDATE files SET local_hash = NULL, fetched_min_version = -1 WHERE file_id = '{id}'"
         ))
         .unwrap();
-    std::fs::rename(&original, &hex).unwrap();
+    rename_when_free(&original, &hex).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &original, &hex).await;
     std::fs::write(&temp, b"version two, longer").unwrap();
-    std::fs::rename(&temp, &original).unwrap();
+    rename_when_free(&temp, &original).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &temp, &original).await;
-    std::fs::remove_file(&hex).unwrap();
+    remove_when_free(&hex).unwrap();
     crate::watcher::handle_delete(&bridge, &sync_root, &hex).await;
     let ops = bridge.db.list_operations_for_file(&id).unwrap();
     assert!(
@@ -879,7 +902,7 @@ async fn task_2204_an_edit_queued_before_a_rename_lands_first() {
         1,
         "precondition: the edit backs off (30 s)"
     );
-    std::fs::rename(&a, &b).unwrap();
+    rename_when_free(&a, &b).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &b).await;
     bridge
         .process_due_operations(&sync_root, t0 + RENAME_SETTLE_SECS + 1)
@@ -925,9 +948,9 @@ async fn task_2204_a_trash_after_a_rename_waits_for_it() {
     crate::watcher::run_one_scan(&bridge, &sync_root);
     drain_upload_queue(&bridge, &sync_root).await;
     let id = bridge.db.get_file_by_path("a.txt").unwrap().unwrap().file_id;
-    std::fs::rename(&a, &b).unwrap();
+    rename_when_free(&a, &b).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &b).await;
-    std::fs::remove_file(&b).unwrap();
+    remove_when_free(&b).unwrap();
     crate::watcher::handle_delete(&bridge, &sync_root, &b).await;
     bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
     assert!(
@@ -985,14 +1008,14 @@ async fn task_2204_folders_replaces_and_unresolved_parents_are_not_rekeyed() {
     let row = |path: &str| bridge.db.get_file_by_path(path).unwrap();
     // A rename onto a tracked file.
     let (a, t) = (sync_root.join("a.txt"), sync_root.join("t.txt"));
-    std::fs::remove_file(&t).unwrap();
-    std::fs::rename(&a, &t).unwrap();
+    remove_when_free(&t).unwrap();
+    rename_when_free(&a, &t).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &a, &t).await;
     assert!(row("a.txt").is_some(), "a replace keeps today's behaviour (no re-key)");
     // A move into a folder that has no row yet.
     let (m, moved) = (sync_root.join("m.txt"), sync_root.join("newdir").join("m.txt"));
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-    std::fs::rename(&m, &moved).unwrap();
+    rename_when_free(&m, &moved).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &m, &moved).await;
     assert!(row("m.txt").is_some(), "an unresolved parent keeps today's behaviour");
     // A folder.
@@ -1000,7 +1023,7 @@ async fn task_2204_folders_replaces_and_unresolved_parents_are_not_rekeyed() {
     std::fs::create_dir_all(&f).unwrap();
     bridge.ensure_local_folder(&sync_root, &f).expect("a folder row");
     assert!(row("f").unwrap().is_dir(), "precondition: a folder row");
-    std::fs::rename(&f, &g).unwrap();
+    rename_when_free(&f, &g).unwrap();
     crate::watcher::handle_rename(&bridge, &sync_root, &f, &g).await;
     assert!(row("f").is_some(), "a folder keeps today's behaviour");
 }
