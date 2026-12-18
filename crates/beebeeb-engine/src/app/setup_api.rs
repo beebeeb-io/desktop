@@ -241,7 +241,11 @@ impl<C: CredentialStores> Engine<C> {
             if slot.as_ref().is_some_and(|runner| runner.is_running()) {
                 return Err(LostFolderRefused::Running);
             }
-            move_state_db_aside(&self.config.state_dir).map_err(|_| LostFolderRefused::Failed)?;
+            self.forget_kept_read_handles();
+            move_state_db_aside(&self.config.state_dir).map_err(|error| {
+                tracing::warn!(error, "the local list of the lost folder was not moved aside");
+                LostFolderRefused::Failed
+            })?;
             DesktopConfig::update_for(self.identity, |config| {
                 config.sync_root = None;
                 if reopen_setup {

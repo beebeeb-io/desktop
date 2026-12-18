@@ -193,10 +193,13 @@ pub fn reopen_after_sign_in_without_folder<E: SetupEngine>(engine: &E, first_run
         Some(_turn) => engine.release_lost_folder(true),
         None => return,
     };
-    if released.is_ok() {
-        first_run.reopen();
-        engine.wake();
-        log("lost folder: after the sign-in the folder step asks again");
+    match released {
+        Ok(()) => {
+            first_run.reopen();
+            engine.wake();
+            log("lost folder: after the sign-in the folder step asks again");
+        }
+        Err(refused) => log(format!("lost folder: after the sign-in, not let go of ({})", refused.kind())),
     }
 }
 
