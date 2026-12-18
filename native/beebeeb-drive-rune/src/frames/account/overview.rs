@@ -23,7 +23,7 @@ use crate::State;
 use rune::{el, row as hrow, El};
 
 use super::sign_out::{self, SigningOut};
-use super::source::{AccountSource, PaneState, Plan, ProductKind, ProductState};
+use super::source::{AccountSource, Deletion, PaneState, Plan, ProductKind, ProductState};
 use super::{plan, Dialog, Pane};
 
 /// What Account says of itself: its notices and states are these words, nowhere else.
@@ -276,7 +276,15 @@ fn leaving(source: &dyn AccountSource, products: &[(ProductKind, ProductState)],
                     .danger(),
                 t,
             )
-            .on_press(|s: &mut State| super::go(s, "DW-A58")),
+            .on_press(|s: &mut State| {
+                // With a deletion pending the row keeps the way to Cancel (DW-A81) or Undo (DW-A82).
+                let frame = match s.account.source.as_deref().map(|source| source.deletion()) {
+                    Some(Deletion::LinkSent) => "DW-A81",
+                    Some(Deletion::Scheduled { .. }) => "DW-A82",
+                    _ => "DW-A58",
+                };
+                super::go(s, frame)
+            }),
         );
     }
     (!rows.is_empty()).then(|| group("group-account-leaving", Some("Sign out and delete"), rows, None, t))
