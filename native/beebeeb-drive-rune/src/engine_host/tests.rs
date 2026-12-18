@@ -934,8 +934,13 @@ fn folder_route_ops_are_refused_by_the_sync_guard_not_by_missing_state() {
         "0 filesystem changes in the sync root (the guard blocked everything)"
     );
 
-    // Clean up: remove the sync root so subsequent runs start clean.
-    let _ = std::fs::remove_dir_all(&sync_root);
+    // Clean up: remove the sync root so subsequent runs start clean, but only one inside this run's sandbox. Before
+    // the sandboxed home (f583522a7) this was the real `<home>\Beebeeb Test`, and a Windows run deleted the lane
+    // app's sync folder (VM 401, 2026-12-18): a test never deletes a folder it did not make.
+    let sandbox = beebeeb_engine::test_sandbox::dir("home").unwrap();
+    if sandbox.parent().is_some_and(|root| sync_root.starts_with(root)) {
+        let _ = std::fs::remove_dir_all(&sync_root);
+    }
 }
 
 /// R4: the menu's and the tray's Open in File Explorer (the shell-side action) ask for the sync root and refuse as
