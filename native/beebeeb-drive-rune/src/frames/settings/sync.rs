@@ -709,6 +709,7 @@ fn turn_off(not_uploaded: Option<&(u32, String)>, finder_mode: bool, t: &Theme) 
                 sub: &says,
             },
             foot: dialog::Foot::Even(foot),
+            side: Some(dialog::SETTINGS_SIDE),
             ..dialog::Dialog::new(
                 "dlg",
                 concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!()),
@@ -780,7 +781,7 @@ fn repair_question(t: &Theme) -> El {
             }),
         dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::alert(
+    dialogs::pane::alert(
         REPAIR_ROW,
         380.0,
         notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),
@@ -804,7 +805,7 @@ fn restart_question(t: &Theme) -> El {
             }),
         dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::alert(
+    dialogs::pane::alert(
         RESTART_ROW,
         380.0,
         notices::tile(0, Tone::Neutral, &ic::SYNC, t),

@@ -165,6 +165,7 @@ fn sheet(name: &str, sub: Option<&str>, body: Vec<El>, cancel: El, action: El, t
     let d = dlg::Dialog {
         enter: None,
         attached: skin == Skin::Mac,
+        side: Some(dlg::SETTINGS_SIDE),
         head: Head::Title {
             title: name,
             sub: sub.map(Sub::Wrap),

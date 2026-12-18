@@ -871,7 +871,7 @@ fn stop_folder(folder: &Folder, t: &Theme) -> El {
     skin::current()
         .dialog(
             &title,
-            420.0,
+            480.0,
             &title,
             Some(&format!(
                 "New changes in {} stop backing up. {kept} can stay in Backups or go to Trash.",
@@ -912,7 +912,7 @@ fn stop_folder_password(ui: &BackupsUi, folder: &Folder, t: &Theme) -> El {
     skin::current()
         .dialog(
             &title,
-            420.0,
+            440.0,
             &title,
             Some(&words),
             password_body(STOP_PASSWORD_KEY, ui.stop_refusal(), ui, t),
@@ -956,7 +956,7 @@ fn delete_device(ui: &BackupsUi, device: &Device, t: &Theme) -> El {
     skin::current()
         .dialog(
             "Delete this backup?",
-            420.0,
+            440.0,
             "Delete this backup?",
             Some(&words),
             password_body(PASSWORD_KEY, ui.delete_refusal(), ui, t),

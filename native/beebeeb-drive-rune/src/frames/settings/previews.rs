@@ -954,7 +954,7 @@ fn apply_question(ui: &SettingsUi, p: &Previews, t: &Theme) -> El {
             .on_press(|s: &mut State| s.settings.apply_previews()),
         dialogs::button(2, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dismiss_apply()),
     ];
-    dialogs::dialog(
+    dialogs::pane::dialog(
         "Apply new previews",
         440.0,
         &format!("Apply {} to {} photos?", name(size, format), p.photos),
@@ -1011,7 +1011,7 @@ fn limit_dialog(ui: &SettingsUi, p: Option<&Previews>, t: &Theme) -> El {
             }),
         dialogs::button(2, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::dialog(
+    dialogs::pane::dialog(
         "Limit for saved copies",
         440.0,
         "Limit for saved copies",
