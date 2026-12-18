@@ -7,10 +7,7 @@
 //! Must not: decide a state, a retry or a transition (the reconciler does). This page only reads the view and
 //! sends the person's press. The copy is `finder_setup` spec §6.2's table and the design's "exact strings".
 
-use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
-use crate::ui::settings_dialog::{self as dialogs, Weight};
-use crate::ui::settings_notice::{self as notices, Tone};
 use crate::State;
 use beebeeb_engine::finder_setup::driver::FinderSetupView;
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
@@ -393,24 +390,16 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     super::sync::pane(ui, t)
 }
 
-/// Repair Beebeeb in Finder: what the repair does, before it does it. The confirm stays amber (design).
-pub(super) fn repair_question(first: usize, t: &Theme) -> El {
-    let foot = vec![
-        dialogs::button(first, "Repair", Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| press(s, Press::RepairNow)),
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    dialogs::pane::alert(
+/// Repair Beebeeb in Finder (A-sync-repair): what the repair does, before it does it. The confirm stays amber (design).
+pub(super) fn repair_question(t: &Theme) -> El {
+    super::sync::question(
         "Repair Beebeeb in Finder",
-        380.0,
-        notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),
         REPAIR_TITLE,
         REPAIR_BODY,
-        foot,
+        "Repair",
+        |s: &mut State| press(s, Press::RepairNow),
         t,
     )
-    .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
 // ---------------------------------------------------------------------------

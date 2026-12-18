@@ -109,8 +109,80 @@ impl Skin {
         action: El,
         t: &Theme,
     ) -> El {
+        self.sheet(
+            Some(self.action_index()),
+            false,
+            name,
+            width,
+            title,
+            sub,
+            body,
+            cancel,
+            action,
+            t,
+        )
+    }
+
+    /// [`Self::dialog`] that asks before something happens (`role="alertdialog"`): Enter presses the action.
+    #[allow(clippy::too_many_arguments)] // one slot per part of the board's dialog
+    pub fn question(
+        self,
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        cancel: El,
+        action: El,
+        t: &Theme,
+    ) -> El {
+        self.sheet(
+            Some(self.action_index()),
+            true,
+            name,
+            width,
+            title,
+            sub,
+            body,
+            cancel,
+            action,
+            t,
+        )
+    }
+
+    /// [`Self::question`] for a destructive action: Enter presses nothing (the board never lets it remove).
+    #[allow(clippy::too_many_arguments)] // one slot per part of the board's dialog
+    pub fn dialog_destructive(
+        self,
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        cancel: El,
+        action: El,
+        t: &Theme,
+    ) -> El {
+        self.sheet(None, true, name, width, title, sub, body, cancel, action, t)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sheet(
+        self,
+        enter: Option<usize>,
+        alert: bool,
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        cancel: El,
+        action: El,
+        t: &Theme,
+    ) -> El {
         let d = Dialog {
-            enter: Some(self.action_index()),
+            enter,
+            alert,
             // The Mac sheet hangs from the title bar with no band behind its buttons; Windows keeps the card.
             attached: self == Skin::Mac,
             // Both skins keep 20 from the card's edge, as the board draws (win-26).

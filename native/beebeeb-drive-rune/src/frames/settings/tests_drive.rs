@@ -327,7 +327,7 @@ fn turning_file_explorer_off_is_destructive_asks_and_cancel_keeps_it() {
     assert!(ui(&rt).drive.sync().in_explorer);
 
     press(&mut rt, "row-sync-turn-off");
-    press(&mut rt, "btn-0");
+    press(&mut rt, &format!("btn-{}", crate::ui::skin::current().action_index()));
     assert!(!ui(&rt).drive.sync().in_explorer);
     assert!(find(&rt, "row-sync-turn-off").is_none(), "nothing left to turn off");
 }
@@ -396,7 +396,7 @@ fn a_destructive_row_and_its_answer_take_the_boards_red_tokens() {
         Some(tokens::red_text(false))
     );
     press(&mut rt, "row-sync-turn-off");
-    let answer = info(&rt, "btn-0");
+    let answer = info(&rt, &format!("btn-{}", crate::ui::skin::current().action_index()));
     assert_eq!(answer.fill, tokens::red_fill());
     assert_ne!(
         answer.fill,

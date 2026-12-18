@@ -878,7 +878,7 @@ fn no_pane_raises_a_target_nothing_takes() {
             );
         }
     }
-    assert!(seen >= 10, "the scan found only {seen} targets");
+    assert!(seen >= 9, "the scan found only {seen} targets");
     // The alert places go() routes itself, so none reaches the shell as a Show.
     for target in [
         super::source::AlertTarget::DevicesAndSessions,

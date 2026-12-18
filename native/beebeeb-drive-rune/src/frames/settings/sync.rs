@@ -12,7 +12,7 @@ use crate::theme::tokens::{red_text, Theme};
 use crate::ui::button::{self, ButtonState, Variant};
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_grid::{self as g, End, Header, Notice, NoticeTone, Row, Summary};
-use crate::ui::settings_notice::{self as notices, Tone};
+use crate::ui::skin::{self, Skin};
 use crate::ui::{dialog, kit};
 use crate::State;
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
@@ -41,15 +41,19 @@ const REPAIR_SUB: &str = concat!(
 );
 const REPAIR_ASK: &str = concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?");
 const REPAIR_BODY: &str = concat!(
-    "Beebeeb removes its ",
+    "Beebeeb takes itself out of ",
     beebeeb_engine::file_manager!(),
-    " location, then adds it back. Files waiting to upload are kept."
+    " and adds itself back. Files waiting to upload are kept."
 );
 const REPAIR_FAILED: &str = concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!());
 const RESTART_ROW: &str = "Restart syncing";
 const RESTART_SUB: &str = "If syncing seems stuck: Beebeeb stops and starts it again";
 const RESTART_ASK: &str = "Restart syncing?";
-const RESTART_BODY: &str = "Beebeeb stops syncing and starts again. Files waiting to upload are kept.";
+const RESTART_BODY: &str = concat!(
+    "Beebeeb stops syncing and starts again. Files waiting to upload are kept. Beebeeb's place in ",
+    beebeeb_engine::file_manager!(),
+    " is not changed."
+);
 const NOT_SYNCING: &str = "Not syncing";
 const NOT_SYNCING_WHY: &str = "Nothing syncs until Beebeeb is on in Finder.";
 const WAITING: &str = "Waiting for another network";
@@ -629,7 +633,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let overlay = match ui.dialog {
         Some(Dialog::TurnOffExplorer) => Some(turn_off(sy.not_uploaded.as_ref(), finder_mode, t)),
         Some(Dialog::Repair) if ui.pages.sync.restart => Some(restart_question(t)),
-        Some(Dialog::Repair) if finder_mode => Some(finder::repair_question(0, t)),
+        Some(Dialog::Repair) if finder_mode => Some(finder::repair_question(t)),
         Some(Dialog::Repair) => Some(repair_question(t)),
         Some(Dialog::FreeUp) => Some(super::storage::free_up(ui, 0, t)),
         Some(Dialog::Limit(which)) => Some(super::storage::limit(ui, which, 0, t)),
@@ -686,47 +690,61 @@ pub(super) fn metered_words() -> (String, std::ops::Range<usize>) {
     (words, at..at + LINK.len())
 }
 
-/// Turn off Beebeeb in Finder / File Explorer: the alert counts what has not uploaded.
+/// Turn off Beebeeb in Finder / File Explorer (A-sync-turn-off, A-win-sync-turn-off-unsent): it counts what has not
+/// uploaded. Enter presses nothing: the action is destructive.
 fn turn_off(not_uploaded: Option<&(u32, String)>, finder_mode: bool, t: &Theme) -> El {
+    let skin = skin::current();
     let says = turn_off_says(not_uploaded);
-    let foot = vec![
-        dialogs::button_danger(0, "Turn off", t).on_press(move |s: &mut State| {
-            if finder_mode {
-                finder::press(s, Press::TurnOff);
-            } else {
-                s.settings.drive.turn_off_explorer();
-            }
-            s.settings.dialog = None;
-        }),
-        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    let card = dialog::dialog(
-        dialog::Dialog {
-            alert: true,
-            head: dialog::Head::Alert {
-                tile: notices::tile(0, Tone::Red, &ic::FOLDER_TAB, t),
-                title: concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!(), "?"),
-                sub: &says,
-            },
-            foot: dialog::Foot::Even(foot),
-            side: Some(dialog::SETTINGS_SIDE),
-            ..dialog::Dialog::new(
-                "dlg",
-                concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!()),
-                380.0,
-            )
-        },
+    let action = dialogs::button_danger(skin.action_index(), "Turn off", t).on_press(move |s: &mut State| {
+        if finder_mode {
+            finder::press(s, Press::TurnOff);
+        } else {
+            s.settings.drive.turn_off_explorer();
+        }
+        s.settings.dialog = None;
+    });
+    let sheet = skin.dialog_destructive(
+        concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!()),
+        QUESTION_W,
+        concat!("Turn off Beebeeb in ", beebeeb_engine::file_manager!(), "?"),
+        Some(&says),
+        Vec::new(),
+        cancel(skin, t),
+        action,
         t,
     );
     // Turned off, the row that opened this is gone: focus goes to the group above it.
-    dialog::modal_back(
-        0.0,
-        card,
-        TURN_OFF_ROW,
-        SPACE_LIST,
-        |s: &mut State| s.settings.dialog = None,
+    dialog::focus_back(sheet, TURN_OFF_ROW, SPACE_LIST, |s: &mut State| {
+        s.settings.dialog = None
+    })
+}
+
+/// The width of the page's questions (A-sync-restart, A-sync-repair, A-sync-turn-off).
+pub(super) const QUESTION_W: f32 = 440.0;
+
+/// A question's Cancel, numbered after its action in this skin's order (the frames' bordered one).
+pub(super) fn cancel(skin: Skin, t: &Theme) -> El {
+    dialogs::button(1 - skin.action_index(), "Cancel", Weight::Secondary, t)
+        .on_press(|s: &mut State| s.settings.dialog = None)
+}
+
+/// One of the page's questions: Cancel and an amber action in this skin's order, Enter presses the action.
+pub(super) fn question(name: &str, title: &str, says: &str, label: &str, go: fn(&mut State), t: &Theme) -> El {
+    let skin = skin::current();
+    let action = dialogs::button(skin.action_index(), label, Weight::Primary, t)
+        .default_button()
+        .on_press(go);
+    skin.question(
+        name,
+        QUESTION_W,
+        title,
+        Some(says),
+        Vec::new(),
+        cancel(skin, t),
+        action,
         t,
     )
+    .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
 /// Where files not uploaded yet go on a turn-off. macOS: the removal passes `PreserveDirtyUserData`, so they are kept in
@@ -769,52 +787,22 @@ pub const TURN_OFF_ROW: &str = "row-sync-turn-off";
 /// Where focus goes when that row is gone: the group above it.
 pub const SPACE_LIST: &str = "group-sync-connection";
 
-/// Repair Beebeeb in File Explorer: what the repair does, before it does it (Windows; a Mac's is the Finder one).
+/// Repair Beebeeb in File Explorer (A-win-sync-repair): what the repair does, before it does it (Windows; a Mac's is
+/// the Finder one).
 fn repair_question(t: &Theme) -> El {
-    let foot = vec![
-        dialogs::button(0, "Repair", Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| {
-                s.settings.drive.repair();
-                s.settings.dialog = None;
-                s.settings.ask(Intent::Show("DW-1212"));
-            }),
-        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    dialogs::pane::alert(
-        REPAIR_ROW,
-        380.0,
-        notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),
-        REPAIR_ASK,
-        REPAIR_BODY,
-        foot,
-        t,
-    )
-    .modal(false, |s: &mut State| s.settings.dialog = None)
+    question(REPAIR_ROW, REPAIR_ASK, REPAIR_BODY, "Repair", restart_now, t)
 }
 
-/// Restart syncing: Beebeeb stops syncing and starts again (today's Sync repair, `Drive::repair`).
+/// Restart syncing (A-sync-restart): Beebeeb stops syncing and starts again (today's Sync repair, `Drive::repair`).
 fn restart_question(t: &Theme) -> El {
-    let foot = vec![
-        dialogs::button(0, "Restart", Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| {
-                s.settings.drive.repair();
-                s.settings.dialog = None;
-                s.settings.ask(Intent::Show("DW-1212"));
-            }),
-        dialogs::button(1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    dialogs::pane::alert(
-        RESTART_ROW,
-        380.0,
-        notices::tile(0, Tone::Neutral, &ic::SYNC, t),
-        RESTART_ASK,
-        RESTART_BODY,
-        foot,
-        t,
-    )
-    .modal(false, |s: &mut State| s.settings.dialog = None)
+    question(RESTART_ROW, RESTART_ASK, RESTART_BODY, "Restart", restart_now, t)
+}
+
+/// Both questions' answer: the engine restarts sync (and on Windows puts its File Explorer entry back).
+fn restart_now(s: &mut State) {
+    s.settings.drive.repair();
+    s.settings.dialog = None;
+    s.settings.ask(Intent::Show("DW-1212"));
 }
 
 #[cfg(test)]
@@ -833,5 +821,117 @@ mod turn_off_tests {
         );
         assert!(!says.contains("removes them"), "{says}");
         assert!(says.contains("3 files") && says.contains("12 MB"), "{says}");
+    }
+}
+
+/// win-29: the five questions are the frames' plain dialogs (A-sync-restart, A-sync-repair, A-win-sync-repair,
+/// A-sync-turn-off, A-sync-turn-off-unsent): 440 wide, the words from the left 20 pt in, the buttons at the right in
+/// this skin's order. Not the alert with a tile and two even buttons.
+#[cfg(test)]
+mod question_layout_tests {
+    use crate::theme::tokens::{Theme, theme};
+    use crate::ui::skin::{self, Skin};
+    use crate::{State, init, view};
+    use rune::{Cx, El, ElementInfo, Env, Runtime, col};
+
+    const ENV: Env = Env {
+        system_dark: false,
+        scale: 2.0,
+    };
+
+    fn settle<S: 'static>(rt: &mut Runtime<S>) {
+        rt.frame(0.0);
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+    }
+
+    fn scene(name: &str) -> Runtime<State> {
+        let mut state = init();
+        assert!(super::super::scene(name, &mut state), "{name} is built");
+        let mut rt = Runtime::new(state, view, (1440.0, 900.0), ENV);
+        settle(&mut rt);
+        rt
+    }
+
+    fn info<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+    }
+
+    /// The dialog is 440 wide, its title and words start 20 pt in, and its two buttons sit at the right: the action
+    /// last on a Mac, first on Windows.
+    fn plain<S: 'static>(rt: &Runtime<S>, action: &str, name: &str) {
+        let dlg = info(rt, "dlg").rect;
+        assert_eq!(dlg[2], 440.0, "{name}: 440 wide");
+        for key in ["dlg-title", "dlg-sub"] {
+            let r = info(rt, key).rect;
+            assert!(
+                (r[0] - dlg[0] - 20.0).abs() < 0.01,
+                "{name}: {key} starts 20 pt in, at {}",
+                r[0] - dlg[0]
+            );
+        }
+        let mut buttons: Vec<(f32, f32, String)> = (0..2)
+            .map(|n| {
+                let r = info(rt, &format!("btn-{n}")).rect;
+                (
+                    r[0],
+                    r[0] + r[2],
+                    info(rt, &format!("btn-{n}-label")).text.unwrap_or_default(),
+                )
+            })
+            .collect();
+        buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let right = dlg[0] + dlg[2] - 20.0;
+        assert!(
+            (buttons[1].1 - right).abs() < 0.01,
+            "{name}: the buttons end 20 pt from the right"
+        );
+        assert!(
+            buttons[0].0 > dlg[0] + dlg[2] / 2.0,
+            "{name}: both buttons sit in the right half, not shared out"
+        );
+        let order: Vec<&str> = buttons.iter().map(|b| b.2.as_str()).collect();
+        let want = match skin::current() {
+            Skin::Mac => ["Cancel", action],
+            Skin::Windows => [action, "Cancel"],
+        };
+        assert_eq!(order, want, "{name}: this skin's order");
+    }
+
+    #[test]
+    fn restart_syncing_is_the_frames_plain_dialog() {
+        plain(&scene("A-sync-restart"), "Restart", "A-sync-restart");
+    }
+
+    #[test]
+    fn repair_is_the_frames_plain_dialog() {
+        plain(&scene("A-sync-repair"), "Repair", "A-sync-repair");
+    }
+
+    #[test]
+    fn turn_off_is_the_frames_plain_dialog() {
+        plain(&scene("A-sync-turn-off"), "Turn off", "A-sync-turn-off");
+        plain(&scene("A-sync-turn-off-unsent"), "Turn off", "A-sync-turn-off-unsent");
+    }
+
+    /// The Finder repair (a Mac's): built straight, since only macOS routes to it.
+    #[test]
+    fn the_finder_repair_is_the_frames_plain_dialog() {
+        struct Only;
+        fn only(_: &Only, _: &mut Cx<Only>) -> El {
+            let t: Theme = theme(false);
+            col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(super::finder::repair_question(&t))
+        }
+        let mut rt = Runtime::new(Only, only, (1440.0, 900.0), ENV);
+        settle(&mut rt);
+        plain(&rt, "Repair", "A-sync-repair (Finder)");
     }
 }
