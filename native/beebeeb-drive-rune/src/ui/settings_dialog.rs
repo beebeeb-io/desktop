@@ -229,9 +229,4 @@ pub mod pane {
     ) -> El {
         scrolling_on(SIDE, name, width, title, sub, body, foot, t)
     }
-
-    /// [`super::alert`] over a Settings pane.
-    pub fn alert(name: &str, width: f32, tile: El, title: &str, sub: &str, foot: Vec<El>, t: &Theme) -> El {
-        alert_on(SIDE, name, width, tile, title, sub, foot, None, t)
-    }
 }
