@@ -448,8 +448,14 @@ impl StateDb {
                 row.get(0)
             })
             .optional()?;
+        // Win-16: a row made online only has no bytes here, so its counted bytes go with it (the size-mismatch fix
+        // and a streamed fetch that did not land whole flip rows back this way). Any other flip keeps them: an edit's
+        // upload leaves the bytes on disk, and its landing puts the row back to `local` without counting them again.
         conn.execute(
-            "UPDATE files SET status = ?1 WHERE file_id = ?2",
+            "UPDATE files SET status = ?1,
+                 cache_path = CASE WHEN ?1 = 'cloud_only' THEN NULL ELSE cache_path END,
+                 cache_bytes = CASE WHEN ?1 = 'cloud_only' THEN 0 ELSE cache_bytes END
+             WHERE file_id = ?2",
             params![status.as_str(), file_id],
         )?;
         if old_status.as_deref() != Some(status.as_str()) {
@@ -463,8 +469,12 @@ impl StateDb {
     /// the row changed.
     pub fn set_status_if(&self, file_id: &str, expected: FileStatus, status: FileStatus) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
+        // Win-16: as [`Self::set_status`], a row made online only loses its counted bytes.
         let changed = conn.execute(
-            "UPDATE files SET status = ?3 WHERE file_id = ?1 AND status = ?2",
+            "UPDATE files SET status = ?3,
+                 cache_path = CASE WHEN ?3 = 'cloud_only' THEN NULL ELSE cache_path END,
+                 cache_bytes = CASE WHEN ?3 = 'cloud_only' THEN 0 ELSE cache_bytes END
+             WHERE file_id = ?1 AND status = ?2",
             params![file_id, expected.as_str(), status.as_str()],
         )? == 1;
         if changed && expected != status {

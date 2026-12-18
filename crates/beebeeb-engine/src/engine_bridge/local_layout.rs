@@ -321,14 +321,27 @@ impl EngineBridge {
     }
 
     pub fn enforce_smart_cache(&self, policy: CachePolicy) -> anyhow::Result<CacheCleanupOutcome> {
-        let evicted = self
-            .db
-            .evict_unpinned_cache_until_under(policy.max_unpinned_cache_bytes, now_secs())?;
-        #[cfg(target_os = "linux")]
-        self.remove_linux_freedesktop_thumbnails_for_file_ids(&evicted);
-        Ok(CacheCleanupOutcome {
-            evicted_file_ids: evicted,
-        })
+        // Win-16 (old task 1651): on Windows the bytes live in the placeholders, so a row flipped here would leave
+        // them on disk. The files over the limit go through Free up space's reclaim instead, on its own thread
+        // (`free_up_space::free_over_limit`, which logs what it freed); nothing is evicted in this call.
+        #[cfg(target_os = "windows")]
+        {
+            crate::free_up_space::free_over_limit(self.identity, self.db.clone(), policy.max_unpinned_cache_bytes);
+            Ok(CacheCleanupOutcome {
+                evicted_file_ids: Vec::new(),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let evicted = self
+                .db
+                .evict_unpinned_cache_until_under(policy.max_unpinned_cache_bytes, now_secs())?;
+            #[cfg(target_os = "linux")]
+            self.remove_linux_freedesktop_thumbnails_for_file_ids(&evicted);
+            Ok(CacheCleanupOutcome {
+                evicted_file_ids: evicted,
+            })
+        }
     }
 
     pub fn enforce_local_cache_limit(&self, max_local_cache_bytes: Option<i64>) -> anyhow::Result<CacheCleanupOutcome> {

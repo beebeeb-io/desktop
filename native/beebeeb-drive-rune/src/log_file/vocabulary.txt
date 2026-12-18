@@ -190,6 +190,7 @@ changes
 channel
 chart
 check
+check_failed
 checked
 checks
 child
@@ -734,6 +735,7 @@ next
 no
 no-fetch
 no_hash_in_metadata
+no_place
 node
 non-absolute
 non-empty
@@ -794,6 +796,7 @@ op_type
 open
 open-time
 open_conflict_window
+open_elsewhere
 open_ms
 opened
 opened_ms
@@ -819,6 +822,7 @@ ours
 out
 outcome
 outside
+outside_root
 over
 overlapped
 overlay
@@ -829,6 +833,7 @@ overwriting
 owed
 own
 own-tree
+own_placement
 owner
 ownership
 p50_ms
@@ -851,6 +856,7 @@ parent_resolved
 parked
 parked_op_id
 parking
+partly
 partly_on_disk
 parts
 pass
@@ -886,6 +892,7 @@ place
 placed
 placeholder
 placeholders
+placement
 places_ms
 plain
 plaintext
