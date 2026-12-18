@@ -101,7 +101,7 @@ pub fn repair_once(sync_root: &Path) {
 }
 
 /// Every candidate row once (see the module doc). `stop` is asked before each file.
-pub fn repair_all(db: &StateDb, sync_root: &Path, stop: &dyn Fn() -> bool) -> crate::state_db::Result<ZeroTailPass> {
+pub fn repair_all(db: &StateDb, sync_root: &Path, stop: &dyn Fn() -> bool) -> rusqlite::Result<ZeroTailPass> {
     let mut pass = ZeroTailPass::default();
     for row in db.zero_tail_candidates()? {
         if stop() {
