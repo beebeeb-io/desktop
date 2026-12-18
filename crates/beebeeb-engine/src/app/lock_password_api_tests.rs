@@ -643,3 +643,39 @@ async fn a_connection_that_is_accepted_and_never_answered_ends_by_the_limit() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     held.join().unwrap();
 }
+
+/// A server that accepts and never answers (a hung API) is no different from an offline one: the local record
+/// decides, the wait is bounded by the limit, and a wrong password is still refused.
+#[test]
+fn a_hung_server_falls_back_to_the_local_record_within_the_limit() {
+    let _one = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let keeper = kept.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            keeper.lock().unwrap().push(stream);
+        }
+    });
+    let (engine, credentials) = locked_engine(&base);
+    let record = screen_lock::enroll(&secret(PASSWORD), OWNER, 3).ok();
+    replace_screen_check(&engine.vault(), record);
+    assert!(entry(&credentials, LockFlag::ScreenCheck).is_some());
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(WRONG), T0),
+        Ok(ScreenUnlock::Wrong { wait_ms: 0 })
+    );
+    assert_eq!(failures(&credentials), 1);
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 1),
+        Ok(ScreenUnlock::Opened)
+    );
+    assert_eq!(engine.lock_state(), LockState::Open);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "two hung checks end by the limit each, not at the request's 30 s"
+    );
+}
