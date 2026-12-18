@@ -4,12 +4,27 @@
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
-use windows::Storage::Provider::StorageProviderSyncRootManager;
 
 use crate::windows_cf::{register_shell_sync_root_as, register_test_sync_root, shell_sync_root_id_as, QA_PROVIDER};
 
+/// Is the `SyncRootManager\<id>` key there, in HKLM or HKCU? (What reg.exe sees; the WinRT lookup by this
+/// Id failed right after a successful Register on the build VM, so it proves nothing.)
 fn shell_registered(id: &str) -> bool {
-    StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id)).is_ok()
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let key = HSTRING::from(format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\{id}"
+    ));
+    [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().any(|hive| unsafe {
+        let mut handle = HKEY::default();
+        let found = RegOpenKeyExW(hive, &key, 0, KEY_READ, &mut handle) == ERROR_SUCCESS;
+        if found {
+            let _ = RegCloseKey(handle);
+        }
+        found
+    })
 }
 
 #[test]

@@ -7,6 +7,10 @@
 //! thread-local destructor runs under the loader lock, where the sweep's COM calls or a helper thread deadlock.
 //! Without this the SyncRootManager key of every test root stays behind (263 on the build VM, 2026-12-18).
 //!
+//! Each process also writes its entries to `beebeeb-sync-root-ledger-<pid>.tsv` next to the test binary, so a
+//! process that ends before its next sweep (a panic, the last test) leaves a record: the next test process
+//! removes the entries of every such file whose folder is gone, by the recorded Id and path only.
+//!
 //! Only what THIS process registered is ever removed, by its own Id and path: a registration that was already
 //! there (the lane app's, a real install's) is never written down, so it is never touched.
 
@@ -32,6 +36,89 @@ static WATCHER: std::sync::Once = std::sync::Once::new();
 
 fn lock() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const FILE_PREFIX: &str = "beebeeb-sync-root-ledger-";
+
+fn ledger_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+fn own_file() -> Option<PathBuf> {
+    Some(ledger_dir()?.join(format!("{FILE_PREFIX}{}.tsv", std::process::id())))
+}
+
+/// `win32 \t shell id \t path`, one line per entry.
+fn render(entries: &[Entry]) -> String {
+    entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{}\t{}\t{}\n",
+                u8::from(e.win32),
+                e.shell_id.as_deref().unwrap_or(""),
+                e.path.display()
+            )
+        })
+        .collect()
+}
+
+fn parse(text: &str) -> Vec<Entry> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let win32 = parts.next()? == "1";
+            let shell = parts.next()?;
+            let path = parts.next()?;
+            Some(Entry {
+                path: PathBuf::from(path),
+                win32,
+                shell_id: (!shell.is_empty()).then(|| shell.to_owned()),
+                identity: None,
+            })
+        })
+        .collect()
+}
+
+fn persist(entries: &[Entry]) {
+    if let Some(file) = own_file() {
+        if entries.is_empty() {
+            let _ = std::fs::remove_file(&file);
+        } else {
+            let _ = std::fs::write(&file, render(entries));
+        }
+    }
+}
+
+/// Once per process: remove what earlier test processes left (their folder is gone), by their record only.
+fn recover() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (Some(dir), Some(own)) = (ledger_dir(), own_file()) else {
+            return;
+        };
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for file in read.flatten().map(|e| e.path()) {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file == own || !name.starts_with(FILE_PREFIX) || !name.ends_with(".tsv") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = parse(&text).into_iter().partition(|e| !e.path.exists());
+            for entry in &gone {
+                teardown(entry);
+            }
+            if kept.is_empty() {
+                let _ = std::fs::remove_file(&file);
+            } else if !gone.is_empty() {
+                let _ = std::fs::write(&file, render(&kept));
+            }
+        }
+    });
 }
 
 fn arm() {
@@ -60,15 +147,23 @@ fn entry_for<'a>(ledger: &'a mut Vec<Entry>, path: &Path) -> &'a mut Entry {
 
 /// This process made the Win32 registration of `path`.
 pub(super) fn note_win32(path: &Path) {
+    recover();
     sweep();
-    entry_for(&mut lock(), path).win32 = true;
+    let mut ledger = lock();
+    entry_for(&mut ledger, path).win32 = true;
+    persist(&ledger);
+    drop(ledger);
     arm();
 }
 
 /// This process made the Explorer registration `id` of `path`.
 pub(super) fn note_shell(path: &Path, id: &str) {
+    recover();
     sweep();
-    entry_for(&mut lock(), path).shell_id = Some(id.to_owned());
+    let mut ledger = lock();
+    entry_for(&mut ledger, path).shell_id = Some(id.to_owned());
+    persist(&ledger);
+    drop(ledger);
     arm();
 }
 
@@ -95,6 +190,9 @@ pub(crate) fn sweep() -> usize {
             .into_iter()
             .partition(|entry| !entry.path.exists());
         *ledger = kept;
+        if !gone.is_empty() {
+            persist(&ledger);
+        }
         gone
     };
     let count = gone.len();
