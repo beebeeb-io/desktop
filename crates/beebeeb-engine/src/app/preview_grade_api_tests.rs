@@ -303,7 +303,11 @@ fn a_slow_media_list_does_not_fail_the_pane_that_has_its_setting() {
     }));
     let engine = engine_at(&api.base, "an-invented-pane-slow-media");
     let session = engine.acct.session_generation();
+    let started = std::time::Instant::now();
     let facts = engine.photo_previews_for(session).expect("the pane has its setting");
+    // The media list has its own short wait (1 s under test): the page does not wait out the slow list (4 s here),
+    // which in the app was the whole call's 20 s and then "offline".
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
     assert!(facts.setting.enabled);
     assert_eq!(facts.summary.count, 3);
     assert!(facts.averages.is_empty());
