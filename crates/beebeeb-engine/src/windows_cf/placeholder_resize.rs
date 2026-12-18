@@ -45,10 +45,10 @@ use super::*;
 /// SAFETY: `path_wide` lives for the whole call; the handle is closed on every
 /// exit path.
 pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyhow::Result<()> {
-    super::refuse_alias(path)?;
+    crate::windows_cf::refuse_alias(path)?;
     // LD-0113 Amendment 7: the engine's own change of a read-only Backups file (the open needs write access; the
     // update writes FILE_ATTRIBUTE_NORMAL, so the attribute is set again after it).
-    let _read_only = super::read_only::Lifted::new(path);
+    let _read_only = crate::windows_cf::read_only::Lifted::new(path);
     // Marked in sync only when it already was. A placeholder out of sync may hold
     // local writes in ranges the failed fetch did not cover; marking it in sync would let the
     // platform free them.
@@ -118,14 +118,18 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
             .as_bool()
             .then(|| CfGetWin32HandleFromProtectedHandle(handle));
         let pin = win32
-            .and_then(super::poison::standard_info)
+            .and_then(crate::windows_cf::poison::standard_info)
             .map(|(pin, _)| pin)
             .filter(|pin| *pin != CF_PIN_STATE_UNSPECIFIED);
         if let (Some(win32), Some(_)) = (win32, pin) {
-            let _ = super::poison::set_pin(win32, CF_PIN_STATE_UNSPECIFIED);
+            let _ = crate::windows_cf::poison::set_pin(win32, CF_PIN_STATE_UNSPECIFIED);
         }
         // Out of sync: emptied only when it holds nothing (read through the handle; unreadable is not nothing).
-        let holds_nothing = || win32.and_then(super::poison::standard_info).is_some_and(|(_, held)| held == 0);
+        let holds_nothing = || {
+            win32
+                .and_then(crate::windows_cf::poison::standard_info)
+                .is_some_and(|(_, held)| held == 0)
+        };
         let result = if in_sync || holds_nothing() {
             // MARK_IN_SYNC: the corrected metadata IS the latest truth, so don't let Windows read the
             // resize as a local modification.
@@ -134,11 +138,14 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
                 ResizeRefused::Dehydrate(e)
             })
         } else {
-            tracing::warn!(reason = "not_in_sync", "resize: the copy is not in sync and holds bytes; its size is left as it was");
+            tracing::warn!(
+                reason = "not_in_sync",
+                "resize: the copy is not in sync and holds bytes; its size is left as it was"
+            );
             Err(ResizeRefused::HoldsChange)
         };
         let pin_lost = match (win32, pin) {
-            (Some(win32), Some(pin)) if !super::poison::set_pin(win32, pin) => Some(pin),
+            (Some(win32), Some(pin)) if !crate::windows_cf::poison::set_pin(win32, pin) => Some(pin),
             _ => None,
         };
         if win32.is_some() {
@@ -147,7 +154,7 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
 
         CfCloseHandle(handle);
         if let Some(pin) = pin_lost
-            && !super::poison::set_pin_by_path(path, pin)
+            && !crate::windows_cf::poison::set_pin_by_path(path, pin)
         {
             tracing::warn!("resize: the pin could not be put back");
         }
