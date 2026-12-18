@@ -570,18 +570,55 @@ pub fn register_shell_sync_root(identity: &'static EngineIdentity, sync_root: &s
 
 /// The Explorer registration of `sync_root`, if any: `None` when there is none, else its recorded version
 /// (`None` inside when unreadable).
+///
+/// win-38: the WinRT lookup (by Id, or by folder) fails with `UNABLE_TO_MASK_PATH` (0x80070490) for a root
+/// whose path has a hidden folder above it (measured on the Windows test machine: a QA root under
+/// `%TEMP%`, inside the hidden `AppData`; a root in a visible folder is found). Such a root is still
+/// registered: its `SyncRootManager\<Id>` key exists. So when the lookup fails the key decides, and a
+/// found key with no readable version is kept as `version_unreadable_kept`, never registered over.
 #[cfg(target_os = "windows")]
 pub(crate) fn existing_shell_registration(sync_root: &std::path::Path, provider: &SyncProvider) -> Option<Option<String>> {
     use windows::Storage::Provider::StorageProviderSyncRootManager;
     use windows::core::HSTRING;
     let id = shell_sync_root_id_as(sync_root, provider.name);
-    StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id.as_str()))
-        .ok()
-        .map(|existing| existing.Version().ok().map(|h| h.to_string_lossy()))
+    match StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id.as_str())) {
+        Ok(existing) => Some(existing.Version().ok().map(|h| h.to_string_lossy())),
+        Err(_) => shell_key_exists(&id).then_some(None),
+    }
+}
+
+/// Is `SyncRootManager\<id>` in HKLM (where Windows writes it)?
+#[cfg(target_os = "windows")]
+fn shell_key_exists(id: &str) -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
+    use windows::core::HSTRING;
+    let key = HSTRING::from(format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\{id}"
+    ));
+    // SAFETY: a read-only open of a key by name, closed again.
+    unsafe {
+        let mut handle = HKEY::default();
+        let found = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &key, 0, KEY_READ, &mut handle) == ERROR_SUCCESS;
+        if found {
+            let _ = RegCloseKey(handle);
+        }
+        found
+    }
 }
 
 /// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]).
 pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider: &SyncProvider) -> anyhow::Result<()> {
+    register_shell_sync_root_inner(sync_root, provider, false)
+}
+
+/// `register_over`: skip the keep guard and call Register even when a registration exists (a measurement
+/// only, win-38: what Register does over an existing Id; the app never passes it).
+pub(crate) fn register_shell_sync_root_inner(
+    sync_root: &std::path::Path,
+    provider: &SyncProvider,
+    register_over: bool,
+) -> anyhow::Result<()> {
     use windows::Foundation::Collections::IVector;
     use windows::Security::Cryptography::CryptographicBuffer;
     use windows::Storage::Provider::{
@@ -609,8 +646,10 @@ pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider:
     let registered = existing_shell_registration(sync_root, provider);
     let step = shell_step(registered.as_ref().map(|v| v.as_deref()));
     if let ShellStep::Keep(status) = step {
-        tracing::info!(status, "Explorer shell sync root already registered; kept as it is");
-        return Ok(());
+        if !register_over {
+            tracing::info!(status, "Explorer shell sync root already registered; kept as it is");
+            return Ok(());
+        }
     }
 
     let info = StorageProviderSyncRootInfo::new()
