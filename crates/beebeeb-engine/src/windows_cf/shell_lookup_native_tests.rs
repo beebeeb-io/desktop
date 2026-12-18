@@ -42,12 +42,26 @@ fn the_guard_finds_a_root_right_after_register() {
         for r in all {
             if let Ok(i) = r.Id() {
                 let s = i.to_string_lossy();
-                if s.starts_with("Beebeeb") {
-                    println!("win38 current root: {s}");
-                }
+                let again = StorageProviderSyncRootManager::GetSyncRootInformationForId(&i)
+                    .map(|_| ())
+                    .map_err(|e| e.code().0);
+                println!("win38 current root: {s} lookup-by-its-own-id {again:?}");
             }
         }
     }
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            &format!("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\{id}"),
+        ])
+        .output()
+        .unwrap();
+    println!("win38 reg: {}", String::from_utf8_lossy(&out.stdout));
+    let who = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    println!("win38 whoami: {}", String::from_utf8_lossy(&who.stdout));
     assert!(
         super::existing_shell_registration(&root, &QA_PROVIDER).is_some(),
         "the guard must find the registration right after Register"
