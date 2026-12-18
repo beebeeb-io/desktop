@@ -79,7 +79,13 @@ fn win38_register_over_costs_no_placeholder_and_no_pin() {
     for (id, name) in [("qa-w38-a", "a.bin"), ("qa-w38-b", "b.bin")] {
         assert!(placeholders::create_placeholder(&root, id, name, 1 << 20, 1_700_000_000, false).unwrap());
     }
-    placeholders::set_pin_state(&root.join("b.bin"), true, false).unwrap();
+    // The pin is the PINNED file attribute; `set_pin_state` needs a connected root.
+    let pinned = std::process::Command::new("attrib")
+        .arg("+P")
+        .arg(root.join("b.bin"))
+        .status()
+        .unwrap();
+    assert!(pinned.success());
     let census = || -> Vec<String> {
         ["a.bin", "b.bin"]
             .iter()
