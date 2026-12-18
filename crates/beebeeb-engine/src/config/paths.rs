@@ -11,9 +11,18 @@ use super::*;
 /// Filename inside the platform config dir.
 pub(super) const CONFIG_FILENAME: &str = "desktop.toml";
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(any(test, feature = "test-support"))))]
 pub(super) fn user_visible_home_dir() -> Option<PathBuf> {
     dirs::home_dir()
+}
+
+/// Tests never suggest a sync folder in the person's real profile, as they never read the real config
+/// (`config_base_dir`): on Windows `dirs::home_dir` is the profile whatever HOME says, and a test that wrote
+/// under `<profile>\Beebeeb Test` wrote into the sync folder of an installed test app (OS error 395 while it
+/// was closed, an upload into its account while it ran).
+#[cfg(all(not(target_os = "macos"), any(test, feature = "test-support")))]
+pub(super) fn user_visible_home_dir() -> Option<PathBuf> {
+    crate::test_sandbox::dir("home").ok()
 }
 
 /// Default local state root.

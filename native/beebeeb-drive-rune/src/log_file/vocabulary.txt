@@ -973,6 +973,7 @@ queued
 queued_after_ms
 quit
 quits
+quitting
 raised
 ran
 range
@@ -1265,6 +1266,7 @@ taken_fetch
 takes
 target
 task
+teardown
 telemetry
 tell
 tells
