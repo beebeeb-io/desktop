@@ -1,5 +1,5 @@
 //! Saving a secret (the master key words, the backup codes) to a file the person chose: the platform's save panel
-//! names the place, the text is written to a private temp file beside that path and renamed into place (a failure leaves the old file, or none), and the buffer is wiped after.
+//! names the place, the text is written to that path itself (a sandboxed app is granted that file only, never a sibling), private, and a failure puts back the old file, or none. The buffer is wiped after.
 //!
 //! Must not: log the text, the path or the name. The file is private to the person (0600 where the OS has modes).
 
@@ -31,32 +31,52 @@ fn write_private(dest: &Path, bytes: &[u8]) -> Result<(), ()> {
 
 /// [`write_private`] with the write itself as `write` (a test makes it fail half way).
 ///
-/// - The text goes to a temp file next to `dest` (same folder, so the rename cannot cross a disk), private (`0600`) from
-///   creation, synced, then renamed over `dest` in one step. `dest` is never opened for writing: a failure at any
-///   point removes the temp file and leaves a file that was there exactly as it was, and a file that was not there
-///   absent. No empty or partial file under the chosen name.
+/// - The sandboxed Mac app is granted the chosen file only, not its folder: nothing is created beside `dest`. The
+///   text is written to `dest` itself, private (`0600`) from creation (a new file) or before the first byte (a
+///   file the person chose to replace), synced.
+/// - A failure puts back what was there: the old bytes of a file that existed, no file at all for one that did not.
+///   No empty or partial file under the chosen name.
 fn write_private_with(
     dest: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), ()> {
-    let name = dest.file_name().ok_or(())?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = dest.with_file_name(tmp_name);
+    dest.file_name().ok_or(())?;
+    // The person confirmed the replace in the save panel; keep the old bytes in memory so a failure can restore them.
+    let old = match std::fs::read(dest) {
+        Ok(old) => Some(Zeroizing::new(old)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(()),
+    };
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true);
+    if old.is_some() {
+        options.create(false);
+    } else {
+        options.create_new(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp).map_err(|_| ())?;
-    let end = private_mode(&file).and_then(|()| write(&mut file, bytes));
-    drop(file);
-    if end.is_err() || std::fs::rename(&tmp, dest).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut file = options.open(dest).map_err(|_| ())?;
+    let end = private_mode(&file)
+        .and_then(|()| file.set_len(0))
+        .and_then(|()| write(&mut file, bytes))
+        .and_then(|()| file.sync_all());
+    if end.is_err() {
+        match &old {
+            Some(old) => {
+                let _ = file.set_len(0);
+                let _ = std::io::Seek::rewind(&mut file);
+                let _ = file.write_all(old);
+            }
+            None => {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+            }
+        }
         return Err(());
     }
     Ok(())
@@ -105,12 +125,32 @@ mod tests {
         assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
+    /// The sandboxed Mac app is granted the chosen file only, not its folder: nothing beside it can be created.
+    #[cfg(unix)]
     #[test]
-    fn an_unreadable_old_file_is_never_emptied_by_a_failed_write() {
+    fn a_save_needs_nothing_beside_the_chosen_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("keys.txt");
+        std::fs::write(&dest, "old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.path().join("probe");
+        let can_create = std::fs::write(&probe, "").is_ok(); // root ignores the mode
+        let done = write_private(&dest, b"twelve words");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if can_create {
+            return;
+        }
+        done.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"twelve words");
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_failed_write_at_once_puts_the_old_file_back() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old.txt");
         std::fs::write(&old, "the earlier file").unwrap();
-        // The old bytes are not read at all: a write that fails at once still leaves them whole.
         assert!(write_private_with(&old, b"x", |_, _| Err(std::io::Error::other("no"))).is_err());
         assert_eq!(std::fs::read(&old).unwrap(), b"the earlier file");
     }
