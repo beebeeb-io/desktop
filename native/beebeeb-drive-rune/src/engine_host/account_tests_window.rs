@@ -176,7 +176,10 @@ fn the_running_apps_security_page_says_what_is_known_and_guesses_nothing() {
         "sessions_count": 3,
     });
     server.security_says(0, SCORE_BODY_EVERYTHING, &security.to_string());
-    let mut rt = window_on(signed_in(&server), SettingsPane::Security);
+    // App lock on (off until the person turns it on, win-22): the page then says how it opens and offers the delay.
+    let engine = signed_in(&server);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap();
+    let mut rt = window_on(engine, SettingsPane::Security);
     let text = |rt: &Runtime<State>, key: &str| {
         rt.elements()
             .into_iter()
