@@ -71,6 +71,9 @@ mod registration;
 pub use registration::*;
 // drive-complete-006b: the uninstaller's teardown of this identity's sync folders (keep downloaded files, or remove).
 pub mod registration_teardown;
+// win-34: a test run's registrations are removed when their temp folders are gone.
+#[cfg(any(test, feature = "test-support"))]
+mod registration_ledger;
 #[cfg(test)]
 mod registration_ledger_tests;
 #[cfg(test)]
@@ -415,6 +418,8 @@ pub(crate) fn register_sync_root_with(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    #[cfg(any(test, feature = "test-support"))]
+    let preexisting = registration_ledger::already_registered(sync_root_path);
     let provider_version: Vec<u16> = provider.version.encode_utf16().chain(std::iter::once(0)).collect();
     let display_name: Vec<u16> = provider.name.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -511,6 +516,10 @@ pub(crate) fn register_sync_root_with(
         })?;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    if !preexisting {
+        registration_ledger::note_win32(sync_root_path);
+    }
     tracing::info!(
         sync_root = %sync_root_path.display(),
         "Cloud Files sync root registered"
@@ -550,7 +559,10 @@ pub(crate) fn register_sync_root_with(
 /// "already registered" error is swallowed as success.
 #[cfg(target_os = "windows")]
 pub fn register_shell_sync_root(identity: &'static EngineIdentity, sync_root: &std::path::Path) -> anyhow::Result<()> {
-    register_shell_sync_root_as(sync_root, &app_provider(identity))
+    register_shell_sync_root_as(sync_root, &app_provider(identity))?;
+    #[cfg(any(test, feature = "test-support"))]
+    registration_ledger::note_identity(sync_root, identity);
+    Ok(())
 }
 
 /// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]).
@@ -695,6 +707,8 @@ pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider:
     // collide.
     match StorageProviderSyncRootManager::Register(&info) {
         Ok(()) => {
+            #[cfg(any(test, feature = "test-support"))]
+            registration_ledger::note_shell(sync_root, &id);
             tracing::info!(
                 sync_root = %sync_root.display(),
                 shell_id = %id,
