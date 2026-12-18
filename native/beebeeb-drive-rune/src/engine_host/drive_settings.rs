@@ -1455,9 +1455,6 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     None => count_words(n as usize, "item", "items"),
                 }
             }),
-            // The engine has no account-wide figure for older versions (the server lists them one file at a time:
-            // `GET /files/{id}/versions`); empty until it has, and the row is not drawn.
-            older_versions: String::new(),
             downloaded: KeptOnPc {
                 used: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
                 limit: Limit {
