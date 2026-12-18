@@ -626,7 +626,7 @@ impl<C: CredentialStores> LiveEngine<C> {
 
     /// win-35: a sign-in (the sign-in form was shown in this run), with the sync folder gone: the first run's folder step asks
     /// for a folder (the lost one is let go of first, nothing is deleted). Never at the app's start, where the
-    /// refusal modal offers the same way out. On the start worker (the disk and the engine's turn).
+    /// refusal modal offers the same way out. On a thread of its own (the disk and the engine's turn).
     fn note_gate(&self, gate: &ShellGate) {
         let sign_in = {
             let mut watch = self.sign_in_watch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -641,7 +641,11 @@ impl<C: CredentialStores> LiveEngine<C> {
         };
         if sign_in {
             let (engine, first_run) = (self.engine.clone(), self.first_run.clone());
-            let _ = self.starts.ask(move || setup::reopen_after_sign_in_without_folder(&*engine, &first_run));
+            // Its own thread: the start worker drops a request while one start runs, and this must not be dropped. The
+            // engine's turn orders it with that start.
+            let _ = std::thread::Builder::new()
+                .name("lost-folder".into())
+                .spawn(move || setup::reopen_after_sign_in_without_folder(&*engine, &first_run));
         }
     }
 
