@@ -326,7 +326,7 @@ fn row_key(i: usize) -> String {
 /// Where "Add a passkey" would be, when this computer cannot add one: said once, under the list.
 fn cannot_add() -> &'static str {
     match skin::current() {
-        Skin::Mac => "Passkeys can't be added on this Mac yet. Add one in the web app or on a Windows PC.",
+        Skin::Mac => "Passkeys can't be added on this Mac yet. Add one in the web app.",
         Skin::Windows => concat!("Passkeys are not available on ", beebeeb_engine::device_word!(), "."),
     }
 }

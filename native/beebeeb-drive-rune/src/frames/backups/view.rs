@@ -891,8 +891,11 @@ pub(super) const STOP_PASSWORD_KEY: &str = "stop-password";
 /// DW-1410's second step (lead ruling 2026-11-15): moving a chosen folder's backup to Trash proves the ACCOUNT
 /// PASSWORD first, as "Delete this backup?" does. Only where the source proves it (`BackupsSource::trash_needs_password`).
 fn stop_folder_password(ui: &BackupsUi, folder: &Folder, t: &Theme) -> El {
-    let rest = " will be moved to Trash. It leaves every device and is deleted for good when Trash empties. \
-                Nothing on this PC is touched.";
+    let rest = concat!(
+        " will be moved to Trash. It leaves every device and is deleted for good when Trash empties. Nothing on ",
+        beebeeb_engine::device_word!(),
+        " is touched."
+    );
     let words = if folder.size.is_empty() {
         format!("What is backed up from {}{rest}", folder.name)
     } else {

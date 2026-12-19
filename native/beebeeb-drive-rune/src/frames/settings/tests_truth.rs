@@ -120,7 +120,8 @@ fn the_metered_switch_is_not_drawn_where_the_source_hides_it() {
 #[cfg(target_os = "macos")]
 #[test]
 fn repair_on_a_mac_promises_only_the_restart() {
-    let rt = settled(runtime("DW-0746c"));
+    // A-sync-restart: the Mac's Repair (DW-0746c) is the Finder question, which says what the design says.
+    let rt = settled(runtime("A-sync-restart"));
     let words = all_words(&rt).join(" | ");
     assert!(
         !words.contains("removes its"),

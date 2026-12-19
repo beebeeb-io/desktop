@@ -552,14 +552,14 @@ mod turn_off_tests {
         assert_eq!(s.settings.finder.shown_kept(), None);
     }
 
-    /// Only macOS wires the Finder pane; the failed turn-off draws its red note with its button. The scene's fixed
-    /// Ready page keeps the status row's buttons known; the work is read whatever the page.
+    /// Only macOS wires the Finder pane; the failed turn-off draws its red note with its button. The Mac's Sync page
+    /// (A-sync: Finder mode, set up and Ready) keeps the status row's buttons known; the work is read whatever the page.
     #[cfg(target_os = "macos")]
     #[test]
     fn settings_a_failed_turn_off_draws_a_note_with_try_again() {
         let drawn = |work: Work| {
             let mut state = crate::init();
-            assert!(super::super::scene("DM-18-ready", &mut state));
+            assert!(super::super::scene("A-sync", &mut state));
             state.settings.finder.set_work(work);
             let mut rt = rune::Runtime::new(
                 state,
