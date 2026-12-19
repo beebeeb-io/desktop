@@ -26,7 +26,7 @@ const SAFE_CALLS: &[&str] = &[
     "read_line(",
     "Shown::word(",
     // The updater's lines (win-05): fixed words, a build's version, a channel name, a status number.
-    "&setup_words(",
+    "setup_words(",
     "no_updater_words(",
 ];
 
