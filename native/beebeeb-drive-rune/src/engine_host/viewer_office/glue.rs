@@ -6,8 +6,9 @@ use super::*;
 use crate::engine_host::office_host::{EditKind, Template};
 use beebeeb_engine::app::office_scratch::ScratchStore;
 
-/// The read's one answer: the decrypted bytes and the session they were read for.
-type Read = Result<(SessionGeneration, Zeroizing<Vec<u8>>), OpenFileError>;
+/// The read's one answer: the decrypted bytes, the session they were read for and, when they are the staged copy of a
+/// save that is waiting for its upload, that save (the file was saved here and Beebeeb has not got it yet).
+type Read = Result<(SessionGeneration, Zeroizing<Vec<u8>>, Option<StagedSave>), OpenFileError>;
 
 /// Starts a renderer for the bytes (the app's: [`OfficeView::open`]; a test's fake).
 pub(crate) type Opener = Box<dyn Fn(&Path, OfficeKind, Zeroizing<Vec<u8>>, Wake) -> OfficeView + Send>;
@@ -130,6 +131,10 @@ pub(super) struct Shown {
     cancel: Arc<AtomicBool>,
     /// What it opens as: an editing session (the account may change the file), or the viewer (`None`).
     pub(super) edit: Option<EditKind>,
+    /// The engine's opening of the file this was opened under (`Opening::epoch`).
+    pub(super) epoch: u64,
+    /// Set when the bytes came: they are the staged copy of a save that waits for its upload (`viewer_staged`).
+    pub(super) staged: Option<StagedSave>,
     /// The version the editor's file was opened from (the recovery blob's base).
     pub(super) base: i64,
     /// Set by a restore of a blob edited from another version: the next Save is sent from it.
@@ -138,6 +143,10 @@ pub(super) struct Shown {
     pub(super) inbox: Option<mpsc::Receiver<Read>>,
     pub(super) view: Option<OfficeView>,
     pub(super) ended: bool,
+    /// The turn of the screen lock this document is held across (`viewer_lock.rs`, item 7b): the renderer, the pictures and
+    /// the editor's state stay as they are while the screen is locked, and are stamped for the session when the SAME
+    /// lock opens.
+    pub(super) kept_at: Option<SessionGeneration>,
     /// On a Mac: the document opened (a page, a sheet or a slide came). Until then a stop is a start that failed, and
     /// Quick Look shows the file (dm-84).
     #[cfg(target_os = "macos")]
@@ -158,6 +167,85 @@ impl Shown {
 }
 
 impl<E: ViewerEngine> EngineViewerSource<E> {
+    /// Item 7b: whether the screen lock holds this Office file as it is (the renderer is up and it is the same account).
+    /// `None`: another file is open here, the generic rule asks.
+    pub(in crate::engine_host::viewer) fn office_kept_across_screen_lock(&self, file_id: &str) -> Option<bool> {
+        let shown = self.office.shown.as_ref().filter(|shown| shown.file_id == file_id)?;
+        Some(
+            !shown.ended
+                && shown.view.is_some()
+                && self.lock_holds(shown.kept_at)
+                && self.engine.account() == shown.account,
+        )
+    }
+
+    /// Item 7b: the poll's look at an Office document whose session moved on at a lock of the screen. While the screen
+    /// is locked the renderer stays up with the editor's state in it (typed text, selection, undo, zoom, scroll are
+    /// the document's and the window's, none of them dropped), the pictures stay, nothing is polled and nothing is
+    /// handed to the window, which draws the lock screen. When the SAME lock opens (its turn, no closed vault, no
+    /// sign-out in between) the document is stamped for the session now: its recovery blobs, the engine's opening of
+    /// the file and the version facts. A save that was waiting for the editor's bytes ends as not done, as before
+    /// (its turn is gone), and is said so.
+    pub(in crate::engine_host::viewer) fn office_across_screen_lock(
+        &mut self,
+        file_id: &str,
+    ) -> super::super::lock::Across {
+        use super::super::lock::Across;
+        let engine = self.engine.clone();
+        let locked = engine.screen_locked();
+        let Some(shown) = self
+            .office
+            .shown
+            .as_mut()
+            .filter(|shown| shown.file_id == file_id && !shown.ended)
+        else {
+            return Across::Not;
+        };
+        // The common case, every frame: no lock, none held.
+        if !locked && shown.kept_at.is_none() {
+            return Across::Not;
+        }
+        let same_account = engine.has_session() && engine.account() == shown.account;
+        if !(same_account && shown.view.is_some()) {
+            shown.kept_at = None;
+            return Across::Not;
+        }
+        if locked {
+            let first = shown.kept_at.is_none();
+            shown.kept_at = Some(engine.session_turn());
+            if first {
+                crate::engine_host::lock_log::kept_open_file();
+                // A save that waited for the editor's bytes cannot get them under a turn that is gone.
+                self.office_fail_save();
+            }
+            return Across::Covered;
+        }
+        let Some(turn) = shown.kept_at.take() else {
+            return Across::Not;
+        };
+        if !(engine.screen_open() && engine.session_turn() == turn) {
+            return Across::Not;
+        }
+        shown.session = turn;
+        if let Some(view) = shown.view.as_mut() {
+            view.rebind_session(turn);
+        }
+        // The engine's opening of the file (the saves and the version facts) is the session's now.
+        if let Some(opening) = self.open.as_mut().filter(|opening| opening.file_id == file_id) {
+            let epoch = engine.begin_opening(turn, file_id);
+            opening.session = turn;
+            opening.epoch = epoch;
+            shown.epoch = epoch;
+            if let Some(edit) = engine.edit_facts(turn, file_id, epoch) {
+                opening.edit = Some(edit);
+            }
+            self.changes.openings += 1;
+            opening.serial = self.changes.openings;
+        }
+        crate::engine_host::lock_log::back_as_it_was();
+        Across::Back
+    }
+
     /// Where an Office file goes, under this source's switches. `None`: not an Office file, or the viewer is off.
     pub(in crate::engine_host::viewer) fn office_route(&self, name: &str) -> Option<OfficeRoute> {
         kinds::office_route_with(name, self.office.on, self.office.ships)
@@ -232,25 +320,40 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let cancel = opening.cancel.clone();
         let (answers, inbox) = mpsc::channel();
         if let Some(made) = made {
-            let _ = answers.send(Ok((opening.session, made.bytes)));
+            let _ = answers.send(Ok((opening.session, made.bytes, None)));
             self.engine.wake();
         } else {
-            let (engine, file_id) = (self.engine.clone(), opening.file_id.clone());
+            let (engine, file_id, epoch) = (self.engine.clone(), opening.file_id.clone(), opening.epoch);
             let worker_cancel = cancel.clone();
             let started = std::thread::Builder::new()
                 .name("viewer-office-open".into())
                 .spawn(move || {
                     let cancel = worker_cancel;
+                    let pressed = std::time::Instant::now();
                     let answer: Read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        read(
+                        // This opening carries on a save of the file that waits for its upload, when that is what
+                        // it reads.
+                        read_for(
                             &*engine,
                             &file_id,
                             recorded,
+                            Some(epoch),
                             check::MAX_INPUT_BYTES,
                             &|_: u64, _: u64| {},
                             &cancel,
                         )
-                        .map(|(session, bytes, _)| (session, bytes))
+                        .map(|read| {
+                            // Dm-176: bytes in hand, from the press: a number and a yes/no, nothing of the file.
+                            let ms = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let here = matches!(
+                                read.origin,
+                                crate::frames::viewers::source::Origin::ThisPc { .. }
+                                    | crate::frames::viewers::source::Origin::ThisPcSyncOff
+                            );
+                            crate::office_log::open_bytes(here, ms, read.bytes.len() as u64 / 1024);
+                            super::note_open_read(here, pressed, ms);
+                            (read.session, read.bytes, read.staged)
+                        })
                     }))
                     .unwrap_or(Err(OpenFileError::Failed));
                     // Nobody waits any more: the bytes are dropped here (wiped), never queued.
@@ -278,6 +381,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             helper,
             cancel,
             edit,
+            epoch: opening.epoch,
+            staged: None,
             // A document made here is edited from the version its upload becomes: a new file's first.
             base: opening
                 .edit
@@ -286,6 +391,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             inbox: Some(inbox),
             view: None,
             ended: false,
+            kept_at: None,
             #[cfg(target_os = "macos")]
             mac_opened: false,
         });
@@ -313,6 +419,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     /// The poll's Office arm. `None`: no Office file of this id is open here (the rest of the poll runs).
     pub(in crate::engine_host::viewer) fn office_poll(&mut self, file_id: &str) -> Option<Option<Body>> {
+        self.office.shown.as_ref().filter(|shown| shown.file_id == file_id)?;
+        // A lock of the screen covers the document and does not close it (item 7b): nothing moves while it holds, and
+        // the same lock opening takes the document up again for the session now.
+        if self.office_across_screen_lock(file_id) == super::super::lock::Across::Covered {
+            return Some(None);
+        }
         let shown = self.office.shown.as_mut().filter(|shown| shown.file_id == file_id)?;
         if shown.ended {
             return Some(None);
@@ -335,10 +447,26 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
         if let Some(inbox) = &shown.inbox {
             match inbox.try_recv() {
-                Ok(Ok((session, bytes))) if session == shown.session => {
+                Ok(Ok((session, bytes, staged))) if session == shown.session => {
                     shown.inbox = None;
+                    shown.staged = staged;
                     let waker = self.engine.clone();
-                    let wake: Wake = Arc::new(move || waker.wake());
+                    // The editor's own wakes (an `Edited`, a tile of the open document) are asked for at once.
+                    let editing = shown.edit.is_some();
+                    let wake: Wake = Arc::new(move || {
+                        if editing {
+                            crate::shell::redraw::urgent();
+                        }
+                        waker.wake();
+                    });
+                    let wake_again = wake.clone();
+                    let recovery = (shown.edit.is_some()).then(|| {
+                        recovery::Recovery::new(Arc::new(recovery::EngineBlobs(self.engine.clone())), shown.session)
+                    });
+                    // An old draft (no content id) equal to the opened bytes is the opened document: dropped.
+                    if let Some(recovery) = &recovery {
+                        recovery.drop_if_same(&shown.file_id, &bytes);
+                    }
                     let mut view = match shown.edit {
                         Some(edit) => {
                             let scratch = engine.office_scratch(shown.session);
@@ -347,15 +475,21 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         None => (self.office.opener)(&shown.helper, shown.kind, bytes, wake),
                     };
                     if shown.edit.is_some() {
+                        view.set_wake(wake_again);
                         self.engine.office_install_session_end_hook();
-                        let recovery = recovery::Recovery::new(
-                            Arc::new(recovery::EngineBlobs(self.engine.clone())),
-                            shown.session,
-                        );
-                        view.set_recovery(recovery, &shown.file_id, shown.base);
+                        if let Some(recovery) = recovery {
+                            view.set_recovery(recovery, &shown.file_id, shown.base);
+                        }
                     }
                     view.set_kept(shown.kept);
                     shown.view = Some(view);
+                    // The file was saved here and the upload has not gone through: the landing is told to the window as
+                    // a save's is, and the editor's line says what the save said (`Ui::office_begin_edit`).
+                    if let Some(staged) = staged.filter(|staged| staged.continued && shown.edit.is_some()) {
+                        self.office
+                            .work
+                            .note_unsent_save(&**engine, &shown.file_id, shown.session, shown.epoch, &staged);
+                    }
                 }
                 // Read for another session than the one this file was opened for: never shown (dropped, wiped).
                 Ok(Ok(_)) => {
@@ -436,6 +570,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         (shown.file_id == file_id && !shown.ended && current)
             .then_some(shown.view.as_ref())
             .flatten()
+    }
+
+    /// How much longer the open editor's answers are kept from the window for the pixels of a key
+    /// ([`OfficeView::held_for`]): the window is woken then, so no answer waits longer than the hold.
+    pub(in crate::engine_host::viewer) fn office_hold_left(&self) -> Option<std::time::Duration> {
+        self.office
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.view.as_ref())
+            .and_then(OfficeView::held_for)
     }
 
     /// As [`Self::office_view`], to change it.

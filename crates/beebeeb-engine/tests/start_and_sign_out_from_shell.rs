@@ -806,12 +806,9 @@ fn an_unnamed_session_borrows_no_profile_and_starts_once_beebeeb_names_it() {
                 let engine = reopened(&account_id, &state_dir, &fake.base, &stores);
                 assert_eq!(
                     engine.gate(),
-                    GateState::ScreenLocked,
-                    "the premise: the key is in memory"
+                    GateState::Ready,
+                    "the premise: the key is in memory, app lock being off until turned on"
                 );
-                engine
-                    .unlock_screen_platform_verified(engine.session_turn())
-                    .expect("the screen opens");
                 engine
             };
 
@@ -910,9 +907,6 @@ fn an_owner_answer_is_dropped_when_the_session_moved_while_beebeeb_answered() {
             } = s;
             drop(engine);
             let engine = reopened(&account_id, &state_dir, &fake.base, &stores);
-            engine
-                .unlock_screen_platform_verified(engine.session_turn())
-                .expect("the screen opens");
             *locker.lock().unwrap() = Some(engine.clone());
             lock_once.store(true, Ordering::SeqCst);
 
@@ -1068,7 +1062,7 @@ fn a_start_with_the_server_down_or_failing_keeps_the_stored_session() {
             let engine = reopened(&account_id, &state_dir, &dead, &stores);
             assert_eq!(
                 engine.gate(),
-                GateState::ScreenLocked,
+                GateState::Ready,
                 "offline: still signed in, key in memory"
             );
             assert_eq!(entries(&stores), [true; 5], "offline: every entry stays");
@@ -1079,7 +1073,7 @@ fn a_start_with_the_server_down_or_failing_keeps_the_stored_session() {
             let engine = reopened(&account_id, &state_dir, &failing.base, &stores);
             assert_eq!(
                 engine.gate(),
-                GateState::ScreenLocked,
+                GateState::Ready,
                 "5xx: still signed in, key in memory"
             );
             assert_eq!(entries(&stores), [true; 5], "5xx: every entry stays");

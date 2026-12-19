@@ -27,6 +27,7 @@ pub mod source;
 mod tests;
 #[allow(clippy::single_range_in_vec_init)] // a one-range slice is the API of `sub_rich`
 mod view;
+pub mod scenes;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -87,6 +88,7 @@ pub enum Intent {
     /// The device's folder inside the Backups root, in Files (DW-0422).
     OpenInFiles(String),
     /// Mail Backup, asked of the shell while no source answers for it (DW-0740).
+    #[cfg_attr(not(test), allow(dead_code))] // the shell matches it; only a test raises it for now
     MailBackup,
     /// Mail Backup's protected folder inside the Backups root, in Files (DW-0424).
     OpenMailFolder,
@@ -237,6 +239,13 @@ impl BackupsUi {
         }
     }
 
+    /// "Back this up anyway" on one skipped folder.
+    pub fn allow_skipped(&mut self, path: &str) {
+        if let Some(source) = &mut self.source {
+            source.allow_skipped(path);
+        }
+    }
+
     pub fn add_folder(&mut self) {
         self.ask(Intent::PickFolder);
     }
@@ -351,6 +360,7 @@ impl BackupsUi {
     }
 
     /// The Mail Backup row: its page where a source answers for it, the shell otherwise.
+    #[cfg(test)]
     pub fn mail_backup(&mut self) {
         if self.source().is_some_and(|source| source.mail().is_some()) {
             self.show(Page::Mail);
@@ -705,6 +715,7 @@ impl BackupsUi {
 /// again, and the workers' answers come in. `true`: draw again. The source's part never calls the engine and never
 /// waits (`engine_host::backups`).
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    crate::ui::settings_shell::report_depth(s);
     let open = routed(s);
     let ui = &mut s.backups;
     if ui.focus_password && ui.dialog.as_ref().is_some_and(|d| matches!(d, Dialog::DeleteDevice(_))) {
@@ -792,15 +803,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             ui.close_dialog();
             true
         }
-        Key::Escape if ui.page != Page::Section => {
-            ui.show(Page::Section);
-            true
-        }
-        Key::Escape => {
-            crate::frames::settings::go(s, "DW-0401");
-            true
-        }
-        _ => false,
+        Key::Escape => crate::ui::settings_shell::esc_up(s),
+        _ => crate::ui::settings_shell::search_key(s, ev),
     }
 }
 
@@ -904,7 +908,7 @@ fn dw_0743b(s: &mut State) {
 }
 
 /// The group's board frames, by frame id (`frames::scenes`).
-pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
+const BOARD_FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0740", dw_0740),
     ("DW-0740b", dw_0740b),
     ("DW-1401", dw_1401),
@@ -922,3 +926,20 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0742", dw_0742),
     ("DW-0741", dw_0741),
 ];
+
+/// The board frames, then the page's own scenes (`scenes.rs`), as one list.
+pub const FRAMES: &[crate::ui::gate::Scene<State>] = crate::join_scenes!(BOARD_FRAMES, scenes::SCENES);
+
+/// Whether the page shown is a sub-page (a device, what could not back up): Esc goes up first.
+pub fn deeper(s: &State) -> bool {
+    routed(s) && s.backups.page != Page::Section
+}
+
+/// Esc inside Backups on a page that has the section above it. `true`: went up.
+pub fn up_inside(s: &mut State) -> bool {
+    if s.backups.page != Page::Section {
+        s.backups.show(Page::Section);
+        return true;
+    }
+    false
+}

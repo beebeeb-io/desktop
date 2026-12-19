@@ -51,6 +51,9 @@ pub enum HelloResult {
     Failed,
     /// No prompt was shown: Windows Hello is not set up, not present or disabled ([`availability`] says which).
     Unavailable,
+    /// The person chose the prompt's own "Use Password" (macOS `LAError.userFallback`). The owner opens its own
+    /// account-password screen; nothing was verified.
+    Fallback,
 }
 
 /// Windows' numbers for `UserConsentVerifierAvailability`, `UserConsentVerificationResult` and the prompt
@@ -116,6 +119,8 @@ enum Seen {
     Ended { status: i32, result: Option<i32> },
     /// Windows refused the request or the wait for it.
     Refused,
+    /// The person chose the prompt's "Use Password" (macOS only).
+    Fallback,
 }
 
 /// The answer the caller gets. A prompt that was taken away (a newer one took its place) answers `Cancelled`, also
@@ -128,6 +133,7 @@ fn settle(seen: Seen, taken_away: bool) -> HelloResult {
         Seen::NoPrompt => HelloResult::Unavailable,
         Seen::Ended { status, result } => outcome_of(status, result),
         Seen::Refused => HelloResult::Failed,
+        Seen::Fallback => HelloResult::Fallback,
     }
 }
 

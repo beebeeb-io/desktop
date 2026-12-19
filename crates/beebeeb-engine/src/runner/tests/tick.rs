@@ -141,7 +141,8 @@ fn the_tick_loop_reports_through_the_tracker() {
         "emit_payload(&app, tracker.running());",
         "emit_payload(&app, paused_payload(&tracker, hold));",
         "emit_payload(&app, tracker.stopped());",
-        "finish_tick_payload(&tracker, Ok(()), &link, tick_started_at, &db, &transfers)",
+        // Fix-all 2: a tick that returned reports how its pull ended (`Pull`), never a bare `Ok(())`.
+        "finish_pulled_tick_payload(&tracker, pull, &link, tick_started_at, &db, &transfers)",
         "finish_tick_payload(&tracker, Err(&e), &link, tick_started_at, &db, &transfers)",
         "run_status_pulse(",
         ".with_transfers(transfers.clone())",
@@ -615,5 +616,72 @@ fn s6_the_tick_runs_the_kept_step_after_the_stale_pass_before_the_queue_step() {
         body.matches("hydrate_placeholder(&place)").count(),
         0,
         "the per-file fetch loop is gone"
+    );
+}
+
+// ── Fix-all 2, row 04-first-sync: a tick that checked nothing is never a good check ────────────────────────────────
+
+fn pull(reached: bool, failure: Option<anyhow::Error>) -> crate::engine_bridge::SyncTickOutcome {
+    crate::engine_bridge::SyncTickOutcome {
+        reached_server: reached,
+        pull_failure: failure,
+        ..Default::default()
+    }
+}
+
+/// How the pull ended is read from the tick's outcome: it came back, it failed (the tick still returned `Ok`), or none
+/// was made.
+#[test]
+fn fa2_the_pull_of_a_tick_came_back_failed_or_was_not_made() {
+    assert!(matches!(pull_of(&pull(true, None)), Pull::Reached));
+    let failure = anyhow::anyhow!("HTTP 500 Internal Server Error: boom");
+    assert!(matches!(pull_of(&pull(false, Some(failure))), Pull::Failed(_)));
+    assert!(matches!(pull_of(&pull(false, None)), Pull::Held));
+}
+
+/// The first list failed (the server answered 500), and the ticks that follow inside the wait asked nothing: through the
+/// loop's own payload function, no payload of them says "idle" or carries the time of a check, and the one whose pull
+/// comes back does.
+#[test]
+fn fa2_a_first_list_that_has_not_come_is_never_idle_and_a_pull_that_came_back_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = status_db(dir.path());
+    let board = crate::transfer_progress::TransferBoard::new();
+    let link = crate::link_health::LinkMonitor::new();
+    let tracker = StatusTracker::new(None);
+    let payload = |tick: &crate::engine_bridge::SyncTickOutcome| {
+        finish_pulled_tick_payload(&tracker, pull_of(tick), &link, 0, &db, &board).to_json()
+    };
+
+    // The tick whose list failed returns `Err`.
+    let failed = anyhow::anyhow!("HTTP 500 Internal Server Error: boom");
+    let first = finish_tick_payload(&tracker, Err(&failed), &link, 0, &db, &board).to_json();
+    assert_eq!(
+        (first["state"].as_str(), first["reason"]["code"].as_str()),
+        (Some("error"), Some("http_5xx"))
+    );
+
+    for round in 1..=3 {
+        let held = payload(&pull(false, None));
+        assert_eq!(held["state"], "error", "held tick {round}: what the failure said stays");
+        assert_eq!(held["reason"]["code"], "http_5xx", "held tick {round}");
+        assert_eq!(
+            held["last_tick_ok_at"],
+            serde_json::Value::Null,
+            "held tick {round}: no check happened"
+        );
+    }
+
+    // A pull that went out and failed without the link monitor seeing it (a 404 on the ops) is no check either.
+    let refused = payload(&pull(false, Some(anyhow::anyhow!("HTTP 404 Not Found: gone"))));
+    assert_eq!(refused["state"], "error");
+    assert_eq!(refused["last_tick_ok_at"], serde_json::Value::Null);
+
+    // The list comes: now it is idle, with the time of the check.
+    let good = payload(&pull(true, None));
+    assert_eq!(good["state"], "idle");
+    assert!(
+        good["last_tick_ok_at"].as_i64().unwrap() > 0,
+        "the check's time is stamped"
     );
 }

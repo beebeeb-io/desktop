@@ -365,6 +365,30 @@ fn the_gate_closing_mid_navigation_hides_the_account_and_reopens_in_place() {
     );
 }
 
+/// Fix-all 2, item 7a: what the app lock decided is said once for each session that shows up (a start with one, a
+/// sign-in), so the real-app lane reads it in the log without restarting the app; a lock and an unlock are the same one.
+#[test]
+fn the_app_locks_decision_is_logged_once_for_each_session_that_shows_up() {
+    let (engine, _, mut rt) = fixture();
+    let asked = |engine: &FixtureEngine| engine.app_lock_logged();
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "a start with a session says it");
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "the polls after it say nothing more");
+    engine.set_gate(GateState::Locked);
+    settle(&mut rt);
+    engine.set_gate(GateState::Ready);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "a lock and an unlock are the same session");
+    engine.set_gate(GateState::SignedOut);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 1, "signed out: nothing to decide");
+    engine.set_gate(GateState::Ready);
+    settle(&mut rt);
+    assert_eq!(asked(&engine), 2, "a sign-in says it again");
+}
+
 #[test]
 fn menu_picks_reach_the_actions_and_the_b_follows() {
     let (engine, platform, mut rt) = fixture();
@@ -553,6 +577,29 @@ fn a_control_request_shows_navigates_or_quits_and_nothing_else() {
     rt.update(|s, tx| on_control(s, Request::QuitForUpdate, tx));
     rt.update(on_quit);
     assert_eq!(engine.calls(), vec![FixtureCall::StopForQuit]);
+}
+
+/// mac-256: the quit hook seals office drafts before anything that could end the process, and a headless run
+/// (tests, tooling) never ends it.
+#[test]
+fn the_quit_hook_flushes_office_drafts_before_the_process_may_end() {
+    let engine = Arc::new(FixtureEngine::ready());
+    let mut rt = runtime(state::init_with(Shell::fixture_on(engine.clone(), Arc::new(FakePlatform::default()))));
+    super::QUIT_STEPS.with(|steps| steps.borrow_mut().clear());
+    rt.update(on_quit);
+    let steps = super::QUIT_STEPS.with(|steps| steps.borrow().clone());
+    assert_eq!(steps, vec!["flush"], "flushed, and no exit in a run that is not the real app");
+    assert_eq!(engine.calls(), vec![FixtureCall::StopForQuit]);
+}
+
+/// mac-256: the phases line names every phase, numbers only; a quit that began in AppKit has no event stamp (-1).
+#[test]
+fn the_quit_phases_line_names_each_phase_with_numbers_only() {
+    assert_eq!(
+        super::phases_line(Some(12), 310, 4, 0, 330),
+        "beebeeb shell: quit phases event_to_hook_ms=12 hook_ms=310 loop_end_ms=4 teardown_ms=0 total_ms=330"
+    );
+    assert!(super::phases_line(None, 1, 2, 3, 4).contains("event_to_hook_ms=-1 "));
 }
 
 /// The first-run window: signed out and the first-run gate belong to it; the one window takes
@@ -1051,6 +1098,8 @@ fn every_poll_pumps_the_media_controls_with_no_window_shown_and_when_a_lock_stop
 mod files;
 #[path = "host_tests_flows.rs"]
 mod flows;
+#[path = "host_tests_history.rs"]
+mod history_menu;
 #[path = "host_tests_owned_state.rs"]
 mod owned_state;
 #[path = "host_tests_packets.rs"]

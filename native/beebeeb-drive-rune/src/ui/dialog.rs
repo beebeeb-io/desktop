@@ -26,6 +26,15 @@ pub const RADIUS: f32 = 8.0;
 pub const PANEL_RADIUS: f32 = 12.0;
 /// The sheet's corners (`.mk-sheet`): it hangs from the caption, its lower corners rounded.
 pub const SHEET_CORNERS: [f32; 4] = [0.0, 0.0, 14.0, 14.0];
+/// A Settings sheet on macOS (`Dialog::attached`): square under the title bar, lower corners 10.
+pub const ATTACHED_CORNERS: [f32; 4] = [0.0, 0.0, 10.0, 10.0];
+/// The side padding of a Settings sheet's head, body and foot.
+pub const ATTACHED_PAD: f32 = 20.0;
+/// The side padding of a Settings dialog on both skins (board A: `A-keep-1440`, `A-win-keep-1440`, `A-win-sync-limit-1440`
+/// all keep 20 from the card's edge; win-26).
+pub const SETTINGS_SIDE: f32 = 20.0;
+/// The line under a Settings sheet's title: 13 / 400 / 17, second ink.
+pub const ATTACHED_SUB: rune::TextStyle = rune::TextStyle::new(13.0, 400.0).lh(17.0);
 
 /// What the line under the title does when it is longer than the card.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,6 +108,15 @@ pub struct Dialog<'a> {
     /// A fixed height for the surface. A Panel without one sizes to its content; with one its
     /// clip grows to fill it.
     pub height: Option<f32>,
+    /// The body scrolls when the window is too low for the whole card, and the card never grows past it (the head and
+    /// the foot stay). Off: the card is as tall as its content, as before.
+    pub scroll: bool,
+    /// A Settings sheet on macOS: hangs from the title bar with square top corners, 20 side padding, the line under
+    /// the title at 13 in the second ink, and the buttons on the card itself: no band and no line above them (the
+    /// band is the Windows dialog's). Only a Card is attached.
+    pub attached: bool,
+    /// The side padding of the head, the body and the foot. `None`: 20 for an attached sheet, else 24.
+    pub side: Option<f32>,
 }
 
 impl<'a> Dialog<'a> {
@@ -117,6 +135,9 @@ impl<'a> Dialog<'a> {
             foot: Foot::None,
             enter: None,
             height: None,
+            scroll: false,
+            attached: false,
+            side: None,
         }
     }
 }
@@ -161,8 +182,13 @@ pub fn modal_back<S: 'static>(
     dismiss: impl Fn(&mut S) + 'static,
     t: &Theme,
 ) -> El {
+    focus_back(scrim(top, card, t), opener, fallback, dismiss)
+}
+
+/// [`modal_back`] for a scrim the caller built (`Skin::dialog`'s sheet or card).
+pub fn focus_back<S: 'static>(scrim: El, opener: &str, fallback: &str, dismiss: impl Fn(&mut S) + 'static) -> El {
     let back = el().size(0.0, 0.0).pin(Some(0.0), Some(0.0), None, None).focus_return(opener);
-    scrim(top, card, t).child(back).modal(false, dismiss).focus_return(fallback)
+    scrim.child(back).modal(false, dismiss).focus_return(fallback)
 }
 
 /// A dialog's card. `foot`: the buttons in the caller's layout, the primary first, the way out
@@ -203,21 +229,24 @@ fn title_label(key: String, title: &str, t: &Theme) -> El {
 fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
     let p = d.prefix;
     let card = d.surface == Surface::Card;
+    let attached = card && d.attached;
+    let side = d.side.unwrap_or(if attached { ATTACHED_PAD } else { 24.0 });
     let k = |part: &str| format!("{p}-{part}");
 
     let head = match d.head {
         Head::Title { title, sub } => {
             let mut h = col().key(k("head")).gap(3.0).child(title_label(k("title"), title, t));
+            let (style, ink) = if attached { (ATTACHED_SUB, t.text_secondary) } else { (SUB, t.text_tertiary) };
             match sub {
-                Some(Sub::Wrap(words)) => h = h.child(kit::label(k("sub"), words, SUB, t.text_tertiary).wrap()),
-                Some(Sub::Truncate(words)) => h = h.child(kit::label(k("sub"), words, SUB, t.text_tertiary).truncate()),
+                Some(Sub::Wrap(words)) => h = h.child(kit::label(k("sub"), words, style, ink).wrap()),
+                Some(Sub::Truncate(words)) => h = h.child(kit::label(k("sub"), words, style, ink).truncate()),
                 None => {}
             }
-            Some(if card { h.pt(20.0).px(24.0).pb(4.0) } else { h })
+            Some(if card { h.pt(20.0).px(side).pb(4.0) } else { h })
         }
         Head::Custom(content) => {
             let h = col().key(k("head")).gap(3.0).child(content);
-            Some(if card { h.pt(20.0).px(24.0).pb(4.0) } else { h })
+            Some(if card { h.pt(20.0).px(side).pb(4.0) } else { h })
         }
         Head::Alert { tile, title, sub } => {
             let words = col()
@@ -234,7 +263,7 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
                 .items_start()
                 .child(tile)
                 .child(words);
-            Some(if card { h.pt(20.0).px(24.0).pb(16.0) } else { h })
+            Some(if card { h.pt(20.0).px(side).pb(16.0) } else { h })
         }
         Head::Raw(el) => Some(el),
         Head::None => None,
@@ -244,8 +273,11 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
         None
     } else {
         let mut b = col().key(k("body")).min_h(0.0);
+        if d.scroll {
+            b = b.shrink().scroll(rune::ScrollSpec { stick_bottom: false });
+        }
         if card {
-            b = b.pt(d.body_top.unwrap_or(10.0)).px(24.0).pb(18.0).gap(12.0);
+            b = b.pt(d.body_top.unwrap_or(10.0)).px(side).pb(18.0).gap(12.0);
         }
         for child in d.body {
             b = b.child(child);
@@ -285,9 +317,12 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
     }
     .map(|f| {
         let f = f.key(k("foot")).gap(8.0);
-        if card {
+        if attached {
+            // On the sheet itself: no band, no line above.
+            f.pt(10.0).pb(16.0).px(side)
+        } else if card {
             f.py(16.0)
-                .px(24.0)
+                .px(side)
                 .fill(t.surface)
                 .border_sides([kit::HAIR, 0.0, 0.0, 0.0], t.separator)
                 .border_layout()
@@ -300,6 +335,7 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
     // foot's corners would cut them, so it sits one level in.
     let mut clip = col().key(k("clip")).w_full().shrink().min_h(0.0);
     clip = match d.surface {
+        Surface::Card if attached => clip.clip_corners(ATTACHED_CORNERS),
         Surface::Card => clip.clip_rounded(RADIUS),
         Surface::Panel => {
             let c = clip.clip_rounded(PANEL_RADIUS);
@@ -321,9 +357,13 @@ fn build(d: Dialog, keep_body: bool, t: &Theme) -> El {
         Some(h) => surface.h(h),
         None => surface,
     };
+    let surface = if d.scroll { surface.shrink().min_h(0.0) } else { surface };
     let surface = match d.surface {
         // The foot's hairline makes a dialog's height end in a half point, so centring puts
         // its top on a quarter point. The board draws it there, edges half covered; so does this.
+        Surface::Card if attached => surface
+            .corners(ATTACHED_CORNERS)
+            .box_shadow(kit::drop(24.0, 60.0, Color::BLACK.alpha(0.28))),
         Surface::Card => {
             surface
                 .pixel_snap(false)

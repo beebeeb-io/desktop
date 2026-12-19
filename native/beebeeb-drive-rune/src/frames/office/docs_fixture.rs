@@ -103,6 +103,7 @@ pub fn view_older() -> DocView {
 fn body_of(view: DocView) -> DocBody {
     let mut body = DocBody::new(view, "English (UK)");
     body.at = 1;
+    body.fit = false;
     body
 }
 

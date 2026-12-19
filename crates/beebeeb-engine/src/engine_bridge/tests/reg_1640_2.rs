@@ -229,6 +229,10 @@ fn regression_1640_fetch(db: &StateDb, file_id: &str, version: i64, plaintext: &
 /// One tick's reconcile of a placeholder that is partly on disk (`RECALL_ON_DATA_ACCESS`):
 /// the decode reads it as cloud-only.
 fn regression_1640_tick_partly_on_disk(db: &StateDb, file_id: &str) {
+    // Win-20: a fetch whose transfer never ended stays `Downloading`; the tick's settle step reads the
+    // partly-on-disk placeholder as cloud-only (`syncflow::settle_ended_downloads`).
+    db.set_status_if(file_id, FileStatus::Downloading, FileStatus::CloudOnly)
+        .unwrap();
     let row = db.get_file(file_id).unwrap().unwrap();
     let (status, _) = crate::state_db::decode_os_state(0x0040_0000, row.status);
     assert_eq!(status, Some(FileStatus::CloudOnly), "precondition: the decode");
@@ -379,6 +383,8 @@ async fn regression_1640_range_fetches_across_a_tick_and_a_web_save_never_replac
     let fetch = bridge.hydrate_file_to_memory(file).await.unwrap();
     assert_eq!(fetch.version.as_ref().unwrap().version, 2);
     drop(fetch);
+    // Win-20: the row is local only once the transfer into the placeholder ended whole.
+    bridge.mark_transferred_local(file).unwrap();
     assert_eq!(bridge.db.fetched_content(file).unwrap(), Some((1, None)));
     let local = sync_root.join("notes.txt");
     std::fs::write(&local, b"ranges of one and two, then edited").unwrap();

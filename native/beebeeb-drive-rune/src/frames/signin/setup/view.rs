@@ -181,6 +181,30 @@ fn switch(row_key: &str, name: &str, on: bool, t: &Theme, to: impl Fn(&mut Ui) +
 // DW-0202: app lock
 // ---------------------------------------------------------------------------
 
+/// The App lock row's line, said as it is on this computer (item 7a). With Touch ID the account password is the way in
+/// when it does not recognise a finger (the lock screen's "Use your password"; macOS offers no password of its own
+/// there), and on a Mac with none it is the only way in. A PC with Windows Hello keeps Windows' own sentence (Windows
+/// Hello's PIN); one without it names no Windows Hello (win-30: the step's first line already says the account password).
+fn lock_row_words() -> String {
+    if !crate::shell::biometrics::available() {
+        "Opens with your account password".to_string()
+    } else if cfg!(target_os = "macos") {
+        concat!(
+            "Your account password works if ",
+            beebeeb_engine::unlock_name!(),
+            " doesn't"
+        )
+        .to_string()
+    } else {
+        concat!(
+            "Your PC's password works if ",
+            beebeeb_engine::unlock_name!(),
+            " doesn't"
+        )
+        .to_string()
+    }
+}
+
 fn lock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let on = ui.lock_on;
     let chosen = LockAfter::ALL.iter().position(|a| *a == ui.lock_after).unwrap_or(1);
@@ -192,11 +216,7 @@ fn lock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         k,
         Some(&icons::FACE),
         "App lock",
-        Some(if cfg!(target_os = "macos") {
-            concat!("Your Mac's password works if ", beebeeb_engine::unlock_name!(), " doesn't")
-        } else {
-            concat!("Your PC's password works if ", beebeeb_engine::unlock_name!(), " doesn't")
-        }),
+        Some(&lock_row_words()),
         |key| vec![switch(key, "App lock", on, t, Ui::toggle_lock)],
         None,
         false,
@@ -228,12 +248,13 @@ fn lock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     setup::column()
         .child(au::heading(
             "Lock Beebeeb",
-            Some(concat!(
-                "Ask for ",
-                beebeeb_engine::unlock_name!(),
-                " when you open the app, so nobody else can look through your files on ",
-                beebeeb_engine::device_word!(),
-                "."
+            Some(&format!(
+                concat!(
+                    "Ask for {} when you open the app, so nobody else can look through your files on ",
+                    beebeeb_engine::device_word!(),
+                    "."
+                ),
+                crate::shell::biometrics::ask_for()
             )),
             false,
             t,

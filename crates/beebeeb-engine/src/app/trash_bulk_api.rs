@@ -55,6 +55,29 @@ pub struct BulkPurged {
     /// Why the call as a whole failed: nothing was deleted then, except for [`PurgeError::NotConfirmed`] (the delete
     /// left and its answer never came back: the items may be gone for good).
     pub error: Option<PurgeError>,
+    /// Only with [`PurgeError::NotConfirmed`], when Trash was read again afterwards: how many of the sent ids are still
+    /// in Trash. `None`: that read failed too (nobody knows).
+    pub left: Option<usize>,
+}
+
+/// The bulk delete's own timeout: it deletes up to [`MAX_BULK_IDS`] items before it answers; the transport's shared
+/// 30 s stays for everything else.
+pub const BULK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// An unconfirmed delete, settled by a second read of Trash (`listed`: the ids Trash lists now, `None` if that read
+/// failed): the sent ids no longer listed are deleted. All gone: the normal success. Some left: `left` says how many.
+pub fn settle_unconfirmed(out: &mut BulkPurged, sent: &[String], listed: Option<&std::collections::HashSet<String>>) {
+    if out.error != Some(PurgeError::NotConfirmed) {
+        return;
+    }
+    let Some(listed) = listed else { return };
+    let (left, gone): (Vec<&String>, Vec<&String>) = sent.iter().partition(|id| listed.contains(*id));
+    out.deleted = gone.into_iter().cloned().collect();
+    if left.is_empty() {
+        out.error = None;
+    } else {
+        out.left = Some(left.len());
+    }
 }
 
 fn ids_of(body: &serde_json::Value, key: &str) -> Vec<String> {
@@ -118,6 +141,18 @@ pub async fn purge_many(
     ids: &[String],
     password: &[u8],
 ) -> BulkPurged {
+    purge_many_within(api_base, client, token, ids, password, BULK_TIMEOUT).await
+}
+
+/// [`purge_many`] with the timeout of the delete call given (a test's short one).
+pub async fn purge_many_within(
+    api_base: &str,
+    client: &reqwest::Client,
+    token: &str,
+    ids: &[String],
+    password: &[u8],
+    timeout: std::time::Duration,
+) -> BulkPurged {
     let failed = |error| BulkPurged {
         error: Some(error),
         ..BulkPurged::default()
@@ -129,7 +164,15 @@ pub async fn purge_many(
         Ok(grant) => grant,
         Err(error) => return failed(error),
     };
-    match auth_transport::send_to(api_base, client, Some(token), grant.attach(bulk_request(ids))).await {
+    match auth_transport::send_to_within(
+        api_base,
+        client,
+        Some(token),
+        grant.attach(bulk_request(ids)),
+        Some(timeout),
+    )
+    .await
+    {
         Ok(resp) => parse_answer(&resp),
         Err(_) => failed(PurgeError::NotConfirmed),
     }
@@ -166,6 +209,21 @@ impl<C: CredentialStores> Engine<C> {
             .runtime
             .block_on(purge_many(&base, &self.client, token.as_str(), sent, password));
         out.left_out = left_out;
+        if out.error == Some(PurgeError::NotConfirmed) {
+            // The answer never came: read Trash again before saying anything.
+            let listed = self
+                .trash_listing()
+                .ok()
+                .filter(|listing| listing.session == session)
+                .map(|listing| {
+                    listing
+                        .items
+                        .into_iter()
+                        .map(|item| item.id)
+                        .collect::<std::collections::HashSet<_>>()
+                });
+            settle_unconfirmed(&mut out, sent, listed.as_ref());
+        }
         if !out.deleted.is_empty() || out.error == Some(PurgeError::NotConfirmed) {
             self.request_resnapshot();
         }

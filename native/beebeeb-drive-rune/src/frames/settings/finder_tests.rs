@@ -5,9 +5,6 @@ use super::*;
 use crate::{init, view, State};
 use rune::{Env, Runtime};
 
-const DIALOGS_HTML: &str = include_str!("../../../../../design/hifi/macos-settings-dialogs.html");
-const SURFACE_HTML: &str = include_str!("../../../../../design/hifi/macos-two-surface.html");
-
 fn page(setup: FinderSetup, reason: Option<FinderFailureReason>) -> Page {
     use beebeeb_engine::finder_setup::launch_location::LaunchLocation;
     let mut view = FinderSetupView::initial(LaunchLocation::Applications);
@@ -47,34 +44,20 @@ fn has(rt: &Runtime<State>, key: &str) -> bool {
         .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
+/// The words of design/desktop-settings-2026-12 (index.md "New wording"): the Repair question and the notices.
 #[test]
 fn the_copy_is_the_designs_exact_strings() {
-    for words in [
-        KEPT_WHY,
-        REPAIR_TITLE,
+    assert_eq!(REPAIR_TITLE, "Repair Beebeeb in Finder?");
+    assert_eq!(
         REPAIR_BODY,
-        REPAIR_FAILED,
-        REPAIR_FAILED_WHY,
-        "Repair…",
-        "Repairing…",
-        "Cancel",
-    ] {
-        assert!(
-            DIALOGS_HTML.contains(words),
-            "not in macos-settings-dialogs.html: {words}"
-        );
-    }
-    for words in [
-        TITLE,
-        SUB,
-        ADDING,
-        TURNED_OFF,
-        "Open System Settings",
-        "Sync is paused",
-        KEPT_TITLE,
-    ] {
-        assert!(SURFACE_HTML.contains(words), "not in macos-two-surface.html: {words}");
-    }
+        "Beebeeb removes its Finder location, then adds it back. Files waiting to upload are kept."
+    );
+    assert_eq!(ADDING, "Adding Beebeeb to Finder…");
+    assert_eq!(KEPT_TITLE, "Files kept on this Mac");
+    assert_eq!(TURN_OFF_FAILED, "Couldn’t turn off Beebeeb in Finder");
+    assert_eq!(Press::OpenSystemSettings.label(), "Open System Settings");
+    assert_eq!(Press::CopyDetails.label(), "Copy details");
+    assert_eq!(Press::KeptDismiss.label(), "Dismiss");
 }
 
 #[test]
@@ -159,21 +142,55 @@ fn the_live_presses_reach_the_shell_or_the_reconciler() {
     );
 }
 
-/// Only macOS wires the Finder pane (`SettingsUi::wired`); elsewhere every scene is the placeholder.
+/// Only macOS wires the Finder rows (`SettingsUi::wired`); elsewhere every scene is the placeholder. Each Finder state
+/// is rows and notices on the one Sync and Finder page: the sync card first, Finder's rows, Restart syncing always,
+/// Repair and Turn off only while Beebeeb is in Finder, and no page of its own.
 #[cfg(target_os = "macos")]
 #[test]
-fn each_scene_draws_its_buttons() {
-    for (scene, first) in [
-        ("DM-18-adding", false),
-        ("DM-18-ready", true),
-        ("DM-18-off", true),
-        ("DM-18-failed", true),
-        ("DM-18-missing", true),
+fn each_scene_draws_its_rows() {
+    for (scene, repair, turn_off, notice) in [
+        ("A-finder-adding", false, false, None),
+        ("A-sync", true, true, None),
+        ("A-finder-blocked", false, false, None),
+        ("A-finder-disk-image", false, false, None),
+        ("A-finder-failed", false, false, Some("notice-sync-failed")),
+        ("A-finder-off", false, false, None),
+        ("A-finder-kept", false, false, Some("notice-sync-kept")),
+        (
+            "A-finder-turn-off-failed",
+            true,
+            true,
+            Some("notice-sync-turn-off-failed"),
+        ),
     ] {
         let rt = runtime(scene);
-        assert_eq!(has(&rt, "btn-1"), first, "{scene}");
-        assert!(has(&rt, "item-0-0"), "{scene} draws the Finder row");
-        assert!(has(&rt, "item-1-0"), "{scene} draws the Sync row");
+        assert!(has(&rt, "summary-sync"), "{scene} draws the sync card");
+        assert!(has(&rt, "row-sync-finder"), "{scene} draws the Finder row");
+        assert!(has(&rt, "row-sync-restart"), "{scene} draws Restart syncing");
+        assert_eq!(has(&rt, "row-sync-repair"), repair, "{scene}: Repair");
+        assert_eq!(
+            has(&rt, super::super::sync::TURN_OFF_ROW),
+            turn_off,
+            "{scene}: Turn off"
+        );
+        if let Some(key) = notice {
+            assert!(has(&rt, key), "{scene} draws {key}");
+        }
     }
-    assert!(has(&runtime("DM-18-repair"), "dlg"), "the Repair question is a dialog");
+    assert!(has(&runtime("A-sync-repair"), "dlg"), "the Repair question is a dialog");
+    assert!(
+        has(&runtime("A-sync-restart"), "dlg"),
+        "the Restart question is a dialog"
+    );
+}
+
+/// Repair… and Restart syncing… share `Dialog::Repair`; the page's own slot tells them apart.
+#[test]
+fn repair_and_restart_are_different_questions() {
+    let mut s = init();
+    assert!(super::super::scene("A-sync-restart", &mut s));
+    assert!(s.settings.pages.sync.restart);
+    assert!(super::super::scene("A-sync-repair", &mut s));
+    assert!(!s.settings.pages.sync.restart);
+    assert_eq!(s.settings.dialog, Some(Dialog::Repair));
 }

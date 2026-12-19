@@ -337,6 +337,8 @@ pub fn dialog_group_for(app: &AppMachine) -> Option<FrameGroup> {
         Dialog::Conflict { .. } => FrameGroup::ConflictDialog,
         Dialog::Shortcuts => FrameGroup::ShortcutsDialog,
         Dialog::SyncOff => FrameGroup::SyncOffDialog,
+        // Shown over the Sync page (A-sync-restart).
+        Dialog::RestartSync => FrameGroup::Settings(SettingsPane::SyncAndFileExplorer),
     })
 }
 

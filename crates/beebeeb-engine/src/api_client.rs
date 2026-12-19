@@ -200,6 +200,7 @@ mod region_set_fixture {
             return Err(DesktopApiError::HttpStatus {
                 status: reqwest::StatusCode::from_u16(code).expect("a known status code"),
                 snippet,
+                retry_after_secs: None,
             });
         }
 
@@ -258,6 +259,7 @@ mod tests {
     }
 
     mod bearer;
+    mod bulk_body;
     mod errors;
     mod ids;
     mod link;

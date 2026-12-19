@@ -23,7 +23,9 @@
 //!
 //! Thread rule: a look never waits. A draw only says what it wants ([`EngineThumbStore::picture`]); the session of
 //! that look is noted with it, on the window's thread. A few workers fetch, in the order the tiles were drawn, and
-//! wake the window ([`Engine::wake_host`]) when an answer is here. A wish no draw repeated for [`WISH_LIVES`] is for
+//! wake the window ([`Engine::wake_host`]) when an answer is here. The open photo's pictures
+//! ([`EngineThumbStore::open_picture`]) go to the front of that line and have a worker of their own, so the viewer
+//! never waits behind the grid's tiles (win-14). A wish no draw repeated for [`WISH_LIVES`] is for
 //! a tile that left the screen: it is dropped unfetched. A picture some draw still looks at is never dropped for
 //! room: when the store is full of those, a new one is not even asked for. A picture that arrives and cannot stay
 //! is not reported, and stops further asks for new pictures until there is room again (a held picture is still
@@ -133,6 +135,10 @@ struct Inner {
     /// Pictures whose copy on this PC did not decode, by file id, with the version of that copy: not tried again
     /// under this stamp.
     not_made: HashMap<String, i64>,
+    /// win-14: the file the viewer has open: its wishes go to the front of the line.
+    first: Option<String>,
+    /// win-14: the open file's own worker is running.
+    lane: bool,
     /// Tests only: the next fetch for this file waits on the first before it asks the engine, and says on the
     /// second that its answer was taken in (or dropped).
     #[cfg(test)]
@@ -146,6 +152,7 @@ impl Inner {
         self.wishes.clear();
         self.in_flight.clear();
         self.not_made.clear();
+        self.first = None;
         self.arrived = false;
         self.full = false;
     }
@@ -173,6 +180,29 @@ impl Inner {
                 (key, stamp, _) => return Some((key, stamp)),
             }
         }
+    }
+
+    /// win-14: the next wish of the open file, if one waits at the front of the line (one no draw repeated is
+    /// dropped on the way).
+    fn next_first(&mut self, now: Instant) -> Option<(Key, Stamp)> {
+        loop {
+            let (key, _, at) = self.wishes.front()?;
+            if self.first.as_deref() != Some(key.0.as_str()) {
+                return None;
+            }
+            let expired = now.duration_since(*at) >= WISH_LIVES;
+            let (key, stamp, _) = self.wishes.pop_front()?;
+            if !expired {
+                return Some((key, stamp));
+            }
+        }
+    }
+
+    /// win-14: does a wish of the open file wait at the front of the line?
+    fn first_waits(&self) -> bool {
+        self.wishes
+            .front()
+            .is_some_and(|(key, _, _)| self.first.as_deref() == Some(key.0.as_str()))
     }
 
     fn pictures(&self) -> usize {
@@ -222,19 +252,37 @@ impl Inner {
 
     /// The tail of a look: wish for `key` unless it is in flight, already wished (then it lives on), without room,
     /// or the line is full. `shows`: an answer is already held. `true`: a new wish was queued.
+    /// win-14: a wish of the open file (`first`) goes to the front of the line instead, and takes the last place of a
+    /// full line.
     fn wish(&mut self, key: Key, stamped: Stamp, now: Instant, shows: bool) -> bool {
         if self.in_flight.contains(&key) {
             return false;
         }
-        // Repeated by this draw: it keeps its place and lives on.
-        if let Some(wish) = self.wishes.iter_mut().find(|(wished, _, _)| *wished == key) {
-            wish.1 = stamped;
-            wish.2 = now;
-            return false;
+        let first = self.first.as_deref() == Some(key.0.as_str());
+        // Repeated by this draw: it keeps its place (the open file's: the front) and lives on.
+        if let Some(at) = self.wishes.iter().position(|(wished, _, _)| *wished == key) {
+            if first && at > 0 {
+                let wish = self.wishes.remove(at).expect("the wish just found");
+                self.wishes.push_front(wish);
+            }
+            let wish = if first { self.wishes.front_mut() } else { self.wishes.get_mut(at) };
+            if let Some(wish) = wish {
+                wish.1 = stamped;
+                wish.2 = now;
+            }
+            // The open file's own worker may have ended while it waited behind the grid.
+            return first;
         }
         // No room, and every picture held is still looked at: asking would only push one of those out.
         if !shows && matches!(key.1, Ask::Picture(_)) && !self.has_room(now) {
             return false;
+        }
+        if first {
+            if self.wishes.len() >= MAX_WISHES {
+                self.wishes.pop_back();
+            }
+            self.wishes.push_front((key, stamped, now));
+            return true;
         }
         // The line is full: this one waits for a later draw (the ones wished first are fetched first).
         if self.wishes.len() >= MAX_WISHES {
@@ -326,6 +374,11 @@ impl Inner {
         due
     }
 
+    /// Does a tile's wish wait, or is a fetch for one in flight? A redraw owed by a failure is not an ask.
+    fn asking(&self) -> bool {
+        !self.wishes.is_empty() || !self.in_flight.is_empty()
+    }
+
     /// Is a redraw owed by a failure that is not given yet?
     fn retry_pending(&self) -> bool {
         self.held
@@ -357,13 +410,23 @@ impl<C: CredentialStores> EngineThumbStore<C> {
 
     /// What is held for `key` under the session that is here, and a wish for it when it is missing or old. Never
     /// waits.
-    fn held_or_wish<T>(self: &Arc<Self>, id: &str, ask: Ask, read: impl FnOnce(&Held) -> Option<T>) -> Option<T> {
+    /// `open`: the file is the one the viewer has open (win-14): its wishes go first.
+    fn held_or_wish<T>(
+        self: &Arc<Self>,
+        id: &str,
+        ask: Ask,
+        open: bool,
+        read: impl FnOnce(&Held) -> Option<T>,
+    ) -> Option<T> {
         // The session and account of this look, read before anything is handed out.
         let stamped = stamp(&self.engine);
         let mut inner = self.inner();
         inner.look(&stamped);
         if !self.engine.has_session() {
             return None;
+        }
+        if open && inner.first.as_deref() != Some(id) {
+            inner.first = Some(id.to_string());
         }
         let now = Instant::now();
         let key = (id.to_string(), ask);
@@ -387,7 +450,11 @@ impl<C: CredentialStores> EngineThumbStore<C> {
         }
         if inner.wish(key, stamped, now, answer.is_some()) {
             self.start_workers(&mut inner);
-            self.wake.notify_one();
+            if open {
+                self.wake.notify_all();
+            } else {
+                self.wake.notify_one();
+            }
         }
         answer
     }
@@ -395,15 +462,42 @@ impl<C: CredentialStores> EngineThumbStore<C> {
     /// The thumbnail of the file `id`, cut as `cut` says, if it is here; otherwise it is wished for, and the window
     /// is woken when it arrives.
     pub fn picture(self: &Arc<Self>, id: &str, cut: ThumbCut) -> Option<Pixels> {
-        self.held_or_wish(id, Ask::Picture(cut), |held| match held {
+        self.held_or_wish(id, Ask::Picture(cut), false, |held| match held {
             Held::Picture { pixels, .. } => Some(pixels.clone()),
             _ => None,
         })
     }
 
+    /// win-14: [`Self::picture`] for the photo the viewer has open: its wish goes to the front of the line and has a
+    /// worker of its own, so it never waits behind the grid's tiles. The last file asked this way is the open one.
+    pub fn open_picture(self: &Arc<Self>, id: &str, cut: ThumbCut) -> Option<Pixels> {
+        self.held_or_wish(id, Ask::Picture(cut), true, |held| match held {
+            Held::Picture { pixels, .. } => Some(pixels.clone()),
+            _ => None,
+        })
+    }
+
+    /// win-14: the thumbnail of the file `id` cut as `cut` says, only if it is held already (the grid's or the
+    /// filmstrip's): nothing is wished for.
+    pub fn held(&self, id: &str, cut: ThumbCut) -> Option<Pixels> {
+        let stamped = stamp(&self.engine);
+        let mut inner = self.inner();
+        inner.look(&stamped);
+        if !self.engine.has_session() {
+            return None;
+        }
+        match inner.held.get_mut(&(id.to_string(), Ask::Picture(cut))) {
+            Some(Held::Picture { pixels, used, .. }) => {
+                *used = Instant::now();
+                Some(pixels.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// The length of the video `id` in seconds, if this PC can say; asked for otherwise.
     pub fn length(self: &Arc<Self>, id: &str) -> Option<u32> {
-        self.held_or_wish(id, Ask::Length, |held| match held {
+        self.held_or_wish(id, Ask::Length, false, |held| match held {
             Held::Length(seconds) => Some(*seconds),
             _ => None,
         })
@@ -455,6 +549,25 @@ impl<C: CredentialStores> EngineThumbStore<C> {
         !inner.wishes.is_empty() || !inner.in_flight.is_empty() || inner.retry_pending()
     }
 
+    /// Does a tile's wish wait, or is a fetch for one in flight? The background fill (`preview_prefetch.rs`) starts
+    /// no fetch while this is so.
+    pub fn asking(&self) -> bool {
+        self.inner().asking()
+    }
+
+    /// dm-225: is a picture of the file `id` itself still on its way (wished, in flight, or a redraw owed)? Other
+    /// files' work does not count.
+    pub fn busy_for(&self, id: &str) -> bool {
+        let inner = self.inner();
+        let mine = |key: &Key| key.0 == id && matches!(key.1, Ask::Picture(_));
+        inner.wishes.iter().any(|(key, _, _)| mine(key))
+            || inner.in_flight.iter().any(mine)
+            || inner
+                .held
+                .iter()
+                .any(|(key, held)| mine(key) && matches!(held, Held::Nothing { again: Again::Once, .. }))
+    }
+
     fn start_workers(self: &Arc<Self>, inner: &mut Inner) {
         while inner.workers < WORKERS && inner.workers < inner.wishes.len() + inner.in_flight.len() {
             let store = Arc::downgrade(self);
@@ -467,13 +580,28 @@ impl<C: CredentialStores> EngineThumbStore<C> {
             }
             inner.workers += 1;
         }
+        // win-14: the open file's own worker, so its picture does not wait for the grid's fetches to end.
+        if !inner.lane && inner.first_waits() {
+            let store = Arc::downgrade(self);
+            let started = std::thread::Builder::new()
+                .name("thumbnails-open".into())
+                .spawn(move || work_first(store));
+            if started.is_err() {
+                log("thumbnails: could not start a worker");
+                return;
+            }
+            inner.lane = true;
+        }
     }
 
     /// On a worker: the next wish that a draw still repeats, fetched and taken in. `false`: there was none.
-    fn fetch_one(&self) -> bool {
+    /// `first_only`: only a wish of the open file at the front of the line (win-14).
+    fn fetch_one(&self, first_only: bool) -> bool {
         let (key, wished_under) = {
             let mut inner = self.inner();
-            let Some(wish) = inner.next_wish(Instant::now()) else {
+            let now = Instant::now();
+            let wish = if first_only { inner.next_first(now) } else { inner.next_wish(now) };
+            let Some(wish) = wish else {
                 return false;
             };
             inner.in_flight.push(wish.0.clone());
@@ -558,7 +686,7 @@ impl<C: CredentialStores> EngineThumbStore<C> {
 fn work<C: CredentialStores>(store: Weak<EngineThumbStore<C>>) {
     loop {
         let Some(store) = store.upgrade() else { return };
-        if store.fetch_one() {
+        if store.fetch_one(false) {
             continue;
         }
         let inner = store.inner();
@@ -568,6 +696,25 @@ fn work<C: CredentialStores>(store: Weak<EngineThumbStore<C>>) {
             .unwrap_or_else(PoisonError::into_inner);
         if inner.wishes.is_empty() {
             inner.workers = inner.workers.saturating_sub(1);
+            return;
+        }
+    }
+}
+
+/// win-14: the open file's worker: fetches its wishes while one waits at the front; ends once none came for a while.
+fn work_first<C: CredentialStores>(store: Weak<EngineThumbStore<C>>) {
+    loop {
+        let Some(store) = store.upgrade() else { return };
+        if store.fetch_one(true) {
+            continue;
+        }
+        let inner = store.inner();
+        let (mut inner, _) = store
+            .wake
+            .wait_timeout_while(inner, IDLE, |inner| !inner.first_waits())
+            .unwrap_or_else(PoisonError::into_inner);
+        if !inner.first_waits() {
+            inner.lane = false;
             return;
         }
     }
@@ -645,7 +792,7 @@ pub fn make_local_thumbnail<C: CredentialStores>(
 pub(super) fn cut_made_here(whole: ThumbPixels, cut: ThumbCut) -> ThumbPixels {
     let (w, h) = (whole.width, whole.height);
     let (keep_w, keep_h) = match cut {
-        ThumbCut::Whole => (w, h),
+        ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
         ThumbCut::Square => (w.min(h), w.min(h)),
         ThumbCut::Strip => {
             let wide = (u64::from(h) * 36 / 52).max(1) as u32;
@@ -713,7 +860,11 @@ impl<C: CredentialStores> ThumbSource for EngineThumbs<C> {
 /// macOS: HEIC/HEIF and camera RAW, decoded by the confined Office helper's service (drive-macos-92), never here.
 #[cfg(target_os = "macos")]
 #[path = "thumbs_mac.rs"]
-mod mac;
+pub(crate) mod mac;
+
+/// The background fill of the preview store (dm-156).
+#[path = "preview_prefetch.rs"]
+pub(super) mod prefetch;
 
 /// The longest side the thumbnails' source is decoded at: room for the large thumbnail and a photo preview.
 pub const SOURCE_PX: u32 = 2048;

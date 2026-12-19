@@ -1,0 +1,143 @@
+//! The rule every OS shares for a notice of the engine: which alert it is ([`Kind`]), which switch of DW-0750 lets it
+//! through ([`wanted`]) and the board's words ([`words`]). Windows toasts (`windows_toast`) and Mac notifications
+//! (`macos_notify`) both decide here; only the last step, the OS call, differs.
+//!
+//! What it says: fixed text and nothing a person named. No file name, no path, no e-mail, no account id: a banner
+//! shows on the lock screen and in the notification centre, where anyone near the screen reads it. A notice's own
+//! text ([`Notice::BackupRefusal`] carries a path) is never put in one.
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use beebeeb_engine::config::DesktopConfig;
+use beebeeb_engine::host::Notice;
+
+/// The alert a notice belongs to: one row (or group) of DW-0750.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    /// "New sign-ins and security changes": Always on, no switch.
+    // Nothing raises one through a `Notice` yet; the account's own security alerts come from Beebeeb.
+    #[allow(dead_code)]
+    Security,
+    /// DW-A11: another device asks to sign in and the request reached this PC. Security, so always on.
+    // Raised on Windows only (`windows_toast::show_sign_in_request`).
+    #[allow(dead_code)]
+    SignInRequest,
+    /// "Sync finished" (Sync on this PC).
+    SyncFinished,
+    /// "Files need a decision" (Sync on this PC).
+    NeedsDecision,
+    /// "Space on this PC" (Sync on this PC).
+    LocalSpace,
+    /// "Backup needs attention" (Backups on this PC).
+    // Nothing raises one through a `Notice` yet: a refused move of Backups is DW-1182 ([`Kind::ServiceFolder`]).
+    #[allow(dead_code)]
+    BackupAttention,
+    /// DW-1182: File Explorer was refused a move, rename or delete, of a service folder or of Backups (a refused
+    /// Backups move, [`Notice::BackupRefusal`], is DW-1182 too). No row of its own: the person did it a moment
+    /// ago, so only "Allow notifications" decides.
+    ServiceFolder,
+}
+
+/// This PC's notification switches ([`DesktopConfig`]'s `notify_*`), the ones a toast honours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) struct Switches {
+    pub allow: bool,
+    pub sync_finished: bool,
+    pub needs_decision: bool,
+    pub local_space: bool,
+    pub backup_attention: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Switches {
+    pub(crate) fn from_config(config: &DesktopConfig) -> Self {
+        Self {
+            allow: config.notify_allow,
+            sync_finished: config.notify_sync_complete,
+            needs_decision: config.notify_needs_decision,
+            local_space: config.notify_local_space,
+            backup_attention: config.notify_backup_attention,
+        }
+    }
+}
+
+/// The alert a notice is.
+pub(crate) fn kind_of(notice: &Notice) -> Kind {
+    match notice {
+        Notice::SyncComplete => Kind::SyncFinished,
+        Notice::QuotaWarning { .. } => Kind::LocalSpace,
+        Notice::Conflict { .. } => Kind::NeedsDecision,
+        Notice::BackupRefusal { .. } => Kind::ServiceFolder,
+        Notice::ServiceFolderRefused => Kind::ServiceFolder,
+    }
+}
+
+/// Whether a toast of this kind is shown: Security always (the pane says these cannot be turned off, so not even
+/// "Allow notifications" silences them); every other kind needs "Allow notifications" and its own switch.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn wanted(kind: Kind, switches: &Switches) -> bool {
+    match kind {
+        Kind::Security | Kind::SignInRequest => true,
+        _ if !switches.allow => false,
+        Kind::SyncFinished => switches.sync_finished,
+        Kind::NeedsDecision => switches.needs_decision,
+        Kind::LocalSpace => switches.local_space,
+        Kind::BackupAttention => switches.backup_attention,
+        Kind::ServiceFolder => true,
+    }
+}
+
+/// A toast's two lines.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Words {
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+/// The words of a kind: the board's (DW-0750's row titles and sentences; DW-1182 and DW-0425 for the folder).
+/// Fixed text only, so nothing a person named can reach a toast.
+pub(crate) fn words(kind: Kind) -> Words {
+    match kind {
+        Kind::Security => Words {
+            title: "Security change on your account",
+            body: "Open Beebeeb to see what changed.",
+        },
+        Kind::SignInRequest => Words {
+            title: "Sign-in request",
+            body: "Another device is asking to sign in. Open Beebeeb to approve or deny.",
+        },
+        Kind::SyncFinished => Words {
+            title: "Sync finished",
+            body: concat!("Everything on ", beebeeb_engine::device_word!(), " has synced."),
+        },
+        Kind::NeedsDecision => Words {
+            title: "Files need a decision",
+            body: "A file changed in two places.",
+        },
+        Kind::LocalSpace => Words {
+            title: concat!("Space on ", beebeeb_engine::device_word!()),
+            body: "Downloaded files are near their limit.",
+        },
+        Kind::BackupAttention => Words {
+            title: "Backup needs attention",
+            body: "A folder Beebeeb backs up was kept in place.",
+        },
+        Kind::ServiceFolder => Words {
+            title: "Beebeeb manages this folder",
+            body: "Backups and the folders Beebeeb services keep can't be moved, renamed or deleted. You can open and download what's inside.",
+        },
+    }
+}
+
+/// The words of a notice.
+#[allow(dead_code)] // Windows tests read it
+pub(crate) fn words_of(notice: &Notice) -> Words {
+    words(kind_of(notice))
+}
+
+/// Whether `notice` is shown under `switches`, and the words if so: the one decision both OSes act on.
+#[cfg(target_os = "macos")]
+pub(crate) fn to_show(notice: &Notice, switches: &Switches) -> Option<Words> {
+    let kind = kind_of(notice);
+    wanted(kind, switches).then(|| words(kind))
+}

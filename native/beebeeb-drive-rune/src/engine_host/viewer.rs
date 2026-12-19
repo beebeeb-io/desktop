@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
-use beebeeb_engine::app::viewer_api::{LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile};
+use beebeeb_engine::app::viewer_api::{LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave};
 use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
@@ -94,11 +94,14 @@ pub const PAGES_KEPT: usize = 6;
 
 #[path = "viewer_change.rs"]
 mod change;
+// Fix-all 2, item 7b: a lock of the screen covers an open file and does not close it.
+#[path = "viewer_lock.rs"]
+mod lock;
 // Task 2530: This PC's Keep both names this PC as the viewer's does.
 pub(super) use change::this_pc;
 #[path = "viewer_read.rs"]
 mod where_from;
-use where_from::{Recorded, read};
+use where_from::{Recorded, read, read_for};
 
 #[cfg(test)]
 #[path = "viewer_office_tests.rs"]
@@ -147,6 +150,18 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<OpenedFile, OpenFileError>;
     /// [`Engine::open_local_copy_in_memory`]: the copy on this PC, read into memory. No network. A worker's.
     fn local(&self, file_id: &str, max_bytes: u64, cancel: &AtomicBool) -> Result<LocalCopy, OpenFileError>;
+    /// [`Engine::open_local_copy_for_opening`]: [`ViewerEngine::local`] for the engine's opening `opening`
+    /// ([`ViewerEngine::begin_opening`]), which carries on a save of the file that waits for its upload when that is
+    /// the copy read. Default: `local`.
+    fn local_for(
+        &self,
+        file_id: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        _opening: u64,
+    ) -> Result<LocalCopy, OpenFileError> {
+        self.local(file_id, max_bytes, cancel)
+    }
     /// Sync runs for the account's folder on this PC ([`Engine::is_syncing`]): the system can open a file kept
     /// there.
     fn is_syncing(&self) -> bool;
@@ -171,6 +186,12 @@ pub trait ViewerEngine: Send + Sync + 'static {
     /// the session in memory, so [`ViewerEngine::has_session`] alone does not say it.
     fn screen_open(&self) -> bool {
         self.has_session()
+    }
+    /// The screen is locked ([`Engine::lock_state`] is `ScreenLocked`): the account is still signed in and its key is
+    /// still in memory, the window shows nothing of it. A file the window holds stays held, covered, until the screen
+    /// opens again (`viewer_lock.rs`). Never waits. Default: no.
+    fn screen_locked(&self) -> bool {
+        false
     }
     /// [`Engine::edit_facts_for`], for the engine's opening `opening` ([`ViewerEngine::begin_opening`]). `None`: not
     /// read (the switch and the editor are not offered).
@@ -199,6 +220,13 @@ pub trait ViewerEngine: Send + Sync + 'static {
         None
     }
     fn edit_facts(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<EditFacts> {
+        None
+    }
+    /// [`Engine::viewer_save_landed`], for the engine's opening `opening`: the version the latest save of the opening
+    /// that was answered queued or uploading became, once its own upload has landed. `None`: not landed (or not known).
+    /// What the window says "saved as version N" from: never [`EditFacts::version`], which after an earlier save of the
+    /// same opening is that save's. Default: not known.
+    fn save_landed(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<i64> {
         None
     }
     /// [`Engine::set_kept_for`]. A worker's.
@@ -505,6 +533,16 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         self.engine.open_local_copy_in_memory(file_id, max_bytes, cancel)
     }
 
+    fn local_for(
+        &self,
+        file_id: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        opening: u64,
+    ) -> Result<LocalCopy, OpenFileError> {
+        self.engine.open_local_copy_for_opening(file_id, max_bytes, cancel, opening)
+    }
+
     fn is_syncing(&self) -> bool {
         self.engine.is_syncing()
     }
@@ -552,6 +590,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         super::away::screen_open(&self.engine)
     }
 
+    fn screen_locked(&self) -> bool {
+        super::away::holds_across_screen_lock(&self.engine)
+    }
+
     fn wake(&self) {
         self.engine.wake_host();
     }
@@ -594,6 +636,10 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn edit_facts(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<EditFacts> {
         self.engine.edit_facts_for(session, file_id, opening).ok()
+    }
+
+    fn save_landed(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<i64> {
+        self.engine.viewer_save_landed(session, file_id, opening).ok().flatten()
     }
 
     fn set_kept(&self, session: SessionGeneration, file_id: &str, kept: bool) -> Result<(), ()> {
@@ -766,6 +812,9 @@ struct Opening {
     /// What the local state said at the open: the version, whether the file is kept, whether it may be changed.
     /// `None`: not read.
     edit: Option<EditFacts>,
+    /// The turn of the screen lock this opening is held across (`viewer_lock.rs`): what the window holds of the file
+    /// stays held while the screen is locked, and is taken up again for the session when the SAME lock opens.
+    kept_at: Option<SessionGeneration>,
     /// The version the view holds, or was told of by a banner: a read past it is a version this opening did not make
     /// (another device's, or an earlier opening's on this PC). Only the window's thread writes it
     /// (`viewer_change::weigh`); it never goes down.
@@ -1141,6 +1190,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // Read for the session of this open, from the local state alone, BEFORE the content: the version the
             // view is labelled with is never newer than its bytes.
             edit: self.engine.edit_facts(session, file_id, epoch),
+            kept_at: None,
             seen: 0,
             serial: self.changes.openings,
             epoch,
@@ -1239,6 +1289,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     ) -> bool {
         let (engine, file_id) = (self.engine.clone(), opening.file_id.clone());
         let (cancel, progress) = (opening.cancel.clone(), opening.progress.clone());
+        let epoch = opening.epoch;
         std::thread::Builder::new()
             .name("viewer-open".into())
             .spawn(move || {
@@ -1255,9 +1306,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 // A panic in this worker must not leave the view on "Decrypting" for good: it answers Failed.
                 let (answer, document): (Answer, Option<viewer_pdf::Session>) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // This opening carries on a save of the file that waits for its upload, when that is what
+                        // it reads.
                         let (session, bytes, origin) =
-                            match read(&*engine, &file_id, recorded, IN_MEMORY_MAX, &report, &cancel) {
-                                Ok(read) => read,
+                            match read_for(&*engine, &file_id, recorded, Some(epoch), IN_MEMORY_MAX, &report, &cancel) {
+                                Ok(read) => (read.session, read.bytes, read.origin),
                                 Err(error) => return (Err(error), None),
                             };
                         // A picture with no server thumbnail gets one made from these bytes (on a worker of its own).
@@ -1351,12 +1404,20 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.begin(file_id)
     }
 
+    fn kept_across_lock(&self, file_id: &str) -> bool {
+        self.kept_across_screen_lock(file_id)
+    }
+
     fn poll(&mut self, file_id: &str) -> Option<Body> {
         if let Some(body) = self.media_poll(file_id) {
             return Some(body);
         }
         if let Some(answer) = self.office_poll(file_id) {
             return answer;
+        }
+        // A lock of the screen: what is held stays held, covered; the same lock opening takes it up again.
+        if self.across_screen_lock(file_id) == lock::Across::Covered {
+            return None;
         }
         let opening = self.open.as_mut().filter(|opening| opening.file_id == file_id)?;
         let same_account = self.engine.has_session() && self.engine.account() == opening.account;
@@ -1663,6 +1724,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_create(folder, name, kind, template)
     }
 
+    fn unsent_save(&self, file_id: &str) -> Option<crate::frames::viewers::source::UnsentSave> {
+        self.office_unsent_save(file_id)
+    }
+
     fn recovery(&self, file_id: &str) -> Option<crate::frames::viewers::source::RecoveryOffer> {
         self.office_recovery(file_id)
     }
@@ -1673,6 +1738,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn discard_recovery(&mut self, file_id: &str) {
         self.office_discard_recovery(file_id)
+    }
+
+    fn discard_unsaved(&mut self, file_id: &str, how: &str) {
+        self.office_discard_unsaved(file_id, how)
     }
 
     fn recovery_pending(&self) -> Vec<(String, String)> {
@@ -1693,7 +1762,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     }
 
     fn next_check(&self) -> Option<std::time::Duration> {
-        self.next_check_due()
+        // Also the answer of the editor, kept from the window for the pixels of a key: looked at again when the hold ends.
+        match (self.next_check_due(), self.office_hold_left()) {
+            (Some(read), Some(hold)) => Some(read.min(hold)),
+            (read, hold) => read.or(hold),
+        }
     }
 
     fn saving(&self) -> bool {

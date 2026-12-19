@@ -41,6 +41,15 @@ pub enum IpcRequest {
     ListFileProviderItems {
         container_id: String,
     },
+    /// mac-258: the one child of `container_id` with this name and kind ("folder" | "file"), as
+    /// `ListFileProviderItems` would list it, read through the parent index. The extension's
+    /// `.mayAlreadyExist` check asks this instead of listing the whole parent (mac-255: a reimport
+    /// replays thousands of creates, and each listed a folder of thousands of rows).
+    FindFileProviderChild {
+        container_id: String,
+        filename: String,
+        kind: String,
+    },
     QueueFinderCreate {
         parent_id: Option<String>,
         filename: String,
@@ -100,6 +109,10 @@ pub enum IpcResponse {
     FileStatus(FileProviderItemPayload),
     FileProviderItems {
         items: Vec<FileProviderItemPayload>,
+    },
+    /// mac-258: the answer to `FindFileProviderChild`; `None` when the parent has no such child.
+    FileProviderChild {
+        item: Option<FileProviderItemPayload>,
     },
     /// Success with no payload. Deliberately an (empty) object on the wire —
     /// `{"Ok":{}}` — not the bare string `"Ok"` a unit variant serialises to:

@@ -53,9 +53,9 @@ fn click(rt: &mut Runtime<State>, key: &str) {
 #[test]
 fn general_offers_the_one_press_and_a_click_asks_for_it() {
     let mut rt = on("DW-0781", BoardSettings::new().with_update_press(Press::Restart, None));
-    assert_eq!(text(&rt, "banner-0-title"), "Version 0.9.2 is available");
+    assert_eq!(text(&rt, "summary-update-title"), "Version 0.9.2 is available");
     assert_eq!(text(&rt, "btn-0-label"), "Restart to update");
-    assert_eq!(text(&rt, "banner-0-text"), UPDATE_CAPTION);
+    assert_eq!(text(&rt, "summary-update-line"), UPDATE_CAPTION);
     click(&mut rt, "btn-0");
     assert_eq!(rt.state.settings.intents, vec![Intent::RestartToUpdate]);
 
@@ -65,7 +65,7 @@ fn general_offers_the_one_press_and_a_click_asks_for_it() {
         BoardSettings::new().with_update_press(Press::Retry, Some(failed)),
     );
     assert_eq!(text(&rt, "btn-0-label"), "Try again");
-    assert_eq!(text(&rt, "banner-0-text"), failed);
+    assert_eq!(text(&rt, "summary-update-line"), failed);
     click(&mut rt, "btn-0");
     assert_eq!(rt.state.settings.intents, vec![Intent::RestartToUpdate]);
 }
@@ -79,7 +79,7 @@ fn a_press_being_worked_on_says_what_happens_and_takes_no_press() {
         "DW-0781",
         BoardSettings::new().with_update_press(Press::Wait, Some(says)),
     );
-    assert_eq!(text(&rt, "banner-0-text"), says);
+    assert_eq!(text(&rt, "summary-update-line"), says);
     click(&mut rt, "btn-0");
     assert!(rt.state.settings.intents.is_empty(), "{:?}", rt.state.settings.intents);
 }
@@ -117,16 +117,16 @@ fn the_notes_button_follows_the_step_and_closes_the_dialog() {
     assert!(rt.state.settings.intents.is_empty());
 }
 
-/// About drawn on `source` (DW-0751), tall enough for the update rows.
-fn about_on(source: BoardSettings) -> Runtime<State> {
+/// General drawn on `source` (A-general), tall enough for the update rows.
+fn general_on(source: BoardSettings) -> Runtime<State> {
     let mut state = init();
     state.settings.source = Box::new(source);
-    super::open_on(&mut state, "DW-0751");
+    super::open_on(&mut state, "DW-0701");
     let env = Env {
         system_dark: false,
         scale: 2.0,
     };
-    let mut rt = Runtime::new(state, view, (958.0, 738.0), env);
+    let mut rt = Runtime::new(state, view, (958.0, 1038.0), env);
     rt.on_key = Some(crate::shell::host::on_key);
     rt.poll = Some(crate::shell::host::poll);
     rt.frame(0.0);
@@ -141,42 +141,56 @@ fn element(rt: &Runtime<State>, key: &str) -> Option<rune::ElementInfo> {
         .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
-/// Review of #441: where the release notes do not open (the app with no newer version on offer), About draws no row
-/// that opens nothing: no "Release notes" row, and the older channel's row says what this PC runs and links nothing.
-/// Where they open (the board sample), both rows are drawn as the board draws them.
+/// Review of #441: where the release notes do not open (the app with no newer version on offer), General draws no row
+/// that opens nothing: no "Release notes" row, and the older channel's row only tells. Where they open (a newer
+/// version on offer), the row is drawn as the board draws it, with its button.
 #[test]
-fn about_draws_no_row_to_release_notes_that_do_not_open() {
-    let rt = about_on(BoardSettings::new().with_notes_closed());
-    assert_eq!(text(&rt, "item-1-1-title"), "Release channel");
-    assert!(element(&rt, "item-1-2").is_none(), "no Release notes row");
-    let rt = about_on(BoardSettings::new());
-    assert_eq!(text(&rt, "item-1-2-title"), "Release notes", "drawn where they open");
+fn general_draws_no_row_to_release_notes_that_do_not_open() {
+    let rt = general_on(BoardSettings::new().with_update_press(Press::Restart, None).with_notes_closed());
+    assert_eq!(text(&rt, "row-general-channel-title"), "Release channel");
+    assert!(element(&rt, "row-general-notes").is_none(), "no Release notes row");
+    let rt = general_on(BoardSettings::new());
+    assert!(element(&rt, "row-general-notes").is_none(), "nothing newer, no notes");
+    let mut rt = general_on(BoardSettings::new().with_update_press(Press::Restart, None));
+    assert_eq!(text(&rt, "row-general-notes-title"), "Release notes");
+    assert_eq!(text(&rt, "row-general-notes-desc"), "What changed in 0.9.2");
+    click(&mut rt, "row-general-notes");
+    assert_eq!(rt.state.settings.dialog, Some(Dialog::ReleaseNotes));
 
-    let mut rt = about_on(BoardSettings::new().with_older_channel().with_notes_closed());
-    assert_eq!(text(&rt, "item-1-2-sub"), beebeeb_engine::os_words::for_this_os("This PC runs 0.9.1, from the Beta channel.").as_str());
-    assert_ne!(element(&rt, "item-1-2").expect("the older channel's row").role, "link");
-    assert!(element(&rt, "item-1-3").is_none(), "no Release notes row");
-    click(&mut rt, "item-1-2");
+    let mut rt = general_on(BoardSettings::new().with_older_channel());
+    assert_eq!(text(&rt, "row-general-older-title"), "Newest on Stable");
+    assert_eq!(text(&rt, "row-general-older-value"), "0.9.0");
+    assert_ne!(element(&rt, "row-general-older").expect("the older channel's row").role, "link");
+    click(&mut rt, "row-general-older");
     assert_eq!(rt.state.settings.dialog, None);
     assert!(rt.state.settings.intents.is_empty(), "{:?}", rt.state.settings.intents);
 }
 
-/// A test or local build has no updater: About still draws the Updates section, disabled, with the one plain line.
+/// A test or local build has no updater: General still draws the update rows, disabled, with the one plain line.
 /// Check now takes no press and the Release channel row opens no menu.
 #[test]
-fn about_draws_the_updates_section_disabled_without_an_updater() {
-    let mut rt = about_on(BoardSettings::new().with_no_updater().with_notes_closed());
-    assert_eq!(text(&rt, "item-1-0-title"), "Check for updates");
-    assert_eq!(text(&rt, "item-1-0-sub"), "Unavailable in this test build");
-    assert_eq!(text(&rt, "item-1-1-sub"), "Unavailable in this test build");
+fn general_draws_the_update_rows_disabled_without_an_updater() {
+    let mut rt = general_on(BoardSettings::new().with_no_updater().with_notes_closed());
+    assert_eq!(text(&rt, "row-general-check-title"), "Check for updates");
+    assert_eq!(text(&rt, "row-general-check-desc"), "Unavailable in this test build");
+    assert_eq!(text(&rt, "row-general-channel-desc"), "Unavailable in this test build");
     assert!(
         rt.elements()
             .iter()
             .any(|e| e.text.as_deref() == Some(super::about::NO_UPDATER_LINE)),
         "the one line says why"
     );
-    click(&mut rt, "btn-1");
-    click(&mut rt, "item-1-1");
+    click(&mut rt, "row-general-check");
+    click(&mut rt, "row-general-channel");
     assert!(rt.state.settings.intents.is_empty());
     assert!(rt.state.settings.menu.is_none());
+}
+
+/// Check now asks the source to check; a failed check says so in the row's line.
+#[test]
+fn general_check_now_asks_and_a_failed_check_says_so() {
+    let rt = general_on(BoardSettings::new().with_check_failed());
+    assert_eq!(text(&rt, "row-general-check-desc"), "Couldn't check for updates. Try again in a moment");
+    let rt = general_on(BoardSettings::new());
+    assert_eq!(text(&rt, "row-general-check-desc"), "Version 0.9.1 · up to date");
 }

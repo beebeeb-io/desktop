@@ -104,6 +104,13 @@ pub(super) fn read_local_with<E: DriveEngine>(
             kept_bytes: summary.bytes,
             limit_bytes,
             status_on_files,
+            // The tray's own read of the history: its newest row is the last change.
+            last_change: crate::engine_host::tray::local_of(db, chrono::Utc::now().timestamp(), false)
+                .rows
+                .iter()
+                .map(|row| row.at)
+                .max(),
+            disk_free: engine.sync_disk_free(),
         };
         Ok(Some((on_pc, keep_of(&rows))))
     });
@@ -309,6 +316,26 @@ pub(crate) fn cut_middle(path: &str) -> String {
 pub(crate) fn size_words(bytes: i64) -> String {
     let bytes = bytes.max(0) as f64;
     let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
+        .into_iter()
+        .find(|(size, _)| bytes >= *size)
+        .map_or((bytes, "bytes"), |(size, unit)| (bytes / size, unit));
+    if unit == "bytes" {
+        return format!("{} bytes", value as u64);
+    }
+    let rounded = (value * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 || rounded >= 1000.0 {
+        format!("{} {unit}", rounded.round() as u64)
+    } else {
+        format!("{rounded:.1} {unit}")
+    }
+}
+
+/// The storage-limit rows' used figure: the limit counts in GiB (written "GB"), so used counts in the same unit.
+/// "5 GB" for 5 GiB, "512 MB" for 512 MiB.
+pub(crate) fn binary_words(bytes: i64) -> String {
+    let bytes = bytes.max(0) as f64;
+    const UNITS: [(f64, &str); 4] = [(1099511627776.0, "TB"), (1073741824.0, "GB"), (1048576.0, "MB"), (1024.0, "KB")];
+    let (value, unit) = UNITS
         .into_iter()
         .find(|(size, _)| bytes >= *size)
         .map_or((bytes, "bytes"), |(size, unit)| (bytes / size, unit));

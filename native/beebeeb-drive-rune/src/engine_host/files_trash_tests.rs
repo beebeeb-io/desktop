@@ -80,6 +80,10 @@ fn fake(tag: &str) -> Fake {
             req.bearer() == Some(second_token.as_str())
         };
         let rest = if theirs { &two } else { &one };
+        // A session Beebeeb ended refuses every call, the confirmation of a 401 (`GET /auth/me`) too.
+        if route == "GET /api/v1/auth/me" && mode_in.load(Ordering::SeqCst) == SESSION_ENDED {
+            return Reply::json(401, json!({ "error": "a server body" }));
+        }
         if !moves(req) {
             return rest(req);
         }

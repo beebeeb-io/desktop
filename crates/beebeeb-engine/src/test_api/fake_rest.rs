@@ -3,7 +3,8 @@
 //! * Two-factor: `POST /api/v1/auth/2fa/{setup,enable,disable,backup-codes,verify}`. The authenticator is invented:
 //!   the key [`TOTP_SECRET`], every code [`TOTP_CODE`]. `setup` when two-factor is on needs the current code or an
 //!   `X-Confirm-Token` (else 403); `enable` turns it on and `disable` off (a wrong code is 401 `invalid_code`).
-//! * `GET /api/v1/account/activity` (events + summary), `GET /api/v1/account/security-score`, `GET /api/v1/activity`
+//! * `GET /api/v1/account/activity` (events + summary), `GET /api/v1/account/security-score` (with its `honest` block),
+//!   `GET /api/v1/account/security`, `GET /api/v1/activity`
 //!   (the audit feed, `page`/`limit`), `GET /api/v1/me/region` (+ `PUT`), `GET /api/v1/feature-flags/evaluate`.
 //! * `POST /api/v1/me/email/resend`: 404 until [`FakeAccount::start_email_change`], then three resends, then 429
 //!   `email_code_resend_limit`.
@@ -83,6 +84,7 @@ impl FakeAccount {
                 path,
                 "/api/v1/account/activity"
                     | "/api/v1/account/security-score"
+                    | "/api/v1/account/security"
                     | "/api/v1/activity"
                     | "/api/v1/me/region"
                     | "/api/v1/me/email/resend"
@@ -152,23 +154,34 @@ impl FakeAccount {
                     "security_score": if on.load(Ordering::SeqCst) { "Strong" } else { "Good" },
                 },
             })),
+            // The real server's shapes (`routes/account_activity.rs` and `routes/account_devices.rs`; the server's own
+            // `account_device_security_shapes` tests C1 and C3 pin them): the three released steps with the `honest`
+            // block beside them, and the Security read. This fake records no day for the password (`null`) and no passkey.
             "GET /api/v1/account/security-score" => {
                 let two = on.load(Ordering::SeqCst);
-                let score = 4 + u8::from(two);
                 let factor = |key: &str, satisfied: bool| json!({ "key": key, "satisfied": satisfied });
                 Reply::ok(json!({
-                    "score": score,
-                    "max": 5,
-                    "label": if two { "Strong" } else { "Good" },
+                    "score": 2 + u8::from(two),
+                    "max": 3,
+                    "label": if two { "Excellent" } else { "Good" },
                     "factors": [
                         factor("email_verified", true),
-                        factor("phrase_saved", true),
                         factor("two_factor_enabled", two),
-                        factor("phrase_recently_tested", true),
                         factor("all_devices_recognized", true),
                     ],
+                    "honest": {
+                        "all_devices_recognized": null,
+                        "totp_enabled": two,
+                        "passkey_count": 0,
+                        "phrase_saved": null,
+                    },
                 }))
             }
+            "GET /api/v1/account/security" => Reply::ok(json!({
+                "password_changed_at": null,
+                "two_factor": { "totp": on.load(Ordering::SeqCst), "passkeys": 0 },
+                "sessions_count": self.session_ids().len(),
+            })),
             "GET /api/v1/activity" => {
                 let page = request.query("page").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
                 let limit = request

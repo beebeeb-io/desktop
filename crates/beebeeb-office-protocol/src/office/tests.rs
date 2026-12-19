@@ -14,26 +14,32 @@ fn every_message() -> Vec<Message> {
         Message::Open(Open {
             kind: DocKind::Docx,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Doc,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Xlsx,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Xls,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Pptx,
             doc: GrantRef { wire: u64::MAX, len: 0 },
+            max_px: None,
         }),
         Message::Open(Open {
             kind: DocKind::Pdf,
             doc: GRANT,
+            max_px: None,
         }),
         Message::Opened(Opened {
             pages: 2,
@@ -275,6 +281,7 @@ fn office_messages_round_trip() {
     let open = Open {
         kind: DocKind::Pptx,
         doc: GRANT,
+        max_px: None,
     };
     assert_eq!(Open::decode(&open.encode().expect("under one frame")), Ok(open));
     let got = Rendered {
@@ -1029,8 +1036,14 @@ mod edit_tests {
             EditOp::InsertText("héllo\nwörld".to_owned()),
             EditOp::InsertParagraph,
             EditOp::InsertLineBreak,
-            EditOp::Delete { back: true, word: false },
-            EditOp::Delete { back: false, word: true },
+            EditOp::Delete {
+                back: true,
+                word: false,
+            },
+            EditOp::Delete {
+                back: false,
+                word: true,
+            },
             EditOp::Move {
                 to: Motion::PageDown,
                 extend: true,
@@ -1099,6 +1112,7 @@ mod edit_tests {
 
     fn edited() -> Edited {
         Edited {
+            content: u64::MAX - 2,
             revision: u64::MAX - 1,
             caret: Some(pr(0, 72.0)),
             selection: vec![pr(0, 1.0), pr(1, 2.0)],
@@ -1145,10 +1159,17 @@ mod edit_tests {
             Message::SaveInto(SaveInto { token: 9, out: RW }),
             Message::Copy(Copy),
             Message::Layouts(Layouts),
-            Message::InsertImage(InsertImage { bytes: GRANT, png: true }),
-            Message::InsertImage(InsertImage { bytes: GRANT, png: false }),
+            Message::InsertImage(InsertImage {
+                bytes: GRANT,
+                png: true,
+            }),
+            Message::InsertImage(InsertImage {
+                bytes: GRANT,
+                png: false,
+            }),
             Message::Edited(edited()),
             Message::Edited(Edited {
+                content: 0,
                 revision: 0,
                 caret: None,
                 selection: Vec::new(),
@@ -1161,6 +1182,7 @@ mod edit_tests {
                 marks: marks(),
             }),
             Message::SaveReady(SaveReady {
+                content: 7,
                 token: 9,
                 len: u64::MAX,
                 revision: 12,
@@ -1251,7 +1273,10 @@ mod edit_tests {
         for m in every_edit_message() {
             let payload = m.encode().unwrap();
             for cut in 0..payload.len() {
-                assert!(Message::decode(m.kind(), &payload[..cut]).is_err(), "{m:?} cut at {cut}");
+                assert!(
+                    Message::decode(m.kind(), &payload[..cut]).is_err(),
+                    "{m:?} cut at {cut}"
+                );
             }
             let mut long = payload.clone();
             long.push(0);
@@ -1265,7 +1290,11 @@ mod edit_tests {
 
     fn bad_tag(kind: u16, mut payload: Vec<u8>, at: usize) {
         payload[at] = 0xEE;
-        assert_eq!(Message::decode(kind, &payload), Err(DecodeError::BadTag), "{kind:#06x} byte {at}");
+        assert_eq!(
+            Message::decode(kind, &payload),
+            Err(DecodeError::BadTag),
+            "{kind:#06x} byte {at}"
+        );
     }
 
     #[test]
@@ -1321,6 +1350,7 @@ mod edit_tests {
         // Edited: caret option, dirty tag, pages option, slides option, marks.
         let good = edited().encode().unwrap();
         let none = Edited {
+            content: 0,
             caret: None,
             selection: Vec::new(),
             dirty: Dirty::All,
@@ -1331,11 +1361,11 @@ mod edit_tests {
         }
         .encode()
         .unwrap();
-        // Layout of `none`: revision 8, caret 1, selection count 4, undo, redo, dirty 1, pages 1, cells 4, slides 1,
+        // Layout of `none`: revision 8, content 8, caret 1, selection count 4, undo, redo, dirty 1, pages 1, cells 4, slides 1,
         // bold italic underline strike, style, align, list.
-        assert_eq!(none.len(), 8 + 1 + 4 + 1 + 1 + 1 + 1 + 4 + 1 + 4 + 3);
+        assert_eq!(none.len(), 8 + 8 + 1 + 4 + 1 + 1 + 1 + 1 + 4 + 1 + 4 + 3);
         // caret tag, undo, redo, dirty tag, pages tag, slides tag, four marks bools, style, align, list.
-        for at in [8usize, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28] {
+        for at in [16usize, 21, 22, 23, 24, 29, 30, 31, 32, 33, 34, 35, 36] {
             bad_tag(KIND_EDITED, none.clone(), at);
         }
         let _ = good;
@@ -1388,8 +1418,8 @@ mod edit_tests {
             p.push(1);
             assert_eq!(Message::decode(KIND_HIT, &p), Err(DecodeError::NotFinite));
             let mut e = edited().encode().unwrap();
-            // The caret's x: revision 8, tag 1, page 4.
-            e[13..17].copy_from_slice(&bad.to_le_bytes());
+            // The caret's x: revision 8, content 8, tag 1, page 4.
+            e[21..25].copy_from_slice(&bad.to_le_bytes());
             assert_eq!(Message::decode(KIND_EDITED, &e), Err(DecodeError::NotFinite));
         }
         // Op text over the cap.
@@ -1402,12 +1432,12 @@ mod edit_tests {
     #[test]
     fn edit_vectors_are_bounded_before_allocating() {
         // Edited selection of u32::MAX rects, none present.
-        let mut p = 0u64.to_le_bytes().to_vec();
+        let mut p = vec![0u8; 16];
         p.push(0);
         p.extend_from_slice(&le32(u32::MAX));
         assert_eq!(Message::decode(KIND_EDITED, &p), Err(DecodeError::LengthPastEnd));
         // One more rect than the bytes hold.
-        let mut p = 0u64.to_le_bytes().to_vec();
+        let mut p = vec![0u8; 16];
         p.push(0);
         p.extend_from_slice(&le32(2));
         p.extend(std::iter::repeat_n(0u8, PageRect::BYTES));
@@ -1419,6 +1449,7 @@ mod edit_tests {
         );
         // Dirty rects and cells, through a full message with the count raised.
         let none = Edited {
+            content: 0,
             caret: None,
             selection: Vec::new(),
             dirty: Dirty::Rects(Vec::new()),
@@ -1429,18 +1460,16 @@ mod edit_tests {
         }
         .encode()
         .unwrap();
-        // revision 8, caret 1, selection 4, undo, redo, dirty tag, then the dirty count at 16.
+        // revision 8, content 8, caret 1, selection 4, undo, redo, dirty tag, then the dirty count at 24.
         let mut p = none.clone();
-        p[16..20].copy_from_slice(&le32(u32::MAX));
+        p[24..28].copy_from_slice(&le32(u32::MAX));
         assert_eq!(Message::decode(KIND_EDITED, &p), Err(DecodeError::LengthPastEnd));
     }
 
     #[test]
     fn a_paste_over_the_cap_does_not_encode() {
         let at = |n: usize| Edit {
-            op: EditOp::Paste {
-                text: "x".repeat(n),
-            },
+            op: EditOp::Paste { text: "x".repeat(n) },
         };
         assert!(at(MAX_OP_TEXT_BYTES).encode().is_ok());
         assert_eq!(at(MAX_OP_TEXT_BYTES + 1).encode(), Err(EncodeError::TextTooLong));
@@ -1468,7 +1497,11 @@ mod edit_tests {
                 name: big.clone(),
             },
         ] {
-            assert_eq!(Edit { op: op.clone() }.encode(), Err(EncodeError::TextTooLong), "{op:?}");
+            assert_eq!(
+                Edit { op: op.clone() }.encode(),
+                Err(EncodeError::TextTooLong),
+                "{op:?}"
+            );
         }
     }
 
@@ -1560,6 +1593,7 @@ fn pdf_kind_is_tag_six_and_round_trips() {
     let open = Open {
         kind: DocKind::Pdf,
         doc: GRANT,
+        max_px: None,
     };
     let payload = open.encode().expect("one frame");
     assert_eq!(payload[0], 6);
@@ -1574,6 +1608,7 @@ fn every_picture_kind_round_trips() {
         let open = Open {
             kind: DocKind::Picture(kind),
             doc: GRANT,
+            max_px: Some(2048),
         };
         let payload = open.encode().unwrap();
         assert!((0x20..0x2A).contains(&payload[0]), "{kind:?}");

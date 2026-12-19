@@ -32,6 +32,13 @@ impl StateDb {
         Ok(flag.flatten().is_some_and(|flag| flag != 0))
     }
 
+    /// The ids of the rows with the mark, in one read (a folder's listing asks once, not once per row).
+    pub fn unreadable_name_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached("SELECT file_id FROM files WHERE COALESCE(name_unreadable, 0) <> 0")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
+    }
+
     /// How many rows carry the mark.
     pub fn unreadable_name_count(&self) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -53,11 +60,55 @@ impl StateDb {
     /// call that changes nothing costs one list and is no loop: only a key change calls this.
     #[track_caller]
     pub fn retry_unreadable_names(&self) -> Result<usize> {
+        self.retry_unreadable_names_inner(None)
+    }
+
+    /// mac-250: [`Self::retry_unreadable_names`] for the unlock at every launch. The list is asked for again only
+    /// when the key is not the one the marks were last tried under (`key_tag`, see [`unlock_key_tag`]): a name no
+    /// key opens stays marked for good, and asking after every launch made a whole-tree re-snapshot per launch.
+    #[track_caller]
+    pub fn retry_unreadable_names_for_key(&self, key_tag: &str) -> Result<usize> {
+        self.retry_unreadable_names_inner(Some(key_tag))
+    }
+
+    #[track_caller]
+    fn retry_unreadable_names_inner(&self, key_tag: Option<&str>) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let marked = Self::unreadable_name_count_conn(&conn)?;
         if marked > 0 {
+            if let Some(tag) = key_tag {
+                let tried: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM sync_state WHERE key = ?1",
+                        params![Self::UNREADABLE_TRIED_KEY],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if tried.as_deref() == Some(tag) {
+                    tracing::info!(
+                        marked,
+                        "unreadable names: same key as the last try; no new list is asked for"
+                    );
+                    return Ok(marked);
+                }
+                conn.execute(
+                    "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![Self::UNREADABLE_TRIED_KEY, tag],
+                )?;
+            }
             Self::request_resnapshot_conn(&conn)?;
         }
         Ok(marked)
     }
+}
+
+/// mac-250: a short tag of the vault key (a domain-separated SHA-256, 8 bytes in hex), so the state db can tell
+/// "the key changed" from "the same key again" without holding the key.
+pub fn unlock_key_tag(master_key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"beebeeb/unreadable-names-tried/v1");
+    h.update(master_key);
+    h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }

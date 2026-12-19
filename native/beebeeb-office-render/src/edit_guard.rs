@@ -59,10 +59,10 @@ pub fn dropped_parts(package: &[u8]) -> Vec<DroppedPart> {
             break;
         };
         for (ty, target) in relationships(&xml) {
-            if let Some(kind) = rel_kind(&ty) {
-                if resolve(&part, &target).is_some_and(|t| parts.contains(&t)) {
-                    found[slot(kind)] = true;
-                }
+            if let Some(kind) = rel_kind(&ty)
+                && resolve(&part, &target).is_some_and(|t| parts.contains(&t))
+            {
+                found[slot(kind)] = true;
             }
         }
     }
@@ -156,10 +156,10 @@ fn read_capped<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str
 fn relationships(xml: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for_each_element(xml, |local, attrs| {
-        if local == "Relationship" {
-            if let (Some(ty), Some(target)) = (attr(attrs, "Type"), attr(attrs, "Target")) {
-                out.push((unescape(&ty), target));
-            }
+        if local == "Relationship"
+            && let (Some(ty), Some(target)) = (attr(attrs, "Type"), attr(attrs, "Target"))
+        {
+            out.push((unescape(&ty), target));
         }
     });
     out

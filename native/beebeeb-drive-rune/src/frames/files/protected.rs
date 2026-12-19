@@ -123,6 +123,8 @@ pub struct Ui {
     seen: Option<Section>,
     /// The window's `session_no` and the folder the source was last told is shown ([`FilesSource::folder_shown`]).
     told: Option<(u64, Option<String>)>,
+    /// When the source was last told.
+    told_at: Option<std::time::Instant>,
     /// The "local file list was rebuilt" words, taken from the source once and shown until Dismiss (the engine says
     /// it once per move, so it is gone after a restart too).
     pub rebuilt: Option<String>,
@@ -292,6 +294,38 @@ fn inside(s: &State, root: &str) -> bool {
     s.listing.path.iter().any(|crumb| crumb.id.as_deref() == Some(root))
 }
 
+impl State {
+    /// Tells the source which folder is shown, once per folder and per session (`poll`; also at the press of an open,
+    /// so a Backups folder's places are read beside its rows).
+    pub(super) fn tell_folder_shown(&mut self) {
+        let shown = (self.actions.session_no, self.listing.folder.id.clone());
+        if self.list_error.is_none() && self.actions.protected.told.as_ref() != Some(&shown) {
+            self.actions.source.folder_shown(shown.1.as_deref());
+            self.actions.protected.told = Some(shown);
+            self.actions.protected.told_at = Some(std::time::Instant::now());
+            // The skeleton and the disabled Add end on time: a frame is asked for when the wait is over.
+            if self.actions.source.backups_root().is_some() {
+                self.actions.source.wake_after(PLACES_WAIT);
+            }
+        }
+    }
+
+    /// A folder of the Backups tree whose places have not arrived: its rows wait as skeleton, so they are drawn once
+    /// (protected), never plain first. Gives up after [`PLACES_WAIT`] (a read that never answers).
+    pub(crate) fn places_wait(&self) -> bool {
+        let Some(root) = self.actions.source.backups_root() else {
+            return false;
+        };
+        inside(self, &root)
+            && self.list_error.is_none()
+            && self.actions.source.protection(self.listing.folder.id.as_deref(), None).is_none()
+            && self.actions.protected.told_at.is_some_and(|at| at.elapsed() < PLACES_WAIT)
+    }
+}
+
+/// How long the rows of a Backups folder wait for their places.
+pub const PLACES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Show Backups: the section, on its own folder. What a scene and the section's entrances call.
 pub fn show_backups(s: &mut State) -> bool {
     let Some(root) = s.actions.source.backups_root() else {
@@ -318,11 +352,7 @@ pub fn poll(s: &mut State) -> bool {
     }
     // The source is told which folder is shown, once per folder and per session, before anything else: every way a
     // folder comes to be shown (a click, Back, a breadcrumb, the sidebar, a reset) ends here.
-    let shown = (s.actions.session_no, s.listing.folder.id.clone());
-    if s.list_error.is_none() && s.actions.protected.told.as_ref() != Some(&shown) {
-        s.actions.source.folder_shown(shown.1.as_deref());
-        s.actions.protected.told = Some(shown);
-    }
+    s.tell_folder_shown();
     // What a source that answers later did since the last frame (`State::late_changes`).
     let late = s.late_changes();
     // A preview that is still being read (a source that answers it later).
@@ -471,10 +501,24 @@ pub fn status_words(s: &State) -> Option<String> {
 /// in it keep Files' words. The list stays in the order its owner gives it, so no header sorts.
 /// `None`: not a protected folder.
 pub fn column_headers(s: &State, t: &Theme) -> Option<El> {
-    if !s.in_protected_folder() {
+    let columns = columns_of(s)?;
+    Some(file_row::header(&columns, Some((0, true)), t))
+}
+
+/// The columns a protected folder draws, its headers and (while the rows wait) its skeleton: the protected
+/// headers show where the folder is in the tree, and a Backups folder whose places are out is in it already
+/// (dm-173: the skeleton has the shape of the result). `None`: a plain folder.
+pub fn columns_of(s: &State) -> Option<Vec<Column>> {
+    let waiting = s.places_wait();
+    if !waiting && !s.in_protected_folder() {
         return None;
     }
-    let (date, shared, shared_w) = if is_root(s) {
+    let root = if waiting {
+        s.actions.source.backups_root().is_some_and(|r| s.listing.folder.id.as_deref() == Some(r.as_str()))
+    } else {
+        is_root(s)
+    };
+    let (date, shared, shared_w) = if root {
         ("Last backup", "Status", COL_STATUS_W)
     } else {
         ("Date changed", "Shared", COL_SHARED_W)
@@ -492,7 +536,7 @@ pub fn column_headers(s: &State, t: &Theme) -> Option<El> {
             .align(Align::Center)
             .spoken(concat!("On ", beebeeb_engine::device_word!())),
     ];
-    Some(file_row::header(&columns, Some((0, true)), t))
+    Some(columns.to_vec())
 }
 
 /// One row of a protected folder (`.mk-row`): a device, a service's folder, or what is in one.

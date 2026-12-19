@@ -340,8 +340,13 @@ impl Connection {
     /// `retired_rpcs_are_refused_and_the_connection_survives`.
     async fn dispatch(&mut self, request: IpcRequest) -> Option<IpcResponse> {
         let response = match request {
-            IpcRequest::GetFileStatus { file_id } => self.file_status(&ItemId::new(file_id)),
-            IpcRequest::ListFileProviderItems { container_id } => self.list_items(&ContainerId::new(container_id)),
+            IpcRequest::GetFileStatus { file_id } => self.file_status(ItemId::new(file_id)).await,
+            IpcRequest::ListFileProviderItems { container_id } => self.list_items(ContainerId::new(container_id)).await,
+            IpcRequest::FindFileProviderChild {
+                container_id,
+                filename,
+                kind,
+            } => self.find_child(ContainerId::new(container_id), filename, kind).await,
             IpcRequest::HydrateFile {
                 file_id,
                 dest_path,
@@ -400,7 +405,7 @@ impl Connection {
             IpcRequest::QueueFinderDelete {
                 file_id,
                 base_version_identifier,
-            } => self.queue_delete(ItemId::new(file_id), base_version_identifier),
+            } => self.queue_delete(ItemId::new(file_id), base_version_identifier).await,
             IpcRequest::FetchThumbnail {
                 file_id,
                 dest_path,
@@ -409,10 +414,10 @@ impl Connection {
                 self.fetch_thumbnail(ItemId::new(file_id), dest_path, max_dimension)
                     .await
             }
-            IpcRequest::GetSyncSummary => self.sync_summary(),
-            IpcRequest::ListChanges { since_anchor, limit } => self.list_changes(since_anchor, limit),
-            IpcRequest::GetSyncAnchor => self.sync_anchor(),
-            IpcRequest::ReportMaterialized { container_ids } => self.report_materialized(&container_ids),
+            IpcRequest::GetSyncSummary => self.sync_summary().await,
+            IpcRequest::ListChanges { since_anchor, limit } => self.list_changes(since_anchor, limit).await,
+            IpcRequest::GetSyncAnchor => self.sync_anchor().await,
+            IpcRequest::ReportMaterialized { container_ids } => self.report_materialized(container_ids).await,
         };
         Some(response)
     }
@@ -422,14 +427,53 @@ impl Connection {
         write_frame(&mut self.write_half, &response).await.is_ok()
     }
 
-    fn file_status(&self, file_id: &ItemId) -> IpcResponse {
-        file_status_response(&self.db, file_id.as_str())
+    async fn file_status(&self, file_id: ItemId) -> IpcResponse {
+        let db = self.db.clone();
+        on_blocking_response(move || file_status_response(&db, file_id.as_str())).await
     }
 
-    fn list_items(&self, container_id: &ContainerId) -> IpcResponse {
-        IpcResponse::FileProviderItems {
-            items: list_file_provider_items(&self.db, container_id.as_str()),
+    /// At most [`LISTING_READERS`] listings read the state at once; the rest wait here, off the
+    /// blocking pool, so app reads and Finder writes never queue behind more than two.
+    async fn list_items(&self, container_id: ContainerId) -> IpcResponse {
+        let asked = std::time::Instant::now();
+        let Ok(permit) = LISTING_GATE.acquire().await else {
+            return IpcResponse::Error {
+                message: "the listing is unavailable".into(),
+            };
+        };
+        let waited_ms = asked.elapsed().as_millis();
+        let db = self.db.clone();
+        let response = on_blocking_pool(move || {
+            let _permit = permit;
+            let read = std::time::Instant::now();
+            let items = list_file_provider_items(&db, container_id.as_str());
+            (items, read.elapsed().as_millis())
+        })
+        .await;
+        match response {
+            Some((items, ms)) => {
+                if ms + waited_ms > SLOW_LISTING_MS {
+                    eprintln!("finder: listing rows={} ms={ms} waited_ms={waited_ms}", items.len());
+                    tracing::info!(
+                        rows = items.len(),
+                        ms = ms as u64,
+                        waited_ms = waited_ms as u64,
+                        "finder: slow listing"
+                    );
+                }
+                IpcResponse::FileProviderItems { items }
+            }
+            None => engine_busy(),
         }
+    }
+
+    /// mac-258: one child by name and kind, for the `.mayAlreadyExist` check.
+    async fn find_child(&self, container_id: ContainerId, filename: String, kind: String) -> IpcResponse {
+        let db = self.db.clone();
+        on_blocking_response(move || IpcResponse::FileProviderChild {
+            item: find_file_provider_child(&db, container_id.as_str(), &filename, &kind),
+        })
+        .await
     }
 
     /// Hydrate writes its own progress frames, so it answers the client itself
@@ -462,17 +506,28 @@ impl Connection {
     }
 
     async fn queue_create(&mut self, request: CreateRequest) -> IpcResponse {
+        let started = std::time::Instant::now();
+        let (response, refused) = self.queue_create_inner(request).await;
+        log_answered("create", &response, refused, started);
+        response
+    }
+
+    /// The reply, and whether the write was refused before it reached the engine.
+    async fn queue_create_inner(&mut self, request: CreateRequest) -> (IpcResponse, bool) {
         match admit_write_contents(&self.contents_policy, "create", request.contents_path) {
-            Err(refusal) => contents_refusal_response(refusal),
+            Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((_, staged)) if request.parent_id.as_ref().map(ParentId::as_str) == Some(NAMESPACE_SHARED_WITH_ME) => {
                 // Refused: the copy it handed over is deleted now.
                 drop(staged);
                 log_refused_write("create", "read_only_namespace");
                 // Answer and keep serving the connection (this used to
                 // `return`, silently dropping the connection).
-                IpcResponse::Error {
-                    message: "Shared with me is read-only at the namespace root".into(),
-                }
+                (
+                    IpcResponse::Error {
+                        message: "Shared with me is read-only at the namespace root".into(),
+                    },
+                    true,
+                )
             }
             Ok((contents_path, staged)) => {
                 let target = crate::engine_bridge::FinderWriteTarget {
@@ -496,6 +551,7 @@ impl Connection {
                     parse_write_kind_name(&target.kind)
                 );
                 let (work_db, work_bridge) = (self.db.clone(), self.bridge.clone());
+                let kind_name = parse_write_kind_name(&target.kind);
                 let deletion_conflict = request.deletion_conflict;
                 let template_identifier = request.template_identifier;
                 let template_content_version = request.template_content_version;
@@ -503,9 +559,9 @@ impl Connection {
                 // handed-over copy deleted) once the engine has its own
                 // copy or refused, or unrun when a repeat is answered
                 // from the first attempt's result.
-                dedup_write(
-                    &self.write_dedup,
-                    &self.db,
+                let response = run_write(
+                    self.write_dedup.clone(),
+                    self.db.clone(),
                     request.request_id,
                     fingerprint,
                     move || {
@@ -531,19 +587,31 @@ impl Connection {
                                 .queue_finder_create_from(target, opened)
                                 .map(crate::engine_bridge::FpWrite::plain)
                         };
+                        if let Ok(write) = &result {
+                            // mac-258: `finder create: queued kind=..`, the engine's half of the trail.
+                            crate::engine_bridge::EngineBridge::log_finder_create_queued(&write.outcome, kind_name);
+                        }
                         let response = write_outcome_response("create", &work_db, result);
                         drop(staged);
                         response
                     },
                 )
-                .await
+                .await;
+                (response, false)
             }
         }
     }
 
     async fn queue_modify(&mut self, request: ModifyRequest) -> IpcResponse {
+        let started = std::time::Instant::now();
+        let (response, refused) = self.queue_modify_inner(request).await;
+        log_answered("modify", &response, refused, started);
+        response
+    }
+
+    async fn queue_modify_inner(&mut self, request: ModifyRequest) -> (IpcResponse, bool) {
         match admit_write_contents(&self.contents_policy, "modify", request.contents_path) {
-            Err(refusal) => contents_refusal_response(refusal),
+            Err(refusal) => (contents_refusal_response(refusal), true),
             Ok((contents_path, staged)) => {
                 let target = crate::engine_bridge::FinderWriteTarget {
                     file_id: Some(request.file_id.into_string()),
@@ -564,9 +632,9 @@ impl Connection {
                 );
                 let (work_db, work_bridge) = (self.db.clone(), self.bridge.clone());
                 // See the create arm for when `staged` is dropped.
-                dedup_write(
-                    &self.write_dedup,
-                    &self.db,
+                let response = run_write(
+                    self.write_dedup.clone(),
+                    self.db.clone(),
                     request.request_id,
                     fingerprint,
                     move || {
@@ -583,12 +651,20 @@ impl Connection {
                         response
                     },
                 )
-                .await
+                .await;
+                (response, false)
             }
         }
     }
 
-    fn queue_delete(&self, file_id: ItemId, base_version_identifier: Option<String>) -> IpcResponse {
+    async fn queue_delete(&self, file_id: ItemId, base_version_identifier: Option<String>) -> IpcResponse {
+        let started = std::time::Instant::now();
+        let response = self.queue_delete_inner(file_id, base_version_identifier).await;
+        log_answered("delete", &response, false, started);
+        response
+    }
+
+    async fn queue_delete_inner(&self, file_id: ItemId, base_version_identifier: Option<String>) -> IpcResponse {
         // The user is deleting this item: no remembered create may hand
         // it back to a later request that happens to carry the same key
         // (same file copied in again). Forget BEFORE queueing, so a
@@ -596,13 +672,17 @@ impl Connection {
         // create. The row stays in place until the server trash
         // converges, so the row alone cannot say "deleted" (task 1684).
         forget_dedup_for_item(&self.write_dedup, &file_id);
-        write_outcome_response(
-            "delete",
-            &self.db,
-            self.bridge
-                .queue_finder_delete(file_id.as_str(), base_version_identifier)
-                .map(crate::engine_bridge::FpWrite::plain),
-        )
+        let (db, bridge) = (self.db.clone(), self.bridge.clone());
+        on_blocking_response(move || {
+            write_outcome_response(
+                "delete",
+                &db,
+                bridge
+                    .queue_finder_delete(file_id.as_str(), base_version_identifier)
+                    .map(crate::engine_bridge::FpWrite::plain),
+            )
+        })
+        .await
     }
 
     async fn fetch_thumbnail(&self, file_id: ItemId, dest_path: String, max_dimension: u32) -> IpcResponse {
@@ -652,68 +732,120 @@ impl Connection {
         }
     }
 
-    fn sync_summary(&self) -> IpcResponse {
-        IpcResponse::SyncSummary {
-            syncing: self
-                .db
+    async fn sync_summary(&self) -> IpcResponse {
+        let db = self.db.clone();
+        on_blocking_response(move || IpcResponse::SyncSummary {
+            syncing: db
                 .count_by_status(crate::state_db::FileStatus::Downloading)
                 .unwrap_or(0),
-            cloud_only: self
-                .db
-                .count_by_status(crate::state_db::FileStatus::CloudOnly)
-                .unwrap_or(0),
-            conflicts: self
-                .db
-                .count_by_status(crate::state_db::FileStatus::Conflict)
-                .unwrap_or(0),
-        }
+            cloud_only: db.count_by_status(crate::state_db::FileStatus::CloudOnly).unwrap_or(0),
+            conflicts: db.count_by_status(crate::state_db::FileStatus::Conflict).unwrap_or(0),
+        })
+        .await
     }
 
-    fn list_changes(&self, since_anchor: Option<String>, limit: Option<u32>) -> IpcResponse {
+    async fn list_changes(&self, since_anchor: Option<String>, limit: Option<u32>) -> IpcResponse {
         // Page limit: honor the caller's suggested size, clamped to a
         // 100-change ceiling (Apple caps the system at 100x its
         // suggestion; our ceiling keeps replies well inside the frame
         // budget). Absent -> 100.
         let page = limit.unwrap_or(100).clamp(1, 100) as usize;
-        match self
-            .db
-            .list_file_changes_paged(since_anchor.as_deref().map(str::as_bytes), page)
-        {
-            Ok(Some((changes, anchor))) => IpcResponse::FileProviderChanges {
-                changes: file_provider_change_payloads(&self.db, changes),
-                next_anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            },
-            Ok(None) => IpcResponse::FileProviderChanges {
-                changes: Vec::new(),
-                next_anchor: None,
-            },
-            // An unparseable anchor means the log no longer contains
-            // that cursor (sweep/gap): the replica must fall back to a
-            // full enumeration, so surface a real error rather than a
-            // silently-wrong empty reply.
-            Err(e) => IpcResponse::Error {
-                message: format!("sync anchor expired: {e}"),
-            },
-        }
+        let db = self.db.clone();
+        on_blocking_response(move || {
+            match db.list_file_changes_paged(since_anchor.as_deref().map(str::as_bytes), page) {
+                Ok(Some((changes, anchor))) => IpcResponse::FileProviderChanges {
+                    changes: file_provider_change_payloads(&db, changes),
+                    next_anchor: anchor.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                },
+                Ok(None) => IpcResponse::FileProviderChanges {
+                    changes: Vec::new(),
+                    next_anchor: None,
+                },
+                // An unparseable anchor means the log no longer contains
+                // that cursor (sweep/gap): the replica must fall back to a
+                // full enumeration, so surface a real error rather than a
+                // silently-wrong empty reply.
+                Err(e) => IpcResponse::Error {
+                    message: format!("sync anchor expired: {e}"),
+                },
+            }
+        })
+        .await
     }
 
-    fn sync_anchor(&self) -> IpcResponse {
-        IpcResponse::FileProviderSyncAnchor {
+    async fn sync_anchor(&self) -> IpcResponse {
+        let db = self.db.clone();
+        on_blocking_response(move || IpcResponse::FileProviderSyncAnchor {
             // The persistent cursor survives extension process death (it
             // lives in state.db); nil only when nothing ever changed.
-            anchor: self
-                .db
+            anchor: db
                 .fp_last_anchor()
                 .ok()
                 .flatten()
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-        }
+        })
+        .await
     }
 
-    fn report_materialized(&self, container_ids: &[String]) -> IpcResponse {
-        match self.db.set_materialized_containers(container_ids) {
+    async fn report_materialized(&self, container_ids: Vec<String>) -> IpcResponse {
+        let db = self.db.clone();
+        on_blocking_response(move || match db.set_materialized_containers(&container_ids) {
             Ok(()) => IpcResponse::Ok {},
             Err(e) => IpcResponse::Error { message: e.to_string() },
-        }
+        })
+        .await
     }
+}
+
+/// At most this many Finder listings read the state at once.
+const LISTING_READERS: usize = 2;
+/// A listing slower than this (wait included) prints one stderr line.
+const SLOW_LISTING_MS: u128 = 200;
+static LISTING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LISTING_READERS);
+
+/// Run synchronous state work on the blocking pool, never on an async worker. `None` when it panicked.
+async fn on_blocking_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+async fn on_blocking_response(work: impl FnOnce() -> IpcResponse + Send + 'static) -> IpcResponse {
+    on_blocking_pool(work).await.unwrap_or_else(engine_busy)
+}
+
+fn engine_busy() -> IpcResponse {
+    IpcResponse::Error {
+        message: "the engine could not answer; try again".into(),
+    }
+}
+
+/// The word for the `finder: <op> answered` line. Numbers and fixed words only.
+fn answered_outcome(response: &IpcResponse, refused: bool) -> &'static str {
+    match response {
+        _ if refused => "refused",
+        IpcResponse::WriteQueued { ignored: true, .. } | IpcResponse::WriteQueued { item: None, .. } => "existing",
+        IpcResponse::WriteQueued { .. } => "queued",
+        IpcResponse::WriteRetryLater { .. } => "refused",
+        _ => "error",
+    }
+}
+
+fn log_answered(op: &str, response: &IpcResponse, refused: bool, started: std::time::Instant) {
+    let (outcome, ms) = (answered_outcome(response, refused), started.elapsed().as_millis() as u64);
+    eprintln!("finder: {op} answered outcome={outcome} ms={ms}");
+    // The same in the log file (a fixed word for the call and the outcome, a number): a launch from the Dock has no
+    // stderr.
+    tracing::info!(op, outcome, ms, "finder: write answered");
+}
+
+/// Run a write on the blocking pool whole, dedup bookkeeping included: with no `request_id`, or on a
+/// bypass, `dedup_write` runs the work inline, and its cache refresh reads the state too.
+async fn run_write(
+    dedup: std::sync::Arc<WriteDedup<IpcResponse>>,
+    db: std::sync::Arc<crate::state_db::StateDb>,
+    request_id: Option<RequestId>,
+    fingerprint: String,
+    work: impl FnOnce() -> IpcResponse + Send + 'static,
+) -> IpcResponse {
+    let runtime = tokio::runtime::Handle::current();
+    on_blocking_response(move || runtime.block_on(dedup_write(&dedup, &db, request_id, fingerprint, work))).await
 }

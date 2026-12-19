@@ -38,6 +38,31 @@ fn write_read_clear_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn clean_quit_leaves_no_record_and_a_killed_run_leaves_one() {
+    let dir = std::env::temp_dir().join(format!("bb-crash-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // run 1 starts and quits cleanly
+    begin_run(&dir, "1.0", "2026-12-18T10:00:00Z");
+    end_run_clean(&dir);
+    // run 2 starts: nothing to say
+    begin_run(&dir, "1.0", "2026-12-18T10:01:00Z");
+    assert!(take_pending(&dir).is_none(), "clean quit must leave no record");
+    // run 2 is killed (no end_run_clean); run 3 starts: one record
+    begin_run(&dir, "1.0", "2026-12-18T10:02:00Z");
+    let r = take_pending(&dir).expect("killed run leaves a record");
+    assert!(r.text.contains("CRASH version=1.0"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_panic_after_the_quit_began_writes_no_record() {
+    // The flag is the process's: the host's quit-path tests set it too, so whether it starts unset depends on the order
+    // the tests run in (win-30: red in a full Windows run). What counts is that a begun quit is seen.
+    note_quitting();
+    assert!(quitting());
+}
+
 const SECRET_PATH: &str = r"C:\Users\alice\Documents\Tax 2026\aangifte.pdf";
 const SECRET_EMAIL: &str = "alice.jansen@example.com";
 

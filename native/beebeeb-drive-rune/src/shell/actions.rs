@@ -117,6 +117,16 @@ pub trait EngineActions: Send + Sync {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("keep aside"))
     }
+    /// win-35: the sync folder is gone. Make a new, empty one at the old path (the engine lets go of its record of the
+    /// lost one, nothing is deleted anywhere) and start: sync fills it from Beebeeb. On a worker; `Ok` means "asked".
+    fn make_new_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("make a new sync folder"))
+    }
+    /// win-35: the sync folder is gone. Let go of it and show the first run's folder step again. On a worker; `Ok`
+    /// means "asked".
+    fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("choose another sync folder"))
+    }
     /// The away lock's look at `seen`, as a job for a worker ([`AwayJob`]). `None`: this engine has no automatic
     /// lock (the fixture), and the shell asks nothing more.
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
@@ -127,6 +137,15 @@ pub trait EngineActions: Send + Sync {
     fn screen_open(&self) -> bool {
         false
     }
+    /// The engine's lock is the SCREEN lock (core's `ScreenLocked`): the account is signed in, its key is in memory and the
+    /// window shows nothing of it. An open document stays held under the lock screen (item 7b); a closed vault is not
+    /// this (its key is gone, and the documents go with it). Asked on every poll: cheap, never a wait.
+    fn screen_lock_holds(&self) -> bool {
+        false
+    }
+    /// A session showed up (a start with one, a sign-in): say what the app lock decided for it in the log (item 7a,
+    /// the real-app lane). Reads, never writes, never waits. Default: nothing.
+    fn log_app_lock(&self) {}
 }
 
 /// Everything a frame, the tray menu or the flyout may ask the shell to do beyond navigation.
@@ -170,6 +189,14 @@ pub trait ShellActions: Send + Sync {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("keep aside"))
     }
+    /// See [`EngineActions::make_new_sync_folder`].
+    fn make_new_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("make a new sync folder"))
+    }
+    /// See [`EngineActions::choose_another_sync_folder`].
+    fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("choose another sync folder"))
+    }
     /// See [`EngineActions::away_job`].
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
         None
@@ -178,6 +205,12 @@ pub trait ShellActions: Send + Sync {
     fn screen_open(&self) -> bool {
         false
     }
+    /// See [`EngineActions::screen_lock_holds`].
+    fn screen_lock_holds(&self) -> bool {
+        false
+    }
+    /// See [`EngineActions::log_app_lock`].
+    fn log_app_lock(&self) {}
 }
 
 /// The real [`ShellActions`]: the engine for what is the engine's, the OS for the rest.
@@ -253,11 +286,23 @@ impl ShellActions for HostActions {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         self.engine.keep_aside_and_switch()
     }
+    fn make_new_sync_folder(&self) -> Result<(), ActionError> {
+        self.engine.make_new_sync_folder()
+    }
+    fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
+        self.engine.choose_another_sync_folder()
+    }
     fn away_job(&self, seen: Away) -> Option<AwayJob> {
         self.engine.away_job(seen)
     }
     fn screen_open(&self) -> bool {
         self.engine.screen_open()
+    }
+    fn screen_lock_holds(&self) -> bool {
+        self.engine.screen_lock_holds()
+    }
+    fn log_app_lock(&self) {
+        self.engine.log_app_lock();
     }
 }
 
@@ -280,6 +325,8 @@ struct Fixture {
     inputs: TrayInputs,
     holder: Option<ProfileHolder>,
     calls: Vec<FixtureCall>,
+    /// How many times the shell asked for the app lock's decision to be logged (not a `calls` entry: every start asks).
+    app_lock_logged: usize,
     /// Whether `set_gate_for_scene` updates this engine's gate. True in fixture mode (scenes
     /// set the gate); false simulates a real engine that is the authority and ignores scene gates.
     accepts_scene_gate: bool,
@@ -318,6 +365,7 @@ impl FixtureEngine {
                 inputs,
                 holder: None,
                 calls: Vec::new(),
+                app_lock_logged: 0,
                 accepts_scene_gate: true,
                 refusal: None,
             }),
@@ -350,6 +398,12 @@ impl FixtureEngine {
 
     pub fn set_inputs(&self, inputs: TrayInputs) {
         self.lock().inputs = inputs;
+    }
+
+    /// How many times the app lock's decision was asked to be logged.
+    #[cfg(test)]
+    pub fn app_lock_logged(&self) -> usize {
+        self.lock().app_lock_logged
     }
 
     pub fn set_profile_holder(&self, holder: Option<ProfileHolder>) {
@@ -431,6 +485,9 @@ impl EngineActions for FixtureEngine {
     fn keep_aside_and_switch(&self) -> Result<(), ActionError> {
         self.lock().calls.push(FixtureCall::KeepAside);
         Ok(())
+    }
+    fn log_app_lock(&self) {
+        self.lock().app_lock_logged += 1;
     }
 }
 

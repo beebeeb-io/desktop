@@ -4,7 +4,7 @@
 
 use beebeeb_core::screen_lock::wait_after_ms;
 
-use super::super::tests::{PASSWORD, SLOT, T0, WRONG, entry, open_engine, requests, secret, serial, server};
+use super::super::tests::{entry, open_engine, requests, secret, serial, server, PASSWORD, SLOT, T0, WRONG};
 use super::*;
 use crate::keychain::AuthSecretStore;
 use crate::signin::memory_store::MemoryCredentials;
@@ -19,7 +19,14 @@ fn app_lock_is_on_until_a_proof_given_for_that_change_turns_it_off_and_on_asks_n
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
     let turn = engine.session_turn();
-    assert_eq!(engine.app_lock_for(turn), Ok(true), "absent is on");
+    // A fresh profile has app lock OFF on every platform (win-22); turning it on is the person's explicit choice.
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "absent is off");
+    assert!(!engine.app_lock_when_never_chosen());
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(stored(&credentials), None);
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
     let asked = requests(&api);
     // Off without a proof, or with an empty password: core's "the proof comes first", nothing written or sent.
     assert_eq!(
@@ -30,7 +37,7 @@ fn app_lock_is_on_until_a_proof_given_for_that_change_turns_it_off_and_on_asks_n
         engine.set_app_lock_for_at(turn, false, Some(AppLockProof::Password(secret(""))), T0),
         Err(AppLockRefused::ProofNeeded)
     );
-    assert_eq!(stored(&credentials), None);
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
     // Windows Hello verified the person, for this change: off.
     assert_eq!(
         engine.set_app_lock_for_at(turn, false, Some(AppLockProof::PlatformVerified), T0),
@@ -50,6 +57,7 @@ fn a_wrong_password_changes_nothing_and_says_the_wait_and_the_right_one_turns_it
     let _serial = serial();
     let api = server();
     let (engine, credentials) = open_engine(&api.base);
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
     let turn = engine.session_turn();
     assert_eq!(
         engine.set_app_lock_for_at(turn, false, Some(AppLockProof::Password(secret(WRONG))), T0),
@@ -58,7 +66,11 @@ fn a_wrong_password_changes_nothing_and_says_the_wait_and_the_right_one_turns_it
             local_check_off: false
         })
     );
-    assert_eq!(stored(&credentials), None, "a wrong password writes nothing");
+    assert_eq!(
+        stored(&credentials).as_deref(),
+        Some(&b"1"[..]),
+        "a wrong password changes nothing"
+    );
     assert_eq!(engine.app_lock_for(turn), Ok(true));
     let after_the_wait = T0 + wait_after_ms(1) + 1;
     assert_eq!(
@@ -118,7 +130,8 @@ fn the_automatic_lock_follows_app_lock_and_lock_now_locks_whatever_it_says() {
     let _serial = serial();
     let api = server();
     let (engine, _credentials) = open_engine(&api.base);
-    // On (absent): away locks the screen, once; every earlier answer is for another turn.
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap(); // app lock is off until turned on (win-22)
+                                                                         // On (absent): away locks the screen, once; every earlier answer is for another turn.
     let before = engine.session_turn();
     assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
     let locked = engine.session_turn();
@@ -148,4 +161,114 @@ fn an_app_lock_entry_that_does_not_read_counts_as_on() {
         .unwrap();
     assert_eq!(engine.app_lock_for(engine.session_turn()), Ok(true));
     assert_eq!(engine.lock_after_away(), LockState::ScreenLocked);
+}
+
+/// Fix-all 2, item 7a: where the setting comes from is told for the app's log. Never stored is the rule's default (core:
+/// absent is on); a switch the person made is theirs, also when it says what the default says; an entry that is neither
+/// value is not known, and counts as on.
+#[test]
+fn the_setting_says_whether_it_is_the_default_or_the_persons_own_choice() {
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    let turn = engine.session_turn();
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "the default is off");
+    // Turned on by the person: on, as before, and now their own.
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(engine.app_lock_source(), AppLockSource::Person);
+    assert_eq!(
+        engine.set_app_lock_for_at(turn, false, Some(AppLockProof::PlatformVerified), T0),
+        Ok(())
+    );
+    assert_eq!(engine.app_lock_source(), AppLockSource::Person);
+    // Something that is neither value (another build's) is not a choice anyone made: on, said as unreadable.
+    credentials
+        .store_for(SLOT)
+        .save_lock_flag(LockFlag::AppLock, b"maybe")
+        .unwrap();
+    assert_eq!(engine.app_lock_source(), AppLockSource::Unreadable);
+    assert_eq!(AppLockSource::Default.word(), "default");
+    assert_eq!(AppLockSource::Person.word(), "person");
+}
+
+/// Fix-all 2, item 7a (the owner, 2026-12-15): on a Mac without Touch ID a person who never chose has app lock off
+/// (core's default for that computer), nothing is written for it, and Settings still offers the switch: on asks
+/// nothing and is theirs from then on; off again needs its proof, as everywhere.
+#[test]
+fn on_a_mac_without_touch_id_app_lock_is_off_until_the_person_turns_it_on() {
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    engine.ask_mac_touch_with(|| false);
+    let turn = engine.session_turn();
+    assert_eq!(engine.app_lock_device(), AppLockDevice::MacWithoutTouchId);
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "never chosen: off on this Mac");
+    assert_eq!(engine.lock_after_away(), LockState::Open, "nothing locks by itself");
+    assert_eq!(stored(&credentials), None, "the default writes nothing");
+    assert_eq!(
+        entry(&credentials, LockFlag::TouchSeen),
+        None,
+        "nor a mark: Touch ID never confirmed"
+    );
+    // The switch in Settings: on asks nothing.
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
+    assert_eq!(engine.app_lock_source(), AppLockSource::Person);
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    // Off again is a weaker lock the person asks for: the proof comes first, here too.
+    assert_eq!(
+        engine.set_app_lock_for_at(turn, false, None, T0),
+        Err(AppLockRefused::ProofNeeded)
+    );
+    assert_eq!(
+        engine.lock_after_away(),
+        LockState::ScreenLocked,
+        "their own choice locks"
+    );
+}
+
+/// win-22 (the owner 12-15: "app lock: Off; on if the user turns it on"): a person who never chose has app lock OFF on
+/// every computer, whatever Touch ID says now or said before and whatever mark is stored; nothing is written for it;
+/// only the person's own choice (or an entry already stored as on) turns it on.
+#[test]
+fn the_default_is_off_on_every_computer_and_only_the_persons_choice_turns_it_on() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _serial = serial();
+    let api = server();
+    let (engine, credentials) = open_engine(&api.base);
+    let turn = engine.session_turn();
+    assert_eq!(engine.app_lock_device(), AppLockDevice::Other);
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "nobody said: off");
+    assert!(!engine.app_lock_when_never_chosen());
+    let touch_id = Arc::new(AtomicBool::new(true));
+    let seen = touch_id.clone();
+    engine.ask_mac_touch_with(move || seen.load(Ordering::SeqCst));
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "a Mac with Touch ID: off");
+    touch_id.store(false, Ordering::SeqCst);
+    assert_eq!(engine.app_lock_for(turn), Ok(false), "its sensor out of reach: off");
+    credentials
+        .store_for(SLOT)
+        .save_lock_flag(LockFlag::TouchSeen, b"1")
+        .unwrap();
+    assert_eq!(
+        engine.app_lock_for(turn),
+        Ok(false),
+        "a mark that it could confirm: still off"
+    );
+    assert_eq!(engine.app_lock_source(), AppLockSource::Default);
+    assert_eq!(stored(&credentials), None, "the default writes nothing");
+    assert_eq!(engine.lock_after_away(), LockState::Open, "nothing locks by itself");
+    // The person's own choice turns it on, asking nothing; an entry that does not read stays on.
+    assert_eq!(engine.set_app_lock_for_at(turn, true, None, T0), Ok(()));
+    assert_eq!(stored(&credentials).as_deref(), Some(&b"1"[..]));
+    assert_eq!(engine.app_lock_for(turn), Ok(true));
+    credentials
+        .store_for(SLOT)
+        .save_lock_flag(LockFlag::AppLock, b"maybe")
+        .unwrap();
+    assert_eq!(engine.app_lock_for(turn), Ok(true), "unreadable is on");
 }

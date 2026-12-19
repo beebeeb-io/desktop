@@ -97,6 +97,27 @@ fn kind_of(package: &[u8]) -> Option<u8> {
     }
 }
 
+/// Marks a blob's plaintext that starts with the editor's content id (8 bytes, big endian) before the package. A
+/// package starts with a zip signature, so a blob written before this field never carries the mark.
+const CONTENT_MARK: &[u8; 8] = b"BBRC-CID";
+
+/// The draft's plaintext: the editor content id the package was taken at, then the package.
+pub fn stamp_content_id(content: u64, package: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(CONTENT_MARK.len() + 8 + package.len()));
+    out.extend_from_slice(CONTENT_MARK);
+    out.extend_from_slice(&content.to_be_bytes());
+    out.extend_from_slice(package);
+    out
+}
+
+/// A blob's plaintext split into its content id (`None`: an old blob, no field) and the package.
+pub fn split_content_id(plain: &[u8]) -> (Option<u64>, &[u8]) {
+    match plain.strip_prefix(CONTENT_MARK.as_slice()).and_then(|rest| rest.split_first_chunk::<8>()) {
+        Some((id, package)) => (Some(u64::from_be_bytes(*id)), package),
+        None => (None, plain),
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,6 +380,20 @@ mod office_recovery_tests {
         let mut out = Vec::new();
         walk(dir, &mut out);
         out
+    }
+
+    #[test]
+    fn office_recovery_content_id_round_trips_and_old_blobs_have_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = key(1);
+        let s = Store::new(tmp.path(), "acct", &k);
+        s.put(F1, 3, &stamp_content_id(42, &package(MARKER))).unwrap();
+        let plain = s.take(F1).unwrap();
+        assert_eq!(split_content_id(&plain), (Some(42), package(MARKER).as_slice()));
+        s.put(F2, 3, &package(MARKER)).unwrap();
+        let old = s.take(F2).unwrap();
+        assert_eq!(split_content_id(&old), (None, package(MARKER).as_slice()));
+        assert_eq!(split_content_id(b"BBRC-CID\x01"), (None, b"BBRC-CID\x01".as_slice()));
     }
 
     #[test]

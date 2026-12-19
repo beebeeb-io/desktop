@@ -1047,6 +1047,58 @@ check("1697: working-set filter — materialized parents pass, unknown fail, emp
     try expect(WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: "dir-9", materialized: []), "an empty set is fail-open too")
 }
 
+// Fix-all 2, item 12: an item moved out of the top level into a folder the system never listed. The daemon names the
+// top level as the parent the move LEFT (a plain nil also means "no parent known": a new row's log row is written before
+// its parent). The root container is always materialized, so the change must pass, and the root container's own change
+// enumeration must see the item go.
+check("fix-all-2-12: a move out of the top into an unlisted folder is reported, by the working set and by the root container") {
+    let root = NSFileProviderItemIdentifier.rootContainer.rawValue
+    let materialized: Set<String> = ["listed-dir"]
+    try expect(
+        WorkingSetStore.changeTouchesMaterialized(oldParent: root, newParent: "unlisted-dir", materialized: materialized),
+        "a move whose old parent is the root container passes the working-set filter"
+    )
+    try expect(
+        !WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: "unlisted-dir", materialized: materialized),
+        "a nil old parent is still 'no parent known': a new row in an unlisted folder is dropped"
+    )
+    func moved(oldParent: String?, newParent: String?) -> XPCBridge.DaemonChange {
+        XPCBridge.DaemonChange(
+            fileID: "moved-1",
+            kind: "reparented",
+            oldParentID: oldParent,
+            newParentID: newParent,
+            item: BeebeebProviderItem(
+                identifier: "moved-1",
+                parentIdentifier: "unlisted-dir",
+                filename: "f.txt",
+                kind: .file,
+                sizeBytes: 1,
+                contentType: nil,
+                status: "local",
+                capabilities: BeebeebProviderItem.read,
+                versionIdentifier: nil
+            )
+        )
+    }
+    try expect(
+        FileProviderEnumerator.changeBelongsToContainer(
+            moved(oldParent: root, newParent: "unlisted-dir"),
+            container: .workingSet,
+            materialized: materialized
+        ),
+        "workingSet: the move out of the top is reported"
+    )
+    try expect(
+        FileProviderEnumerator.changeBelongsToContainer(
+            moved(oldParent: root, newParent: "unlisted-dir"),
+            container: .rootContainer,
+            materialized: materialized
+        ),
+        "the root container's own enumeration sees the item leave it"
+    )
+}
+
 check("1697: changeBelongsToContainer — per-container filtering (old-or-new parent)") {
     func change(kind: String, itemParent: String?, oldParent: String?, newParent: String?) -> XPCBridge.DaemonChange {
         XPCBridge.DaemonChange(

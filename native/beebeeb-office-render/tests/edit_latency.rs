@@ -123,7 +123,7 @@ fn edit_latency_typing_in_the_middle_of_60_pages_p95_within_16ms() {
         let strip_dbg = strip;
         let pixels = render(&mut helper, &memory, id, &opened, page, scale, strip);
         let elapsed = ms(started.elapsed());
-        assert!(pixels.chunks_exact(4).any(|p| p != &pixels[..4]), "the strip is not flat");
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p != &pixels[..4]), "the strip is not flat");
         if i > 0 {
             applies.push(apply_ms);
             if let Some(s) = &strip_dbg { strips.push((s.w, s.h)); }

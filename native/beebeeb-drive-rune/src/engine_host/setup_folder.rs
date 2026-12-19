@@ -18,8 +18,11 @@ use std::sync::{Mutex, PoisonError};
 use beebeeb_engine::app::SyncStart;
 use beebeeb_engine::sync_folder_rule::SyncFolderRefused;
 
+use beebeeb_engine::app::setup_api::LostFolderRefused;
+
 use super::{Answer, EngineSetupSource, FirstRun, SetupEngine, log};
 use crate::frames::signin::setup::source::{FolderAsk, FolderSaid};
+use crate::shell::platform::PlatformError;
 
 /// The picker's title.
 pub const PICKER_TITLE: &str = "Choose Beebeeb's folder";
@@ -131,6 +134,75 @@ pub fn start_now<E: SetupEngine>(engine: &E, name: &Mutex<Option<String>>, first
         }
         Ok(SyncStart::NoSession) => log("sync was not started: no session"),
         Err(refused) => log(format!("sync was not started: {}", refused.kind())),
+    }
+}
+
+/// win-35 "Make a new folder", on the start worker: the folder the settings name is gone, so it is let go of (the
+/// local list moved aside, nothing deleted anywhere), and the SAME path is chosen again under the folder rule; the
+/// start then makes the empty folder and fills it from the server. Where the folder is not gone, or the rule or
+/// the release refuses, nothing is changed and a plain start follows, so the refusal modal says what is true.
+pub fn make_new_after_loss<E: SetupEngine>(engine: &E, name: &Mutex<Option<String>>, first_run: &FirstRun) {
+    let stamp = engine.stamp();
+    if let Ok(Some(old)) = engine.settings_folder() {
+        match engine.check_folder(&old) {
+            Err(refused) => log(format!("lost folder: the old path was not taken ({})", refused.kind())),
+            Ok(()) => {
+                if let Some(_turn) = first_run.choosing(&stamp) {
+                    match engine.release_lost_folder(false) {
+                        Ok(()) => {
+                            first_run.forget_folder();
+                            first_run.choose(stamp, old);
+                            log("lost folder: a new folder at the old path");
+                        }
+                        Err(refused) => log(format!("lost folder: not let go of ({})", refused.kind())),
+                    }
+                }
+            }
+        }
+    }
+    start_now(engine, name, first_run);
+}
+
+/// win-35 "Choose another folder", on a worker: the lost folder is let go of and the first run's folder step is
+/// due again, with its picker and its rule. Refused: nothing changes and a plain start follows.
+pub fn choose_another_after_loss<E: SetupEngine>(engine: &E, name: &Mutex<Option<String>>, first_run: &FirstRun) {
+    let released = match first_run.choosing(&engine.stamp()) {
+        Some(_turn) => engine.release_lost_folder(true),
+        None => Err(LostFolderRefused::Running),
+    };
+    match released {
+        Ok(()) => {
+            first_run.reopen();
+            engine.wake();
+            log("lost folder: the folder step asks again");
+        }
+        Err(refused) => {
+            log(format!("lost folder: not let go of ({})", refused.kind()));
+            start_now(engine, name, first_run);
+        }
+    }
+}
+
+/// win-35: after a sign-in, with the folder the settings name gone: it is let go of and the first run's folder step
+/// is due again (the normal setup). A folder that is there, or none named, changes nothing.
+pub fn reopen_after_sign_in_without_folder<E: SetupEngine>(engine: &E, first_run: &FirstRun) {
+    if !matches!(engine.settings_folder(), Ok(Some(_))) {
+        return;
+    }
+    let released = match first_run.choosing(&engine.stamp()) {
+        Some(_turn) => engine.release_lost_folder(true),
+        None => return,
+    };
+    match released {
+        Ok(()) => {
+            first_run.reopen();
+            engine.wake();
+            log("lost folder: after the sign-in the folder step asks again");
+        }
+        Err(refused) => log(format!(
+            "lost folder: after the sign-in, not let go of ({})",
+            refused.kind()
+        )),
     }
 }
 
@@ -293,8 +365,13 @@ impl<E: SetupEngine> EngineSetupSource<E> {
                             Ok(Some(folder)) => Ok(folder),
                             Ok(None) => Err(Found::Closed),
                             Err(error) => {
-                                // The platform's own words: no path is in them.
-                                log(format!("first run: the folder picker did not open ({error})"));
+                                // Which kind of refusal, never the OS's own text (win-24: it can carry a path).
+                                let kind = match error {
+                                    PlatformError::NotBuilt(_) => "not built",
+                                    PlatformError::NotOurs(_) => "left alone",
+                                    PlatformError::Os(_) => "the system refused",
+                                };
+                                log(format!("first run: the folder picker did not open ({kind})"));
                                 Err(Found::Refused(FolderSaid::NoPicker))
                             }
                         }

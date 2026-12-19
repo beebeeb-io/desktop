@@ -25,6 +25,8 @@ pub const HEAD: TextStyle = TextStyle::new(11.0, 600.0).lh(17.0);
 pub const SHORTCUT: TextStyle = TextStyle::new(12.0, 400.0).lh(14.5);
 
 const ITEM_H: f32 = 30.0;
+/// A Settings menu's rows, as high as a control.
+const COMPACT_ITEM_H: f32 = 28.0;
 const HEAD_H: f32 = 26.0;
 const PAD: f32 = 4.0;
 
@@ -249,6 +251,22 @@ pub fn menu(
     close: fn(&mut State, &mut Tx),
 ) -> El {
     surface(true, key, name, width, entries, hot, ITEM_H, t, pick, hover, close)
+}
+
+/// A Settings pop-up menu (`A-security-lock-menu-1440`): [`menu`] with rows 28 high, as high as the controls.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_compact(
+    key: &'static str,
+    name: &'static str,
+    width: f32,
+    entries: &[Entry],
+    hot: Option<usize>,
+    t: &Theme,
+    pick: fn(&mut State, usize, &mut Tx),
+    hover: fn(&mut State, usize),
+    close: fn(&mut State, &mut Tx),
+) -> El {
+    surface(true, key, name, width, entries, hot, COMPACT_ITEM_H, t, pick, hover, close)
 }
 
 /// A menu that opens beside another one (Sort by's choices): the same surface, not modal itself. It is

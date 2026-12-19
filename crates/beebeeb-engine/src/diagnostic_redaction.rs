@@ -56,6 +56,9 @@ use known_names::*;
 mod export;
 pub use export::{redact_for_export, redact_secrets_only};
 
+mod log_lines;
+pub use log_lines::{LOG_LINE_MAX_CHARS, LOG_MAX_BYTES, LOG_MAX_LINES, home_prefixes, redact_log_line, redact_log_tail};
+
 mod credential_shapes;
 use credential_shapes::*;
 
@@ -82,6 +85,7 @@ mod tests {
     mod bounds;
     mod codes;
     mod credentials;
+    mod log_lines;
     mod names;
     mod urls;
 }

@@ -356,7 +356,7 @@ mod tests {
             .filter(|line| !line.starts_with('#'))
             .filter_map(|line| line.split('\t').next())
             .collect();
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 28);
         for name in names {
             let reader = Counted::new(fixture(name));
             let tags = read(reader.clone());

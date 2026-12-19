@@ -430,9 +430,7 @@ fn wait_stable_does_not_hold_the_gate() {
             assert!(Gate::try_enter().is_ok(), "a signal during the wait gets the gate");
         };
         let (res, ()) = tokio::join!(wait, signal);
-        let OpResult::Stable(answer) = res else {
-            panic!()
-        };
+        let OpResult::Stable(answer) = res else { panic!() };
         assert!(answer.is_err(), "no extension: stabilization's timeout stays a timeout");
     });
     runtime.shutdown_background();

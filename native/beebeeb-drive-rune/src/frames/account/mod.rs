@@ -14,6 +14,7 @@
 //! queue of requests to drain (`SettingsUi::take_intents`).
 
 mod activity;
+pub mod scenes;
 mod app_lock;
 pub mod app_lock_password;
 pub mod approve;
@@ -30,6 +31,7 @@ mod passkeys;
 mod plan;
 mod request;
 mod security_overview;
+mod sign_out;
 mod sessions;
 pub mod switcher;
 pub mod source;
@@ -49,9 +51,10 @@ mod two_factor;
 
 use crate::State;
 use crate::frames::settings;
-use crate::shell::app::{Event, Screen, SettingsPane};
+use crate::shell::app::{Event, Screen, SettingsPage, SettingsPane};
 use crate::shell::{host, instance, placeholder, registry};
 use crate::theme::tokens::{self, Theme};
+use crate::ui::settings_shell::AccountHead;
 use crate::ui::{account_set as set, caption};
 use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row};
 
@@ -99,7 +102,15 @@ impl Pane {
     /// The sidebar section a pane belongs to.
     pub fn section(self) -> SettingsPane {
         match self {
-            Pane::Account | Pane::Name | Pane::Email | Pane::EmailCode => SettingsPane::Account,
+            Pane::Account
+            | Pane::Name
+            | Pane::Email
+            | Pane::EmailCode
+            | Pane::Delete
+            | Pane::DeleteFactor
+            | Pane::DeleteLink
+            | Pane::DeleteScheduled
+            | Pane::DeleteUndone => SettingsPane::Account,
             Pane::Sessions => SettingsPane::DevicesAndSessions,
             _ => SettingsPane::Security,
         }
@@ -153,7 +164,8 @@ impl Pane {
     pub fn parent(self) -> Option<&'static str> {
         match self {
             Pane::Account | Pane::Security | Pane::Sessions => None,
-            Pane::Name | Pane::Email => Some("DW-A51"),
+            // The delete steps are under Account (their sidebar page lights Account), not under Sign-in and security.
+            Pane::Name | Pane::Email | Pane::Delete | Pane::DeleteLink | Pane::DeleteScheduled => Some("DW-A51"),
             Pane::EmailCode => Some("DW-A65"),
             Pane::BackupCodes => Some("DW-A71"),
             Pane::DeleteFactor => Some("DW-A58"),
@@ -183,7 +195,9 @@ pub enum Dialog {
     RemovePasskey(String),
     /// Leaving the backup codes without "I've saved them" (DW-A70's rule).
     LeaveCodes,
-    /// The plan, read only, over Account (DW-0708).
+    /// No longer opens or draws: the plan card is on the Account page (`DW-0708` lands on Account). Kept only until
+    /// the tests that name it are rewritten.
+    #[allow(dead_code)]
     Plan,
     /// The menu of App lock's delays (DW-0716): the item under the pointer or the keys.
     LockDelay(Option<usize>),
@@ -308,6 +322,22 @@ pub struct AccountUi {
     /// A password change answered while its page was not open, to be said wherever the person is (`late`). Outside
     /// the form: leaving the account's sections keeps it; the end of the session drops it.
     pub late_change: Option<late::Late>,
+    /// One slot per page file: its own state, so no two page tasks touch this struct.
+    pub pages: Pages,
+}
+
+/// One `Local` per page file of this lane (set-01's slots).
+#[derive(Default)]
+pub struct Pages {
+    pub activity: activity::Local,
+    pub approve: approve::Local,
+    pub delete: delete::Local,
+    pub forms: forms::Local,
+    pub overview: overview::Local,
+    pub passkeys: passkeys::Local,
+    pub security_overview: security_overview::Local,
+    pub sessions: sessions::Local,
+    pub two_factor: two_factor::Local,
 }
 
 impl Default for AccountUi {
@@ -322,6 +352,7 @@ impl Default for AccountUi {
             signing_out: security_overview::SigningOut::default(),
             unsaved_name: String::new(),
             late_change: None,
+            pages: Pages::default(),
         }
     }
 }
@@ -334,8 +365,14 @@ impl AccountUi {
     }
 
     pub fn show(&mut self, pane: Pane) {
+        // "Deletion cancelled" is said above Account's first card until the person leaves the page.
+        if pane != Pane::Account {
+            self.pages.overview.deletion_cancelled = false;
+        }
         self.pane = pane;
         self.dialog = None;
+        // Passkeys' "Add a passkey" dialog is open only on its page.
+        passkeys::set_adding(false);
     }
 }
 
@@ -420,9 +457,11 @@ fn showing(s: &State) -> Option<Pane> {
 /// The window's poll for the account sections: tells the source which pane shows when that changed (it reads
 /// then, never from a draw), and takes in what its workers answered. `true`: something a pane draws changed.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    crate::ui::settings_shell::report_depth(s);
     // Save asked by a sign-out's question: wait for the editor, then sign out.
     let followed = security_overview::follow_save(s, tx);
     let now = showing(s);
+    let in_settings = matches!(s.shell.app.screen(), Screen::Settings(_));
     let ui = &mut s.account;
     let Some(source) = ui.source.as_mut() else {
         ui.told_open = None;
@@ -437,6 +476,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             // No account pane shows: the source reads nothing more until one opens.
             None => source.closed(),
         }
+    }
+    if now.is_none() && in_settings {
+        source.head_shown();
     }
     let pumped = source.pump();
     let call = source.call_answer();
@@ -509,14 +551,19 @@ fn notice_toast(source: &dyn AccountSource, t: &Theme) -> Option<El> {
             }
         })
     });
-    let lead = if failed { Lead::Warn } else { Lead::Check };
-    // Over the pane, 42 pt above its foot, right of the sidebar, so no row moves when it comes or goes.
+    let lead = match (failed, app_lock::is_lock_notice(words)) {
+        (_, true) => Lead::Lock,
+        (true, false) => Lead::Warn,
+        (false, false) => Lead::Check,
+    };
+    // Over the pane, 23 pt above its foot (every Settings frame), right of the sidebar, so no row moves when it comes
+    // or goes.
     Some(
         rune::row()
             .key("toast-line")
-            .pin(Some(crate::ui::settings_shell::SIDEBAR_W), None, Some(0.0), Some(42.0))
+            .pin(Some(crate::ui::settings_shell::SIDEBAR_W), None, Some(0.0), Some(toast::SETTINGS_INSET))
             .justify_center()
-            .child(toast::toast_with("toast", words, lead, action, t)),
+            .child(toast::settings_toast("toast", words, lead, failed, action, t)),
     )
 }
 
@@ -555,6 +602,34 @@ fn unbuilt_pane(pane: Pane, t: &Theme) -> El {
             t.text_tertiary,
         ));
     set::pane(vec![set::heading(title, None, None, t), notice], t)
+}
+
+/// The pane in a state that is not its content, in the page's own shape where it has one (Account, Devices and
+/// sessions, Sign-in activity), else the lane's generic one ([`state_pane`]).
+fn state_page(pane: Pane, state: source::PaneState, source: &dyn AccountSource, form: &form::Form, t: &Theme) -> El {
+    // Pages with a state of their own: Account's, the devices' and the sign-in activity's, each in its own shape.
+    match pane {
+        Pane::Account => return overview::state(source, state, t),
+        Pane::Sessions => {
+            if let Some(page) = sessions::state_page(state, t) {
+                return page;
+            }
+        }
+        Pane::Activity if matches!(state, source::PaneState::Loading | source::PaneState::Failed) => {
+            let shown = if state == source::PaneState::Loading {
+                activity::Shown::Loading
+            } else {
+                activity::Shown::Failed
+            };
+            // The page draws what its switch says: set for this draw, then back to the log.
+            activity::render_as(shown);
+            let (page, _) = activity::pane(source, form, None, t);
+            activity::render_as(activity::Shown::Log);
+            return page;
+        }
+        _ => {}
+    }
+    state_pane(pane, state, t)
 }
 
 /// The pane in a state that is not its content: asked and not answered, nobody signed in, the session ended,
@@ -613,8 +688,9 @@ fn local(frame: &str) -> Option<(Pane, Option<Dialog>)> {
     Some(match frame {
         "DW-A51" => (Pane::Account, None),
         "DW-A52" => (Pane::Security, None),
-        "DW-A57" => (Pane::Security, Some(Dialog::SignOutApp)),
-        "DW-A57a" => (Pane::Security, Some(Dialog::SignOutAllApps)),
+        // The sign-out rows are on Account now: their confirms open over it (A-account-signout*).
+        "DW-A57" => (Pane::Account, Some(Dialog::SignOutApp)),
+        "DW-A57a" => (Pane::Account, Some(Dialog::SignOutAllApps)),
         // The checkup is on the page itself now: its ids lead there, so a link to one still arrives.
         "DW-A84" | "DW-A84a" => (Pane::Security, None),
         "DW-A55" => (Pane::Sessions, None),
@@ -634,7 +710,8 @@ fn local(frame: &str) -> Option<(Pane, Option<Dialog>)> {
         "DW-A81" => (Pane::DeleteLink, None),
         "DW-A82" => (Pane::DeleteScheduled, None),
         "DW-A83" => (Pane::DeleteUndone, None),
-        "DW-0708" => (Pane::Account, Some(Dialog::Plan)),
+        // The plan has no dialog: its card is on the Account page.
+        "DW-0708" => (Pane::Account, None),
         // The menu opens on the current choice (`app_lock::arrive`).
         "DW-0716" => (Pane::Security, Some(Dialog::LockDelay(None))),
         "DW-0716b" => (Pane::Security, None),
@@ -722,14 +799,14 @@ pub type SceneFn = fn(&mut State);
 
 /// A page whose board frame shows typed text gets that text; the board draws most of them at
 /// a later moment than their opening (fields filled, no field in focus).
-pub const FRAMES: &[(&str, SceneFn)] = &[
+const BOARD_FRAMES: &[(&str, SceneFn)] = &[
     ("DW-A51", |s| open_on(s, "DW-A51")),
     // Sign-in and security, the one page (no board frame: `FRAMES.md`, "Sign-in and security, one page"). Its
     // states have ids of their own, DW-S..; the board ids it replaced (DW-A52, DW-A84, DW-A84a, DW-A57,
     // DW-A57a, DW-0716, DW-0716b) are retired as frames and stay as names `go` understands.
     ("DW-S01", |s| open_on(s, "DW-A52")),
     // The page as a source draws it that knows two-factor and how many are signed in and nothing else (the
-    // running app today).
+    // running app before it read the score, the password's day and the passkeys).
     ("DW-S01u", |s| {
         s.account.source = Some(Box::new(
             source::BoardAccount::new()
@@ -874,6 +951,20 @@ pub const FRAMES: &[(&str, SceneFn)] = &[
     ("DW-A17", |s| approve::scene(s, "DW-A17")),
 ];
 
+/// The board frames, then each page's own scenes (`scenes/<page>.rs`), as one list.
+pub const FRAMES: &[(&str, SceneFn)] = crate::join_scenes!(
+    BOARD_FRAMES,
+    scenes::account::SCENES,
+    scenes::activity::SCENES,
+    scenes::approve::SCENES,
+    scenes::delete::SCENES,
+    scenes::forms::SCENES,
+    scenes::passkeys::SCENES,
+    scenes::security_overview::SCENES,
+    scenes::sessions::SCENES,
+    scenes::two_factor::SCENES,
+);
+
 /// Show the frame `id` on `s` (a scene). `false`: this group has not built it.
 #[cfg(test)]
 pub fn scene(id: &str, s: &mut State) -> bool {
@@ -886,20 +977,51 @@ pub fn scene(id: &str, s: &mut State) -> bool {
     }
 }
 
-/// The sidebar label of the account section that is open.
-fn section_label(section: SettingsPane) -> Option<&'static str> {
-    match section {
-        SettingsPane::Account => Some("Account"),
-        SettingsPane::Security => Some("Security"),
-        SettingsPane::DevicesAndSessions => Some("Devices and sessions"),
-        _ => None,
+/// The sidebar page an account route belongs to.
+fn section_page(section: SettingsPane) -> SettingsPage {
+    SettingsPage::of(section)
+}
+
+/// Who the sidebar's account head shows: the signed-in person, or nobody while no source answers.
+pub fn head(s: &State) -> AccountHead {
+    match s.account.source.as_deref() {
+        Some(source) => {
+            let who = source.identity();
+            AccountHead {
+                initials: who.initials,
+                name: who.name,
+                email: who.email,
+            }
+        }
+        None => AccountHead::default(),
     }
 }
 
 /// The one settings sidebar (`settings_shell::app_sidebar`), never a copy of it.
 fn sidebar(s: &State, section: SettingsPane, t: &Theme) -> El {
-    let previews = s.settings.drive.photo_previews() != settings::previews::PhotoPreviews::Unavailable;
-    crate::ui::settings_shell::app_sidebar(section_label(section), previews, go, t)
+    crate::ui::settings_shell::app_sidebar(
+        section_page(section),
+        head(s),
+        crate::ui::settings_shell::SearchField::of(&s.settings.search),
+        go,
+        t,
+    )
+}
+
+/// Whether the page shown is a sub-page of this lane (Name under Account): Esc goes up first.
+pub fn deeper(s: &State) -> bool {
+    routed(s).is_some_and(|section| s.account.pane.section() == section && s.account.pane.parent().is_some())
+}
+
+/// Esc inside a page that has a level above it (Name to Account, Passkeys to Security). `true`: went up.
+pub fn up_inside(s: &mut State) -> bool {
+    match s.account.pane.parent() {
+        Some(frame) => {
+            go(s, frame);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The window while one of the account sections is open.
@@ -932,14 +1054,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (pane_el, overlay) = match pane {
         // Nothing answers for it: said inside the settings shell, where the sidebar leads back.
         _ if state == source::PaneState::Unwired => (unbuilt_pane(pane, &t), None),
-        _ if state != source::PaneState::Ready => (state_pane(pane, state, &t), None),
-        Pane::Account => (
-            overview::pane(source, &t),
-            dialog
-                .filter(|d| **d == Dialog::Plan)
-                .and_then(|_| source.plan_details())
-                .map(|plan| plan::overlay(&plan, &t)),
-        ),
+        _ if state != source::PaneState::Ready => (state_page(pane, state, source, form, &t), None),
+        Pane::Account => overview::page(source, dialog, &ui.signing_out, &ui.unsaved_name, &ui.pages.overview, &t),
         Pane::Security => {
             let (page, over) = security_overview::pane(source, dialog, &ui.signing_out, &ui.unsaved_name, s.shell.hide_from_capture(), &t);
             (page, over.or_else(|| app_lock_password::over(source, form, dialog, &t)))
@@ -975,10 +1091,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .child(crate::ui::focus::pane(row().grow(1.0).min_w(0.0).h_full().child(pane_el), "settings-page")),
         );
+    // A toast never shows behind a dialog (index.md "Dialogs, menus, states"): while one is open it waits, and shows
+    // again when the dialog closes. A pop-up menu is not a dialog.
+    let dialog_open = overlay.is_some() && !matches!(dialog, Some(Dialog::LockDelay(_)));
     if let Some(overlay) = overlay {
         body = body.child(overlay);
     }
-    if let Some(toast) = notice_toast(source, &t) {
+    if let Some(toast) = notice_toast(source, &t).filter(|_| !dialog_open) {
         body = body.child(toast);
     }
     col()
@@ -1043,8 +1162,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     {
         return taken;
     }
+    if crate::ui::settings_shell::search_key(s, ev) {
+        return true;
+    }
     if ev.key != Key::Escape {
         return false;
+    }
+    // A typed search clears before anything else goes up.
+    if !s.settings.search.text.is_empty() {
+        return crate::ui::settings_shell::esc_up(s);
     }
     if approve::on_escape(s) || app_lock_password::on_escape(s) {
         return true;
@@ -1060,11 +1186,16 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.account.form.renaming.take().is_some() {
         return true;
     }
+    // Passkeys' "Add a passkey" dialog: Esc closes it and wipes the password typed into it.
+    if s.account.pane == Pane::Passkeys && passkeys::adding() {
+        passkeys::set_adding(false);
+        form::arrive(&mut s.account);
+        return true;
+    }
     if s.account.pane == Pane::BackupCodes {
         // "Did you save your backup codes? They won't be shown again."
         ask(s, Dialog::LeaveCodes);
         return true;
     }
-    go(s, s.account.pane.parent().unwrap_or("DW-0401"));
-    true
+    crate::ui::settings_shell::esc_up(s)
 }

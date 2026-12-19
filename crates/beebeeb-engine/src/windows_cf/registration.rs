@@ -275,7 +275,8 @@ fn canonical_root(path: &std::path::Path) -> std::path::PathBuf {
 pub enum ShellStep {
     /// No registration for this root yet: register (first install, or after sign-out).
     Register,
-    /// A registration exists: keep it as it is. The word says which case, for the log.
+    /// A registration exists: never unregistered. The word says which case, for the log; with
+    /// `other_version_kept` the Explorer step registers over it in place (win-38), else it is kept as it is.
     Keep(&'static str),
 }
 
@@ -284,6 +285,8 @@ pub enum ShellStep {
 /// NEVER unregistered here: `Unregister` deletes every cloud-only placeholder of the root (Microsoft
 /// Learn, `CfUnregisterSyncRoot`), so neither an unreadable version (before: `""` ≠ the current
 /// version, then Unregister on any start) nor an older one may cost the person their placeholders.
+/// win-38: one of another readable version is updated by Register over the same Id, in place (measured
+/// on the Windows test machine: Ok, the new version read back, every placeholder and pin unchanged).
 /// The policies an existing registration carries are not in effect anyway: the Win32 registration,
 /// re-applied with UPDATE on every start, is (measured on the Windows test machine: modifier 0, 2026-11-05).
 pub fn shell_step(registered: Option<Option<&str>>) -> ShellStep {

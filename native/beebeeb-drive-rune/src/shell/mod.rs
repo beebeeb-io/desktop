@@ -26,6 +26,7 @@ mod a11y_walk_tests;
 pub mod autostart;
 pub mod capture_setting;
 pub mod away;
+pub mod biometrics;
 // The transport is Windows-only (`platform/windows_control.rs`); the protocol is tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod control;
@@ -36,12 +37,15 @@ pub mod deeplink;
 pub mod files_frame;
 pub mod flyout;
 pub mod flyout_window;
+pub(crate) mod history;
 pub mod host;
 pub mod identity;
 pub mod instance;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos_menu;
 pub mod intents;
+pub(crate) mod files_picker;
+pub(crate) mod support_ask;
 mod settings_open;
 mod settings_open_finder;
 mod settings_open_pages;
@@ -49,6 +53,7 @@ mod settings_open_places;
 mod settings_show_in_files;
 pub(crate) mod viewer_intents;
 pub(crate) mod viewer_save;
+pub(crate) mod secret_save;
 pub mod placeholder;
 pub mod platform;
 pub(crate) mod redraw;
@@ -162,6 +167,7 @@ const SCENES: &[crate::ui::gate::Scene<State>] = &[
     ("DW-0604", |s| crate::frames::photos::set_scene(s, "DW-0604")),
     ("DW-0605", |s| crate::frames::photos::set_scene(s, "DW-0605")),
     ("DW-0605b", |s| crate::frames::photos::set_scene(s, "DW-0605b")),
+    ("DW-0605c", |s| crate::frames::photos::set_scene(s, "DW-0605c")),
     ("DW-0606", |s| crate::frames::photos::set_scene(s, "DW-0606")),
     ("DW-0607", |s| crate::frames::photos::set_scene(s, "DW-0607")),
     ("DW-0608", |s| crate::frames::photos::set_scene(s, "DW-0608")),
@@ -456,6 +462,8 @@ pub fn run() {
     if !tooling {
         // The app outlives its window: closing it leaves the b running (DW-1231).
         main_app = main_app.keep_running().on_close(host::on_close).on_quit(host::on_quit);
+        // mac-256: the real app ends its process once a quit's durable steps are done.
+        host::arm_fast_exit();
         // The macOS menu bar (§1): Edit and Window from rune, the app's own items from one table.
         #[cfg(target_os = "macos")]
         {
@@ -499,6 +507,18 @@ pub fn run() {
         .map(|(opened, live)| (opened.engine.clone(), live.clone()));
     // From here on the engine's reports wake the window (`host::poll` reads what changed).
     *wake_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main.clone());
+    // macOS: the Finder reconciler's slow read of the switch (while Beebeeb is turned off in System Settings, so the
+    // Files window's prompt goes by itself) runs while the main window is on screen. It asks the window itself.
+    if cfg!(target_os = "macos") {
+        let window = wake_target.clone();
+        crate::engine_host::finder_setup::watch_window(move || {
+            window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(rune::AppHandle::is_visible)
+        });
+    }
     let main_app = main_app.init(move || {
         let shell = Shell::new(shell_actions, shell_platform, wiring);
         match (source, init_engine) {
@@ -581,6 +601,8 @@ pub fn run() {
                 .boxed(),
         ]
     });
+    // The loop has really ended: a quit ends the process now (Windows: never inside `on_quit`).
+    host::quit_finished();
 }
 
 /// The main window's app on `spec`, with the hooks that need nothing of this run: a `beebeeb://` link, a reopen, the

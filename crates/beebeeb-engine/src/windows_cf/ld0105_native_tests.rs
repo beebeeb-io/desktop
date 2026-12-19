@@ -1210,3 +1210,7 @@ mod stale_2523;
 /// S6: a kept placeholder this PC does not hold is fetched by the batch's production fetch.
 #[path = "kept_refetch_s6_native_tests.rs"]
 mod kept_refetch_s6;
+
+/// Drive-complete win-04: the copy in the sync folder takes a save made in the app.
+#[path = "own_save_native_tests.rs"]
+mod own_save_w04;

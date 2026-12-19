@@ -30,6 +30,8 @@ pub(super) struct Started {
     live: LiveEngine<MemoryCredentials>,
     /// The "local app data" folder the host passed.
     pub(super) base: PathBuf,
+    /// The credential stores the engine was opened on (clones share the items).
+    stores: MemoryCredentials,
 }
 
 /// The start path, once per process (the state folder of an identity is set once): a stored session token
@@ -50,9 +52,14 @@ pub(super) fn started() -> &'static Started {
             .save_session_token(&SessionToken::new("an-invented-token").unwrap())
             .unwrap();
         let (opened, messages) =
-            open::open(&base, &ApiBase::engine_default(), stores, || {}).expect("the engine opens");
+            open::open(&base, &ApiBase::engine_default(), stores.clone(), || {}).expect("the engine opens");
         let live = LiveEngine::new(&opened, messages);
-        Started { opened, live, base }
+        Started {
+            opened,
+            live,
+            base,
+            stores,
+        }
     })
 }
 
@@ -80,6 +87,33 @@ fn put(db: &StateDb, id: &str, path: &str, parent: Option<&str>, folder: bool) {
         contract.item_kind = entry.item_kind.clone();
     })
     .unwrap();
+}
+
+/// Item 7a: on a Mac the start path tells the engine how to ask Touch ID (`open::open`), so the engine keeps beside
+/// the stored session that Touch ID could confirm (the test build's Touch ID is there, `biometrics::available`).
+/// Everywhere else nobody is asked and nothing is kept.
+#[test]
+fn on_a_mac_the_start_path_says_how_to_ask_touch_id_and_nowhere_else() {
+    use beebeeb_engine::app::lock_password_api::AppLockDevice;
+    use beebeeb_engine::keychain::LockFlag;
+
+    let started = started();
+    assert_eq!(started.opened.engine.app_lock_device(), AppLockDevice::Other);
+    let slot = DesktopConfig::ensure_account_id_for(engine_identity()).expect("the sandboxed settings file");
+    let mark = started
+        .stores
+        .store_for(&slot)
+        .load_lock_flag(LockFlag::TouchSeen)
+        .expect("the store reads");
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            mark.as_deref(),
+            Some(&b"1"[..]),
+            "asked, and kept for the stored session"
+        );
+    } else {
+        assert_eq!(mark, None, "nobody is asked");
+    }
 }
 
 /// The native start path on the test build: the handle opens for THIS binary's identity under the host's
@@ -900,8 +934,13 @@ fn folder_route_ops_are_refused_by_the_sync_guard_not_by_missing_state() {
         "0 filesystem changes in the sync root (the guard blocked everything)"
     );
 
-    // Clean up: remove the sync root so subsequent runs start clean.
-    let _ = std::fs::remove_dir_all(&sync_root);
+    // Clean up: remove the sync root so subsequent runs start clean, but only one inside this run's sandbox. Before
+    // the sandboxed home (f583522a7) this was the real `<home>\Beebeeb Test`, and a Windows run deleted the lane
+    // app's sync folder (the Windows test machine, 2026-12-18): a test never deletes a folder it did not make.
+    let sandbox = beebeeb_engine::test_sandbox::dir("home").unwrap();
+    if sandbox.parent().is_some_and(|root| sync_root.starts_with(root)) {
+        let _ = std::fs::remove_dir_all(&sync_root);
+    }
 }
 
 /// R4: the menu's and the tray's Open in File Explorer (the shell-side action) ask for the sync root and refuse as

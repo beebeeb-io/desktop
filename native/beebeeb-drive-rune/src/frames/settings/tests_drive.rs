@@ -7,7 +7,7 @@ use super::drive::{BoardDrive, DriveSettings, Insights, Kept, Repair, Storage, S
 use super::{Dialog, Intent, Pane};
 use crate::shell::app::{Screen, SettingsPane};
 use crate::shell::host;
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 fn runtime(frame: &str) -> Runtime<State> {
@@ -85,8 +85,9 @@ fn storage_is_the_shells_storage_section_with_its_item_selected() {
         info(&rt, "Storage-row").fill.a > 0.0,
         "the Storage item is the selected one"
     );
-    assert_eq!(info(&rt, "usage").label.as_deref(), Some("240 GB used of 1 TB"));
-    assert_eq!(info(&rt, "meter-0").role, "meter");
+    let bar = info(&rt, "summary-storage-bar");
+    assert_eq!(bar.label.as_deref(), Some("240 GB used of 1 TB"));
+    assert_eq!(bar.role, "meter");
 }
 
 #[test]
@@ -94,7 +95,7 @@ fn the_fixture_holds_the_boards_storage() {
     let d = BoardDrive::new();
     let st = d.storage();
     assert_eq!((st.used.as_str(), st.total.as_str()), ("240 GB", "1 TB"));
-    assert_eq!(st.kinds.len(), 4);
+    assert_eq!(st.kinds.len(), 3);
     assert_eq!((st.downloaded.limit.gb, st.previews.limit.gb), (50, 20));
     let Insights::Ready(data) = d.insights() else {
         panic!("the board's insights are loaded")
@@ -105,31 +106,37 @@ fn the_fixture_holds_the_boards_storage() {
 #[test]
 fn storage_rows_go_where_they_point() {
     let mut rt = runtime("DW-0712");
-    press(&mut rt, "item-0-5");
+    press(&mut rt, "row-storage-insights");
     assert_eq!(ui(&rt).pane, Pane::Insights, "Storage insights opens its page");
-    press(&mut rt, "crumb-row");
+    press(&mut rt, "set-back");
     assert_eq!(ui(&rt).pane, Pane::Storage, "the way back leads to Storage");
-    press(&mut rt, "item-0-4");
-    assert!(!matches!(rt.state.shell.app.screen(), Screen::Settings(_)), "Trash closes Settings");
+    press(&mut rt, "row-storage-trash");
+    assert!(
+        !matches!(rt.state.shell.app.screen(), Screen::Settings(_)),
+        "Trash closes Settings"
+    );
     assert_eq!(rt.state.shell.app.route().section, crate::shell::app::Section::Trash);
     assert!(!ui(&rt).intents.contains(&Intent::Show("DW-0747")));
 
-    let mut rt = runtime("DW-0712");
-    press(&mut rt, "item-1-2");
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-offline");
     assert!(!matches!(rt.state.shell.app.screen(), Screen::Settings(_)));
-    assert_eq!(rt.state.shell.app.route().section, crate::shell::app::Section::AvailableOffline);
+    assert_eq!(
+        rt.state.shell.app.route().section,
+        crate::shell::app::Section::AvailableOffline
+    );
 }
 
 #[test]
 fn a_limit_is_changed_with_the_keyboard_and_kept_only_on_save() {
-    let mut rt = runtime("DW-0712");
-    press(&mut rt, "btn-3");
+    let mut rt = runtime("DW-0744");
+    press(&mut rt, "row-previews-limit");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Limit(Kept::Previews)));
     assert_eq!(info(&rt, "dlg").role, "dialog");
     assert_eq!(info(&rt, "dlg-figure").text.as_deref(), Some("20 GB"));
     let slider = info(&rt, "slider");
     assert_eq!(slider.role, "slider");
-    assert_eq!(slider.label.as_deref(), Some("Thumbnails and previews"));
+    assert_eq!(slider.label.as_deref(), Some("Limit for saved copies"));
 
     tab_to(&mut rt, "slider");
     key(&mut rt, Key::Right);
@@ -156,79 +163,89 @@ fn a_limit_is_changed_with_the_keyboard_and_kept_only_on_save() {
     key(&mut rt, Key::Escape);
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).drive.storage().previews.limit.gb, 20);
-    assert_eq!(ui(&rt).pane, Pane::Storage, "Esc closed the dialog, not settings");
+    assert_eq!(ui(&rt).pane, Pane::Previews, "Esc closed the dialog, not settings");
 
     // Save keeps the new one, and the row says it. (A Mac has no downloaded limit to change.)
     if cfg!(target_os = "macos") {
         return;
     }
-    press(&mut rt, "btn-1");
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-limit");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Limit(Kept::Downloaded)));
     tab_to(&mut rt, "slider");
     key(&mut rt, Key::Left);
-    press(&mut rt, "btn-4");
+    press(&mut rt, "btn-0");
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).drive.storage().downloaded.limit.gb, 49);
-    assert_eq!(info(&rt, "item-1-0-sub").text.as_deref(), Some("18.4 GB of 49 GB"));
+    assert_eq!(
+        info(&rt, "row-sync-limit-desc").text.as_deref(),
+        Some("49 GB. Past this, the oldest are removed, never offline files")
+    );
 }
 
 #[test]
 fn clearing_downloads_asks_first_and_clearing_previews_says_so() {
-    let mut rt = runtime("DW-0712");
-    press(&mut rt, "btn-0");
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-downloaded");
     assert_eq!(ui(&rt).dialog, Some(Dialog::FreeUp));
     assert_eq!(info(&rt, "dlg").role, "alertdialog");
     assert_eq!(info(&rt, "dlg-title").text.as_deref(), Some("Free up 18.4 GB?"));
-    // Cancel changes nothing.
-    press(&mut rt, "btn-5");
+    // Cancel changes nothing (the buttons are in this skin's order, win-29).
+    let cancel = format!("btn-{}", 1 - crate::ui::skin::current().action_index());
+    press(&mut rt, &cancel);
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).drive.storage().downloaded.used, "18.4 GB");
     // Enter is the dialog's primary button.
-    press(&mut rt, "btn-0");
+    press(&mut rt, "row-sync-downloaded");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).dialog, None);
     assert_eq!(ui(&rt).drive.storage().downloaded.used, "0 GB");
     assert!(find(&rt, "toast-0").is_some(), "what happened is said");
 
-    press(&mut rt, "btn-2");
+    let mut rt = runtime("DW-0744");
+    press(&mut rt, "row-previews-saved");
     assert_eq!(ui(&rt).drive.storage().previews.used, "0 GB");
 }
 
 #[test]
 fn insights_say_loading_failed_and_empty_and_try_again_loads() {
     let rt = runtime("DW-0783b");
-    assert!(find(&rt, "loading").is_some());
-    assert!(find(&rt, "insbar-0").is_none());
+    assert!(find(&rt, "skeleton").is_some());
+    assert!(find(&rt, "row-insights-type-0").is_none());
 
     let rt = runtime("DW-0783d");
     assert_eq!(
-        info(&rt, "insights-empty-title").text.as_deref(),
+        info(&rt, "insights-empty-what").text.as_deref(),
         Some("Nothing is stored yet")
     );
 
     let mut rt = runtime("DW-0783c");
     assert!(find(&rt, "insights-failed").is_some());
-    assert!(find(&rt, "insbar-0").is_none(), "no stale numbers beside the failure");
+    assert!(
+        find(&rt, "row-insights-type-0").is_none(),
+        "no stale numbers beside the failure"
+    );
     press(&mut rt, "insights-failed-retry");
     assert_eq!(ui(&rt).drive.insights(), &Insights::Loading, "Try again loads again");
-    assert!(find(&rt, "loading").is_some());
+    assert!(find(&rt, "skeleton").is_some());
 }
 
 #[test]
 fn a_largest_file_is_a_link_named_in_full_that_shows_it_in_files() {
     let mut rt = runtime("DW-0783");
-    let row = info(&rt, "lrow-2");
+    let row = info(&rt, "row-insights-file-2");
     assert_eq!(row.role, "link");
     assert_eq!(
         row.label.as_deref(),
-        Some("Backups/Anna-Laptop/Documents/Archive 2024.zip, Other, 2.6 GB"),
-        "the name is the whole path, not the shortened one"
+        Some("Archive 2024.zip, Backups \u{203a} Anna-Laptop \u{203a} Documents"),
+        "the name, then the folders it is in"
     );
+    assert_eq!(info(&rt, "row-insights-file-2-value").text.as_deref(), Some("2.6 GB"));
     assert_eq!(
-        info(&rt, "kind-0").label.as_deref(),
+        info(&rt, "row-insights-type-0").label.as_deref(),
         Some("Media: 221.6 GB · 3,140 files")
     );
-    press(&mut rt, "lrow-0");
+    press(&mut rt, "row-insights-file-0");
     assert!(ui(&rt).intents.contains(&Intent::ShowInFiles(
         "Backups/Anna's iPhone/Photos/2026/IMG_4410.MOV".into()
     )));
@@ -239,77 +256,64 @@ fn a_largest_file_is_a_link_named_in_full_that_shows_it_in_files() {
 }
 
 #[test]
-fn sync_switches_turn_by_keyboard_and_are_never_amber() {
-    let mut rt = runtime("DW-0746");
-    assert_eq!(
-        rt.state.shell.app.screen(),
-        Screen::Settings(SettingsPane::SyncAndFileExplorer)
-    );
-    let amber = crate::theme::tokens::theme(false).accent;
-    // No "Show sync status on files" row: the engine cannot switch Explorer's status.
-    #[allow(clippy::single_element_loop)]
-    for (switch, read) in [(
-        "item-1-1-switch",
-        (|d: &dyn DriveSettings| d.sync().open_at_login) as fn(&dyn DriveSettings) -> bool,
-    )] {
-        let sw = info(&rt, switch);
-        assert_eq!(sw.role, "switch");
-        assert_ne!(sw.fill, amber, "a switch is ink, never Amber");
-        assert!(read(ui(&rt).drive.as_ref()));
-        tab_to(&mut rt, switch);
-        key(&mut rt, Key::Text(" ".into()));
-        assert!(!read(ui(&rt).drive.as_ref()), "Space turns {switch} off");
-    }
-}
-
-#[test]
 fn sync_pauses_resumes_and_syncs_anyway_on_a_metered_connection() {
     let mut rt = runtime("DW-0746");
-    assert_eq!(info(&rt, "btn-2").label.as_deref(), Some("Pause syncing"));
-    press(&mut rt, "btn-2");
+    assert_eq!(info(&rt, "summary-sync-action").label.as_deref(), Some("Pause syncing"));
+    press(&mut rt, "summary-sync-action");
     assert_eq!(ui(&rt).drive.sync().status, SyncStatus::Paused);
-    assert_eq!(info(&rt, "btn-2").label.as_deref(), Some("Resume syncing"));
-    press(&mut rt, "btn-2");
+    assert_eq!(
+        info(&rt, "summary-sync-action").label.as_deref(),
+        Some("Resume syncing")
+    );
+    press(&mut rt, "summary-sync-action");
     assert!(matches!(ui(&rt).drive.sync().status, SyncStatus::Running(_)));
 
     let mut rt = runtime("DW-0746e");
     assert_eq!(
-        info(&rt, "item-1-0-sub").text.as_deref(),
-        Some(beebeeb_engine::os_words::for_this_os("Waiting · this PC is on a metered connection · 7 changes wait").as_str())
+        info(&rt, "summary-sync-title").text.as_deref(),
+        Some("Waiting for another network")
     );
-    assert_eq!(info(&rt, "btn-2").label.as_deref(), Some("Sync anyway"));
-    press(&mut rt, "btn-2");
+    assert_eq!(
+        info(&rt, "summary-sync-line").text.as_deref(),
+        Some(beebeeb_engine::os_words::for_this_os("This PC is on a metered connection · 7 changes wait").as_str())
+    );
+    assert_eq!(info(&rt, "summary-sync-action").label.as_deref(), Some("Sync anyway"));
+    press(&mut rt, "summary-sync-action");
     assert!(matches!(ui(&rt).drive.sync().status, SyncStatus::Running(_)));
-    assert!(
-        find(&rt, "list-1-foot-words").is_none(),
-        "the metered note leaves with the wait"
+    assert_ne!(
+        info(&rt, "summary-sync-title").text.as_deref(),
+        Some("Waiting for another network"),
+        "the card no longer waits"
     );
 }
 
 #[test]
 fn a_repair_asks_first_says_repairing_and_a_failed_one_offers_it_again() {
     let mut rt = runtime("DW-0746");
-    press(&mut rt, "btn-1");
+    press(&mut rt, "row-sync-repair");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Repair));
     assert_eq!(info(&rt, "dlg").role, "alertdialog");
     key(&mut rt, Key::Enter);
     assert_eq!(ui(&rt).drive.sync().repair, Repair::Running);
-    assert_eq!(info(&rt, "item-0-1-sub").text.as_deref(), Some("Repairing…"));
+    assert_eq!(info(&rt, "row-sync-repair-value").text.as_deref(), Some("Repairing…"));
     assert!(ui(&rt).intents.contains(&Intent::Show("DW-1212")));
 
     let mut rt = runtime("DW-0746d");
-    assert_eq!(info(&rt, "note-0").role, "status");
-    assert_eq!(info(&rt, "btn-0").label.as_deref(), Some("Repair…"));
-    press(&mut rt, "btn-0");
+    assert_eq!(info(&rt, "notice-sync-repair-failed").role, "status");
+    assert_eq!(
+        info(&rt, "notice-sync-repair-failed-action-label").text.as_deref(),
+        Some("Repair…")
+    );
+    press(&mut rt, "notice-sync-repair-failed-action");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Repair), "the notice's button asks again");
 }
 
 #[test]
 fn turning_file_explorer_off_is_destructive_asks_and_cancel_keeps_it() {
     let mut rt = runtime("DW-0746");
-    let row = info(&rt, "item-3-0");
+    let row = info(&rt, "row-sync-turn-off");
     assert_eq!(row.role, "button");
-    press(&mut rt, "item-3-0");
+    press(&mut rt, "row-sync-turn-off");
     assert_eq!(ui(&rt).dialog, Some(Dialog::TurnOffExplorer));
     assert!(
         info(&rt, "dlg-sub")
@@ -323,26 +327,26 @@ fn turning_file_explorer_off_is_destructive_asks_and_cancel_keeps_it() {
     assert_eq!(ui(&rt).dialog, None);
     assert!(ui(&rt).drive.sync().in_explorer);
 
-    press(&mut rt, "item-3-0");
-    press(&mut rt, "btn-5");
+    press(&mut rt, "row-sync-turn-off");
+    press(&mut rt, &format!("btn-{}", crate::ui::skin::current().action_index()));
     assert!(!ui(&rt).drive.sync().in_explorer);
-    assert!(find(&rt, "item-3-0").is_none(), "nothing left to turn off");
+    assert!(find(&rt, "row-sync-turn-off").is_none(), "nothing left to turn off");
 }
 
 #[test]
 fn sync_rows_open_the_limit_and_free_up_space_and_the_metered_link_asks_for_bandwidth() {
     let mut rt = runtime("DW-0746");
-    press(&mut rt, "item-2-1");
+    press(&mut rt, "row-sync-limit");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Limit(Kept::Downloaded)));
     assert_eq!(info(&rt, "dlg-figure").text.as_deref(), Some("50 GB"));
     key(&mut rt, Key::Escape);
-    press(&mut rt, "btn-4");
+    press(&mut rt, "row-sync-downloaded");
     assert_eq!(ui(&rt).dialog, Some(Dialog::FreeUp));
     key(&mut rt, Key::Escape);
-    press(&mut rt, "btn-3");
+    press(&mut rt, "row-sync-keep");
     assert_eq!(ui(&rt).dialog, Some(Dialog::Keep), "the folder tree (DW-0784)");
     key(&mut rt, Key::Escape);
-    press(&mut rt, "btn-0");
+    press(&mut rt, "row-sync-finder");
     assert!(ui(&rt).intents.contains(&Intent::Open("file-explorer")));
 }
 
@@ -388,9 +392,12 @@ fn a_destructive_row_and_its_answer_take_the_boards_red_tokens() {
         assert_eq!(crate::ui::au::red_text(&t), tokens::red_text(dark), "one red for words");
     }
     let mut rt = runtime("DW-0746");
-    assert_eq!(info(&rt, "item-3-0-title").text_color, Some(tokens::red_text(false)));
-    press(&mut rt, "item-3-0");
-    let answer = info(&rt, "btn-5");
+    assert_eq!(
+        info(&rt, "row-sync-turn-off-title").text_color,
+        Some(tokens::red_text(false))
+    );
+    press(&mut rt, "row-sync-turn-off");
+    let answer = info(&rt, &format!("btn-{}", crate::ui::skin::current().action_index()));
     assert_eq!(answer.fill, tokens::red_fill());
     assert_ne!(
         answer.fill,
@@ -399,19 +406,18 @@ fn a_destructive_row_and_its_answer_take_the_boards_red_tokens() {
     );
 }
 
-/// Review of #304, P3 4: the link in the metered foot is exactly the word Bandwidth.
+/// Review of #304, P3 4: the link in the metered foot is the Bandwidth row now, named exactly Bandwidth, and the foot
+/// says what happens next.
 #[test]
 fn the_metered_foots_link_is_exactly_the_word_bandwidth() {
-    let (words, link) = super::sync::metered_words();
-    assert_eq!(&words[link.clone()], "Bandwidth");
-    assert_eq!(
-        words,
-        "Sync on metered connections is off in Bandwidth. Sync resumes by itself on a connection that isn't metered."
-    );
-    assert_eq!(&words[..link.start], "Sync on metered connections is off in ");
     let mut rt = runtime("DW-0746e");
-    assert_eq!(info(&rt, "list-1-foot-words").text.as_deref(), Some(words.as_str()));
-    settle(&mut rt);
+    assert_eq!(info(&rt, "row-sync-bandwidth-title").text.as_deref(), Some("Bandwidth"));
+    assert_eq!(
+        info(&rt, "group-sync-connection-note").text.as_deref(),
+        Some("Sync resumes by itself on a connection that isn't metered.")
+    );
+    press(&mut rt, "row-sync-bandwidth");
+    assert_eq!(ui(&rt).pane, Pane::Bandwidth, "the link opens Bandwidth");
 }
 
 #[test]
@@ -471,10 +477,10 @@ fn a_section_not_built_yet_is_left_to_the_shell() {
     assert!(find(&rt, "set-main").is_none(), "no settings pane is drawn for it");
 }
 
-/// Storage > On this PC: the "Thumbnails and previews" row is drawn only for a source that can say what previews
-/// hold (`Control::PreviewsRow`); one that cannot leaves it out, never " of 0 GB".
+/// Storage: the "Thumbnails and previews" row is always drawn (it opens the sub-page), with no figure when the
+/// source cannot say what previews hold.
 #[test]
-fn the_previews_row_is_hidden_while_the_source_has_none() {
+fn the_previews_row_is_always_drawn() {
     use super::drive::Control;
     use super::tests_previews::Bare;
     struct NoRow(Bare);
@@ -519,6 +525,11 @@ fn the_previews_row_is_hidden_while_the_source_has_none() {
             self.0.reload_insights();
         }
     }
+    let previews_row = {
+        let kinds = BoardDrive::new().storage().kinds;
+        let at = kinds.iter().position(|k| k.0 == super::drive::UseKind::Previews);
+        format!("row-storage-use-{}", at.expect("the board has a previews kind"))
+    };
     let rows = |drive: Box<dyn DriveSettings>| {
         let mut state = init();
         assert!(super::scene("DW-0712", &mut state));
@@ -538,14 +549,61 @@ fn the_previews_row_is_hidden_while_the_source_has_none() {
         settle(&mut rt);
         rt.elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("item-1-1") && !e.exiting)
+            .any(|e| e.key.as_deref() == Some(previews_row.as_str()) && !e.exiting)
     };
     assert!(
         rows(Box::new(Bare(BoardDrive::new()))),
         "a source that shows it: the row is there"
     );
     assert!(
-        !rows(Box::new(NoRow(Bare(BoardDrive::new())))),
-        "a source with none: no row"
+        rows(Box::new(NoRow(Bare(BoardDrive::new())))),
+        "a source with none: the row is still there (it opens the sub-page)"
+    );
+}
+
+/// Limit for downloaded files: its menu chooses No limit or A limit (as Bandwidth's limits), then the slider, which
+/// runs to the free space (A-win-sync-limit). With no limit the row says so, never "0 GB".
+#[test]
+fn the_download_limit_can_be_none_and_its_row_says_no_limit() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-limit");
+    assert_eq!(ui(&rt).dialog, Some(Dialog::Limit(Kept::Downloaded)));
+    assert_eq!(info(&rt, "slider-min").text.as_deref(), Some("1 GB"));
+    assert_eq!(info(&rt, "slider-max").text.as_deref(), Some("372 GB"));
+    assert_eq!(info(&rt, "dlg-limit-choice-menu-label").text.as_deref(), Some("A limit"));
+
+    press(&mut rt, "dlg-limit-choice");
+    assert_eq!(ui(&rt).menu.map(|m| m.kind), Some(super::MenuKind::DownloadLimit));
+    key(&mut rt, Key::Home);
+    key(&mut rt, Key::Enter);
+    assert_eq!(ui(&rt).menu, None);
+    assert_eq!(info(&rt, "dlg-figure").text.as_deref(), Some("No limit"));
+    assert!(find(&rt, "slider").is_none(), "no slider without a limit");
+    press(&mut rt, "btn-0");
+    assert_eq!(ui(&rt).dialog, None);
+    assert_eq!(ui(&rt).drive.storage().downloaded.limit.gb, 0);
+    assert_eq!(info(&rt, "row-sync-limit-desc").text.as_deref(), Some("No limit"));
+
+    // A limit again: the slider comes back on a first limit inside the range.
+    press(&mut rt, "row-sync-limit");
+    press(&mut rt, "dlg-limit-choice");
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Enter);
+    assert_eq!(info(&rt, "dlg-figure").text.as_deref(), Some("50 GB"));
+    assert!(find(&rt, "slider").is_some());
+}
+
+/// Free up space says what it freed once it ended, never a success before.
+#[test]
+fn free_up_space_says_what_it_freed() {
+    let mut rt = runtime("DW-0746");
+    press(&mut rt, "row-sync-downloaded");
+    press(&mut rt, &format!("btn-{}", crate::ui::skin::current().action_index()));
+    assert_eq!(
+        info(&rt, "toast-0-text").text.as_deref(),
+        Some(concat!("Freed 18.4 GB on ", beebeeb_engine::device_word!()))
     );
 }

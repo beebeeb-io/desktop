@@ -58,6 +58,10 @@ pub(super) fn bound() -> Bound {
         let route = req.route();
         let authed = req.bearer() == Some(account_in.session_token.as_str());
         match route.as_str() {
+            // A session Beebeeb ended refuses every call, the confirmation of a 401 (`GET /auth/me`) too.
+            "GET /api/v1/auth/me" if mode_in.load(Ordering::SeqCst) == SESSION_ENDED => {
+                Reply::error(401, "unauthorized")
+            }
             "GET /api/v1/me/profile" if authed => {
                 Reply::ok(json!({ "username": null, "display_name": *name_in.lock().unwrap() }))
             }
@@ -161,7 +165,9 @@ impl Bound {
     }
 }
 
-/// Take in the sign-out's answer: poll until it comes (at most 10 s).
+/// Take in the sign-out's answer: poll until it comes. The worker removes the Finder location, stops the engine and
+/// revokes on the server, which takes longer than a fixed 10 s on a loaded runner (dm-107: red once on macOS CI); a
+/// worker that never answers still ends the test at 60 s.
 fn sign_out_answer(source: &mut Source) -> SignOutAnswer {
     let began = Instant::now();
     loop {
@@ -169,7 +175,7 @@ fn sign_out_answer(source: &mut Source) -> SignOutAnswer {
         if let Some(answer) = source.sign_out_result() {
             return answer;
         }
-        assert!(began.elapsed() < Duration::from_secs(10), "no answer to the sign-out");
+        assert!(began.elapsed() < Duration::from_secs(60), "no answer to the sign-out");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -287,15 +293,18 @@ fn a_name_beebeeb_did_not_take_is_said_and_never_drawn() {
     opened(&mut source, Pane::Name);
     for (mode, why) in [
         (SERVER_ERROR, NameWhy::Refused),
-        (SESSION_ENDED, NameWhy::Refused),
         (DROP_CONNECTION, NameWhy::Offline),
+        (SESSION_ENDED, NameWhy::Refused), // last: the 401 ends the session
     ] {
         server.mode.store(mode, Ordering::SeqCst);
         assert_eq!(source.save_name(NEW_NAME), NameAnswer::Pending, "{mode}");
         assert_eq!(name_answer(&mut source), Some(NameAnswer::NotSaved(why)), "{mode}");
         assert_eq!(server.name.lock().unwrap().as_deref(), Some(FIRST_NAME), "{mode}");
-        assert_eq!(source.identity().name, FIRST_NAME, "{mode}");
+        if mode != SESSION_ENDED {
+            assert_eq!(source.identity().name, FIRST_NAME, "{mode}");
+        }
     }
+    assert!(source.engine.account_session_refused(), "the 401 ended the session");
 }
 
 #[test]

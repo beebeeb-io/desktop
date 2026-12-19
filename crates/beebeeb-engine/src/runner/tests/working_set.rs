@@ -392,13 +392,29 @@ async fn a_phase_armed_while_the_runner_waits_wakes_it_at_once() {
     let (_keep_open, mut cancel) = oneshot::channel::<()>();
     let mut tick = tokio::time::interval(TICK_INTERVAL);
     assert_eq!(
-        next_wake(&mut cancel, &mut tick, &send_phase, &crate::transfer_progress::TransferBoard::new()).await,
+        next_wake(
+            &mut cancel,
+            &mut tick,
+            &send_phase,
+            &crate::transfer_progress::TransferBoard::new(),
+            None
+        )
+        .await,
         Wake::Tick,
         "an interval's first tick is at once"
     );
     let waiter = {
         let send_phase = send_phase.clone();
-        tokio::spawn(async move { next_wake(&mut cancel, &mut tick, &send_phase, &crate::transfer_progress::TransferBoard::new()).await })
+        tokio::spawn(async move {
+            next_wake(
+                &mut cancel,
+                &mut tick,
+                &send_phase,
+                &crate::transfer_progress::TransferBoard::new(),
+                None,
+            )
+            .await
+        })
     };
     // Paused clock: the waiter runs first and starts waiting, then the clock moves 50 ms. It now waits, 29.95 s
     // from its next tick.
@@ -540,12 +556,28 @@ async fn a_nudge_while_the_runner_waits_wakes_it_at_once() {
     let (_keep_open, mut cancel) = oneshot::channel::<()>();
     let mut tick = tokio::time::interval(TICK_INTERVAL);
     assert_eq!(
-        next_wake(&mut cancel, &mut tick, &send_phase, &crate::transfer_progress::TransferBoard::new()).await,
+        next_wake(
+            &mut cancel,
+            &mut tick,
+            &send_phase,
+            &crate::transfer_progress::TransferBoard::new(),
+            None
+        )
+        .await,
         Wake::Tick
     );
     let waiter = {
         let send_phase = send_phase.clone();
-        tokio::spawn(async move { next_wake(&mut cancel, &mut tick, &send_phase, &crate::transfer_progress::TransferBoard::new()).await })
+        tokio::spawn(async move {
+            next_wake(
+                &mut cancel,
+                &mut tick,
+                &send_phase,
+                &crate::transfer_progress::TransferBoard::new(),
+                None,
+            )
+            .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     send_phase.nudge();
@@ -622,10 +654,13 @@ async fn w31_a_pull_asked_while_the_runner_waits_wakes_it_for_a_whole_tick_at_on
     let board = crate::transfer_progress::TransferBoard::new();
     let (_keep_open, mut cancel) = oneshot::channel::<()>();
     let mut tick = tokio::time::interval(TICK_INTERVAL);
-    assert_eq!(next_wake(&mut cancel, &mut tick, &send_phase, &board).await, Wake::Tick);
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &send_phase, &board, None).await,
+        Wake::Tick
+    );
     let waiter = {
         let (send_phase, board) = (send_phase.clone(), board.clone());
-        tokio::spawn(async move { next_wake(&mut cancel, &mut tick, &send_phase, &board).await })
+        tokio::spawn(async move { next_wake(&mut cancel, &mut tick, &send_phase, &board, None).await })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     board.ask_pull_now();
@@ -633,4 +668,254 @@ async fn w31_a_pull_asked_while_the_runner_waits_wakes_it_for_a_whole_tick_at_on
         .await
         .expect("woken within a second of the ask, not at the next tick");
     assert_eq!(woke.unwrap(), Wake::Tick);
+}
+
+/// Fix-all 2 (04-first-sync): while the first list has not come, the loop wakes at the end of the wait a failure left
+/// (2 s on the first rung), not at the next 30 s tick; without a wait it is the tick (tokio's paused clock, as above).
+#[tokio::test(start_paused = true)]
+async fn fa2_the_loop_wakes_at_the_end_of_a_first_lists_wait_not_at_the_next_tick() {
+    let send_phase = Arc::new(SendPhaseLink::default());
+    let board = crate::transfer_progress::TransferBoard::new();
+    let (_keep_open, mut cancel) = oneshot::channel::<()>();
+    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &send_phase, &board, None).await,
+        Wake::Tick,
+        "an interval's first tick is at once"
+    );
+
+    let started = tokio::time::Instant::now();
+    let retry_at = started + Duration::from_secs(2);
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &send_phase, &board, Some(retry_at)).await,
+        Wake::Tick
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(2),
+        "the end of the wait, not the 30 s tick"
+    );
+
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &send_phase, &board, None).await,
+        Wake::Tick
+    );
+    assert_eq!(
+        started.elapsed(),
+        TICK_INTERVAL - Duration::from_secs(2),
+        "with no wait it is the tick"
+    );
+}
+
+/// Fix-all 2: a Try again wakes the loop at once and leaves the ask for the tick to answer: the board says a person
+/// asked, once, and a plain pull ask (Sync anyway, a Trash restore) says nothing of it.
+#[tokio::test(start_paused = true)]
+async fn fa2_a_try_again_wakes_the_loop_at_once_and_the_tick_finds_the_ask() {
+    let send_phase = Arc::new(SendPhaseLink::default());
+    let board = crate::transfer_progress::TransferBoard::new();
+    let (_keep_open, mut cancel) = oneshot::channel::<()>();
+    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &send_phase, &board, None).await,
+        Wake::Tick
+    );
+    let waiter = {
+        let (send_phase, board) = (send_phase.clone(), board.clone());
+        tokio::spawn(async move { next_wake(&mut cancel, &mut tick, &send_phase, &board, None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!board.take_retry_asked(), "nobody asked yet");
+    board.ask_retry_now();
+    let woke = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("woken within a second of the ask, not at the next tick");
+    assert_eq!(woke.unwrap(), Wake::Tick);
+    assert!(board.take_retry_asked(), "the tick finds that a person asked");
+    assert!(!board.take_retry_asked(), "and answers it once");
+
+    board.ask_pull_now();
+    assert!(
+        !board.take_retry_asked(),
+        "a pull asked for by something else is no person's Try again"
+    );
+}
+
+/// Fix-all 2: where the loop reads its Try again, its fresh start and the wait that wakes it: before the pull, in the
+/// tick's arm and before the loop (the loop's wiring is asserted on the source, as its neighbours are).
+#[test]
+fn fa2_the_loop_answers_a_try_again_before_the_pull_and_wakes_for_the_wait() {
+    use crate::source_pin::squeeze;
+    let source = include_str!("../../runner.rs").replace("\r\n", "\n");
+    let source = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+    let run = &source[source.find("async fn run(").expect("run")..];
+    let arm = &run[run.find("Wake::Tick => {").expect("the tick's arm")..];
+    let arm = squeeze(arm);
+
+    let answered = arm
+        .find(&squeeze(
+            "crate::first_list_retry::on_tick_wake(&transfers, &db, awaiting_first_list);",
+        ))
+        .unwrap_or_else(|| panic!("the tick's arm answers a Try again:\n{arm}"));
+    let pulled = arm.find("sync_tick_outcome(").expect("the pull");
+    assert!(answered < pulled, "the wait is lifted before the pull, not after it");
+
+    let run = squeeze(run);
+    let fresh = run
+        .find(&squeeze(
+            "crate::first_list_retry::fresh_start(&db, awaiting_first_list, now_secs());",
+        ))
+        .expect("a new run starts with no wait");
+    let wait = run
+        .find(&squeeze(
+            "let wake = next_wake(&mut cancel, &mut tick, &send_phase, &transfers, retry_at).await;",
+        ))
+        .expect("the loop's wait takes the end of the first list's wait");
+    assert!(fresh < wait);
+    assert!(
+        run.contains(&squeeze(
+            "let retry_at = if awaiting_first_list { crate::first_list_retry::retry_at(&db, now_secs()) } else { None };"
+        )),
+        "the deadline is read only while the list is owed"
+    );
+}
+
+/// Fix-all 2: a tick that returned `Ok` is a good check only when its pull came back: the loop hands the tracker how the
+/// pull ended, and no `Ok(())` stands for every tick that returned (the tick that made no pull said "Up to date").
+#[test]
+fn fa2_a_tick_that_made_no_pull_is_not_handed_to_the_tracker_as_a_good_check() {
+    use crate::source_pin::squeeze;
+    let source = include_str!("../../runner.rs").replace("\r\n", "\n");
+    let source = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+    let run = squeeze(&source[source.find("async fn run(").expect("run")..]);
+    assert!(
+        run.contains(&squeeze("let pull = pull_of(&tick);")),
+        "the arm reads how the pull ended"
+    );
+    assert!(
+        run.contains(&squeeze(
+            "finish_pulled_tick_payload(&tracker, pull, &link, tick_started_at, &db, &transfers)"
+        )),
+        "and hands it on"
+    );
+    assert!(
+        !run.contains(&squeeze("finish_tick_payload(&tracker, Ok(()),")),
+        "no tick that returned is counted as a good check whatever its pull did"
+    );
+    assert!(
+        run.contains(&squeeze(
+            "if !matches!(pull, Pull::Held) { set_telemetry_state(&telemetry, \"idle\"); }"
+        )),
+        "the heartbeat does not say idle for a tick that checked nothing"
+    );
+}
+
+// ── Fix-all 2, item 12: a move reaches Finder through both of its folders ──────────────────────────────────────────
+
+/// A file at the top that the Files window moved into a folder Finder never listed. Only the parent the row has NOW was
+/// read for the filter, so with another folder materialized the signal was skipped, and the top kept showing the item
+/// until the new folder was opened (an in-app Move reached Finder 29 minutes later on a real Mac). The folder it left is
+/// read too, here the top itself, which Finder always holds.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_move_from_the_top_into_a_folder_finder_never_listed_is_signalled_through_the_top() {
+    use crate::file_provider_port::{Container, FinderCopiesPort, with_port};
+    use crate::state_db::{FileEntry, ItemKind, OperationKind, PendingOperation};
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let put = |id: &str, path: &str, kind: ItemKind| {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        db.upsert_file_with_contract(&entry, |contract| contract.item_kind = kind)
+            .unwrap();
+    };
+    put("listed", "listed", ItemKind::Folder);
+    put("unlisted", "unlisted", ItemKind::Folder);
+    put("file-1", "top.txt", ItemKind::File);
+    // Finder lists one folder; the folder the file goes into is not it.
+    db.set_materialized_containers(&["listed".to_string()]).unwrap();
+    let moved = PendingOperation {
+        op_id: "op-1".into(),
+        kind: OperationKind::MoveFile,
+        file_id: Some("file-1".into()),
+        parent_id: Some("unlisted".into()),
+        target_path: Some("top.txt".into()),
+        metadata_json: Some("{\"local_rename\":true}".into()),
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 25,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    db.enqueue_app_rename(&moved, "file-1", "top.txt", "unlisted/top.txt", Some("unlisted"))
+        .unwrap();
+
+    let port = Arc::new(FinderCopiesPort::default());
+    let dropped = with_port(port.clone(), || {
+        signal_file_provider_working_set(&db, "operations_applied", &["file-1".to_string()])
+    });
+    assert!(!dropped, "the gate was free");
+    assert_eq!(port.signals(), 1, "the working set is told of the move");
+    assert_eq!(
+        port.containers(),
+        vec![Container::Top],
+        "the top it left is told, and the folder Finder never listed is not"
+    );
+}
+
+/// The signal still filters: a new row in a folder Finder never listed is not told while another folder is listed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_new_row_in_a_folder_finder_never_listed_is_still_not_signalled() {
+    use crate::file_provider_port::{FinderCopiesPort, with_port};
+    use crate::state_db::{FileEntry, ItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let put = |id: &str, path: &str, kind: ItemKind, parent: Option<&str>| {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        let parent = parent.map(str::to_string);
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.item_kind = kind;
+            contract.parent_id = parent;
+        })
+        .unwrap();
+    };
+    put("listed", "listed", ItemKind::Folder, None);
+    put("unlisted", "unlisted", ItemKind::Folder, None);
+    put("new-1", "unlisted/new.txt", ItemKind::File, Some("unlisted"));
+    db.set_materialized_containers(&["listed".to_string()]).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        assert!(!signal_file_provider_working_set(
+            &db,
+            "remote_changes_applied",
+            &["new-1".to_string()]
+        ));
+    });
+    assert_eq!(port.signals(), 0, "nothing Finder holds changed");
+    assert!(port.containers().is_empty());
 }

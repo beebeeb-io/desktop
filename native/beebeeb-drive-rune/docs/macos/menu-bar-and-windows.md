@@ -52,7 +52,7 @@ ellipsis, one ⌘ per key. Each key is bound once; the legacy File › Settings 
 | Beebeeb | About Beebeeb · Settings… (⌘,) · Check for Updates… (⇧⌘U) · Pause Sync / Resume Sync (⇧⌘P) · — · Sign Out… (⇧⌘L) · — · Hide Beebeeb · Hide Others · Show All · — · Quit Beebeeb (⌘Q) |
 | File | Open in Finder (⌘O) · Upload Files… (⌘U) · New Folder… (⇧⌘N) · — · Open Web App (⇧⌘O) |
 | Edit | Cut · Copy · Paste · Select All (drawn by AppKit) |
-| View | Home (⌘1) · — · Back (⌘[) · — · Zoom in (⌘=) · Zoom out (⌘−) · Actual size (⌘0) |
+| View | Home (⌘1) · — · Back (⌘[) · Forward (⌘]) · Enclosing Folder (⌘↑) · — · Zoom in (⌘=) · Zoom out (⌘−) · Actual size (⌘0) |
 | Window | Minimize · Zoom · Close · — · Bring All to Front (drawn by AppKit) |
 | Help | Documentation · Keyboard shortcuts (⌘/) · Report a problem · — · Service status |
 
@@ -63,6 +63,10 @@ Rules:
 2. **The window commands** (Settings…, Check for Updates…, Home, Back) open or ask the Beebeeb window: Settings… opens it on Settings;
    a menu update check opens it on About (`MainNav::settings(Some("about"))`) and is consumed once, by the Beebeeb window only
    (`main`, F2). View › Back only acts on an open window; it never opens one.
+   View › Back, Forward and Enclosing Folder (⌘[, ⌘], ⌘↑: Finder's keys, set as a character and ⌘ so AppKit matches them on every
+   layout) take the step of the window's own toolbar arrow (`shell::history`: in Files the folders it opened, in Photos the open
+   photo, in another section the shell's route history) and are on exactly when that arrow is; the window's poll tells the menu
+   (`macos_menu::set_nav`). A key leaves one line, `files: back (key) depth=N moved=...` (stderr and the log file).
 3. **Navigation requests:** one slot keeps the latest request (`Home`, `Back`, `Settings(section)`) and gives it to the Beebeeb window
    once; no other window can take it. The menu around the window follows §8.2 (`main_menu_state`).
 4. **Quit Beebeeb is the menu's exit** (`app.exit(0)`); closing the last window does not quit (section 3).

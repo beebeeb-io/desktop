@@ -102,6 +102,8 @@ fn live_on(first_run: bool, wiring: Wiring) -> Live {
         .unlock_with_phrase(Zeroizing::new(phrase))
         .expect("the phrase unlocks");
     assert_eq!(engine.lock_state(), LockState::Open);
+    // App lock is off until the person turns it on (win-22); every away rule here is about a PC where it is on.
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap();
     let opened = Opened {
         engine: engine.clone(),
         identity: &TEST,

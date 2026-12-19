@@ -5,6 +5,11 @@ use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method, RequestAuth};
 /// A network failure (no answer at all): the UI's offline message.
 pub const OFFLINE: &str = "offline";
 
+/// The server was reached through a gateway that answered the API behind it is down (502, 503, 504), or a sign-in
+/// stalled behind one: this computer is online and Beebeeb is not reachable. The screens say "Beebeeb can't be reached",
+/// which is not "you're offline" ([`OFFLINE`], a request that got no answer at all).
+pub const UNREACHABLE: &str = "unreachable";
+
 /// [`client_for`] the process's API base ([`crate::runner::api_base_url`]): the client [`send`] goes with.
 pub fn client() -> Result<reqwest::Client, String> {
     client_for(&crate::runner::api_base_url())
@@ -35,6 +40,18 @@ pub async fn send_to(
     session: Option<&str>,
     req: HttpRequest,
 ) -> Result<HttpResponse, String> {
+    send_to_within(api_base, client, session, req, None).await
+}
+
+/// [`send_to`] with its own timeout for this one request instead of the client's 30 s (a call that legitimately takes
+/// longer, like the bulk delete from Trash).
+pub async fn send_to_within(
+    api_base: &str,
+    client: &reqwest::Client,
+    session: Option<&str>,
+    req: HttpRequest,
+    timeout: Option<std::time::Duration>,
+) -> Result<HttpResponse, String> {
     let url = format!("{api_base}{}", req.path);
     let mut builder = match req.method {
         Method::Get => client.get(&url),
@@ -54,6 +71,9 @@ pub async fn send_to(
     }
     if let Some(body) = req.body.as_ref() {
         builder = builder.json(body);
+    }
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
     }
     let resp = builder.send().await.map_err(|_| OFFLINE.to_string())?;
     let status = resp.status().as_u16();

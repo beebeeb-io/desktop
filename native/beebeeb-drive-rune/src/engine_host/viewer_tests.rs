@@ -282,6 +282,7 @@ impl ViewerEngine for Fake {
             session: SessionGeneration::for_test(turn),
             bytes: Zeroizing::new(copy),
             copy: here,
+            staged: None,
         }))
     }
 

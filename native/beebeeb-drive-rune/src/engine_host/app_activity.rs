@@ -1,6 +1,6 @@
 //! Diagnostics > App activity (DW-0790): this process's CPU and memory and the upload and download rates, sampled
 //! every 2 seconds while the pane is shown and not otherwise. Nothing leaves the PC: the probe reads this process
-//! only (sysinfo) and the engine's own latest bandwidth sample; no file or network is touched.
+//! only (sysinfo; on a Mac the kernel's own-process calls) and the engine's own latest bandwidth sample; no file or network is touched.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -27,19 +27,30 @@ pub trait Probe: Send {
     fn read(&mut self) -> Reading;
 }
 
-/// This process, through sysinfo. Rates are the engine's, filled by the caller.
+/// This process. Rates are the engine's, filled by the caller. On a Mac it reads its own CPU time and resident memory
+/// with `getrusage` and `task_info`, which the App Sandbox allows for the own process; sysinfo's process list is
+/// refused there and gave zeros (12-14). Elsewhere it is sysinfo.
 pub struct ProcessProbe {
+    #[cfg(not(target_os = "macos"))]
     system: sysinfo::System,
+    #[cfg(not(target_os = "macos"))]
     pid: Option<sysinfo::Pid>,
     cores: f32,
+    /// The last (wall clock, CPU time) the own-process reader saw.
+    #[cfg(target_os = "macos")]
+    last: Option<(Instant, Duration)>,
 }
 
 impl ProcessProbe {
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_os = "macos"))]
             system: sysinfo::System::new(),
+            #[cfg(not(target_os = "macos"))]
             pid: sysinfo::get_current_pid().ok(),
             cores: std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32),
+            #[cfg(target_os = "macos")]
+            last: None,
         }
     }
 }
@@ -50,7 +61,67 @@ impl Default for ProcessProbe {
     }
 }
 
+/// Share of the whole PC's CPU between two reads, in percent.
+#[cfg(target_os = "macos")]
+fn cpu_share(cpu: Duration, wall: Duration, cores: f32) -> f32 {
+    if wall.is_zero() {
+        return 0.0;
+    }
+    (cpu.as_secs_f32() / wall.as_secs_f32() / cores * 100.0).clamp(0.0, 100.0)
+}
+
+/// This process's CPU time (user + system) and resident memory, from the kernel, for the own process only.
+#[cfg(target_os = "macos")]
+fn own_usage() -> Option<(Duration, u64)> {
+    // SAFETY: plain out-parameters of the right size, filled by the kernel; the own task port.
+    unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+            return None;
+        }
+        let tv = |t: libc::timeval| Duration::new(t.tv_sec.max(0) as u64, (t.tv_usec.max(0) as u32) * 1000);
+        let cpu = tv(ru.ru_utime) + tv(ru.ru_stime);
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        #[allow(deprecated)]
+        let task = libc::mach_task_self();
+        let kr = libc::task_info(
+            task,
+            libc::MACH_TASK_BASIC_INFO,
+            (&mut info as *mut libc::mach_task_basic_info).cast(),
+            &mut count,
+        );
+        if kr != 0 {
+            return None;
+        }
+        let resident = info.resident_size;
+        Some((cpu, resident))
+    }
+}
+
 impl Probe for ProcessProbe {
+    #[cfg(target_os = "macos")]
+    fn read(&mut self) -> Reading {
+        let now = Instant::now();
+        let Some((cpu, memory_bytes)) = own_usage() else {
+            return Reading::default();
+        };
+        let cpu_percent = match self.last.replace((now, cpu)) {
+            Some((at, before)) => cpu_share(
+                cpu.saturating_sub(before),
+                now.saturating_duration_since(at),
+                self.cores,
+            ),
+            None => 0.0,
+        };
+        Reading {
+            cpu_percent,
+            memory_bytes,
+            ..Reading::default()
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn read(&mut self) -> Reading {
         let Some(pid) = self.pid else {
             return Reading::default();
@@ -121,7 +192,11 @@ impl AppActivity {
     /// One tick at `at`: a sample when the pane is shown and `every` has passed. `rates` is the engine's latest
     /// (up, down) in bytes per second, asked only when a sample is due. `true` when a sample was added.
     pub fn tick(&mut self, at: Instant, rates: impl FnOnce() -> (u64, u64)) -> bool {
-        if !self.shown || self.last.is_some_and(|last| at.saturating_duration_since(last) < self.every) {
+        if !self.shown
+            || self
+                .last
+                .is_some_and(|last| at.saturating_duration_since(last) < self.every)
+        {
             return false;
         }
         self.last = Some(at);
@@ -265,5 +340,42 @@ mod tests {
             a.tick(t0 + EVERY * n, || (0, 0));
         }
         assert_eq!(a.samples(), KEPT);
+    }
+
+    /// The real probe, on a Mac: memory is read, and CPU burnt between two reads shows. The same test run inside the
+    /// App Sandbox's process-info rule (see the report) is what pins the cause: sysinfo's lookup of the own pid fails
+    /// there, the kernel's own-process calls do not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_probe_reads_memory_and_cpu_of_this_process() {
+        let mut probe = ProcessProbe::new();
+        let _ = probe.read();
+        let end = Instant::now() + Duration::from_millis(300);
+        let spin = std::thread::spawn(move || {
+            let mut x = 1u64;
+            while Instant::now() < end {
+                x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+            x
+        });
+        spin.join().unwrap();
+        let reading = probe.read();
+        assert!(reading.memory_bytes > 1_000_000, "memory: {reading:?}");
+        assert!(reading.cpu_percent > 0.0, "cpu: {reading:?}");
+    }
+
+    /// Evidence for the cause, not a guard: sysinfo's lookup of the own pid (sysinfo system.rs:250 lists every pid first with `proc_listallpids`, which the App
+    /// Sandbox refuses). Run by hand, once plain and once inside
+    /// `sandbox-exec -p '(version 1)(allow default)(deny process-info-listpids)'`: it passes plain and fails there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "evidence only: run by hand inside sandbox-exec"]
+    fn sysinfo_finds_its_own_process() {
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut system = sysinfo::System::new();
+        let kind = sysinfo::ProcessRefreshKind::nothing().with_cpu().with_memory();
+        system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), true, kind);
+        let memory = system.process(pid).map_or(0, |p| p.memory());
+        assert!(memory > 1_000_000, "sysinfo read {memory} bytes for its own process");
     }
 }

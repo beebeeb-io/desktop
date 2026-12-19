@@ -7,38 +7,33 @@
 //! Must not: decide a state, a retry or a transition (the reconciler does). This page only reads the view and
 //! sends the person's press. The copy is `finder_setup` spec §6.2's table and the design's "exact strings".
 
-use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
-use crate::ui::settings_controls::{self as controls, Emphasis};
-use crate::ui::settings_dialog::{self as dialogs, Weight};
-use crate::ui::settings_list::{self as lists, Item, Trailing};
-use crate::ui::settings_notice::{self as notices, Tone};
-use crate::ui::settings_shell as shell;
 use crate::State;
 use beebeeb_engine::finder_setup::driver::FinderSetupView;
 use beebeeb_engine::surfaces::phase::{FinderFailureReason, FinderSetup};
 use rune::El;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::drive::SyncStatus;
 use super::{Dialog, Intent, SettingsUi};
 
-pub const TITLE: &str = "Beebeeb in Finder";
-pub const SUB: &str = "Your vault appears under Locations in Finder.";
 pub const ADDING: &str = "Adding Beebeeb to Finder…";
 pub const READY: &str = "Your vault is under Locations in Finder.";
 pub const MISSING: &str = "Beebeeb isn’t in Finder.";
 pub const TURNED_OFF: &str = "Beebeeb is turned off in System Settings.";
 pub const REPAIR_TITLE: &str = "Repair Beebeeb in Finder?";
-pub const REPAIR_BODY: &str = "Beebeeb removes its Finder location and turns off Open Beebeeb at login, then adds itself back to Finder. Files waiting to upload are kept.";
+pub const REPAIR_BODY: &str =
+    "Beebeeb removes its Finder location, then adds it back. Files waiting to upload are kept.";
 pub const REPAIR_FAILED: &str = "Couldn’t repair Beebeeb in Finder";
 pub const REPAIR_FAILED_WHY: &str = "Nothing was changed that you need to undo. Try again.";
-pub const SYNC_PAUSED_OFF: &str = "Sync is paused";
-pub const SYNC_PAUSED_OFF_WHY: &str = "Nothing syncs while Beebeeb is turned off in System Settings.";
 pub const KEPT_TITLE: &str = "Files kept on this Mac";
 pub const KEPT_WHY: &str = "Files that hadn’t reached your vault yet were kept on this Mac, in this folder:";
 pub const TURN_OFF_FAILED: &str = "Couldn’t turn off Beebeeb in Finder";
 pub const TURNING_OFF: &str = "Turning off…";
+
+/// What "Open System Settings" asks the shell to open: System Settings › General › Login Items & Extensions
+/// (`shell::settings_open_finder`). The Files window's prompt for a Finder that is turned off asks for the same
+/// place, by this name (`frames::global::finder_off`).
+pub const OPEN_SYSTEM_SETTINGS: &str = "login-items-and-extensions";
 
 /// The failed turn-off's line: what macOS said, then the one thing to do.
 pub fn turn_off_failed_why(error: &str) -> String {
@@ -195,11 +190,11 @@ impl FinderUi {
         self.kept = folder.map(str::to_owned);
     }
 
-    fn work(&self) -> Work {
+    pub(super) fn work(&self) -> Work {
         self.work.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn set_work(&self, work: Work) {
+    pub(super) fn set_work(&self, work: Work) {
         *self.work.lock().unwrap_or_else(PoisonError::into_inner) = work;
     }
 
@@ -369,7 +364,7 @@ pub fn press(s: &mut State, press: Press) {
         Press::TryAgain => {
             crate::engine_host::finder_setup::try_again();
         }
-        Press::OpenSystemSettings => ui.ask(Intent::Open("login-items-and-extensions")),
+        Press::OpenSystemSettings => ui.ask(Intent::Open(OPEN_SYSTEM_SETTINGS)),
         Press::ShowApp => ui.ask(Intent::Open("finder-show-app")),
         Press::OpenInFinder => ui.ask(Intent::Open("finder-open")),
         Press::CopyDetails => {
@@ -390,145 +385,43 @@ pub fn press(s: &mut State, press: Press) {
     }
 }
 
+/// The old "Beebeeb in Finder" page is part of Sync and Finder now (`sync::pane`); a route that still names it lands there.
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
-    let drive_paused = matches!(ui.drive.sync().status, SyncStatus::Paused);
-    let page = ui.finder.read(drive_paused);
-    let work = ui.finder.work();
-    let mut n = 0;
-    let repairing = work == Work::Repairing;
-    let turning_off = work == Work::TurningOff;
-    let mut button = |p: Press, emphasis: Emphasis| {
-        n += 1;
-        // While a repair or a turn-off runs its button reads Repairing… / Turning off… and does nothing.
-        if p == Press::Repair && repairing {
-            return controls::button(n - 1, "Repairing…", None, Emphasis::Plain, t);
-        }
-        if matches!(p, Press::TurnOff | Press::RetryTurnOff) && turning_off {
-            return controls::button(n - 1, TURNING_OFF, None, Emphasis::Plain, t);
-        }
-        controls::button(n - 1, p.label(), None, emphasis, t).on_press(move |s: &mut State| press(s, p))
-    };
-    let mut children = vec![
-        shell::crumb("Sync", t, |s: &mut State| super::go(s, "DW-0746")),
-        shell::heading(TITLE, Some(SUB), t),
-    ];
-
-    if work == Work::RepairFailed {
-        let again = button(Press::Repair, Emphasis::Plain);
-        children.push(notices::note_with(
-            0,
-            Tone::Red,
-            &ic::WARN_CIRCLE,
-            REPAIR_FAILED,
-            REPAIR_FAILED_WHY,
-            Some(again),
-            t,
-        ));
-    }
-    if let Work::TurnOffFailed(error) = &work {
-        let again = button(Press::RetryTurnOff, Emphasis::Plain);
-        children.push(notices::note_with(
-            0,
-            Tone::Red,
-            &ic::WARN_CIRCLE,
-            TURN_OFF_FAILED,
-            &turn_off_failed_why(error),
-            Some(again),
-            t,
-        ));
-    }
-
-    // The status row.
-    let tone_icon = match page.view.setup {
-        FinderSetup::Ready => &ic::FOLDER_TAB,
-        FinderSetup::Adding => &ic::SYNC,
-        _ => &ic::WARN_CIRCLE,
-    };
-    let mut buttons = Vec::new();
-    for p in page.buttons() {
-        let emphasis = if buttons.is_empty() && !matches!(p, Press::TurnOff | Press::Repair | Press::OpenInFinder) {
-            Emphasis::Primary
-        } else {
-            Emphasis::Plain
-        };
-        buttons.push(button(p, emphasis));
-    }
-    let mut status = Item::new(Some(tone_icon), "Finder").sub(page.says());
-    if page.view.setup == FinderSetup::Failed && page.view.attempt > 0 && page.view.max_attempts > 0 {
-        status = status.trailing(Trailing::Mono(format!(
-            "{} of {}",
-            page.view.attempt, page.view.max_attempts
-        )));
-    }
-    children.push(lists::list(
-        0,
-        Some("Finder"),
-        vec![lists::item_with(0, 0, &status, buttons, t)],
-        None,
-        t,
-    ));
-
-    // Sync: paused while the extension is turned off.
-    let off = page.view.setup == FinderSetup::UserDisabled;
-    let (says, act) = match (off, page.sync_is_paused()) {
-        (true, _) => (SYNC_PAUSED_OFF_WHY, Press::ResumeSync),
-        (false, true) => ("Paused", Press::ResumeSync),
-        (false, false) => ("Up to date", Press::PauseSync),
-    };
-    let mut sync_item = Item::new(Some(&ic::SYNC), "Sync").sub(says);
-    if off {
-        sync_item = sync_item.trailing(Trailing::Value(SYNC_PAUSED_OFF.into()));
-    }
-    let mut sync_rows = vec![lists::item_with(
-        1,
-        0,
-        &sync_item,
-        vec![button(act, Emphasis::Plain)],
-        t,
-    )];
-    if let Some(folder) = &page.kept {
-        sync_rows.push(lists::item_with(
-            1,
-            1,
-            &Item::new(Some(&ic::FOLDER), KEPT_TITLE)
-                .sub(format!("{KEPT_WHY} {folder}"))
-                .ruled(),
-            vec![
-                button(Press::KeptShow, Emphasis::Plain),
-                button(Press::KeptDismiss, Emphasis::Plain),
-            ],
-            t,
-        ));
-    }
-    children.push(lists::list(1, Some("Sync"), sync_rows, None, t));
-
-    let overlay = matches!(ui.dialog, Some(Dialog::Repair)).then(|| repair_question(n, t));
-    (shell::pane(children, t), overlay)
+    super::sync::pane(ui, t)
 }
 
-/// Repair Beebeeb in Finder: what the repair does, before it does it. The confirm stays amber (design).
-fn repair_question(first: usize, t: &Theme) -> El {
-    let foot = vec![
-        dialogs::button(first, "Repair", Weight::Primary, t)
-            .default_button()
-            .on_press(|s: &mut State| press(s, Press::RepairNow)),
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
-    ];
-    dialogs::alert(
+/// Repair Beebeeb in Finder (A-sync-repair): what the repair does, before it does it. The confirm stays amber (design).
+pub(super) fn repair_question(t: &Theme) -> El {
+    super::sync::question(
         "Repair Beebeeb in Finder",
-        380.0,
-        notices::tile(0, Tone::Neutral, &ic::FOLDER_TAB, t),
         REPAIR_TITLE,
         REPAIR_BODY,
-        foot,
+        "Repair",
+        |s: &mut State| press(s, Press::RepairNow),
         t,
     )
-    .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
 // ---------------------------------------------------------------------------
 // Scenes (`--snap`): one per state, plus the Repair question.
 // ---------------------------------------------------------------------------
+
+/// A fixed page for a scene (`A-finder-*`, `A-sync-*`): the state, its reason, and the folder macOS kept; opens nothing.
+pub fn fixed(s: &mut State, setup: FinderSetup, reason: Option<FinderFailureReason>, kept: Option<&str>) {
+    use beebeeb_engine::finder_setup::launch_location::LaunchLocation;
+    let mut view = FinderSetupView::initial(LaunchLocation::Applications);
+    view.setup = setup;
+    view.reason = reason;
+    if setup == FinderSetup::Failed {
+        view.attempt = 3;
+        view.max_attempts = 3;
+    }
+    s.settings.finder.page = Some(Page {
+        view,
+        sync_paused: false,
+        kept: kept.map(str::to_owned),
+    });
+}
 
 /// A scene's page: the state, its reason, and the Sync line.
 pub fn show(s: &mut State, setup: FinderSetup, reason: Option<FinderFailureReason>, repair: bool) {
@@ -659,14 +552,14 @@ mod turn_off_tests {
         assert_eq!(s.settings.finder.shown_kept(), None);
     }
 
-    /// Only macOS wires the Finder pane; the failed turn-off draws its red note with its button. The scene's fixed
-    /// Ready page keeps the status row's buttons known; the work is read whatever the page.
+    /// Only macOS wires the Finder pane; the failed turn-off draws its red note with its button. The Mac's Sync page
+    /// (A-sync: Finder mode, set up and Ready) keeps the status row's buttons known; the work is read whatever the page.
     #[cfg(target_os = "macos")]
     #[test]
     fn settings_a_failed_turn_off_draws_a_note_with_try_again() {
         let drawn = |work: Work| {
             let mut state = crate::init();
-            assert!(super::super::scene("DM-18-ready", &mut state));
+            assert!(super::super::scene("A-sync", &mut state));
             state.settings.finder.set_work(work);
             let mut rt = rune::Runtime::new(
                 state,
@@ -686,18 +579,21 @@ mod turn_off_tests {
                     .iter()
                     .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
             };
-            (has("note-0"), has("btn-4"))
+            (has("notice-sync-turn-off-failed"), has("row-sync-turn-off"))
         };
-        // Ready draws four buttons (Open in Finder, Repair…, Turn off, the Sync row's); Try again makes a fifth.
         assert_eq!(
             drawn(Work::Idle),
-            (false, false),
-            "no note and four buttons without a failure"
+            (false, true),
+            "no notice without a failure; Turn off… is the last row"
         );
         assert_eq!(
             drawn(Work::TurnOffFailed("busy".into())),
             (true, true),
-            "the error shows, with its Try again"
+            "the error shows, with its Try again, and Turn off… stays"
         );
     }
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

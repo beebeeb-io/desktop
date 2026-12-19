@@ -544,11 +544,19 @@ impl EngineBridge {
         // Task 1640: a sync-folder upload (no write id) records what it sent as the content this
         // device now agrees with the server on. A Finder write's copy is not read again.
         // A sealed Office save is not hashed from its staged blob (that is not the content that was sent).
-        let sealed_office = op
+        let op_metadata = op
             .metadata_json
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .is_some_and(|metadata| super::finder_edit::is_sealed_office(&metadata));
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let sealed_office = op_metadata
+            .as_ref()
+            .is_some_and(super::finder_edit::is_sealed_office);
+        // A Finder write: the hash of its staged copy, taken when it was queued (dm-214), so the next modify of the
+        // same bytes is recognised without reading the copy again.
+        let staged_hash = op_metadata
+            .as_ref()
+            .and_then(|metadata| metadata[super::finder_edit::CONTENT_SHA256_KEY].as_str())
+            .map(str::to_string);
         let completed_payload_hash = match (claim.and_then(|c| c.write.as_ref()), payload_path.as_deref()) {
             (None, Some(_)) if sealed_office => None,
             (None, Some(path)) => match sha256_file_hex(Path::new(path)) {
@@ -562,6 +570,9 @@ impl EngineBridge {
                     None
                 }
             },
+            // dm-214: a File Provider write whose bytes are the file's place (macOS): the hash of the copy it sent,
+            // taken when it was queued, is the agreed content at the version it produces.
+            (Some(_), Some(_)) if !sealed_office && landing_wrote_the_place(true) => staged_hash,
             _ => None,
         };
         let master_key = self.api.master_key();
@@ -619,6 +630,26 @@ impl EngineBridge {
         };
         for (successor, reason) in &landed.parked_successors {
             log_parked(successor, Some(server_file_id.as_str()), *reason);
+        }
+        // Drive-complete win-04 (Windows): the copy in the sync folder is settled with this landing, not at a later
+        // tick. A new version of a file this PC already had: when its place holds the bytes that landed (it held
+        // the save, or the upload was sent from it) they are marked in sync, and a file a program replaced becomes
+        // the row's placeholder again; when it does not (a save made in the app whose place could not be taken) the
+        // place is brought to the version now. Off the async workers (it hashes the copy); never a backup's source.
+        #[cfg(target_os = "windows")]
+        if op.kind == OperationKind::UploadVersion
+            && !matches!(claim.map(|claim| claim.origin), Some(crate::state_db::OpOrigin::Backup))
+        {
+            let write_keyed = claim.and_then(|c| c.write.as_ref()).is_some();
+            let place_holds_it = landed.place_held_the_write || !write_keyed;
+            let (db, root, file_id) = (
+                self.db.clone(),
+                sync_root.to_path_buf(),
+                server_file_id.as_str().to_string(),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::windows_cf::own_save::after_landing(&db, &root, &file_id, place_holds_it)
+            });
         }
         self.record_transfer_done(
             crate::transfer_progress::Direction::Up,

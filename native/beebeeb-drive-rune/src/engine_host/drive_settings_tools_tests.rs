@@ -29,6 +29,8 @@ fn saved() -> SavedBundle {
         path: PathBuf::from("somewhere/beebeeb-support-bundle-1.json"),
         file_name: "beebeeb-support-bundle-1.json".into(),
         folder: "Downloads",
+        bytes: 4096,
+        log_lines: 12,
     }
 }
 
@@ -197,7 +199,12 @@ fn the_speed_test_button_is_off_in_the_test_build() {
     }
     let source = EngineDriveSettings::new(account(), Arc::new(FakePlatform::default()));
     assert!(!source.shows(Control::SpeedTest));
-    assert!(source.shows(Control::SyncOnMetered), "the engine's tick honours the metered setting: the switch is drawn");
+    // Only Windows detects a metered network (`power::network_metered`): elsewhere the switch would do nothing.
+    assert_eq!(
+        source.shows(Control::SyncOnMetered),
+        !cfg!(target_os = "macos"),
+        "the switch is drawn where the engine's tick honours the setting"
+    );
     assert!(!source.shows(Control::StatusOnFiles), "nothing honours it: no switch");
 }
 
@@ -263,6 +270,134 @@ fn an_export_that_cannot_save_says_why_in_a_fixed_sentence_and_no_draft_opens() 
 fn a_draft_is_percent_encoded() {
     assert_eq!(tools::percent("a b&c"), "a%20b%26c");
     assert!(tools::draft_for("x.json").contains("x.json"));
+}
+
+/// Item 14: a draft the email app opens and the message "Copy message" copies are one text, so a person with no email
+/// account (or with webmail) writes the same email.
+#[test]
+fn the_mailto_draft_and_the_copied_message_are_the_same_text() {
+    for (topic, file) in [
+        (tools::Topic::Problem, Some("beebeeb-support-bundle-1765800000.json")),
+        (tools::Topic::Problem, None),
+        (tools::Topic::Help, None),
+    ] {
+        let message = tools::support_message(topic, file);
+        let draft = message.mailto();
+        assert!(draft.starts_with("mailto:support@beebeeb.io?subject="), "{draft}");
+        let url = url::Url::parse(&draft).expect("a mailto address");
+        let field = |name: &str| url.query_pairs().find(|(n, _)| n == name).map(|(_, v)| v.into_owned()).unwrap();
+        assert_eq!(field("subject"), message.subject);
+        assert_eq!(field("body").replace("\r\n", "\n"), message.body);
+        assert_eq!(
+            message.plain(),
+            format!("Subject: {}\n\n{}", field("subject"), field("body").replace("\r\n", "\n")),
+            "the copied message is the draft's subject and body"
+        );
+    }
+}
+
+#[test]
+fn the_message_holds_the_versions_and_the_line_that_asks_for_the_file_and_nothing_secret() {
+    let system = tools::system_facts();
+    let build = crate::engine_host::settings::version_words();
+    let message = tools::support_message(tools::Topic::Problem, Some("beebeeb-support-bundle-1765800000.json"));
+    assert_eq!(message.subject, "Problem with Beebeeb");
+    assert!(message.body.contains(&build), "{}", message.body);
+    assert!(message.body.contains(&system.os) && message.body.contains(&system.os_version), "{}", message.body);
+    assert!(message.body.contains(&system.arch), "{}", message.body);
+    assert!(
+        message.body.contains("[Attach the file beebeeb-support-bundle-1765800000.json from your Downloads folder"),
+        "{}",
+        message.body
+    );
+    // The file's own name, never the folder it is in.
+    let home = std::env::var("HOME").unwrap_or_default();
+    assert!(home.is_empty() || !message.plain().contains(&home));
+    assert!(!message.plain().contains("/Users") && !message.plain().contains('@'), "{}", message.plain());
+    // A question is not a problem: no bundle, so no line about one.
+    let help = tools::support_message(tools::Topic::Help, None);
+    assert_eq!(help.subject, "Help with Beebeeb");
+    assert!(!help.body.contains("Attach") && help.body.contains(&build), "{}", help.body);
+}
+
+#[test]
+fn what_the_window_hands_the_bundle_names_the_build_and_the_system_in_plain_words() {
+    use beebeeb_engine::app::support_bundle_api::plain_word;
+    let facts = tools::host_facts();
+    for word in [
+        &facts.app.version,
+        &facts.app.channel,
+        &facts.system.os,
+        &facts.system.os_version,
+        &facts.system.arch,
+    ] {
+        assert_eq!(plain_word(word), *word, "{word:?} is not a plain word");
+    }
+    assert_eq!(facts.app.version, crate::engine_host::settings::version_words());
+    assert!(["stable", "beta", "alpha", "none"].contains(&facts.app.channel.as_str()), "{}", facts.app.channel);
+    assert!(!facts.system.os_version.is_empty() && facts.system.os_version != "unknown", "{}", facts.system.os_version);
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(facts.system.os, "macOS");
+        assert!(facts.finder.is_some(), "a Mac has a Finder setup to say");
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert!(facts.finder.is_none());
+    if let Some(commit) = &facts.app.commit {
+        assert!(commit.len() <= 14 && plain_word(commit) == *commit, "{commit}");
+    }
+}
+
+/// The press hands the engine the facts (the build, the system, the log), and the file's size and lines are said once.
+#[test]
+fn an_export_hands_the_engine_the_facts_to_put_in_the_file() {
+    let _one_at_a_time = OS_LOCK.lock().unwrap();
+    DRAFTS.lock().unwrap().clear();
+    let fake = account();
+    *fake.bundle_answer.lock().unwrap() = Ok(saved());
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default())).with_os(fake_os());
+    source.opened(Pane::Diagnostics);
+    source.export_bundle();
+    assert_eq!(source.diagnostics().bundle, Bundle::Saving, "the press says so at once");
+    settle(&mut source);
+    let hosts = fake.bundle_hosts.lock().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].app.version, crate::engine_host::settings::version_words());
+    assert_eq!(hosts[0].system.os_version, tools::system_facts().os_version);
+}
+
+/// A press that cannot be asked (the vault is locked) is a failure in words, not a dialog that waits for ever.
+#[test]
+fn a_press_with_no_one_signed_in_ends_as_a_failure_in_words() {
+    let fake = account();
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default())).with_os(fake_os());
+    source.opened(Pane::Diagnostics);
+    settle(&mut source);
+    *fake.account.lock().unwrap() = None;
+    fake.session.fetch_add(1, Ordering::SeqCst);
+    source.export_bundle();
+    assert_eq!(source.take_toast(), Some(CHANGE_LOCKED));
+    assert!(fake.bundle_hosts.lock().unwrap().is_empty(), "nothing was asked of the engine");
+}
+
+/// A dialog that opens fresh forgets an earlier export, unless one is still out.
+#[test]
+fn a_fresh_report_forgets_an_earlier_export_but_not_one_that_is_out() {
+    let _one_at_a_time = OS_LOCK.lock().unwrap();
+    let fake = account();
+    *fake.bundle_answer.lock().unwrap() = Ok(saved());
+    let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default())).with_os(fake_os());
+    source.opened(Pane::Diagnostics);
+    source.export_bundle();
+    settle(&mut source);
+    assert!(matches!(source.diagnostics().bundle, Bundle::Saved { .. }));
+    source.forget_bundle();
+    assert_eq!(source.diagnostics().bundle, Bundle::None);
+    source.export_bundle();
+    assert_eq!(source.diagnostics().bundle, Bundle::Saving);
+    source.forget_bundle();
+    assert_eq!(source.diagnostics().bundle, Bundle::Saving, "one that is out is not forgotten");
+    settle(&mut source);
 }
 
 /// Ported from the 0.8.x `a_second_test_is_refused_while_one_runs_and_the_slot_frees_when_it_ends`: one test at a

@@ -617,6 +617,7 @@ fn settle_save(
     match &saved {
         Ok(SaveEnd::Saved { version }) => tracing::info!(version, "viewer save: sent"),
         Ok(SaveEnd::Queued { base }) => tracing::warn!(base, "viewer save: stored on this PC, not sent yet"),
+        Ok(SaveEnd::Uploading { base }) => tracing::info!(base, "viewer save: stored on this PC, uploading"),
         Ok(SaveEnd::Conflict { theirs }) => tracing::info!(theirs, "viewer save: a newer version exists, asked"),
         Err(refused) => tracing::warn!(?refused, "viewer save: not saved"),
     }
@@ -637,6 +638,16 @@ fn settle_save(
         Ok(SaveEnd::Queued { base }) => match body_of_text(text, shows) {
             Some(body) => (
                 Settled::Queued {
+                    body,
+                    version: u32::try_from(base).unwrap_or(0),
+                },
+                Some(base),
+            ),
+            None => (Settled::Failed, None),
+        },
+        Ok(SaveEnd::Uploading { base }) => match body_of_text(text, shows) {
+            Some(body) => (
+                Settled::Uploading {
                     body,
                     version: u32::try_from(base).unwrap_or(0),
                 },
@@ -665,7 +676,7 @@ fn settle_save(
 
 /// A change's text, overwritten: nobody takes it.
 fn wipe(settled: Settled) {
-    if let Settled::Saved { mut body, .. } | Settled::Queued { mut body, .. } | Settled::Opened { mut body, .. } =
+    if let Settled::Saved { mut body, .. } | Settled::Queued { mut body, .. } | Settled::Uploading { mut body, .. } | Settled::Opened { mut body, .. } =
         settled
     {
         body.wipe();
@@ -697,9 +708,19 @@ fn earlier(settled: Settled, file_id: &str) -> Option<Settled> {
             " \u{00B7} sends when Beebeeb can be reached"
         )
         .to_string(),
+        Settled::Uploading { .. } => concat!(
+            "Your earlier edit was saved on ",
+            beebeeb_engine::device_word!(),
+            " \u{00B7} uploading"
+        )
+        .to_string(),
         Settled::Conflict(_) => "Your earlier edit was not saved: the file changed since you opened it".to_string(),
         Settled::Failed | Settled::Refused(_) => "Your earlier edit was not saved".to_string(),
-        Settled::Opened { .. } | Settled::SavedRevision(_) | Settled::Newer(_) | Settled::Said(_) => String::new(),
+        Settled::Opened { .. }
+        | Settled::SavedRevision(_)
+        | Settled::Newer(_)
+        | Settled::Said(_)
+        | Settled::Landed { .. } => String::new(),
     };
     wipe(settled);
     (!said.is_empty()).then_some(Settled::Said(said))

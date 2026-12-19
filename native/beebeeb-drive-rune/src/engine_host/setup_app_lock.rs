@@ -2,10 +2,15 @@
 //! the engine ([`beebeeb_engine::app::Engine::set_app_lock_for`]), as Sign-in and security's does, and with it on,
 //! "Lock again after" ([`beebeeb_engine::app::Engine::set_lock_after_for`], the engine's `lock.after`).
 //!
-//! On (the default) asks nothing. Off is a weaker lock, and core wants a proof given for that change here too (the
+//! On asks nothing. Off is a weaker lock, and core wants a proof given for that change here too (the
 //! sign-in that came before is not one): Windows Hello is asked first, and only its "verified" goes to the engine. A
 //! cancelled, failed or unavailable prompt changes nothing, and "You're set up" says app lock was not changed. The
 //! answer is drawn only once the engine gave it (the step's source answers later).
+//!
+//! On a computer whose default is off (core's rule: a Mac without Touch ID, item 7a) the switch starts off, and
+//! "Continue" with it off lowers nothing: the engine is read first, and where app lock is off already nothing is
+//! asked and nothing is written. Had the person turned it on in this first run and now asks for off, the prompt
+//! comes as everywhere.
 //!
 //! The delay is written only with the switch on (off never locks). Up to the default (five minutes; a first run's
 //! PC stores none) it asks nothing; longer is a weaker lock, so Windows Hello is asked first, as for off, and a
@@ -139,6 +144,29 @@ impl<E: SetupEngine> EngineSetupSource<E> {
             }
             return;
         }
+        if !self.engine.app_lock_defaults_on() {
+            // Off is this computer's default: off already unless this first run turned it on. Read, on a worker.
+            return self.ask(
+                "first-run-app-lock-read",
+                |engine, session| match engine.app_lock_now(session) {
+                    Some(false) => {
+                        log("first run: app lock stays off (this computer's default; nothing asked, nothing written)");
+                        Answer::Switched(Outcome {
+                            done: true,
+                            now: Some(false),
+                            ..NOT_DONE
+                        })
+                    }
+                    Some(true) | None => Answer::LockNeedsProof,
+                },
+                Some(Answer::Switched(NOT_DONE)),
+            );
+        }
+        self.prove_app_lock_off();
+    }
+
+    /// Off where app lock is on: Windows Hello first; its answer comes through the channel.
+    pub(super) fn prove_app_lock_off(&mut self) {
         if !self.mine() {
             return;
         }
@@ -158,7 +186,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
     pub(super) fn app_lock_proved(&mut self, result: HelloResult) {
         match result {
             HelloResult::Verified => self.write_app_lock(false, Some(AppLockProof::PlatformVerified)),
-            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable => {
+            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable | HelloResult::Fallback => {
                 log("first run: app lock was not turned off (Windows Hello did not confirm)");
                 self.outcomes.push(NOT_DONE);
             }
@@ -196,7 +224,7 @@ impl<E: SetupEngine> EngineSetupSource<E> {
     pub(super) fn lock_after_proved(&mut self, after: EngineLockAfter, result: HelloResult) {
         match result {
             HelloResult::Verified => self.write_lock_after(after, Some(AppLockProof::PlatformVerified)),
-            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable => {
+            HelloResult::Cancelled | HelloResult::Failed | HelloResult::Unavailable | HelloResult::Fallback => {
                 log("first run: the lock delay was not changed (Windows Hello did not confirm)");
                 self.outcomes.push(AFTER_NOT_DONE);
             }

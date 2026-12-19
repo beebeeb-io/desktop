@@ -204,3 +204,78 @@ fn no_service_is_no_thumbnail() {
         assert!(super::super::generate_for(b"\0\0\0\x18ftypheic", "image/heic").is_none());
     }
 }
+
+/// fa2-photos: a picture that makes no page says why, in a word the Original's log line and its words use: what the
+/// helper said when it ended. A helper that was busy or stopped may pass on another ask; one that could not read the
+/// picture, that is not there or that is asked for too much will not.
+#[test]
+fn a_picture_that_makes_no_page_says_why() {
+    let ends = [
+        (
+            OfficeState::NoPreview(office_host::NoPreview::NotInstalled),
+            PictureWhy::NoService,
+            "service",
+            false,
+        ),
+        (
+            OfficeState::NoPreview(office_host::NoPreview::NoSandbox),
+            PictureWhy::NoService,
+            "service",
+            false,
+        ),
+        (
+            OfficeState::CannotOpen(office_host::CannotOpen::Damaged),
+            PictureWhy::Unreadable,
+            "unreadable",
+            false,
+        ),
+        (
+            OfficeState::CannotOpen(office_host::CannotOpen::TooLarge),
+            PictureWhy::TooLarge,
+            "large",
+            false,
+        ),
+        (
+            OfficeState::Stopped {
+                why: office_host::Stop::TimedOut,
+                can_retry: true,
+            },
+            PictureWhy::Stopped,
+            "stopped",
+            true,
+        ),
+        (
+            OfficeState::Closed(office_host::CloseWhy::Locked),
+            PictureWhy::Closed,
+            "closed",
+            true,
+        ),
+    ];
+    for (end, why, word, may_pass) in ends {
+        let mut host = Scripted::new(vec![OfficeState::Opening, end.clone()], Some((4, 2, vec![0; 32])));
+        let got = decode_with_px_why(&mut host, Duration::from_secs(5), SOURCE_PX);
+        assert_eq!(got.err(), Some(why), "{end:?}");
+        assert_eq!((why.word(), why.may_pass()), (word, may_pass), "{end:?}");
+    }
+    // A page larger than the size asked is too large; a page whose length is not its size is unreadable; the page that
+    // never comes ends at the backstop as a helper that stopped.
+    let mut host = Scripted::new(vec![pages(4096.0, 2.0)], Some((4096, 2, vec![0; 4096 * 2 * 4])));
+    assert_eq!(
+        decode_with_px_why(&mut host, Duration::from_secs(5), SOURCE_PX).err(),
+        Some(PictureWhy::TooLarge)
+    );
+    let mut host = Scripted::new(vec![pages(4.0, 2.0)], Some((4, 2, vec![0; 7])));
+    assert_eq!(
+        decode_with_px_why(&mut host, Duration::from_secs(5), SOURCE_PX).err(),
+        Some(PictureWhy::Unreadable)
+    );
+    let mut host = Scripted::new(vec![pages(4.0, 2.0)], None);
+    assert_eq!(
+        decode_with_px_why(&mut host, Duration::from_millis(50), SOURCE_PX).err(),
+        Some(PictureWhy::Stopped)
+    );
+    // And the picture itself when the helper makes it.
+    let rgba: Vec<u8> = (0..4 * 2 * 4).map(|i| i as u8).collect();
+    let mut host = Scripted::new(vec![OfficeState::Opening, pages(4.0, 2.0)], Some((4, 2, rgba)));
+    assert!(decode_with_px_why(&mut host, Duration::from_secs(5), SOURCE_PX).is_ok());
+}

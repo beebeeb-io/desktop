@@ -58,6 +58,7 @@ fn viewer_a_libreoffice_docx_opens_and_renders() {
         &Message::Open(Open {
             kind: DocKind::Docx,
             doc,
+            max_px: None,
         }),
     );
     let (id, answer) = helper.answer();
@@ -153,6 +154,7 @@ fn viewer_a_libreoffice_docx_opens_in_the_sandbox() {
             Message::Open(Open {
                 kind: DocKind::Docx,
                 doc: doc_ref,
+                max_px: None,
             })
         };
         let opened = one_a4_page(ask(&open));

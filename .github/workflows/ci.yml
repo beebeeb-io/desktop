@@ -440,8 +440,15 @@ jobs:
             fi
           fi
 
+          # fin-07d: tests/finder_calls_under_listing_load.rs is #![cfg(unix)] (Unix sockets), so it runs 0 tests on
+          # Windows. Only that one file is excused, only here, and only if its binary is in the log.
+          allow_empty=""
+          if [ "$RUNNER_OS" = Windows ]; then
+            allow_empty="--allow-empty tests/finder_calls_under_listing_load.rs"
+          fi
+
           # The library binary must be in the log and at or above its floor (scripts/cargo-test-floors.txt).
-          "$py" ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/engine-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_engine- $retried_ok
+          "$py" ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/engine-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_engine- $retried_ok $allow_empty
 
       - name: Release build of the engine (Linux)
         if: runner.os == 'Linux'
@@ -648,11 +655,16 @@ jobs:
           set -euo pipefail
           mkdir -p "$TMPDIR"
           cargo_exit=0
-          CARGO_TERM_COLOR=never cargo test --locked > "$RUNNER_TEMP/native-test.log" 2>&1 || cargo_exit=$?
+          # The suite runs ONCE: the two budget test binaries include the app's modules (#[path]) and so carry the whole
+          # unit suite too; the script runs them for their own one test each (scripts/native-rune-test.sh, fin-07e).
+          CARGO_TERM_COLOR=never bash ../../scripts/native-rune-test.sh "$RUNNER_TEMP/native-test.log" || cargo_exit=$?
           cat "$RUNNER_TEMP/native-test.log"
           echo "$cargo_exit" > "$RUNNER_TEMP/native-test.exit"
-          # The crate has no library: its one test binary is named, must be in the log, and has a floor.
-          python3 ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/native-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_drive-
+          # The crate has no library: its one test binary is named, must be in the log, and has a floor. Each budget
+          # binary must have run exactly its one test (--only-test): its filtered unit suite is excused, nothing else.
+          python3 ../../scripts/assert-cargo-test-counts.py "$RUNNER_TEMP/native-test.log" --cargo-exit-code "$cargo_exit" --expect deps/beebeeb_drive- \
+            --only-test deps/large_account_budget-=large_account_stays_inside_its_budgets \
+            --only-test deps/photos_first_screen_budget-=the_first_screen_of_photos_draws_while_the_sync_engine_writes
 
       # The app binary itself, built as each identity: exactly one identity mark, the build's own; and the checker
       # refuses the other app's name (it is seen to fail). An unnamed build is the test app.
@@ -686,7 +698,9 @@ jobs:
           TMPDIR: ${{ runner.temp }}/beebeeb-tmp
         run: |
           mkdir -p "$TMPDIR"
-          cargo test --locked
+          bash ../../scripts/native-rune-test.sh "$RUNNER_TEMP/native-test.log" || status=$?
+          cat "$RUNNER_TEMP/native-test.log"
+          exit "${status:-0}"
 
       # A non-test release build of what ships: the app and, through its path dependency, the engine.
       - name: Release build of the native app (Linux)

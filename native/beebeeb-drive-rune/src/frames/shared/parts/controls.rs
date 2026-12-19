@@ -89,6 +89,28 @@ pub fn segment_key(n: usize, words: &str) -> String {
 /// `seg-<n>`, each tab `seg-<n>-<words>` and `-label`. The caller adds each tab's `on_press`
 /// through `each`.
 pub fn segments(n: usize, name: &str, tabs: &[(&'static str, bool)], t: &Theme, each: impl Fn(usize, El) -> El) -> El {
+    let counted: Vec<(&'static str, bool, Option<String>)> = tabs.iter().map(|(w, on)| (*w, *on, None)).collect();
+    segments_counted(n, name, &counted, t, each)
+}
+
+/// The count a tab shows after its words: nothing for 0, the number up to 10, `10+` above.
+pub fn count_words(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1..=10 => Some(n.to_string()),
+        _ => Some("10+".to_string()),
+    }
+}
+
+/// `segments` with a grey count after a tab's words (`tabs` are (words, chosen, count)); the count is
+/// keyed `seg-<n>-<words>-count` and joins the tab's name ("Requests, 4").
+pub fn segments_counted(
+    n: usize,
+    name: &str,
+    tabs: &[(&'static str, bool, Option<String>)],
+    t: &Theme,
+    each: impl Fn(usize, El) -> El,
+) -> El {
     let mut well = row()
         .key(format!("seg-{n}"))
         .role("tablist")
@@ -98,18 +120,22 @@ pub fn segments(n: usize, name: &str, tabs: &[(&'static str, bool)], t: &Theme, 
         .radius(crate::theme::tokens::radius::LG)
         .fill(t.field)
         .box_shadow(kit::ring_inset(t.separator));
-    for (i, (words, on)) in tabs.iter().enumerate() {
+    for (i, (words, on, count)) in tabs.iter().enumerate() {
         let k = segment_key(n, words);
         let mut tab = el()
             .key(k.clone())
             .role("tab")
-            .label(*words)
+            .label(match count {
+                Some(c) => format!("{words}, {c}"),
+                None => (*words).to_string(),
+            })
             .checked(*on)
             .h(24.0)
             // The board's 10 pt, less the quarter point Rune adds to a text on average: it reports a
             // text's width rounded up to the next half point ("With me" 48.0 for 47.59), and three
             // tabs in a row would put the control's left edge 1.2 pt off.
             .px(9.75)
+            .gap(crate::theme::scale::space::S4)
             .center()
             .radius(8.0)
             .focusable(true)
@@ -121,6 +147,14 @@ pub fn segments(n: usize, name: &str, tabs: &[(&'static str, bool)], t: &Theme, 
                 style::SEG,
                 if *on { t.text } else { t.text_secondary },
             ));
+        if let Some(c) = count {
+            tab = tab.child(kit::label(
+                format!("{k}-count"),
+                c.as_str(),
+                style::SEG,
+                t.text_tertiary,
+            ));
+        }
         if *on {
             tab = tab
                 .fill(t.card)

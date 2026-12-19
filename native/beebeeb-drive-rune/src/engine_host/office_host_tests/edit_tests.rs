@@ -17,6 +17,7 @@ fn page_rect(page: u32, x: f32, y: f32, w: f32, h: f32) -> office::PageRect {
 
 fn edited(revision: u64, caret: Option<office::PageRect>) -> office::Edited {
     office::Edited {
+        content: revision,
         revision,
         caret,
         selection: Vec::new(),
@@ -50,6 +51,7 @@ fn helper(
                 Message::Open(_) | Message::OpenEdit(_) | Message::NewDoc(_) => opened(&[LETTER]),
                 Message::Edit(_) | Message::Hit(_) | Message::InsertImage(_) => edit(id),
                 Message::SaveSize(_) => Message::SaveReady(office::SaveReady {
+                    content: 0,
                     token: 7,
                     len: save_ready_len,
                     revision: 3,
@@ -196,9 +198,10 @@ fn a_save_makes_a_section_of_exactly_len_and_hands_out_its_bytes() {
             id,
             purpose,
             revision,
+            content,
             bytes,
         } => {
-            assert_eq!((*id, *purpose, *revision), (save, Purpose::Save, 3));
+            assert_eq!((*id, *purpose, *revision, *content), (save, Purpose::Save, 3, 0));
             assert_eq!(&bytes[..], &[0x5a; 10]);
         }
         other => panic!("{other:?}"),

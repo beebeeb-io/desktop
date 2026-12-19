@@ -21,6 +21,9 @@ use crate::engine::{OpenDoc, Opening};
 /// The longest side of the decoded picture: the app's thumbnails' source size (`thumbs.rs`, `SOURCE_PX`).
 pub const MAX_PICTURE_PX: u32 = 2048;
 
+/// The most the app may ask of one picture decode (dm-158): the protocol's `check::MAX_PICTURE_PX`.
+pub const MAX_PICTURE_AT_PX: u32 = beebeeb_office_protocol::check::MAX_PICTURE_PX;
+
 /// A decoded picture: straight RGBA, `width` x `height`. Wiped when dropped.
 pub(crate) struct PictureDoc {
     width: u32,
@@ -56,17 +59,24 @@ pub fn prepare() {
 /// Decodes `bytes` as a `kind` photo. `Damaged`: the system's decoder could not read it; `Unsupported`: no decoder
 /// on this system.
 pub(crate) fn open(kind: PictureKind, bytes: &[u8]) -> Result<PictureDoc, ErrorCode> {
+    open_at(kind, bytes, MAX_PICTURE_PX)
+}
+
+/// [`open`] with the longest side the app asked for (dm-158): `max_px` is at most [`MAX_PICTURE_AT_PX`]; a larger one
+/// is held to it, however the caller checked.
+pub(crate) fn open_at(kind: PictureKind, bytes: &[u8], max_px: u32) -> Result<PictureDoc, ErrorCode> {
+    let max_px = max_px.clamp(1, MAX_PICTURE_AT_PX);
     if bytes.is_empty() {
         return Err(ErrorCode::Damaged);
     }
     #[cfg(target_os = "macos")]
     {
-        let (width, height, rgba) = mac::decode(bytes, mac::uti(kind)).ok_or(ErrorCode::Damaged)?;
+        let (width, height, rgba) = mac::decode(bytes, mac::uti(kind), max_px).ok_or(ErrorCode::Damaged)?;
         Ok(PictureDoc { width, height, rgba })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = kind;
+        let _ = (kind, max_px);
         Err(ErrorCode::Unsupported)
     }
 }
@@ -138,7 +148,7 @@ mod mac {
 
     use beebeeb_office_protocol::office::PictureKind;
 
-    use super::{MAX_PICTURE_PX, wipe};
+    use super::wipe;
 
     pub(super) type CFTypeRef = *const c_void;
     pub(super) type CFIndex = isize;
@@ -311,9 +321,9 @@ mod mac {
         }
     }
 
-    /// `bytes` as an upright picture of at most [`MAX_PICTURE_PX`] a side: width, height, straight RGBA. `None`:
+    /// `bytes` as an upright picture of at most `limit_px` a side: width, height, straight RGBA. `None`:
     /// ImageIO could not read it.
-    pub(super) fn decode(bytes: &[u8], hint: &str) -> Option<(u32, u32, Vec<u8>)> {
+    pub(super) fn decode(bytes: &[u8], hint: &str, limit_px: u32) -> Option<(u32, u32, Vec<u8>)> {
         // SAFETY: a push with its pop when `_pool` drops, on this thread.
         let _pool = Pool(unsafe { objc_autoreleasePoolPush() });
         let data = wiped_copy(bytes)?;
@@ -335,7 +345,7 @@ mod mac {
             if CGImageSourceGetCount(source.0) == 0 {
                 return None;
             }
-            let max_px = i64::from(MAX_PICTURE_PX);
+            let max_px = i64::from(limit_px);
             let max_px = Cf::new(CFNumberCreate(ptr::null(), NUMBER_SINT64, addr_of!(max_px).cast()))?;
             let thumb_options = dictionary(
                 &[
@@ -350,16 +360,16 @@ mod mac {
             let image = Cf::new(CGImageSourceCreateThumbnailAtIndex(source.0, index, thumb_options.0))?;
             drop(source);
             drop(data);
-            rgba_of(&image)
+            rgba_of(&image, limit_px)
         }
     }
 
     /// The CGImage `image` drawn as straight (not premultiplied) sRGB RGBA.
-    unsafe fn rgba_of(image: &Cf) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe fn rgba_of(image: &Cf, limit_px: u32) -> Option<(u32, u32, Vec<u8>)> {
         // SAFETY (whole body): `image` is a live CGImage; the context draws into `rgba`, which outlives it.
         unsafe {
             let (width, height) = (CGImageGetWidth(image.0), CGImageGetHeight(image.0));
-            if width == 0 || height == 0 || width.max(height) > MAX_PICTURE_PX as usize {
+            if width == 0 || height == 0 || width.max(height) > limit_px as usize {
                 return None;
             }
             let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];

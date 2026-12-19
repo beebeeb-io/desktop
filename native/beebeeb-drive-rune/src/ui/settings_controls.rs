@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! Controls the settings panes share beyond rows: buttons, the inline notice, the drop-down menu.
 //!
 //! | Piece | Function | Keys it gives |

@@ -1,14 +1,17 @@
-//! Notifications (DW-0750): which alerts Beebeeb sends on this PC; and notifications turned
-//! off for Beebeeb in Windows (DW-0750b): said at the top, the choices kept and dimmed.
+//! Notifications (DW-0750, NTF-01..13) on the settings kit of variant A (`design/desktop-settings-2026-12/A-notifications-*`):
+//! one card with Allow notifications and Recent notifications, Security, then the account's, this Mac's sync and backup
+//! switches, each row ending with one thing (a switch, a value, an arrow) at -16 (-32 before an arrow). Notifications
+//! turned off for Beebeeb in the OS (DW-0750b): a notice with "Open System Settings", the choices kept and dimmed.
+//! What could not be read or confirmed is a grey notice above the first card, with "Try again".
 
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
-use crate::ui::settings_controls::{self as controls, Emphasis};
-use crate::ui::settings_list::{self as lists, Item, Trailing};
+use crate::ui::button::{self, ButtonState, Size, Variant};
+use crate::ui::settings_grid::{group, notice, page, row, skeleton, End, Header, Notice, NoticeTone, Row, SkelGroup};
 use crate::ui::settings_notice as notices;
-use crate::ui::settings_shell as shell;
+use crate::ui::view_state::try_again;
 use crate::State;
-use rune::{el, El};
+use rune::El;
 
 use super::source::ReadState;
 use super::{Intent, SettingsUi};
@@ -74,190 +77,227 @@ pub(super) fn ask_again(s: &mut State) {
     s.settings.source.reload_notifications();
 }
 
-/// What is said over Notifications and Recent notifications, where the toast sits (so it is in view however far
-/// the pane is scrolled, and no row moves when it comes or goes): `standing`, what the pane could not read or
-/// confirm, for as long as that holds, with "Try again"; and above it, or in its place when nothing stands, the
-/// toast of the last thing that was done: the settings toast when it worked, the failure toast when it did not.
-/// Keys: `notice` (`notice-line`, `notice-text`, `notice-action`), `toast-0` (`toast-0-line`, `toast-0-text`).
-pub fn said_over(ui: &SettingsUi, standing: Option<&'static str>, t: &Theme) -> Option<El> {
-    let again = crate::ui::toast::ToastAction {
-        text: "Try again",
-        name: "Try again",
-        shortcut: None,
-        run: |s: &mut State, _: &mut rune::Tx| ask_again(s),
+/// The standing notice as the page draws it, grey, above the first card, with "Try again" (NTF-12).
+pub(super) fn standing_notice(words: &'static str, t: &Theme) -> El {
+    let text = if words == NOT_READ {
+        concat!(
+            "Couldn't load your account's alerts. The alerts on ",
+            beebeeb_engine::device_word!(),
+            " still work."
+        )
+    } else {
+        words
     };
-    let notice = standing.map(|words| notices::standing("notice", words, Some(again), 0, t));
-    let line = usize::from(notice.is_some());
+    notice(
+        "notice",
+        Notice {
+            tone: NoticeTone::Grey,
+            text: text.into(),
+            action: Some(try_again("notice", t).on_press(ask_again)),
+        },
+        t,
+    )
+}
+
+/// What is said over Notifications and Recent notifications, at the bottom where the toast sits: the toast of the
+/// last thing that was done, the settings toast when it worked, the failure toast when it did not. `standing` (what
+/// the pane could not read or confirm) is drawn by the page itself, above its first card; here it only decides
+/// whether a "could not load" toast is still news. Keys: `toast-0` (`toast-0-line`, `toast-0-text`).
+pub fn said_over(ui: &SettingsUi, standing: Option<&'static str>, t: &Theme) -> Option<El> {
     // Something that was not done is never drawn with the mark of a thing that worked.
-    let toast = ui
-        .toast
+    ui.toast
         .filter(|words| *words != NOT_LOADED || standing == Some(UNCONFIRMED))
         .map(|words| match toast_worked(words) {
-            Some(false) => notices::standing("toast-0", words, None, line, t),
-            _ => notices::toast_on(0, words, line, t),
-        });
-    match (notice, toast) {
-        (None, None) => None,
-        (Some(one), None) | (None, Some(one)) => Some(one),
-        // Both: a layer as large as the body, so each keeps its place over the pane.
-        (Some(notice), Some(toast)) => Some(
-            el().key("said-over")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .child(notice)
-                .child(toast),
-        ),
-    }
+            Some(false) => notices::standing("toast-0", words, None, 0, t),
+            _ => notices::toast_on(0, words, 0, t),
+        })
 }
+
+/// A row's description is one line with no full stop: the source's "...synced. Off by default" says its first part.
+fn one_line(says: &str) -> String {
+    says.split(". ")
+        .next()
+        .unwrap_or(says)
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn slug(words: &str) -> String {
+    let mut out = String::new();
+    for c in words.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// The symbol of the account's, this Mac's sync and this Mac's backup alerts, as the board draws them.
+fn alert_icon(group: usize, index: usize) -> &'static rune::Icon {
+    const ACCOUNT: [&rune::Icon; 3] = [&ic::PEOPLE, &ic::DOCUMENT, &ic::DATABASE];
+    const SYNC: [&rune::Icon; 4] = [&ic::WARN_CIRCLE, &ic::COPY, &ic::CHECK, &ic::DOWNLOAD_TRAY];
+    const BACKUPS: [&rune::Icon; 2] = [&ic::CLOCK, &ic::WARN_CIRCLE];
+    let set: &[&rune::Icon] = match group {
+        0 => &ACCOUNT,
+        1 => &SYNC,
+        2 => &BACKUPS,
+        _ => &[],
+    };
+    set.get(index).copied().unwrap_or(&ic::BELL)
+}
+
+/// The page's own shape while the switches are asked for.
+const SHAPE: [SkelGroup; 4] = [
+    SkelGroup { title: false, rows: 2 },
+    SkelGroup { title: false, rows: 1 },
+    SkelGroup { title: false, rows: 3 },
+    SkelGroup { title: false, rows: 4 },
+];
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let n = ui.source.notifications();
-    let mut children = vec![shell::heading("Notifications", None, t)];
-    let mut list = 0;
+    let header = Header::new("Notifications").description(concat!(
+        "What Beebeeb tells you about on ",
+        beebeeb_engine::device_word!(),
+        "."
+    ));
+    // Nothing of the account's alerts is known and every read is out: the page's own shape in grey.
+    let loading = !n.groups.is_empty()
+        && n.groups.iter().enumerate().all(|(g, (_, alerts))| {
+            ui.source.alerts_state(g) == ReadState::Loading && alerts.iter().all(|a| a.on.is_none())
+        });
+    if loading {
+        return (page(header, vec![skeleton(&SHAPE, t)], t), said_over(ui, None, t));
+    }
+    let standing = standing(&*ui.source);
+    let mut body: Vec<El> = Vec::new();
+    if let Some(words) = standing {
+        body.push(standing_notice(words, t));
+    }
 
+    let recent = Row::new(
+        &ic::INBOX,
+        "Recent notifications",
+        End::Arrow((n.new_recent > 0).then(|| format!("{} new", n.new_recent))),
+    )
+    .description("Sign-ins, shares and storage warnings");
+    let recent = row("row-notifications-recent", recent, t).on_press(|s: &mut State| super::go(s, "DW-0791"));
     if n.allowed_in_windows {
         let on = n.allow;
-        let switch = crate::ui::switch::switch_sized(
-            &format!("{}-switch", "item-0-0"),
-            "",
-            on,
-            true,
-            crate::ui::button::Size::Md,
+        let allow = row(
+            "row-notifications-allow",
+            Row::new(&ic::BELL, "Allow notifications", End::Switch { on, enabled: true })
+                .description(format!("Also controlled in {}", super::source::settings_app())),
             t,
         )
-        .label("Allow notifications")
         .on_press(move |s: &mut State| {
             s.settings.toast = None;
             s.settings.source.set_allow_notifications(!on)
         });
-        children.push(lists::list(
-            list,
+        body.push(group(
+            "group-notifications-app",
             None,
-            vec![lists::item_with(
-                list,
-                0,
-                &Item::new(Some(&ic::BELL), "Allow notifications")
-                    .sub(format!("Also controlled in {}", super::source::settings_app())),
-                vec![switch],
-                t,
-            )],
+            vec![allow, recent],
             Some("No marketing, ever."),
             t,
         ));
-        list += 1;
     } else {
         // Beebeeb cannot turn them back on itself: the one action opens the OS's settings (Windows Settings, System Settings).
-        let open = controls::button(
-            0,
+        let open = button::button(
+            button::keys("notifications-open-os"),
             &format!("Open {}", super::source::settings_app()),
             None,
-            Emphasis::Plain,
+            Variant::Secondary,
+            Size::Md,
+            ButtonState::Enabled,
             t,
         )
         .on_press(|s: &mut State| s.settings.ask(Intent::OpenWindowsNotificationSettings));
-        children.push(controls::banner_toned(
-            0,
-            true,
-            &ic::BELL,
-            "Notifications are off",
-            &format!(
-                "Turned off for Beebeeb in {}. Nothing below arrives until they're on.",
-                super::source::settings_app()
-            ),
-            Some(open),
+        body.push(notice(
+            "notice-off",
+            Notice {
+                tone: NoticeTone::Error,
+                text: format!(
+                    "Notifications are off. Turned off for Beebeeb in {}. Nothing below arrives until they're on.",
+                    super::source::settings_app()
+                ),
+                action: Some(open),
+            },
             t,
         ));
+        body.push(group("group-notifications-app", None, vec![recent], None, t));
     }
-
-    let mut recent = Item::new(Some(&ic::INBOX), "Recent notifications")
-        .sub("Sign-ins, shares and storage warnings from your account");
-    if n.new_recent > 0 {
-        recent = recent.trailing(Trailing::Value(format!("{} new", n.new_recent)));
-    }
-    children.push(lists::roving_list(
-        list,
-        None,
-        vec![lists::item(list, 0, &recent.opens(), t).on_press(|s: &mut State| super::go(s, "DW-0791"))],
-        None,
-        t,
-    ));
-    list += 1;
 
     let security = if n.allowed_in_windows {
         "Always on".to_string()
     } else {
         format!("Off in {}", super::source::os_name())
     };
-    children.push(lists::list(
-        list,
+    body.push(group(
+        "group-notifications-security",
         Some("Security"),
-        vec![lists::item(
-            list,
-            0,
-            &Item::new(Some(&ic::SHIELD), "New sign-ins and security changes")
-                .trailing(Trailing::Value(security)),
+        vec![row(
+            "row-notifications-security",
+            Row::new(&ic::SHIELD, "New sign-ins and security changes", End::Value(security)),
             t,
         )],
         Some("These can't be turned off here, so you always hear if someone else gets in."),
         t,
     ));
-    list += 1;
 
     for (g, (title, alerts)) in n.groups.iter().enumerate() {
         // A row whose switch is not read (`on` is `None`: on its way, or the read failed) holds its place, so
         // nothing below it moves when the answer lands, but no switch is drawn: there is no value to draw, and
         // nothing to press. The source only chooses the words; a source that says nothing reads as failed.
-        let loading = ui.source.alerts_state(g) == ReadState::Loading;
+        let reading = ui.source.alerts_state(g) == ReadState::Loading;
         let rows = alerts
             .iter()
             .enumerate()
             .map(|(i, alert)| {
-                let mut it = Item::new(None, alert.title.clone()).sub(alert.says.clone());
-                if i > 0 {
-                    it = it.ruled();
-                }
+                let key = format!("row-notifications-{g}-{}", slug(&alert.title));
+                let icon = alert_icon(g, i);
+                let says = one_line(&alert.says);
                 let Some(on) = alert.on else {
-                    let words = if loading { "Loading\u{2026}" } else { "Couldn't load" };
-                    return lists::item(list, i, &it.trailing(Trailing::Value(words.into())), t).disabled(true);
+                    let words = if reading { "Loading\u{2026}" } else { "Couldn't load" };
+                    return row(
+                        &key,
+                        Row::new(icon, alert.title.clone(), End::Value(words.into())).description(says),
+                        t,
+                    );
                 };
-                let key = format!("item-{list}-{i}");
-                let mut switch = crate::ui::switch::switch_sized(
-                    &format!("{}-switch", key),
-                    "",
-                    on,
-                    true,
-                    crate::ui::button::Size::Md,
+                let r = row(
+                    &key,
+                    Row::new(
+                        icon,
+                        alert.title.clone(),
+                        End::Switch {
+                            on,
+                            enabled: n.allowed_in_windows,
+                        },
+                    )
+                    .description(says),
                     t,
-                )
-                .label(&alert.title);
-                switch = if n.allowed_in_windows {
+                );
+                if n.allowed_in_windows {
                     // What the last toast said is over with this press: its own answer is said next.
-                    switch.on_press(move |s: &mut State| {
+                    r.on_press(move |s: &mut State| {
                         s.settings.toast = None;
                         s.settings.source.set_alert(g, i, !on)
                     })
                 } else {
-                    switch.disabled(true).focusable(false)
-                };
-                lists::item_with(list, i, &it, vec![switch], t)
+                    r
+                }
             })
             .collect();
-        let group = lists::list(list, Some(title), rows, None, t);
-        // Off in Windows: the choices stay, dimmed, so nothing is lost when they come back.
-        children.push(if n.allowed_in_windows {
-            group
-        } else {
-            group.opacity(0.45)
-        });
-        list += 1;
+        let grp = group(&format!("group-notifications-{g}"), Some(title), rows, None, t);
+        // Off in the OS: the choices stay, dimmed, so nothing is lost when they come back.
+        body.push(if n.allowed_in_windows { grp } else { grp.opacity(0.45) });
     }
-    // Over the pane, where the toast sits: what the rows above could not say (failed), or what they show that
-    // could not be confirmed, each with the way to ask again. In view at any window size, and no switch moves
-    // under the pointer when it comes or goes; the room under the last group lets it be scrolled clear.
-    let standing = standing(&*ui.source);
-    if standing.is_some() {
-        children.push(notices::toast_room(1));
-    }
-    (shell::pane(children, t), said_over(ui, standing, t))
+    (page(header, body, t), said_over(ui, standing, t))
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

@@ -5,10 +5,10 @@
 
 use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use beebeeb_engine::file_provider_port::WorkingSetSignalOutcome;
+use beebeeb_engine::file_provider_port::{Container, WorkingSetSignalOutcome};
 use beebeeb_engine::finder_setup::core::DomainState;
 use beebeeb_engine::finder_setup::error::{app_code, FpError, FpErrorCode};
 
@@ -97,6 +97,7 @@ unsafe extern "C" {
     ) -> i32;
     fn beebeeb_fp_kept_folder_state_for_path(path: *const c_char) -> i32;
     fn beebeeb_fp_signal_working_set(out_error: *mut BeebeebFpErrorC) -> i32;
+    fn beebeeb_fp_signal_container(identifier: *const c_char, out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_reimport(out_error: *mut BeebeebFpErrorC) -> i32;
     fn beebeeb_fp_list_domains(ids: *mut c_char, len: usize, out_error: *mut BeebeebFpErrorC) -> i32;
 }
@@ -214,8 +215,19 @@ pub(crate) fn resolve_item(item_id: &str) -> Result<Option<UrlHandle>, FpError> 
 /// path, outside the gate, while the security scope of the URL the system returned is held. `false`: no place (the
 /// item is not in Finder, the gate stayed busy, the system failed) and `read` was not called. Never logs the path.
 pub(crate) fn with_finder_copy(item_id: &str, read: &mut dyn FnMut(&std::path::Path)) -> bool {
+    let began = Instant::now();
     let resolved = match Gate::enter_waiting(FINDER_COPY_GATE_WAIT) {
-        Ok(_gate) => resolve_item(item_id),
+        Ok(_gate) => {
+            let waited = began.elapsed();
+            let resolved = resolve_item(item_id);
+            // Dm-212: where the Finder copy's time goes. Numbers only, nothing of the item.
+            tracing::info!(
+                ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                finder_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "finder copy: resolved"
+            );
+            resolved
+        }
         Err(_) => return false,
     };
     match resolved {
@@ -249,7 +261,9 @@ fn read_at_url(url: &UrlHandle, read: &mut dyn FnMut(&std::path::Path)) -> bool 
     true
 }
 
-static GATE: Mutex<()> = Mutex::new(());
+/// Whether a File Provider call is in flight, and the condvar a waiting entry sleeps on (no polling).
+static GATE: Mutex<bool> = Mutex::new(false);
+static GATE_FREE: Condvar = Condvar::new();
 
 /// Tests that take the process-wide gate run one at a time (the gate is one per process; tests run in parallel).
 #[cfg(test)]
@@ -258,33 +272,47 @@ pub(crate) static GATE_TESTS: Mutex<()> = Mutex::new(());
 /// The one File Provider call in flight per process. A call that finds it taken is told so at once
 /// ([`beebeeb_engine::file_provider_port::is_gate_busy`]) and owes its work to the next tick; it never queues behind
 /// a call that waits on the system.
-pub(crate) struct Gate(#[allow(dead_code)] MutexGuard<'static, ()>); // the guard is held for its drop
+pub(crate) struct Gate(());
 
-impl Gate {
-    pub fn try_enter() -> Result<Self, FpError> {
-        match GATE.try_lock() {
-            Ok(guard) => Ok(Self(guard)),
-            Err(TryLockError::Poisoned(poisoned)) => Ok(Self(poisoned.into_inner())),
-            Err(TryLockError::WouldBlock) => Err(FpError::app(
-                app_code::OP_TIMEOUT,
-                "an earlier File Provider call has not returned",
-            )),
-        }
+impl Drop for Gate {
+    fn drop(&mut self) {
+        *GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        GATE_FREE.notify_one();
     }
 }
 
 impl Gate {
-    /// Like [`Gate::try_enter`], but a busy gate is waited for, at most `wait` (polling on this thread: call it on a
-    /// blocking thread, never on the async executor). For the calls that must not be lost to one merely in flight.
+    fn busy() -> FpError {
+        FpError::app(app_code::OP_TIMEOUT, "an earlier File Provider call has not returned")
+    }
+
+    pub fn try_enter() -> Result<Self, FpError> {
+        let mut taken = GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *taken {
+            return Err(Self::busy());
+        }
+        *taken = true;
+        Ok(Self(()))
+    }
+
+    /// Like [`Gate::try_enter`], but a busy gate is waited for, at most `wait`: the thread sleeps on a condvar the
+    /// release signals, so it is in the gate the moment it frees. Call it on a blocking thread, never on the async
+    /// executor. For the calls that must not be lost to one merely in flight.
     pub fn enter_waiting(wait: Duration) -> Result<Self, FpError> {
         let deadline = Instant::now() + wait;
-        loop {
-            match Self::try_enter() {
-                Ok(gate) => return Ok(gate),
-                Err(error) if Instant::now() >= deadline => return Err(error),
-                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        let mut taken = GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *taken {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Self::busy());
             }
+            taken = GATE_FREE
+                .wait_timeout(taken, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
+        *taken = true;
+        Ok(Self(()))
     }
 }
 
@@ -367,6 +395,33 @@ pub(crate) fn signal_working_set() -> Result<WorkingSetSignalOutcome, FpError> {
         other => Err(FpError::app(
             app_code::UNEXPECTED_BRIDGE_RETURN,
             format!("beebeeb_fp_signal_working_set returned {other}"),
+        )),
+    }
+}
+
+/// Fix-all 2, item 12: one best-effort signal for ONE container's listing (a folder's, the top's, the trash's), through
+/// the gate. A replicated extension's system may honour only the working set and answer an error for this: the caller
+/// takes it as nothing. Never logs: an `FpError`'s message is the OS's own prose and may name a file.
+pub(crate) fn signal_container(container: &Container) -> Result<(), FpError> {
+    let named = match container {
+        Container::Top => None,
+        Container::Trash => Some(CString::new("NSFileProviderTrashContainerItemIdentifier").expect("no NUL")),
+        // An id with a NUL cannot be a folder's: nothing to signal.
+        Container::Folder(id) => match CString::new(id.as_str()) {
+            Ok(id) => Some(id),
+            Err(_) => return Ok(()),
+        },
+    };
+    let _gate = Gate::try_enter()?;
+    let mut out = BeebeebFpErrorC::zeroed();
+    let code =
+        unsafe { beebeeb_fp_signal_container(named.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()), &mut out) };
+    match code {
+        0 => Ok(()),
+        code if code < 0 => Err(out.into_fp_error()),
+        other => Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            format!("beebeeb_fp_signal_container returned {other}"),
         )),
     }
 }
@@ -632,6 +687,28 @@ mod bridge_error_tests {
         assert!(beebeeb_engine::file_provider_port::is_gate_busy(&error));
         drop(held);
         assert!(Gate::enter_waiting(Duration::from_millis(60)).is_ok());
+    }
+
+    #[test]
+    fn a_waiting_entry_wakes_on_release_not_on_a_poll() {
+        let _serial = GATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let held = Gate::try_enter().expect("idle");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let got = Gate::enter_waiting(Duration::from_secs(5)).is_ok();
+            tx.send(Instant::now()).unwrap();
+            got
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let released = Instant::now();
+        drop(held);
+        let entered = rx.recv_timeout(Duration::from_secs(2)).expect("the waiter got in");
+        assert!(waiter.join().unwrap());
+        assert!(
+            entered.duration_since(released) < Duration::from_millis(5),
+            "woke {:?} after the release",
+            entered.duration_since(released)
+        );
     }
 
     #[test]

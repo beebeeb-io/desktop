@@ -97,6 +97,8 @@ struct Fake {
     kept_calls: Mutex<Vec<(String, bool)>>,
     freed: Mutex<u32>,
     account: Mutex<Option<String>>,
+    /// A Mac: whether the Finder location is ready (`DriveEngine::finder_ready`).
+    finder_ready: AtomicBool,
     /// The engine's session: a test moves it on as a lock or a sign-in does.
     session: std::sync::atomic::AtomicU64,
     /// The settings file's limits, and every change the engine took.
@@ -110,8 +112,9 @@ struct Fake {
     /// What each speed step answers (`None`: the step fails offline), and the steps asked.
     speed_answers: Mutex<Vec<Option<SpeedFigure>>>,
     speed_asked: Mutex<Vec<SpeedStep>>,
-    /// What an export answers.
+    /// What an export answers, and what the window handed it to put in the file.
     bundle_answer: Mutex<Result<SavedBundle, BundleRefused>>,
+    bundle_hosts: Mutex<Vec<HostFacts>>,
 }
 
 impl Fake {
@@ -145,6 +148,7 @@ impl Fake {
             kept_calls: Mutex::new(Vec::new()),
             freed: Mutex::new(0),
             account: Mutex::new(Some(email.to_string())),
+            finder_ready: AtomicBool::new(false),
             session: std::sync::atomic::AtomicU64::new(1),
             limits: Mutex::new(TransferLimits::default()),
             limit_changes: Mutex::new(Vec::new()),
@@ -154,6 +158,7 @@ impl Fake {
             speed_answers: Mutex::new(Vec::new()),
             speed_asked: Mutex::new(Vec::new()),
             bundle_answer: Mutex::new(Err(BundleRefused::NoQueue)),
+            bundle_hosts: Mutex::new(Vec::new()),
         })
     }
 
@@ -169,6 +174,9 @@ impl Fake {
 impl DriveEngine for Fake {
     fn view(&self) -> SyncView {
         *self.view.lock().unwrap()
+    }
+    fn finder_ready(&self) -> bool {
+        self.finder_ready.load(Ordering::SeqCst)
     }
     fn account(&self) -> Option<String> {
         self.account.lock().unwrap().clone()
@@ -269,7 +277,8 @@ impl DriveEngine for Fake {
         }
         answers.remove(0).ok_or(AccountCallError::Offline)
     }
-    fn export_bundle(&self, _session: SessionGeneration) -> Result<SavedBundle, BundleRefused> {
+    fn export_bundle(&self, _session: SessionGeneration, host: &HostFacts) -> Result<SavedBundle, BundleRefused> {
+        self.bundle_hosts.lock().unwrap().push(host.clone());
         self.bundle_answer.lock().unwrap().clone()
     }
 }
@@ -448,6 +457,32 @@ fn a_locked_vault_shows_no_insights_and_no_folders() {
     assert!(matches!(source.keep(), Keep::Ready { .. }));
 }
 
+/// SYN-01: a Mac's view never says `Added` (only Windows' connect does), so the Sync pane read "Off" while Beebeeb was
+/// in Finder. The Finder location's own readiness is what a Mac reads.
+#[test]
+fn a_macs_finder_location_is_read_from_the_finder_setup_not_the_windows_view() {
+    let fake = account();
+    fake.view.lock().unwrap().explorer = Explorer::Unknown;
+    let platform = Arc::new(FakePlatform::default());
+    let source = source(&fake, platform);
+    assert!(!source.sync().in_explorer && !source.sync().finder_ready, "nothing ready: off");
+    fake.finder_ready.store(true, Ordering::SeqCst);
+    let sync = source.sync();
+    assert!(sync.finder_ready, "the Finder location is ready");
+    assert!(!sync.in_explorer, "and that is not Windows' navigation pane");
+}
+
+/// SYN-07 and BWD-04: the controls nothing honours on a Mac are not offered there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_does_not_offer_a_limit_or_a_metered_switch_nothing_applies() {
+    let fake = account();
+    let source = source(&fake, Arc::new(FakePlatform::default()));
+    assert!(!source.shows(Control::DownloadLimit));
+    assert!(!source.shows(Control::SyncOnMetered));
+    assert!(!source.metered_control());
+}
+
 /// The Sync pane's reads: where sync stands from the handle's view, Open at login from the platform, the sizes on
 /// this PC; Pause, Resume and Open at login go to the engine and the platform.
 #[test]
@@ -478,6 +513,35 @@ fn the_sync_pane_reads_the_view_and_changes_go_to_the_engine_and_the_platform() 
     settle(&mut source);
     assert!(platform.autostart_enabled().unwrap());
     assert!(source.sync().open_at_login);
+}
+
+/// Fix-all 2 (04-first-sync): the Sync pane, and the Finder page that shows the same words, never say "Up to date"
+/// for a first list that did not come or a pull that failed: they say what the engine's tracker said ("Sync stopped"),
+/// and "Up to date" only after the pull that came back.
+#[test]
+fn the_sync_pane_never_says_up_to_date_for_a_first_list_that_failed() {
+    let fake = account();
+    let source = source(&fake, Arc::default());
+    let (before, good) = crate::engine_host::sync::tests::first_list_reports();
+    let states = |status: &beebeeb_engine::engine_status::StatusPayload| {
+        let mut view = fake.view.lock().unwrap();
+        view.reported = Some(status.state);
+        view.last_check_at = status.last_tick_ok_at;
+    };
+    for (what, status) in &before {
+        states(status);
+        assert_eq!(
+            source.sync().status,
+            SyncStatus::Running(crate::ui::status_line::SYNC_STOPPED.to_string()),
+            "after {what}"
+        );
+    }
+    states(&good);
+    assert_eq!(
+        source.sync().status,
+        SyncStatus::Running(crate::ui::status_line::UP_TO_DATE.to_string()),
+        "after the pull came back"
+    );
 }
 
 /// Free up space reaches the engine for downloaded copies only; previews have no engine call.
@@ -622,6 +686,8 @@ mod walk;
 fn drawn(frame: &'static str, drive: Box<dyn DriveSettings>) -> Runtime<State> {
     let mut state = crate::init();
     state.settings.drive = drive;
+    // The sidebar's account head names a sample person: these tests look for sample values in the panes.
+    state.account.source = None;
     let env = Env {
         system_dark: false,
         scale: 2.0,
@@ -656,6 +722,11 @@ fn a_change_of_account_clears_the_held_answer() {
     assert!(matches!(source.keep(), Keep::Ready { .. }));
     assert!(source.usage.is_some());
 
+    // B's first read is held inside its use call (one worker, the use asked first): nothing of B can answer inside
+    // the pump below, which asks B's reads and drains the answers in one call. Unheld, a worker quicker than that
+    // drain under load filled B's use before the checks of A's (win-30, 1 in 200 under load).
+    fake.in_usage.arm_at(fake.in_usage.passes.load(Ordering::SeqCst) + 1);
+
     // Switch to account B.
     *fake.account.lock().unwrap() = Some("other@beebeeb.io".into());
     assert_eq!(
@@ -672,6 +743,8 @@ fn a_change_of_account_clears_the_held_answer() {
     assert_eq!(source.insights, Insights::Loading, "A's insights are gone from memory");
 
     // The source asked a new read; B's state DB is A's, so nothing shows (task 2488).
+    fake.in_usage.reached();
+    fake.in_usage.release();
     settle(&mut source);
     assert!(source.on_pc.is_none(), "B owns no local state");
 }

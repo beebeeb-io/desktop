@@ -340,6 +340,7 @@ fn a_file_named_by_the_command_search_asks_about_unsaved_changes_first_and_opens
         }
         let mut edit = EditUi::new(EditKind::Docx);
         edit.revision = 2;
+        edit.content = 2;
         viewers::ui(s).expect("open").office.edit = Some(edit);
         viewers::ui(s)
             .expect("open")

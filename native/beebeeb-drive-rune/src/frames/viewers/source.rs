@@ -386,6 +386,13 @@ pub enum SaveOutcome {
     Working,
 }
 
+/// The document a save was made from: its revision and its content state (what "unsaved" compares).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedAt {
+    pub revision: u64,
+    pub content: u64,
+}
+
 /// What a change that left the window's thread became, read by [`ViewerSource::settled`].
 pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
@@ -402,6 +409,9 @@ pub enum Settled {
     /// The edit is stored on this PC and sent as soon as Beebeeb can be reached; the version it becomes is not known
     /// yet. `version`: the one it was saved from, which the text on screen is based on (its label).
     Queued { body: Body, version: u32 },
+    /// Stored on this PC and uploading now (mac-259): the same as `Queued`, but Beebeeb can be reached; the status
+    /// says "uploading", not the offline words.
+    Uploading { body: Body, version: u32 },
     /// Keep theirs: the edit is dropped and the file as Beebeeb has it is shown.
     Opened { body: Body, version: u32 },
     /// The file is at a version past the one the edit began from (saved on another device, or by an earlier opening
@@ -415,12 +425,15 @@ pub enum Settled {
     /// Not saved, and why (the words): nothing changed, the edit stays as it is (delta 3 of desktop#432: an earlier
     /// change to the file on this PC has not been sent yet).
     Refused(String),
-    /// The revision of the editor's document that the save just reported (`Saved`, `Queued`) was made from: the
+    /// The revision and content state of the editor's document that the save just reported (`Saved`, `Queued`) was made from: the
     /// editor is saved up to it, no further (typing during the upload stays unsaved). Comes just before its `Saved`/`Queued`.
-    SavedRevision(u64),
+    SavedRevision(SavedAt),
     /// A change begun before the file was opened again (Show it, Try again): what it came to, said. Nothing on
     /// screen changes.
     Said(String),
+    /// mac-263 (M77): the upload of an earlier `Queued`/`Uploading` save landed as version `version`: the status
+    /// line and toast say "saved as version N" in place; nothing reloads.
+    Landed { version: u32 },
 }
 
 /// Which it is, with its version and the kind of its body: never the file's name, a device's name or the words
@@ -431,13 +444,15 @@ impl fmt::Debug for Settled {
             Settled::Offline { on, done } => write!(f, "Offline(on {on}, done {done})"),
             Settled::Saved { body, version, .. } => write!(f, "Saved(version {version}, {body:?})"),
             Settled::Queued { body, version } => write!(f, "Queued(version {version}, {body:?})"),
+            Settled::Uploading { body, version } => write!(f, "Uploading(version {version}, {body:?})"),
             Settled::Opened { body, version } => write!(f, "Opened(version {version}, {body:?})"),
             Settled::Conflict(theirs) => write!(f, "Conflict(version {})", theirs.version),
             Settled::Newer(_) => f.write_str("Newer"),
             Settled::Failed => f.write_str("Failed"),
             Settled::Refused(_) => f.write_str("Refused"),
-            Settled::SavedRevision(revision) => write!(f, "SavedRevision({revision})"),
+            Settled::SavedRevision(revision) => write!(f, "SavedRevision({}, {})", revision.revision, revision.content),
             Settled::Said(_) => f.write_str("Said"),
+            Settled::Landed { version } => write!(f, "Landed(version {version})"),
         }
     }
 }
@@ -606,8 +621,9 @@ pub enum EditAnswer {
     Layouts(Vec<String>),
     /// The editor stopped; the document on screen is no longer live.
     Stopped,
-    /// A recovery snapshot was restored: the document is the one saved at `at`.
-    Restored { at: String },
+    /// A recovery snapshot was restored: the document is the one saved at `at`. `content`: the editor content id
+    /// the restored document had (a helper restart; `None`: not known, or the person's own Restore of a draft).
+    Restored { at: String, content: Option<u64> },
     /// The selection is too big to copy at all (not even as text): said as [`COPY_TOO_LARGE`].
     CopyTooLarge,
 }
@@ -619,6 +635,14 @@ pub const COPY_TOO_LARGE: &str = "Too much to copy at once";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryOffer {
     pub at: String,
+}
+
+/// The open document was read from a save that this PC keeps and Beebeeb has not got yet: the person saved it while
+/// Beebeeb could not be reached, left it and opened it again. The editor says so as the save said it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsentSave {
+    /// The upload goes on now (as far as this PC knows Beebeeb can be reached); otherwise it waits for the connection.
+    pub uploading: bool,
 }
 
 /// The editor's door to the open file's source (`frames/office/edit`): the `source` field is private to `viewers`.
@@ -638,6 +662,12 @@ pub trait ViewerSource {
     fn poll(&mut self, file_id: &str) -> Option<Body>;
     /// Stop decrypting. Nothing is kept half-decrypted.
     fn cancel(&mut self, file_id: &str);
+    /// The screen is locked and this source holds `file_id` across the lock: what it shows stays held, covered, and
+    /// is shown again as it was when the screen opens (a lock covers an open file, it does not close it). `false`: the
+    /// file is closed with the lock, as before (a closed vault, a sign-out, a file that was still being read).
+    fn kept_across_lock(&self, _file_id: &str) -> bool {
+        false
+    }
     /// Keep the file on this PC (Available offline) or release the copy. `false`: not done.
     fn set_offline(&mut self, _file_id: &str, _on: bool) -> bool {
         false
@@ -796,6 +826,10 @@ pub trait ViewerSource {
     fn create_document(&mut self, _folder: Option<&str>, _name: &str, _kind: EditKind, _template: Template) -> bool {
         false
     }
+    /// Whether the open document was read from a save this PC keeps and Beebeeb has not got yet. Default: no.
+    fn unsent_save(&self, _file_id: &str) -> Option<UnsentSave> {
+        None
+    }
     /// An unsaved editing of this file that this PC kept, if any.
     fn recovery(&self, _file_id: &str) -> Option<RecoveryOffer> {
         None
@@ -806,6 +840,12 @@ pub trait ViewerSource {
     }
     /// Drop the kept editing.
     fn discard_recovery(&mut self, _file_id: &str) {}
+    /// The person chose to drop what they typed and to leave (the leave question's Discard changes, the quit question's
+    /// Discard and quit): the kept editing goes with it, for good. `how` is a fixed word for the log ("prompt",
+    /// "quit prompt"), never a name. Default: [`ViewerSource::discard_recovery`].
+    fn discard_unsaved(&mut self, file_id: &str, _how: &str) {
+        self.discard_recovery(file_id);
+    }
     /// The account's files with a kept editing, newest first: the file's id and the editing's time ("14:32"). For the
     /// notice after unlock.
     fn recovery_pending(&self) -> Vec<(String, String)> {
@@ -915,6 +955,13 @@ pub struct FixtureViewerSource {
     /// The editor's answers not yet polled, and the revision they reached.
     pub edit_answers: Vec<EditAnswer>,
     pub edit_revision: u64,
+    /// The content state the fixture's document is in, and the states Undo and Redo go back to (as the helper's
+    /// ids: Undo gives back the id of the state it returns to).
+    pub edit_content: u64,
+    pub content_undo: Vec<u64>,
+    pub content_redo: Vec<u64>,
+    /// The last content id made.
+    pub content_made: u64,
     /// The revision of the last save that landed (a save becomes the next version).
     pub saved_revision: u64,
     /// A kept editing the board's recovery offer shows.
@@ -935,9 +982,10 @@ impl FixtureViewerSource {
     }
 
     /// An `Edited` with a caret on page one at `revision`.
-    fn edited(revision: u64, can_redo: bool) -> Edited {
+    fn edited(revision: u64, content: u64, can_redo: bool) -> Edited {
         use beebeeb_office_protocol::office::{Dirty, ListKind, Marks, PageRect, ParaStyle, RectPt, TextAlign};
         Edited {
+            content,
             revision,
             caret: Some(PageRect {
                 page: 0,
@@ -1146,8 +1194,28 @@ impl ViewerSource for FixtureViewerSource {
             return false;
         }
         self.edit_revision += 1;
-        let can_redo = matches!(op, EditOp::Undo);
-        let answer = Self::edited(self.edit_revision, can_redo);
+        match op {
+            EditOp::Undo => {
+                if let Some(back) = self.content_undo.pop() {
+                    self.content_redo.push(self.edit_content);
+                    self.edit_content = back;
+                }
+            }
+            EditOp::Redo => {
+                if let Some(forward) = self.content_redo.pop() {
+                    self.content_undo.push(self.edit_content);
+                    self.edit_content = forward;
+                }
+            }
+            _ => {
+                self.content_undo.push(self.edit_content);
+                self.content_redo.clear();
+                self.content_made += 1;
+                self.edit_content = self.content_made;
+            }
+        }
+        let can_redo = !self.content_redo.is_empty();
+        let answer = Self::edited(self.edit_revision, self.edit_content, can_redo);
         self.edit_answers.push(EditAnswer::Edited(answer));
         true
     }
@@ -1155,7 +1223,7 @@ impl ViewerSource for FixtureViewerSource {
     fn hit(&mut self, file_id: &str, _page: u32, _x_pt: f32, _y_pt: f32, _mode: HitMode) -> bool {
         self.calls.push(format!("hit {file_id}"));
         file_id == board::DOCX && {
-            self.edit_answers.push(EditAnswer::Edited(Self::edited(self.edit_revision, false)));
+            self.edit_answers.push(EditAnswer::Edited(Self::edited(self.edit_revision, self.edit_content, !self.content_redo.is_empty())));
             true
         }
     }
@@ -1183,7 +1251,10 @@ impl ViewerSource for FixtureViewerSource {
         self.calls.push(format!("restore {file_id}"));
         match self.offer.take() {
             Some(offer) => {
-                self.edit_answers.push(EditAnswer::Restored { at: offer.at });
+                self.edit_answers.push(EditAnswer::Restored {
+                    at: offer.at,
+                    content: None,
+                });
                 true
             }
             None => false,

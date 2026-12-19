@@ -297,6 +297,14 @@ pub(crate) fn run_scan(
         // queued, and sends a later change of it (task 1640).
         memo.classified += 1;
         match (dispatch_local_create_verdict(bridge, sync_root, file_path, "scan"), row) {
+            // Win-32: a file at the path of a row deleted here and waiting for the server's trash is settled only
+            // while that row stands. Its end (the trash lands, the row is pruned) names no path in the change feed,
+            // so the path is asked again every pass until then: a new file written there is sent once the row is
+            // gone, not at the hourly walk.
+            (ScanDispatch::Settled, Some(_)) if trashing_at(bridge, sync_root, file_path) => {
+                memo.settled.remove(file_path);
+                memo.retry.insert(file_path.to_path_buf());
+            }
             (ScanDispatch::Settled, Some(row)) => {
                 memo.retry.remove(file_path);
                 memo.settled.insert(file_path.to_path_buf(), (disk, row));
@@ -386,6 +394,13 @@ pub enum ScanDispatch {
     Settled,
     /// Nothing queued; ask again next pass.
     NotQueued,
+}
+
+/// Win-32: whether a row at `file_path` is one deleted here that waits for the server's trash.
+fn trashing_at(bridge: &EngineBridge, sync_root: &std::path::Path, file_path: &std::path::Path) -> bool {
+    crate::engine_bridge::relative_db_path(sync_root, file_path)
+        .and_then(|rel| bridge.db().file_rows_at_path(&rel).ok())
+        .is_some_and(|rows| rows.iter().any(|row| row.status == crate::state_db::FileStatus::Trashing))
 }
 
 /// Classify `path` and, if it survives the feedback filters (a genuinely-new

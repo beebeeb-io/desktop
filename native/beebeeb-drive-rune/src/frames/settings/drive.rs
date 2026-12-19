@@ -28,7 +28,8 @@ impl Kept {
 }
 
 /// A limit on what Beebeeb keeps on this PC, and the range it may be set in (DW-0713: "from
-/// 1 GB to half of the free space on this PC").
+/// 1 GB to half of the free space on this PC"; downloaded files: 1 GB to the free space). Downloaded files' `gb` 0 is
+/// no limit (the slider then stands at its range's start, and the dialog says "No limit").
 #[derive(Clone, PartialEq, Debug)]
 pub struct Limit {
     pub gb: u32,
@@ -69,7 +70,6 @@ pub enum UseKind {
     Photos,
     Files,
     Previews,
-    Versions,
 }
 
 /// The Storage pane (DW-0712).
@@ -159,11 +159,25 @@ pub enum Repair {
     Failed,
 }
 
+/// Files and bytes still to go, and the batch's bytes in all (the bar's whole).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyncProgress {
+    pub files: u32,
+    pub bytes_left: u64,
+    pub bytes_total: u64,
+}
+
 /// Sync and File Explorer (DW-0746).
 #[derive(Clone, PartialEq, Debug)]
 pub struct SyncPane {
+    /// What the running engine says is still to go, only while it moves files: the Syncing card's
+    /// "12 files · 48 MB left" and its bar.
+    pub progress: Option<SyncProgress>,
     /// Beebeeb has its location in File Explorer's navigation pane.
     pub in_explorer: bool,
+    /// A Mac: Beebeeb's Finder location is set up and ready (`finder_setup`). `in_explorer` is Windows' fact and
+    /// never true on a Mac: reading it there said "Off" while Beebeeb was in Finder (SYN-01).
+    pub finder_ready: bool,
     pub status_on_files: bool,
     pub repair: Repair,
     pub status: SyncStatus,
@@ -188,6 +202,9 @@ pub enum Control {
     SyncOnMetered,
     /// Bandwidth: the speed test, and the link to it in Diagnostics.
     SpeedTest,
+    /// Sync and Finder: the "Limit" row of "Space on this PC" and its dialog. Hidden where nothing evicts to a
+    /// limit (a Mac: its downloaded copies are the system's, `macos_downloaded.rs`).
+    DownloadLimit,
     /// Storage: the "Thumbnails and previews" row of "On this PC". Hidden until a source can say what previews hold
     /// and what limit they have.
     PreviewsRow,
@@ -214,6 +231,10 @@ pub trait DriveSettings {
     /// A change the person asked for was refused since the last frame: the settings window's toast says it (a fixed
     /// sentence). Taken once.
     fn take_toast(&mut self) -> Option<&'static str> {
+        None
+    }
+    /// Words built from figures the window says once, as a toast (what Free up space freed). Taken once.
+    fn take_said(&mut self) -> Option<String> {
         None
     }
     /// The account's use and what this PC keeps. Engine: account usage by kind, the Trash
@@ -284,10 +305,11 @@ pub trait DriveSettings {
     /// per press of Export… or "Save and write email"; never by showing a page.
     ///
     /// **The privacy contract a source must keep** (the page promises it in words, DW-0790):
-    /// - The bundle holds three things only: queue counts, an error code, and the last error
-    ///   message.
-    /// - It never holds: a file or folder name, a path, the account's email address, a device
-    ///   name, a key or any key material, a sign-in or session token, the master key.
+    /// - The bundle holds what the engine's `support_bundle_api::HOLDS` says, and nothing else: the build, the
+    ///   system, what the app was doing in words, the queue counts, an error code, the last error message and the
+    ///   last lines of the app's own log.
+    /// - It never holds: a file or folder name beyond what the log holds, a path, the account's email address, a
+    ///   device name, a key or any key material, a sign-in or session token, the master key, a recovery word.
     /// - Every string goes through the engine's export redaction
     ///   (`beebeeb_engine::diagnostic_redaction`) BEFORE anything is written to disk: the file
     ///   on disk is already the redacted one, there is no unredacted copy to clean up.
@@ -306,6 +328,9 @@ pub trait DriveSettings {
     fn reveal_bundle(&mut self) -> bool {
         false
     }
+    /// A dialog that opens fresh (Report a problem) starts with no export's answer on it: an earlier one is forgotten,
+    /// unless an export is still out.
+    fn forget_bundle(&mut self) {}
     /// "Choose photo" in Thumbnails and previews: the OS's photo picker, then the pick measured on this PC (the
     /// pane's sample follows). A source with no previews does nothing.
     fn choose_photo(&mut self) {}
@@ -372,6 +397,10 @@ pub struct BoardDrive {
     insights: Insights,
     sync: SyncPane,
     bandwidth: BoardBandwidth,
+    /// Controls this board source does not draw (tests: the engine source's choices on a Mac).
+    hidden: Vec<Control>,
+    /// What the last Free up space freed, said once.
+    said: Option<String>,
 }
 
 impl Default for BoardDrive {
@@ -401,7 +430,6 @@ impl BoardDrive {
                     (UseKind::Photos, "Photos and videos", "216 GB".into()),
                     (UseKind::Files, "Files", "19.5 GB".into()),
                     (UseKind::Previews, "Thumbnails and previews", "3.1 GB".into()),
-                    (UseKind::Versions, "Older versions", "1.2 GB".into()),
                 ],
                 trash: "240 MB".into(),
                 downloaded: KeptOnPc {
@@ -409,8 +437,8 @@ impl BoardDrive {
                     limit: Limit {
                         gb: 50,
                         min_gb: 1,
-                        max_gb: 186,
-                        at: 0.27,
+                        max_gb: 372,
+                        at: 0.13,
                         says: concat!("Using 18.4 GB now, 372 GB free on ", beebeeb_engine::device_word!(), ". Files you open are kept here so they open faster. Over the limit, the oldest are removed. Available offline files don't count.").into(),
                     },
                 },
@@ -427,7 +455,9 @@ impl BoardDrive {
                 offline: "1.4 GB".into(),
             },
             sync: SyncPane {
+                progress: None,
                 in_explorer: true,
+                finder_ready: false,
                 status_on_files: true,
                 repair: Repair::Idle,
                 status: SyncStatus::Running("Up to date · last change 2 min ago".into()),
@@ -485,7 +515,15 @@ impl BoardDrive {
                 more: Some(("And 43 more, down to ".into(), "48 MB".into())),
             })),
             bandwidth: BoardBandwidth::default(),
+            hidden: Vec::new(),
+            said: None,
         }
+    }
+
+    /// The sync pane's facts, changed by `change` (the scenes of Sync and Finder).
+    pub fn with_sync(mut self, change: impl FnOnce(&mut SyncPane)) -> Self {
+        change(&mut self.sync);
+        self
     }
 
     /// The last repair did not finish (DW-0746d).
@@ -494,10 +532,30 @@ impl BoardDrive {
         self
     }
 
+    /// The source does not draw `control` (as the engine source on a Mac).
+    pub fn without(mut self, control: Control) -> Self {
+        self.hidden.push(control);
+        self
+    }
+
+    /// Sync stands as `status` says.
+    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn with_sync_status(mut self, status: SyncStatus) -> Self {
+        self.sync.status = status;
+        self
+    }
+
     /// Sync waits on a metered connection (DW-0746e).
     pub fn with_metered_wait(mut self) -> Self {
-        self.sync.status =
-            SyncStatus::WaitingMetered(concat!("Waiting · ", beebeeb_engine::device_word!(), " is on a metered connection · 7 changes wait").into());
+        self.sync.status = SyncStatus::WaitingMetered(
+            concat!(
+                "Waiting · ",
+                beebeeb_engine::device_word!(),
+                " is on a metered connection · 7 changes wait"
+            )
+            .into(),
+        );
         self.bandwidth = self.bandwidth.metered_wait();
         self
     }
@@ -554,7 +612,10 @@ impl BoardDrive {
 
 impl DriveSettings for BoardDrive {
     fn metered_control(&self) -> bool {
-        true
+        !self.hidden.contains(&Control::SyncOnMetered)
+    }
+    fn shows(&self, control: Control) -> bool {
+        !self.hidden.contains(&control)
     }
     fn storage(&self) -> Storage {
         self.storage.clone()
@@ -564,12 +625,23 @@ impl DriveSettings for BoardDrive {
             Kept::Downloaded => &mut self.storage.downloaded.limit,
             Kept::Previews => &mut self.storage.previews.limit,
         };
+        // Downloaded files' 0 is no limit.
+        if which == Kept::Downloaded && gb == 0 {
+            (limit.gb, limit.at) = (0, 0.0);
+            return;
+        }
         limit.at = limit.at_for(gb);
         limit.gb = gb.clamp(limit.min_gb, limit.max_gb);
     }
+    fn take_said(&mut self) -> Option<String> {
+        self.said.take()
+    }
     fn clear(&mut self, which: Kept) {
         match which {
-            Kept::Downloaded => self.storage.downloaded.used = "0 GB".into(),
+            Kept::Downloaded => {
+                let freed = std::mem::replace(&mut self.storage.downloaded.used, "0 GB".into());
+                self.said = Some(format!("Freed {freed} on {}", beebeeb_engine::device_word!()));
+            }
             Kept::Previews => self.storage.previews.used = "0 GB".into(),
         }
     }
@@ -623,8 +695,14 @@ impl DriveSettings for BoardDrive {
         if waited && !self.bandwidth.waiting_metered() {
             self.sync.status = SyncStatus::Running("Up to date · last change 2 min ago".into());
         } else if !waited && self.bandwidth.waiting_metered() {
-            self.sync.status =
-                SyncStatus::WaitingMetered(concat!("Waiting · ", beebeeb_engine::device_word!(), " is on a metered connection · 7 changes wait").into());
+            self.sync.status = SyncStatus::WaitingMetered(
+                concat!(
+                    "Waiting · ",
+                    beebeeb_engine::device_word!(),
+                    " is on a metered connection · 7 changes wait"
+                )
+                .into(),
+            );
         }
     }
     fn run_speed_test(&mut self) {
@@ -641,6 +719,9 @@ impl DriveSettings for BoardDrive {
     }
     fn export_bundle(&mut self) {
         self.more.diagnostics.bundle = super::more::BoardMore::board_bundle();
+    }
+    fn forget_bundle(&mut self) {
+        self.more.diagnostics.bundle = super::diagnostics::Bundle::None;
     }
     fn keep(&self) -> super::keep::Keep {
         self.more.keep.clone()

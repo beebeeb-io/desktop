@@ -762,3 +762,104 @@ fn a_downloading_row_says_how_far_the_board_has_it() {
         ]
     );
 }
+
+/// A signed-in, unlocked engine on the fake API, its transfer board kept by the test, and sync "running" (the slot
+/// holds a task that never runs: nothing syncs).
+fn running_engine_with_board() -> (
+    Arc<Engine<MemoryCredentials>>,
+    Arc<beebeeb_engine::transfer_progress::TransferBoard>,
+    beebeeb_engine::test_api::FakeApi,
+    tokio::runtime::Runtime,
+) {
+    let (registered, phrase) = FakeAccount::register(EMAIL, PASSWORD, TEST_PHRASE);
+    let fake = start_fake(Arc::new(registered));
+    let (host, _messages) = ChannelHost::new(|| {});
+    let board = host.transfers();
+    let config = EngineConfig {
+        account_id: "tray-first-list-slot".into(),
+        state_dir: crate::engine_host::tests::process_state_dir(),
+        api_base: fake.base.clone(),
+    };
+    let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the engine opens");
+    engine.restore();
+    let engine = Arc::new(engine);
+    engine
+        .sign_in_password(EMAIL, Zeroizing::new(PASSWORD.into()))
+        .expect("the fake accepts the password");
+    engine
+        .unlock_with_phrase(Zeroizing::new(phrase))
+        .expect("the phrase unlocks");
+    assert_eq!(engine.gate(), EngineGate::Ready);
+    let slot = hold_running(&engine);
+    (engine, board, fake, slot)
+}
+
+/// What the engine's own tracker reports, as the engine's host folds it into the one view the surfaces read: the
+/// flyout's and the b's (`LiveEngine`, through the reports) and the window's (`SyncView`, which the engine's own host
+/// keeps from the same report: `state` and `last_tick_ok_at`).
+fn report_to_surfaces(
+    engine: &Arc<Engine<MemoryCredentials>>,
+    reports: &mpsc::Sender<HostMessage>,
+    status: beebeeb_engine::engine_status::StatusPayload,
+) {
+    let (state, checked_at) = (status.state, status.last_tick_ok_at);
+    engine.set_view_for_test(|view| {
+        view.offline = state == beebeeb_engine::engine_status::State::Offline;
+        view.reported = Some(state);
+        view.last_check_at = checked_at;
+    });
+    reports.send(report(status)).unwrap();
+}
+
+/// Fix-all 2 (04-first-sync): the b, the flyout and the window's status word never say "Up to date" for a first list
+/// that did not come: the engine's tracker's reports for the tick whose list failed, the ticks a wait held and a pull
+/// that failed are each read by all three, and each says what is true ("Can't reach", "Offline", "Sync stopped"), with a
+/// Try again that asks the engine. "Up to date" only after the pull that came back.
+#[test]
+fn a_first_list_that_failed_is_never_up_to_date_on_any_surface_until_a_pull_came_back() {
+    let (engine, board, _fake, _slot) = running_engine_with_board();
+    let (live, reports) = live_on(&engine);
+    let tray = EngineTraySource::new(live.clone());
+    let (before, good) = crate::engine_host::sync::tests::first_list_reports();
+    let name = AppIdentity::CURRENT.product_name();
+    let surfaces = |live: &LiveEngine<MemoryCredentials>, tray: &EngineTraySource<MemoryCredentials>| {
+        let snapshot = tray.snapshot();
+        (
+            crate::engine_host::sync::sync_word(&engine.view()).map(str::to_string),
+            tray_model(&live.tray_inputs()).label.to_string(),
+            snapshot.status.title(name),
+            snapshot.button,
+        )
+    };
+    for (what, status) in before {
+        report_to_surfaces(&engine, &reports, status);
+        let (window, b, flyout, button) = surfaces(&live, &tray);
+        assert_eq!(
+            window.as_deref(),
+            Some("Sync stopped"),
+            "the window's word after {what}"
+        );
+        assert_eq!(b, "Offline", "the b after {what}");
+        assert_eq!(flyout, format!("Can't reach {name}"), "the flyout after {what}");
+        assert_eq!(
+            button,
+            Some((Action::TryAgain, false)),
+            "the flyout offers Try again after {what}"
+        );
+    }
+
+    // The flyout's Try again is a person's retry-now for the engine's loop.
+    assert!(!board.take_retry_asked());
+    let mut flyout = crate::frames::tray::Ui::new(Box::new(EngineTraySource::new(live.clone())));
+    flyout.press_action();
+    assert!(
+        board.take_retry_asked(),
+        "Try again asked the engine, not only the next read"
+    );
+
+    report_to_surfaces(&engine, &reports, good);
+    let (window, b, flyout, _) = surfaces(&live, &tray);
+    assert_eq!(window.as_deref(), Some("Up to date"));
+    assert_eq!(b, "Up to date");
+    assert_eq!(flyout, "Up to date");
+}

@@ -28,6 +28,10 @@
 	    can choose any directory as the sync root, not just the app's
 	    sandbox.
 
+	  - `com.apple.security.files.downloads.read-write` — Diagnostics > Export a support bundle (and Report a
+	    problem) saves `beebeeb-support-bundle-<n>.json` in the person's Downloads folder; without it the sandbox
+	    refuses that write. An ordinary sandbox entitlement: no provisioning profile.
+
 	  The File Provider entitlement belongs to the `.appex` target. Keeping
 	  that restricted entitlement on this containing app breaks local
 	  Apple Development launches unless a matching provisioning profile is
@@ -43,6 +47,8 @@
         <string>R8352WDJJR.io.beebeeb.app.fileprovider</string>
     </array>
     <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+    <key>com.apple.security.files.downloads.read-write</key>
     <true/>
     <key>com.apple.security.files.bookmarks.app-scope</key>
     <true/>

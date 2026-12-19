@@ -561,6 +561,27 @@ impl Ui {
         self.create.phrase_copy = Some(tx.copy_secret(text, Duration::from_secs(PHRASE_COPY_SECONDS)));
     }
 
+    /// The twelve words as one line, for a file the person chose. `None` when they are not showing. The caller
+    /// writes it to that one path and drops it (wiped).
+    pub fn phrase_text(&self) -> Option<zeroize::Zeroizing<String>> {
+        if !self.at(Step::Phrase) {
+            return None;
+        }
+        let mut joined: Option<zeroize::Zeroizing<String>> = None;
+        self.source.with_sign_up_phrase(&mut |words: &[&str]| {
+            let mut text = zeroize::Zeroizing::new(String::with_capacity(words.iter().map(|w| w.len() + 1).sum::<usize>() + 1));
+            for (i, word) in words.iter().enumerate() {
+                if i > 0 {
+                    text.push(' ');
+                }
+                text.push_str(word);
+            }
+            text.push('\n');
+            joined = Some(text);
+        });
+        joined
+    }
+
     /// Save as file and Print are the shell's (a save dialog, a print-ready page): it asks the
     /// engine for the words itself. No word travels in the intent.
     pub fn phrase_out(&mut self, how: Intent) {

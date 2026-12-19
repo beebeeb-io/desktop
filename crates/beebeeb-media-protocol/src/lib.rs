@@ -528,7 +528,7 @@ fn check_want_audio(rate: u32, channels: u16, frames: u32) -> Result<(), WireErr
 fn check_audio(channels: u16, samples: usize) -> Result<(), WireError> {
     check_channels(channels)?;
     let channels = usize::from(channels);
-    if samples % channels != 0 {
+    if !samples.is_multiple_of(channels) {
         Err(WireError::Malformed)
     } else if samples / channels > MAX_AUDIO_FRAMES as usize {
         Err(WireError::TooLarge)
@@ -986,8 +986,10 @@ pub fn read_to_app<R: Read + ?Sized>(r: &mut R) -> Result<FromHelper, WireError>
             check_audio(channels, count)?;
             let raw = body.rest(count * 4)?;
             let samples = raw
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             FromHelper::Audio {
                 pts_ms,

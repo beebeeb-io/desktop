@@ -12,13 +12,14 @@
 
 use crate::State;
 use crate::theme::icons_settings as ic;
-use crate::theme::scale::{space as sp, text};
+use crate::theme::scale::space as sp;
 use crate::theme::tokens::radius as rad;
 use crate::theme::tokens::{Theme, type_};
 use crate::ui::kit;
 use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_notice::{self as notices, Tone};
-use crate::ui::view_state::{ViewState, try_again, view_state};
+use crate::ui::skin::{self, Skin};
+use crate::ui::view_state::try_again;
 use rune::{Align, El, TextStyle, col, el, row};
 
 use super::{Dialog, SettingsUi};
@@ -86,13 +87,16 @@ impl Folder {
         if self.kept {
             self.mb
         } else {
-            self.children.iter().map(Folder::kept_mb).sum()
+            // fold from +0.0: `Sum` of nothing is -0.0, which prints as "-0.0 MB".
+            self.children.iter().map(Folder::kept_mb).fold(0.0, |a, b| a + b)
         }
     }
 }
 
 /// "1.4 GB", "27.8 MB": a size as the tree says it.
 pub fn size(mb: f32) -> String {
+    // A size is never negative and never "-0.0" (rounding, an empty sum).
+    let mb = if mb > 0.0 { mb } else { 0.0 };
     if mb >= 1000.0 {
         format!("{:.1} GB", mb / 1000.0)
     } else {
@@ -219,7 +223,7 @@ impl KeepDraft {
         (keep, release)
     }
     pub fn kept_mb(&self) -> f32 {
-        self.folders.iter().map(Folder::kept_mb).sum()
+        self.folders.iter().map(Folder::kept_mb).fold(0.0, |a, b| a + b)
     }
 }
 
@@ -283,18 +287,18 @@ fn confirm(s: &mut State) {
     ui.dialog = None;
 }
 
-/// 11px/600 on a 17px line: the tree's column heads (`.mk-trow.is-head`).
-const TREE_HEAD: TextStyle = text::CAPTION_SEMI;
-/// 13px/500 on a 17px line: a folder's name (`.mk-tname b`).
+/// 13px/500 on a 17px line: a folder's name.
 const NAME: TextStyle = type_::LIST_ITEM;
-/// 11px/500 on a 17px line: what a choice does (`.mk-tnote`).
-const NOTE: TextStyle = TextStyle::new(11.0, 500.0).lh(17.0);
-/// 11.5px/400 on a 17px line: "Some folders kept" (`.mk-tname i`).
-const MIXED: TextStyle = type_::STATUS;
-/// 11.5px/400 mono: a folder's size (`.mk-tsize`).
-const SIZE: TextStyle = text::META_MONO_TIGHT;
-/// 11px/500 mono on a 14px line: the foot's sum (`.t-cap .font-mono`).
-const SUM: TextStyle = type_::KBD;
+/// 13px/400 on a 17px line: what a choice does ("Leaves this Mac"), and "Some folders kept".
+const NOTE: TextStyle = crate::theme::scale::text::READ;
+/// 13px/400 on a 17px line: a folder's size ("48 items · 1.4 GB").
+const SIZE: TextStyle = crate::theme::scale::text::READ;
+/// A dialog row is 36 high, its content 16 from the card's edge: the End of a row ends at -16.
+const ROW_H: f32 = 36.0;
+const ROW_PAD: f32 = 16.0;
+/// The widths of the two dialogs.
+const KEEP_W: f32 = 600.0;
+const STOP_W: f32 = 440.0;
 
 /// A folder's box (`.mk-ck`), 15 pt: a check when kept, a dash when some inside are kept.
 fn check_mark(key: &str, state: Check, t: &Theme) -> El {
@@ -316,7 +320,9 @@ fn check_mark(key: &str, state: Check, t: &Theme) -> El {
     }
 }
 
-fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, t: &Theme) -> El {
+/// One row of the tree: 36 high, its content 16 from the card's edge on both sides, a hairline over it (not over the
+/// first row) that starts and ends 16 in.
+fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, first: bool, t: &Theme) -> El {
     let key = format!("tree-{}", f.id);
     let state = f.check();
     let (id_open, id_check) = (f.id.clone(), f.id.clone());
@@ -370,38 +376,31 @@ fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, t: &Theme) -> El 
     match change {
         Some(change) => {
             let words = match change {
-                Change::Leaves => format!(concat!("Leaves ", beebeeb_engine::device_word!(), " · {}"), size(f.mb)),
-                Change::Downloads => format!("Downloads · {}", size(f.mb)),
+                Change::Leaves => concat!("Leaves ", beebeeb_engine::device_word!()),
+                Change::Downloads => "Downloads",
             };
-            name = name.child(
-                el().key(format!("{key}-note"))
-                    .py(sp::S2)
-                    .px(sp::S6)
-                    .radius(rad::SM)
-                    .fill(t.text.alpha(0.07))
-                    .child(kit::label(format!("{key}-note-text"), words, NOTE, t.text_secondary)),
-            );
+            name = name.child(kit::label(format!("{key}-note-text"), words, NOTE, t.text_tertiary));
         }
         None if state == Check::Mixed => {
             name = name.child(kit::label(
                 format!("{key}-mixed"),
                 "Some folders kept",
-                MIXED,
+                NOTE,
                 t.text_tertiary,
             ));
         }
         None => {}
     }
-    row()
+    let hair = if first { 0.0 } else { kit::HAIR };
+    let inner = row()
         .key(key.clone())
         .role("treeitem")
         .label(f.name.clone())
         .w_full()
-        .h(32.0)
-        .px(sp::S12)
+        .h(ROW_H)
         .center_y()
         // The hairline takes room (a CSS border): the row's content is centred under it.
-        .border_sides([kit::HAIR, 0.0, 0.0, 0.0], t.separator)
+        .border_sides([hair, 0.0, 0.0, 0.0], t.separator)
         .border_layout()
         .child(name)
         .child(
@@ -411,65 +410,129 @@ fn tree_row(f: &Folder, depth: usize, change: Option<&Change>, t: &Theme) -> El 
                 SIZE,
                 t.text_tertiary,
             )
-            .w(150.0)
             .align(Align::End),
-        )
+        );
+    el().key(format!("{key}-wrap")).w_full().px(ROW_PAD).child(inner)
 }
 
 fn tree_rows(folders: &[Folder], depth: usize, changes: &[(Folder, Change)], out: &mut Vec<El>, t: &Theme) {
     for f in folders {
         let change = changes.iter().find(|(c, _)| c.id == f.id).map(|(_, c)| c);
-        out.push(tree_row(f, depth, change, t));
+        let first = out.is_empty();
+        out.push(tree_row(f, depth, change, first, t));
         if f.open {
             tree_rows(&f.children, depth + 1, changes, out, t);
         }
     }
 }
 
-/// The frame of the tree (`.mk-tree`): a card with an inset hairline.
-fn tree_box() -> El {
-    col().key("tree").w_full().radius(rad::LG)
-}
-
-fn legend(t: &Theme) -> El {
-    let entry = |i: usize, state: Check, words: &str| {
-        row()
-            .key(format!("legend-{i}"))
-            .center_y()
-            .gap(sp::S6)
-            .child(check_mark(&format!("legend-{i}-ck"), state, t))
-            .child(kit::label(
-                format!("legend-{i}-label"),
-                words,
-                type_::CAPTION,
-                t.text_tertiary,
-            ))
-    };
-    row()
-        .key("legend")
-        .a11y_hidden()
+/// The frame of the tree: a card with an inset hairline, round at 10, around `content`.
+fn framed(content: El, t: &Theme) -> El {
+    col()
+        .key("tree")
         .w_full()
-        .center_y()
-        .gap(sp::S16)
-        .child(entry(0, Check::On, concat!("Kept on ", beebeeb_engine::device_word!())))
-        .child(entry(1, Check::Mixed, "Some folders inside kept"))
-        .child(entry(2, Check::Off, "Online only"))
+        .radius(rad::LG)
+        .fill(t.card)
+        .child(content.clip_rounded(10.0))
+        // The hairline is inside the card's edge and over the rows.
+        .child(
+            el().key("tree-ring")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(rad::LG)
+                .box_shadow(kit::ring_inset(t.separator)),
+        )
 }
 
-/// The dialog (DW-0784, DW-0784c, DW-0784d). `first`: the number of its first button, after
-/// the pane's own.
+/// What stands in the card while there is no tree: a tile, what is the matter, and a sentence.
+fn state_card(
+    tone: Tone,
+    icon: &'static rune::Icon,
+    title: &str,
+    body: Option<&str>,
+    action: Option<El>,
+    t: &Theme,
+) -> El {
+    let mut c = col()
+        .key("tree-state")
+        .role("group")
+        .label(title.to_string())
+        .w_full()
+        .py(32.0)
+        .px(24.0)
+        .gap(6.0)
+        .items_center()
+        .child(notices::tile_sized(0, tone, icon, 40.0, t))
+        .child(el().key("tree-state-gap").h(6.0))
+        .child(kit::label("tree-state-title", title, type_::HEAD, t.text));
+    if let Some(body) = body {
+        c = c.child(
+            kit::label("tree-state-text", body, NOTE, t.text_tertiary)
+                .wrap()
+                .w(340.0)
+                .align(Align::Center),
+        );
+    }
+    if let Some(a) = action {
+        c = c.child(el().key("tree-state-gap2").h(6.0)).child(a);
+    }
+    c
+}
+
+/// The dialog on its scrim for `skin`, with only the buttons it is given (a sheet under the title bar on
+/// macOS, centred on Windows). `Skin::dialog` is for the pair of Cancel and an action; Close alone is not one.
+fn single(skin: Skin, name: &str, title: &str, sub: &str, body: Vec<El>, close: El, t: &Theme) -> El {
+    use crate::ui::dialog::{Dialog as Card, Foot, Head, Sub, dialog, scrim};
+    let d = Card {
+        enter: Some(0),
+        attached: skin == Skin::Mac,
+        // Both skins keep 20 from the card's edge: the tree is 560 in the 600 card (win-26).
+        side: Some(crate::ui::dialog::SETTINGS_SIDE),
+        head: Head::Title {
+            title,
+            sub: Some(Sub::Wrap(sub)),
+        },
+        body,
+        foot: Foot::Row(vec![close]),
+        ..Card::new("dlg", name, KEEP_W)
+    };
+    let card = dialog(d, t);
+    match skin {
+        Skin::Windows => scrim(0.0, card, t),
+        Skin::Mac => row()
+            .key("scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .justify_center()
+            .items_start()
+            .fill(dialogs::scrim_color(t))
+            .child(card),
+    }
+}
+
+/// The numbers of a Cancel and an action button, in the order the skin draws them (macOS: Cancel first).
+fn numbers(skin: Skin, first: usize) -> (usize, usize) {
+    match skin {
+        Skin::Mac => (first, first + 1),
+        Skin::Windows => (first + 1, first),
+    }
+}
+
+/// The dialog (SYN-09, KEP-01..03, KEP-05). `first`: the number of its first button, after the pane's own.
 pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
+    let skin = skin::current();
     let draft = &ui.more.keep;
-    let n = first;
-    let (body, sum, changed) = match ui.drive.keep() {
+    let name = concat!("Keep on ", beebeeb_engine::device_word!());
+    let sub = concat!(
+        "Folders you choose stay on ",
+        beebeeb_engine::device_word!(),
+        ". Everything else downloads when you open it."
+    );
+    let (cancel_n, action_n) = numbers(skin, first);
+    let (body, changed) = match ui.drive.keep() {
         Keep::Loading => (
-            vec![tree_box().child(view_state(
-                ViewState::Loading {
-                    words: "Loading your folders…",
-                },
+            vec![framed(
+                state_card(Tone::Neutral, &ic::SYNC, "Loading your folders…", None, None, t),
                 t,
-            ))],
-            None,
+            )],
             false,
         ),
         Keep::Failed => {
@@ -477,29 +540,44 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
                 s.settings.drive.reload_keep();
                 open(&mut s.settings);
             });
-            let b = tree_box().child(view_state(
-                ViewState::Failed {
-                    key: "tree-state",
-                    title: "Couldn't load your folders.",
-                    why: concat!("Nothing was changed. The folders you keep stay on ", beebeeb_engine::device_word!(), "."),
-                    retry: Some(again),
-                },
+            let b = framed(
+                state_card(
+                    Tone::Red,
+                    &ic::WARN_CIRCLE,
+                    "Couldn't load your folders",
+                    Some(concat!(
+                        "Nothing was changed. The folders you keep stay on ",
+                        beebeeb_engine::device_word!(),
+                        "."
+                    )),
+                    Some(again),
+                    t,
+                ),
                 t,
-            ));
-            (vec![b], None, false)
+            );
+            (vec![b], false)
         }
         Keep::Ready { folders, .. } if folders.is_empty() => {
-            let b = tree_box().child(view_state(
-                ViewState::Empty {
-                    key: "tree-state",
-                    icon: &ic::FOLDER,
-                    title: "No folders yet",
-                    body: concat!("Once you add folders, you can choose which ones stay on ", beebeeb_engine::device_word!(), ". Files you keep one by one are in Available offline."),
-                    action: None,
-                },
+            let b = framed(
+                state_card(
+                    Tone::Neutral,
+                    &ic::FOLDER,
+                    "No folders yet",
+                    Some(concat!(
+                        "Once you add folders, you can choose which ones stay on ",
+                        beebeeb_engine::device_word!(),
+                        ". Files you keep one by one are in Available offline."
+                    )),
+                    None,
+                    t,
+                ),
                 t,
-            ));
-            (vec![b], None, false)
+            );
+            // Nothing to choose: the one way out is Close.
+            let close =
+                dialogs::button(first, "Close", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None);
+            return single(skin, name, name, sub, vec![b], close, t)
+                .modal(false, |s: &mut State| s.settings.dialog = None);
         }
         Keep::Ready { folders, total_mb } => {
             // The tree and its sums are the draft's: what the person saw when it opened. (A
@@ -513,95 +591,66 @@ pub fn dialog(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             };
             let changes = draft.changes();
             let total_mb = draft.total_mb;
-            let head = row()
-                .key("tree-head")
-                .w_full()
-                .h(26.0)
-                .px(sp::S12)
-                .center_y()
-                .fill(t.text.alpha(0.03))
-                .child(kit::label("tree-head-folder", "Folder", TREE_HEAD, t.text_tertiary).grow(1.0))
-                .child(
-                    kit::label("tree-head-size", "Size", TREE_HEAD, t.text_tertiary)
-                        .w(150.0)
-                        .align(Align::End),
-                );
-            let mut rows = vec![head];
+            let mut rows = Vec::new();
             tree_rows(&draft.folders, 0, &changes, &mut rows, t);
-            let mut clip = col()
-                .key("tree-rows")
-                .role("tree")
-                .label("Folders")
-                .w_full()
-                .clip_rounded(10.0);
+            let mut list = col().key("tree-rows").role("tree").label("Folders").w_full();
             for r in rows {
-                clip = clip.child(r);
+                list = list.child(r);
             }
-            let tree = tree_box()
-                .fill(t.card)
-                .child(clip)
-                // The hairline is inside the card's edge and over the rows' tint.
-                .child(
-                    el().key("tree-ring")
-                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .radius(rad::LG)
-                        .box_shadow(kit::ring_inset(t.separator)),
-                );
             let on_pc = draft.kept_mb();
             let sum = format!(
-                concat!("After Apply: {} on ", beebeeb_engine::device_word!(), " · {} online only"),
+                concat!(
+                    "After Apply: {} on ",
+                    beebeeb_engine::device_word!(),
+                    " · {} online only. Changes that haven't uploaded yet stay on ",
+                    beebeeb_engine::device_word!(),
+                    " until they have."
+                ),
                 size(on_pc),
                 size((total_mb - on_pc).max(0.0))
             );
-            let body = vec![
-                tree,
-                legend(t),
-                dialogs::caption(
-                    0,
-                    concat!("Unchecking a folder removes its downloaded copies from ", beebeeb_engine::device_word!(), ". The files stay in Beebeeb and download again when you open them. Changes that haven't uploaded yet stay on ", beebeeb_engine::device_word!(), " until they have."),
-                    t,
-                ),
-            ];
-            (body, Some(sum), !changes.is_empty())
+            let note = kit::label("dlg-sum", sum, dialog_sub(), t.text_secondary).wrap();
+            (vec![framed(list, t), note], !changes.is_empty())
         }
     };
     // Apply is dimmed until something changed.
-    let mut apply_button = dialogs::button(n, "Apply", Weight::Primary, t);
+    let mut apply_button = dialogs::button(action_n, "Apply", Weight::Primary, t);
     apply_button = if changed {
         apply_button.default_button().on_press(apply)
     } else {
         apply_button.opacity(0.45).disabled(true)
     };
-    let cancel = dialogs::button(n + 1, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None);
-    let lead = match sum {
-        Some(sum) => kit::label("dlg-sum", sum, SUM, t.text_tertiary).grow(1.0),
-        None => el().key("dlg-sum").grow(1.0),
-    };
-    dialogs::dialog(
-        concat!("Keep on ", beebeeb_engine::device_word!()),
-        600.0,
-        concat!("Keep on ", beebeeb_engine::device_word!()),
-        Some(concat!("Folders you choose stay on ", beebeeb_engine::device_word!(), ". Everything else downloads when you open it.")),
-        body,
-        vec![lead, apply_button, cancel],
-        t,
-    )
-    .modal(false, |s: &mut State| s.settings.dialog = None)
+    let cancel =
+        dialogs::button(cancel_n, "Cancel", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None);
+    skin.dialog(name, KEEP_W, name, Some(sub), body, cancel, apply_button, t)
+        .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
-/// The question before downloaded copies leave this PC (DW-0784b): what leaves, that nothing
-/// is deleted from Beebeeb, that changes not uploaded yet stay, and what downloads.
+/// The sub line's style of an attached sheet (13 on 17).
+fn dialog_sub() -> TextStyle {
+    crate::ui::dialog::ATTACHED_SUB
+}
+
+/// The question before downloaded copies leave this Mac (KEP-04): what leaves, that nothing is deleted from Beebeeb,
+/// that changes not uploaded yet stay, and what downloads.
 pub fn question(ui: &SettingsUi, first: usize, t: &Theme) -> El {
+    let skin = skin::current();
     let changes = ui.more.keep.changes();
     let of = |kind: Change| -> Vec<&Folder> { changes.iter().filter(|(_, c)| *c == kind).map(|(f, _)| f).collect() };
     let (leaves, downloads) = (of(Change::Leaves), of(Change::Downloads));
     let (title, mut says) = match leaves.as_slice() {
         [one] => (
-            format!(concat!("Stop keeping {} on ", beebeeb_engine::device_word!(), "?"), one.name),
+            format!(
+                concat!("Stop keeping {} on ", beebeeb_engine::device_word!(), "?"),
+                one.name
+            ),
             format!("Its {} ({}) become online only.", one.count, size(one.mb)),
         ),
         many => (
-            format!(concat!("Stop keeping {} folders on ", beebeeb_engine::device_word!(), "?"), many.len()),
+            format!(
+                concat!("Stop keeping {} folders on ", beebeeb_engine::device_word!(), "?"),
+                many.len()
+            ),
             format!(
                 "{} ({}) become online only.",
                 many.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -609,9 +658,11 @@ pub fn question(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             ),
         ),
     };
-    says.push_str(
-        concat!(" They stay in Beebeeb and download again when you open them. Changes that haven't uploaded yet stay on ", beebeeb_engine::device_word!(), " until they have."),
-    );
+    says.push_str(concat!(
+        " They stay in Beebeeb and download again when you open them. Changes that haven't uploaded yet stay on ",
+        beebeeb_engine::device_word!(),
+        " until they have."
+    ));
     match downloads.as_slice() {
         [] => {}
         [one] => says.push_str(&format!(" {} ({}) downloads now.", one.name, size(one.mb))),
@@ -621,39 +672,51 @@ pub fn question(ui: &SettingsUi, first: usize, t: &Theme) -> El {
             size(many.iter().map(|f| f.mb).sum())
         )),
     }
-    let foot = vec![
-        dialogs::button(first, "Apply", Weight::Primary, t)
-            .default_button()
-            .on_press(confirm),
-        // Back to the dialog, with the choices kept.
-        dialogs::button(first + 1, "Cancel", Weight::Quiet, t)
-            .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Keep)),
-    ];
-    alert(
+    let (cancel_n, action_n) = numbers(skin, first);
+    let action = dialogs::button(action_n, "Apply", Weight::Primary, t)
+        .default_button()
+        .on_press(confirm);
+    // Back to the dialog, with the choices kept.
+    let cancel = dialogs::button(cancel_n, "Cancel", Weight::Secondary, t)
+        .on_press(|s: &mut State| s.settings.dialog = Some(Dialog::Keep));
+    skin.dialog(
         concat!("Stop keeping folders on ", beebeeb_engine::device_word!()),
-        notices::tile(0, Tone::Neutral, &ic::OFFLINE_PIN, t),
+        STOP_W,
         &title,
-        &says,
-        foot,
+        Some(&says),
+        Vec::new(),
+        cancel,
+        action,
         t,
     )
     .modal(false, |s: &mut State| s.settings.dialog = Some(Dialog::Keep))
 }
 
-/// An alert for a question that does not fit one line (the Alert head's title wraps).
-fn alert(name: &str, tile: El, title: &str, sub: &str, foot: Vec<El>, t: &Theme) -> El {
-    use crate::ui::dialog::{Dialog as Card, Foot, Head, dialog, scrim};
-    scrim(
-        0.0,
-        dialog(
-            Card {
-                alert: true,
-                head: Head::Alert { tile, title, sub },
-                foot: Foot::Even(foot),
-                ..Card::new("dlg", name, 380.0)
-            },
-            t,
-        ),
-        t,
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(id: &str, mb: f32) -> Folder {
+        Folder {
+            id: id.into(),
+            name: id.into(),
+            count: String::new(),
+            mb,
+            kept: false,
+            expandable: false,
+            open: false,
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn keeping_and_unkeeping_a_folder_reads_zero_mb_never_negative() {
+        let mut d = KeepDraft::of(vec![folder("a", 12.3), folder("b", 4.0)], 16.3);
+        d.toggle("a");
+        d.toggle("a");
+        assert_eq!(size(d.kept_mb()), "0.0 MB");
+        assert_eq!(size(16.3 - d.kept_mb()), "16.3 MB");
+        assert_eq!(size(-0.0), "0.0 MB");
+        assert_eq!(size(-0.04), "0.0 MB");
+    }
 }

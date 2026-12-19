@@ -1,18 +1,26 @@
 //! Sign-in activity (DW-A77 to DW-A79): sign-ins and security changes with time, country and
 //! address; the account's one switch for recording them, and the confirm before it stops.
 //!
+//! On the settings kit of variant A (`A-activity-*`): the switch row ends at -16, each event is a row ending with its
+//! time or date, the periods are groups.
+//!
 //! Countries by name, never cities; never which files or items were opened.
 
-use crate::State;
 use crate::theme::tokens::Theme;
 use crate::ui::account_form as fm;
-use crate::ui::account_set::{self as set, Lead, Row};
+use crate::ui::account_set as set;
+use crate::ui::kit;
+use crate::ui::settings_grid::{
+    group, page, row, skeleton, summary_with_symbol, Back, End, Header, Row, SkelGroup, Summary,
+};
+use crate::State;
 use rune::El;
+use std::cell::Cell;
 
 use super::form::{self, Form, Problem};
 use super::forms::button;
 use super::source::{AccountSource, EventKind, Password};
-use super::{AccountUi, CodeFor, Dialog, icons};
+use super::{icons, AccountUi, CodeFor, Dialog};
 use crate::ui::account_form::Field;
 use crate::ui::account_set::Look;
 
@@ -26,7 +34,89 @@ pub(super) fn event_icon(kind: EventKind) -> &'static rune::Icon {
     }
 }
 
+/// What a render draws instead of the log (scenes only: a source that answers at once never says either; the pane
+/// states of a real source are `state_pane`'s).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    Log,
+    Loading,
+    Failed,
+}
+
+thread_local! {
+    static SHOWN: Cell<Shown> = const { Cell::new(Shown::Log) };
+}
+
+/// A scene's switch for what the page draws (A-activity-loading, A-activity-error).
+pub(super) fn render_as(shown: Shown) {
+    SHOWN.with(|c| c.set(shown));
+}
+
+fn back(s: &mut State) {
+    super::go(s, "DW-A52");
+}
+
+const SUB: &str = "Sign-ins and security changes on your account. Never which files or items you open.";
+
+/// The page's own shape while it loads: the switch row, then a row, then three rows.
+const SHAPE: [SkelGroup; 3] = [
+    SkelGroup { title: false, rows: 1 },
+    SkelGroup { title: false, rows: 1 },
+    SkelGroup { title: false, rows: 3 },
+];
+
+/// "Couldn't load your sign-in activity", with Try again.
+fn failed(t: &Theme) -> El {
+    let symbol = rune::el()
+        .key("summary-activity-symbol")
+        .a11y_hidden()
+        .size(40.0, 40.0)
+        .center()
+        .radius(10.0)
+        .fill(t.red.alpha(0.08))
+        .box_shadow(kit::ring(kit::HAIR, t.red.alpha(0.30)))
+        .child(kit::glyph(
+            "summary-activity-mark",
+            &crate::theme::icons_settings::WARN_CIRCLE,
+            20.0,
+            crate::theme::tokens::red_text(t.dark),
+        ));
+    let retry = crate::ui::view_state::try_again("activity", t).on_press(|s: &mut State| {
+        if let Some(source) = s.account.source.as_mut() {
+            source.reload(super::Pane::Activity);
+        }
+    });
+    summary_with_symbol(
+        "summary-activity",
+        Summary {
+            symbol: &crate::theme::icons_settings::WARN_CIRCLE,
+            title: "Couldn't load your sign-in activity".into(),
+            line: "Beebeeb didn't answer.".into(),
+            button: Some(retry),
+        },
+        symbol,
+        t,
+    )
+}
+
+/// "09:12 · Netherlands · 203.0.113.24": the time or date ends the row, the rest is its second line.
+fn split_when(when_where: &str) -> (Option<String>, String) {
+    match when_where.split_once(" \u{b7} ") {
+        Some((when, rest)) => (Some(when.to_string()), rest.to_string()),
+        None => (None, when_where.to_string()),
+    }
+}
+
 pub fn pane(source: &dyn AccountSource, f: &Form, dialog: Option<&Dialog>, t: &Theme) -> (El, Option<El>) {
+    let header = Header::new("Sign-in activity").description(SUB).back(Back {
+        label: "Security",
+        go: back,
+    });
+    match SHOWN.with(Cell::get) {
+        Shown::Loading => return (page(header, vec![skeleton(&SHAPE, t)], t), None),
+        Shown::Failed => return (page(header, vec![failed(t)], t), None),
+        Shown::Log => {}
+    }
     let periods = source.activity();
     let on = periods.is_some();
     let confirm = match dialog {
@@ -35,60 +125,60 @@ pub fn pane(source: &dyn AccountSource, f: &Form, dialog: Option<&Dialog>, t: &T
         Some(Dialog::Code(CodeFor::StopActivity)) => Some(stop_with_password(f, t)),
         _ => None,
     };
-    // Behind the confirm the board draws the heading without its second line (DW-A78).
-    let sub = confirm
-        .is_none()
-        .then_some("Sign-ins and security changes on your account. Never which files or items you open.");
     // A source that cannot stop the recording from here shows it as a value, not as a switch that would not turn.
     let fixed_on = on && !source.can_stop_activity();
+    let (end, says) = if fixed_on {
+        // This source cannot stop it from here: the row opens the web page that can.
+        (End::External, "On. Turn it off on the web")
+    } else if on {
+        (
+            End::Switch {
+                on: true,
+                enabled: true,
+            },
+            "On. Turning it off asks for your password",
+        )
+    } else {
+        (
+            End::Switch {
+                on: false,
+                enabled: true,
+            },
+            "Off. Security alerts still arrive",
+        )
+    };
     // Turning it off asks first; turning it on starts a new log at once.
-    let switch = crate::ui::switch::switch_sized(&format!("{}-switch", "item-0-0"), "", on, true, crate::ui::button::Size::Md, t).label("Record sign-in activity").on_press(move |s: &mut State| {
-        if on {
+    let record = row(
+        "row-activity-record",
+        Row::new(&icons::ACTIVITY, "Record sign-in activity", end).description(says),
+        t,
+    )
+    .on_press(move |s: &mut State| {
+        if fixed_on {
+            s.settings.ask(crate::frames::settings::Intent::Web("privacy"));
+        } else if on {
             super::ask(s, Dialog::Code(CodeFor::StopActivity));
             form::focus(&mut s.account.form, Some(form::CURRENT_KEY));
         } else if let Some(source) = s.account.source.as_deref_mut() {
             source.start_activity();
         }
     });
-    let mut children = vec![
-        set::heading("Sign-in activity", sub, None, t),
-        // The row that opens the web page is the list's one control; the row with the switch is text around it.
-        (if fixed_on { crate::ui::settings_list::roving_list } else { crate::ui::settings_list::list })(
-            0,
-            None,
-            vec![if fixed_on {
-                // This source cannot stop it from here: the row opens the web page that can.
-                set::item(
-                    0,
-                    0,
-                    &Row::new(Lead::Icon(&icons::ACTIVITY), "Record sign-in activity")
-                        .sub("On. Turn it off on the web")
-                        .link(true),
-                    Vec::new(),
-                    t,
-                )
-                .on_press(|s: &mut State| s.settings.ask(crate::frames::settings::Intent::Web("privacy")))
-            } else {
-                set::item(
-                    0,
-                    0,
-                    &Row::new(Lead::Icon(&icons::ACTIVITY), "Record sign-in activity"),
-                    vec![switch],
-                    t,
-                )
-            }],
-            Some(if fixed_on {
-                "Opens the privacy page on the web, where recording can be turned off."
-            } else if on {
-                "Keeps the address and country of each sign-in and security change, so you can see if someone else got in."
-            } else {
-                "Off: nothing is recorded. Security alerts still arrive."
-            }),
-            t,
-        ),
-    ];
+    let mut body = vec![group(
+        "activity-record",
+        None,
+        vec![record],
+        if fixed_on {
+            Some("Opens the privacy page on the web, where recording can be turned off.")
+        } else if on {
+            Some("Keeps the address and country of each sign-in and security change, so you can see if someone else got in.")
+        } else {
+            None
+        },
+        t,
+    )];
     match periods {
-        None => children.push(fm::empty(
+        None => body.push(crate::ui::settings_grid::empty_card(
+            "activity-off",
             &icons::ACTIVITY,
             "Security logging is off",
             "Nothing new is recorded. What was recorded is deleted within 30 days.",
@@ -101,20 +191,18 @@ pub fn pane(source: &dyn AccountSource, f: &Form, dialog: Option<&Dialog>, t: &T
                     .iter()
                     .enumerate()
                     .map(|(i, e)| {
-                        set::item(
-                            p + 1,
-                            i,
-                            // Read as what happened, then when and where.
-                            &Row::new(Lead::Icon(event_icon(e.kind)), e.what.clone())
-                                .sub_mono(e.when_where.clone())
-                                .name(format!("{}, {}", e.what, e.when_where.replace(" · ", ", "))),
-                            Vec::new(),
+                        // Read as what happened; when ends the row, the country and address are its second line.
+                        let (when, rest) = split_when(&e.when_where);
+                        let end = when.map_or(End::None, End::Value);
+                        row(
+                            &format!("row-activity-{p}-{i}"),
+                            Row::new(event_icon(e.kind), e.what.clone(), end).description(rest),
                             t,
                         )
                     })
                     .collect();
-                children.push(crate::ui::settings_list::list(
-                    p + 1,
+                body.push(group(
+                    &format!("activity-{p}"),
                     Some(title),
                     rows,
                     (p + 1 == last).then_some(
@@ -125,7 +213,7 @@ pub fn pane(source: &dyn AccountSource, f: &Form, dialog: Option<&Dialog>, t: &T
             }
         }
     }
-    (set::pane(children, t), confirm)
+    (page(header, body, t), confirm)
 }
 
 /// "Turn off security logging?" asking the account password (DW-A78, drawn as the board's frame).
@@ -200,3 +288,7 @@ fn confirm_stop_with_password(ui: &mut AccountUi) -> Option<&'static str> {
     ui.dialog = None;
     None
 }
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

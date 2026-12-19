@@ -335,7 +335,7 @@ mod tests {
             let rgba = yuv420_to_rgba(&buf, planes(4, 2, 4), whole(4, 2), Matrix::Bt709, false).unwrap();
             assert_eq!(rgba.len(), 4 * 2 * 4);
             assert!(
-                rgba.chunks_exact(4).all(|px| px == [want, want, want, 255]),
+                rgba.as_chunks::<4>().0.iter().all(|px| *px == [want, want, want, 255]),
                 "luma {y}: {rgba:?}"
             );
         }
@@ -385,7 +385,7 @@ mod tests {
             ten_bit: true,
         };
         let rgba = yuv420_to_rgba(&buf, ten, whole(w, h), Matrix::Bt2020, false).unwrap();
-        assert!(rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]), "{rgba:?}");
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| *px == [255, 255, 255, 255]), "{rgba:?}");
     }
 
     #[test]
@@ -401,7 +401,7 @@ mod tests {
         let area = Area { x: 0, y: 0, w: 2, h: 2 };
         let rgba = yuv420_to_rgba(&buf, planes(4, 4, 8), area, Matrix::Bt709, false).unwrap();
         assert_eq!(rgba.len(), 2 * 2 * 4);
-        assert!(rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]), "{rgba:?}");
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| *px == [255, 255, 255, 255]), "{rgba:?}");
     }
 
     #[test]

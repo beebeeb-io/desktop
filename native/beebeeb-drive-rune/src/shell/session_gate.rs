@@ -66,7 +66,7 @@ fn needs_session(s: &State, event: &Event) -> bool {
         Event::Back => !app.in_settings() && !app.back_target().is_some_and(shows_without_session),
         Event::Forward => !app.forward_target().is_some_and(shows_without_session),
         Event::OpenDialog(Dialog::Conflict { .. }) => true,
-        Event::OpenDialog(Dialog::Shortcuts | Dialog::SyncOff) => false,
+        Event::OpenDialog(Dialog::Shortcuts | Dialog::SyncOff | Dialog::RestartSync) => false,
         // From outside the window (the b's menu, a link). While the gate is not Ready the route
         // machine keeps or drops it by its own rule; with the gate Ready a request that names a
         // file or a folder is not followed.

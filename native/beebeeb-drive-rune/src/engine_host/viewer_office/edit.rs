@@ -29,11 +29,12 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use beebeeb_engine::app::viewer_api::LocalCopy;
 use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
 
 use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, this_pc};
 use super::*;
-use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, Settled};
+use crate::frames::viewers::source::{Conflict, Keep, SaveOutcome, SavedAt, Settled, UnsentSave};
 
 /// What a save is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,12 +59,16 @@ struct Pending {
     /// The file is a document made here whose upload had not landed when it was opened (no version then): the save
     /// waits for that landing first.
     unlanded: bool,
+    /// When the person pressed Save (for `office save: total_ms`).
+    pressed: Instant,
 }
 
 /// A save answered "stored here, not sent yet": its recovery blob goes once the server has the version (w26, v5 bug 7:
 /// a save confirmed later left Restore/Discard to be offered again).
 struct Unconfirmed {
     file_id: String,
+    /// The version the save was made from: a version past it that is not this opening's own is another's (conflict).
+    base: i64,
     session: SessionGeneration,
     epoch: u64,
     pressed_at: i64,
@@ -95,7 +100,7 @@ pub(super) struct Work {
     creating: Option<Creating>,
     /// The revision of the document the save on its way was made from (the helper's, with its bytes): said to the
     /// window as `Settled::SavedRevision` just before the save's own answer.
-    revision: Option<u64>,
+    revision: Option<SavedAt>,
     /// The save's own answer, held back for one `settled` while its revision is said first.
     after_revision: Option<Settled>,
     made_tx: mpsc::Sender<Made>,
@@ -123,6 +128,32 @@ impl Work {
     /// A save waits for its bytes or its answer.
     pub(super) fn is_saving(&self) -> bool {
         self.saving.is_some()
+    }
+
+    /// The document was opened from the staged copy of a save that is waiting for its upload, and the opening `epoch`
+    /// carries that save on: its landing is told to the window as the landing of a save made here is
+    /// (`office_discard_when_landed`), and the drafts this PC kept before the save was made go now: the save holds
+    /// what they held, and the editor is on the save, so the banner would offer an older state of the document it
+    /// shows.
+    pub(super) fn note_unsent_save<E: ViewerEngine>(
+        &self,
+        engine: &E,
+        file_id: &str,
+        session: SessionGeneration,
+        epoch: u64,
+        staged: &StagedSave,
+    ) {
+        discard_blob_before(engine, session, file_id, staged.saved_at);
+        if let Ok(mut slot) = self.unconfirmed.lock() {
+            *slot = Some(Unconfirmed {
+                file_id: file_id.to_string(),
+                base: staged.base,
+                session,
+                epoch,
+                pressed_at: staged.saved_at,
+                last_look: Instant::now(),
+            });
+        }
     }
 }
 
@@ -175,10 +206,16 @@ fn unix_now() -> i64 {
 
 /// Drop `file_id`'s recovery blob, but only one kept before `pressed_at`: a blob kept after the person pressed Save may
 /// hold what was typed since, and that is not in the version the server confirmed. `true`: it went.
-fn discard_blob_before<E: ViewerEngine>(engine: &E, session: SessionGeneration, file_id: &str, pressed_at: i64) -> bool {
-    let older = engine
-        .recovery_list(session)
-        .is_ok_and(|all| all.iter().any(|entry| entry.file_id == file_id && entry.saved_at < pressed_at));
+fn discard_blob_before<E: ViewerEngine>(
+    engine: &E,
+    session: SessionGeneration,
+    file_id: &str,
+    pressed_at: i64,
+) -> bool {
+    let older = engine.recovery_list(session).is_ok_and(|all| {
+        all.iter()
+            .any(|entry| entry.file_id == file_id && entry.saved_at < pressed_at)
+    });
     older && engine.recovery_discard(session, file_id).is_ok()
 }
 
@@ -206,8 +243,18 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
             },
             Some(version),
         ),
+        // mac-254: durable here, uploading in the background: the same answer as stored-for-later; the draft stays until
+        // the landing (`office_discard_when_landed`).
         Ok(SaveEnd::Queued { base }) => (
             Settled::Queued {
+                body: placeholder(),
+                version: u32::try_from(base).unwrap_or(0),
+            },
+            Some(base),
+        ),
+        // mac-263: online, uploading now: said as uploading, never as the offline words.
+        Ok(SaveEnd::Uploading { base }) => (
+            Settled::Uploading {
                 body: placeholder(),
                 version: u32::try_from(base).unwrap_or(0),
             },
@@ -227,12 +274,23 @@ fn settle(saved: Result<SaveEnd, EditRefused>, id: &str, name: &str) -> (Settled
     }
 }
 
+/// The upload of the save the document was opened from has settled (landed, or met a newer version): it is no longer a
+/// save waiting for its upload.
+fn forget_unsent(shown: &mut Option<super::glue::Shown>, file_id: &str) {
+    if let Some(shown) = shown.as_mut().filter(|shown| shown.file_id == file_id) {
+        shown.staged = None;
+    }
+}
+
 impl<E: ViewerEngine> EngineViewerSource<E> {
     pub(in crate::engine_host::viewer) fn office_can_edit(&self, file_id: &str) -> bool {
         self.office_view(file_id).is_some_and(OfficeView::can_edit)
     }
 
-    pub(in crate::engine_host::viewer) fn office_guarded(&self, file_id: &str) -> Vec<beebeeb_office_protocol::office::DroppedPart> {
+    pub(in crate::engine_host::viewer) fn office_guarded(
+        &self,
+        file_id: &str,
+    ) -> Vec<beebeeb_office_protocol::office::DroppedPart> {
         self.office_view(file_id).map(OfficeView::guarded).unwrap_or_default()
     }
 
@@ -299,9 +357,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
 
     pub(in crate::engine_host::viewer) fn office_resolve_document(&mut self, file_id: &str, keep: Keep) -> SaveOutcome {
         match keep {
-            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it).
+            // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it). Its kept
+            // draft is dropped with it, once it is opened: nothing of what the person discarded is offered back.
             Keep::Theirs => match self.begin(file_id) {
-                Ok(file) => SaveOutcome::Opened(file),
+                Ok(file) => {
+                    self.office_discard_unsaved(file_id, "reopen");
+                    SaveOutcome::Opened(file)
+                }
                 Err(_) => SaveOutcome::Failed,
             },
             Keep::Mine => self.office_ask_save(file_id, 0, How::Mine),
@@ -314,7 +376,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     fn office_ask_save(&mut self, file_id: &str, base: i64, how: How) -> SaveOutcome {
         // A document made here is saved although it had no version when it was opened: its save waits for its upload.
         let facts = self.change_facts().map(|(opening, facts)| (opening.session, facts));
-        let unlanded = facts.is_some_and(|(session, facts)| facts.version == 0 && self.office_made_here(file_id, session));
+        let unlanded =
+            facts.is_some_and(|(session, facts)| facts.version == 0 && self.office_made_here(file_id, session));
         let writable = facts.is_some_and(|(_, facts)| facts.can_write && (facts.version > 0 || unlanded));
         let Some(stamp) = self.stamp_of(file_id).filter(|_| writable) else {
             return SaveOutcome::Failed;
@@ -327,10 +390,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if self.changes.busy || work.saving.is_some() || work.creating.is_some() {
             return SaveOutcome::Failed;
         }
-        let Some(request) = self
-            .office_view_mut(file_id)
-            .and_then(|view| view.save(Purpose::Save))
-        else {
+        let Some(request) = self.office_view_mut(file_id).and_then(|view| view.save(Purpose::Save)) else {
             return SaveOutcome::Failed;
         };
         self.office.work.saving = Some(Pending {
@@ -341,14 +401,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             request,
             pressed_at: unix_now(),
             unlanded,
+            pressed: Instant::now(),
         });
         // The file is not opened again while its save is on its way (`begin`), and the window says so (`saving`).
         self.changes.busy = true;
         SaveOutcome::Working
     }
 
-    /// A save stored here and not sent yet: once its upload has landed (the version the file is at is one of this
-    /// opening's own saves), its recovery blob goes. Looked at once a second, on the window's poll.
+    /// A save stored here and not sent yet: once ITS upload has landed (the engine says the version its own write
+    /// became), its recovery blob goes and the window is told that version. Looked at once a second, on the window's
+    /// poll, and not while a save is being made (the newer save's answer is the window's next word, and the version
+    /// the file is at meanwhile may be an earlier save's).
     fn office_discard_when_landed(&mut self, file_id: &str) {
         let Ok(mut slot) = self.office.work.unconfirmed.lock() else {
             return;
@@ -359,23 +422,105 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if unconfirmed.last_look.elapsed() < Duration::from_secs(1) {
             return;
         }
+        if self.changes.busy || self.office.work.saving.is_some() {
+            return;
+        }
         unconfirmed.last_look = Instant::now();
-        let (session, epoch, pressed_at) = (unconfirmed.session, unconfirmed.epoch, unconfirmed.pressed_at);
+        if !self.engine.has_session() {
+            *slot = None;
+            return;
+        }
+        // mac-274: the screen lock moved the session on while this save waited for its upload. The window's opening is
+        // rebound to the new turn (a new engine epoch, which holds none of the earlier saves), so the save is carried on
+        // under it the way an open of the staged copy does: the next Save goes after it, its landing is this opening's
+        // own (no conflict with the person's own save), and the landing is said as before.
+        let turn = self.engine.session_turn();
+        if unconfirmed.session != turn {
+            let Some(epoch) = self
+                .open
+                .as_ref()
+                .filter(|opening| opening.file_id == file_id && opening.session == turn)
+                .map(|opening| opening.epoch)
+            else {
+                *slot = None;
+                return;
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            match self.engine.local_for(file_id, check::MAX_INPUT_BYTES, &cancel, epoch) {
+                Ok(LocalCopy::Opened(copy)) if copy.staged.is_some_and(|staged| staged.continued) => {
+                    unconfirmed.session = turn;
+                    unconfirmed.epoch = epoch;
+                }
+                _ => {
+                    *slot = None;
+                    return;
+                }
+            }
+        }
+        let (session, epoch, pressed_at, base) = (
+            unconfirmed.session,
+            unconfirmed.epoch,
+            unconfirmed.pressed_at,
+            unconfirmed.base,
+        );
         if !(self.engine.has_session() && self.engine.session_turn() == session) {
             *slot = None;
             return;
         }
-        if self.engine.edit_facts(session, file_id, epoch).is_some_and(|facts| facts.own) {
+        let Some(facts) = self.engine.edit_facts(session, file_id, epoch) else {
+            return;
+        };
+        if self.office.work.after_revision.is_some() {
+            return;
+        }
+        // mac-263: the landing settles the window too, for the next `settled` (a landing is one answer at a time). The
+        // version is the one THIS save's own upload became (the engine's record of its write), never the version the
+        // file is at: while this save waits, that is the version of an earlier save of this opening, which is `own` too
+        // (docx save 3 of 5 said "saved as version 3" while the server gave it 4).
+        if let Some(version) = self
+            .engine
+            .save_landed(session, file_id, epoch)
+            .filter(|version| *version > base)
+        {
             discard_blob_before(&*self.engine, session, file_id, pressed_at);
             *slot = None;
+            self.office.work.after_revision = Some(Settled::Landed {
+                version: u32::try_from(version).unwrap_or(0),
+            });
+            forget_unsent(&mut self.office.shown, file_id);
+        } else if !facts.own && facts.version > base {
+            // The head moved past the base and is not this opening's own: the upload landed as a conflict.
+            *slot = None;
+            self.office.work.after_revision = Some(Settled::Conflict(Conflict {
+                from: String::new(),
+                at: hhmm(),
+                version: u32::try_from(facts.version).unwrap_or(0),
+            }));
+            forget_unsent(&mut self.office.shown, file_id);
         }
+    }
+
+    /// The open document was read from a save that this PC keeps and has not sent yet, and the editor says so (the
+    /// frame's `Ui::office_begin_edit`). `None`: it was not, or that save has settled.
+    pub(in crate::engine_host::viewer) fn office_unsent_save(&self, file_id: &str) -> Option<UnsentSave> {
+        self.office_view(file_id)?;
+        let staged = self.office.shown.as_ref()?.staged?;
+        Some(UnsentSave {
+            uploading: staged.uploading,
+        })
     }
 
     /// The save waiting for its bytes: the engine call starts when they are here, the save ends as not done when
     /// they never will be.
     pub(in crate::engine_host::viewer) fn office_pump_save(&mut self, file_id: &str) {
         self.office_discard_when_landed(file_id);
-        let Some(pending) = self.office.work.saving.as_ref().filter(|pending| pending.file_id == file_id) else {
+        let Some(pending) = self
+            .office
+            .work
+            .saving
+            .as_ref()
+            .filter(|pending| pending.file_id == file_id)
+        else {
             return;
         };
         let request = pending.request;
@@ -392,8 +537,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         match wait {
             SaveWait::Waiting => {}
             SaveWait::Failed => self.office_fail_save(),
-            SaveWait::Done(bytes, revision) => {
-                self.office.work.revision = Some(revision);
+            SaveWait::Done(bytes, revision, content) => {
+                self.office.work.revision = Some(SavedAt { revision, content });
                 self.office_start_save(bytes);
             }
         }
@@ -420,48 +565,63 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             how,
             pressed_at,
             unlanded,
+            pressed,
             ..
         } = pending;
+        let serialize_ms = pressed.elapsed().as_millis() as u64;
         let unconfirmed = self.office.work.unconfirmed.clone();
         let (session, epoch, name, id) = (stamp.session, stamp.epoch, stamp.name.clone(), file_id.clone());
         let started = self.spawn(&file_id, stamp, move |engine| {
+            // The save answers once it is durable on this PC (`SaveEnd::Uploading`): its line is printed then, the
+            // landing's (`office save: landed`) comes later from the engine. Numbers only.
+            let settle = |saved: Result<SaveEnd, EditRefused>, id: &str, name: &str| {
+                if matches!(saved, Ok(SaveEnd::Uploading { .. })) {
+                    let (encrypt_ms, _) = beebeeb_engine::app::viewer_edit_api::last_save_timing();
+                    let local_ms = pressed.elapsed().as_millis() as u64;
+                    eprintln!(
+                        "office save: total local_ms={local_ms} serialize_ms={serialize_ms} encrypt_ms={encrypt_ms} version=pending"
+                    );
+                    tracing::info!(local_ms, serialize_ms, encrypt_ms, "office save: stored on this computer");
+                }
+                settle(saved, id, name)
+            };
             let end = match how {
-            // A document made here, opened before its upload landed: saved from the version that upload became (a
-            // new file's first, 1; a file already past it answers Conflict). Not landed in time: said, nothing stored.
-            How::Save if unlanded => {
-                wait_until_landed(engine, session, &id, SAVE_LAND_WAIT);
-                match engine.edit_facts(session, &id, epoch) {
-                    Some(now) if now.version > 0 => {
-                        settle(engine.save_office(session, &id, &bytes, base.max(1), epoch), &id, &name)
+                // A document made here, opened before its upload landed: saved from the version that upload became (a
+                // new file's first, 1; a file already past it answers Conflict). Not landed in time: said, nothing stored.
+                How::Save if unlanded => {
+                    wait_until_landed(engine, session, &id, SAVE_LAND_WAIT);
+                    match engine.edit_facts(session, &id, epoch) {
+                        Some(now) if now.version > 0 => {
+                            settle(engine.save_office(session, &id, &bytes, base.max(1), epoch), &id, &name)
+                        }
+                        Some(_) => (Settled::Refused(NEW_NOT_SENT.to_string()), None),
+                        None => (Settled::Failed, None),
                     }
-                    Some(_) => (Settled::Refused(NEW_NOT_SENT.to_string()), None),
+                }
+                How::Save => settle(engine.save_office(session, &id, &bytes, base, epoch), &id, &name),
+                // Mine becomes the newest version: saved from the version the file is at now.
+                How::Mine => match engine.edit_facts(session, &id, epoch) {
+                    Some(now) => settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name),
                     None => (Settled::Failed, None),
+                },
+                // Mine next to theirs, under this PC's name. The copy is another file: what the view holds of this one
+                // does not move.
+                How::Both => {
+                    let at = hhmm();
+                    match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at) {
+                        Ok(copy) => (
+                            Settled::Saved {
+                                id: copy.id,
+                                name: copy.name,
+                                body: placeholder(),
+                                version: 1,
+                                at,
+                            },
+                            None,
+                        ),
+                        Err(_) => (Settled::Failed, None),
+                    }
                 }
-            }
-            How::Save => settle(engine.save_office(session, &id, &bytes, base, epoch), &id, &name),
-            // Mine becomes the newest version: saved from the version the file is at now.
-            How::Mine => match engine.edit_facts(session, &id, epoch) {
-                Some(now) => settle(engine.save_office(session, &id, &bytes, now.version, epoch), &id, &name),
-                None => (Settled::Failed, None),
-            },
-            // Mine next to theirs, under this PC's name. The copy is another file: what the view holds of this one
-            // does not move.
-            How::Both => {
-                let at = hhmm();
-                match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at) {
-                    Ok(copy) => (
-                        Settled::Saved {
-                            id: copy.id,
-                            name: copy.name,
-                            body: placeholder(),
-                            version: 1,
-                            at,
-                        },
-                        None,
-                    ),
-                    Err(_) => (Settled::Failed, None),
-                }
-            }
             };
             match end.0 {
                 // The server confirmed it: the file's recovery blob is not needed any more.
@@ -470,10 +630,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 // Stored here only: the blob stays until the version is known to be in Beebeeb
                 // (`office_discard_when_landed`).
-                Settled::Queued { .. } => {
+                Settled::Queued { .. } | Settled::Uploading { .. } => {
                     if let Ok(mut slot) = unconfirmed.lock() {
                         *slot = Some(Unconfirmed {
                             file_id: id.clone(),
+                            base,
                             session,
                             epoch,
                             pressed_at,
@@ -562,7 +723,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             Some(request) => match creating.view.save_wait(request) {
                 SaveWait::Waiting => Step::Wait,
                 SaveWait::Failed => Step::Fail,
-                SaveWait::Done(bytes, _) => Step::Go(bytes),
+                SaveWait::Done(bytes, ..) => Step::Go(bytes),
             },
         };
         match step {
@@ -576,26 +737,28 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 // The template's session is over: its bytes are here.
                 let creating = self.office.work.creating.take()?;
                 let (engine, tx) = (self.engine.clone(), self.office.work.made_tx.clone());
-                let started = std::thread::Builder::new().name("viewer-office-create".into()).spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let id = engine.create_office(
-                            creating.session,
-                            creating.folder.as_deref(),
-                            &creating.name,
-                            &bytes,
-                        )?;
-                        wait_until_landed(&*engine, creating.session, &id, CREATE_LAND_WAIT);
-                        Ok(id)
-                    }))
-                    .unwrap_or(Err(EditRefused::Failed));
-                    let _ = tx.send(Made {
-                        session: creating.session,
-                        account: creating.account,
-                        result,
-                        bytes,
+                let started = std::thread::Builder::new()
+                    .name("viewer-office-create".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let id = engine.create_office(
+                                creating.session,
+                                creating.folder.as_deref(),
+                                &creating.name,
+                                &bytes,
+                            )?;
+                            wait_until_landed(&*engine, creating.session, &id, CREATE_LAND_WAIT);
+                            Ok(id)
+                        }))
+                        .unwrap_or(Err(EditRefused::Failed));
+                        let _ = tx.send(Made {
+                            session: creating.session,
+                            account: creating.account,
+                            result,
+                            bytes,
+                        });
+                        engine.wake();
                     });
-                    engine.wake();
-                });
                 if started.is_err() {
                     log("viewer: could not start the worker for a new document");
                     self.changes.busy = false;
@@ -625,7 +788,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let _ = tx.send(Ok((session, bytes)));
+        let _ = tx.send(Ok((session, bytes, None)));
         shown.inbox = Some(rx);
         self.engine.wake();
     }
@@ -683,8 +846,20 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let settled = self.take_settled(file_id)?;
         // A save that landed (or is stored here to be sent) says first which revision it holds: what was typed after
         // the bytes were taken stays unsaved in the window.
-        let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. });
-        match self.office.work.revision.take() {
+        let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. });
+        let revision = self.office.work.revision.take();
+        // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
+        if let Some(saved) = &revision {
+            let answer = match settled {
+                Settled::Saved { .. } => SaveAnswer::Landed,
+                Settled::Queued { .. } | Settled::Uploading { .. } => SaveAnswer::Queued,
+                _ => SaveAnswer::NotLanded,
+            };
+            if let Some(view) = self.office_view_mut(file_id) {
+                view.save_answered(saved.content, answer);
+            }
+        }
+        match revision {
             Some(revision) if landed => {
                 self.office.work.after_revision = Some(settled);
                 Some(Settled::SavedRevision(revision))
@@ -722,6 +897,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 body: Body::OfficeState(_),
                 version,
             } => Settled::Queued {
+                body: view.body_now(),
+                version,
+            },
+            Settled::Uploading {
+                body: Body::OfficeState(_),
+                version,
+            } => Settled::Uploading {
                 body: view.body_now(),
                 version,
             },

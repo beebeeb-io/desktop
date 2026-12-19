@@ -137,6 +137,10 @@ pub struct DesktopConfig {
     /// Preview format (`HEIC` or `JPEG`). Missing reads as HEIC.
     #[serde(default = "default_preview_format")]
     pub preview_format: String,
+    /// Cap of the local preview store on this PC, in bytes (dm-154). Absent reads as the default, `preview_store::default_cap_bytes`
+    /// of this disk. Not in `DesktopSettings`: only `set_preview_store_cap_for` writes it, so a settings save never touches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_store_cap_bytes: Option<u64>,
 
     // ── Task 0090 — selective sync (SelectiveSync.tsx) ─────────────
     //
@@ -458,6 +462,7 @@ impl Default for DesktopConfig {
             photo_previews: true,
             preview_size: default_preview_size(),
             preview_format: default_preview_format(),
+            preview_store_cap_bytes: None,
             excluded_folder_ids: None,
             known_folder_backup: Vec::new(),
             known_folder_source: std::collections::BTreeMap::new(),

@@ -62,6 +62,14 @@ pub(super) fn timestamp_ms(entry: &serde_json::Value) -> i64 {
 pub struct BackupSnapshot {
     pub seq_id: i64,
     by_parent: std::collections::HashMap<String, Vec<serde_json::Value>>,
+    /// dm-111: built from the local state DB (names already open, no content records): the rows by parent, and the
+    /// ids the mirror holds.
+    local: Option<LocalTree>,
+}
+
+struct LocalTree {
+    by_parent: std::collections::HashMap<String, Vec<BackupChild>>,
+    known: std::collections::HashSet<String>,
 }
 
 impl BackupSnapshot {
@@ -76,8 +84,51 @@ impl BackupSnapshot {
                 by_parent.entry(parent.to_string()).or_default().push(node);
             }
         }
-        Self { seq_id, by_parent }
+        Self {
+            seq_id,
+            by_parent,
+            local: None,
+        }
     }
+
+    /// dm-111: the tree the local mirror holds, current to op cursor `seq_id`. A row's `path` ends in its name.
+    pub fn from_local(seq_id: i64, rows: Vec<(String, String, Option<String>, bool, i64, i64)>) -> Self {
+        let mut by_parent: std::collections::HashMap<String, Vec<BackupChild>> = Default::default();
+        let mut known = std::collections::HashSet::new();
+        for (id, path, parent, is_folder, size, updated_secs) in rows {
+            known.insert(id.clone());
+            let Some(parent) = parent else { continue };
+            let name = local_name(&path);
+            by_parent.entry(parent).or_default().push(BackupChild {
+                id,
+                name,
+                is_folder,
+                size: size.max(0) as u64,
+                uploaded_at_ms: updated_secs.saturating_mul(1000),
+                chunk_count: 0,
+                record: None,
+            });
+        }
+        Self {
+            seq_id,
+            by_parent: Default::default(),
+            local: Some(LocalTree { by_parent, known }),
+        }
+    }
+
+    /// Does this snapshot know `id` as an item (a local one holds only what the mirror has)? A remote one is whole.
+    pub fn knows(&self, id: &str) -> bool {
+        self.local.as_ref().is_none_or(|local| local.known.contains(id))
+    }
+}
+
+/// The last segment of a mirror row's local path: Windows paths end in a name after a `\\`, others after a `/`.
+fn local_name(path: &str) -> Option<String> {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    path.rsplit(separators)
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
 }
 
 /// A snapshot row's stamp. The snapshot carries no `uploaded_at` (RE3-a), and `created_at`/`updated_at` are not the
@@ -111,7 +162,18 @@ impl EngineBridge {
     }
 
     /// RE3-a: the account's whole live tree in ONE request (`GET /sync/snapshot`), for a full listing of a backup.
+    ///
+    /// dm-111: built from the local state DB when it holds a tree (no request at all); the server's snapshot only
+    /// when the mirror was never bootstrapped or `remote` asks for it.
     pub async fn backup_snapshot(&self) -> Result<BackupSnapshot, EngineError> {
+        if let Ok(Some((cursor, rows))) = self.db().backup_tree_rows() {
+            return Ok(BackupSnapshot::from_local(cursor, rows));
+        }
+        self.backup_snapshot_remote().await
+    }
+
+    /// The server's snapshot (`GET /sync/snapshot`): for a backup folder the local mirror does not hold.
+    pub async fn backup_snapshot_remote(&self) -> Result<BackupSnapshot, EngineError> {
         let snapshot = self.backup_api().sync_snapshot_for_backup().await?;
         Ok(BackupSnapshot::new(snapshot.seq_id, snapshot.nodes))
     }
@@ -119,6 +181,9 @@ impl EngineBridge {
     /// The live children of `parent` in `snapshot`, names opened on this device. A snapshot is whole, so this is
     /// complete.
     pub fn backup_children_in(&self, snapshot: &BackupSnapshot, parent: &str) -> Vec<BackupChild> {
+        if let Some(local) = &snapshot.local {
+            return local.by_parent.get(parent).cloned().unwrap_or_default();
+        }
         snapshot.by_parent.get(parent).map_or_else(Vec::new, |rows| {
             rows.iter()
                 .filter_map(|row| Some(self.backup_child(row["id"].as_str()?, row, snapshot_stamp_ms(row))))
@@ -320,5 +385,22 @@ impl EngineBridge {
             .await?;
         tracing::info!(file_id = %id, "backup: file moved");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod local_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_matches_by_its_server_name_whatever_its_local_path_looks_like() {
+        let row = |path: &str| ("f1".to_string(), path.to_string(), Some("p".to_string()), false, 1, 1);
+        let snapshot = BackupSnapshot::from_local(1, vec![row("Backups/dev/report.txt")]);
+        let kids = &snapshot.local.as_ref().unwrap().by_parent["p"];
+        assert_eq!(kids[0].name.as_deref(), Some("report.txt"));
+        let windows = local_name("C:\\Users\\sam\\Beebeeb\\Backups\\dev\\report.txt");
+        if cfg!(windows) {
+            assert_eq!(windows.as_deref(), Some("report.txt"));
+        }
     }
 }

@@ -132,6 +132,90 @@ impl SettingsPane {
     }
 }
 
+/// The seven pages of the settings sidebar (variant A, `design/desktop-settings-2026-12`): Account opens from the
+/// account head, the other six are the sidebar's rows. Every [`SettingsPane`] route belongs to one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    Account,
+    Security,
+    General,
+    Notifications,
+    Sync,
+    Storage,
+    Backups,
+}
+
+impl SettingsPage {
+    pub const ALL: [SettingsPage; 7] = [
+        SettingsPage::Account,
+        SettingsPage::Security,
+        SettingsPage::General,
+        SettingsPage::Notifications,
+        SettingsPage::Sync,
+        SettingsPage::Storage,
+        SettingsPage::Backups,
+    ];
+
+    /// The six rows of the sidebar in their three groups, separated by space and without labels:
+    /// you, the app, your files (A-security-1440).
+    pub const GROUPS: [&'static [SettingsPage]; 3] = [
+        &[SettingsPage::Security],
+        &[SettingsPage::General, SettingsPage::Notifications],
+        &[SettingsPage::Sync, SettingsPage::Storage, SettingsPage::Backups],
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsPage::Account => "Account",
+            SettingsPage::Security => "Security",
+            SettingsPage::General => "General",
+            SettingsPage::Notifications => "Notifications",
+            SettingsPage::Sync => concat!("Sync and ", beebeeb_engine::file_manager!()),
+            SettingsPage::Storage => "Storage",
+            SettingsPage::Backups => "Backups",
+        }
+    }
+
+    pub fn icon(self) -> &'static rune::Icon {
+        use crate::theme::icons_settings as ic;
+        match self {
+            SettingsPage::Account => &ic::PEOPLE,
+            SettingsPage::Security => &ic::SHIELD,
+            SettingsPage::General => &ic::GEAR,
+            SettingsPage::Notifications => &ic::BELL,
+            SettingsPage::Sync => &ic::SYNC,
+            SettingsPage::Storage => &ic::DATABASE,
+            SettingsPage::Backups => &ic::CLOCK,
+        }
+    }
+
+    /// The page a route belongs to (a sub-page lights its parent page).
+    pub fn of(pane: SettingsPane) -> SettingsPage {
+        match pane {
+            SettingsPane::Account => SettingsPage::Account,
+            SettingsPane::Security | SettingsPane::DevicesAndSessions => SettingsPage::Security,
+            SettingsPane::General => SettingsPage::General,
+            SettingsPane::Notifications => SettingsPage::Notifications,
+            SettingsPane::SyncAndFileExplorer | SettingsPane::Bandwidth => SettingsPage::Sync,
+            SettingsPane::Storage | SettingsPane::ThumbnailsAndPreviews => SettingsPage::Storage,
+            SettingsPane::Backups => SettingsPage::Backups,
+        }
+    }
+
+    /// The route that shows this page.
+    pub fn pane(self) -> SettingsPane {
+        match self {
+            SettingsPage::Account => SettingsPane::Account,
+            SettingsPage::Security => SettingsPane::Security,
+            SettingsPage::General => SettingsPane::General,
+            SettingsPage::Notifications => SettingsPane::Notifications,
+            SettingsPage::Sync => SettingsPane::SyncAndFileExplorer,
+            SettingsPage::Storage => SettingsPane::Storage,
+            SettingsPage::Backups => SettingsPane::Backups,
+        }
+    }
+}
+
 /// An item's id as the engine gives it. Opaque here.
 pub type ItemId = String;
 
@@ -243,6 +327,8 @@ pub enum Dialog {
     /// A sync start was refused: what happened and how to fix it, where a fix exists (Q3 of the sync-start
     /// contract; no board frame). Its words are the shell's refusal (`Shell::sync_off`).
     SyncOff,
+    /// "Restart sync" (A-sync-restart): asks before the sync engine restarts. Empty until its page task fills it.
+    RestartSync,
 }
 
 /// What the main window shows right now.
@@ -326,6 +412,8 @@ pub struct AppMachine {
     /// The sign-in window holds a screen that must be seen over an open gate (DW-A08, "Approved"):
     /// the engine opens the session before the request's answer reaches the window.
     sign_in_hold: bool,
+    /// How many levels deep the open settings page is (0: a page, 1: a sub-page), as its lane says.
+    settings_depth: u8,
 }
 
 impl AppMachine {
@@ -345,7 +433,14 @@ impl AppMachine {
             dialog: None,
             pending: None,
             sign_in_hold: false,
+            settings_depth: 0,
         }
+    }
+
+    /// The open settings page is a sub-page (`depth` > 0): Esc is then the page's to take, one level up, and only a
+    /// page closes settings. The lane that draws the page keeps this in step (`ui::settings_shell::report_depth`).
+    pub fn set_settings_depth(&mut self, depth: u8) {
+        self.settings_depth = depth;
     }
 
     pub fn gate(&self) -> GateState {
@@ -505,7 +600,15 @@ impl AppMachine {
     }
 
     fn escape(&mut self) -> Outcome {
-        if self.dialog.take().is_some() || self.settings.take().is_some() {
+        if self.dialog.take().is_some() {
+            return Outcome::Changed;
+        }
+        // Inside a sub-page Esc goes up one level first: the lane that draws the page does it (`ui::settings_shell::esc_up`),
+        // and says so here (`set_settings_depth`). Unchanged hands the key to that lane.
+        if self.settings.is_some() && self.settings_depth > 0 {
+            return Outcome::Unchanged;
+        }
+        if self.settings.take().is_some() {
             return Outcome::Changed;
         }
         if self.current.item.is_some() {

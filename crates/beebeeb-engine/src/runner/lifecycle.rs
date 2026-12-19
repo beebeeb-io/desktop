@@ -557,8 +557,11 @@ pub(super) fn spawn_startup_guard(sync_root: PathBuf) {
     let generation = crate::unknown_check::STARTUP_GUARD.begin();
     let guard_root = sync_root;
     tokio::spawn(async move {
-        let pass =
-            tokio::task::spawn_blocking(move || crate::windows_cf::guard_unknown_placeholders(&guard_root, generation));
+        // Win-27: then, once per state database, the repair of the copies 0.9.x left with a zero tail.
+        let pass = tokio::task::spawn_blocking(move || {
+            crate::windows_cf::guard_unknown_placeholders(&guard_root, generation);
+            crate::windows_cf::repair_zero_tail::repair_once(&guard_root);
+        });
         if let Err(e) = pass.await {
             crate::unknown_check::STARTUP_GUARD.abandon(generation);
             tracing::warn!(error = %e, "unknown-content guard panicked; freeing stays held until the next start");
