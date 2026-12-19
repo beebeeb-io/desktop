@@ -129,12 +129,15 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
         Ok(SyncStart::Started),
         "the engine starts (its registration is refused)"
     );
+    let t0 = Instant::now();
+    let confirmed = common::wait_until(30, || {
+        // The runner's 401 is a suspicion; `GET /auth/me` (401 here) confirms it, as the session watcher asks.
+        s.engine.confirm_suspected_refusal_for_test();
+        s.engine.account_session_refused()
+    });
+    println!("DBG confirmed={confirmed} after {:?}; routes: {:?}", t0.elapsed(), s.fake.routes());
     assert!(
-        common::wait_until(30, || {
-            // The runner's 401 is a suspicion; `GET /auth/me` (401 here) confirms it, as the session watcher asks.
-            s.engine.confirm_suspected_refusal_for_test();
-            s.engine.account_session_refused()
-        }),
+        confirmed,
         "ONE refused device registration, confirmed by /auth/me, marks the session ended (routes: {:?})",
         s.fake.routes()
     );
