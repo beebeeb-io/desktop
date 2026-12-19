@@ -75,6 +75,8 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
             CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS,
         )
         .map_err(|e| anyhow::anyhow!("CfOpenFileWithOplock (resize): {e}"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        oplock_break::fire(oplock_break::When::AfterOpen, path);
 
         let metadata = CF_FS_METADATA {
             BasicInfo: FILE_BASIC_INFO {
@@ -124,6 +126,8 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
         if let (Some(win32), Some(_)) = (win32, pin) {
             let _ = crate::windows_cf::poison::set_pin(win32, CF_PIN_STATE_UNSPECIFIED);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        let other_open = oplock_break::fire(oplock_break::When::AfterReference, path);
         // Out of sync: emptied only when it holds nothing (read through the handle; unreadable is not nothing).
         let holds_nothing = || {
             win32
@@ -153,6 +157,10 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
         }
 
         CfCloseHandle(handle);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(other_open) = other_open {
+            let _ = other_open.join();
+        }
         if let Some(pin) = pin_lost
             && !crate::windows_cf::poison::set_pin_by_path(path, pin)
         {
@@ -189,4 +197,62 @@ enum ResizeRefused {
     Dehydrate(windows::core::Error),
     /// Out of sync with bytes on disk.
     HoldsChange,
+}
+
+/// Test seam: the other open that breaks the exclusive oplock (a scanner or the indexer opening the file; the
+/// windows-latest runner of desktop PR 518, 2026-12-19: `0x80070006` from the update). Armed per thread, as the pin
+/// seams of `poison` are: the resize runs on the test's own thread.
+#[cfg(any(test, feature = "test-support"))]
+pub mod oplock_break {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::thread::JoinHandle;
+
+    /// Where in the resize the other open comes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum When {
+        /// Right after the open: the oplock is broken before the handle is referenced, so it cannot be.
+        AfterOpen,
+        /// Right after the handle is referenced: the break is pending while the update runs.
+        AfterReference,
+    }
+
+    thread_local! {
+        static ARMED: Cell<Option<(When, u32)>> = const { Cell::new(None) };
+    }
+
+    /// The next `times` resizes on this thread get the other open at `when`.
+    pub fn arm(when: When, times: u32) {
+        ARMED.set(Some((when, times)));
+    }
+
+    /// How many of the armed breaks are still to come.
+    pub fn left() -> u32 {
+        ARMED.get().map_or(0, |(_, n)| n)
+    }
+
+    /// Make the other open if one is armed for `when`. `AfterOpen`: it is done when this returns. `AfterReference`:
+    /// it is pending, and the thread is returned to be joined once the reference is released.
+    pub(super) fn fire(when: When, path: &Path) -> Option<JoinHandle<()>> {
+        let (armed, times) = ARMED.get()?;
+        if armed != when || times == 0 {
+            return None;
+        }
+        ARMED.set(Some((armed, times - 1)));
+        let path = path.to_path_buf();
+        let other = std::thread::spawn(move || {
+            let _ = std::fs::File::open(&path);
+        });
+        match when {
+            When::AfterOpen => {
+                let _ = other.join();
+                None
+            }
+            When::AfterReference => {
+                // Long enough for the open to have reached the oplock.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Some(other)
+            }
+        }
+    }
 }

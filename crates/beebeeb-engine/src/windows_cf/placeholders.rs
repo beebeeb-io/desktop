@@ -46,6 +46,8 @@ pub use create::{create_placeholder, create_placeholder_with, entry_name_at};
 // The resize to a decrypted length (win-32), in its own file under the size ratchet.
 #[path = "placeholder_resize.rs"]
 mod resize;
+#[cfg(any(test, feature = "test-support"))]
+pub use resize::oplock_break;
 pub use resize::resize_placeholder;
 
 /// Remove the on-disk Cloud Files placeholder at `path` as part of reconciling a

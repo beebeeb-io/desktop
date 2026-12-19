@@ -115,3 +115,44 @@ fn win32_no_resize_path_uses_the_lossy_order() {
     assert!(!body.contains("CF_UPDATE_FLAG_NONE"));
     assert!(!body.contains("update(CF_UPDATE_FLAG_MARK_IN_SYNC)"));
 }
+
+/// Another open of the file breaks the exclusive oplock of the resize's handle (a scanner, the indexer: the
+/// windows-latest runner, desktop PR 518, 2026-12-19, `0x80070006` from the update of a freed copy). The resize
+/// opens the file again and the copy gets its size.
+fn freed_copy(r: &Root, name: &str) -> std::path::PathBuf {
+    let path = r.root.join(name);
+    std::fs::write(&path, vec![8u8; 9000]).unwrap();
+    placeholders::convert_to_in_sync_placeholder(&path, "qa-freed").unwrap();
+    assert!(placeholders::dehydrate_placeholder(&path).unwrap() > 0);
+    path
+}
+
+fn resized_and_still_empty(path: &std::path::Path) {
+    assert_eq!(size(path), 17);
+    assert_eq!(placeholders::placeholder_in_sync(path), Some(true));
+    assert_eq!(bits(path) & RECALL, RECALL, "still nothing on disk");
+}
+
+#[test]
+fn win32_an_oplock_broken_before_the_handle_is_referenced_is_opened_again() {
+    let r = Root::connected();
+    let path = freed_copy(&r, "broken-open.docx");
+    placeholders::oplock_break::arm(placeholders::oplock_break::When::AfterOpen, 1);
+
+    placeholders::resize_placeholder(&path, 17).unwrap();
+
+    assert_eq!(placeholders::oplock_break::left(), 0, "the other open was made");
+    resized_and_still_empty(&path);
+}
+
+#[test]
+fn win32_an_oplock_broken_while_the_update_runs_does_not_fail_the_update() {
+    let r = Root::connected();
+    let path = freed_copy(&r, "broken-update.docx");
+    placeholders::oplock_break::arm(placeholders::oplock_break::When::AfterReference, 1);
+
+    placeholders::resize_placeholder(&path, 17).unwrap();
+
+    assert_eq!(placeholders::oplock_break::left(), 0, "the other open was made");
+    resized_and_still_empty(&path);
+}
