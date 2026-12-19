@@ -35,7 +35,7 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
     const NORMAL: u8 = 0;
     const ME_500: u8 = 1; // `GET /api/v1/auth/me` is answered 500
     const ME_DROPPED: u8 = 2; // `GET /api/v1/auth/me` hangs up
-    const DEVICE_401: u8 = 3; // the device registration is answered 401
+    const DEVICE_401: u8 = 3; // the device registration, and every other call with a token, is answered 401
     const SILENT: u8 = 4; // every call with a token waits (until `release`), as a server that never answers
 
     let mode = Arc::new(AtomicU8::new(NORMAL));
@@ -51,9 +51,10 @@ fn a_refused_session_is_a_signed_out_app_at_once() {
                 match mode.load(Ordering::SeqCst) {
                     ME_500 if route == "GET /api/v1/auth/me" => Reply::error(500, "boom"),
                     ME_DROPPED if route == "GET /api/v1/auth/me" => Reply::hang_up(),
-                    DEVICE_401 if route == "POST /api/v1/clients/devices" || route == "GET /api/v1/auth/me" => {
-                        Reply::error(401, "unauthorized")
-                    }
+                    // A refused session is refused on every call that carries it, as Beebeeb answers. Were the pulls
+                    // answered 200, the first one would clear the runner's suspicion (the registration's 401) within
+                    // ~100 ms, and a slow machine's poll below would find nothing left to confirm (CI run 50494043529).
+                    DEVICE_401 if req.bearer().is_some() => Reply::error(401, "unauthorized"),
                     SILENT if req.bearer().is_some() => {
                         let until = Instant::now() + Duration::from_secs(90);
                         while !release.load(Ordering::SeqCst) && Instant::now() < until {
