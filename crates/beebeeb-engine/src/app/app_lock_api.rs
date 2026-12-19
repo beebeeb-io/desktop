@@ -223,7 +223,7 @@ fn screen_proof(proof: &AppLockProof) -> ScreenProof {
     }
 }
 
-/// App lock while the person never chose: OFF on every platform (Guus 12-15: "app lock: Off; on if the user turns it
+/// App lock while the person never chose: OFF on every platform (the owner 12-15: "app lock: Off; on if the user turns it
 /// on"). Core's `flows::app_lock_default` said on (off only on a Mac without Touch ID); this engine no longer asks it,
 /// so a first run does not raise a Windows Hello prompt. A stored `1` (the person turned it on) is untouched.
 pub(crate) const APP_LOCK_WHEN_NEVER_CHOSEN: bool = false;

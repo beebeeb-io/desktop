@@ -229,7 +229,7 @@ fn on_a_mac_without_touch_id_app_lock_is_off_until_the_person_turns_it_on() {
     );
 }
 
-/// win-22 (Guus 12-15: "app lock: Off; on if the user turns it on"): a person who never chose has app lock OFF on
+/// win-22 (the owner 12-15: "app lock: Off; on if the user turns it on"): a person who never chose has app lock OFF on
 /// every computer, whatever Touch ID says now or said before and whatever mark is stored; nothing is written for it;
 /// only the person's own choice (or an entry already stored as on) turns it on.
 #[test]

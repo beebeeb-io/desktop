@@ -126,7 +126,7 @@ impl std::fmt::Debug for Viewing {
 }
 
 /// What the viewer says of a photo whose stored preview is older or smaller than the account's setting asks for
-/// (DW-0605 chip + DW-0608 pill; undrawn, built as Guus's 2026-12-04 line says).
+/// (DW-0605 chip + DW-0608 pill; undrawn, built as the owner's 2026-12-04 line says).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OlderPreview {
     /// Another person's photo: only its owner can make a better preview. The notice only.

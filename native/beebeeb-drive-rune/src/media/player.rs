@@ -1037,7 +1037,7 @@ mod opening_tests {
 
     use super::*;
 
-    /// Guus's file: 367 MB, a phone `.MOV` with its index at the end.
+    /// the owner's file: 367 MB, a phone `.MOV` with its index at the end.
     const LEN: u64 = 367_000_000;
 
     /// The wall clock, still until a test moves it.

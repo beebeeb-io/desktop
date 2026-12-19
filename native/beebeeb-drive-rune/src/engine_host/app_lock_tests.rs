@@ -46,7 +46,7 @@ impl Prompts {
     }
 }
 
-/// App lock is off until the person turns it on (win-22, Guus 12-15); turning it on asks nothing. For the tests of a
+/// App lock is off until the person turns it on (win-22, the owner 12-15); turning it on asks nothing. For the tests of a
 /// lock that is on.
 fn lock_on(engine: &TestEngine) {
     engine.set_app_lock_for(engine.session_turn(), true, None).unwrap();

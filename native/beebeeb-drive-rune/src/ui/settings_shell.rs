@@ -959,7 +959,7 @@ mod settings_flow_tests {
             assert_eq!(shape(need(n) + 60.0).1, n);
         }
         // Two cards fit from 914 pt of room on; wider stays two, never three, and the column is as wide as the
-        // room up to CONTENT_MAX_W (Guus 12-03: at most 2 cards wide).
+        // room up to CONTENT_MAX_W (the owner 12-03: at most 2 cards wide).
         for (window, want) in [
             (1000.0, 1),
             (1400.0, 2),
