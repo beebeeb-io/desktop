@@ -943,13 +943,13 @@ impl StateDb {
     /// the server may not know the item yet: a 404 for its rename is "not yet", not a refusal.
     pub fn has_queued_create_for(&self, file_id: &str, parent_id: Option<&str>) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        Ok(conn.query_row(
+        conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM operation_queue
                WHERE kind IN ('create_folder', 'upload_file')
                  AND (file_id = ?1 OR (?2 IS NOT NULL AND file_id = ?2)))",
             params![file_id, parent_id],
             |r| r.get::<_, bool>(0),
-        )?)
+        )
     }
     /// Task 2204 S0.3: an op `handle_rename` queued for this file is still queued (parked
     /// included): the row's path and parent are the local truth, ahead of the server's.

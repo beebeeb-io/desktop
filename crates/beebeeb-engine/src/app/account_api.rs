@@ -245,10 +245,9 @@ impl<C: CredentialStores> Engine<C> {
     /// other failure (offline, a 5xx, an answer that does not read) leaves it as it is. Decided from the call's
     /// kind, never from an error's text.
     fn note_account_call(&self, failed_as: Option<AccountCallError>) {
-        match failed_as {
-            None => self.acct.auth_health.note_result(None),
-            // Confirmed before it is noted (`note_for_session`).
-            Some(_) => {}
+        // A failure is confirmed before it is noted (`note_for_session`).
+        if failed_as.is_none() {
+            self.acct.auth_health.note_result(None)
         }
     }
 

@@ -652,7 +652,8 @@ fn shell_key_exists(id: &str) -> bool {
     }
 }
 
-/// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]).
+/// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]). Only the tests call it.
+#[cfg(test)]
 pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider: &SyncProvider) -> anyhow::Result<()> {
     let registered = existing_shell_registration(sync_root, provider);
     register_shell_sync_root_inner(sync_root, provider, false, registered)

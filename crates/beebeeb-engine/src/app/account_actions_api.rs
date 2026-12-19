@@ -243,9 +243,10 @@ impl<C: CredentialStores> Engine<C> {
             return self.confirm_account_refusal(session);
         }
         self.acct
-            .while_session_is(&self.writes, session, |_| match failed_as {
-                None => self.acct.auth_health.note_result(None),
-                Some(_) => {}
+            .while_session_is(&self.writes, session, |_| {
+                if failed_as.is_none() {
+                    self.acct.auth_health.note_result(None)
+                }
             })
             .is_some()
     }
