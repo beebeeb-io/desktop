@@ -8,6 +8,8 @@ required: successful earlier binaries must not conceal a later build failure.
 A shrinking suite fails too. `scripts/cargo-test-floors.txt` (or `--floors`) gives a floor per test binary and
 OS: a binary named there that executes fewer tests than its floor fails the run. `--expect <header part>` names a
 binary that must be in the log at all (a crate with no library, such as the native app, has no other anchor).
+`--allow-empty <header part>` names a binary that may execute zero tests on this run's OS because its whole file is
+OS-gated (e.g. `#![cfg(unix)]` on Windows). It must still be in the log, and it only excuses that one binary.
 """
 
 import argparse
@@ -50,8 +52,9 @@ def normalize_binary_header(header):
     return re.sub(r"build/[^/]+/[0-9a-f]+/out/", "deps/", header)
 
 
-def check(log, cargo_exit_code, floors=(), expected=(), retried_ok=False, allow_skip=()):
+def check(log, cargo_exit_code, floors=(), expected=(), retried_ok=False, allow_skip=(), allow_empty=()):
     seen_expected = set()
+    seen_allow_empty = set()
     all_headers = []
     current = None
     current_normalized = None
@@ -102,7 +105,11 @@ def check(log, cargo_exit_code, floors=(), expected=(), retried_ok=False, allow_
                 raise ValueError(f"inconsistent or filtered count in {current}")
             named = [part for part in expected if part in current_normalized]
             seen_expected.update(named)
-            empty_allowed = current.startswith(("Running unittests src/main.rs (", "Doc-tests ")) and not named
+            excused = [part for part in allow_empty if part in current_normalized]
+            seen_allow_empty.update(excused)
+            empty_allowed = (
+                current.startswith(("Running unittests src/main.rs (", "Doc-tests ")) and not named
+            ) or bool(excused)
             if executed == 0 and not empty_allowed:
                 raise ValueError(f"zero executed tests in {current}")
             for part, floor in floors:
@@ -115,6 +122,9 @@ def check(log, cargo_exit_code, floors=(), expected=(), retried_ok=False, allow_
             current_normalized = None
     if current is not None:
         raise ValueError(f"missing result for {current}")
+    unseen = [part for part in allow_empty if part not in seen_allow_empty]
+    if unseen:
+        raise ValueError(f"--allow-empty binary not in the log: {', '.join(unseen)}")
     missing = [part for part in expected if part not in seen_expected]
     if missing:
         found = "; ".join(all_headers) if all_headers else "(none)"
@@ -214,6 +224,20 @@ def self_test():
         ("allow-skip: a named skip that filtered nothing", good, allow2, "filtered nothing"),
         ("allow-skip: a named test that ran anyway", skipped + f"test {skip_a} ... ok\n", allow2, "ran although"),
     ]
+    # fin-07d: an OS-gated test file (tests/finder_calls_under_listing_load.rs is #![cfg(unix)]) runs 0 tests on Windows.
+    gated_header = "Running tests/finder_calls_under_listing_load.rs (target/debug/deps/finder_calls_under_listing_load-123.exe)"
+    gated_zero = good + fixture(gated_header, 0)
+    gated_part = "tests/finder_calls_under_listing_load.rs ("
+    empty_cases = [
+        # (name, log, extra args, expected error)
+        ("allow-empty: the named OS-gated binary runs zero tests", gated_zero, ["--allow-empty", gated_part], None),
+        ("allow-empty: the same log without the flag still fails", gated_zero, [], "zero executed tests in " + gated_header),
+        ("allow-empty: the named binary may also run tests", good + fixture(gated_header, 1), ["--allow-empty", gated_part], None),
+        ("allow-empty: another empty binary is not excused", gated_zero + fixture("Running tests/other.rs (target/debug/deps/other-1.exe)", 0),
+         ["--allow-empty", gated_part], "zero executed tests in Running tests/other.rs"),
+        ("allow-empty: the named binary missing from the log", good, ["--allow-empty", gated_part], "--allow-empty binary not in the log"),
+        ("allow-empty: the empty library is not excused", fixture(lib, 0) + fixture(gated_header, 0), ["--allow-empty", gated_part], "zero executed tests in " + lib),
+    ]
     cases = [
         ("positive per-binary counts", good, 0, None),
         ("Windows CRLF, paths and ANSI", good.replace("/", "\\").replace("\n", "\r\n").replace("Running", "\x1b[32mRunning\x1b[0m"), 0, None),
@@ -249,7 +273,7 @@ def self_test():
             if error is None and "4 harnesses; 5 executed tests" not in run.stdout:
                 raise AssertionError(f"{name}: per-binary aggregation failed: {run.stdout}")
             print(f"PASS {name}: guard exit {run.returncode}" + (f"; {run.stderr.strip()}" if error else ""))
-        for name, log, extra, error in skip_cases:
+        for name, log, extra, error in skip_cases + empty_cases:
             path.write_text(log, encoding="utf-8")
             run = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), str(path), "--cargo-exit-code", "0",
@@ -274,7 +298,7 @@ def self_test():
                 raise AssertionError(f"{name}: expected exit {expected} / {error!r}, "
                                      f"got {run.returncode}\n{run.stdout}\n{run.stderr}")
             print(f"PASS {name}: guard exit {run.returncode}" + (f"; {run.stderr.strip()}" if error else ""))
-    print(f"Self-test: {len(cases) + len(floor_cases) + len(skip_cases)} passed; 0 failed")
+    print(f"Self-test: {len(cases) + len(floor_cases) + len(skip_cases) + len(empty_cases)} passed; 0 failed")
 
 
 def main():
@@ -287,6 +311,9 @@ def main():
     parser.add_argument("--os", default=this_os(), help="whose floors apply (default: this machine's)")
     parser.add_argument("--expect", action="append", default=[], metavar="HEADER_PART",
                         help="a test binary that must be in the log, by a part of its 'Running ...' header")
+    parser.add_argument("--allow-empty", action="append", default=[], metavar="HEADER_PART",
+                        help="a test binary whose whole file is OS-gated and so runs zero tests on this OS (repeatable); "
+                             "it must still be in the log, and only it may be empty")
     parser.add_argument("--retried-ok", action="store_true",
                         help="accept failures and a non-zero cargo exit (task 2448: the CI retry script already "
                              "confirmed they pass); the binary, floor and count checks still apply")
@@ -302,7 +329,8 @@ def main():
         try:
             floors = read_floors(args.floors, args.os) if args.floors.exists() else []
             check(args.log.read_text(encoding="utf-8"), args.cargo_exit_code, floors, args.expect,
-                  retried_ok=args.retried_ok, allow_skip=tuple(args.allow_skip))
+                  retried_ok=args.retried_ok, allow_skip=tuple(args.allow_skip),
+                  allow_empty=tuple(args.allow_empty))
         except (ValueError, OSError) as error:
             print(f"FAIL: {error}", file=sys.stderr)
             return 1
