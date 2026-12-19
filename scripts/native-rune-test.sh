@@ -29,7 +29,9 @@ for package in json.load(sys.stdin)["packages"]:
             print(target["name"])
 ' "$held") || exit 1
 
-args=(--bins --examples)
+# No --examples: with an explicit target list cargo would also RUN each example in test mode (bench_large includes the
+# whole app too: another ~4,000-test run). Plain `cargo test` only builds them; the clippy and check steps cover them.
+args=(--bins)
 for t in $others; do args+=(--test "$t"); done
 : > "$log"
 status=0
