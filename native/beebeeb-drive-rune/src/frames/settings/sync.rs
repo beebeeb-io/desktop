@@ -452,10 +452,8 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         symbol(c.icon, c.red, t),
         t,
     );
-    if !off {
-        if let Some(p) = progress {
-            summary = summary.child(progress_bar(p, t));
-        }
+    if !off && let Some(p) = progress {
+        summary = summary.child(progress_bar(p, t));
     }
     body.push(summary);
 
