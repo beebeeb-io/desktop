@@ -195,6 +195,21 @@ pub(super) fn check_password(ui: &mut AccountUi) -> Option<&'static str> {
     match source.step_up(Password::from_field(&f.current.text), Purpose::DeleteAccount) {
         Ok(confirmation) => {
             f.confirmation = Some(confirmation);
+            // Without two-factor there is no code to ask (the server asks one only of a 2FA account, and takes
+            // the request without): the password step sends the link.
+            if !source.two_factor().on {
+                f.code = rune::TextEdit::new("").secure().revealed(true);
+                match send_link(ui) {
+                    Some(frame) => return Some(frame),
+                    // Beebeeb wants a code after all (what we know of the account was stale): ask for it.
+                    None if ui.form.confirmation.is_some() => {
+                        ui.form.problem = None;
+                        ui.pane = Pane::DeleteFactor;
+                        return Some("DW-A80");
+                    }
+                    None => return None,
+                }
+            }
             ui.pane = Pane::DeleteFactor;
             Some("DW-A80")
         }
