@@ -57,6 +57,9 @@ pub enum SignInProblem {
     LockedHint,
     /// DW-A20.
     Offline,
+    /// A gateway in front of the API said the API is down (502, 503, 504): this PC is online, Beebeeb is not
+    /// reachable. Said as that (item 15b), not as "You're offline".
+    Unreachable,
     /// DW-A21.
     RateLimited {
         seconds: u32,
@@ -98,6 +101,8 @@ pub enum HelloOutcome {
     /// Added by the lock lane: no prompt could be shown (Windows Hello is not set up, not present, or turned off
     /// on this PC). The lock screen then offers the password.
     Unavailable,
+    /// The person chose the prompt's own "Use Password": the lock screen opens its account-password screen.
+    UsePassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +143,8 @@ pub enum TwoFactorProblem {
     /// The partial sign-in ran out: back to the password.
     Expired,
     Offline,
+    /// A gateway said the API is down (item 15b): see [`SignInProblem::Unreachable`].
+    Unreachable,
     RateLimited,
     Other,
 }
@@ -151,6 +158,8 @@ pub enum PhraseProblem {
     },
     TooManyTries,
     Offline,
+    /// A gateway said the API is down (item 15b): see [`SignInProblem::Unreachable`].
+    Unreachable,
     Other,
 }
 
@@ -261,6 +270,9 @@ pub enum ScreenPasswordOutcome {
     },
     LocalCheckOff,
     OfflineNoRecord,
+    /// A gateway in front of the API said the API is down: nothing was checked or counted, the screen stays locked
+    /// (item 15b: said as "Beebeeb can't be reached", not as a failed check).
+    ServerDown,
     /// The account must sign in again to finish its upgrade: the vault level's password screen follows.
     AccountUpgradeNeeded,
     /// The server ended the session: the vault is closed and its password screen follows.

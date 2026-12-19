@@ -58,6 +58,7 @@ pub mod backup_devices_api;
 pub(crate) mod credential_stores;
 mod owed_online;
 mod session_revoke;
+mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
@@ -88,6 +89,9 @@ pub mod setup_api;
 pub mod speed_test_api;
 // Storage use and quota from the server.
 mod new_file_api;
+// The Files window's changes on a Mac, through the Finder-write queue.
+#[cfg(target_os = "macos")]
+pub mod queued_files_api;
 mod storage_usage_api;
 pub mod support_bundle_api;
 // A link to one of the account's files, for the native Files window's Copy link.
@@ -103,6 +107,8 @@ pub mod state_owner;
 pub mod transfer_limits_api;
 pub mod trash_api;
 mod thumb_cache_api;
+mod preview_store_api;
+pub mod preview_grade_api;
 // What uploads, Try again on one, and the cancel of a new file's upload, for the native Files window.
 pub mod downloads_api;
 pub mod uploads_api;
@@ -268,6 +274,9 @@ pub struct Engine<C: CredentialStores> {
     accounts: Accounts,
     acct: Arc<AccountRuntime>,
     runtime: tokio::runtime::Runtime,
+    /// dm-125: the runtime a person's open downloads on, built at the first open: its tasks never queue behind the
+    /// sync's and the backup's uploads on `runtime`.
+    open_runtime: std::sync::OnceLock<tokio::runtime::Runtime>,
     client: reqwest::Client,
     /// The session tokens this process still owes the server a logout for (LD-0028): sign-out records into it, the
     /// engine start and the network coming back pay from it.
@@ -293,8 +302,16 @@ pub struct Engine<C: CredentialStores> {
     plan: Arc<Mutex<PlanKnown>>,
     /// Items moved to or from Trash through this handle (`trash_api`), for a window that keeps a Trash count.
     trash_moves: AtomicU64,
+    /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
+    no_thumbnail: photos_api::NoThumbnailSeen,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
     lock_flow: Mutex<beebeeb_api::flows::LockFlow>,
+    /// How a Mac's host is asked whether Touch ID can confirm the person now, for the app lock's default
+    /// (`app_lock_api`); `None`: nobody said, and it is every other device.
+    mac_touch: std::sync::RwLock<Option<lock_password_api::MacTouchProbe>>,
+    /// Touch ID confirmed at some time in this run of the app (`app_lock_api`): kept here too, for a store that would
+    /// not take the mark.
+    touch_seen: std::sync::atomic::AtomicBool,
     /// What a window reads without waiting ([`Engine::view`]); `host` writes the engine's reports into it.
     view: Arc<ViewCell>,
     /// The user id the server named for the session: from the profile at a sign-in, from the record beside the stored
@@ -326,6 +343,8 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<Self, String> {
         // A test build keeps its list in memory, one per handle: the machine's own store is never touched and one
         // test's owed token is never paid to another test's server.
+        #[cfg(test)]
+        crate::test_sandbox::raise_fd_limit();
         #[cfg(test)]
         let owed = Arc::new(crate::keychain::owed_revocations::OwedRevocations::with_backend(Box::new(
             crate::keychain::owed_revocations::MemoryOwed::default(),
@@ -391,6 +410,7 @@ impl<C: CredentialStores> Engine<C> {
             accounts,
             acct,
             runtime,
+            open_runtime: std::sync::OnceLock::new(),
             client,
             owed,
             transition: tokio::sync::Mutex::new(()),
@@ -402,7 +422,10 @@ impl<C: CredentialStores> Engine<C> {
             session_watch_started: AtomicBool::new(false),
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
+            no_thumbnail: photos_api::NoThumbnailSeen::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
+            mac_touch: std::sync::RwLock::new(None),
+            touch_seen: std::sync::atomic::AtomicBool::new(false),
             view,
             session_user_id: Mutex::new(None),
             recent_searches_due: Mutex::default(),
@@ -588,12 +611,19 @@ impl<C: CredentialStores> Engine<C> {
             // A new password step replaces a half-done one: its challenge, stretch and held recovery go first.
             self.forget_half_done_sign_in();
             let email = account_binding::canonical_email(email);
-            let legs = password::password_legs(
-                |req| auth_transport::send_to(&self.config.api_base, &self.client, None, req),
-                &email,
-                &password,
+            // The legs as a whole end after the network's own bound: a person waiting is told Beebeeb cannot be reached
+            // (a proxy holds the request: this computer is online), not left on "Unlocking vault" (each request also
+            // ends after 30 s, which is "offline": no answer at all).
+            let legs = tokio::time::timeout(
+                SIGN_IN_LEGS_WITHIN,
+                password::password_legs(
+                    |req| auth_transport::send_to(&self.config.api_base, &self.client, None, req),
+                    &email,
+                    &password,
+                ),
             )
             .await
+            .unwrap_or_else(|_| Err(auth_transport::UNREACHABLE.to_string()))
             .map_err(|code| self.problem(&code))?;
             // The server accepted this password: stretch it for the screen lock's check record (`lock_password_api`).
             self.stretch_for_sign_in(&email, &password);
@@ -958,6 +988,7 @@ impl<C: CredentialStores> Engine<C> {
                 view.offline = false;
                 view.reported = None;
                 view.last_check_at = None;
+                view.left = None;
             });
             let (token, key) = keys;
             *slot = Some(EngineRunner::spawn(
@@ -1033,6 +1064,18 @@ impl<C: CredentialStores> Engine<C> {
             self.stop_holding_step().await
         });
         self.publish();
+        stopped
+    }
+
+    /// mac-282: the stop for a quit. The runner's teardown skips the final heartbeat and the peer waits (the process
+    /// ends right after), then the stop is the normal one. Each phase is timed on stderr and in the log.
+    pub fn stop_for_quit(&self) -> SyncStop {
+        crate::runner::mark_quitting();
+        let started = std::time::Instant::now();
+        let stopped = self.stop();
+        let ms = started.elapsed().as_millis() as u64;
+        eprintln!("beebeeb shell: quit: runner teardown + stop took {ms} ms");
+        tracing::info!(ms, "quit: runner teardown + stop");
         stopped
     }
 
@@ -1124,7 +1167,14 @@ impl<C: CredentialStores> Engine<C> {
         {
             let _ = self.stop_proofs().await; // Not ended in time: its seat refuses starts, the sign-out goes on.
             if unfinished_sign_out::a_task_may_hold_the_keys(&self.acct, self.stop_holding_step().await) {
-                return Err(account_binding::ENGINE_STOP_UNCONFIRMED.to_string());
+                // A session Beebeeb already refuses (it answered 401: a password change, a sign-out elsewhere, an
+                // expiry) has nothing a task could still do with it: the stop that was not confirmed in time is
+                // forced, not a refusal (a person must not be stuck on a dead session). Every other session keeps
+                // the rule: an unconfirmed stop deletes nothing.
+                if !self.account_session_refused() {
+                    return Err(account_binding::ENGINE_STOP_UNCONFIRMED.to_string());
+                }
+                tracing::warn!("sign-out: the engine stop was not confirmed, and the session is already refused; going on");
             }
             // Past the gate (a refused sign-out deletes nothing), the session still in memory: its recent searches.
             let _ = self.delete_own_recent_searches_at_session_end(self.acct.session_generation());
@@ -1134,6 +1184,7 @@ impl<C: CredentialStores> Engine<C> {
             self.wipe_office_recovery_at_session_end();
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
+            self.wipe_preview_store_at_session_end();
             let mut vault = self.vault();
             let token = vault
                 .session_token()
@@ -1226,6 +1277,9 @@ impl<C: CredentialStores> Engine<C> {
 }
 
 /// The server's record of the account behind `token` (`GET /api/v1/auth/me`). The body is never passed on.
+/// The password legs' whole bound: the network's own (`auth_transport::client_for`), over both requests.
+const SIGN_IN_LEGS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn fetch_profile(client: &reqwest::Client, base: &str, token: &str) -> Result<AccountProfile, String> {
     let response = client
         .get(format!("{base}/api/v1/auth/me"))
@@ -1233,6 +1287,9 @@ async fn fetch_profile(client: &reqwest::Client, base: &str, token: &str) -> Res
         .send()
         .await
         .map_err(|_| auth_transport::OFFLINE.to_string())?;
+    if password::is_gateway_down(response.status().as_u16()) {
+        return Err(auth_transport::UNREACHABLE.to_string());
+    }
     if !response.status().is_success() {
         return Err("session_not_verified".to_string());
     }

@@ -985,6 +985,7 @@ fn refused_reasons_are_fixed_and_distinct() {
         Refused::TooManyPages,
         Refused::PageCountMismatch,
         Refused::BadPageSize,
+        Refused::BadPictureSize,
         Refused::TooManySheets,
         Refused::SheetTooLarge,
         Refused::NameTooLong,
@@ -1014,12 +1015,33 @@ fn refused_reasons_are_fixed_and_distinct() {
     }
 }
 
+#[test]
+fn open_of_a_picture_carries_a_size_the_check_accepts() {
+    use crate::office::PictureKind;
+    let open = |kind, max_px| Open { kind, doc: OUT, max_px };
+    let pic = DocKind::Picture(PictureKind::Heic);
+    for ok in [1, 2048, MAX_PICTURE_PX] {
+        assert_eq!(check_open(&open(pic, Some(ok))), Ok(()), "{ok}");
+    }
+    for bad in [0, MAX_PICTURE_PX + 1, 4000, u32::MAX] {
+        assert_eq!(check_open(&open(pic, Some(bad))), Err(Refused::BadPictureSize), "{bad}");
+    }
+    assert_eq!(check_open(&open(pic, None)), Err(Refused::BadPictureSize), "no size");
+    assert_eq!(check_open(&open(DocKind::Docx, None)), Ok(()));
+    assert_eq!(check_open(&open(DocKind::Docx, Some(10))), Err(Refused::BadPictureSize));
+    // On the wire a picture's frame without its size does not decode.
+    let mut frame = open(pic, Some(3840)).encode().unwrap();
+    assert_eq!(Open::decode(&frame).unwrap().max_px, Some(3840));
+    frame.truncate(frame.len() - 4);
+    assert!(Open::decode(&frame).is_err());
+}
+
 // ---- The editor's checks ---------------------------------------------------------------------------------------
 
 mod edit_checks {
     use super::*;
     use crate::office::{
-        Clip, Dirty, EditKind, Edited, LayoutList, ListKind, Marks, ParaStyle, PageRect, RectPt, SaveReady, SavedInto,
+        Clip, Dirty, EditKind, Edited, LayoutList, ListKind, Marks, PageRect, ParaStyle, RectPt, SaveReady, SavedInto,
         TextAlign,
     };
 
@@ -1038,6 +1060,7 @@ mod edit_checks {
 
     fn edited() -> Edited {
         Edited {
+            content: 0,
             revision: 3,
             caret: Some(inside()),
             selection: vec![inside(), rect(1, 0.0, 0.0, 3200.0, 100.0)],
@@ -1105,14 +1128,14 @@ mod edit_checks {
             },
         ];
         let bad = [
-            rect(2, 0.0, 0.0, 1.0, 1.0),                   // a page the document does not have
-            rect(0, 595.0, 0.0, 10.0, 1.0),                // past the right edge
-            rect(0, 0.0, 841.0, 1.0, 10.0),                // past the bottom
-            rect(0, -1.0, 0.0, 1.0, 1.0),                  // negative x
-            rect(0, 0.0, -1.0, 1.0, 1.0),                  // negative y
-            rect(0, 0.0, 0.0, -1.0, 1.0),                  // negative width
-            rect(0, 0.0, 0.0, 1.0, -1.0),                  // negative height
-            rect(0, f32::MAX, 0.0, f32::MAX, 1.0),         // overflowing sum
+            rect(2, 0.0, 0.0, 1.0, 1.0),           // a page the document does not have
+            rect(0, 595.0, 0.0, 10.0, 1.0),        // past the right edge
+            rect(0, 0.0, 841.0, 1.0, 10.0),        // past the bottom
+            rect(0, -1.0, 0.0, 1.0, 1.0),          // negative x
+            rect(0, 0.0, -1.0, 1.0, 1.0),          // negative y
+            rect(0, 0.0, 0.0, -1.0, 1.0),          // negative width
+            rect(0, 0.0, 0.0, 1.0, -1.0),          // negative height
+            rect(0, f32::MAX, 0.0, f32::MAX, 1.0), // overflowing sum
         ];
         for make in makers {
             for r in bad {
@@ -1163,12 +1186,7 @@ mod edit_checks {
 
     #[test]
     fn edited_refuses_bad_cells_and_slides() {
-        let cell = |row, col, rows, cols| {
-            vec![(
-                0,
-                CellRange { row, col, rows, cols },
-            )]
-        };
+        let cell = |row, col, rows, cols| vec![(0, CellRange { row, col, rows, cols })];
         let mut e = edited();
         for bad in [
             cell(0, 0, 0, 1),
@@ -1193,6 +1211,7 @@ mod edit_checks {
     #[test]
     fn save_ready_is_held_to_the_save_cap() {
         let ready = |len| SaveReady {
+            content: 0,
             token: 1,
             len,
             revision: 5,

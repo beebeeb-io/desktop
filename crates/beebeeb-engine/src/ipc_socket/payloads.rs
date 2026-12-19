@@ -10,6 +10,38 @@ pub fn file_entry_payload_for_db(
     // Spec §5.3: the row and the queue come from ONE read, so the predicate never
     // sees a row from before a landing beside a queue from after it.
     let read = db.item_presentation(&entry.file_id);
+    file_entry_payload_from_read(db, entry, parent_identifier, read, None, None, None)
+}
+
+/// mac-261: the payload of a row a listing read together with its presentation, child count and parent
+/// status (`StateDb::fp_container_rows`), so building it takes no further lock for a row outside Backups.
+pub(super) fn file_entry_payload_from_listed(
+    db: &crate::state_db::StateDb,
+    row: &crate::state_db::fp_listing::FpListedRow,
+    parent_identifier: &str,
+    tree: &crate::backup_protect::BackupsTree,
+) -> FileProviderItemPayload {
+    file_entry_payload_from_read(
+        db,
+        &row.entry,
+        parent_identifier,
+        Ok(Some(row.presentation.clone())),
+        row.child_count,
+        Some(row.parent_trashing),
+        Some(tree),
+    )
+}
+
+/// The one payload builder. The `known` arguments are what a listing already read; `None` reads them here.
+fn file_entry_payload_from_read(
+    db: &crate::state_db::StateDb,
+    entry: &crate::state_db::FileEntry,
+    parent_identifier: &str,
+    read: rusqlite::Result<Option<crate::state_db::ItemPresentation>>,
+    known_child_count: Option<i64>,
+    known_parent_trashing: Option<bool>,
+    known_tree: Option<&crate::backup_protect::BackupsTree>,
+) -> FileProviderItemPayload {
     builder_seam();
     // §9.1: a Finder upload that has not parked keeps the item writable and not evictable
     // (ITEM.h:531-533). A Trashing row keeps its trash presentation (m-8).
@@ -92,16 +124,24 @@ pub fn file_entry_payload_for_db(
         payload.created_at = payload.modified_at;
     }
     if entry.is_dir() {
-        payload.child_item_count = Some(db.child_item_count(&entry.file_id).unwrap_or(0));
+        payload.child_item_count = Some(match known_child_count {
+            Some(count) => count,
+            None => db.child_item_count(&entry.file_id).unwrap_or(0),
+        });
     }
     // Task 1698 (trash ruling): a Trashing row that is TOP of trash (its
     // parent row is not itself Trashing) is presented under the SYSTEM trash
     // container, wherever it used to live. Children of a trashed folder keep
     // their real parent so the trash view mirrors the server trash's shape.
-    if entry.status == crate::state_db::FileStatus::Trashing && !parent_row_is_trashing(db, entry) {
+    if entry.status == crate::state_db::FileStatus::Trashing
+        && !known_parent_trashing.unwrap_or_else(|| parent_row_is_trashing(db, entry))
+    {
         payload.parent_identifier = FP_TRASH_APPLE.to_string();
     }
-    crate::backup_protect::with_own_backups(|own| apply_protection(db, own, entry, &mut payload));
+    // A row outside every Backups tree is never protected: skip the per-row read of the roots.
+    if known_tree.is_none_or(|tree| tree.below_root(&entry.path).is_some()) {
+        crate::backup_protect::with_own_backups(|own| apply_protection(db, own, entry, &mut payload));
+    }
     payload
 }
 
@@ -320,6 +360,13 @@ pub(super) fn file_status_string(status: &crate::state_db::FileStatus) -> &'stat
         crate::state_db::FileStatus::Error => "error",
         crate::state_db::FileStatus::Trashing => "trashing",
     }
+}
+
+/// Whether the row at `path` has a file name at all. A row whose server name never decrypted has an empty path;
+/// Finder is never given such an item: the File Provider framework ends the extension's process on an item with an
+/// empty file name (`__FILEPROVIDER_BAD_ITEM_MISSING_FILENAME__`), failing every call in flight.
+pub(super) fn has_file_name(path: &str) -> bool {
+    !filename_from_path(path).is_empty()
 }
 
 pub(super) fn filename_from_path(path: &str) -> String {

@@ -49,7 +49,8 @@ pub(crate) struct Presence {
 }
 
 impl Presence {
-    /// On this app's engine.
+    /// On this app's engine. (Tests build theirs with `from_fns`, without the process-wide Windows fence: win-30.)
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn of_engine<C: CredentialStores + 'static>(engine: Arc<Engine<C>>) -> Arc<Self> {
         let stops = engine.clone();
         Arc::new(Self {

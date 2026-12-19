@@ -230,6 +230,13 @@ impl FpChangeKind {
     }
 }
 
+/// How the change log names the TOP level as the parent a MOVE left (`old_parent_id`), where a writer knows the item was
+/// there: the File Provider's own name for its root container. The extension's materialized-set filter reads it as the
+/// root (always held), the root container's own change enumeration sees the item go, and a signal for the move is never
+/// skipped for it (fix-all 2, item 12: a file moved from the top into a folder Finder never listed was dropped at
+/// both). A plain `None` still means "no parent known": a new row is logged before its parent is written.
+pub const FP_LOG_TOP: &str = "NSFileProviderRootContainerItemIdentifier";
+
 /// One change-log row returned by [`StateDb::list_file_changes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
@@ -1032,6 +1039,9 @@ pub struct LandingOutcome {
     pub parked_successors: Vec<(String, ParkReason)>,
     /// Successors the chain step gave the produced version.
     pub resolved_successors: usize,
+    /// Drive-complete win-04: the copy in the sync folder held this write's bytes (its `place_writes` record, taken
+    /// by this landing): those bytes are now the agreed content of the version that landed.
+    pub place_held_the_write: bool,
 }
 
 /// What a snapshot node's version did to the row (spec §6.3.2, the fill and the raise).

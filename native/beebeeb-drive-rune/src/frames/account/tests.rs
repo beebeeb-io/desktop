@@ -5,9 +5,9 @@
 use super::source::{AccountSource, BoardAccount, Password, ProductState, Purpose, Refused};
 use super::{Dialog, Pane};
 use crate::frames::settings::Intent;
-use crate::shell::app::{Screen, SettingsPane};
+use crate::shell::app::{Event, Screen, SettingsPane};
 use crate::shell::host;
-use crate::{State, init, view};
+use crate::{init, view, State};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 /// A window showing board frame `frame`.
@@ -48,6 +48,11 @@ pub(super) fn name(rt: &Runtime<State>, key: &str) -> String {
     info(rt, key).label.unwrap_or_default()
 }
 
+/// What a kit part of a row says: the text of `<row>-<part>` (`title`, `desc`, `value`).
+pub(super) fn part(rt: &Runtime<State>, row: &str, part: &str) -> String {
+    says(rt, &format!("{row}-{part}"))
+}
+
 /// Lets leaving elements finish leaving: Rune keeps them in the tree while they animate out.
 pub(super) fn settle(rt: &mut Runtime<State>) {
     rt.frame(0.016);
@@ -85,8 +90,14 @@ pub(super) fn tab_to(rt: &mut Runtime<State>, target: &str) {
 /// Focus the row keyed `item-<L>-<I>` the way a person does: Tab to it, or, in a roving list (one Tab stop),
 /// Tab into the list and arrow down to it.
 pub(super) fn row_to(rt: &mut Runtime<State>, target: &str) {
-    let list = target.rsplit_once('-').map(|(l, _)| format!("{l}-")).expect("item-<L>-<I>");
-    let is_row = |k: &str| k.strip_prefix(list.as_str()).is_some_and(|i| i.chars().all(|c| c.is_ascii_digit()));
+    let list = target
+        .rsplit_once('-')
+        .map(|(l, _)| format!("{l}-"))
+        .expect("item-<L>-<I>");
+    let is_row = |k: &str| {
+        k.strip_prefix(list.as_str())
+            .is_some_and(|i| i.chars().all(|c| c.is_ascii_digit()))
+    };
     // A plain list: every row its own Tab stop.
     for _ in 0..80 {
         if find(rt, target).is_some_and(|e| e.focused) {
@@ -96,7 +107,11 @@ pub(super) fn row_to(rt: &mut Runtime<State>, target: &str) {
     }
     // A roving list: its one stop, then the arrows.
     for _ in 0..80 {
-        let now = rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key);
+        let now = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key);
         if now.as_deref() == Some(target) {
             return;
         }
@@ -157,7 +172,27 @@ pub(super) fn asked(rt: &Runtime<State>) -> Vec<Intent> {
 
 #[test]
 fn every_built_frame_renders_and_names_no_city_and_no_provider() {
-    assert_eq!(super::FRAMES.len(), 39, "the frames this lane built");
+    // The table is the board's frames and each page's own scenes: count what is registered, not a number.
+    use super::scenes as s;
+    let registered = super::BOARD_FRAMES.len()
+        + [
+            s::account::SCENES.len(),
+            s::activity::SCENES.len(),
+            s::approve::SCENES.len(),
+            s::delete::SCENES.len(),
+            s::forms::SCENES.len(),
+            s::passkeys::SCENES.len(),
+            s::security_overview::SCENES.len(),
+            s::sessions::SCENES.len(),
+            s::two_factor::SCENES.len(),
+        ]
+        .iter()
+        .sum::<usize>();
+    assert_eq!(super::FRAMES.len(), registered, "the frames this lane built");
+    let mut ids: Vec<&str> = super::FRAMES.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), registered, "every frame has its own id");
     for (frame, _) in super::FRAMES {
         let rt = runtime(frame);
         assert!(find(&rt, "caption-bar").is_some(), "{frame}: the same window");
@@ -192,23 +227,29 @@ fn the_settings_sidebar_leads_to_the_three_sections_and_back() {
     assert!(crate::frames::settings::scene("DW-0701", &mut state));
     let mut rt = window(state);
     for (row, want, title) in [
-        ("Account-row", SettingsPane::Account, "Account"),
-        ("Security-row", SettingsPane::Security, "Sign-in and security"),
-        (
-            "Devices and sessions-row",
-            SettingsPane::DevicesAndSessions,
-            "Devices and sessions",
-        ),
+        ("settings-account-head", SettingsPane::Account, "Account"),
+        ("Security-row", SettingsPane::Security, "Security"),
     ] {
         click(&mut rt, row);
         assert_eq!(section(&rt), Some(want), "{row}");
         assert_eq!(says(&rt, "set-title"), title);
         assert_eq!(info(&rt, row).role, "link");
     }
+    // Devices and sessions is a sub-page of Security: a route, no sidebar row; it lights Security.
+    rt.update(|s, _| {
+        crate::shell::host::dispatch(s, Event::OpenSettings(SettingsPane::DevicesAndSessions));
+    });
+    settle(&mut rt);
+    assert_eq!(section(&rt), Some(SettingsPane::DevicesAndSessions));
+    assert_eq!(says(&rt, "set-title"), "Devices and sessions");
+    assert!(
+        info(&rt, "Security-row").fill.a > 0.0,
+        "Security is lit under its sub-page"
+    );
     // And out again: another lane's section, then Drive.
     click(&mut rt, "General-row");
     assert_eq!(section(&rt), Some(SettingsPane::General));
-    click(&mut rt, "Account-row");
+    click(&mut rt, "settings-account-head");
     key(&mut rt, Key::Escape);
     assert_eq!(section(&rt), None, "Esc goes back to Drive");
 }
@@ -216,64 +257,93 @@ fn the_settings_sidebar_leads_to_the_three_sections_and_back() {
 #[test]
 fn account_says_who_is_signed_in_and_the_phrase_row_is_text() {
     let mut rt = runtime("DW-A51");
-    assert_eq!(says(&rt, "item-0-0-title"), "Anna Visser");
-    assert_eq!(says(&rt, "item-0-1-title"), "anna@northwind.studio");
+    assert_eq!(part(&rt, "row-account-name", "value"), "Anna Visser");
+    assert_eq!(part(&rt, "row-account-email", "value"), "anna@northwind.studio");
     // The recovery row reads 'Master key, shown once at sign-up'; it is not a button.
-    let phrase = info(&rt, "item-1-0");
+    let phrase = info(&rt, "row-account-master-key");
     assert_eq!(phrase.role, "listitem");
-    assert_eq!(phrase.label.as_deref(), Some("Master key, shown once at sign-up"));
+    assert_eq!(
+        phrase.label.as_deref(),
+        Some(part(&rt, "row-account-master-key", "title").as_str())
+    );
+    assert_eq!(part(&rt, "row-account-master-key", "value"), "Shown once at sign-up");
     let stops = tab_stops(&mut rt);
-    assert!(!stops.iter().any(|k| k.starts_with("item-1-")), "{stops:?}");
+    assert!(
+        !stops.iter().any(|k| k.starts_with("row-account-master-key")),
+        "{stops:?}"
+    );
     // The product states are text, not only colour.
-    assert_eq!(says(&rt, "item-2-0-pill-label"), "This app");
-    assert_eq!(says(&rt, "item-2-2-pill-label"), "Signed in");
-    assert_eq!(says(&rt, "item-2-1-value"), "Not signed in");
-    assert_eq!(name(&rt, "item-2-2"), "VPN, Signed in");
+    assert_eq!(part(&rt, "row-account-app-drive", "value"), "This app");
+    assert_eq!(part(&rt, "row-account-app-vpn", "value"), "Signed in");
+    assert_eq!(part(&rt, "row-account-app-pass", "value"), "Not signed in");
+    assert!(
+        !stops.iter().any(|k| k.starts_with("row-account-app-")),
+        "a state is not a control"
+    );
 
-    // Name and email open their pages; the plan card opens the plan.
-    tab_to(&mut rt, "item-0-0");
+    // Name and email open their pages; the plan card sends to the website.
+    tab_to(&mut rt, "row-account-name");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::Name);
     key(&mut rt, Key::Escape);
     assert_eq!(rt.state.account.pane, Pane::Account, "Esc cancels");
-    click(&mut rt, "item-0-1");
+    click(&mut rt, "row-account-email");
     assert_eq!(rt.state.account.pane, Pane::Email);
     key(&mut rt, Key::Escape);
-    click(&mut rt, "card-0");
+    click(&mut rt, "plan-manage");
     assert_eq!(
-        rt.state.account.dialog,
-        Some(Dialog::Plan),
-        "the plan, read only (DW-0708)"
+        rt.state.account.dialog, None,
+        "the plan is on the page: no dialog of its own (ACC-05)"
     );
-    assert_eq!(asked(&rt), Vec::new());
+    assert_eq!(asked(&rt), vec![Intent::Web("plan")]);
+}
+
+/// Privacy and Export my data are rows of Account that open the website's pages (they were rows of General).
+#[test]
+fn account_leads_to_privacy_and_to_the_data_export() {
+    for (row, page) in [
+        ("row-account-privacy", "privacy"),
+        ("row-account-export", "export-my-data"),
+    ] {
+        let mut rt = runtime("DW-A51");
+        tab_to(&mut rt, row); // brings the row into view: it is below the fold
+        click(&mut rt, row);
+        assert_eq!(asked(&rt), vec![Intent::Open(page)], "{row} by pointer");
+        let mut rt = runtime("DW-A51");
+        tab_to(&mut rt, row);
+        key(&mut rt, Key::Enter);
+        assert_eq!(asked(&rt), vec![Intent::Open(page)], "{row} by keyboard");
+    }
+}
+/// Opens a confirm of the Security pane by its frame id (the rows that open them are Account's, set-03).
+fn open_confirm(rt: &mut Runtime<State>, frame: &'static str) {
+    rt.update(move |s, _| super::go(s, frame));
+    settle(rt);
 }
 
 #[test]
 fn signing_out_is_confirmed_and_enter_is_cancel() {
     let mut rt = runtime("DW-S01");
-    // Destructive rows are announced as such.
-    assert_eq!(name(&rt, "item-3-0"), "Sign out of Drive, destructive");
-    assert_eq!(name(&rt, "item-4-0"), "Delete your Beebeeb account, destructive");
-    tab_to(&mut rt, "item-3-0");
-    key(&mut rt, Key::Enter);
+    // The rows that open the confirm are Account's (set-03); the confirm opens by its frame id.
+    open_confirm(&mut rt, "DW-A57");
     assert_eq!(rt.state.account.dialog, Some(Dialog::SignOutApp));
     assert_eq!(info(&rt, "dlg").role, "dialog");
     assert_eq!(name(&rt, "dlg"), "Sign out of Drive?");
-    assert!(says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out Drive on this PC only.")));
+    assert!(says(&rt, "dlg-text-0").starts_with(&beebeeb_engine::os_words::for_this_os("This signs out this PC only.")));
     // Enter is Cancel (the safe choice): nothing is signed out, nothing is asked of the shell.
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.dialog, None);
     assert!(asked(&rt).is_empty());
-    assert_eq!(section(&rt), Some(SettingsPane::Security));
+    assert_eq!(section(&rt), Some(SettingsPane::Account), "the confirm is over Account");
 
     // Esc cancels, and leaves settings open.
-    click(&mut rt, "item-3-0");
+    open_confirm(&mut rt, "DW-A57");
     key(&mut rt, Key::Escape);
     assert_eq!(rt.state.account.dialog, None);
-    assert_eq!(section(&rt), Some(SettingsPane::Security));
+    assert_eq!(section(&rt), Some(SettingsPane::Account), "the confirm is over Account");
 
     // The red button signs out this app only and opens Sign in.
-    click(&mut rt, "item-3-0");
+    open_confirm(&mut rt, "DW-A57");
     assert_eq!(name(&rt, "btn-1"), "Sign out, destructive");
     tab_to(&mut rt, "btn-1");
     key(&mut rt, Key::Text(" ".into()));
@@ -288,14 +358,15 @@ fn signing_out_is_confirmed_and_enter_is_cancel() {
 #[test]
 fn signing_out_of_all_apps_is_its_own_confirm() {
     let mut rt = runtime("DW-S02a");
-    assert_eq!(name(&rt, "dlg"), beebeeb_engine::os_words::for_this_os("Sign out of all Beebeeb apps on this PC?"));
+    assert_eq!(
+        name(&rt, "dlg"),
+        beebeeb_engine::os_words::for_this_os("Sign out of all Beebeeb apps on this PC?")
+    );
     assert_eq!(says(&rt, "btn-1-label"), "Sign out of all");
     click(&mut rt, "btn-2");
     assert_eq!(rt.state.account.dialog, None, "Cancel");
     assert!(asked(&rt).is_empty());
-    // The row is below the window's edge on the one page: the keys reach it (and scroll to it).
-    row_to(&mut rt, "item-3-1");
-    key(&mut rt, Key::Enter);
+    open_confirm(&mut rt, "DW-A57a");
     click(&mut rt, "btn-1");
     assert_eq!(asked(&rt), vec![Intent::Show("DW-A03")]);
     assert!(source(&rt).products().iter().all(|p| p.1 == ProductState::NotSignedIn));
@@ -304,17 +375,69 @@ fn signing_out_of_all_apps_is_its_own_confirm() {
 #[test]
 fn app_lock_turns_by_keyboard_and_without_it_there_is_no_time_choice() {
     let mut rt = runtime("DW-S01");
-    let sw = info(&rt, "item-1-0-switch");
+    let sw = info(&rt, "row-security-lock");
     assert_eq!(sw.role, "switch");
-    assert_eq!(sw.label.as_deref(), Some("Lock Beebeeb"));
-    assert!(find(&rt, "item-1-0-pop").is_some());
-    tab_to(&mut rt, "item-1-0-switch");
+    assert!(sw.label.as_deref().is_some_and(|l| l.starts_with("Lock Beebeeb")));
+    assert!(find(&rt, "row-security-lock-after").is_some());
+    tab_to(&mut rt, "row-security-lock");
     key(&mut rt, Key::Text(" ".into()));
     assert!(!lock_facts(&rt).0);
-    assert!(find(&rt, "item-1-0-pop").is_none(), "off: no time choice (DW-0716b)");
-    assert_eq!(says(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb"));
+    assert!(
+        find(&rt, "row-security-lock-after").is_none(),
+        "off: no time choice (DW-0716b)"
+    );
+    assert_eq!(
+        says(&rt, "row-security-lock-desc"),
+        beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb")
+    );
     key(&mut rt, Key::Enter);
     assert!(lock_facts(&rt).0);
+}
+
+/// Fix-all 2, item 7a (run 1 and 2): the row said "Touch ID" on a Mac that has none. It says what opens the lock on THIS
+/// computer: Touch ID where there is one, the account password where there is not; the off words are for both.
+#[test]
+fn the_lock_row_says_what_opens_the_lock_on_a_computer_with_and_without_touch() {
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        let mut rt = runtime("DW-S01");
+        assert_eq!(says(&rt, "row-security-lock-desc"), "Opens with your account password");
+        let every = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .flat_map(|e| [e.text, e.label])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !every.contains("Touch ID") && !every.contains("Windows Hello"),
+            "{every}"
+        );
+        // The delay menu is the same on both kinds of Mac.
+        assert!(find(&rt, "row-security-lock-after").is_some());
+        tab_to(&mut rt, "row-security-lock");
+        key(&mut rt, Key::Text(" ".into()));
+        assert_eq!(
+            says(&rt, "row-security-lock-desc"),
+            beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb")
+        );
+    }
+    // A source that gives no delay: the one word of how it opens.
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        let mut state = init();
+        assert!(super::scene("DW-S01", &mut state));
+        state.account.source.as_mut().expect("the fixture").set_lock_after("");
+        let rt = window(state);
+        assert_eq!(says(&rt, "row-security-lock-desc"), "Opens with your account password");
+    }
+    // With Touch ID (the board's words): as it always was.
+    let rt = runtime("DW-S01");
+    assert_eq!(
+        says(&rt, "row-security-lock-desc"),
+        beebeeb_engine::os_words::for_this_os("Opens with Windows Hello")
+    );
 }
 
 /// The real app's row: a source that gives no delay (nothing in this version acts on one) draws the switch and no
@@ -325,43 +448,58 @@ fn app_lock_with_no_delay_draws_no_time_choice() {
     assert!(super::scene("DW-S01", &mut state));
     state.account.source.as_mut().expect("the fixture").set_lock_after("");
     let rt = window(state);
-    assert_eq!(info(&rt, "item-1-0-switch").label.as_deref(), Some("Lock Beebeeb"));
-    assert!(find(&rt, "item-1-0-pop").is_none(), "no delay: no time choice");
-    assert_eq!(says(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Windows Hello"));
+    assert!(info(&rt, "row-security-lock")
+        .label
+        .as_deref()
+        .is_some_and(|l| l.starts_with("Lock Beebeeb")));
+    assert!(
+        find(&rt, "row-security-lock-after").is_none(),
+        "no delay: no time choice"
+    );
+    assert_eq!(
+        says(&rt, "row-security-lock-desc"),
+        beebeeb_engine::os_words::for_this_os("Opens with Windows Hello")
+    );
 }
 
 #[test]
 fn a_device_is_signed_out_after_its_confirm_and_this_pc_has_no_button() {
     let mut rt = runtime("DW-A55");
-    assert_eq!(
-        name(&rt, "item-0-1"),
-        "Anna's iPhone, Drive, Pass, last active 12 min ago"
+    let sessions = source(&rt).sessions();
+    let iphone = sessions[1].name.clone();
+    assert!(
+        name(&rt, "dev-0").starts_with(&format!("Sign out {iphone}")),
+        "a device row is its sign-out button"
     );
-    assert_eq!(says(&rt, "item-0-0-pill-label"), beebeeb_engine::os_words::for_this_os("This PC"));
-    assert_eq!(says(&rt, "item-0-0-value"), "DE");
+    assert_eq!(part(&rt, "dev-0", "title"), iphone);
+    assert!(
+        !says(&rt, "dev-this-value").is_empty(),
+        "this computer says it is this one"
+    );
+    assert!(!info(&rt, "dev-this").focusable, "and has no button");
     let stops = tab_stops(&mut rt);
     assert_eq!(
-        stops.iter().filter(|k| k.starts_with("btn-")).count(),
+        stops.iter().filter(|k| k.starts_with("dev-")).count(),
         4,
         "three devices and Sign out everywhere else: {stops:?}"
     );
-    assert_eq!(name(&rt, "btn-0"), "Sign out Anna's iPhone");
-    tab_to(&mut rt, "btn-0");
+    assert!(!stops.iter().any(|k| k == "dev-this"), "{stops:?}");
+    tab_to(&mut rt, "dev-0");
     key(&mut rt, Key::Enter);
     assert_eq!(
         rt.state.account.dialog,
         Some(Dialog::SignOutDevice("dev-iphone".into()))
     );
-    assert_eq!(says(&rt, "dlg-title"), "Sign out Anna's iPhone?");
+    assert_eq!(says(&rt, "dlg-title"), format!("Sign out {iphone}?"));
     // The red button is labelled with the device name.
-    assert_eq!(name(&rt, "btn-3"), "Sign out Anna's iPhone, destructive");
+    assert_eq!(name(&rt, "btn-0"), format!("Sign out {iphone}, destructive"));
     // Enter is Cancel.
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.dialog, None);
     assert_eq!(source(&rt).sessions().len(), 4, "nothing was signed out");
 
+    click(&mut rt, "dev-0");
     click(&mut rt, "btn-0");
-    click(&mut rt, "btn-3");
     assert_eq!(rt.state.account.dialog, None);
     let left: Vec<String> = source(&rt).sessions().into_iter().map(|s| s.name).collect();
     assert_eq!(
@@ -369,27 +507,25 @@ fn a_device_is_signed_out_after_its_confirm_and_this_pc_has_no_button() {
         ["Anna-Laptop", "Studio-PC (bb)", "Chrome on Windows"],
         "the row disappears"
     );
-    assert_eq!(says(&rt, "item-0-1-title"), "Studio-PC (bb)");
+    assert_eq!(part(&rt, "dev-0", "title"), "Studio-PC (bb)");
 }
-
 #[test]
 fn signing_out_everywhere_else_keeps_this_pc() {
     let mut rt = runtime("DW-A55");
-    click(&mut rt, "btn-3");
+    click(&mut rt, "dev-all");
     assert_eq!(rt.state.account.dialog, Some(Dialog::SignOutElsewhere));
     key(&mut rt, Key::Escape);
     assert_eq!(source(&rt).sessions().len(), 4, "Esc cancels");
-    click(&mut rt, "btn-3");
-    click(&mut rt, "btn-3");
+    click(&mut rt, "dev-all");
+    click(&mut rt, "btn-0");
     let left = source(&rt).sessions();
     assert_eq!(left.len(), 1);
     assert!(left[0].this_device);
     assert!(
-        find(&rt, "btn-0").is_none(),
+        find(&rt, "dev-0").is_none(),
         "no other device: nothing left to sign out"
     );
 }
-
 #[test]
 fn nothing_stays_open_across_leaving_the_section_and_coming_back() {
     let mut rt = runtime("DW-S02");
@@ -398,10 +534,10 @@ fn nothing_stays_open_across_leaving_the_section_and_coming_back() {
     key(&mut rt, Key::Escape); // settings
     assert_eq!(section(&rt), None);
     let mut rt = runtime("DW-A67");
-    click(&mut rt, "Account-row");
+    click(&mut rt, "settings-account-head");
     click(&mut rt, "Security-row");
     assert_eq!(rt.state.account.pane, Pane::Security, "a section opens on its own pane");
-    assert_eq!(says(&rt, "set-title"), "Sign-in and security");
+    assert_eq!(says(&rt, "set-title"), "Security");
 }
 
 #[test]
@@ -518,7 +654,7 @@ fn a_seeded_secret_is_in_no_element_tree_and_no_label() {
 // ---------------------------------------------------------------------------
 
 use super::form;
-use super::source::{BOARD_CODE, BOARD_EMAIL_CODE, BOARD_PASSWORD, Deletion, Strength};
+use super::source::{Deletion, Strength, BOARD_CODE, BOARD_EMAIL_CODE, BOARD_PASSWORD};
 
 /// Everything a screen reader, the frame gate or the feedback mode could read of the window.
 fn every_word(rt: &Runtime<State>) -> String {
@@ -684,8 +820,8 @@ fn a_name_is_saved_by_enter_and_an_email_changes_after_its_code() {
 #[test]
 fn two_factor_turns_off_only_with_a_current_code() {
     let mut rt = runtime("DW-A71");
-    assert_eq!(name(&rt, "item-0-0"), "Two-factor on");
-    click(&mut rt, "item-2-1");
+    assert_eq!(part(&rt, "row-two-factor-status", "value"), "On");
+    click(&mut rt, "row-two-factor-turn-off");
     assert_eq!(
         rt.state.account.dialog,
         Some(Dialog::Code(super::CodeFor::TurnOffTwoFactor))
@@ -693,7 +829,7 @@ fn two_factor_turns_off_only_with_a_current_code() {
     assert_eq!(name(&rt, "btn-0"), "Turn off, destructive");
     key(&mut rt, Key::Escape);
     assert_eq!(rt.state.account.dialog, None, "Esc cancels");
-    click(&mut rt, "item-2-1");
+    click(&mut rt, "row-two-factor-turn-off");
     rt.update(|s, _| form::type_in(&mut s.account.form.code, "000000"));
     settle(&mut rt);
     click(&mut rt, "btn-0");
@@ -705,32 +841,38 @@ fn two_factor_turns_off_only_with_a_current_code() {
     assert!(!source(&rt).two_factor().on);
     assert_eq!(rt.state.account.pane, Pane::Security);
 }
-
 /// Passkeys: the menu's Remove asks first, Enter in the confirm is Cancel, and the last
 /// passkey that can unlock the data gets the bold warning.
 #[test]
 fn a_passkey_is_removed_only_after_its_confirm() {
     let mut rt = runtime("DW-A73");
-    assert_eq!(name(&rt, "item-0-0"), "iCloud Keychain, added 28 Oct, Can unlock data");
-    click(&mut rt, "item-0-0-more");
+    let first = "row-passkeys-0";
+    assert_eq!(
+        name(&rt, first),
+        format!("{}, {}", part(&rt, first, "title"), part(&rt, first, "desc")),
+        "a passkey is named by its title and its line"
+    );
+    click(&mut rt, "row-passkeys-0-more");
     assert_eq!(name(&rt, "pop-0-item-1"), "Remove");
     click(&mut rt, "pop-0-item-1");
-    assert_eq!(says(&rt, "dlg-title"), "Remove iCloud Keychain?");
+    assert_eq!(says(&rt, "dlg-title"), format!("Remove {}?", part(&rt, first, "title")));
     assert!(find(&rt, "dlg-bold-box").is_some(), "the warning in bold");
     key(&mut rt, Key::Enter);
     assert_eq!(source(&rt).passkeys().len(), 2, "Enter is Cancel");
-    click(&mut rt, "item-0-0-more");
+    click(&mut rt, "row-passkeys-0-more");
     click(&mut rt, "pop-0-item-1");
     click(&mut rt, "btn-0");
     assert_eq!(source(&rt).passkeys().len(), 1);
-    click(&mut rt, "btn-0");
+    // Adding a passkey (Windows Hello) is offered only in the Windows skin, where the source can add one: the
+    // skin is the platform's own here (a process-wide override a parallel test must not flip), so the page offers
+    // it on Windows and not on a Mac (win-28).
+    let can_add = crate::ui::skin::current() == crate::ui::skin::Skin::Windows && source(&rt).can_add_passkey();
     assert_eq!(
-        source(&rt).passkeys().len(),
-        2,
-        "Add a passkey adds one (Windows Hello)"
+        find(&rt, "passkeys-add").is_some(),
+        can_add,
+        "Add a passkey is offered exactly where this PC can add one"
     );
 }
-
 /// Deleting the account: every step in order, nothing scheduled until the link is used, a
 /// wrong code keeps the proof of the password, and the undo asks the password (D-P40-11) and
 /// ends on its own screen. No length of time is written in the copy: the date is the source's.
@@ -841,10 +983,13 @@ fn cancelling_a_deletion_asks_the_password_first() {
     settle(&mut rt);
     click(&mut rt, "btn-4");
     assert_eq!(rt.state.account.dialog, None);
-    assert_eq!(rt.state.account.pane, Pane::Security);
+    assert_eq!(
+        rt.state.account.pane,
+        Pane::Account,
+        "back on the page the deletion started from"
+    );
     assert_eq!(source(&rt).deletion(), Deletion::None);
 }
-
 /// The board's sample devices, word for word (DW-A55's rows, DW-A56's sentence): the confirm
 /// says what the source gives for THAT device, and a device with one app gets the plain form.
 #[test]
@@ -876,7 +1021,7 @@ fn the_confirm_names_the_apps_the_source_gives_for_that_device() {
     });
     settle(&mut rt);
     assert!(source(&rt).sessions().iter().all(|s| s.name != "Anna's iPhone"));
-    click(&mut rt, "btn-0");
+    click(&mut rt, "dev-0");
     assert_eq!(says(&rt, "dlg-title"), "Sign out Studio-PC (bb)?");
     assert!(
         says(&rt, "dlg-text-0").starts_with("The Beebeeb apps on that device are signed out"),
@@ -889,9 +1034,9 @@ fn the_confirm_names_the_apps_the_source_gives_for_that_device() {
 #[test]
 fn sign_in_activity_stops_only_after_the_password() {
     let mut rt = runtime("DW-A77");
-    assert_eq!(info(&rt, "item-0-0-switch").role, "switch");
+    assert_eq!(info(&rt, "row-activity-record").role, "switch");
     assert!(source(&rt).activity().is_some());
-    tab_to(&mut rt, "item-0-0-switch");
+    tab_to(&mut rt, "row-activity-record");
     key(&mut rt, Key::Text(" ".into()));
     assert_eq!(
         rt.state.account.dialog,
@@ -905,12 +1050,12 @@ fn sign_in_activity_stops_only_after_the_password() {
     assert!(source(&rt).activity().is_some());
     assert_eq!(section(&rt), Some(SettingsPane::Security), "and settings stays open");
 
-    click(&mut rt, "item-0-0-switch");
+    click(&mut rt, "row-activity-record");
     rt.update(|s, _| form::type_in(&mut s.account.form.current, "not the password"));
     settle(&mut rt);
     key(&mut rt, Key::Enter);
     assert!(source(&rt).activity().is_some(), "a wrong password stops nothing");
-    click(&mut rt, "item-0-0-switch");
+    click(&mut rt, "row-activity-record");
     rt.update(|s, _| form::type_in(&mut s.account.form.current, BOARD_PASSWORD));
     settle(&mut rt);
     key(&mut rt, Key::Enter);
@@ -918,11 +1063,10 @@ fn sign_in_activity_stops_only_after_the_password() {
     assert!(source(&rt).activity().is_none(), "the log is off (DW-A79)");
 
     // On again: no confirm, a new log starts at once.
-    click(&mut rt, "item-0-0-switch");
+    click(&mut rt, "row-activity-record");
     assert_eq!(rt.state.account.dialog, None);
     assert!(source(&rt).activity().is_some());
 }
-
 /// DW-A82's second button: "Sign out" asks the app's own sign-out question over Sign-in and
 /// security (DW-A57); cancelling it signs nothing out and the deletion stays scheduled.
 #[test]
@@ -946,69 +1090,53 @@ fn sign_out_on_the_scheduled_page_asks_the_sign_out_question() {
 // ---- The plan (DW-0708) and App lock's delay (DW-0716, DW-0716b) ----
 
 #[test]
-fn the_plan_card_opens_the_plan_read_only_and_done_closes_it() {
+fn the_plan_card_shows_the_plan_read_only_and_manage_leaves_for_the_website() {
     let mut rt = runtime("DW-A51");
-    tab_to(&mut rt, "card-0");
+    assert!(part(&rt, "summary-account-plan", "title").ends_with("1 TB"));
+    assert!(part(&rt, "summary-account-plan", "line").contains("14 Mar 2027"));
+    assert!(find(&rt, "plan-meter").is_some(), "the share that is used");
+    tab_to(&mut rt, "plan-manage");
     key(&mut rt, Key::Enter);
-    assert_eq!(rt.state.account.dialog, Some(Dialog::Plan));
+    assert_eq!(asked(&rt), vec![Intent::Web("plan")]);
+    assert_eq!(rt.state.account.dialog, None, "no dialog opens");
     assert_eq!(
         section(&rt),
         Some(SettingsPane::Account),
-        "over Account, not a page of its own"
+        "and settings stays on Account"
     );
-    let dlg = info(&rt, "dlg");
-    assert_eq!(dlg.role, "dialog");
-    assert_eq!(says(&rt, "dlg-title"), "Plan");
-    assert_eq!(says(&rt, "plan-size"), "1 TB");
-    assert_eq!(says(&rt, "item-3-0-title"), "Renews");
-    assert_eq!(says(&rt, "item-3-0-value"), "14 Mar 2027");
-    assert_eq!(says(&rt, "item-3-1-value"), "Yearly");
-    // The meter is the share that is used: 24 % of the dialog's 352 pt.
-    let part = info(&rt, "meter-0-part-0").rect;
-    assert!((part[2] - 84.48).abs() < 0.01, "{part:?}");
-    // Read only: two buttons, and neither buys anything. The first leaves for the website.
-    click(&mut rt, "btn-0");
-    assert_eq!(asked(&rt), vec![Intent::Web("plan")]);
-    assert_eq!(rt.state.account.dialog, Some(Dialog::Plan), "the dialog stays");
-    click(&mut rt, "btn-1");
-    assert_eq!(rt.state.account.dialog, None, "Done closes");
-    assert_eq!(rt.state.account.pane, Pane::Account);
-    // Esc closes it too, and leaves settings open.
-    click(&mut rt, "card-0");
+    // Esc leaves settings, as on any page without a dialog.
     key(&mut rt, Key::Escape);
-    assert_eq!(rt.state.account.dialog, None);
-    assert_eq!(section(&rt), Some(SettingsPane::Account));
+    assert_eq!(section(&rt), None);
 }
-
 #[test]
-fn the_plan_scene_is_the_dialog_over_account_and_holds_no_buy_button() {
+fn the_plan_scene_is_account_with_the_plan_on_the_page_and_holds_no_buy_button() {
+    // DW-0708 still arrives (a link to it lands on Account): there is no plan dialog any more (ACC-05).
     let rt = runtime("DW-0708");
-    assert_eq!(rt.state.account.dialog, Some(Dialog::Plan));
+    assert_eq!(rt.state.account.dialog, None);
     assert_eq!(rt.state.account.pane, Pane::Account);
+    assert!(find(&rt, "dlg").is_none());
     let buttons: Vec<String> = rt
         .elements()
         .into_iter()
-        .filter(|e| e.role == "button" && e.key.as_deref().is_some_and(|k| k.starts_with("btn-")))
+        .filter(|e| e.role == "button" && e.key.as_deref().is_some_and(|k| k.starts_with("plan-")))
         .filter_map(|e| e.label)
         .collect();
-    assert_eq!(buttons, vec!["Manage on beebeeb.io, opens in the browser", "Done"]);
+    assert_eq!(buttons, vec!["Manage on beebeeb.io, opens in the browser"]);
 }
-
 #[test]
 fn a_plan_nobody_can_describe_opens_the_website_instead_of_an_empty_dialog() {
     let mut rt = runtime("DW-A51");
     rt.update(|s, _| s.account.source = Some(Box::new(BoardAccount::new().without_plan_details())));
     settle(&mut rt);
-    click(&mut rt, "card-0");
+    click(&mut rt, "plan-manage");
     assert_eq!(rt.state.account.dialog, None);
     assert!(find(&rt, "dlg").is_none());
     assert_eq!(asked(&rt), vec![Intent::Web("plan")]);
 }
-
 #[test]
 fn the_delay_menu_opens_on_the_current_choice_and_the_keys_choose() {
     let mut rt = runtime("DW-S01");
-    tab_to(&mut rt, "item-1-0-pop-button");
+    tab_to(&mut rt, "row-security-lock-after");
     key(&mut rt, Key::Enter);
     assert_eq!(
         rt.state.account.dialog,
@@ -1024,11 +1152,11 @@ fn the_delay_menu_opens_on_the_current_choice_and_the_keys_choose() {
         "the current choice is checked"
     );
     assert!(find(&rt, "menu-0-item-2-check").is_none());
-    // The menu hangs under its pop-up button, inside the card.
-    let (menu, pop) = (info(&rt, "menu-0").rect, info(&rt, "item-1-0-pop").rect);
+    // The menu hangs from its pop-up's right edge (it flips above it when there is no room below).
+    let (menu, pop) = (info(&rt, "menu-0").rect, info(&rt, "row-security-lock-after-menu").rect);
     assert!(
-        (menu[1] - (pop[1] + pop[3] + 3.0)).abs() < 0.01,
-        "{menu:?} under {pop:?}"
+        ((menu[0] + menu[2]) - (pop[0] + pop[2])).abs() < 1.5,
+        "{menu:?} from {pop:?}"
     );
     key(&mut rt, Key::Down);
     assert_eq!(rt.state.account.dialog, Some(Dialog::LockDelay(Some(2))));
@@ -1044,7 +1172,7 @@ fn the_delay_menu_opens_on_the_current_choice_and_the_keys_choose() {
     key(&mut rt, Key::Enter);
     assert_eq!(lock_facts(&rt).1, "30 min");
     assert_eq!(rt.state.account.dialog, None, "the pop-up closes");
-    assert_eq!(says(&rt, "item-1-0-pop-label"), "30 min");
+    assert_eq!(says(&rt, "row-security-lock-after-menu-label"), "30 min");
     assert_eq!(rt.state.account.pane, Pane::Security);
 }
 
@@ -1062,7 +1190,7 @@ fn the_delay_menu_takes_a_press_and_esc_changes_nothing() {
     assert_eq!(rt.state.account.dialog, None);
     assert_eq!(lock_facts(&rt).1, "5 min", "Esc chooses nothing");
     assert_eq!(section(&rt), Some(SettingsPane::Security), "and settings stays open");
-    click(&mut rt, "item-1-0-pop-button");
+    click(&mut rt, "row-security-lock-after");
     click(&mut rt, "menu-0-item-3");
     assert_eq!(lock_facts(&rt).1, "60 min");
     assert!(find(&rt, "menu-0").is_none());
@@ -1072,17 +1200,23 @@ fn the_delay_menu_takes_a_press_and_esc_changes_nothing() {
 fn with_the_lock_off_there_is_no_delay_and_turning_it_on_brings_it_back() {
     let mut rt = runtime("DW-S03b");
     assert!(!lock_facts(&rt).0);
-    assert!(find(&rt, "item-1-0-pop").is_none(), "no time choice");
+    assert!(find(&rt, "row-security-lock-after").is_none(), "no time choice");
     assert!(find(&rt, "menu-0").is_none());
-    assert_eq!(says(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb"));
+    assert_eq!(
+        says(&rt, "row-security-lock-desc"),
+        beebeeb_engine::os_words::for_this_os("Off: anyone using this PC can open Beebeeb")
+    );
     // Asking for the menu while the lock is off opens nothing.
     rt.update(|s, _| super::go(s, "DW-0716"));
     settle(&mut rt);
     assert_eq!(rt.state.account.dialog, None);
-    click(&mut rt, "item-1-0-switch");
+    click(&mut rt, "row-security-lock");
     assert!(lock_facts(&rt).0, "DW-0716");
-    assert_eq!(says(&rt, "item-1-0-sub"), beebeeb_engine::os_words::for_this_os("Windows Hello · locks again after"));
-    assert!(find(&rt, "item-1-0-pop").is_some());
+    assert_eq!(
+        says(&rt, "row-security-lock-desc"),
+        beebeeb_engine::os_words::for_this_os("Opens with Windows Hello")
+    );
+    assert!(find(&rt, "row-security-lock-after").is_some());
 }
 
 #[test]
@@ -1092,7 +1226,9 @@ fn neither_the_plan_nor_the_delay_menu_is_a_secret_screen() {
         assert!(!rt.state.account.shows_secret(), "{frame}");
         // No field of any kind: nothing is typed on these three.
         assert!(
-            rt.elements().into_iter().all(|e| e.role != "textbox"),
+            rt.elements()
+                .into_iter()
+                .all(|e| e.role != "textbox" || e.key.as_deref() == Some("settings-search-input")),
             "{frame} has a field"
         );
     }
@@ -1109,8 +1245,8 @@ fn a_stored_delay_the_menu_does_not_have_checks_no_row() {
         }
     });
     settle(&mut rt);
-    assert_eq!(says(&rt, "item-1-0-pop-label"), "15 min");
-    click(&mut rt, "item-1-0-pop-button");
+    assert_eq!(says(&rt, "row-security-lock-after-menu-label"), "15 min");
+    click(&mut rt, "row-security-lock-after");
     assert_eq!(rt.state.account.dialog, Some(Dialog::LockDelay(None)));
     for i in 0..4 {
         assert!(
@@ -1124,7 +1260,7 @@ fn a_stored_delay_the_menu_does_not_have_checks_no_row() {
     assert_eq!(rt.state.account.dialog, None);
     assert_eq!(lock_facts(&rt).1, "15 min");
     // The keys still reach every row: Down starts at the first.
-    click(&mut rt, "item-1-0-pop-button");
+    click(&mut rt, "row-security-lock-after");
     key(&mut rt, Key::Down);
     assert_eq!(rt.state.account.dialog, Some(Dialog::LockDelay(Some(0))));
     key(&mut rt, Key::Enter);
@@ -1217,8 +1353,16 @@ fn the_delete_subtitle_is_the_boards_two_lines_and_names_no_length_of_time() {
 #[test]
 fn every_settings_pane_draws_the_same_sidebar() {
     const NAMES: [&str; 10] = [
-        "General", "Account", "Security", "Devices and sessions", "Notifications", "Storage", "Backups",
-        "Sync and File Explorer", "Thumbnails and previews", "Bandwidth",
+        "General",
+        "Account",
+        "Security",
+        "Devices and sessions",
+        "Notifications",
+        "Storage",
+        "Backups",
+        "Sync and File Explorer",
+        "Thumbnails and previews",
+        "Bandwidth",
     ];
     let sidebar = |frame: &str| -> (Vec<String>, Vec<String>) {
         let mut state = init();
@@ -1232,9 +1376,14 @@ fn every_settings_pane_draws_the_same_sidebar() {
         for e in rt.elements().into_iter().filter(|e| !e.exiting) {
             let Some(k) = e.key.as_deref() else { continue };
             let labelled = |suffix: &str| {
-                k.strip_suffix(suffix).is_some_and(|l| l == "Back to Drive" || NAMES.contains(&l))
+                k.strip_suffix(suffix)
+                    .is_some_and(|l| l == "Back to Drive" || NAMES.contains(&l))
             };
-            let side = k == "sidebar" || k == "settings-nav" || k.starts_with("side-") || labelled("-row") || labelled("-icon");
+            let side = k == "sidebar"
+                || k == "settings-nav"
+                || k.starts_with("side-")
+                || labelled("-row")
+                || labelled("-icon");
             if side {
                 shape.push(format!("{k}|{:?}|{:?}", e.role, e.label));
                 if k.ends_with("-row") && e.fill.a > 0.0 {
@@ -1248,8 +1397,11 @@ fn every_settings_pane_draws_the_same_sidebar() {
         "DW-0701", "DW-A51", "DW-S01", "DW-A55", "DW-0750", "DW-0712", "DW-0746", "DW-0744", "DW-0785",
     ];
     let (first, _) = sidebar(frames[0]);
-    assert!(first.iter().any(|k| k.starts_with("Security-row")), "the sidebar is there");
-    assert!(first.iter().any(|k| k.starts_with("Bandwidth-icon")));
+    assert!(
+        first.iter().any(|k| k.starts_with("Security-row")),
+        "the sidebar is there"
+    );
+    assert!(first.iter().any(|k| k.starts_with("Storage-icon")));
     for frame in frames {
         let (shape, selected) = sidebar(frame);
         assert_eq!(shape, first, "{frame} draws another sidebar");
@@ -1258,33 +1410,34 @@ fn every_settings_pane_draws_the_same_sidebar() {
 }
 
 fn focused(rt: &Runtime<State>) -> Option<String> {
-    rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .and_then(|e| e.key)
 }
 
-/// Sign-in on the Security page is a list of rows that each open a page: one Tab stop, the arrows, Home, End,
-/// Page Up and Page Down rove, and typing jumps to the row whose name starts so.
+/// The rows of the Security page that open pages are each one control and one Tab stop (the grid kit's row is the
+/// control, no second stop inside it); Enter opens the page.
 #[test]
-fn a_list_of_rows_that_open_pages_roves_and_jumps_by_typing() {
+fn the_rows_that_open_pages_are_one_tab_stop_each() {
     let mut rt = runtime("DW-S01");
     let stops = tab_stops(&mut rt);
-    assert_eq!(
-        stops.iter().filter(|k| k.starts_with("item-0-")).count(),
-        1,
-        "one Tab stop for the list: {stops:?}"
-    );
-    tab_to(&mut rt, "item-0-0");
-    key(&mut rt, Key::Down);
-    assert_eq!(focused(&rt).as_deref(), Some("item-0-1"));
-    key(&mut rt, Key::End);
-    assert_eq!(focused(&rt).as_deref(), Some("item-0-2"));
-    key(&mut rt, Key::Home);
-    assert_eq!(focused(&rt).as_deref(), Some("item-0-0"));
-    key(&mut rt, Key::PageDown);
-    assert_eq!(focused(&rt).as_deref(), Some("item-0-2"));
-    key(&mut rt, Key::PageUp);
-    assert_eq!(focused(&rt).as_deref(), Some("item-0-0"));
-    key(&mut rt, Key::Text("t".into()));
-    assert_eq!(focused(&rt).as_deref(), Some("item-0-1"), "Two-factor authentication");
+    for row in [
+        "row-security-password",
+        "row-security-two-factor",
+        "row-security-passkeys",
+    ] {
+        assert_eq!(
+            stops.iter().filter(|k| k.as_str() == row).count(),
+            1,
+            "{row}: one Tab stop: {stops:?}"
+        );
+        assert!(
+            !stops.iter().any(|k| k.starts_with(&format!("{row}-"))),
+            "{row}: no second stop inside it: {stops:?}"
+        );
+    }
+    tab_to(&mut rt, "row-security-two-factor");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.account.pane, Pane::TwoFactor);
 }
@@ -1293,56 +1446,65 @@ fn a_list_of_rows_that_open_pages_roves_and_jumps_by_typing() {
 #[test]
 fn delete_on_a_device_row_asks_the_same_confirm_as_its_button() {
     let mut rt = runtime("DW-A55");
-    tab_to(&mut rt, "btn-0");
+    tab_to(&mut rt, "dev-0");
     key(&mut rt, Key::Enter);
-    let by_button = (rt.state.account.dialog.clone(), says(&rt, "dlg-title"), name(&rt, "btn-3"));
+    let by_button = (
+        rt.state.account.dialog.clone(),
+        says(&rt, "dlg-title"),
+        name(&rt, "btn-0"),
+    );
     key(&mut rt, Key::Escape);
     assert_eq!(rt.state.account.dialog, None);
-    tab_to(&mut rt, "btn-0");
+    tab_to(&mut rt, "dev-0");
     key(&mut rt, Key::Delete);
     assert_eq!(
-        (rt.state.account.dialog.clone(), says(&rt, "dlg-title"), name(&rt, "btn-3")),
+        (
+            rt.state.account.dialog.clone(),
+            says(&rt, "dlg-title"),
+            name(&rt, "btn-0")
+        ),
         by_button
     );
     assert_eq!(by_button.0, Some(Dialog::SignOutDevice("dev-iphone".into())));
     // Esc: nothing signed out. F2 and the Menu key do nothing on a device row (it has no rename and no menu).
     key(&mut rt, Key::Escape);
     assert_eq!(source(&rt).sessions().len(), 4);
-    tab_to(&mut rt, "btn-0");
+    tab_to(&mut rt, "dev-0");
     key(&mut rt, Key::Function(2));
     key(&mut rt, Key::ContextMenu);
     assert_eq!(rt.state.account.dialog, None);
 }
-
 /// Signing a device out removes its row, and the confirm's opener with it: focus lands in the list (the next
 /// device's Sign out), never nowhere.
 #[test]
 fn focus_lands_on_the_list_after_a_sign_out_removes_the_row() {
     let mut rt = runtime("DW-A55");
-    tab_to(&mut rt, "btn-0");
+    tab_to(&mut rt, "dev-0");
     key(&mut rt, Key::Delete);
-    tab_to(&mut rt, "btn-3");
-    assert_eq!(name(&rt, "btn-3"), "Sign out Anna's iPhone, destructive");
+    tab_to(&mut rt, "btn-0");
+    assert_eq!(name(&rt, "btn-0"), "Sign out Anna's iPhone, destructive");
     key(&mut rt, Key::Text(" ".into()));
     assert_eq!(rt.state.account.dialog, None);
     assert_eq!(source(&rt).sessions().len(), 3, "the iPhone is signed out");
-    assert_eq!(focused(&rt).as_deref(), Some("btn-0"));
-    assert_eq!(name(&rt, "btn-0"), "Sign out Studio-PC (bb)", "the next device's row");
+    assert_eq!(focused(&rt).as_deref(), Some("dev-0"));
+    assert!(
+        name(&rt, "dev-0").starts_with("Sign out Studio-PC (bb)"),
+        "the next device's row"
+    );
 }
-
 /// A passkey's row: Delete asks to remove it, F2 renames it, the Menu key opens its menu.
 #[test]
 fn a_passkey_row_takes_delete_f2_and_the_menu_key() {
     let mut rt = runtime("DW-A73");
-    tab_to(&mut rt, "item-0-0-more");
+    tab_to(&mut rt, "row-passkeys-0");
     key(&mut rt, Key::Delete);
     assert!(matches!(rt.state.account.dialog, Some(Dialog::RemovePasskey(_))));
     key(&mut rt, Key::Escape);
-    tab_to(&mut rt, "item-0-0-more");
+    tab_to(&mut rt, "row-passkeys-0");
     key(&mut rt, Key::ContextMenu);
     assert!(matches!(rt.state.account.dialog, Some(Dialog::PasskeyMenu(_))));
     key(&mut rt, Key::Escape);
-    tab_to(&mut rt, "item-0-0-more");
+    tab_to(&mut rt, "row-passkeys-0");
     key(&mut rt, Key::Function(2));
     assert_eq!(rt.state.account.dialog, None);
     assert!(rt.state.account.form.renaming.is_some(), "F2 renames");

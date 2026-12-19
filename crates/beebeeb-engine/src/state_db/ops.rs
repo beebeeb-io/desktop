@@ -686,6 +686,42 @@ impl StateDb {
         )
         .optional()
     }
+    /// The save of `file_id` that is staged on this computer and waiting for its upload, as an open of the file
+    /// reads it (`app::viewer_api`): the held write's op while that op is queued, with the staged copy it carries.
+    /// One read: the held write and its op are looked up together, with the version the row holds. `None`: the
+    /// file holds no write, its write is no longer queued, or its op carries no staged copy.
+    ///
+    /// `base` is the op's own base: the version it will be sent over. It is the version the save was made from until
+    /// the save it follows lands, and then the version that save became (the landing re-keys its successors), so it
+    /// is the version the row holds for as long as nothing else moved it.
+    pub fn staged_save_source(&self, file_id: &str) -> Result<Option<StagedSaveSource>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT q.op_id, f.held_write_id, f.held_base, q.payload_path, q.attempts >= q.max_attempts,
+                    q.created_at, q.metadata_json, f.current_version, COALESCE(q.base_version, 0)
+             FROM files f JOIN operation_queue q ON q.write_id = f.held_write_id
+             WHERE f.file_id = ?1 AND q.payload_path IS NOT NULL",
+            params![file_id],
+            |row| {
+                Ok(StagedSaveSource {
+                    op_id: row.get(0)?,
+                    write_id: row.get(1)?,
+                    // The two are written together with the write id (`set_held_write_conn`); a missing base is
+                    // never a base.
+                    token_base: row.get::<_, Option<i64>>(2)?.unwrap_or(-1),
+                    base: row.get(8)?,
+                    payload_path: row.get(3)?,
+                    parked: row.get(4)?,
+                    queued_at: row.get(5)?,
+                    metadata: row
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|raw| serde_json::from_str(&raw).ok()),
+                    current_version: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+    }
     /// Unguarded; the runner removes an op with [`Self::finish_claimed`] (spec §8.7
     /// S2). Kept for tests that set up queue states.
     #[cfg(any(test, feature = "test-support"))]

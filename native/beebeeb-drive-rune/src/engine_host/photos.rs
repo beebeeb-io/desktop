@@ -3,8 +3,10 @@
 //! Where each thing comes from:
 //! - the library (days, photos, totals, the open photo, details, kept): [`Engine::photos_library`], the photos and
 //!   videos of the signed-in account's LOCAL STATE (what this PC knows of the account, as Files shows it), read
-//!   through the account-bound handle. A day is the local date of a file's modified time: the capture time is
-//!   inside the encrypted file.
+//!   through the account-bound handle. A day is the local date of when the photo was taken, as Beebeeb keeps it (the
+//!   creation time the uploading device gave, stored with the row: [`LibraryPhoto::date`]); a photo no list gave one
+//!   for stands in with its row's modified time. A thumbnail replaced or any other server operation moves neither.
+//!   The capture time inside the encrypted file is not read: nothing is decrypted to date a photo.
 //! - devices: the device folders under the Backups root that hold a photo (`LibraryPhoto::device`). Whether one
 //!   shows is kept here, in memory, for the session (the engine has no setting for it).
 //! - thumbnails: the shared store (`engine_host/thumbs.rs`), in memory only.
@@ -40,8 +42,8 @@
 //! Must not: log a name, an id or a path.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
@@ -53,17 +55,20 @@ use rune::Pixels;
 use super::files_trash::TrashCalls;
 use super::log;
 use super::media::HelperPicture;
+use super::preview_upgrade::{EngineUpgrades, HostDecoder, PreviewUpgrades, UpgradeFrom, UpgradeState, Upgrader};
 use super::stamp::{Stamp, stamp};
 use super::thumbs::EngineThumbStore;
+use crate::engine_host::viewer::viewer_picture;
 use crate::frames::files::source::{Action, ActionError, Change};
 use crate::frames::photos::source::{
-    Answered, BackupStatus, Day, Detail, Device, DeviceKind, Folder, Kind, Left, Loaded, Photo, PhotoId, PhotosSource,
-    OriginalAnswer, Pumped, Shape, SourceRef, StripItem, Totals, Viewing,
+    Answered, BackupStatus, Day, Detail, Device, DeviceKind, Folder, Kind, Left, Loaded, OlderPreview, OriginalAnswer,
+    Photo, PhotoId, PhotosSource, Pumped, Shape, SourceRef, StripItem, Totals, Viewing,
 };
-use crate::engine_host::viewer::viewer_picture;
 use crate::media::StopReason;
 use crate::media::player::{MediaItem, PlayerHandle, Press, Refusal};
 use crate::source::DriveItem;
+use beebeeb_engine::photo_previews::{PreviewGrade, PreviewSetting, PreviewState};
+use beebeeb_engine::preview_store::{PictureFormat, StoredPicture};
 use beebeeb_media_protocol::KindHint;
 
 #[cfg(test)]
@@ -128,9 +133,279 @@ enum Answer {
     Kept(String, bool, Stamp, Result<(), ()>),
     /// The original with this job number has this many bytes of this many.
     OriginalProgress(u64, u64, u64),
-    /// The original with this job number: decoded, or not.
-    OriginalDone(u64, Result<Pixels, ()>),
+    /// The original with this job number: decoded, or what failed.
+    OriginalDone(u64, Box<OriginalOutcome>),
+    /// dm-159: the look at the stored preview of this file, with this number, is done.
+    Preview(u64, String, Box<Looked>),
 }
+
+/// dm-159: how the stored preview of the open photo stands against the account's setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Not known (nothing asked yet, or the answer failed): nothing is said.
+    Unknown,
+    /// At the setting's size or larger.
+    Fine,
+    /// Not the account's own file: only its owner can make a better preview.
+    Another,
+    /// Lower or missing: `local`: the original is on this PC.
+    Lower { local: bool },
+}
+
+/// What one look at a photo's stored preview found. Pixels are memory only.
+struct Looked {
+    verdict: Verdict,
+    /// The stored preview, decoded, with its real size and format ("4K HEIC").
+    stored: Option<(Pixels, String)>,
+    /// The account's setting, when it was read.
+    setting: Option<PreviewSetting>,
+    /// dm-172: the look itself was refused (the account's setting, the media read or the stored preview): it is
+    /// asked again at the next open of the photo.
+    failed: bool,
+}
+
+/// dm-172: which picture the viewer's stage shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Stored,
+    Large,
+    Medium,
+    /// win-14: the grid's or the filmstrip's thumbnail, held already: shown at once until a whole one is in.
+    Small,
+}
+
+impl Shown {
+    fn word(shown: Option<Shown>) -> &'static str {
+        match shown {
+            Some(Shown::Stored) => "stored",
+            Some(Shown::Large) => "large",
+            Some(Shown::Medium) => "medium",
+            Some(Shown::Small) => "small",
+            None => "none",
+        }
+    }
+}
+
+impl Verdict {
+    fn kind(self) -> &'static str {
+        match self {
+            Verdict::Unknown => "unknown",
+            Verdict::Fine => "fine",
+            Verdict::Another => "another",
+            Verdict::Lower { .. } => "lower",
+        }
+    }
+}
+
+/// dm-232: the preview segment's words when no stored preview shows. "Loading preview" only while a look or this
+/// photo's own picture is really being waited for; otherwise what is on the stage.
+fn chip_label(shown: Option<Shown>, looking: bool, waiting: bool, original_held: bool) -> String {
+    match shown {
+        // dm-220: the original is on the stage and no look is out: say so, whatever else is queued.
+        None if original_held && !looking => "Original",
+        _ if looking || waiting => "Loading preview",
+        Some(Shown::Medium | Shown::Small) => "Thumbnail",
+        Some(Shown::Large) => "",
+        // Stored never gets here (the caller says its words); nothing at all: no picture to wait for.
+        _ => "No preview",
+    }
+    .to_string()
+}
+
+/// A draw after a gap this long is the photo opened again (a viewer that is open draws more often).
+const REOPEN_GAP: Duration = Duration::from_secs(1);
+
+/// dm-223: how long the chip waits on a look that has not answered (a fetch that hangs, a worker that is gone). Then
+/// it stops saying "Loading preview"; a late answer is still taken.
+const LOOK_WAIT: Duration = Duration::from_secs(8);
+
+/// The stored preview of the photo that is open, as far as this source has looked (dm-159). Memory only.
+struct StoredView {
+    file_id: String,
+    stamp: Stamp,
+    /// The look on its way, by number.
+    loading: Option<u64>,
+    /// dm-223: when that look was started.
+    look_started: Instant,
+    /// A look was asked for this photo (a failed one is not asked again by a draw).
+    asked: bool,
+    pixels: Option<Pixels>,
+    /// "4K HEIC"; empty while only the thumbnail shows.
+    words: String,
+    verdict: Verdict,
+    setting: Option<PreviewSetting>,
+    /// An upgrade of this photo's preview is running.
+    making: bool,
+    /// The upgrade was started by itself once for this photo: not again.
+    tried: bool,
+    /// dm-172: the last look was refused.
+    failed: bool,
+    /// The last draw of this photo.
+    last_seen: Instant,
+    /// The first and the last picture shown, for the one log line of this open.
+    first: Option<Shown>,
+    last: Option<Shown>,
+    logged: bool,
+    /// dm-232: the "chip loading" line was printed for this photo.
+    chip_logged: bool,
+}
+
+impl StoredView {
+    /// dm-223: a look is out and still within its wait. One that has not answered by then is not "loading" any more.
+    fn looking(&self) -> bool {
+        !self.asked || (self.loading.is_some() && self.look_started.elapsed() < LOOK_WAIT)
+    }
+
+    /// The one log line of an open: counts and kinds only, never an id or a name.
+    fn log_open(&mut self) {
+        if std::mem::replace(&mut self.logged, true) {
+            return;
+        }
+        log(format!(
+            "photos: viewer opened: first={} last={} verdict={} look={}",
+            Shown::word(self.first),
+            Shown::word(self.last),
+            self.verdict.kind(),
+            if self.failed { "refused" } else { "answered" },
+        ));
+    }
+}
+
+/// How a long edge is said: "4K", "2K", "1080p", "720p".
+pub(crate) fn px_label(px: u32) -> &'static str {
+    match px {
+        3000.. => "4K",
+        2200..=2999 => "2K",
+        1600..=2199 => "1080p",
+        _ => "720p",
+    }
+}
+
+fn format_label(format: PictureFormat) -> &'static str {
+    match format {
+        PictureFormat::Heic => "HEIC",
+        PictureFormat::Jpeg => "JPEG",
+        PictureFormat::Png => "PNG",
+        PictureFormat::Webp => "WebP",
+    }
+}
+
+/// The verdict for a photo: `state` is what the server lists for it (`None`: not the account's own), `local` whether
+/// its original is on this PC.
+fn verdict_of(state: Option<&PreviewState>, setting: PreviewSetting, local: bool, own: bool) -> Verdict {
+    // Previews off: nothing is judged, so nothing is offered or started.
+    if !setting.enabled {
+        return Verdict::Unknown;
+    }
+    match state.map(|state| state.grade(setting)) {
+        // Not in the server's list: another person's file says so; an own file the list lacks (new, unread) says nothing.
+        None if own => Verdict::Unknown,
+        None => Verdict::Another,
+        Some(PreviewGrade::Current) => Verdict::Fine,
+        Some(PreviewGrade::Lower { .. } | PreviewGrade::Missing) => Verdict::Lower { local },
+    }
+}
+
+/// The look at one photo's stored preview, on a worker: the account's setting, the server's facts of the photo, the
+/// stored preview (from the store, else fetched) decoded, and whether the original is on this PC. Any failure is
+/// `Unknown` (nothing is said); a preview that does not decode leaves the thumbnail.
+fn look_at<C: CredentialStores>(
+    engine: &Engine<C>,
+    session: SessionGeneration,
+    file_id: &str,
+    states: &Mutex<StatesHeld>,
+) -> Looked {
+    let unknown = Looked {
+        verdict: Verdict::Unknown,
+        stored: None,
+        setting: None,
+        failed: true,
+    };
+    let Ok(setting) = engine.photo_previews_setting_for(session) else {
+        return unknown;
+    };
+    let held = states
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(at, when, _)| *at == session && when.elapsed() < STATES_FRESH_FOR)
+        .map(|(_, _, map)| map.clone());
+    let map = match held {
+        Some(map) => map,
+        None => {
+            let Ok(read) = engine.preview_states_for(session) else {
+                return unknown;
+            };
+            let map = Arc::new(read);
+            *states.lock().unwrap_or_else(PoisonError::into_inner) = Some((session, Instant::now(), map.clone()));
+            map
+        }
+    };
+    let state = map.get(file_id);
+    let local = matches!(
+        engine.local_picture_copy_for(session, file_id, ORIGINAL_MAX),
+        Ok(Some(_))
+    );
+    let wanted = state.filter(|state| state.has_preview);
+    let stored = wanted.and_then(|state| {
+        let picture = engine.stored_preview_for(session, file_id, state).ok()?;
+        let words = format!("{} {}", px_label(picture.px), format_label(picture.format));
+        Some((decode_stored(&picture)?, words))
+    });
+    let failed = wanted.is_some() && stored.is_none();
+    Looked {
+        verdict: verdict_of(state, setting, local, is_own(file_id)),
+        stored,
+        setting: Some(setting),
+        failed,
+    }
+}
+
+/// Whether `file_id` is the account's own file (an owner id), not one another person shared.
+fn is_own(file_id: &str) -> bool {
+    matches!(
+        beebeeb_core::item_id::item_class(file_id),
+        Ok(beebeeb_core::item_id::ItemClass::Owner)
+    )
+}
+
+/// A stored preview as pixels, on this (a worker's) thread: JPEG, PNG and WebP in this process as every picture
+/// here; a HEIC through the confined decoder (the Office service on a Mac, the media helper on Windows).
+fn decode_stored(picture: &StoredPicture) -> Option<Pixels> {
+    match picture.format {
+        PictureFormat::Heic => decode_heic(&picture.bytes, picture.px),
+        _ => decode(&picture.bytes),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_heic(bytes: &[u8], px: u32) -> Option<Pixels> {
+    decode_heic_why(bytes, px).ok()
+}
+
+/// [`decode_heic`] with the reason there is no picture (the Office service's, in words).
+#[cfg(target_os = "macos")]
+fn decode_heic_why(bytes: &[u8], px: u32) -> Result<Pixels, Unshowable> {
+    use beebeeb_office_protocol::office::PictureKind;
+    let thumbs =
+        super::thumbs::mac::decode_at_why(bytes, PictureKind::Heic, px.clamp(1, 3840)).map_err(|why| Unshowable {
+            word: why.word(),
+            always: !why.may_pass(),
+        })?;
+    let pixels = Pixels::new();
+    pixels.set(thumbs.width, thumbs.height, thumbs.rgba.to_vec());
+    Ok(pixels)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_heic(bytes: &[u8], _px: u32) -> Option<Pixels> {
+    super::media::helper_pixels(bytes).ok()
+}
+
+/// How long the server's list of the account's previews is kept for the next photo opened.
+const STATES_FRESH_FOR: Duration = Duration::from_secs(60);
+
+type StatesHeld = Option<(SessionGeneration, Instant, Arc<HashMap<String, PreviewState>>)>;
 
 /// The original that is downloading for the open photo (one at a time), or is held decoded: memory only.
 struct OriginalJob {
@@ -138,8 +413,69 @@ struct OriginalJob {
     file_id: String,
     pressed: Stamp,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// `Some` once it is decoded.
+    /// `Some` once it is decoded. Pressing Original again for the same photo shows these at once: nothing is read or
+    /// downloaded a second time.
     pixels: Option<Pixels>,
+}
+
+/// Where the bytes of an original came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BytesFrom {
+    /// The copy this Mac already holds (Finder's, or what this run opened): nothing was downloaded.
+    ThisMac,
+    /// Downloaded and decrypted in memory.
+    Download,
+    /// The picture was already decoded and held for this photo: nothing was read at all.
+    Held,
+}
+
+impl BytesFrom {
+    /// The word of the log line.
+    fn word(self) -> &'static str {
+        match self {
+            BytesFrom::ThisMac => "copy",
+            BytesFrom::Download => "download",
+            BytesFrom::Held => "held",
+        }
+    }
+}
+
+/// Why bytes that are here were not made into a picture: a word for the log, and whether asking again is no use (the
+/// same on every ask: this photo is not tried again in this session).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unshowable {
+    word: &'static str,
+    always: bool,
+}
+
+/// What failed when the Original did not come: the download (the bytes did not arrive) or the show (they are here and
+/// this Mac made no picture of them). The person is told which: the words of the two are not the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginalFailed {
+    /// The bytes did not come; the word is the log's.
+    Download(&'static str),
+    /// The bytes are here and no picture was made of them.
+    CannotShow(Unshowable),
+}
+
+/// What one run of the Original's worker came to, and what is said of it in the log: where the bytes came from, how many
+/// there were and how long it took. Counts and words only.
+struct OriginalOutcome {
+    result: Result<Pixels, OriginalFailed>,
+    from: Option<BytesFrom>,
+    bytes: usize,
+    ms: u64,
+}
+
+impl OriginalOutcome {
+    fn failed(failed: OriginalFailed, from: Option<BytesFrom>, bytes: usize, began: Instant) -> Self {
+        Self {
+            result: Err(failed),
+            from,
+            bytes,
+            ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 /// w31: why the original of the photo `name` is never downloaded for the Original tab: the decoder in this process
@@ -151,15 +487,29 @@ pub(crate) fn original_refused_for(name: &str) -> Option<&'static str> {
     if shows(name) == Shows::Picture {
         return None;
     }
+    // A Mac decodes a HEIC itself (ImageIO, in the confined Office service): the media helper has no decoder there,
+    // which is why this refused every HEIC on a Mac (the owner's 2026-12-14 report).
+    if cfg!(target_os = "macos") && HelperPicture::of_name(name) == Some(HelperPicture::Heif) {
+        return None;
+    }
     // 095: a HEIC or a RAW opens through the confined helper unless this PC is known to have no decoder for it.
     if HelperPicture::of_name(name).is_some_and(|kind| !kind.decoder_missing()) {
         return None;
     }
-    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
     Some(match ext.as_str() {
         "heic" | "heif" => crate::frames::viewers::refusal_text::HEIC_WORDS,
-        "dng" | "cr2" | "cr3" | "arw" | "nef" | "raf" | "orf" | "rw2" => crate::frames::viewers::refusal_text::RAW_WORDS,
-        _ => concat!("This format can\u{2019}t be shown at full size on ", beebeeb_engine::device_word!(), " yet. This is the preview."),
+        "dng" | "cr2" | "cr3" | "arw" | "nef" | "raf" | "orf" | "rw2" => {
+            crate::frames::viewers::refusal_text::RAW_WORDS
+        }
+        _ => concat!(
+            "This format can\u{2019}t be shown at full size on ",
+            beebeeb_engine::device_word!(),
+            " yet. This is the preview."
+        ),
     })
 }
 
@@ -168,7 +518,8 @@ const ORIGINAL_MAX: u64 = 256 * 1024 * 1024;
 
 /// What a test's download answers in the engine's place: calls `progress` as it goes, then hands back the bytes.
 #[cfg(test)]
-type FakeFetch = Box<dyn FnOnce(&(dyn Fn(u64, u64) + Send + Sync), &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, ()> + Send>;
+type FakeFetch =
+    Box<dyn FnOnce(&(dyn Fn(u64, u64) + Send + Sync), &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, ()> + Send>;
 
 /// The picture decoders of this source, started with the first original.
 fn decoders() -> &'static rune::ImageCache {
@@ -179,12 +530,56 @@ fn decoders() -> &'static rune::ImageCache {
 /// The bytes as pixels, on this (a worker's) thread. What the file declares is held to the viewer's limits first.
 /// The decoder reads a copy of the bytes; it is overwritten once the decoder let go of it.
 fn decode(bytes: &[u8]) -> Option<Pixels> {
+    decode_why(bytes).ok()
+}
+
+/// [`decode`] with the reason there is no picture: the bytes are here, and this says why nothing was made of them.
+fn decode_why(bytes: &[u8]) -> Result<Pixels, Unshowable> {
     use zeroize::Zeroize;
-    // A HEIC or a RAW is decoded by the confined helper, never in this process.
-    if HelperPicture::of_bytes(bytes).is_some() {
-        return super::media::helper_pixels(bytes).ok();
+    // A HEIC or a RAW is decoded by a confined helper, never in this process.
+    #[cfg(target_os = "macos")]
+    if HelperPicture::of_bytes(bytes) == Some(HelperPicture::Heif) {
+        // The media helper reads neither on a Mac: ImageIO in the Office service does (at most 3,840 a side).
+        return decode_heic_why(bytes, 3840);
     }
-    viewer_picture::check(bytes).ok()?;
+    if HelperPicture::of_bytes(bytes).is_some() {
+        return super::media::helper_pixels(bytes).map_err(|why| {
+            use super::media::ImageRefusal;
+            match why {
+                ImageRefusal::NoDecoder => Unshowable {
+                    word: "service",
+                    always: true,
+                },
+                ImageRefusal::TooLarge => Unshowable {
+                    word: "large",
+                    always: true,
+                },
+                ImageRefusal::Unsupported => Unshowable {
+                    word: "unsupported",
+                    always: true,
+                },
+                ImageRefusal::Damaged => Unshowable {
+                    word: "unreadable",
+                    always: true,
+                },
+            }
+        });
+    }
+    match viewer_picture::check(bytes) {
+        Ok(_) => {}
+        Err(viewer_picture::Refused::NotAPicture) => {
+            return Err(Unshowable {
+                word: "unsupported",
+                always: true,
+            });
+        }
+        Err(viewer_picture::Refused::TooBig(_)) => {
+            return Err(Unshowable {
+                word: "large",
+                always: true,
+            });
+        }
+    }
     let mut encoded: Arc<[u8]> = Arc::from(bytes);
     let image = decoders().load(encoded.clone());
     let decoded = image.wait().ok().map(|[width, height]| {
@@ -200,12 +595,139 @@ fn decode(bytes: &[u8]) -> Option<Pixels> {
     for _ in 0..2_000 {
         if let Some(copy) = Arc::get_mut(&mut encoded) {
             copy.zeroize();
-            return decoded;
+            return decoded.ok_or(Unshowable {
+                word: "unreadable",
+                always: true,
+            });
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     log("photos: a decoder kept the original's bytes");
-    decoded
+    decoded.ok_or(Unshowable {
+        word: "unreadable",
+        always: true,
+    })
+}
+
+/// The words on the stage of a photo whose original this Mac downloaded and made no picture of: the HEIC and RAW
+/// sentences where the format is one of those (they name the format and say what is shown instead), else the one of any
+/// other format.
+fn original_refused_for_unshowable(name: &str) -> &'static str {
+    match HelperPicture::of_name(name) {
+        Some(HelperPicture::Heif) => crate::frames::viewers::refusal_text::HEIC_WORDS,
+        Some(HelperPicture::Raw) => crate::frames::viewers::refusal_text::RAW_WORDS,
+        None => concat!(
+            "This photo can\u{2019}t be shown at full size on ",
+            beebeeb_engine::device_word!(),
+            ". This is the preview."
+        ),
+    }
+}
+
+/// The word of the log for a download that did not come: what the engine said, in the few words a person's trouble comes to.
+fn download_word(error: beebeeb_engine::app::viewer_api::OpenFileError) -> &'static str {
+    use beebeeb_engine::app::viewer_api::OpenFileError as E;
+    match error {
+        E::Offline => "offline",
+        E::NotSignedIn | E::SessionEnded | E::NotYours => "session",
+        E::NotFound | E::NoAccess | E::NothingSynced => "refused",
+        E::TooLarge { .. } | E::OverLimit => "large",
+        E::ChangedWhileOpening => "changed",
+        E::Cancelled => "cancelled",
+        E::CopyNotReadable | E::Failed => "failed",
+    }
+}
+
+/// The original's bytes: the copy this Mac holds when it is wholly here and is the version Beebeeb has (Finder's, or what
+/// this run opened: nothing is downloaded for it), else downloaded and decrypted in memory. A worker's.
+fn original_bytes<C: CredentialStores>(
+    engine: &Engine<C>,
+    session: SessionGeneration,
+    file_id: &str,
+    progress: &(dyn Fn(u64, u64) + Send + Sync + 'static),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, BytesFrom), OriginalFailed> {
+    use beebeeb_engine::app::viewer_api::LocalCopy;
+    match engine.open_local_copy_in_memory(file_id, ORIGINAL_MAX, cancel) {
+        Ok(LocalCopy::Opened(copy)) if copy.session == session => return Ok((copy.bytes, BytesFrom::ThisMac)),
+        // Another session's: nothing of it is shown.
+        Ok(LocalCopy::Opened(_)) => return Err(OriginalFailed::Download("session")),
+        // Not wholly here (or not the version Beebeeb has): the download is the way.
+        Ok(LocalCopy::NotHere | LocalCopy::Behind) => {}
+        Err(error) => return Err(OriginalFailed::Download(download_word(error))),
+    }
+    let opened = engine
+        .open_file_in_memory(file_id, ORIGINAL_MAX, progress, cancel)
+        .map_err(|error| OriginalFailed::Download(download_word(error)))?;
+    if opened.session != session {
+        return Err(OriginalFailed::Download("session"));
+    }
+    Ok((opened.bytes, BytesFrom::Download))
+}
+
+/// What the original's worker came to once the bytes are in hand (or are not): the picture made of them, or what failed.
+/// The bytes are wiped when this returns.
+fn show_original_bytes(
+    got: Result<(zeroize::Zeroizing<Vec<u8>>, BytesFrom), OriginalFailed>,
+    cancel: &std::sync::atomic::AtomicBool,
+    began: Instant,
+) -> OriginalOutcome {
+    let (bytes, from) = match got {
+        Ok(got) => got,
+        Err(failed) => return OriginalOutcome::failed(failed, None, 0, began),
+    };
+    let count = bytes.len();
+    if cancel.load(Ordering::SeqCst) {
+        return OriginalOutcome::failed(OriginalFailed::Download("cancelled"), Some(from), count, began);
+    }
+    match decode_why(&bytes) {
+        Ok(pixels) => OriginalOutcome {
+            result: Ok(pixels),
+            from: Some(from),
+            bytes: count,
+            ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
+        Err(why) => OriginalOutcome::failed(OriginalFailed::CannotShow(why), Some(from), count, began),
+    }
+}
+
+/// The one line of an Original's outcome, on stderr and in the log file: shown (from where, how many bytes, how long) or
+/// failed (the stage: the download, or the show of bytes that are here; and the word of why). Words and counts only:
+/// never a name, an id or a path.
+fn say_original(result: &Result<Pixels, OriginalFailed>, from: Option<BytesFrom>, bytes: usize, ms: u64) {
+    match result {
+        Ok(_) => {
+            let source = from.map_or("download", BytesFrom::word);
+            log(format!("photos: original: shown source={source} bytes={bytes} ms={ms}"));
+            tracing::info!(source, bytes, ms, "photos: original shown");
+        }
+        Err(OriginalFailed::Download(why)) => {
+            log(format!("photos: original: failed stage=download why={why} ms={ms}"));
+            tracing::warn!(why = *why, ms, "photos: original failed in the download");
+        }
+        Err(OriginalFailed::CannotShow(Unshowable { word, always })) => {
+            let source = from.map_or("download", BytesFrom::word);
+            log(format!(
+                "photos: original: failed stage=show why={word} source={source} bytes={bytes} ms={ms} again={}",
+                if *always { "no" } else { "maybe" }
+            ));
+            tracing::warn!(why = *word, source, bytes, ms, "photos: original failed in the show");
+        }
+    }
+}
+
+/// The line of an original that was already decoded and held: shown again with nothing read.
+fn say_original_held() {
+    log(format!(
+        "photos: original: shown source={} bytes=0 ms=0",
+        BytesFrom::Held.word()
+    ));
+    tracing::info!(
+        source = BytesFrom::Held.word(),
+        bytes = 0,
+        ms = 0,
+        "photos: original shown"
+    );
 }
 
 /// One Keep for the worker: the file, what was asked and the stamp of the press.
@@ -270,6 +792,15 @@ pub struct EnginePhotos<C: CredentialStores> {
     /// Tests only: what the next original's download answers.
     #[cfg(test)]
     fetch_says: Option<FakeFetch>,
+    /// dm-159: the stored preview of the open photo, and the upgrades of lower ones (dm-160 declares, dm-162 fills).
+    preview: Mutex<Option<StoredView>>,
+    previews: std::sync::atomic::AtomicU64,
+    /// The server's preview facts of the account's media, kept for a minute.
+    states: Arc<Mutex<StatesHeld>>,
+    upgrades: Arc<dyn PreviewUpgrades + Send + Sync>,
+    /// Tests only: what the next look answers in the engine's place.
+    #[cfg(test)]
+    look_says: Mutex<Option<Looked>>,
     /// What the changes did and the window has not taken yet.
     answered: Vec<Answered>,
     /// Something changed outside an answer: the next pump says so.
@@ -279,12 +810,21 @@ pub struct EnginePhotos<C: CredentialStores> {
     keep_says: Option<Result<(), ()>>,
     /// `photos_folders.rs`: what it keeps between a press and its answer: the held folder list and the calls on their way.
     photos_folders: photos_folders::PhotoFolderCalls,
+    /// The counts the last "dates" line said (taken, modified): the line is written again only when they change.
+    dates_logged: Option<(usize, usize)>,
+    /// The photos whose original this Mac downloaded and made no picture of, in a way that is the same on every ask
+    /// (this session): `original_refused` says so for them before anything is downloaded or decoded again.
+    unshowable: HashSet<String>,
 }
 
 impl<C: CredentialStores> EnginePhotos<C> {
     /// Starts no thread and reads nothing.
     pub fn new(engine: Arc<Engine<C>>, thumbs: Arc<EngineThumbStore<C>>) -> Self {
         let (answers, inbox) = mpsc::channel();
+        let upgrades = Arc::new(Upgrader::new(
+            Arc::new(EngineUpgrades(engine.clone())),
+            Arc::new(HostDecoder),
+        ));
         Self {
             trash: TrashCalls::new(engine.clone()),
             engine,
@@ -315,13 +855,213 @@ impl<C: CredentialStores> EnginePhotos<C> {
             originals: 0,
             #[cfg(test)]
             fetch_says: None,
+            preview: Mutex::new(None),
+            previews: std::sync::atomic::AtomicU64::new(0),
+            states: Arc::new(Mutex::new(None)),
+            // dm-162's job: one at a time, on its own thread, for the signed-in session.
+            upgrades,
+            #[cfg(test)]
+            look_says: Mutex::new(None),
             offered: HashMap::new(),
             answered: Vec::new(),
             dirty: false,
             #[cfg(test)]
             keep_says: None,
             photos_folders: Default::default(),
+            dates_logged: None,
+            unshowable: HashSet::new(),
         }
+    }
+
+    /// The one line about the dates: how many photos are dated by when they were taken and how many by their modified
+    /// time standing in. Counts only, and again only when they change (this runs at every library read).
+    fn log_date_sources(&mut self, photos: &[LibraryPhoto]) {
+        let taken = photos.iter().filter(|photo| photo.date_is_taken()).count();
+        let counts = (taken, photos.len() - taken);
+        if self.dates_logged != Some(counts) {
+            self.dates_logged = Some(counts);
+            log(format!("photos: dates: taken={} modified={}", counts.0, counts.1));
+            tracing::info!(taken = counts.0, modified = counts.1, "photos: dates");
+        }
+    }
+
+    /// The upgrades of lower previews (dm-162's; until then none starts).
+    #[allow(dead_code)] // tests and other hosts hand their own
+    pub fn with_upgrades(mut self, upgrades: Arc<dyn PreviewUpgrades + Send + Sync>) -> Self {
+        self.upgrades = upgrades;
+        self
+    }
+
+    /// Starts the look at the stored preview of `view`'s photo on a worker of its own; the answer arrives through
+    /// `pump`. Never waits.
+    fn start_look(&self, view: &mut StoredView) {
+        let number = self.previews.fetch_add(1, Ordering::SeqCst) + 1;
+        view.loading = Some(number);
+        view.look_started = Instant::now();
+        view.asked = true;
+        let (engine, answers, states) = (self.engine.clone(), self.answers.clone(), self.states.clone());
+        let (file_id, session) = (view.file_id.clone(), view.stamp.0);
+        #[cfg(test)]
+        let fake = self.look_says.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let started = std::thread::Builder::new()
+            .name("photos-preview".into())
+            .spawn(move || {
+                let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if let Some(fake) = fake {
+                        return fake;
+                    }
+                    look_at(&engine, session, &file_id, &states)
+                }))
+                .unwrap_or(Looked {
+                    verdict: Verdict::Unknown,
+                    stored: None,
+                    setting: None,
+                    failed: true,
+                });
+                let _ = answers.send(Answer::Preview(number, file_id, Box::new(looked)));
+                engine.wake_host();
+            });
+        if started.is_err() {
+            log("photos: could not start the worker");
+            view.loading = None;
+        }
+    }
+
+    /// The decoded stored preview of the open photo `id`, once it is here; asks for it the first time the photo is
+    /// drawn open (a worker; nothing waits).
+    fn stored_preview(&self, id: PhotoId) -> Option<Pixels> {
+        let photo = self.file_of(id)?;
+        if photo.video || !self.engine.has_session() {
+            return None;
+        }
+        let stamp = stamp(&self.engine);
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        if !hold
+            .as_ref()
+            .is_some_and(|view| view.file_id == photo.id && view.stamp == stamp)
+        {
+            if let Some(old) = hold.as_mut().filter(|old| old.first.is_some()) {
+                old.log_open();
+            }
+            *hold = Some(StoredView {
+                file_id: photo.id.clone(),
+                stamp,
+                loading: None,
+                look_started: Instant::now(),
+                asked: false,
+                pixels: None,
+                words: String::new(),
+                verdict: Verdict::Unknown,
+                setting: None,
+                making: false,
+                tried: false,
+                failed: false,
+                last_seen: Instant::now(),
+                first: None,
+                last: None,
+                logged: false,
+                chip_logged: false,
+            });
+        }
+        let view = hold.as_mut()?;
+        // dm-172: a look that was refused is asked again when the photo is opened again, not never.
+        if view.failed && view.loading.is_none() && view.last_seen.elapsed() > REOPEN_GAP {
+            view.failed = false;
+            view.asked = false;
+            view.logged = false;
+            view.first = None;
+        }
+        view.last_seen = Instant::now();
+        if !view.asked {
+            self.start_look(view);
+        }
+        view.pixels.clone()
+    }
+
+    /// dm-172: the open photo's picture and what the chip says of it. The stored preview once it is decoded, else
+    /// the large thumbnail, else the medium one uncropped (asked at once, so a refused or late large never leaves
+    /// the stage empty), else (win-14) the grid's or the filmstrip's thumbnail that is held already, so the stage
+    /// shows a picture at the first draw; each replaces the last when it arrives. The large and medium asks are the
+    /// open photo's: they go before the grid's tiles. The chip: "Loading preview" while the stored preview
+    /// or the large one is on its way, "Thumbnail" when only the medium one could be had, the stored preview's size
+    /// and format once it shows; empty (the chip's "Preview") over the large thumbnail alone.
+    fn preview_picture(&self, id: PhotoId) -> (Option<Pixels>, String) {
+        let Some(photo) = self.file_of(id) else {
+            return (None, String::new());
+        };
+        let (picture, shown) = if let Some(stored) = self.stored_preview(id) {
+            (Some(stored), Some(Shown::Stored))
+        } else if let Some(large) = self.thumbs.open_picture(&photo.id, ThumbCut::Whole) {
+            (Some(large), Some(Shown::Large))
+        } else if let Some(medium) = self.thumbs.open_picture(&photo.id, ThumbCut::WholeMedium) {
+            (Some(medium), Some(Shown::Medium))
+        } else if let Some(small) = self
+            .thumbs
+            .held(&photo.id, ThumbCut::Square)
+            .or_else(|| self.thumbs.held(&photo.id, ThumbCut::Strip))
+        {
+            (Some(small), Some(Shown::Small))
+        } else {
+            (None, None)
+        };
+        // dm-225: this photo's own asks, not the whole queue (the grid and prefetch fill it for minutes).
+        let on_its_way = self.thumbs.busy_for(&photo.id);
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(view) = hold
+            .as_mut()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp(&self.engine) && self.engine.has_session())
+        else {
+            return (picture, String::new());
+        };
+        if shown.is_some() {
+            view.first = view.first.or(shown);
+            view.last = shown;
+        }
+        let looking = view.looking();
+        let original_held = self.original(id).is_some();
+        // win-14: this photo's own pictures are waited for as long as one is on its way, with no cut-off: the
+        // original opens by itself only once none is (a wish no draw repeats dies after `WISH_LIVES`, a failed
+        // fetch owes one redraw only, so this ends).
+        let waiting = on_its_way;
+        let words = if shown == Some(Shown::Stored) {
+            view.words.clone()
+        } else {
+            chip_label(shown, looking, waiting, original_held)
+        };
+        if words == "Loading preview" && !std::mem::replace(&mut view.chip_logged, true) {
+            log(format!(
+                "photos: chip loading: look_asked={} look_in_flight={} look_failed={} busy_for={} store_hit={} large={} medium={} setting_enabled={} setting_px={} verdict={} original_held={}",
+                view.asked,
+                view.loading.is_some(),
+                view.failed,
+                on_its_way,
+                shown == Some(Shown::Stored),
+                self.thumbs.held(&photo.id, ThumbCut::Whole).is_some(),
+                self.thumbs.held(&photo.id, ThumbCut::WholeMedium).is_some(),
+                view.setting.as_ref().map_or("unknown".to_string(), |s| s.enabled.to_string()),
+                view.setting.as_ref().map_or(0, |s| s.px),
+                view.verdict.kind(),
+                original_held,
+            ));
+        }
+        if !looking && (shown == Some(Shown::Stored) || !on_its_way) {
+            view.log_open();
+        }
+        (picture, words)
+    }
+
+    /// The preview view of the open photo `id`, if it is the one held for this session.
+    fn view_of<R>(&self, id: PhotoId, read: impl FnOnce(&StoredView) -> R) -> Option<R> {
+        let photo = self.file_of(id)?;
+        if !self.engine.has_session() {
+            return None;
+        }
+        let stamp = stamp(&self.engine);
+        let hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        hold.as_ref()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp)
+            .map(read)
     }
 
     /// The session or the account is not the one the last look saw: nothing of the earlier one is kept.
@@ -352,7 +1092,10 @@ impl<C: CredentialStores> EnginePhotos<C> {
         self.hidden.clear();
         self.back.clear();
         self.keeping.clear();
+        *self.preview.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.states.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.end_original();
+        self.unshowable.clear();
         self.original_answers.clear();
         self.offered.clear();
         self.answered.clear();
@@ -447,19 +1190,43 @@ impl<C: CredentialStores> EnginePhotos<C> {
                     .is_some_and(|was| *was != (photo.modified_at, photo.versions, photo.bytes))
                 {
                     self.thumbs.drop_file(&photo.id);
+                    // Its original held decoded is the earlier version's too: pressing Original again reads it anew.
+                    if let Some(job) = self.original.take_if(|job| job.file_id == photo.id) {
+                        job.cancel.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
+        // The same library as the pass that finished: no new pass (this read follows every sync check). The mark
+        // is read off the rows as they are: no copy and no sort of the library unless a pass is to start.
+        let mark = super::thumbs::prefetch::library_mark(photos.iter().map(|p| (&p.id, p.modified_at, p.versions, p.bytes)));
+        let fill = super::thumbs::prefetch::wanted(session, mark).then(|| {
+            // Newest first: the order the background fill (dm-156) keeps pictures in.
+            let mut order: Vec<_> = photos.iter().map(|p| (p.date(), p.id.clone(), p.video)).collect();
+            order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            order
+                .into_iter()
+                .map(|(_, id, video)| super::thumbs::prefetch::FillPhoto { id, video })
+                .collect::<Vec<_>>()
+        });
         self.take_in(session, photos);
+        if let Some(fill) = fill {
+            // The fill yields to the tiles on screen. Weak: the fill does not keep the store.
+            let thumbs = Arc::downgrade(&self.thumbs);
+            super::thumbs::prefetch::start(self.engine.clone(), session, fill, mark, move || {
+                thumbs.upgrade().is_some_and(|thumbs| thumbs.asking())
+            });
+        }
     }
 
     /// Takes `photos` in as the library of `session`, and cuts the days once.
     fn take_in(&mut self, session: SessionGeneration, mut photos: Vec<LibraryPhoto>) {
         photos.sort_by(|a, b| {
-            b.modified_at
-                .cmp(&a.modified_at)
+            b.date()
+                .cmp(&a.date())
                 .then_with(|| (&a.folders, &a.name).cmp(&(&b.folders, &b.name)))
         });
+        self.log_date_sources(&photos);
         for photo in &photos {
             if let Some(device) = &photo.device
                 && !self.devices.iter().any(|(name, _)| name == device)
@@ -485,6 +1252,85 @@ impl<C: CredentialStores> EnginePhotos<C> {
             ));
             self.dirty = true;
         }
+    }
+
+    /// dm-223: the chip is redrawn once when the wait on a look that has not answered runs out.
+    fn look_wait_ended(&mut self) {
+        let hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(view) = hold.as_ref()
+            && view.loading.is_some()
+            && view.asked
+            && view.look_started.elapsed() >= LOOK_WAIT
+            && view.look_started.elapsed() < LOOK_WAIT + Duration::from_secs(1)
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// dm-159: what the looks at the stored preview found goes onto the open photo's view; a lower preview of an own
+    /// photo whose original is on this PC is upgraded by itself, once; an upgrade that is Done is looked at again (the
+    /// new preview replaces the picture when it is decoded, never before: no flash).
+    fn take_preview_answers(&mut self, arrived: Vec<(u64, String, Box<Looked>)>) {
+        let now = stamp(&self.engine);
+        let mut changed = false;
+        {
+            let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(view) = hold.as_mut() else { return };
+            if !self.engine.has_session() || view.stamp != now {
+                *hold = None;
+                return;
+            }
+            let mut started_now = false;
+            for (number, file_id, looked) in arrived {
+                if view.loading != Some(number) || view.file_id != file_id {
+                    continue;
+                }
+                view.loading = None;
+                changed = true;
+                let Looked {
+                    verdict,
+                    stored,
+                    setting,
+                    failed,
+                } = *looked;
+                view.failed = failed;
+                if let Some((pixels, words)) = stored {
+                    view.pixels = Some(pixels);
+                    view.words = words;
+                }
+                view.verdict = verdict;
+                if setting.is_some() {
+                    view.setting = setting;
+                }
+                if let (Verdict::Lower { local: true }, false, false, Some(setting)) = (
+                    verdict,
+                    view.tried,
+                    view.making,
+                    view.setting.filter(|setting| setting.enabled),
+                ) {
+                    view.tried = true;
+                    view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::LocalCopy);
+                    started_now = view.making;
+                    changed = true;
+                }
+            }
+            if view.making && view.loading.is_none() && !started_now {
+                match self.upgrades.state(&view.file_id) {
+                    UpgradeState::Running { .. } => {}
+                    UpgradeState::Done => {
+                        view.making = false;
+                        *self.states.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        self.start_look(view);
+                        changed = true;
+                    }
+                    UpgradeState::Idle | UpgradeState::Failed(_) => {
+                        view.making = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.dirty |= changed;
     }
 
     /// What the moves to and from Trash answered: the photos Beebeeb moved leave the library, the ones it put back
@@ -740,7 +1586,7 @@ pub(super) fn day_title(day: NaiveDate, today: NaiveDate) -> String {
 fn days(photos: &[LibraryPhoto], places: impl Iterator<Item = usize>, today: NaiveDate) -> Vec<DayOf> {
     let mut out: Vec<(NaiveDate, DayOf)> = Vec::new();
     for place in places {
-        let day = local(photos[place].modified_at).date_naive();
+        let day = local(photos[place].date()).date_naive();
         match out.last_mut() {
             Some((last, of)) if *last == day => of.items.push(place),
             _ => out.push((
@@ -854,28 +1700,52 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         self.look(&now);
         let here = self.engine.has_session();
         let mut progress: Option<(u64, u64, u64)> = None;
+        let mut preview_arrived = Vec::new();
         while let Ok(answer) = self.inbox.try_recv() {
             match answer {
                 Answer::OriginalProgress(number, done, total) => {
-                    if self.original.as_ref().is_some_and(|job| job.number == number && job.pixels.is_none()) {
+                    if self
+                        .original
+                        .as_ref()
+                        .is_some_and(|job| job.number == number && job.pixels.is_none())
+                    {
                         progress = Some((number, done, total));
                     }
                 }
-                Answer::OriginalDone(number, decoded) => {
+                Answer::Preview(number, file_id, looked) => preview_arrived.push((number, file_id, looked)),
+                Answer::OriginalDone(number, outcome) => {
                     let Some(job) = self.original.as_mut().filter(|job| job.number == number) else {
                         continue;
                     };
                     let id = self.numbers.get(&job.file_id).copied();
-                    match (decoded, id) {
+                    let OriginalOutcome {
+                        result,
+                        from,
+                        bytes,
+                        ms,
+                    } = *outcome;
+                    // The one line of the outcome: what the person saw, and why. Words and counts only.
+                    say_original(&result, from, bytes, ms);
+                    match (result, id) {
                         (Ok(pixels), Some(id)) => {
                             job.pixels = Some(pixels);
                             progress = None;
                             self.original_answers.push(OriginalAnswer::Done(id));
                         }
-                        (_, id) => {
+                        (Ok(_), None) => self.original = None,
+                        (Err(failed), id) => {
+                            let file_id = job.file_id.clone();
                             self.original = None;
+                            if let OriginalFailed::CannotShow(Unshowable { always: true, .. }) = failed {
+                                // The same on every ask: this photo is not downloaded and decoded again in this session. The stage
+                                // says so, with the system's app for it (the notice a format this Mac cannot show has).
+                                self.unshowable.insert(file_id);
+                            }
                             if let Some(id) = id {
-                                self.original_answers.push(OriginalAnswer::Failed(id));
+                                self.original_answers.push(match failed {
+                                    OriginalFailed::Download(_) => OriginalAnswer::Failed(id),
+                                    OriginalFailed::CannotShow(_) => OriginalAnswer::CannotShow(id),
+                                });
                             }
                         }
                     }
@@ -943,6 +1813,8 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         {
             self.original_answers.push(OriginalAnswer::Progress { id, done, total });
         }
+        self.take_preview_answers(preview_arrived);
+        self.look_wait_ended();
         self.take_trash_answers();
         if self.again && self.reading.is_none() {
             self.again = false;
@@ -952,6 +1824,12 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         Pumped {
             changed: std::mem::take(&mut self.dirty) || arrived,
             busy: self.reading.is_some()
+                || self
+                    .preview
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|view| view.looking() || view.making)
                 || !self.keeping.is_empty()
                 || self.thumbs.busy()
                 || self.original.as_ref().is_some_and(|job| job.pixels.is_none()),
@@ -1132,16 +2010,56 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let cut = match shape {
             Shape::Square => ThumbCut::Square,
             Shape::Strip => ThumbCut::Strip,
-            Shape::Preview => ThumbCut::Whole,
+            Shape::Preview => return self.preview_picture(id).0,
         };
         self.thumbs.picture(&photo.id, cut)
+    }
+
+    fn older_preview(&self, id: PhotoId) -> Option<OlderPreview> {
+        self.view_of(id, |view| match view.verdict {
+            Verdict::Another => Some(OlderPreview::Notice),
+            Verdict::Lower { .. } if view.making => Some(OlderPreview::Making),
+            Verdict::Lower { local: false } => Some(OlderPreview::Make {
+                size: px_label(view.setting?.px),
+            }),
+            _ => None,
+        })
+        .flatten()
+    }
+
+    fn make_preview(&mut self, id: PhotoId) -> bool {
+        let mut hold = self.preview.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(photo) = self.file_of(id) else { return false };
+        let Some(view) = hold
+            .as_mut()
+            .filter(|view| view.file_id == photo.id && view.stamp == stamp(&self.engine) && self.engine.has_session())
+        else {
+            return false;
+        };
+        let (Verdict::Lower { local: false }, false, Some(setting)) = (
+            view.verdict,
+            view.making,
+            view.setting.filter(|setting| setting.enabled),
+        ) else {
+            return false;
+        };
+        view.making = self.upgrades.start(&view.file_id, setting, UpgradeFrom::Download);
+        let started = view.making;
+        drop(hold);
+        if started {
+            // The poll watches it from here.
+            self.engine.wake_host();
+        }
+        started
     }
 
     fn viewing(&self, id: PhotoId) -> Option<Viewing> {
         let library = self.current()?;
         let place = *library.place.get(&id)?;
         let photo = &library.photos[place];
-        let taken = local(photo.modified_at);
+        // The title is the date the photo is grouped under (taken, else the modified time standing in): the same day
+        // the grid put it in, never the time a thumbnail or a metadata row was touched.
+        let taken = local(photo.date());
         let today = Local::now().date_naive();
         // Its place among what shows; a photo of a hidden device is shown alone.
         let at = library.shown.iter().position(|shown| *shown == place);
@@ -1170,8 +2088,12 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             // A photo outside Backups: it is in the account's own folders.
             device: photo.device.clone().unwrap_or_else(|| "Files".into()),
             name: photo.name.clone(),
-            // The stored picture's format is not known here; it is shown as it was stored.
-            preview_format: "as stored".into(),
+            // What the chip says (see `preview_picture`): the stored preview's size and format, or what is happening.
+            preview_format: if photo.video {
+                String::new()
+            } else {
+                self.preview_picture(id).1
+            },
             original_bytes: photo.bytes,
             position: (
                 at.map_or(1, |at| at as u64 + 1),
@@ -1193,16 +2115,18 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             // Version history is not bound from Photos: the line says the number and opens nothing.
             opens: false,
         };
-        let taken = local(photo.modified_at);
-        let mut lines = vec![line(
-            "Changed",
-            format!(
-                "{}, {}",
-                day_title(taken.date_naive(), Local::now().date_naive()),
-                taken.format("%H:%M")
-            ),
-            true,
-        )];
+        let today = Local::now().date_naive();
+        let when = |at: i64| {
+            let at = local(at);
+            format!("{}, {}", day_title(at.date_naive(), today), at.format("%H:%M"))
+        };
+        let mut lines = Vec::new();
+        // When it was taken, when Beebeeb knows: the date the grid and the title use. A photo no list gave a taken date
+        // for has no such line (its modified time dates it, and says so as "Changed").
+        if photo.date_is_taken() {
+            lines.push(line("Taken", when(photo.date()), true));
+        }
+        lines.push(line("Changed", when(photo.modified_at), true));
         if let Some(device) = &photo.device {
             lines.push(line("From", device.clone(), false));
         }
@@ -1286,11 +2210,27 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
             return false;
         }
         let Some(photo) = self.file_of(id) else { return false };
-        if photo.video || photo.bytes > ORIGINAL_MAX || original_refused_for(&photo.name).is_some() {
+        if photo.video || photo.bytes > ORIGINAL_MAX || self.original_refused(id).is_some() {
             return false;
         }
         let file_id = photo.id.clone();
-        let (name, session) = (photo.name.clone(), pressed.0);
+        let session = pressed.0;
+        // Pressed again for the photo whose original is already here: shown at once, with nothing read and nothing
+        // downloaded a second time (the person went back to the preview and came back). While it is still on its way
+        // the press has nothing to add either.
+        if let Some(job) = self
+            .original
+            .as_ref()
+            .filter(|job| job.file_id == file_id && job.pressed == pressed)
+        {
+            if job.pixels.is_some() {
+                say_original_held();
+                self.original_answers.push(OriginalAnswer::Done(id));
+                self.dirty = true;
+                self.engine.wake_host();
+            }
+            return true;
+        }
         // One original at a time: the earlier one is stopped and wiped.
         self.end_original();
         self.originals += 1;
@@ -1298,53 +2238,82 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(test)]
         let fake = self.fetch_says.take();
-        let (engine, answers, flag, wanted) = (self.engine.clone(), self.answers.clone(), cancel.clone(), file_id.clone());
-        let started = std::thread::Builder::new().name("photos-original".into()).spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let reply = answers.clone();
-                let progress = move |done: u64, total: u64| {
-                    let _ = reply.send(Answer::OriginalProgress(number, done, total));
-                    // Not the window's wake on every chunk: the poll takes the latest.
-                };
-                #[cfg(test)]
-                if let Some(fake) = fake {
-                    return fake(&progress, &flag).ok().and_then(|bytes| decode(&bytes)).ok_or(());
-                }
-                // A HEIC or a RAW whose copy is on this PC is read from there: nothing is downloaded for it.
-                if HelperPicture::of_name(&name).is_some()
-                    && let Ok(Some(copy)) = engine.local_picture_copy_for(session, &wanted, ORIGINAL_MAX)
-                    && let Some(bytes) = copy.read()
-                {
-                    return decode(&bytes).ok_or(());
-                }
-                let opened = engine
-                    .open_file_in_memory(&wanted, ORIGINAL_MAX, &progress, &flag)
-                    .map_err(|_| ())?;
-                if flag.load(Ordering::SeqCst) {
-                    return Err(());
-                }
-                decode(&opened.bytes).ok_or(())
-            }))
-            .unwrap_or(Err(()));
-            let _ = answers.send(Answer::OriginalDone(number, outcome));
-            engine.wake_host();
-        });
+        let (engine, answers, flag, wanted) = (
+            self.engine.clone(),
+            self.answers.clone(),
+            cancel.clone(),
+            file_id.clone(),
+        );
+        let started = std::thread::Builder::new()
+            .name("photos-original".into())
+            .spawn(move || {
+                let began = Instant::now();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let reply = answers.clone();
+                    let progress = move |done: u64, total: u64| {
+                        let _ = reply.send(Answer::OriginalProgress(number, done, total));
+                        // Not the window's wake on every chunk: the poll takes the latest.
+                    };
+                    #[cfg(test)]
+                    let got = match fake {
+                        Some(fake) => fake(&progress, &flag)
+                            .map(|bytes| (zeroize::Zeroizing::new(bytes), BytesFrom::Download))
+                            .map_err(|()| OriginalFailed::Download("failed")),
+                        None => original_bytes(&engine, session, &wanted, &progress, &flag),
+                    };
+                    #[cfg(not(test))]
+                    let got = original_bytes(&engine, session, &wanted, &progress, &flag);
+                    show_original_bytes(got, &flag, began)
+                }))
+                .unwrap_or_else(|_| {
+                    // The worker panicked: the bytes, if they came, are gone with it. Asked again, it may pass.
+                    OriginalOutcome::failed(
+                        OriginalFailed::CannotShow(Unshowable {
+                            word: "stopped",
+                            always: false,
+                        }),
+                        None,
+                        0,
+                        began,
+                    )
+                });
+                let _ = answers.send(Answer::OriginalDone(number, Box::new(outcome)));
+                engine.wake_host();
+            });
         if started.is_err() {
             log("photos: could not start the worker");
             return false;
         }
-        self.original = Some(OriginalJob { number, file_id, pressed, cancel, pixels: None });
+        self.original = Some(OriginalJob {
+            number,
+            file_id,
+            pressed,
+            cancel,
+            pixels: None,
+        });
         true
     }
 
     fn original_refused(&self, id: PhotoId) -> Option<&'static str> {
         let photo = self.file_of(id)?;
-        (!photo.video).then(|| original_refused_for(&photo.name)).flatten()
+        if photo.video {
+            return None;
+        }
+        original_refused_for(&photo.name).or_else(|| {
+            // This Mac downloaded it and made no picture of it, the same on every ask: said before anything is downloaded
+            // or decoded again, as for a format it has no decoder for.
+            self.unshowable
+                .contains(&photo.id)
+                .then(|| original_refused_for_unshowable(&photo.name))
+        })
     }
 
     fn holds_unshowable(&self) -> bool {
         self.current().is_some_and(|library| {
-            library.photos.iter().any(|photo| !photo.video && original_refused_for(&photo.name).is_some())
+            library
+                .photos
+                .iter()
+                .any(|photo| !photo.video && original_refused_for(&photo.name).is_some())
         })
     }
 

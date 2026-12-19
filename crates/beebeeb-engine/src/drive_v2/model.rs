@@ -154,6 +154,29 @@ fn queued_local(db: &StateDb, entry: &FileEntry, item: &mut DriveItem) {
     }
 }
 
+/// `queued_local` for a whole listing: the two marks are read once for the folder (`unreadable_name_ids_in_folder`,
+/// `sync_folder_upload_queued_ids_in_folder`), not once per row and not for the whole table. A mark that cannot be read is no mark, as there.
+struct RowMarks {
+    unreadable: std::collections::HashSet<String>,
+    queued: std::collections::HashSet<String>,
+}
+
+impl RowMarks {
+    fn read(db: &StateDb, parent_id: Option<&str>) -> Self {
+        Self {
+            unreadable: db.unreadable_name_ids_in_folder(parent_id).unwrap_or_default(),
+            queued: db.sync_folder_upload_queued_ids_in_folder(parent_id).unwrap_or_default(),
+        }
+    }
+
+    fn apply(&self, entry: &FileEntry, item: &mut DriveItem) {
+        item.name_unreadable = self.unreadable.contains(&entry.file_id).then_some(true);
+        if !entry.is_dir() && entry.status == FileStatus::Local {
+            item.local = with_queue(item.local.take(), self.queued.contains(&entry.file_id));
+        }
+    }
+}
+
 fn is_pinned(contract: Option<&FileContractState>) -> bool {
     contract.is_some_and(|c| c.effective_pin_state() == PinState::Pinned)
 }
@@ -314,30 +337,39 @@ pub fn live_rows(db: &StateDb) -> Result<Vec<FileEntry>, DriveError> {
 
 /// [`live_rows`] with each row's effective pinned flag, from the same read.
 pub fn live_rows_pinned(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, DriveError> {
-    let rows = db.file_overview_rows().map_err(DriveError::db)?;
+    Ok(live_rows_dated(db)?
+        .into_iter()
+        .map(|(entry, pinned, _)| (entry, pinned))
+        .collect())
+}
+
+/// [`live_rows_pinned`] with each row's `server_created_at` (the server's creation time, `None` while no list carried
+/// it), from the same read: Photos dates a photo by it.
+pub fn live_rows_dated(db: &StateDb) -> Result<Vec<(FileEntry, bool, Option<i64>)>, DriveError> {
+    let rows = db.file_overview_rows_dated().map_err(DriveError::db)?;
     let mut kept = Vec::new();
     // Per (kind, path): the best row the server has not confirmed, kept only when no server row shares the path.
-    let mut unsent: HashMap<(bool, String), (FileEntry, bool)> = HashMap::new();
+    let mut unsent: HashMap<(bool, String), (FileEntry, bool, Option<i64>)> = HashMap::new();
     let mut served: HashSet<(bool, String)> = HashSet::new();
-    for (entry, pinned) in rows {
+    for (entry, pinned, created) in rows {
         if entry.status == FileStatus::Trashing {
             continue;
         }
         let path = entry.path.trim_matches('/').to_lowercase();
         if path.is_empty() {
-            kept.push((entry, pinned));
+            kept.push((entry, pinned, created));
             continue;
         }
         let key = (entry.is_dir(), path);
         if entry.remote_updated_at > 0 {
             served.insert(key);
-            kept.push((entry, pinned));
+            kept.push((entry, pinned, created));
             continue;
         }
         match unsent.get(&key) {
-            Some((best, _)) if !prefer(&entry, best) => {}
+            Some((best, _, _)) if !prefer(&entry, best) => {}
             _ => {
-                unsent.insert(key, (entry, pinned));
+                unsent.insert(key, (entry, pinned, created));
             }
         }
     }
@@ -518,6 +550,7 @@ pub fn children_of(
     // Backups tree, and the Backups root is the first row.
     let backups = crate::backup_protect::BackupsTree::read(db);
     let mut items: Vec<DriveItem> = Vec::with_capacity(rows.len());
+    let marks = RowMarks::read(db, want_parent);
     for (entry, contract, child_count) in &rows {
         // Shared-with-me roots at the top level go in Shared, not Files.
         if want_parent.is_none() && contract.namespace == Namespace::SharedWithMe {
@@ -528,7 +561,7 @@ pub fn children_of(
         }
         let count = if entry.is_dir() { Some(*child_count) } else { None };
         let mut item = item_from(entry, Some(contract), count);
-        queued_local(db, entry, &mut item);
+        marks.apply(entry, &mut item);
         item.backup = crate::backup_actions::BackupMark::at(backups.position(&entry.path));
         items.push(item);
     }
@@ -537,6 +570,48 @@ pub fn children_of(
     let total = items.len();
     let page: Vec<DriveItem> = items.into_iter().skip(offset).take(limit).collect();
     Ok((page, total))
+}
+
+/// What one read of a folder gives the window (mac-267): its rows, the folder itself and its crumbs.
+pub struct FolderRead {
+    pub rows: Vec<DriveItem>,
+    pub folder: Option<FileEntry>,
+    pub crumbs: Vec<Crumb>,
+    /// Milliseconds the rows, the places and the crumbs took (counts only, for the log line).
+    pub children_ms: u128,
+    pub places_ms: u128,
+    pub crumbs_ms: u128,
+}
+
+/// The whole folder, name ascending, as the window shows it: rows, marks, shared places and crumbs in ONE hold of the
+/// state's connection (mac-267). Under Finder listings each separate call waited its turn behind them (RC46: 1.8-3 s
+/// for a folder of 1 row); one hold waits once. The rows are the ones `children_of` and `case_place::mark_shared_places`
+/// give. `sync_root`: `None` skips the shared-places mark.
+pub fn folder_read(
+    db: &StateDb,
+    folder_id: Option<&str>,
+    sync_root: Option<&std::path::Path>,
+) -> Result<FolderRead, DriveError> {
+    db.with_lock_held(|| {
+        let started = std::time::Instant::now();
+        let (mut rows, _total) = children_of(db, folder_id, Sort::default(), 0, usize::MAX)?;
+        let children_ms = started.elapsed().as_millis();
+        if let Some(sync_root) = sync_root {
+            super::case_place::mark_shared_places(db, sync_root, &mut rows);
+        }
+        let places_ms = started.elapsed().as_millis() - children_ms;
+        let folder = resolve_folder(db, folder_id)?;
+        let crumbs = crumbs(db, folder.as_ref())?;
+        let crumbs_ms = started.elapsed().as_millis() - children_ms - places_ms;
+        Ok(FolderRead {
+            rows,
+            folder,
+            crumbs,
+            children_ms,
+            places_ms,
+            crumbs_ms,
+        })
+    })
 }
 
 /// `drive_details`. `versionCount` is the current version number the server recorded (the version
@@ -579,24 +654,35 @@ pub fn recent(db: &StateDb, limit: usize) -> Result<Vec<DriveItem>, DriveError> 
     Ok(out)
 }
 
+/// The date a photo is listed by: the server's creation time when a list carried it (for a backed-up photo the capture
+/// time its device gave), else the row's own modified time. Never what a later operation (a thumbnail, a rename) did.
+pub fn photo_date(modified_at: i64, server_created_at: Option<i64>) -> i64 {
+    server_created_at.filter(|at| *at > 0).unwrap_or(modified_at)
+}
+
 /// `drive_photos`: images and videos, newest first, a page at a time. The cursor is an offset.
-/// `takenAt` is the modified time: the capture time is inside the encrypted file, not in the mirror.
+/// `takenAt` is the date the mirror holds for the photo ([`photo_date`]): the capture time inside the encrypted file is
+/// not in the mirror, the creation time the uploading device gave is.
 pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveError> {
     let start: usize = match cursor {
         None => 0,
         Some(c) => c.parse().map_err(|_| DriveError::Failed("cursor"))?,
     };
-    let mut rows: Vec<FileEntry> = live_rows(db)?
+    let mut rows: Vec<(FileEntry, i64)> = live_rows_dated(db)?
         .into_iter()
-        .filter(|r| !r.is_dir() && is_photo_or_video(&leaf_name(r)))
+        .filter(|(r, _, _)| !r.is_dir() && is_photo_or_video(&leaf_name(r)))
+        .map(|(r, _, created)| {
+            let date = photo_date(r.modified_at, created);
+            (r, date)
+        })
         .collect();
-    rows.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then_with(|| a.path.cmp(&b.path)));
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)));
     let total = rows.len();
     let mut entries = Vec::new();
-    for entry in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
+    for (entry, date) in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
         let item = item_for_entry(db, &entry)?;
         entries.push(PhotoEntry {
-            taken_at: item.modified_at.clone(),
+            taken_at: iso(date),
             item,
         });
     }

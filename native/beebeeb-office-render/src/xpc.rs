@@ -20,7 +20,12 @@ unsafe extern "C" {
     /// the handler of its new connections.
     fn beebeeb_office_sandbox_is_service() -> bool;
     fn beebeeb_office_sandbox_service_peer(peer: *mut c_void);
+    /// `<pthread/qos.h>`: the calling thread's quality of service.
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
 }
+
+/// `QOS_CLASS_USER_INITIATED`: the app's own interactive work runs at it, and a document the person waits on is that.
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 
 /// Whether this process was started as its app's XPC service (its executable is inside a `.xpc` bundle).
 pub fn is_service() -> bool {
@@ -31,9 +36,11 @@ pub fn is_service() -> bool {
 /// Runs `work` on a thread of its own and gives the main thread to the system. The process ends with `work`'s code,
 /// or with code 0 when the app closes the connection first (the sandbox crate's handler).
 pub fn run_as_service(work: fn() -> i32) -> ! {
-    let started = std::thread::Builder::new()
-        .name("office-render".into())
-        .spawn(move || std::process::exit(work()));
+    let started = std::thread::Builder::new().name("office-render".into()).spawn(move || {
+        // SAFETY: sets the QoS of this thread only; a failure leaves the default, which is only slower.
+        let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
+        std::process::exit(work())
+    });
     if started.is_err() {
         std::process::exit(i32::from(beebeeb_office_sandbox::helper::UNCONFINED_EXIT_CODE));
     }

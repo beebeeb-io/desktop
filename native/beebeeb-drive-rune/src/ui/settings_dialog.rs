@@ -36,6 +36,8 @@ pub enum Weight {
     Primary,
     /// The way out (Cancel, Close): words only, a tint under the pointer.
     Quiet,
+    /// The way out as the Settings frames draw it: paper with a 1 pt border.
+    Secondary,
 }
 
 /// A dialog-size button. Keys: `btn-<N>`, `btn-<N>-label`.
@@ -43,6 +45,7 @@ pub fn button(index: usize, label: &str, weight: Weight, t: &Theme) -> El {
     let variant = match weight {
         Weight::Primary => Variant::Primary,
         Weight::Quiet => Variant::Ghost,
+        Weight::Secondary => Variant::Secondary,
     };
     btn::button(btn::keys(&format!("btn-{index}")), label, None, variant, Size::Md, ButtonState::Enabled, t)
 }
@@ -82,6 +85,28 @@ pub fn dialog(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<
     dialog_enter(name, width, title, sub, body, foot, None, t)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scrolling_on(
+    side: Option<f32>,
+    name: &str,
+    width: f32,
+    title: &str,
+    sub: Option<&str>,
+    body: Vec<El>,
+    foot: Vec<El>,
+    t: &Theme,
+) -> El {
+    let d = Dialog {
+        side,
+        scroll: true,
+        head: Head::Title { title, sub: sub.map(Sub::Wrap) },
+        body,
+        foot: Foot::Row(foot),
+        ..Dialog::new("dlg", name, width)
+    };
+    scrim(0.0, dialog::dialog(d, t), t).py(24.0)
+}
+
 /// [`dialog`] where Enter presses foot button `enter` (never a destructive one).
 #[allow(clippy::too_many_arguments)] // one slot per board element; the callers are outside these files
 pub fn dialog_enter(
@@ -94,7 +119,23 @@ pub fn dialog_enter(
     enter: Option<usize>,
     t: &Theme,
 ) -> El {
+    enter_on(None, name, width, title, sub, body, foot, enter, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_on(
+    side: Option<f32>,
+    name: &str,
+    width: f32,
+    title: &str,
+    sub: Option<&str>,
+    body: Vec<El>,
+    foot: Vec<El>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
     let d = Dialog {
+        side,
         enter,
         head: Head::Title { title, sub: sub.map(Sub::Wrap) },
         body,
@@ -123,7 +164,23 @@ pub fn alert_enter(
     enter: Option<usize>,
     t: &Theme,
 ) -> El {
+    alert_on(None, name, width, tile, title, sub, foot, enter, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alert_on(
+    side: Option<f32>,
+    name: &str,
+    width: f32,
+    tile: El,
+    title: &str,
+    sub: &str,
+    foot: Vec<El>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
     let d = Dialog {
+        side,
         enter,
         alert: true,
         head: Head::Alert { tile, title, sub },
@@ -137,4 +194,39 @@ pub fn alert_enter(
 /// same in both themes. Keys: `btn-<N>`, `btn-<N>-label`.
 pub fn button_danger(index: usize, label: &str, t: &Theme) -> El {
     btn::button(btn::keys(&format!("btn-{index}")), label, None, Variant::Danger, Size::Md, ButtonState::Enabled, t)
+}
+
+/// The same dialogs over a Settings pane: the Settings frames keep 20 pt from the card's edge on both skins
+/// (`dialog::SETTINGS_SIDE`), where the board's other dialogs keep 24.
+pub mod pane {
+    use super::*;
+
+    const SIDE: Option<f32> = Some(dialog::SETTINGS_SIDE);
+
+    /// [`super::dialog`] over a Settings pane.
+    pub fn dialog(
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        foot: Vec<El>,
+        t: &Theme,
+    ) -> El {
+        enter_on(SIDE, name, width, title, sub, body, foot, None, t)
+    }
+
+    /// [`dialog`] for a body that may be taller than a low window: the body scrolls, the head and the foot stay,
+    /// and the card keeps 24 pt clear of the window's top and bottom.
+    pub fn dialog_scrolling(
+        name: &str,
+        width: f32,
+        title: &str,
+        sub: Option<&str>,
+        body: Vec<El>,
+        foot: Vec<El>,
+        t: &Theme,
+    ) -> El {
+        scrolling_on(SIDE, name, width, title, sub, body, foot, t)
+    }
 }

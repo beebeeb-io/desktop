@@ -20,9 +20,12 @@
 //!   ([`STAYS_DONE`], [`STAYS_FAILED`]), and a thing that was not done is never replaced by one that worked. A
 //!   read that failed over values that were already drawn keeps them, and the pane says it could not refresh,
 //!   with Try again, for as long as that is so.
-//! - Sign-in and security (the one page): two-factor from the Account read (the profile's mark; absent: not
-//!   known) and how many sessions are signed in (the list's length, never of a list read before a sign-out that
-//!   was sent). Everything else is not known ([`AccountSource::security_facts`]): no mark, no control.
+//! - Sign-in and security (the one page): two-factor from the Account read (the profile's mark; absent: Beebeeb's
+//!   own Security read says it), how many sessions are signed in (the list's length, never of a list read before a
+//!   sign-out that was sent), the score's steps, the password's last change and the passkeys (`account_security.rs`:
+//!   Beebeeb's score and Security reads, asked when the page opens), the backup codes left (the two-factor status),
+//!   the last sign-ins and app lock. A part Beebeeb did not say is not known ([`AccountSource::security_facts`]): no
+//!   mark, no control.
 //! - Change email and two-factor (`account_twofactor.rs`, `account_email.rs`): started on a worker, answered later.
 //! - Every other account pane: `PaneState::Unwired`; their methods here do nothing and no drawn pane reaches them.
 //!
@@ -77,6 +80,8 @@ mod email;
 mod password_change;
 #[path = "account_said.rs"]
 mod said;
+#[path = "account_security.rs"]
+mod security;
 #[path = "account_sign_out_session.rs"]
 mod sign_out_session;
 #[cfg(test)]
@@ -120,11 +125,18 @@ impl Kind {
     }
 }
 
+/// How long a read may be out before the pane stops waiting for it: the engine bounds each call at 20 s (it answers
+/// `Offline` then), so a read still out after this means its worker is stuck, and the pane says "could not load"
+/// with Try again, never "Loading" for good. A stuck worker's late answer is still taken in when it comes.
+const READ_BOUND: Duration = Duration::from_secs(25);
+
 /// Where the reads of one kind stand.
 #[derive(Default)]
 struct Reads {
     /// The read on its way, by number.
     reading: Option<u64>,
+    /// When that read was sent ([`READ_BOUND`]).
+    started: Option<Instant>,
     /// When the last read answered with a value (a failed read never stamps this).
     read_at: Option<Instant>,
     /// The session the last read failed for. With a value still held (and drawn) for that session, the pane
@@ -222,6 +234,8 @@ pub struct EngineAccountSource<C: CredentialStores> {
     activity: activity::ActivityPart<C>,
     two_factor_status: twofactor_status::StatusPart<C>,
     passkeys: PasskeyCalls<C>,
+    /// What the Security page reads from Beebeeb for itself: the score, the password's day, the passkeys.
+    security: security::SecurityPart<C>,
     pub(super) app_lock: AppLockPart<C>,
     notices: Line,
     /// How sign-outs ended that the person has not been told: answered after they left Devices and sessions,
@@ -258,6 +272,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             activity: activity::ActivityPart::new(engine.clone()),
             two_factor_status: twofactor_status::StatusPart::new(engine.clone()),
             passkeys: PasskeyCalls::new(engine.clone()),
+            security: security::SecurityPart::new(engine.clone()),
             app_lock: AppLockPart::new(engine.clone()),
             engine,
             overview: None,
@@ -422,10 +437,12 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                 },
             ),
         };
+        let now = self.now();
         let reads = self.reads_of(kind);
         reads.asked_for = Some(turn);
         if started {
             reads.reading = Some(number);
+            reads.started = Some(now);
             reads.failed_for = None;
         } else {
             log("account: could not start a thread for a read");
@@ -461,7 +478,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         let Some((session, _)) = made_for.filter(|(s, a)| self.is_now(*s, a)) else {
             return;
         };
-        log(format!("account: a read did not answer ({error})"));
+        log(format!("account: a read did not answer ({})", error.words()));
         if kind == Kind::Sessions {
             if self.sessions_as_of != self.taken {
                 self.sessions = None;
@@ -475,6 +492,33 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         reads.read_at = None;
         reads.failed_for = Some(session);
         reads.offline = error == AccountCallError::Offline;
+    }
+
+    /// A read that has been out longer than [`READ_BOUND`] is a failed read (offline, Try again): the pane never
+    /// stays on "Loading" because a worker did not answer. `true`: one was given up on.
+    fn give_up_on_stuck_reads(&mut self) -> bool {
+        let (now, turn) = (self.now(), self.engine.session_turn());
+        let mut any = false;
+        for kind in [Kind::Overview, Kind::Sessions] {
+            let stuck = {
+                let reads = self.reads_of(kind);
+                reads.reading.is_some()
+                    && reads
+                        .started
+                        .is_some_and(|at| now.saturating_duration_since(at) >= READ_BOUND)
+            };
+            if stuck {
+                self.reads_of(kind).reading = None;
+                self.read_failed(
+                    kind,
+                    Some((turn, account_of(&self.engine))),
+                    AccountCallError::Offline,
+                    false,
+                );
+                any = true;
+            }
+        }
+        any
     }
 
     fn take_in(&mut self, answer: Answer) {
@@ -600,7 +644,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                     Ok(SessionEnd::AlreadyGone) => Said::checking(about),
                     Err(AccountCallError::NotSignedIn) if !sent => Said::failed(NOT_SENT, Some(about), true),
                     Err(error) => {
-                        log(format!("account: a sign-out was not confirmed ({error})"));
+                        log(format!("account: a sign-out was not confirmed ({})", error.words()));
                         let words = if ended > 0 {
                             NOT_ALL_SIGNED_OUT
                         } else {
@@ -729,6 +773,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         self.two_factor_status.opened(pane);
         self.password.forget();
         self.passkeys.opened(pane);
+        self.security.opened(pane);
         self.app_lock.opened(pane);
         self.showing = Kind::of(pane);
         self.counting_devices = pane == Pane::Security;
@@ -762,11 +807,23 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         }
     }
 
+    fn head_shown(&mut self) {
+        let turn = self.engine.session_turn();
+        if self.open()
+            && self.current(&self.overview).is_none()
+            && self.overview_reads.reading.is_none()
+            && self.overview_reads.asked_for != Some(turn)
+        {
+            self.read(Kind::Overview);
+        }
+    }
+
     fn closed(&mut self) {
         self.activity.closed();
         self.two_factor_status.closed();
         self.password.forget();
         self.passkeys.closed();
+        self.security.closed();
         self.app_lock.closed();
         self.showing = None;
         self.counting_devices = false;
@@ -785,6 +842,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         }
         if pane == Pane::Security {
             self.read(Kind::Sessions);
+            self.security.reload();
         }
     }
 
@@ -812,6 +870,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             self.take_in(answer);
             changed = true;
         }
+        changed |= self.give_up_on_stuck_reads();
         let turn = self.engine.session_turn();
         let refused = self.refused();
         if refused != self.was_refused {
@@ -869,8 +928,9 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         let wake_in = [wake_in, resend_tick].into_iter().flatten().min();
         self.dirty = false;
         let (passkeys_changed, passkeys_busy, passkeys_wake) = self.app_lock.pump_with(self.passkeys.pump());
+        let (security_changed, security_busy) = self.security.pump();
         let (changed, wake_in) = (
-            changed || passkeys_changed,
+            changed || passkeys_changed || security_changed,
             [wake_in, passkeys_wake].into_iter().flatten().min(),
         );
         Pumped {
@@ -881,7 +941,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
                 || log_busy
                 || status_busy
                 || self.actions.busy()
-                || passkeys_busy,
+                || passkeys_busy
+                || security_busy,
             // Nothing wakes the window when the engine's flag clears: look again while a pane says so.
             watch: self.showing.is_some() && refused,
             wake_in,
@@ -896,7 +957,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             Some(said) => Some(said.shown()),
             None => self
                 .stale_words()
-                .or_else(|| self.activity.notice().map(|(words, _)| words)),
+                .or_else(|| self.activity.notice().map(|(words, _)| words))
+                .or_else(|| self.security.notice()),
         }
     }
 
@@ -906,7 +968,11 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         }
         match self.said() {
             Some(said) => said.failed,
-            None => self.stale_words().is_some() || self.activity.notice().is_some_and(|(_, failed)| failed),
+            None => {
+                self.stale_words().is_some()
+                    || self.activity.notice().is_some_and(|(_, failed)| failed)
+                    || self.security.notice().is_some()
+            }
         }
     }
 
@@ -919,7 +985,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             None => self
                 .stale_words()
                 .map(|_| TRY_AGAIN)
-                .or_else(|| self.activity.notice_is_stale().then_some(TRY_AGAIN)),
+                .or_else(|| self.activity.notice_is_stale().then_some(TRY_AGAIN))
+                .or_else(|| self.security.notice().map(|_| TRY_AGAIN)),
         }
     }
 
@@ -938,6 +1005,10 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
                     self.read(kind);
                 } else if self.activity.notice_is_stale() {
                     self.activity.reload();
+                }
+                // The Security page's own values, when it is they that were not read.
+                if self.security.notice().is_some() {
+                    self.security.reload();
                 }
             }
         }
@@ -1012,10 +1083,12 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         self.sign_out(ELSEWHERE, None);
     }
 
-    /// The Security page: two-factor as THIS session's profile marks it, how many sessions are signed in when
-    /// this session's list is held (Beebeeb names no device per session), app lock (`app_lock.rs`), nothing else.
+    /// The Security page: two-factor as THIS session's profile marks it (else as Beebeeb's own Security read says
+    /// it), how many sessions are signed in when this session's list is held (Beebeeb names no device per
+    /// session), the score's steps, the password's last change and the passkeys (`account_security.rs`), the backup
+    /// codes left (the two-factor status), the last sign-ins and app lock (`app_lock.rs`). Nothing else.
     fn security_facts(&self) -> SecurityFacts {
-        SecurityFacts {
+        let mut facts = SecurityFacts {
             two_factor: self.current(&self.overview).and_then(|overview| overview.two_factor),
             sessions: match self.current(&self.sessions) {
                 Some(rows) if self.counted_at == self.changes => Count::Known(rows.len()),
@@ -1027,15 +1100,23 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             activity: self.activity.facts(),
             app_lock: self.app_lock.facts(),
             app_lock_password: self.app_lock.password_offer(),
+            // "6 of 8 backup codes left": only when Beebeeb's status says two-factor is on and how many there are.
+            backup_codes: self
+                .two_factor_status
+                .known()
+                .filter(|status| status.on && status.codes_total > 0)
+                .map(|status| (status.codes_left, status.codes_total)),
             ..SecurityFacts::unknown()
-        }
+        };
+        self.security.fill(&mut facts);
+        facts
     }
 
     /// A read of this session's that the page draws found Beebeeb out of reach, and none answered after it.
     fn offline(&self) -> bool {
         let turn = self.engine.session_turn();
         let out = |reads: &Reads| reads.reading.is_none() && reads.failed_for == Some(turn) && reads.offline;
-        self.open() && (out(&self.overview_reads) || out(&self.sessions_reads))
+        self.open() && (out(&self.overview_reads) || out(&self.sessions_reads) || self.security.offline())
     }
 
     fn set_app_lock(&mut self, on: bool) {

@@ -23,6 +23,9 @@ use crate::theme::tokens::{self, Theme};
 use crate::ui::button::{self, ButtonState, Size, Variant};
 use crate::ui::kit;
 
+/// After a restart with no edits to bring back.
+pub const RESTORED_SAVED: &str = "Restored from the last saved copy";
+
 pub const KEEP_BOTH: &str = "Save the restored copy";
 pub const RESTORE: &str = "Restore";
 pub const DISCARD: &str = "Discard";
@@ -32,6 +35,8 @@ pub const DISCARD: &str = "Discard";
 pub enum Banner {
     /// The helper restarted; the document is the snapshot from `at`.
     Restored { at: String },
+    /// The helper restarted with nothing typed since the last save: the saved copy is back, nothing was lost.
+    RestoredSaved,
     /// The person's own Restore of kept changes: no editor stopped.
     Brought { at: String },
     /// A second crash: read-only; the last snapshot (from `at`, when there is one) can be saved as a copy.
@@ -80,7 +85,13 @@ pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Ba
         }
         if let Some(at) = &edit.restored {
             let at = at.clone();
-            return Some(if edit.restored_by_you { Banner::Brought { at } } else { Banner::Restored { at } });
+            return Some(if edit.restored_by_you {
+                Banner::Brought { at }
+            } else if edit.restored_clean {
+                Banner::RestoredSaved
+            } else {
+                Banner::Restored { at }
+            });
         }
     }
     offer.map(|offer| Banner::Offer { at: offer.at.clone() })
@@ -90,11 +101,23 @@ pub fn banner(edit: Option<&EditUi>, offer: Option<&RecoveryOffer>) -> Option<Ba
 pub fn words(banner: &Banner, name: &str) -> String {
     match banner {
         Banner::Restored { at } => restored_words(at),
+        Banner::RestoredSaved => RESTORED_SAVED.to_string(),
         Banner::Brought { at } => brought_words(at),
         Banner::ReadOnly { at: Some(at) } => format!("{} Your changes up to {at} can be kept as a copy.", read_only_words()),
         Banner::ReadOnly { at: None } => read_only_words().to_string(),
         Banner::Offer { at } => offer_words(name, at),
     }
+}
+
+/// The gap above the banner's row.
+const BANNER_TOP: f32 = 10.0;
+
+/// The room the banner takes above the stage when one is shown now: its height as last laid out and the gap above it,
+/// else nothing. The fit-page zoom counts it back in (`docs_scroll::viewport`): the page opens at the same zoom with the
+/// banner and without it, and Restore or Discard never moves it (a document that opened at 84 % was 77 % under the
+/// banner, and came back to 84 % when it went).
+pub fn room(ui: &viewers::Ui) -> f32 {
+    banner(ui.office.edit.as_ref(), ui.office.recovery.as_ref()).map_or(0.0, |_| ui.office.banner_room)
 }
 
 /// The banner's row. Keys: `recovery`, `recovery-text`, and the buttons `recovery-keep` / `recovery-restore` /
@@ -106,8 +129,15 @@ pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
     let mut b = row()
         .key("recovery")
         .role("status")
+        // Its room is told to the zoom's fit (the layout reads it before the stage's: the ribbon is above the body).
+        .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            if let Some(ui) = viewers::ui(s) {
+                ui.office.banner_room = r[3] + BANNER_TOP;
+            }
+            tx.live_only();
+        })
         .mx(14.0)
-        .mt(10.0)
+        .mt(BANNER_TOP)
         .px(space::S12)
         .py(space::S9)
         .gap(space::S10)
@@ -121,7 +151,7 @@ pub fn view(banner: &Banner, name: &str, t: &Theme) -> El {
                 .min_w(0.0),
         );
     match banner {
-        Banner::Restored { .. } | Banner::Brought { .. } => {}
+        Banner::Restored { .. } | Banner::RestoredSaved | Banner::Brought { .. } => {}
         Banner::ReadOnly { at: Some(_) } => b = b.child(button("recovery-keep", KEEP_BOTH, keep_both)),
         Banner::ReadOnly { at: None } => {}
         Banner::Offer { .. } => {
@@ -168,7 +198,7 @@ fn discard_press(s: &mut State) {
     if let Some(ui) = viewers::ui(s) {
         let (source, id) = ui.edit_source();
         let id = id.to_string();
-        source.discard_recovery(&id);
+        source.discard_unsaved(&id, "banner");
         ui.office.recovery = None;
     }
 }
@@ -185,7 +215,17 @@ fn keep_both(s: &mut State) {
 /// many files (its toast); an open file says it too, with its name when it is the one. Opening such a file offers
 /// Restore and Discard ([`Banner::Offer`]).
 pub fn on_unlocked(s: &mut State, tx: &mut Tx) {
-    let pending = viewers::office_over::recovery_pending(s);
+    let mut pending = viewers::office_over::recovery_pending(s);
+    // The document a lock of the screen held open is still in its editing session: its text is in the editor, and the
+    // copy kept for it is that session's own (the snapshot, the lock's last text), gone with a save or a discard.
+    // Nothing was set aside, so nothing is said about it (a vault lock closes the document: its copy is announced).
+    if let Some(ui) = viewers::ui(s)
+        && ui.take_kept_over_lock()
+        && ui.office.edit.is_some()
+    {
+        let open = ui.file.id.clone();
+        pending.retain(|(id, _)| *id != open);
+    }
     if pending.is_empty() {
         return;
     }

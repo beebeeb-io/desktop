@@ -55,6 +55,9 @@ pub struct TrashUi {
     pub sort: crate::frames::shared::actions_sort::SectionSort,
     /// The one sorted copy of the source's answer (`rows`).
     arranged: crate::frames::shared::actions_sort::Arranged,
+    /// Empty Trash's dialog stepped aside while the delete runs (the Emptying note shows instead of a password
+    /// field): a wrong password brings it back.
+    purge_dialog_aside: bool,
 }
 
 /// How often the poll runs again while a read or a restore is on its way.
@@ -116,7 +119,20 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if let Some(notice) = pumped.notice {
         ui.notice = Some(notice);
     }
+    // Empty Trash is running: the dialog steps aside (no password field that reads "deleting"); the Emptying note
+    // with its counts shows over the list.
+    if s.frames.trash.source.purging() && matches!(s.frames.shared.dialog, Some(Dialog::EmptyTrash)) {
+        s.frames.shared.close_purge_dialog();
+        s.frames.trash.purge_dialog_aside = true;
+        changed = true;
+    }
     // A delete for good ended: its dialog closes (a wrong password keeps it, for another try).
+    if pumped.purge.is_some() {
+        let aside = std::mem::take(&mut s.frames.trash.purge_dialog_aside);
+        if aside && pumped.purge == Some(PurgeEnd::WrongPassword) {
+            s.frames.shared.open_dialog(Dialog::EmptyTrash);
+        }
+    }
     match pumped.purge {
         Some(PurgeEnd::Done | PurgeEnd::Stopped) => s.frames.shared.close_purge_dialog(),
         Some(PurgeEnd::WrongPassword) => {
@@ -240,6 +256,7 @@ impl Default for TrashUi {
             reread_due: false,
             sort: Default::default(),
             arranged: Default::default(),
+            purge_dialog_aside: false,
         }
     }
 }

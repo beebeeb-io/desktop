@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use crate::frame::Side;
 use crate::office::{
-    Anchor, CellData, CellRange, Cells, Dirty, Edited, LayoutList, Opened, OpenedSheets, Outline, OutlineData, PageRect,
-    PageSize, Render, RenderAnchor, Rendered, SaveReady, SavedInto,
+    Anchor, CellData, CellRange, Cells, Dirty, DocKind, Edited, LayoutList, Open, Opened, OpenedSheets, Outline,
+    OutlineData, PageRect, PageSize, Render, RenderAnchor, Rendered, SaveReady, SavedInto,
 };
 
 // The viewer contract §5.2, one constant per number. MB and GB are binary here, as in the sandbox crate's 1 GiB.
@@ -36,6 +36,8 @@ pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 pub const MAX_SIDE_PX: u32 = 4_096;
 /// The helper's committed memory: 1 GiB (the job object; the sandbox crate's `DEFAULT_MEMORY_LIMIT_BYTES`).
 pub const HELPER_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+/// The largest side the app may ask of a picture decode (dm-158): 3,840 px, a 4K screen's long side.
+pub const MAX_PICTURE_PX: u32 = 3_840;
 /// Open (parse and layout): 30 s of wall clock, the app's timer; then the helper is killed.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Any single request (one page, one cell range): 15 s of wall clock, the app's timer; then the helper is killed.
@@ -148,6 +150,8 @@ pub enum Refused {
     PageCountMismatch,
     /// A page size that is not finite and positive.
     BadPageSize,
+    /// An `Open` of a picture whose `max_px` is missing, 0 or over [`MAX_PICTURE_PX`].
+    BadPictureSize,
     /// More sheets than the limit, the named ones and those counted in `more` together.
     TooManySheets,
     /// A sheet with more rows or columns than the format allows.
@@ -215,6 +219,7 @@ impl Refused {
             Refused::LengthMismatch => "rendered size does not fill the section",
             Refused::TooManyPages => "too many pages",
             Refused::PageCountMismatch => "page sizes do not match the page count",
+            Refused::BadPictureSize => "a picture asked at no size, or over the limit",
             Refused::BadPageSize => "a page size that is not finite and positive",
             Refused::TooManySheets => "too many sheets",
             Refused::SheetTooLarge => "a sheet larger than the format allows",
@@ -388,6 +393,16 @@ fn check_rendered_size(
         return Err(Refused::LengthMismatch);
     }
     Ok(())
+}
+
+/// An `Open` request: a picture carries `max_px`, 1 to [`MAX_PICTURE_PX`]; no other kind carries one.
+pub fn check_open(open: &Open) -> Result<(), Refused> {
+    match (open.kind, open.max_px) {
+        (DocKind::Picture(_), Some(px)) if (1..=MAX_PICTURE_PX).contains(&px) => Ok(()),
+        (DocKind::Picture(_), _) => Err(Refused::BadPictureSize),
+        (_, None) => Ok(()),
+        (_, Some(_)) => Err(Refused::BadPictureSize),
+    }
 }
 
 /// An `Opened` answer: at most the page limit, one size per page, every size finite and positive.
@@ -646,7 +661,12 @@ pub fn check_edited(got: &Edited, pages: &[PageSize], limits: &Limits) -> Result
             return Err(Refused::BadRect);
         }
     }
-    if !got.caret.iter().chain(got.selection.iter()).all(|r| rect_inside(r, pages)) {
+    if !got
+        .caret
+        .iter()
+        .chain(got.selection.iter())
+        .all(|r| rect_inside(r, pages))
+    {
         return Err(Refused::BadRect);
     }
     if got.cells.len() > MAX_DIRTY_RECTS {

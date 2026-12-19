@@ -68,8 +68,14 @@ async fn w36_the_loop_still_takes_the_nudge_after_its_tick() {
     let (_keep_open, mut cancel) = oneshot::channel::<()>();
     let mut tick = tokio::time::interval(TICK_INTERVAL);
     let board = crate::transfer_progress::TransferBoard::new();
-    assert_eq!(next_wake(&mut cancel, &mut tick, &rig.link, &board).await, Wake::Tick);
-    assert_eq!(next_wake(&mut cancel, &mut tick, &rig.link, &board).await, Wake::Nudge);
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &rig.link, &board, None).await,
+        Wake::Tick
+    );
+    assert_eq!(
+        next_wake(&mut cancel, &mut tick, &rig.link, &board, None).await,
+        Wake::Nudge
+    );
 }
 
 /// Spec D11b stays: nothing is sent before this run's first reconcile pass. The nudge waits for that pass and is sent

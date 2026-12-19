@@ -71,7 +71,8 @@ impl<C: CredentialStores> Engine<C> {
         step: SpeedStep,
         progress: &(dyn Fn(u32, u32) + Sync),
     ) -> Result<SpeedFigure, AccountCallError> {
-        self.account_call_for(session, move |api| async move {
+        // A round moves megabytes: the page's 20 s read limit is not its limit.
+        self.account_call_for_within(session, super::settings_api::LONG_CALL_WITHIN, move |api| async move {
             let mut last_error = None;
             match step {
                 SpeedStep::Latency => {

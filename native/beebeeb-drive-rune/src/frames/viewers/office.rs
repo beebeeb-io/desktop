@@ -194,12 +194,18 @@ pub struct OfficeUi {
     pub edit: Option<crate::frames::office::edit::EditUi>,
     /// The live word ribbon's open pop-up and link field (`frames/office/edit/word_ribbon.rs`).
     pub ribbon: crate::frames::office::edit::word_ribbon::Pops,
+    /// The room the recovery banner takes above the stage (its height and top margin, as last laid out): the fit-page
+    /// zoom counts it back in, so a banner that comes or goes never changes the zoom (`edit/recovery.rs`,
+    /// `docs_scroll::viewport`).
+    pub banner_room: f32,
     /// The save asked and not yet answered (`frames/office/edit/save.rs`).
     pub save: Option<crate::frames::office::edit::save::Sent>,
     /// An unsaved editing of the open file that this PC kept, read when the editor started (`edit/recovery.rs`).
     pub recovery: Option<super::source::RecoveryOffer>,
     /// The sheet cell editor's grid state (`frames/office/edit/sheet.rs`).
     pub grid: crate::frames::office::edit::sheet::SheetGrid,
+    /// How many saves were begun on this opening of the document: the "save N" of the log's "save N landed as version V".
+    pub saves: u32,
 }
 
 impl Default for OfficeUi {
@@ -210,9 +216,11 @@ impl Default for OfficeUi {
             over: None,
             edit: None,
             ribbon: Default::default(),
+            banner_room: 0.0,
             save: None,
             recovery: None,
             grid: Default::default(),
+            saves: 0,
         }
     }
 }
@@ -806,6 +814,8 @@ pub(crate) enum Keeping {
     Saving,
     /// The last save is kept on this PC only: it uploads when Beebeeb can be reached.
     Queued,
+    /// The last save is kept on this PC and uploading now (online).
+    Uploading,
     /// The last save found a newer version; the question is open (DW-1554).
     Conflict,
     /// The editor did not start: the file is shown by nothing here (DW-1556).
@@ -838,7 +848,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (
             super::source::Body::Doc(d),
             None,
-            Keeping::Saved | Keeping::Queued | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
+            Keeping::Saved | Keeping::Queued | Keeping::Uploading | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
         ) => Some(d),
         _ => None,
     };
@@ -892,6 +902,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (Keeping::Unsaved, _) => "unsaved changes".to_string(),
         (Keeping::Saving, _) => "saving\u{2026}".to_string(),
         (Keeping::Queued, _) => crate::frames::office::edit::save::QUEUED_STATUS.to_string(),
+        (Keeping::Uploading, _) => crate::frames::office::edit::save::UPLOADING_TOAST.to_string(),
         (Keeping::Conflict, _) => "not saved \u{00B7} conflict".to_string(),
         (Keeping::NoEditor, _) | (Keeping::Saved, None) => "read-only for now".to_string(),
     };
@@ -1092,7 +1103,7 @@ pub(crate) fn toolbar(s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
             .grow(1.0),
         t,
     );
-    let bar = tb::file_bar(
+    let bar = tb::bar(
         Bar {
             name: file.name.clone(),
             back: (true, press(|s, _| super::close(s))),
@@ -1117,7 +1128,7 @@ pub(crate) fn toolbar(s: &State, ui: &Ui, unsaved: bool, t: &Theme) -> El {
             }),
             inert: false,
             gate_closed: false,
-            // The file's folder, this file selected (file_bar draws it as Show in File Explorer).
+            // The file's folder, this file selected (the board's folder button, DW-1563).
             on_explorer: Box::new(|s, _| {
                 let Some((id, name)) = super::ui(s).map(|ui| (ui.file.id.clone(), ui.file.name.clone())) else {
                     return;
@@ -1197,7 +1208,11 @@ pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: Option<&WordDoc>) -> 
                 .as_ref()
                 .is_some_and(|edit| edit.queued == Some(ui.file.version)) =>
         {
-            Keeping::Queued
+            if ui.office.edit.as_ref().is_some_and(|edit| edit.uploading) {
+                Keeping::Uploading
+            } else {
+                Keeping::Queued
+            }
         }
         (Some(_), _) => Keeping::Saved,
     };

@@ -609,6 +609,9 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
 
     /// A read the person asked for (a pane opened, "Try again").
     fn read_loud(&mut self) {
+        // A Mac: what macOS says of this app's notifications (the person may have changed it in System Settings).
+        #[cfg(target_os = "macos")]
+        crate::shell::platform::macos_notify::refresh();
         self.loud = true;
         self.read();
     }
@@ -1024,6 +1027,10 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
     /// `(changed, toast, busy)`.
     pub(super) fn pump(&mut self) -> (bool, Option<&'static str>, bool) {
         let mut changed = std::mem::take(&mut self.dirty);
+        #[cfg(target_os = "macos")]
+        {
+            changed |= crate::shell::platform::macos_notify::take_changed();
+        }
         let mut toast = self.toast_next.take();
         let stale = |held: Option<(SessionGeneration, &Option<String>)>| {
             held.is_some_and(|(session, account)| !self.is_now(session, account))
@@ -1087,8 +1094,8 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
 
     pub(super) fn notifications(&self) -> Notifications {
         Notifications {
-            // Not read: see the module's doc.
-            allowed_in_windows: true,
+            // Windows: not read, see the module's doc. A Mac: what macOS says of this app's notifications.
+            allowed_in_windows: allowed_in_os(),
             allow: self.pc[PcSwitch::Allow.slot()],
             new_recent: self.shown().iter().filter(|(_, new)| *new).count(),
             groups: self
@@ -1100,6 +1107,12 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
     }
 
     pub(super) fn set_allow_notifications(&mut self, on: bool) {
+        // A Mac asks the person (once) the moment they turn it on; the answer moves the pane when it comes.
+        #[cfg(target_os = "macos")]
+        if on {
+            crate::shell::platform::macos_notify::ask_permission();
+            self.engine.wake_host();
+        }
         self.set_pc(PcSwitch::Allow, on);
     }
 
@@ -1184,3 +1197,15 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
 
 /// A group's name and its rows `(key, label, stored)`.
 type Group = (&'static str, &'static [(&'static str, &'static str, Stored)]);
+
+/// Whether the OS lets this app notify: a Mac says so (the person may have refused); Windows is not read here.
+fn allowed_in_os() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::shell::platform::macos_notify::allowed()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}

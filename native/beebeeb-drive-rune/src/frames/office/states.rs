@@ -215,7 +215,6 @@ pub const FRAMES: &[crate::ui::gate::Scene<State>] = &[("DW-1563", scene_opening
 const SUB: TextStyle = sc::text::SUB;
 const STATUS_STATE: TextStyle = crate::theme::tokens::type_::STATUS_STRONG;
 const STATUS_ENC: TextStyle = sc::text::STATUS_SEMI;
-const BAR_LABEL: TextStyle = sc::text::SUB;
 const BAR_MONO: TextStyle = sc::text::META_MONO_TIGHT;
 
 static ZOOM_LESS: Icon = Icon {
@@ -239,32 +238,22 @@ static ZOOM_MORE: Icon = Icon {
 const PAGE_W: f32 = 520.0;
 const OUTLINE_W: f32 = 210.0;
 
-/// A bar of the skeleton: the board's `color-mix(in oklch, ink 9%, ground)`, taken from THIS theme's ink and ground (the
-/// board's `--kit-ground` is `surface`: paper-2 in light, paper in dark; on `bg` the bars were nearly white in light).
-pub fn bone_fill(t: &Theme) -> Color {
-    let (ink, ground) = (t.text, t.surface);
-    let mix = |a: f32, b: f32| a * 0.09 + b * 0.91;
-    Color {
-        r: mix(ink.r, ground.r),
-        g: mix(ink.g, ground.g),
-        b: mix(ink.b, ground.b),
-        a: 1.0,
-    }
-}
+pub use crate::theme::tokens::{bone_fill, page_bone_fill, stage_fill};
 
-/// The ground behind the pages: the board's `color-mix(in oklch, ink 6%, ground)` (light [231,228,224], dark [26,23,19]).
-pub fn stage_fill(t: &Theme) -> Color {
-    rune::color::hex(if t.dark { "#1A1713" } else { "#E7E4E0" }).unwrap_or(Color::BLACK)
+fn bone_of(key: String, w: f32, h: f32, fill: Color) -> El {
+    el().key(key).w(w).h(h).radius(3.0).fill(fill)
 }
 
 fn bone(key: String, w: f32, h: f32, t: &Theme) -> El {
-    el().key(key).w(w).h(h).radius(3.0).fill(bone_fill(t))
+    bone_of(key, w, h, bone_fill(t))
 }
 
-/// The board's `mk-sdot is-warn` (the golden's `status-dot` fill, both themes).
-fn warn_dot(t: &Theme) -> Color {
-    rune::color::hex(if t.dark { "#F67222" } else { "#C94B00" }).unwrap_or(Color::BLACK)
+/// A bar on the white page: the light bone in both themes.
+fn page_bone(key: String, w: f32, h: f32, t: &Theme) -> El {
+    bone_of(key, w, h, page_bone_fill(t))
 }
+
+use crate::theme::tokens::warn_dot;
 
 /// The board's `OvBar page="Page 1 of 4"`: zoom, the page words, Open in another app. Drawn here for the skeleton: the
 /// document window's own bar is private to its file.
@@ -293,8 +282,6 @@ fn viewer_bar(t: &Theme) -> El {
                 .child(kit::label("zoom", "100%", BAR_MONO, t.text_secondary))
                 .child(kit::glyph("zoom-more-icon", &ZOOM_MORE, 13.0, t.text_secondary)),
         )
-        .child(el().key("vbar-sep").w(kit::HAIR).h(18.0).fill(t.separator))
-        .child(kit::label("vbar-page", "Page 1 of 4", BAR_LABEL, t.text_secondary))
         .child(el().key("vbar-gap").grow(1.0))
         .child(
             ui_button("elsewhere", OPEN_ELSEWHERE, true, t).on_press(|s: &mut State| {
@@ -390,8 +377,8 @@ pub fn skeleton(t: &Theme) -> El {
         .gap(space::S12)
         .fill(Color::WHITE)
         .box_shadow(kit::drop(2.0, 12.0, t.shadow_page))
-        .child(bone("pg-bone-title".into(), inner * 0.46, 22.0, t))
-        .child(bone("pg-bone-sub".into(), inner * 0.70, 10.0, t));
+        .child(page_bone("pg-bone-title".into(), inner * 0.46, 22.0, t))
+        .child(page_bone("pg-bone-sub".into(), inner * 0.70, 10.0, t));
     for (i, pct) in [96.0_f32, 90.0, 94.0, 60.0, 0.0, 92.0, 97.0, 84.0, 40.0]
         .iter()
         .enumerate()
@@ -399,7 +386,7 @@ pub fn skeleton(t: &Theme) -> El {
         page = page.child(if *pct == 0.0 {
             el().key(format!("pg-gap-{i}")).h(8.0)
         } else {
-            bone(format!("pg-bone-{i}"), inner * pct / 100.0, 10.0, t)
+            page_bone(format!("pg-bone-{i}"), inner * pct / 100.0, 10.0, t)
         });
     }
     row()
@@ -781,7 +768,7 @@ mod tests {
             words.iter().any(|w| w == "open in another app\u{2026}"),
             "the bar's button"
         );
-        assert!(words.iter().any(|w| w == "page 1 of 4"), "the bar's page words");
+        assert!(!words.iter().any(|w| w.contains("page 1 of")), "no page count before the document says it");
         assert!(words.iter().any(|w| w == "outline"), "the outline header");
         let header = rt
             .elements()
@@ -794,8 +781,8 @@ mod tests {
     #[test]
     fn office_states_skeleton_is_visible_in_dark() {
         let away = |c: Color| (1.0 - c.r).abs() + (1.0 - c.g).abs() + (1.0 - c.b).abs();
-        let light = away(bone_fill(&tokens::theme(false)));
-        let dark = away(bone_fill(&tokens::theme(true)));
+        let light = away(page_bone_fill(&tokens::theme(false)));
+        let dark = away(page_bone_fill(&tokens::theme(true)));
         assert!(
             dark >= light,
             "dark bar ({dark}) is at least as far from the white page as light ({light})"
@@ -810,8 +797,8 @@ mod tests {
             .expect("a page bone is drawn");
         assert_eq!(
             bar.fill.hex(),
-            bone_fill(&tokens::theme(true)).hex(),
-            "the drawn bone uses the dark theme's mix"
+            page_bone_fill(&tokens::theme(true)).hex(),
+            "the page bone is the light bone in dark too"
         );
     }
 
@@ -844,14 +831,6 @@ mod tests {
     /// 11.2 / 11.9: the stage is the board's grey and the skeleton's bars are told apart from the page in BOTH themes.
     #[test]
     fn office_states_stage_and_bones_are_the_boards_greys() {
-        assert_eq!(
-            stage_fill(&tokens::theme(false)).hex(),
-            rune::color::hex("#E7E4E0").unwrap().hex()
-        );
-        assert_eq!(
-            stage_fill(&tokens::theme(true)).hex(),
-            rune::color::hex("#1A1713").unwrap().hex()
-        );
         let bar = bone_fill(&tokens::theme(false));
         assert!(
             bar.r < 0.95 && bar.g < 0.95,

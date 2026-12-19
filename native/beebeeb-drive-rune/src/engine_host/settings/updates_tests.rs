@@ -171,6 +171,27 @@ impl Rig {
     }
 }
 
+/// The presence of `engine` for a test: its turn, its lock, its session steps, and a stop left unconfirmed by any of
+/// ITS accounts. Not the process-wide Windows start fence (`windows_cf::ensure_reactivation_allowed`): any test in
+/// this binary that locks a vault raises it while its revoke runs, and a press read in that moment was dropped as
+/// "a stop was not confirmed", so the download was never said (win-30). The fence's part of the check is
+/// `unconfirmed_by`'s own test.
+pub(crate) fn presence_of(engine: &Arc<Engine<MemoryCredentials>>) -> Arc<Presence> {
+    use beebeeb_engine::app::lock_api::LockState;
+    let (now, steps, stops) = (engine.clone(), engine.clone(), engine.clone());
+    Presence::from_fns(
+        move || (Some(now.session_turn()), now.lock_state() == LockState::Open),
+        move || steps.session_steps_asked(),
+        move || {
+            stops.accounts().accounts.lock().map_or(true, |accounts| {
+                accounts
+                    .iter()
+                    .any(|account| account.engine_stop_unconfirmed.load(Ordering::SeqCst))
+            })
+        },
+    )
+}
+
 /// How a rig is built beyond its key, version, channel and server.
 struct Options {
     base: String,
@@ -1014,3 +1035,34 @@ mod handoff;
 
 #[path = "updates_session_tests.rs"]
 mod session;
+
+#[test]
+fn the_updater_says_what_it_does_in_fixed_words() {
+    let manual = Event::Check {
+        channel: Line::Beta,
+        intent: beebeeb_updater::Intent::Manual,
+    };
+    assert_eq!(
+        start_words(&manual).as_deref(),
+        Some("updater: check started, channel beta, by a person")
+    );
+    let missing = State::Failed {
+        failure: Failure::ServerStatus(404),
+        resume: None,
+    };
+    assert_eq!(
+        end_words(&manual, &missing).as_deref(),
+        Some("updater: check ended, failed: nothing published on this channel (status 404)")
+    );
+    let other = State::Failed {
+        failure: Failure::ServerStatus(503),
+        resume: None,
+    };
+    assert!(end_words(&manual, &other).unwrap().ends_with("status 503"));
+    let setup = release_setup(None, None, None);
+    assert_eq!(
+        setup_words(&setup, None, Channel::Stable, "the default"),
+        LOG_NO_UPDATER_TEST
+    );
+    assert_eq!(LOG_NO_UPDATER_TEST, "updater: no updater: test build");
+}

@@ -65,6 +65,10 @@ fn account(email: &str) -> Account {
     })));
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
         let route = req.route();
+        // The engine confirms a 401 with GET /auth/me before it calls the session ended (refusal_confirm).
+        if route == "GET /api/v1/auth/me" && mode_in.load(Ordering::SeqCst) == SESSION_ENDED {
+            return Reply::json(401, json!({ "error": BODY_MARKER }));
+        }
         let ours = matches!(
             route.as_str(),
             "GET /api/v1/me/region"

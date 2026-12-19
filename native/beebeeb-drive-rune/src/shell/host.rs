@@ -5,6 +5,7 @@
 //! flyout, a link) asks with [`request`]. Nothing else moves the window.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -28,8 +29,12 @@ use crate::frames::global::sync_off::SyncOff;
 use crate::ui::sidebar::SidebarSection;
 
 /// One line for the developer's console. Never a link, a path of the person's, or a secret.
-pub(super) fn log(message: impl AsRef<str>) {
+///
+/// Also a line of the log file (`log_file`): a launch from the Dock has no stderr, and these lines say why a page,
+/// a picker or a window did nothing. The file's own redaction masks any word it does not know.
+pub(crate) fn log(message: impl AsRef<str>) {
     eprintln!("beebeeb shell: {}", message.as_ref());
+    tracing::warn!("{}", message.as_ref());
 }
 
 fn unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -203,6 +208,18 @@ impl Shell {
         )
     }
 
+    /// Tests: put a fake OS seam under a shell that was made on the real one.
+    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn use_platform(&mut self, platform: Arc<dyn Platform>) {
+        self.platform = platform;
+    }
+
+    /// The OS seam this shell runs on.
+    pub fn platform(&self) -> Arc<dyn Platform> {
+        self.platform.clone()
+    }
+
     pub fn tray_model(&self) -> &TrayModel {
         &self.tray_model
     }
@@ -328,6 +345,10 @@ impl Shell {
         if desired == self.capture_excluded {
             // Already applied. Reset retries in case a previous desired state was failing.
             self.capture_exclusion_retries = 0;
+            // A window made since (a viewer, the flyout) takes it too.
+            if desired {
+                self.platform.refresh_capture_exclusion();
+            }
             return;
         }
         if self.capture_exclusion_retries >= 3 {
@@ -636,7 +657,25 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     (s.shell.media_pump)();
     // what the views read from the engine while they draw (the status line's words), after a ring only.
     changed |= super::redraw::follow_engine(s, changed);
+    #[cfg(target_os = "macos")]
+    follow_menu(s);
     changed
+}
+
+thread_local! {
+    /// The last gate edge was a lock of the screen that keeps the open documents under the lock screen (item 7b): the
+    /// closed vault that may follow it ends them. Set at the edge, read by the polls of the lock (the window's loop runs
+    /// on one thread).
+    static SCREEN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// macOS: the menu bar's View › Back, Forward and Enclosing Folder follow the arrows of the window in front
+/// (`history::nav`): the menu is told only when the answer changes.
+#[cfg(target_os = "macos")]
+fn follow_menu(s: &State) {
+    if let Some(main) = &s.shell.wiring.main {
+        super::macos_menu::set_nav(main, super::history::nav(s));
+    }
 }
 
 /// Everything a poll does but the capture decision.
@@ -737,7 +776,22 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // Compared with what this poll saw last, not with this poll's own refresh: the engine's
     // status events refresh the session between polls too.
     let now = (s.shell.app.gate(), s.shell.app.account().map(str::to_owned));
-    if let Some((gate, account)) = s.shell.session_seen.replace(now.clone()) {
+    let seen = s.shell.session_seen.replace(now.clone());
+    // A spare Office helper is made as soon as the session is Ready (the first poll, or the gate becoming Ready: a
+    // sign-in, an unlock), so the first open finds one (dm-210). Never blocks.
+    if now.0 == super::app::GateState::Ready && seen.as_ref().is_none_or(|(gate, _)| *gate != now.0) {
+        crate::engine_host::office_host::prepare();
+    }
+    // What the app lock decided for a session that shows up (a start with one, a sign-in): biometrics yes or no, the
+    // lock on or off, the default or the person's own choice. In the stderr and the file log, for the real-app lane.
+    if now.0 != super::app::GateState::SignedOut
+        && seen
+            .as_ref()
+            .is_none_or(|(gate, _)| *gate == super::app::GateState::SignedOut)
+    {
+        s.shell.actions.log_app_lock();
+    }
+    if let Some((gate, account)) = seen {
         let left_ready = gate == super::app::GateState::Ready && now.0 != gate;
         let other_account = account.is_some() && now.1 != account;
         // The lock path's fade (review of #463; privacy): the content of a session that closed or changed leaves in
@@ -766,8 +820,18 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             crate::frames::viewers::end_session(s, now.1 != account);
             // Playback stops, on a lock too: the helper, the sound, Windows' media controls (`media::stop_all`).
             (s.shell.media_stop)(crate::media::StopReason::at_session_end(now.0, other_account));
-            // An open Office document: its confined renderer is killed and what it rendered is wiped.
-            crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
+            // An open Office document: its confined renderer is killed and what it rendered is wiped. NOT at a lock of the
+            // screen (item 7b): the key stays in memory and so does the document, covered by the lock screen, until
+            // the same lock opens (`engine_host/viewer_lock.rs`); a closed vault, a sign-out and another account end it.
+            let screen_lock =
+                !other_account && now.0 == super::app::GateState::Locked && s.shell.actions.screen_lock_holds();
+            SCREEN_LOCK_HELD.set(screen_lock);
+            if screen_lock {
+                // What the person was looking at is kept for the first frame after the lock screen.
+                crate::frames::viewers::lock_covers(s);
+            } else {
+                crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
+            }
             // An item's Details or Preview: the page and what its read decrypted go too.
             crate::frames::item::end_session(s);
             changed = true;
@@ -779,6 +843,17 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         if (gate, account) != now && !read_by_the_gate {
             crate::frames::files::reset::read_the_root_again(s);
             changed = true;
+        }
+    }
+    // A closed vault under a lock of the screen that was covering open documents (the lock screen's "Lock and pause
+    // sync", or a session the server ended): the gate stays "locked", so no edge says it, and the key has left memory:
+    // the renderers go now.
+    if SCREEN_LOCK_HELD.get() {
+        if s.shell.app.gate() != super::app::GateState::Locked {
+            SCREEN_LOCK_HELD.set(false);
+        } else if !s.shell.actions.screen_lock_holds() {
+            SCREEN_LOCK_HELD.set(false);
+            crate::engine_host::office_host::end_session(true);
         }
     }
     // The session gate closed under the window in any way (the above, or the session ended
@@ -902,6 +977,45 @@ fn open_web_page(url: &str) {
     super::intents::open_for_signin(url);
 }
 
+fn open_named_page(name: &str) {
+    match super::web_pages::url(name) {
+        Some(address) => open_web_page(address),
+        None => log("a web page has no address in this build"),
+    }
+}
+
+/// Sign-up's "Save as file": the platform's save panel, then the twelve words to the chosen path, wiped after. The
+/// words and the path are never logged. The worker says how it ended in a dialog: the path on success (the
+/// person's own, shown, never logged), the reason on failure.
+fn save_phrase(s: &mut State) {
+    let Some(text) = s.signin.as_ref().and_then(crate::frames::signin::Ui::phrase_text) else {
+        return;
+    };
+    let platform = s.shell.platform();
+    // The save panel BLOCKS until it is closed: on a worker of its own, as the viewer's save does
+    // (`viewer_save`), never on the window's thread.
+    let worker = std::thread::Builder::new().name("save-secret".into()).spawn(move || {
+        match super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
+            Ok(None) => {}
+            Ok(Some(path)) => {
+                let said = format!("Saved to {}", path.display());
+                if platform.ask("Master key saved", &said, &["OK"]).is_err() {
+                    log("the master key was saved");
+                }
+            }
+            Err(words) => {
+                log("the master key was not saved");
+                if platform.ask("Master key not saved", &words, &["OK"]).is_err() {
+                    log("the save failure could not be shown");
+                }
+            }
+        }
+    });
+    if worker.is_err() {
+        log("the master key was not saved: the save could not start");
+    }
+}
+
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished
 /// sign-in is not routed from here: the session's gate is the one authority on which screen shows, and
 /// [`on_gate_change`] runs when it opens. What the shell cannot do yet is logged, never dropped silently.
@@ -925,11 +1039,12 @@ pub fn drain_signin_intents(s: &mut State) -> bool {
             SignIn::OpenRecoveryPage => open_web_page(super::web_pages::RECOVERY_PAGE),
             SignIn::OpenTerms => open_web_page(super::web_pages::TERMS_PAGE),
             SignIn::OpenPrivacy => open_web_page(super::web_pages::PRIVACY_PAGE),
-            SignIn::SavePhraseAsFile | SignIn::PrintPhrase => log("NotWired(sign-up: save or print the phrase)"),
+            SignIn::SavePhraseAsFile => save_phrase(s),
+            SignIn::PrintPhrase => log("NotWired(sign-up: print the phrase)"),
             SignIn::WriteToSupport => open_web_page(&super::web_pages::support_mailto("Help signing in")),
-            SignIn::CancelBilling | SignIn::EraseAllFiles | SignIn::DeleteAccount => {
-                log("NotWired(sign-in: an account dialog)")
-            }
+            // The web app holds these three; the addresses are `web_pages`' only.
+            SignIn::CancelBilling => open_named_page("plan"),
+            SignIn::EraseAllFiles | SignIn::DeleteAccount => open_named_page("delete-account"),
         }
     }
     !intents.is_empty()
@@ -1020,6 +1135,19 @@ fn open_sync_refusal(s: &mut State) -> bool {
     dispatch(s, Event::OpenDialog(Dialog::SyncOff)) == Outcome::Changed
 }
 
+/// win-35: Settings' "Sync is off" asks for the refusal modal again (the way out of a lost sync folder: make a new
+/// folder, choose another). Only while a start's refusal stands and no other dialog is open.
+pub fn reopen_sync_refusal(s: &mut State) {
+    let Some(refusal) = s.shell.actions.sync_refusal() else {
+        return;
+    };
+    if s.shell.app.dialog().is_some() {
+        return;
+    }
+    s.shell.sync_off = Some(refusal);
+    dispatch(s, Event::OpenDialog(Dialog::SyncOff));
+}
+
 /// Each check the running engine finishes (the b's engine state turns Idle) reads the folder the Files window shows
 /// again, so what arrived since (synced from this PC's folder, or from another device), was renamed or left shows
 /// without a click, and so do the first sync's files (R1.1 of the sync-start contract: the gate opened before anything
@@ -1075,10 +1203,23 @@ fn scroll_files_to(s: &State, tx: &mut Tx, scroll: Option<f32>) {
 /// once that closed. An open or a gate's root replaces the rows. `true`: the window changed.
 fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
     let Some((asked, read, error)) = s.folder_reads.take() else {
-        return false;
+        return s.lose_read();
     };
     if !super::session_gate::open(s) || asked.account.as_deref() != s.shell.app.account() {
         return false;
+    }
+    if asked.kind != ReadFor::Reread {
+        // Milliseconds and a count only: never a name or an id. The read is made from this PC's own state
+        // (`EngineDriveSource::list`); a read that failed shows no rows, so it says `from=none`.
+        let rows = read.items.len();
+        let from = if error.is_none() { "local" } else { "none" };
+        let complete_ms = asked.read_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let first_rows_ms = asked.asked_at.elapsed().as_millis() as u64;
+        eprintln!(
+            "beebeeb files: folder shown rows={rows} from={from} first_rows_ms={first_rows_ms} complete_ms={complete_ms}"
+        );
+        // The same numbers in the log file: a launch from Finder or the Dock has no stderr to read.
+        tracing::info!(rows, from, first_rows_ms, complete_ms, "files: folder shown");
     }
     match asked.kind {
         ReadFor::Reread => {
@@ -1200,7 +1341,7 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Something modal of the Files window is in front: its dialog, a name typed in a row, an open menu, a message.
-fn files_modal(s: &State) -> bool {
+pub(crate) fn files_modal(s: &State) -> bool {
     let a = &s.actions;
     a.dialog.is_some() || a.rename.is_some() || a.menu.is_some() || a.protected.alert.is_some()
 }
@@ -1245,7 +1386,7 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
             }
         }
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
-        TrayEvent::CloseRequested => tx.quit(),
+        TrayEvent::CloseRequested => quit_now(tx),
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
             let shell = &mut s.shell;
@@ -1283,7 +1424,7 @@ pub fn on_control(s: &mut State, request: Request, tx: &mut Tx) {
         // The normal quit path: `on_quit` stops the engine, then the app exits.
         Request::QuitForUpdate => {
             s.shell.hide_flyout();
-            tx.quit();
+            quit_now(tx);
         }
     }
 }
@@ -1306,7 +1447,7 @@ pub fn on_menu(s: &mut State, action: MenuAction, tx: &mut Tx) {
         }
         MenuAction::Quit => {
             if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
-                tx.quit();
+                quit_now(tx);
             }
             Ok(())
         }
@@ -1336,7 +1477,7 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
     if s.shell.close_quits() {
         // Unsaved changes in an open editor: the window stays and asks first.
         if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
-            tx.quit();
+            quit_now(tx);
         }
         return;
     }
@@ -1359,17 +1500,142 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
 /// sends `TrayEvent::ShutdownCancelled`, which resumes the engine. The icon is finally removed
 /// when the shell is dropped with the root state.
 pub fn on_quit(s: &mut State, _tx: &mut Tx) {
+    crate::log_file::crash::note_quitting(); // a panic from here on is teardown, not a crash (mac-280)
+    let started = Instant::now();
+    let event = unpoisoned(&QUIT_EVENT).take();
     s.shell.save_window_place();
     // A Windows Hello prompt that is up goes with the app: the lock screen stops waiting for it (a shutdown Windows
     // then cancels leaves its Unlock working), and Windows is asked to close every prompt before the process ends. A
     // prompt whose owner is gone stays on screen with nobody to answer.
     crate::frames::signin::on_quit(s);
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
+    // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
+    // (below), and no teardown after it writes one: a skipped flush is lost work.
+    flush_office_drafts();
     s.shell.actions.stop_for_quit();
     s.shell.stopped_for_quit = true;
     if let Some(tray) = &s.shell.tray {
         tray.remove_for_quit();
     }
+    let hook_end = Instant::now();
+    let origin = event.unwrap_or(started);
+    *unpoisoned(&QUIT_DONE) = Some(QuitDone {
+        origin,
+        event_to_hook_ms: event.map(|at| millis(started.saturating_duration_since(at))),
+        hook_ms: millis(hook_end.saturating_duration_since(started)),
+        hook_end,
+    });
+    // macOS: this hook is the quit's last word (AppKit's terminate; nothing cancels it), and everything after it only
+    // tears down what holds nothing durable. Every durable step is done: the process ends now. Windows keeps going:
+    // `WM_QUERYENDSESSION` may be cancelled, so it ends after the loop has really ended (`quit_finished`).
+    if cfg!(target_os = "macos") && FAST_EXIT.load(Ordering::SeqCst) {
+        let to_hook = event.map(|at| millis(started.saturating_duration_since(at)));
+        eprintln!("{}", phases_line(to_hook, millis(hook_end - started), 0, 0, millis(hook_end - origin)));
+        log_quit_phases(to_hook, millis(hook_end - started), 0, millis(hook_end - origin));
+        end_process(0);
+    }
+}
+
+/// The durable steps every quit finishes, in one place for the Windows path: an edited office document's draft.
+fn flush_office_drafts() {
+    #[cfg(test)]
+    QUIT_STEPS.with(|steps| steps.borrow_mut().push("flush"));
+    crate::engine_host::office_host::on_session_end(beebeeb_engine::app::office_session_end::SessionEnding::Lock);
+}
+
+/// mac-256: the quit's clock. `QUIT_EVENT` is the first moment this shell saw (the b's Quit, the installer's
+/// quit-for-update, a close with no b); a quit that starts in AppKit (Cmd-Q) has none, and says -1.
+static QUIT_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
+static QUIT_DONE: Mutex<Option<QuitDone>> = Mutex::new(None);
+/// Set by `run` for the real app only: tests and tooling runs never end the process.
+static FAST_EXIT: AtomicBool = AtomicBool::new(false);
+
+struct QuitDone {
+    origin: Instant,
+    event_to_hook_ms: Option<u128>,
+    hook_ms: u128,
+    hook_end: Instant,
+}
+
+#[cfg(test)]
+thread_local! {
+    static QUIT_STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn millis(d: std::time::Duration) -> u128 {
+    d.as_millis()
+}
+
+/// Quit after this handler, with the quit's clock started.
+fn quit_now(tx: &mut Tx) {
+    note_quit_event();
+    tx.quit();
+}
+
+/// The quit began: stamped once, by the first caller.
+pub(crate) fn note_quit_event() {
+    crate::log_file::crash::note_quitting();
+    unpoisoned(&QUIT_EVENT).get_or_insert_with(Instant::now);
+}
+
+/// The real app ends its process after the quit's durable steps (see [`on_quit`], [`quit_finished`]).
+pub(super) fn arm_fast_exit() {
+    FAST_EXIT.store(true, Ordering::SeqCst);
+}
+
+/// The phases line: numbers only. `event_to_hook_ms` is -1 when the quit began outside this shell (Cmd-Q).
+pub(crate) fn phases_line(event_to_hook: Option<u128>, hook: u128, loop_end: u128, teardown: u128, total: u128) -> String {
+    let first = event_to_hook.map_or("-1".to_string(), |ms| ms.to_string());
+    format!("beebeeb shell: quit phases event_to_hook_ms={first} hook_ms={hook} loop_end_ms={loop_end} teardown_ms={teardown} total_ms={total}")
+}
+
+/// The quit's phases in the log file (numbers only; -1: the quit began outside this shell): a launch from the Dock has
+/// no stderr, and the file is written unbuffered, so the line is there when the process ends right after.
+fn log_quit_phases(event_to_hook: Option<u128>, hook: u128, loop_end: u128, total: u128) {
+    let event_to_hook_ms = event_to_hook.map_or(-1, |ms| ms as i64);
+    tracing::info!(
+        event_to_hook_ms,
+        hook_ms = hook as u64,
+        loop_end_ms = loop_end as u64,
+        total_ms = total as u64,
+        "quit phases"
+    );
+}
+
+fn end_process(code: i32) -> ! {
+    crate::log_file::crash::clean_end(); // the run ended on purpose: no "closed unexpectedly" next time (mac-280)
+    #[cfg(test)]
+    QUIT_STEPS.with(|steps| steps.borrow_mut().push("exit"));
+    // macOS (mac-262): `std::process::exit` ran the thread-local destructors while AppKit's terminate stack still
+    // borrowed them, and one read another already gone: SIGABRT on every quit. The POSIX immediate exit runs none of
+    // them and no atexit handler. The log file writes unbuffered, so nothing is lost.
+    // A unit test never reaches this arm, except the quit test's child process (`BB_QUIT_CHILD`): it runs the real end.
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) || std::env::var_os("BB_QUIT_CHILD").is_some() {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: `_exit` takes an int and never returns; no Rust state is touched after it.
+        unsafe { _exit(code) }
+    }
+    std::process::exit(code)
+}
+
+/// After `rune::run_windows` returned: the loop has really ended (a Windows shutdown another app refused never gets
+/// here). Prints the phases and ends the process at once, so no static's drop or thread join holds it. Does nothing
+/// when no quit hook ran, or in a run that is not the real app.
+pub(super) fn quit_finished() {
+    if !FAST_EXIT.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(done) = unpoisoned(&QUIT_DONE).take() else { return };
+    let loop_end = millis(done.hook_end.elapsed());
+    eprintln!("{}", phases_line(done.event_to_hook_ms, done.hook_ms, loop_end, 0, millis(done.origin.elapsed())));
+    log_quit_phases(done.event_to_hook_ms, done.hook_ms, loop_end, millis(done.origin.elapsed()));
+    end_process(0);
 }
 
 /// A second launch without a link (Windows), or the Dock icon (macOS): the main window comes
@@ -1404,3 +1670,7 @@ mod tests;
 #[cfg(test)]
 #[path = "host_tests_rc2_keys.rs"]
 mod rc2_keys_tests;
+
+#[cfg(test)]
+#[path = "host_quit_end_tests.rs"]
+mod quit_end_tests;

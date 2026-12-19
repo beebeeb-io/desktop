@@ -23,7 +23,7 @@ use crate::shell::app::Section;
 use crate::theme::tokens::{Theme, type_};
 use crate::theme::{icons, tokens};
 use crate::ui::kit;
-use parts::controls::{ButtonKind, ButtonSize, Tone, button, button_keyed, pill, segments};
+use parts::controls::{ButtonKind, ButtonSize, Tone, button, button_keyed, count_words, pill, segments_counted};
 use parts::menu::{Entry, Open, Took, Trail};
 use parts::table::{Columns, Row, header, rows, table_row, tile};
 use parts::toolbar::{Bar, slot_sep, toolbar};
@@ -966,6 +966,23 @@ fn requests(ui: &SharedUi, t: &Theme) -> (El, String, usize) {
     (body, status, requests.len())
 }
 
+/// The switch's tabs with their counts: the lengths of the lists each tab shows. None while the lists
+/// load or failed, and for an empty list.
+pub(crate) fn tab_counts(ui: &SharedUi) -> Vec<(&'static str, bool, Option<String>)> {
+    let ready = ui.source.loaded() == Loaded::Ready;
+    let snap = ready.then(|| ui.snapshot());
+    TABS.iter()
+        .map(|(tab, words)| {
+            let n = snap.as_ref().map_or(0, |s| match tab {
+                Tab::WithMe => s.with_me.len() + s.invitations.len(),
+                Tab::ByMe => s.people.len() + s.links.len(),
+                Tab::Requests => s.requests.len(),
+            });
+            (*words, *tab == ui.tab, count_words(n))
+        })
+        .collect()
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Nothing answers for Shared yet (a build that ships before the engine lane wires it):
     // the shell's "not built yet" frame, never a section of sample values.
@@ -1009,8 +1026,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (Tab::Requests, 1) => "1 request".to_string(),
         (Tab::Requests, n) => format!("{n} requests"),
     };
-    let tabs: Vec<(&'static str, bool)> = TABS.iter().map(|(tab, words)| (*words, *tab == ui.tab)).collect();
-    let mut slot = vec![segments(0, "Shared", &tabs, &t, |i, tab| {
+    let tabs = tab_counts(ui);
+    let mut slot = vec![segments_counted(0, "Shared", &tabs, &t, |i, tab| {
         let to = TABS[i].0;
         tab.on_press(move |s: &mut State| s.frames.shared.show(to))
     })];

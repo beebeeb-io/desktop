@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::*;
 use crate::account::SessionTransition;
-use crate::app::EngineConfig;
 use crate::app::lock_api::SessionMoved;
+use crate::app::EngineConfig;
 use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::keychain::{AuthSecretStore, SecretBytes, SessionToken};
@@ -37,6 +37,10 @@ const HANGS_UP: u8 = 3;
 const REFUSED_401_ME_LIVES: u8 = 4;
 const STALE_ONCE: u8 = 5;
 const STALE_ALWAYS: u8 = 6;
+const BAD_GATEWAY: u8 = 7;
+const UNAVAILABLE: u8 = 8;
+const GATEWAY_TIMEOUT: u8 = 9;
+const SERVER_500: u8 = 10;
 static MODE: AtomicU8 = AtomicU8::new(ANSWERS);
 static STALES_SENT: AtomicU8 = AtomicU8::new(0);
 /// Run when the finish leg arrives (a test that moves the session while an answer is on its way).
@@ -72,6 +76,10 @@ pub(super) fn server() -> FakeApi {
                     Reply::error(409, "password_proof_stale")
                 }
                 STALE_ALWAYS => Reply::error(409, "password_proof_stale"),
+                BAD_GATEWAY => Reply::error(502, "bad_gateway"),
+                UNAVAILABLE => Reply::error(503, "unavailable"),
+                GATEWAY_TIMEOUT => Reply::error(504, "gateway_timeout"),
+                SERVER_500 => Reply::error(500, "server_error"),
                 _ => account.login_start(&request.json()),
             },
             "POST /api/v1/auth/password-proof/finish" => {
@@ -256,6 +264,49 @@ fn the_servers_own_limit_is_not_a_wrong_try() {
     );
     assert_eq!(failures(&credentials), 1, "the count is what it was before the try");
     assert_eq!(engine.lock_state(), LockState::ScreenLocked);
+}
+
+/// Fix-all 2, item 15b: a gateway that says the API is down (502, 503, 504) is its own outcome, so the lock screen can
+/// say "Beebeeb can't be reached" where it said "could not check". Nothing else changes: it is an answer, so the
+/// local record does not decide (even with a record on file the screen stays locked), no wrong try is counted, and the
+/// API's own 500 stays "could not check".
+#[test]
+fn a_gateway_that_says_the_api_is_down_is_its_own_outcome_and_the_local_record_does_not_decide() {
+    let _one = serial();
+    let api = server();
+    let (engine, credentials) = locked_engine(&api.base);
+    enrolled(&engine, &credentials, T0);
+    assert!(
+        entry(&credentials, LockFlag::ScreenCheck).is_some(),
+        "a record is on file"
+    );
+    for mode in [BAD_GATEWAY, UNAVAILABLE, GATEWAY_TIMEOUT] {
+        MODE.store(mode, Ordering::SeqCst);
+        assert_eq!(
+            engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 1),
+            Ok(ScreenUnlock::ServerDown),
+            "mode {mode}"
+        );
+        assert_eq!(
+            engine.lock_state(),
+            LockState::ScreenLocked,
+            "mode {mode}: still locked"
+        );
+        assert_eq!(failures(&credentials), 0, "mode {mode}: no wrong try was counted");
+    }
+    MODE.store(SERVER_500, Ordering::SeqCst);
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 2),
+        Err(LockRefused::CouldNotCheck),
+        "the API's own 500 is not a gateway"
+    );
+    assert_eq!(failures(&credentials), 0);
+    MODE.store(ANSWERS, Ordering::SeqCst);
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 3),
+        Ok(ScreenUnlock::Opened),
+        "the same password opens when the server answers: nothing was counted against it"
+    );
 }
 
 #[test]
@@ -571,3 +622,60 @@ fn nothing_in_the_password_path_logs() {
 
 #[path = "screen_unlock_ask_tests.rs"]
 mod screen_unlock_ask;
+
+/// A server that takes the connection and never answers: the judgement ends by its limit (as "could not check"), not
+/// at the request's own 30 s.
+#[tokio::test]
+async fn a_connection_that_is_accepted_and_never_answered_ends_by_the_limit() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let held = std::thread::spawn(move || {
+        let kept = listener.accept().map(|(stream, _)| stream);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(kept);
+    });
+    let started = std::time::Instant::now();
+    let answer = within(std::time::Duration::from_millis(300), async {
+        reqwest::Client::new().post(url).timeout(WAIT).send().await.map(|_| ())
+    })
+    .await;
+    assert!(answer.is_none(), "a hung call must not answer");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    held.join().unwrap();
+}
+
+/// A server that accepts and never answers (a hung API) is no different from an offline one: the local record
+/// decides, the wait is bounded by the limit, and a wrong password is still refused.
+#[test]
+fn a_hung_server_falls_back_to_the_local_record_within_the_limit() {
+    let _one = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let keeper = kept.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            keeper.lock().unwrap().push(stream);
+        }
+    });
+    let (engine, credentials) = locked_engine(&base);
+    let record = screen_lock::enroll(&secret(PASSWORD), OWNER, 3).ok();
+    replace_screen_check(&engine.vault(), record);
+    assert!(entry(&credentials, LockFlag::ScreenCheck).is_some());
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(WRONG), T0),
+        Ok(ScreenUnlock::Wrong { wait_ms: 0 })
+    );
+    assert_eq!(failures(&credentials), 1);
+    assert_eq!(
+        engine.unlock_screen_with_password_at(secret(PASSWORD), T0 + 1),
+        Ok(ScreenUnlock::Opened)
+    );
+    assert_eq!(engine.lock_state(), LockState::Open);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "two hung checks end by the limit each, not at the request's 30 s"
+    );
+}

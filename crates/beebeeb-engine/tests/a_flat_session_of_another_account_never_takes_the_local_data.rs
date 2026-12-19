@@ -64,6 +64,11 @@ fn a_flat_session_of_another_account_never_takes_the_local_data() {
         .unwrap();
     flat.save_wrapped_master_key(SecretBytes::new_master_key(KEY)).unwrap();
     flat.save_account_email(EMAIL).unwrap();
+    // App lock is off until the person turns it on (win-22): this test is about the locked start (no request at all).
+    s.stores
+        .store_for(&s.account_id)
+        .save_lock_flag(beebeeb_engine::keychain::LockFlag::AppLock, b"1")
+        .unwrap();
     // The folder is there (a missing one with account data is refused before the binding is asked).
     let folder = s.home.join("Beebeeb Test");
     std::fs::create_dir_all(folder.join("Plans")).unwrap();

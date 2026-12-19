@@ -50,6 +50,7 @@ pub mod file_ops;
 pub mod file_provider_port;
 pub mod folder_digest;
 pub mod finder_setup;
+pub mod first_list_retry;
 #[cfg(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))]
 pub mod found_while_paused;
 pub mod free_up_space;
@@ -88,6 +89,7 @@ pub mod path_safety;
 pub mod photo_previews;
 pub mod power;
 pub mod reauth;
+pub mod resnapshot_stage;
 pub mod runner;
 pub mod session;
 #[cfg(any(target_os = "windows", any(test, feature = "test-support")))]
@@ -110,6 +112,7 @@ pub mod sync_view;
 pub mod test_api;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_sandbox;
+pub mod preview_store;
 pub mod thumb_cache;
 pub mod transfer_progress;
 pub mod unknown_check;

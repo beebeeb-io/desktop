@@ -257,3 +257,22 @@ Open in Files, the links and New (w17-viewer-actions); Save a copy and Download 
 (w17-viewer-save, `shell/viewer_save.rs`; the Save dialog is `Platform::pick_save_path`). Edit on a file the editor does not take says why in a toast
 (`why_not_edit`). DW-1504 is `media/os_controls.rs`.
 Edit in Sheets and Open in another app are still not taken by the shell.
+
+## The Office editor: a discard is final, the label is the server's (fa2-editor-state, 2026-12-15)
+
+- **Discard changes drops the kept draft too.** The leave question's Discard changes (`office_over::discard_changes`),
+  the quit question's Discard and quit (`unsaved_guard::on_discard`) and the conflict question's Discard my changes
+  call `ViewerSource::discard_unsaved`: the editor's draft door is shut and the draft deleted, in that order, under one
+  lock (`viewer_office::recovery::Gate`), so no snapshot on its way and no flush a quit asks for can put it back. Only an
+  edit sent after it opens the door again. Closing the document alone had left the draft the snapshot timer wrote, and
+  the next open offered it as "Unsaved changes ...". The log says **"office draft: draft discarded (prompt) before=1
+  after=0"**. A crash or a force-quit still leaves the draft: nothing is discarded there.
+- **The banner never changes the zoom.** The fit-page zoom is computed from the stage's size; the recovery banner above
+  the stage takes 56 points of it. The banner reports its room (`OfficeUi::banner_room`) and the fit counts it back in
+  (`docs_scroll::viewport`), so a page opens at the same zoom with the banner and without it.
+- **"saved as version N" is the version the server gave THAT save.** The window asks the engine for the landing of the
+  opening's latest save (`Engine::viewer_save_landed`, from the write's own record), never for the version the file is
+  at: after an earlier save of the same opening that version is also "its own", and the line said it for a save still
+  uploading (docx save 3 of 5 said 3, the server gave 4). A save being made holds the look back; a landing older than
+  the version shown says nothing; the log says **"office save: save 3 landed as version 4, shown 4"**.
+

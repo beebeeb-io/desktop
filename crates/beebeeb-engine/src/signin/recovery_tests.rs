@@ -154,3 +154,31 @@ async fn rejects_non_twelve_word_recovery_phrase() {
     assert_eq!(refused.err().as_deref(), Some(SENTENCE));
     assert!(server.requests().is_empty(), "nothing is sent for an incomplete phrase");
 }
+
+/// Fix-all 2, item 15b: a gateway or proxy in front of a down API (502, 503, 504) is "unreachable" for the key's check,
+/// said as such and not as a check that did not finish; the API's own 500 and a 400 with no known code stay failed
+/// checks (they say nothing about the key and are never "unreachable"), and nothing is ever read as a match.
+#[tokio::test]
+async fn a_gateway_that_says_the_api_is_down_is_unreachable_and_a_500_is_a_check_that_did_not_finish() {
+    let (phrase, _) = beebeeb_core::recovery::generate_recovery_phrase().unwrap();
+    let client = client();
+    for status in [502u16, 503, 504] {
+        let server = FakeApi::start(Arc::new(move |_| Reply::error(status, "bad_gateway")));
+        let refused = verify_vault_key_from_phrase(&client, &server.base, TOKEN, &phrase).await;
+        assert_eq!(
+            refused.err().as_deref(),
+            Some(crate::auth_transport::UNREACHABLE),
+            "{status}: Beebeeb could not be reached"
+        );
+        assert_eq!(server.requests().len(), 1, "{status}: one request, never retried here");
+    }
+    let server = FakeApi::start(Arc::new(|_| Reply::error(500, "server_error")));
+    let refused = verify_vault_key_from_phrase(&client, &server.base, TOKEN, &phrase).await;
+    let said = refused.expect_err("a 500 proves nothing");
+    assert!(said.contains("500"), "{said}");
+    assert_ne!(
+        said,
+        crate::auth_transport::UNREACHABLE,
+        "the API's own answer is not a gateway's"
+    );
+}

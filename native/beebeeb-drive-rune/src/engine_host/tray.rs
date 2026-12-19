@@ -33,6 +33,8 @@ use crate::shell::tray::{EngineState, TrayInputs};
 use crate::source::{DriveItem, DriveSource};
 
 #[cfg(test)]
+mod log_privacy_tests;
+#[cfg(test)]
 mod tests;
 
 /// The account's storage is read again from Beebeeb at most this often.
@@ -167,7 +169,9 @@ impl<C: CredentialStores> TraySource for EngineTraySource<C> {
     /// Pause and Resume reach the engine through the shell, Review…, Show, Sign in, Unlock and Restart to update
     /// move the window (`frames::tray::Intent`). What is left for the source: Add storage and Choose a plan open
     /// the plans page in the browser, and Try again makes the next read start from nothing (the storage is read
-    /// again at once; the history is read afresh on every snapshot).
+    /// again at once; the history is read afresh on every snapshot) and asks the engine for its pull now, as the
+    /// Files window's Try again does (fix-all 2, 04-first-sync: under "Can't reach Beebeeb" it only read again, and a
+    /// first list that failed was not asked for).
     fn act(&mut self, action: Action) {
         match action {
             Action::AddStorage | Action::ChoosePlan => {
@@ -182,8 +186,9 @@ impl<C: CredentialStores> TraySource for EngineTraySource<C> {
                 log("the flyout could not ask the engine to sync anyway");
             }
             Action::TryAgain => {
-                let mut read = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
-                read.began = None;
+                self.storage.lock().unwrap_or_else(PoisonError::into_inner).began = None;
+                // Never waits: the engine's loop answers it (`first_list_retry::on_tick_wake`).
+                self.live.engine.retry_first_list();
             }
             _ => {}
         }
@@ -196,8 +201,9 @@ impl<C: CredentialStores> TraySource for EngineTraySource<C> {
             return;
         }
         let mut files = EngineFilesSource::new(self.live.engine.clone());
-        if let Err(error) = files.show_in_file_explorer(&[row_item(id)]) {
-            log(format!("the flyout could not show a file in File Explorer ({error:?})"));
+        if files.show_in_file_explorer(&[row_item(id)]).is_err() {
+            // No reason is logged: a file's place, its name, or an OS message could ride along (win-24).
+            log("the flyout could not show a file in File Explorer");
         }
     }
 

@@ -12,7 +12,58 @@ pub(super) const DUE_LISTINGS_PER_PASS: usize = 1;
 #[cfg(not(target_os = "macos"))]
 pub(super) const DUE_LISTINGS_PER_PASS: usize = 16;
 
+/// How many times one pass may list its due work when uploads of the pass landed (every platform): a save queued
+/// behind an upload of its own file is due the moment that upload lands, and is sent by the pass that landed it.
+pub(super) const DUE_LISTINGS_AFTER_UPLOAD: usize = 16;
+
 pub fn sync_folder_content(
+    db: &StateDb,
+    file_id: &str,
+    path: &Path,
+    os_in_sync: Option<bool>,
+) -> Result<SyncFolderContent, EngineError> {
+    let content = content_against_agreed(db, file_id, path, os_in_sync)?;
+    // The guard of the data loss of 2026-12-17 (`state_db/place_writes.rs`, `own_placements`): bytes that differ from
+    // the agreed content are the person's change only when the engine did not put them there itself. Every upload
+    // of a synced file's bytes from the sync folder starts at a `Changed` answer of this function.
+    if matches!(content, SyncFolderContent::Changed { .. }) && is_failed_own_placement(db, file_id, path)? {
+        return Ok(SyncFolderContent::OwnPlacement);
+    }
+    Ok(content)
+}
+
+/// Is the copy at `path` a placement of the engine's own that failed? One is recorded for the file, the file still
+/// has the size and write time the engine left on its placeholder (so nobody else has written to it: a write moves
+/// the time, at the latest when its handle closes), and its bytes are not the save's.
+pub fn is_failed_own_placement(db: &StateDb, file_id: &str, path: &Path) -> Result<bool, EngineError> {
+    let Some(own) = db.own_placement(file_id)? else {
+        return Ok(false);
+    };
+    if place_key(path) != Some((own.write_ticks, own.size_bytes)) {
+        return Ok(false);
+    }
+    Ok(cached_sha256_file_hex(file_id, path)? != own.hash)
+}
+
+/// The content key of the file at `path`, `(write time in 100 ns ticks since 1970, size)`: on Windows the one
+/// function the poison step and the own-save step read it with.
+#[cfg(target_os = "windows")]
+pub(super) fn place_key(path: &Path) -> Option<(i64, i64)> {
+    crate::windows_cf::poison::content_key(path)
+}
+
+/// Only Windows records an own placement; elsewhere the key is read for the rule's own tests.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn place_key(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((
+        i64::try_from(since.as_nanos() / 100).ok()?,
+        i64::try_from(meta.len()).ok()?,
+    ))
+}
+
+fn content_against_agreed(
     db: &StateDb,
     file_id: &str,
     path: &Path,
@@ -25,6 +76,15 @@ pub fn sync_folder_content(
     // that 0.8.12 marked in sync, so the platform's in-sync state never makes it Agreed.
     if os_in_sync == Some(true) && !db.is_unknown_content(file_id)? {
         return Ok(SyncFolderContent::Agreed);
+    }
+    // Drive-complete win-04: the place holds the bytes of a save of this PC's own, put there by the engine
+    // (`place_writes`). They are that save's, queued under its own write: never a change to send a second time,
+    // and never agreed until the save has landed. Any other bytes are judged below, as always. (Read only here,
+    // where the callers have made sure the bytes are on disk: a placeholder in sync returned above.)
+    if let Some(own) = db.place_write(file_id)?
+        && cached_sha256_file_hex(file_id, path)? == own.hash
+    {
+        return Ok(SyncFolderContent::Queued);
     }
     let Some(contract) = db.get_file_contract_state(file_id)? else {
         return Ok(SyncFolderContent::Unknown);
@@ -175,6 +235,13 @@ pub(super) const FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS: u32 = 3;
 /// endpoint that times out on a large tree) stopped every upload on the Mac. A successful
 /// snapshot resets the count. Elsewhere the request was taken before the snapshot, so a failure
 /// ends only this tick.
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub(super) fn after_failed_snapshot(
     bridge: &EngineBridge,
     cursor: i64,
@@ -183,6 +250,13 @@ pub(super) fn after_failed_snapshot(
     #[cfg(target_os = "macos")]
     {
         let failures = bridge.failed_snapshots.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        // dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause
+        // the client already waited out (Retry-After) is on top of that.
+        let retry_after = error
+            .downcast_ref::<crate::api_client::DesktopApiError>()
+            .and_then(|e| e.snapshot_retry_after());
+        let wait = bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
+        tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
         if failures >= FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS {
             tracing::warn!(
                 failures,
@@ -210,17 +284,450 @@ pub async fn sync_tick(
 /// ids for the working-set signal. RC2-4: after a pull that reached the server, a rebuilt
 /// `state.db`'s check of the files on disk runs, bounded ([`EngineBridge::check_after_rebuild`]);
 /// it never fails the tick.
-pub async fn sync_tick_outcome(
-    bridge: &EngineBridge,
-    sync_root: &Path,
-) -> anyhow::Result<SyncTickOutcome> {
+pub async fn sync_tick_outcome(bridge: &EngineBridge, sync_root: &Path) -> anyhow::Result<SyncTickOutcome> {
     let mut outcome = sync_tick_pull(bridge, sync_root).await?;
     if outcome.reached_server {
         // RC3-4: files agreed here leave the "not checked yet" row; the runner counts the tick as a change so the
         // windows read their lists again (not only at the next slow refresh).
         outcome.rebuilt_agreed = bridge.check_after_rebuild(sync_root).await.agreed;
     }
+    #[cfg(target_os = "windows")]
+    {
+        settle_ended_downloads(bridge, sync_root);
+        if outcome.reached_server {
+            start_unknown_check(sync_root);
+        }
+    }
     Ok(outcome)
+}
+
+/// Win-20 (2191 S2): at most this many files of unknown content are checked by one background pass.
+pub const UNKNOWN_CHECKS_PER_PASS: usize = 50;
+
+/// Win-20: a background pass starts at most this often (each lists the guarded set once).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const UNKNOWN_CHECK_EVERY_SECS: i64 = 60;
+
+/// Win-20: a check that could not finish (the network, a file in use or changing) is tried again
+/// after this long; a file found to differ is not checked again until the app starts again.
+const UNKNOWN_CHECK_RETRY_SECS: i64 = 15 * 60;
+
+/// Win-20c: what one background pass of [`check_unknown_content`] found, by the files' metadata alone. Counts only.
+///
+/// Way 1 (compare by a hash in the metadata, no download) finds nothing to compare with today: the upload writes
+/// no hash of the content anywhere the server returns it. Core seals `{name, mime_type, chunk_format, version_id,
+/// version_counter}` in the name envelope (`beebeeb_core::encrypt::name_plaintext`), the version manifest
+/// (`download_pin::PinnedVersion`) holds sizes only, and the server's `files.content_hash` column is never written.
+/// So every file the pass meets is counted as `no_hash` and left for the check before freeing (way 2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownCheckPass {
+    /// Equal by the hash in its metadata: recorded agreed. Always 0 while no metadata carries a hash.
+    pub agreed_by_metadata: usize,
+    /// Different by the hash in its metadata: kept, not freed. Always 0 while no metadata carries a hash.
+    pub differ_by_metadata: usize,
+    /// No hash in its metadata: compared (downloaded and hashed) only when Free up space picks it.
+    pub no_hash: usize,
+}
+
+/// Win-20c (way 2): what one check before a Free up space did. Counts only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedBeforeFreeing {
+    /// Found equal to the server's current version: recorded as agreed, so this Free up space may free them.
+    pub agreed: usize,
+    /// Left as they are, with a reason (they differ, or no version could be named): kept, not freed.
+    pub kept: usize,
+    /// Not decided this time (the network, in use, changed meanwhile): not freed, checked again later.
+    pub later: usize,
+}
+
+/// Win-20: why a file of unknown content is not checked again yet.
+enum UnknownSkip {
+    /// Tried again from this time on (unix seconds).
+    Until(i64),
+    /// Left as it is, for the reason given (in the log), until the app starts again.
+    Kept,
+    /// Win-20c: counted by a background pass (no hash in its metadata); not counted again until the app starts
+    /// again. The check before freeing still checks it.
+    Counted,
+}
+
+/// Win-20: the files of unknown content a check left, for this process. Keyed by sync root and file id.
+static UNKNOWN_CHECKED: std::sync::LazyLock<std::sync::Mutex<HashMap<(PathBuf, String), UnknownSkip>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn unknown_key(sync_root: &Path, file_id: &str) -> (PathBuf, String) {
+    (sync_root.to_path_buf(), file_id.to_string())
+}
+
+fn remember_unknown(sync_root: &Path, file_id: &str, state: Option<UnknownSkip>) {
+    let mut checked = UNKNOWN_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match state {
+        Some(state) => checked.insert(unknown_key(sync_root, file_id), state),
+        None => checked.remove(&unknown_key(sync_root, file_id)),
+    };
+}
+
+/// Win-20c: is `file_id` left alone now? The background pass leaves every file it met; the check before freeing
+/// (`counted_too: false`) leaves only a file found to differ, or one to try again later.
+fn unknown_skipped(sync_root: &Path, file_id: &str, now: i64, counted_too: bool) -> bool {
+    let checked = UNKNOWN_CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match checked.get(&unknown_key(sync_root, file_id)) {
+        Some(UnknownSkip::Kept) => true,
+        Some(UnknownSkip::Until(at)) => now < *at,
+        Some(UnknownSkip::Counted) => counted_too,
+        None => false,
+    }
+}
+
+/// Win-20: one background check runs at a time; when the last one started.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+static UNKNOWN_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+static UNKNOWN_CHECK_STARTED_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Win-20 (2191 S2, D9): start the check of files of unknown content in the background, never
+/// awaited by the tick (the person's own syncing never waits for it), single-flight, at most every
+/// [`UNKNOWN_CHECK_EVERY_SECS`], and not while the start-up guard still walks the guarded set. It holds
+/// a lease on the engine, dropped with the check within milliseconds once the engine stops.
+#[cfg(target_os = "windows")]
+fn start_unknown_check(sync_root: &Path) {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            UNKNOWN_CHECK_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    if crate::unknown_check::STARTUP_GUARD.is_running() {
+        return;
+    }
+    let now = unix_now_secs();
+    if now.saturating_sub(UNKNOWN_CHECK_STARTED_AT.load(Ordering::SeqCst)) < UNKNOWN_CHECK_EVERY_SECS {
+        return;
+    }
+    if UNKNOWN_CHECK_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let running = Running;
+    let Some(lease) = crate::windows_cf::bridge() else {
+        return;
+    };
+    UNKNOWN_CHECK_STARTED_AT.store(now, Ordering::SeqCst);
+    let sync_root = sync_root.to_path_buf();
+    tokio::spawn(async move {
+        let _running = running;
+        // A lock or sign-out drains every lease within seconds: the check is dropped as soon as the
+        // engine stops, and the lease goes with it.
+        tokio::select! {
+            biased;
+            _ = crate::windows_cf::cancelled(&lease) => {}
+            _ = check_unknown_content(&lease, &sync_root) => {}
+        }
+    });
+}
+
+/// Win-20 (2191 S2), win-20c: the background pass over files of unknown content (synced before task 1640:
+/// `local_hash` NULL, `fetched_min_version` < 0) that are wholly on this PC, `local` or `cloud_only`. It never
+/// downloads a file's content. It would compare a file by the hash in its metadata (way 1, one metadata read), but
+/// no metadata carries one ([`UnknownCheckPass`]), so it reads nothing from the server: it counts each file as
+/// one for the check before freeing ([`check_unknown_before_freeing`]), once per run of the app, at most
+/// [`UNKNOWN_CHECKS_PER_PASS`] a pass, and logs one line of counts (never a name or a path).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Path) -> UnknownCheckPass {
+    let mut pass = UnknownCheckPass::default();
+    let rows = match bridge.db.list_guarded() {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "unknown content: the files to check could not be read; asked again later");
+            return pass;
+        }
+    };
+    let mut met = 0;
+    for row in rows {
+        if met >= UNKNOWN_CHECKS_PER_PASS || bridge.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        if !matches!(row.status, FileStatus::Local | FileStatus::CloudOnly)
+            || unknown_skipped(sync_root, &row.file_id, unix_now_secs(), true)
+        {
+            continue;
+        }
+        let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+            continue;
+        };
+        if !wholly_on_disk(&path) {
+            continue;
+        }
+        met += 1;
+        // Way 1 has no hash to read (see `UnknownCheckPass`): the file falls to the check before freeing.
+        pass.no_hash += 1;
+        remember_unknown(sync_root, &row.file_id, Some(UnknownSkip::Counted));
+        tracing::debug!(file_id = %row.file_id, "unknown content: no hash in its metadata; checked before it is freed");
+    }
+    if met > 0 {
+        tracing::info!(
+            agreed_by_metadata = pass.agreed_by_metadata,
+            differ_by_metadata = pass.differ_by_metadata,
+            no_hash_in_metadata = pass.no_hash,
+            "unknown content: files on this PC compared by their metadata; no hash: checked before freeing"
+        );
+    }
+    pass
+}
+
+/// Win-20c: how many files of unknown content a Free up space is comparing with the server now, before it frees
+/// them (way 2). Read by the window's "Checking N files before freeing" line.
+static CHECKING_BEFORE_FREEING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Win-20c: the files of unknown content still to be compared before a Free up space frees them (0: none).
+pub fn checking_before_freeing() -> usize {
+    CHECKING_BEFORE_FREEING.load(Ordering::SeqCst)
+}
+
+/// Win-20c (way 2): before Free up space frees `candidates` (`(file_id, path, size)`, the reclaim's own list), each
+/// of unknown content that is wholly on this PC is compared with the server's current version: downloaded and
+/// hashed a chunk at a time at the person's download limit (win-20's `server_content_hash`; nothing written).
+/// Equal: recorded agreed, so the reclaim that follows frees it. Different, or no version to compare with: kept
+/// (not freed), not downloaded again until the app starts again. Every other candidate is not touched here; the
+/// reclaim's own guards decide it. `go_on` is asked before each file. One log line of counts (file ids only).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) async fn check_unknown_before_freeing(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    candidates: &[(String, String, i64)],
+    go_on: &dyn Fn() -> bool,
+) -> CheckedBeforeFreeing {
+    /// The count the window shows goes down by what this check did not finish, however it ends.
+    struct Checking(usize);
+    impl Drop for Checking {
+        fn drop(&mut self) {
+            CHECKING_BEFORE_FREEING.fetch_sub(self.0, Ordering::SeqCst);
+        }
+    }
+    let mut done = CheckedBeforeFreeing::default();
+    let now = unix_now_secs();
+    let todo: Vec<(&str, &str, PathBuf)> = candidates
+        .iter()
+        .filter(|(file_id, _, _)| matches!(bridge.db.is_unknown_content(file_id), Ok(true)))
+        .filter(|(file_id, _, _)| !unknown_skipped(sync_root, file_id, now, false))
+        .filter_map(|(file_id, rel, _)| {
+            let path = local_file_path_under_sync_root(sync_root, rel).ok()?;
+            wholly_on_disk(&path).then_some((file_id.as_str(), rel.as_str(), path))
+        })
+        .collect();
+    if todo.is_empty() {
+        return done;
+    }
+    CHECKING_BEFORE_FREEING.fetch_add(todo.len(), Ordering::SeqCst);
+    let mut checking = Checking(todo.len());
+    for (file_id, rel, path) in todo {
+        if !go_on() || bridge.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        match check_one_unknown(bridge, file_id, rel, &path).await {
+            Ok(UnknownVerdict::Agreed) => {
+                done.agreed += 1;
+                remember_unknown(sync_root, file_id, None);
+            }
+            Ok(UnknownVerdict::Kept(reason)) => {
+                done.kept += 1;
+                remember_unknown(sync_root, file_id, Some(UnknownSkip::Kept));
+                tracing::info!(file_id = %file_id, reason, "unknown content: file kept on this PC and not freed");
+            }
+            Ok(UnknownVerdict::Later(reason)) => {
+                done.later += 1;
+                remember_unknown(
+                    sync_root,
+                    file_id,
+                    Some(UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS)),
+                );
+                tracing::debug!(file_id = %file_id, reason, "unknown content: not freed now; checked again later");
+            }
+            Err(e) => {
+                done.later += 1;
+                remember_unknown(
+                    sync_root,
+                    file_id,
+                    Some(UnknownSkip::Until(unix_now_secs() + UNKNOWN_CHECK_RETRY_SECS)),
+                );
+                tracing::warn!(file_id = %file_id, error = %e, "unknown content: a file could not be checked; not freed");
+            }
+        }
+        checking.0 -= 1;
+        CHECKING_BEFORE_FREEING.fetch_sub(1, Ordering::SeqCst);
+    }
+    drop(checking);
+    tracing::info!(
+        agreed = done.agreed,
+        kept = done.kept,
+        later = done.later,
+        "unknown content: files with no hash in their metadata downloaded and checked before freeing"
+    );
+    done
+}
+
+/// Win-20c: [`check_unknown_before_freeing`] from the reclaim's blocking worker, on the engine's runtime, through
+/// a lease on the running engine (dropped at once when the engine stops). Without a running engine, or when asked
+/// from inside a runtime (it would block it), nothing is checked: files of unknown content stay, as before.
+#[cfg(target_os = "windows")]
+pub(crate) fn check_unknown_before_freeing_blocking(
+    sync_root: &Path,
+    candidates: &[(String, String, i64)],
+    go_on: &dyn Fn() -> bool,
+) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tracing::debug!("unknown content: the check before freeing was asked from a runtime; nothing checked");
+        return;
+    }
+    let (Some(runtime), Some(lease)) = (crate::windows_cf::runtime(), crate::windows_cf::bridge()) else {
+        return;
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = crate::windows_cf::cancelled(&lease) => {}
+            _ = check_unknown_before_freeing(&lease, sync_root, candidates, go_on) => {}
+        }
+    });
+}
+
+/// Win-20: one file's outcome in [`check_unknown_before_freeing`].
+enum UnknownVerdict {
+    Agreed,
+    Kept(&'static str),
+    Later(&'static str),
+}
+
+/// Win-20: every byte of the file at `path` is on this PC (reading it fetches nothing).
+fn wholly_on_disk(path: &Path) -> bool {
+    let is_file = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    #[cfg(target_os = "windows")]
+    let is_file = is_file && crate::windows_cf::placeholders::fully_on_disk(path);
+    is_file
+}
+
+/// Win-20: what tells a change of a file's bytes during the check: its size and last write time.
+fn file_stamp(path: &Path) -> std::io::Result<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.len(), meta.modified().ok()))
+}
+
+/// Win-20: one file of [`check_unknown_before_freeing`]. The content sequence is read while no fetch of the file
+/// is in flight, before the bytes are hashed; the agreed content is recorded only if no fetch is in flight
+/// then either, the row is still unknown at the same place with that sequence, and the bytes did not
+/// change meanwhile (size, last write time). A change after the hash reads as an edit on the recorded
+/// version: sent by the normal rules, never lost.
+async fn check_one_unknown(
+    bridge: &EngineBridge,
+    file_id: &str,
+    rel_path: &str,
+    path: &Path,
+) -> Result<UnknownVerdict, EngineError> {
+    if !matches!(
+        sync_folder_content(&bridge.db, file_id, path, None)?,
+        SyncFolderContent::Unknown
+    ) {
+        return Ok(UnknownVerdict::Later("queued or recorded meanwhile"));
+    }
+    let Some(seq) = content_seq_for_wipe(&bridge.db, file_id) else {
+        return Ok(UnknownVerdict::Later("a fetch of the file is in flight"));
+    };
+    let before = file_stamp(path)?;
+    let disk_hash = {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || sha256_file_hex(&path))
+            .await
+            .map_err(|e| EngineError::from(anyhow::anyhow!("the local hash did not finish: {e}")))??
+    };
+    if file_stamp(path)? != before {
+        return Ok(UnknownVerdict::Later("the file changed while it was read"));
+    }
+    let (version, server_hash) = match bridge.server_content_hash(file_id, before.0).await? {
+        super::hydrate::ServerContent::Hash(version, hash) => (version, hash),
+        super::hydrate::ServerContent::NoVersion => {
+            return Ok(UnknownVerdict::Kept("no server version to compare with"));
+        }
+        super::hydrate::ServerContent::OtherSize => {
+            return Ok(UnknownVerdict::Kept("its size differs from your account's current version"));
+        }
+    };
+    if disk_hash != server_hash {
+        return Ok(UnknownVerdict::Kept("it differs from your account's current version"));
+    }
+    if file_stamp(path)? != before {
+        return Ok(UnknownVerdict::Later("the file changed during the check"));
+    }
+    let recorded = {
+        let fetches = FETCHES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !fetches.contains_key(file_id)
+            && bridge
+                .db
+                .record_checked_baseline(file_id, rel_path, seq, version, &server_hash)?
+    };
+    if !recorded {
+        return Ok(UnknownVerdict::Later("the file was fetched, moved or recorded meanwhile"));
+    }
+    if let Err(e) = bridge.db.release_unsent_edit(file_id) {
+        tracing::warn!(file_id = %file_id, error = %e, "unknown content: could not clear a held edit");
+    }
+    Ok(UnknownVerdict::Agreed)
+}
+
+/// Win-20 (2191 S3): a whole-file fetch leaves its row `Downloading` until its transfer ended whole
+/// (`record_whole_fetch` marks it local). A transfer cut off, refused or not whole leaves it there; so
+/// does a crash. Each tick, a `Downloading` row that no fetch of this process holds is settled by what
+/// its placeholder holds: every byte on disk is `Local` (its bytes counted), anything less is
+/// `CloudOnly` (never counted as local). A placeholder that cannot be read is tried at the next tick.
+/// The status is written under the fetch tracker's lock, so no fetch can begin in between.
+#[cfg(target_os = "windows")]
+fn settle_ended_downloads(bridge: &EngineBridge, sync_root: &Path) {
+    let in_flight = |file_id: &str| {
+        FETCHES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(file_id)
+    };
+    let Ok(rows) = bridge.db.list_by_status(FileStatus::Downloading) else {
+        return;
+    };
+    for row in rows {
+        if in_flight(&row.file_id) {
+            continue;
+        }
+        let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+            continue;
+        };
+        if matches!(
+            crate::windows_cf::placeholders::placeholder_local_entry(&path),
+            LocalEntry::Unreadable
+        ) {
+            continue;
+        }
+        let whole = crate::windows_cf::placeholders::fully_on_disk(&path);
+        let settled = if whole { FileStatus::Local } else { FileStatus::CloudOnly };
+        let changed = {
+            let fetches = FETCHES_IN_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !fetches.contains_key(&row.file_id)
+                && bridge
+                    .db
+                    .set_status_if(&row.file_id, FileStatus::Downloading, settled.clone())
+                    .unwrap_or(false)
+        };
+        if changed {
+            tracing::info!(file_id = %row.file_id, whole, "a download that ended unfinished or unrecorded is settled");
+            if whole {
+                let _ = bridge.db.mark_cached(&row.file_id, "", row.size_bytes, now_secs());
+                let _ = bridge.enforce_configured_cache_limit();
+            }
+        }
+    }
 }
 
 async fn sync_tick_pull(
@@ -298,24 +805,68 @@ async fn sync_tick_pull(
     // only after the bootstrap succeeded (spec §6.3.2, I-2(b)): a failed snapshot
     // keeps it, and a request made while the snapshot ran survives the clear.
     // Elsewhere the flag is taken here, once.
+    crate::resnapshot_stage::begin_tick(bridge.db());
+    let resnap_started = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     let resnapshot_request = {
-        // §6.3.2: while any upload waits for its base, every pass asks for a snapshot.
-        if bridge.db().has_base_pending_uploads()? {
+        // §6.3.2 / dm-110: an upload waiting for its base asks for a snapshot at most once per 10 minutes;
+        // in between it waits for its ops (the ops pull below runs every tick).
+        if bridge.db().has_base_pending_uploads()? && bridge.db().base_pending_snapshot_due(unix_now_secs())? {
             bridge.db().request_resnapshot()?;
         }
         bridge.db().peek_resnapshot_request()?
     };
+    // dm-110: a failed snapshot's back-off holds every snapshot, whoever asked, until it runs out.
     #[cfg(target_os = "macos")]
-    let needs_resnapshot = resnapshot_request.is_some();
+    let snapshot_held = bridge.db().snapshot_backoff_until()? > unix_now_secs();
+    #[cfg(target_os = "macos")]
+    let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
     #[cfg(not(target_os = "macos"))]
     let needs_resnapshot = bridge.db().take_needs_resnapshot()?;
+    // mac-265: the stderr lines say held, running, listing, applying and failing apart. A first listing that no
+    // request asked for writes none.
+    #[cfg(target_os = "macos")]
+    if snapshot_held && resnapshot_request.is_some() {
+        let wait = bridge.db().snapshot_backoff_until()?.saturating_sub(unix_now_secs());
+        crate::resnapshot_stage::held(wait);
+    }
+    crate::resnapshot_stage::run_starts(bridge.db(), needs_resnapshot);
 
     let cursor = match bridge.db().get_sync_cursor()? {
         // Never bootstrapped, or a re-snapshot was explicitly requested → full
         // snapshot. (Some(0) is a real cursor and does NOT bootstrap here.)
+        #[cfg(target_os = "macos")]
+        None if snapshot_held => {
+            tracing::info!("sync_tick: first listing waits out its back-off");
+            return Ok(SyncTickOutcome {
+                conflicts,
+                applied_item_ids: dedupe(applied_item_ids),
+                reached_server: false,
+                pull_failure: None,
+                rebuilt_agreed: 0,
+            });
+        }
         None => {
-            let applied = bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await?;
+            #[cfg(target_os = "macos")]
+            let applied = match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
+                Ok(applied) => applied,
+                Err(e) => {
+                    crate::resnapshot_stage::failed(error_category(&e));
+                    // Fix-all 2 (04-first-sync): the line's and the server's failures are asked again on a fast
+                    // ladder (2, 5, 10, 20, 40, then 60 s), any other on dm-110's slow back-off.
+                    let e: anyhow::Error = e.into();
+                    crate::first_list_retry::failed(bridge.db(), &e, unix_now_secs()).map_err(anyhow::Error::from)?;
+                    return Err(e);
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let applied = match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
+                Ok(applied) => applied,
+                Err(e) => {
+                    crate::resnapshot_stage::failed(error_category(&e));
+                    return Err(e.into());
+                }
+            };
             #[cfg(target_os = "macos")]
             {
                 bridge.failed_snapshots.store(0, Ordering::SeqCst);
@@ -323,6 +874,7 @@ async fn sync_tick_pull(
                     bridge.db().clear_resnapshot_request(seen)?;
                 }
             }
+            crate::resnapshot_stage::finished(needs_resnapshot, resnap_started);
             // P1-B: mark the heal done only after a successful bootstrap.
             if needs_envelope_heal {
                 bridge.db().mark_envelope_heal_done()?;
@@ -337,7 +889,14 @@ async fn sync_tick_pull(
             });
         }
         Some(c) if needs_resnapshot => {
-            tracing::info!("sync_tick: re-snapshot requested (gap recovery); bootstrapping");
+            // mac-250: name who asked (a call site, kept with the request across restarts) and which cursor it
+            // overrides, so a snapshot at every launch can be traced to its cause.
+            let asked_by = bridge.db().resnapshot_reason().ok().flatten();
+            tracing::info!(
+                cursor = c,
+                asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
+                "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
+            );
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
@@ -347,6 +906,7 @@ async fn sync_tick_pull(
                             bridge.db().clear_resnapshot_request(seen)?;
                         }
                     }
+                    crate::resnapshot_stage::finished(true, resnap_started);
                     // P1-B: mark the heal done only after a successful bootstrap.
                     if needs_envelope_heal {
                         bridge.db().mark_envelope_heal_done()?;
@@ -360,7 +920,10 @@ async fn sync_tick_pull(
                         rebuilt_agreed: 0,
                     });
                 }
-                Err(e) => after_failed_snapshot(bridge, c, e.into())?,
+                Err(e) => {
+                    crate::resnapshot_stage::failed(error_category(&e));
+                    after_failed_snapshot(bridge, c, e.into())?
+                }
             }
         }
         Some(c) => c,
@@ -390,7 +953,8 @@ async fn sync_tick_pull(
     // Idle ticks need no full tree fetch. Keep the snapshot probe only for a
     // reset (cursor ahead) or an old server that does not advertise its head.
     if ops.ops.is_empty() {
-        if ops.head_seq.is_some_and(|head| head >= cursor) {
+        // dm-110: a server that does not say its head is not asked for the whole tree: the ops pull is the probe.
+        if ops.head_seq.is_none_or(|head| head >= cursor) {
             // The delta came back (empty, at the head): this tick reached the server.
             super::drift_check::after_idle_pull(bridge, sync_root).await;
             return Ok(SyncTickOutcome {
@@ -700,6 +1264,20 @@ pub(super) async fn prepare_owned_sync_op(
     };
     let mut result = op.clone();
     result.payload = prepared.row;
+    // fa2-photos: an op that names neither a version nor a size (a thumbnail flag, a preview flag, a rename, a move)
+    // made no version. The row it was prepared from carries the version and size of this PC's own row (or of the
+    // server's canonical one), and `apply_sync_op` reads "names a version" off the payload it is handed: with those in
+    // it a thumbnail the server stored looked like a new version, stamped this PC's clock as the photo's time and moved
+    // it to "Today" (run 2 of the VM lane). They are taken out again; the apply takes them from the row as it does for
+    // any op that names none.
+    if op.payload["version_number"].as_i64().is_none()
+        && op.payload["size_bytes"].as_i64().is_none()
+        && !op.op_type.ends_with("_create")
+        && let Some(row) = result.payload.as_object_mut()
+    {
+        row.remove("version_number");
+        row.remove("size_bytes");
+    }
     if matches!(op.op_type.as_str(), "file_move" | "folder_move") {
         result.payload["new_parent_id"] = result.payload["parent_id"].clone();
     }
@@ -722,12 +1300,15 @@ pub(super) async fn bootstrap_from_snapshot(
     // prune freshness cutoff that never prunes a row a concurrent local
     // completion stamps while this snapshot is in flight (see `prune_absent`).
     let started = std::time::Instant::now();
+    crate::resnapshot_stage::listing_asked();
     let snapshot = bridge.api().sync_snapshot().await?;
+    let fetch_ms = started.elapsed().as_millis() as u64;
     tracing::info!(
         rows = snapshot.nodes.len(),
-        fetch_ms = started.elapsed().as_millis() as u64,
+        fetch_ms,
         "first listing: the server's list arrived"
     );
+    crate::resnapshot_stage::listed(snapshot.nodes.len(), fetch_ms);
     // RE-a: the bar counts from here (it said "list on its way" through the whole decrypt pass), and the log says
     // how far it is every LISTING_LOG_EVERY.
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
@@ -751,6 +1332,14 @@ pub(super) async fn bootstrap_from_snapshot(
         tracing::info!("a re-snapshot asked for while the list was on its way is served by this list");
     }
     let ingested = ingest_snapshot(bridge, sync_root, snapshot, now_secs, conflicts, &mut progress).await;
+    if crate::resnapshot_stage::take_cut() {
+        // mac-257: a staged cut. Not marked done: the request stays (elsewhere the take-once flag is given
+        // back), the stop flag is set as a quit sets it, and the tick waits for the quit.
+        #[cfg(not(target_os = "macos"))]
+        bridge.db().request_resnapshot()?;
+        bridge.stopping.store(true, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    }
     #[cfg(target_os = "macos")]
     if let (Some(seen), Ok(_)) = (served_meanwhile, &ingested) {
         bridge.db().clear_resnapshot_request(seen)?;
@@ -758,6 +1347,9 @@ pub(super) async fn bootstrap_from_snapshot(
     #[cfg(not(target_os = "macos"))]
     if asked_meanwhile && ingested.is_err() {
         bridge.db().request_resnapshot()?;
+    }
+    if ingested.is_ok() {
+        bridge.db().note_snapshot_ok(unix_now_secs())?;
     }
     ingested
 }
@@ -792,7 +1384,8 @@ pub(crate) async fn ingest_snapshot(
     snapshot.nodes = prepared.into_iter().map(|p| p.row).collect();
     progress.phase("ingest");
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut applied = apply_snapshot_reporting(bridge, sync_root, &snapshot, now_secs, fetched_at, conflicts, progress)?;
+    let mut applied =
+        apply_snapshot_reporting(bridge, sync_root, &snapshot, now_secs, fetched_at, conflicts, progress)?;
     // §6.3.3: an upload still waiting for its base after this successful snapshot counts
     // one more; at the 10th it parks with its bytes. The park changes how its item is
     // presented (spec §9.1), and the snapshot did not list the file, so its id joins the
@@ -831,7 +1424,15 @@ pub fn apply_snapshot(
 ) -> Result<Vec<String>, EngineError> {
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
     progress.phase("ingest");
-    let applied = apply_snapshot_reporting(bridge, sync_root, snapshot, now_secs, snapshot_fetched_at, conflicts, &mut progress)?;
+    let applied = apply_snapshot_reporting(
+        bridge,
+        sync_root,
+        snapshot,
+        now_secs,
+        snapshot_fetched_at,
+        conflicts,
+        &mut progress,
+    )?;
     progress.whole();
     Ok(applied)
 }
@@ -848,7 +1449,15 @@ fn apply_snapshot_reporting(
 ) -> Result<Vec<String>, EngineError> {
     // RE3-e: a re-snapshot this apply asks for itself is served by this very list.
     StateDb::during_snapshot_apply(|| {
-        apply_snapshot_rows(bridge, sync_root, snapshot, now_secs, snapshot_fetched_at, conflicts, progress)
+        apply_snapshot_rows(
+            bridge,
+            sync_root,
+            snapshot,
+            now_secs,
+            snapshot_fetched_at,
+            conflicts,
+            progress,
+        )
     })
 }
 
@@ -871,6 +1480,7 @@ fn apply_snapshot_rows(
     // is known before its children, then thread it into `process_metadata_row`
     // exactly as the BFS threaded the folder's path.
     let order = order_snapshot_nodes(&snapshot.nodes);
+    let order_len = order.len();
 
     let mut seen: HashSet<String> = HashSet::new();
     // file_id → resolved FULL relative path (so children can prefix their leaf).
@@ -891,6 +1501,10 @@ fn apply_snapshot_rows(
         }
         #[cfg(test)]
         first_pull_batch_tests::crash_point(listed);
+        crate::resnapshot_stage::applied(listed, order_len);
+        if crate::resnapshot_stage::cut_here(listed, order_len) {
+            return Err(anyhow::anyhow!("a staged cut of the re-snapshot").into());
+        }
         let file_id = f["id"].as_str().unwrap_or_default();
         if file_id.is_empty() {
             continue;
@@ -1049,7 +1663,11 @@ impl ListingProgress {
     /// `done` rows are ingested (called between write batches, with the database lock free).
     fn ingested(&mut self, done: usize) {
         let left = self.total - self.ingest_from;
-        let part = (done as u64).min(self.total).saturating_mul(left).checked_div(self.total).unwrap_or(0);
+        let part = (done as u64)
+            .min(self.total)
+            .saturating_mul(left)
+            .checked_div(self.total)
+            .unwrap_or(0);
         self.at(self.ingest_from + part);
     }
 
@@ -1073,7 +1691,8 @@ impl ListingProgress {
 
     /// The current phase ended; `next` begins. Entering `ingest` puts the bar at the decrypt pass's share.
     fn phase(&mut self, next: &'static str) {
-        self.phases.push((self.phase, self.phase_started.elapsed().as_millis() as u64));
+        self.phases
+            .push((self.phase, self.phase_started.elapsed().as_millis() as u64));
         self.phase = next;
         self.phase_started = std::time::Instant::now();
         if next == "ingest" {
@@ -1086,8 +1705,15 @@ impl ListingProgress {
 
     /// The list is whole: one line with every phase's time.
     fn whole(&mut self) {
-        self.phases.push((self.phase, self.phase_started.elapsed().as_millis() as u64));
-        let ms = |name: &str| self.phases.iter().filter(|(phase, _)| *phase == name).map(|(_, ms)| ms).sum::<u64>();
+        self.phases
+            .push((self.phase, self.phase_started.elapsed().as_millis() as u64));
+        let ms = |name: &str| {
+            self.phases
+                .iter()
+                .filter(|(phase, _)| *phase == name)
+                .map(|(_, ms)| ms)
+                .sum::<u64>()
+        };
         tracing::info!(
             rows = self.total,
             decrypt_ms = ms("decrypt"),
@@ -1159,9 +1785,10 @@ pub(super) fn order_snapshot_nodes(nodes: &[serde_json::Value]) -> Vec<&serde_js
     // Defensive: emit any node not reached (a parent_id cycle) so nothing is lost.
     for n in nodes {
         if let Some(id) = n["id"].as_str()
-            && emitted.insert(id) {
-                ordered.push(n);
-            }
+            && emitted.insert(id)
+        {
+            ordered.push(n);
+        }
     }
     ordered
 }
@@ -1665,7 +2292,11 @@ mod shared_folder_index_dirty_tests {
     }
 
     fn run(bridge: &EngineBridge, sync_root: &Path, op_type: &str, payload: serde_json::Value) {
-        let op = crate::api_client::SyncOp { seq_id: 1, op_type: op_type.into(), payload };
+        let op = crate::api_client::SyncOp {
+            seq_id: 1,
+            op_type: op_type.into(),
+            payload,
+        };
         apply_sync_op(bridge, sync_root, &op, now_secs(), &mut Vec::new()).unwrap();
     }
 
@@ -1675,11 +2306,30 @@ mod shared_folder_index_dirty_tests {
     fn has_thumbnail_is_stored_from_file_update_ops() {
         let (_dir, sync_root, bridge) = setup();
         assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), None);
-        run(&bridge, &sync_root, "file_update", serde_json::json!({ "id": FILE, "has_thumbnail": true }));
+        run(
+            &bridge,
+            &sync_root,
+            "file_update",
+            serde_json::json!({ "id": FILE, "has_thumbnail": true }),
+        );
         assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), Some(true));
-        run(&bridge, &sync_root, "file_update", serde_json::json!({ "id": FILE, "has_large_thumbnail": true }));
-        assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), Some(true), "no field, kept");
-        run(&bridge, &sync_root, "file_update", serde_json::json!({ "id": FILE, "has_thumbnail": false }));
+        run(
+            &bridge,
+            &sync_root,
+            "file_update",
+            serde_json::json!({ "id": FILE, "has_large_thumbnail": true }),
+        );
+        assert_eq!(
+            bridge.db().server_has_thumbnail(FILE, 1).unwrap(),
+            Some(true),
+            "no field, kept"
+        );
+        run(
+            &bridge,
+            &sync_root,
+            "file_update",
+            serde_json::json!({ "id": FILE, "has_thumbnail": false }),
+        );
         assert_eq!(bridge.db().server_has_thumbnail(FILE, 1).unwrap(), Some(false));
     }
 
@@ -1687,20 +2337,31 @@ mod shared_folder_index_dirty_tests {
     fn shared_folder_index_is_dirty_after_a_trash() {
         let (_d, root, bridge) = setup();
         run(&bridge, &root, "file_trash", serde_json::json!({ "id": FILE }));
-        assert_eq!(bridge.db().dirty_shared_index_roots().unwrap(), vec![ROOT_A.to_string()]);
+        assert_eq!(
+            bridge.db().dirty_shared_index_roots().unwrap(),
+            vec![ROOT_A.to_string()]
+        );
     }
 
     #[test]
     fn shared_folder_index_is_dirty_after_a_delete() {
         let (_d, root, bridge) = setup();
         run(&bridge, &root, "file_delete", serde_json::json!({ "id": FILE }));
-        assert_eq!(bridge.db().dirty_shared_index_roots().unwrap(), vec![ROOT_A.to_string()]);
+        assert_eq!(
+            bridge.db().dirty_shared_index_roots().unwrap(),
+            vec![ROOT_A.to_string()]
+        );
     }
 
     #[test]
     fn shared_folder_index_is_dirty_for_both_roots_after_a_move() {
         let (_d, root, bridge) = setup();
-        run(&bridge, &root, "file_move", serde_json::json!({ "id": FILE, "new_parent_id": ROOT_B }));
+        run(
+            &bridge,
+            &root,
+            "file_move",
+            serde_json::json!({ "id": FILE, "new_parent_id": ROOT_B }),
+        );
         let mut dirty = bridge.db().dirty_shared_index_roots().unwrap();
         dirty.sort();
         assert_eq!(dirty, vec![ROOT_A.to_string(), ROOT_B.to_string()]);
@@ -1776,7 +2437,10 @@ mod first_pull_batch_tests {
     }
 
     fn rows(db: &Path, sql: &str) -> i64 {
-        rusqlite::Connection::open(db).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1792,7 +2456,10 @@ mod first_pull_batch_tests {
         let started = std::time::Instant::now();
         first_pull(&bridge, &sync_root, &nodes).await;
         let commits = bridge.db().wal_commits_for_test() - before;
-        println!("first pull of {ITEMS} items: {commits} commits, {:?}", started.elapsed());
+        println!(
+            "first pull of {ITEMS} items: {commits} commits, {:?}",
+            started.elapsed()
+        );
         // dc-170: batches also commit every BATCH_MAX_TIME, so a slow (debug) build commits more often than
         // ITEMS / PULL_BATCH_ROWS; one commit per row (the dc-086 bug) is still 100x over this bound.
         assert!(commits <= ITEMS / 100, "{commits} commits for {ITEMS} items");
@@ -1838,22 +2505,106 @@ mod first_pull_batch_tests {
             .unwrap();
         assert_eq!(check, "ok");
         let landed = rows(&db, "SELECT COUNT(*) FROM files");
-        assert!(landed > 0 && landed < (ITEMS / 2) as i64, "{landed} rows after a crash at half");
+        assert!(
+            // The row at the crash point is reached after `row_done`, which may just have committed every row
+            // before it (a time-capped batch under load): at most half, never the whole tree.
+            landed > 0 && landed <= (ITEMS / 2) as i64,
+            "{landed} rows after a crash at half"
+        );
         // dc-170: a batch also commits by time (BATCH_MAX_TIME), so the count need not be a multiple of
         // PULL_BATCH_ROWS; whole rows only is what the folder check below proves.
         assert_eq!(
-            rows(&db, "SELECT COUNT(*) FROM files f WHERE f.parent_id IS NOT NULL
-                        AND NOT EXISTS(SELECT 1 FROM files p WHERE p.file_id = f.parent_id)"),
+            rows(
+                &db,
+                "SELECT COUNT(*) FROM files f WHERE f.parent_id IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM files p WHERE p.file_id = f.parent_id)"
+            ),
             0,
             "a row landed without its folder"
         );
         let bridge = bridge_at(&db);
-        assert_eq!(bridge.db().get_sync_cursor().unwrap(), None, "a cursor after half a pull");
+        assert_eq!(
+            bridge.db().get_sync_cursor().unwrap(),
+            None,
+            "a cursor after half a pull"
+        );
 
         // The next pull goes over it and finishes.
         let sync_root = dir.path().join("Beebeeb");
         first_pull(&bridge, &sync_root, &nodes()).await;
         assert_eq!(rows(&db, "SELECT COUNT(*) FROM files"), ITEMS as i64);
         assert_eq!(bridge.db().get_sync_cursor().unwrap(), Some(41));
+    }
+}
+
+/// dm-111: a server that does not say its head is probed by the ops pull, never by the whole tree.
+#[cfg(test)]
+mod resnapshot_probe_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const KEY: [u8; 32] = [111u8; 32];
+
+    /// Answers every request with `ops` (an empty page without a `head_seq`); returns the base URL, the paths asked
+    /// and a stop flag.
+    fn serve() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, s) = (paths.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                p.lock().unwrap().push(path);
+                let body = r#"{"since":7,"ops":[]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        (url, paths, stop)
+    }
+
+    /// The freshness probe without `head_seq` pulls ops and fetches no snapshot (on dm-110's parent it fetched
+    /// `/sync/snapshot` on every idle tick).
+    #[tokio::test]
+    async fn resnapshot_probe_without_head_seq_pulls_ops_and_fetches_no_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, paths, stop) = serve();
+        let db = Arc::new(StateDb::open(dir.path().join("state.db")).unwrap());
+        let api = Arc::new(ApiClient::new(url, "token".into(), KEY));
+        let bridge = EngineBridge::new(&crate::identity::TEST, db, api);
+        bridge.db().set_sync_cursor(7).unwrap();
+
+        let _ = sync_tick(&bridge, dir.path()).await;
+        let _ = sync_tick(&bridge, dir.path()).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let asked = paths.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|p| p.starts_with("/api/v1/sync/ops")),
+            "the ops pull is the probe: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|p| p.contains("/sync/snapshot")),
+            "no snapshot for a head-less idle probe: {asked:?}"
+        );
     }
 }

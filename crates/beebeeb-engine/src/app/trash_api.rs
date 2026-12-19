@@ -125,13 +125,25 @@ impl<C: CredentialStores> Engine<C> {
     pub fn restore_items_for(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), AccountCallError> {
         let mut restored = false;
         let mut outcome = Ok(());
+        #[cfg(target_os = "macos")]
+        let mut put_back: Vec<String> = Vec::new();
         for id in file_ids {
             let id = id.to_string();
+            #[cfg(target_os = "macos")]
+            let kept_id = id.clone();
             outcome = self.account_call_for(session, move |api| async move { api.restore_file_sent(&id).await });
             if outcome.is_err() {
                 break;
             }
             restored = true;
+            // Fix-all 2, item 12 (a Mac): the row is out of the trash view now, as the server's restore op does it
+            // (`apply_sync_op`: `file_restore`), so the list and Finder show the item back at once, not at the
+            // re-snapshot below.
+            #[cfg(target_os = "macos")]
+            {
+                self.mark_restored_locally(&kept_id);
+                put_back.push(kept_id);
+            }
         }
         if restored {
             self.trash_moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -139,6 +151,8 @@ impl<C: CredentialStores> Engine<C> {
             // nothing of a state that is not the session's), also when a later item failed.
             self.request_resnapshot();
         }
+        #[cfg(target_os = "macos")]
+        self.tell_finder_of_the_trash(put_back);
         outcome
     }
 
@@ -153,6 +167,8 @@ impl<C: CredentialStores> Engine<C> {
     pub fn trash_items_for(&self, session: SessionGeneration, file_ids: &[&str]) -> Result<(), NotTrashed> {
         let mut trashed = false;
         let mut outcome = Ok(());
+        #[cfg(target_os = "macos")]
+        let mut moved: Vec<String> = Vec::new();
         for id in file_ids {
             let id_str = *id;
             let id = id.to_string();
@@ -166,6 +182,8 @@ impl<C: CredentialStores> Engine<C> {
             outcome = match sent {
                 Ok(true) => {
                     self.mark_trashed_locally(id_str);
+                    #[cfg(target_os = "macos")]
+                    moved.push(id_str.to_string());
                     Ok(())
                 }
                 Ok(false) => Err(NotTrashed::Protected),
@@ -181,6 +199,8 @@ impl<C: CredentialStores> Engine<C> {
             // As after a restore: the signed-in account's local state only, also when a later item failed.
             self.request_resnapshot();
         }
+        #[cfg(target_os = "macos")]
+        self.tell_finder_of_the_trash(moved);
         outcome
     }
 
@@ -191,6 +211,41 @@ impl<C: CredentialStores> Engine<C> {
         if let Ok(state) = self.local_state_for_changes() {
             let _ = state.with(|db| db.mark_subtree_trashing(id));
         }
+    }
+
+    /// Fix-all 2, item 12 (a Mac): after the server accepted a restore, the item (and a folder's subtree) is out of the
+    /// trash view in this account's local state at once, as the server's `file_restore` op does it when the row is held
+    /// `Trashing`: the window shows it back and the working-set log has the change. Best effort: no local state, no
+    /// row: nothing (the re-snapshot a restore asks for settles it).
+    #[cfg(target_os = "macos")]
+    fn mark_restored_locally(&self, id: &str) {
+        if let Ok(state) = self.local_state_for_changes() {
+            let _ = state.with(|db| db.untrash_subtree(id));
+        }
+    }
+
+    /// Fix-all 2, item 12 (a Mac): Finder is told at once that `ids` went to the trash or came back: the folder each lives
+    /// in (its listing shows it, or no longer does) and the trash.
+    #[cfg(target_os = "macos")]
+    fn tell_finder_of_the_trash(&self, ids: Vec<String>) {
+        use crate::file_provider_port::{Container, FinderTell, containers_of, tell_finder};
+        if ids.is_empty() {
+            return;
+        }
+        let mut containers = self
+            .local_state_for_changes()
+            .ok()
+            // Where each item lives (a trash moves no row, so the log holds no move of this edit: read none of it).
+            .and_then(|state| state.with(|db| containers_of(db, &ids, i64::MAX)).ok())
+            .unwrap_or_default();
+        if !containers.contains(&Container::Trash) {
+            containers.push(Container::Trash);
+        }
+        tell_finder(FinderTell {
+            working_set: true,
+            ids,
+            containers,
+        });
     }
 
     /// Whether the session in memory is, now, the very one `generation` and `key` were copied from: asked with no
@@ -245,9 +300,12 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// w31: Try again on a first file list that failed: the running engine pulls now. Never waits; no engine: nothing.
+    /// Fix-all 2 (04-first-sync): it is a person's ask, so the wait a failed first list left is lifted first: one press,
+    /// one request to the server (`first_list_retry::on_tick_wake`). The Files window's banner, Photos' empty state and
+    /// the menu bar's Try again all come here.
     pub fn retry_first_list(&self) {
         if let Some(board) = self.host.transfer_board() {
-            board.ask_pull_now();
+            board.ask_retry_now();
         }
     }
 

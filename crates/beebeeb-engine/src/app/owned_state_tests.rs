@@ -371,10 +371,7 @@ fn a_session_the_server_ended_reads_nothing() {
     let handle = engine.local_state().expect("the owner's handle");
     assert_eq!(handle.with(|_| ()), Ok(()));
 
-    for _ in 0..3 {
-        let refused = anyhow::anyhow!("401 Unauthorized");
-        engine.acct.auth_health.note_result(Some(&refused));
-    }
+    engine.acct.auth_health.note_confirmed_refusal();
     assert!(engine.acct.auth_health.is_expired(), "precondition: the session ended");
     assert_eq!(handle.with(|_| ()), Err(LocalStateRefused::SessionEnded));
     assert_eq!(refusal(&engine), Some(LocalStateRefused::SessionEnded));
@@ -435,11 +432,9 @@ fn a_refusal_is_a_fixed_word() {
         LocalStateRefused::Unreadable,
     ];
     let mut kinds: Vec<&str> = all.iter().map(|refused| refused.kind()).collect();
-    assert!(
-        kinds
-            .iter()
-            .all(|kind| kind.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
-    );
+    assert!(kinds
+        .iter()
+        .all(|kind| kind.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
     assert_eq!(
         all.map(|refused| refused.to_string()),
         all.map(|refused| refused.kind().to_string())
@@ -731,5 +726,59 @@ fn free_up_space_for_a_selection_is_the_owners_alone() {
         engine.local_state_for_changes().is_err(),
         "another account was handed the state"
     );
+    signed_out(&engine);
+}
+
+/// mac-253: a read handle that proved its owner is kept and reused, and is never handed out after a lock, a sign-out,
+/// an account switch, a change of owner or a replaced file.
+#[cfg(unix)]
+#[test]
+fn a_kept_read_handle_is_never_handed_out_after_a_change() {
+    let engine = engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = state(dir.path(), Some((Some("user-a"), Some("a@example.eu"))), true);
+    engine.use_local_state_for_test(path.clone());
+    let rows = |state: &OwnedState<'_>| state.with(|db| db.list_files().map(|files| files.len()).unwrap_or(0));
+
+    signed_in(&engine, Some("user-a"), Some("a@example.eu"));
+    let first = engine.local_state().expect("the owner's handle");
+    let again = engine.local_state().expect("and again");
+    assert!(Arc::ptr_eq(&first.db, &again.db), "the proven handle is reused");
+
+    // A lock: refused, and the kept handle is gone: after the unlock the connection is a new one.
+    engine.forget_session(SessionTransition::Lock);
+    assert_eq!(refusal(&engine), Some(LocalStateRefused::Locked));
+    signed_in(&engine, Some("user-a"), Some("a@example.eu"));
+    let unlocked = engine.local_state().expect("the same account after an unlock");
+    assert!(
+        !Arc::ptr_eq(&first.db, &unlocked.db),
+        "a new session generation never gets the old handle"
+    );
+    assert_eq!(rows(&unlocked), Ok(1));
+
+    // A sign-out, then another account: nothing of the first account's rows is shown.
+    signed_out(&engine);
+    assert_eq!(refusal(&engine), Some(LocalStateRefused::SignedOut));
+    signed_in(&engine, Some("user-b"), Some("b@example.eu"));
+    assert_eq!(refusal(&engine), Some(LocalStateRefused::OtherAccount));
+    assert!(engine.listing(None, Sort::default(), 0, 10).is_err());
+    signed_out(&engine);
+    signed_in(&engine, Some("user-a"), Some("a@example.eu"));
+    let fresh = engine.local_state().expect("the owner again");
+    assert!(!Arc::ptr_eq(&unlocked.db, &fresh.db));
+
+    // The owner changes in the same file: refused at once, on the kept handle too.
+    let _kept = engine.local_state().expect("kept");
+    StateDb::open(&path)
+        .unwrap()
+        .set_owner(&Identity::new(Some("user-b"), Some("b@example.eu")))
+        .unwrap();
+    assert_eq!(refusal(&engine), Some(LocalStateRefused::OtherAccount));
+
+    // The file is replaced by another account's: a new file is read, never the kept one.
+    std::fs::remove_file(&path).unwrap();
+    state(dir.path(), Some((Some("user-a"), Some("a@example.eu"))), false);
+    let replaced = engine.local_state().expect("the replaced file, owned by the session");
+    assert_eq!(rows(&replaced), Ok(0));
     signed_out(&engine);
 }

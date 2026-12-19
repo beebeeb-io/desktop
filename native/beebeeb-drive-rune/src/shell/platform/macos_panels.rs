@@ -356,6 +356,64 @@ pub fn pick_folder(title: &str, start: &Path, key: &str) -> Result<Option<PathBu
     })
 }
 
+/// The upload picker: NSOpenPanel with several files (`folders` false) or one folder with everything in it (`folders`
+/// true), for the Files window's Upload files... and Upload a folder.... What the person picks is readable (the "user
+/// selected read-write" entitlement). BLOCKS until closed. `Ok(None)`: closed without a choice. Paths are never logged.
+pub fn pick_files(title: &str, folders: bool) -> Result<Option<Vec<PathBuf>>, String> {
+    let title = title.to_string();
+    on_main(move || {
+        let panel = send!(Id; class("NSOpenPanel"), "openPanel");
+        if panel.is_null() {
+            return Err("the upload panel could not open".to_string());
+        }
+        send!((); panel, "setCanChooseDirectories:", u8::from(folders) => u8);
+        send!((); panel, "setCanChooseFiles:", u8::from(!folders) => u8);
+        send!((); panel, "setAllowsMultipleSelection:", u8::from(!folders) => u8);
+        let msg = nsstring(&title);
+        send!((); panel, "setMessage:", msg => Id);
+        if send!(c_long; panel, "runModal") != MODAL_OK {
+            return Ok(None);
+        }
+        let urls = send!(Id; panel, "URLs");
+        if urls.is_null() {
+            return Ok(None);
+        }
+        let count = send!(c_ulong; urls, "count");
+        let chosen: Vec<PathBuf> = (0..count)
+            .filter_map(|i| url_path(send!(Id; urls, "objectAtIndex:", i => c_ulong)))
+            .collect();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    })
+}
+
+/// `NSAlertFirstButtonReturn`: the answer of the first button added; the second is one more, and so on.
+const ALERT_FIRST_BUTTON: c_long = 1000;
+
+/// A question the system draws, for where the app's own window may show no dialog (signed out, locked): NSAlert with
+/// `title`, `text` and `buttons` in the order given (the first answers Return, one titled "Cancel" answers Esc).
+/// BLOCKS until answered. `Ok(Some(i))`: button `i` was pressed; `Ok(None)`: it ended with no button of the list.
+pub fn ask(title: &str, text: &str, buttons: &[&str]) -> Result<Option<usize>, String> {
+    let (title, text) = (title.to_string(), text.to_string());
+    let buttons: Vec<String> = buttons.iter().map(|b| b.to_string()).collect();
+    on_main(move || {
+        let fresh = send!(Id; class("NSAlert"), "alloc");
+        let alert = send!(Id; fresh, "init");
+        if alert.is_null() {
+            return Err("the question could not be shown".to_string());
+        }
+        send!((); alert, "setMessageText:", nsstring(&title) => Id);
+        send!((); alert, "setInformativeText:", nsstring(&text) => Id);
+        for button in &buttons {
+            send!(Id; alert, "addButtonWithTitle:", nsstring(button) => Id);
+        }
+        let answer = send!(c_long; alert, "runModal");
+        send!((); alert, "release");
+        Ok(usize::try_from(answer - ALERT_FIRST_BUTTON)
+            .ok()
+            .filter(|index| *index < buttons.len()))
+    })
+}
+
 /// The app chooser: NSOpenPanel on `/Applications`, application bundles only (dm-63, "Open with another app").
 /// BLOCKS until closed. `None`: cancelled.
 #[allow(dead_code)] // no caller yet in every build; kept with its tests

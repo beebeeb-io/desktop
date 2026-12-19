@@ -56,6 +56,16 @@ const TAKEN_BEHIND_A_502: u8 = 6;
 /// A sign-out only: something in front of Beebeeb answers 404, and the session stands.
 const A_404_THAT_ENDED_NOTHING: u8 = 7;
 
+/// What Beebeeb answers to the Security page's two reads, as the server's own tests pin them
+/// (`beebeeb-api/tests/it/account_device_security_shapes.rs`, C1 and C3): the engine's contract fixtures, so the page's
+/// values here come from the same bodies the engine's contract tests decode.
+const SCORE_BODY: &str = include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-score-api.json");
+const SECURITY_BODY: &str = include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-api.json");
+const SCORE_BODY_EVERYTHING: &str =
+    include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-score-api-everything.json");
+const SECURITY_BODY_NO_DATE: &str =
+    include_str!("../../../../crates/beebeeb-engine/tests/fixtures/security-api-no-date.json");
+
 struct Person {
     account: Arc<FakeAccount>,
     phrase: String,
@@ -96,6 +106,14 @@ struct Server {
     during_failed_read: Hook,
     /// The PC is offline: every request is dropped unanswered (counted in `routes`, answered for nothing).
     offline: Arc<std::sync::atomic::AtomicBool>,
+    /// How `GET /account/security-score` and `GET /account/security` answer (the Security page's own read).
+    score_mode: Arc<AtomicU8>,
+    security_mode: Arc<AtomicU8>,
+    /// The bodies they answer with, one per person: the fixtures of the engine's contract tests.
+    score_body: Arc<Mutex<[Value; 2]>>,
+    security_body: Arc<Mutex<[Value; 2]>>,
+    /// How long both wait before they answer.
+    security_delay_ms: Arc<AtomicU64>,
 }
 
 fn sessions_of_the_first() -> Vec<Value> {
@@ -179,6 +197,14 @@ fn server() -> Server {
     let two_factor_in = two_factor.clone();
     let offline: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     let offline_in = offline.clone();
+    let (score_mode, security_mode) = (Arc::new(AtomicU8::new(ANSWER)), Arc::new(AtomicU8::new(ANSWER)));
+    let (score_mode_in, security_mode_in) = (score_mode.clone(), security_mode.clone());
+    let body = |text: &str| serde_json::from_str::<Value>(text).expect("a fixture is JSON");
+    let score_body = Arc::new(Mutex::new([body(SCORE_BODY), body(SCORE_BODY)]));
+    let security_body = Arc::new(Mutex::new([body(SECURITY_BODY), body(SECURITY_BODY)]));
+    let (score_body_in, security_body_in) = (score_body.clone(), security_body.clone());
+    let security_delay_ms = Arc::new(AtomicU64::new(0));
+    let security_delay_in = security_delay_ms.clone();
     let fake = FakeApi::start(Arc::new(move |req: &Request| {
         if offline_in.load(Ordering::SeqCst) {
             return failed(DROP_CONNECTION).expect("a dropped connection");
@@ -204,6 +230,21 @@ fn server() -> Server {
         match route.as_str() {
             // Who is signed in: the accounts' own handler answers it, unless a read is asked to fail.
             "GET /api/v1/auth/me" if authed && failed(read).is_some() => failed(read).expect("checked"),
+            // A session that Beebeeb ended is ended for every call, `GET /auth/me` too: it is the question that
+            // confirms a 401 of any call (review of drive-complete-mac-271).
+            "GET /api/v1/auth/me"
+                if authed
+                    && [
+                        name_in.load(Ordering::SeqCst),
+                        plan,
+                        change,
+                        score_mode_in.load(Ordering::SeqCst),
+                        security_mode_in.load(Ordering::SeqCst),
+                    ]
+                    .contains(&SESSION_ENDED) =>
+            {
+                failed(SESSION_ENDED).expect("checked")
+            }
             "GET /api/v1/auth/me" if authed && two_factor_in.lock().unwrap()[who].is_some() => {
                 let on = two_factor_in.lock().unwrap()[who];
                 std::thread::sleep(Duration::from_millis(read_delay_in.load(Ordering::SeqCst)));
@@ -234,6 +275,21 @@ fn server() -> Server {
                     "quota_bytes": if plan == EMPTY { 0 } else { 1_000_000_000_000_i64 },
                     "used_bytes": if first { 240_000_000_000_i64 } else { 1_500_000_000 },
                 }))
+            }),
+            // The Security page's own read: the score with the server's honest block, and the Security read.
+            "GET /api/v1/account/security-score" => failed(score_mode_in.load(Ordering::SeqCst)).unwrap_or_else(|| {
+                if !authed {
+                    return Reply::json(401, json!({}));
+                }
+                std::thread::sleep(Duration::from_millis(security_delay_in.load(Ordering::SeqCst)));
+                Reply::ok(score_body_in.lock().unwrap()[who].clone())
+            }),
+            "GET /api/v1/account/security" => failed(security_mode_in.load(Ordering::SeqCst)).unwrap_or_else(|| {
+                if !authed {
+                    return Reply::json(401, json!({}));
+                }
+                std::thread::sleep(Duration::from_millis(security_delay_in.load(Ordering::SeqCst)));
+                Reply::ok(security_body_in.lock().unwrap()[who].clone())
             }),
             "GET /api/v1/account/sessions" if failed(read).is_some() => {
                 let hook = during_failed_in.lock().unwrap().take();
@@ -319,12 +375,30 @@ fn server() -> Server {
         two_factor,
         during_failed_read,
         offline,
+        score_mode,
+        security_mode,
+        score_body,
+        security_body,
+        security_delay_ms,
     }
 }
 
 impl Server {
     fn asked(&self, route: &str) -> usize {
         self.fake.routes().iter().filter(|r| r.as_str() == route).count()
+    }
+
+    /// What Beebeeb answers person `who`'s two Security reads with, from the text of a fixture each.
+    fn security_says(&self, who: usize, score: &str, security: &str) {
+        let body = |text: &str| serde_json::from_str::<Value>(text).expect("a fixture is JSON");
+        self.score_body.lock().unwrap()[who] = body(score);
+        self.security_body.lock().unwrap()[who] = body(security);
+    }
+
+    /// Both Security reads answer in `mode` (`ANSWER`, `SERVER_ERROR`, ...).
+    fn security_answers(&self, mode: u8) {
+        self.score_mode.store(mode, Ordering::SeqCst);
+        self.security_mode.store(mode, Ordering::SeqCst);
     }
 }
 
@@ -397,6 +471,20 @@ fn until_computed(source: &mut Source, mut done: impl FnMut(&mut Source) -> bool
 /// `settle` after a step whose worker computes (`until_computed`).
 fn settle_computed(source: &mut Source) {
     until_computed(source, |source| !source.pump().busy);
+}
+
+/// Wait until the engine's own background calls (a late one after sign-in or an unlock) have landed: the route count
+/// holds still for 400 ms. The tests that count routes take their baseline after this.
+fn quiet(server: &Server) {
+    let (began, mut last, mut since) = (Instant::now(), server.fake.routes().len(), Instant::now());
+    while since.elapsed() < Duration::from_millis(400) {
+        assert!(began.elapsed() < Duration::from_secs(10), "the engine's calls never went quiet");
+        std::thread::sleep(Duration::from_millis(20));
+        let now = server.fake.routes().len();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
 }
 
 fn opened(source: &mut Source, pane: Pane) {
@@ -559,9 +647,9 @@ fn a_read_that_fails_keeps_what_was_drawn_says_so_and_is_asked_again() {
     assert_eq!(ids(&source).len(), 3);
     assert_eq!(source.notice(), None, "read whole: nothing to say");
 
-    for mode in [SERVER_ERROR, UNREADABLE, DROP_CONNECTION, SESSION_ENDED] {
-        // A 401 counts in the engine's run of them. A call of the engine that works in between clears the
-        // run, so every read here is ONE failed read, never a session the engine holds as ended.
+    for mode in [SERVER_ERROR, UNREADABLE, DROP_CONNECTION] {
+        // A 401 is the end of the session (`one_401_ends_the_session_for_every_pane_and_sign_out_still_finishes`).
+        // Every read here is ONE failed read.
         let engine = source.engine.clone();
         server.read_mode.store(mode, Ordering::SeqCst);
         for pane in [Pane::Account, Pane::Sessions] {
@@ -614,10 +702,11 @@ fn a_read_that_fails_keeps_what_was_drawn_says_so_and_is_asked_again() {
     assert_eq!(source.identity().email, FIRST);
 }
 
-/// One 401 on one of the account's own calls is a call that failed (what was drawn stays, Try again). Only
-/// the engine's run of them ends the session, for both panes at once, and its next call that works reads again.
+/// Task drive-complete-mac-271: ONE 401 on one of the account's own calls is the end of the session (Beebeeb answers
+/// 401 for a session it deleted, nothing else): both panes say "Your session ended" at once, never "Loading", nothing
+/// is asked or sent after it, Sign out of Drive is answered Done, and a call of the engine that works reads again.
 #[test]
-fn one_401_is_a_read_that_failed_and_only_a_run_of_them_ends_the_session() {
+fn one_401_ends_the_session_for_every_pane_and_sign_out_still_finishes() {
     let server = server();
     let engine = signed_in(&server);
     let mut source = Source::new(engine.clone());
@@ -625,28 +714,13 @@ fn one_401_is_a_read_that_failed_and_only_a_run_of_them_ends_the_session() {
     opened(&mut source, Pane::Sessions);
     assert_eq!(ids(&source).len(), 3);
     server.read_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    for nth in 1..=2 {
-        source.reload(Pane::Sessions);
-        settle(&mut source);
-        assert_eq!(source.pane_state(Pane::Sessions), PaneState::Ready, "401 number {nth}");
-        assert_eq!(source.pane_state(Pane::Account), PaneState::Ready, "401 number {nth}");
-        assert_eq!(ids(&source).len(), 3, "401 number {nth}: the list stays");
-        assert_eq!(source.notice(), Some(NOT_REFRESHED), "401 number {nth}");
-        assert!(!engine.account_session_refused(), "401 number {nth}");
-    }
-    // The third in a row: the engine holds the session as ended, and so do both panes.
     source.reload(Pane::Sessions);
     settle(&mut source);
-    assert!(
-        engine.account_session_refused(),
-        "the account's calls count in the engine's run"
-    );
-    assert_eq!(source.pane_state(Pane::Sessions), PaneState::SessionEnded);
-    assert_eq!(source.pane_state(Pane::Account), PaneState::SessionEnded);
-    assert!(
-        source.sessions().is_empty(),
-        "nothing of the account for an ended session"
-    );
+    assert!(engine.account_session_refused(), "ONE 401 is the engine's word");
+    for pane in [Pane::Sessions, Pane::Account, Pane::Security, Pane::Name] {
+        assert_eq!(source.pane_state(pane), PaneState::SessionEnded, "{pane:?}: never Loading");
+    }
+    assert!(source.sessions().is_empty(), "nothing of the account for an ended session");
     assert_eq!(source.identity().email, "");
     assert_eq!(source.notice(), None);
     let asked = server.fake.routes().len();
@@ -672,29 +746,22 @@ fn one_401_is_a_read_that_failed_and_only_a_run_of_them_ends_the_session() {
     assert_eq!(source.pane_state(Pane::Sessions), PaneState::Ready);
     assert_eq!(ids(&source).len(), 3);
 
-    // A sign-out answered 401 once: not done, said so, and it can be sent again.
-    server.change_mode.store(SESSION_ENDED, Ordering::SeqCst);
-    assert!(source.sign_out_device("s-phone"));
-    settle(&mut source);
-    assert_eq!(source.pane_state(Pane::Sessions), PaneState::Ready);
-    assert_eq!(source.notice(), Some(NOT_SIGNED_OUT));
-    assert_eq!(source.notice_action(), Some(TRY_AGAIN));
-    assert_eq!(ids(&source).len(), 3);
-    // A 401 is a no for certain: it is "couldn't", with the way back, also when the list cannot be read after it
-    // (never "couldn't confirm").
-    engine.note_call_for_test(false);
-    server.read_mode.store(SERVER_ERROR, Ordering::SeqCst);
-    source.run_notice_action();
-    settle(&mut source);
-    assert_eq!(source.notice(), Some(NOT_SIGNED_OUT));
-    assert_eq!(source.notice_action(), Some(TRY_AGAIN));
-    server.read_mode.store(ANSWER, Ordering::SeqCst);
-    engine.note_call_for_test(false);
-    server.change_mode.store(ANSWER, Ordering::SeqCst);
-    source.run_notice_action();
-    settle(&mut source);
-    assert_eq!(source.notice(), Some(SIGNED_OUT));
-    assert_eq!(ids(&source), ["s-this", "s-web"]);
+    // Ended again: Sign out of Drive on the refused session is answered Done, and the session is gone.
+    engine.note_call_for_test(true);
+    assert!(engine.account_session_refused());
+    assert_eq!(source.sign_out_this_app(), SignOutAnswer::Pending);
+    let began = Instant::now();
+    let answer = loop {
+        source.pump();
+        if let Some(answer) = source.sign_out_result() {
+            break answer;
+        }
+        assert!(began.elapsed() < Duration::from_secs(15), "the sign-out never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(answer, SignOutAnswer::Done);
+    assert!(!engine.has_session());
+    assert_eq!(source.pane_state(Pane::Account), PaneState::SignedOut);
 }
 
 #[test]
@@ -792,6 +859,7 @@ fn a_session_the_engine_held_as_ended_is_asked_again_once_a_later_call_works() {
         engine.account_session_refused(),
         "precondition: the engine's 401 streak"
     );
+    quiet(&server);
     let asked = server.fake.routes().len();
     source.opened(Pane::Account);
     let pumped = source.pump();
@@ -829,6 +897,7 @@ fn a_session_the_engine_held_as_ended_is_asked_again_once_a_later_call_works() {
     source.reload(Pane::Account);
     source.closed();
     assert!(!source.pump().watch);
+    quiet(&server);
     let asked = server.fake.routes().len();
     engine.note_call_for_test(false);
     source.pump();
@@ -908,13 +977,11 @@ fn a_name_that_cannot_be_read_is_the_email_and_not_a_failed_pane() {
     opened(&mut source, Pane::Account);
     opened(&mut source, Pane::Account);
     assert_eq!(server.asked("GET /api/v1/me/profile"), asked + 2, "whole: fresh");
-    // A 401 on the name is one 401 for the whole read: a read that failed, and what was drawn stays.
+    // A 401 on the name is a 401 for the whole read: the session ended, nothing of the account is drawn.
     server.name_mode.store(SESSION_ENDED, Ordering::SeqCst);
     source.reload(Pane::Account);
     settle(&mut source);
-    assert_eq!(source.pane_state(Pane::Account), PaneState::Ready);
-    assert_eq!(source.identity().name, FIRST_NAME);
-    assert_eq!(source.notice(), Some(NOT_REFRESHED));
+    assert_eq!(source.pane_state(Pane::Account), PaneState::SessionEnded);
 }
 
 /// A part that fails on a re-read (the name, the plan) keeps what was drawn for it: never the email in place

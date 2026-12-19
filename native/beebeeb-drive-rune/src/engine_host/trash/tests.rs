@@ -110,6 +110,14 @@ fn fake(tag: &str) -> Fake {
         };
         let rest = if theirs { &two } else { &one };
         let restoring = route.starts_with("POST /api/v1/files/") && route.ends_with("/restore");
+        // A session Beebeeb ended refuses every call, the confirmation of a 401 (`GET /auth/me`) too.
+        if route == "GET /api/v1/auth/me"
+            && [&count_in, &list_in, &restore_in]
+                .iter()
+                .any(|mode| mode.load(Ordering::SeqCst) == SESSION_ENDED)
+        {
+            return Reply::json(401, json!({ "error": "a server body" }));
+        }
         if route == "GET /api/v1/files/count" {
             match count_in.load(Ordering::SeqCst) {
                 SERVER_ERROR => return Reply::json(500, json!({ "error": "a server body" })),

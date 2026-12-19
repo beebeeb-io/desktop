@@ -186,11 +186,14 @@ fn fake(tag: &str) -> Fake {
     }
 }
 
+static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn engine_at(base: &str) -> Arc<TestEngine> {
     let state_dir = crate::state_paths::init_for_test();
     let (host, _messages) = ChannelHost::new(|| {});
     let config = EngineConfig {
-        account_id: "an-invented-photos-slot".into(),
+        // Its own account directory: the preview store of one test is never another's.
+        account_id: format!("an-invented-photos-slot-{}", NEXT_SLOT.fetch_add(1, Ordering::SeqCst)),
         state_dir,
         api_base: base.to_string(),
     };
@@ -304,6 +307,117 @@ fn the_library_is_the_photos_and_videos_of_the_local_state_newest_first() {
     assert!(!printed.contains("Invented") && !printed.contains("Trip"), "{printed}");
 }
 
+/// fa2-photos: a state whose photos have the given modified times and, where a list carried it, the server's creation
+/// time (the date the uploading device gave: for an iPhone's backup the capture time).
+fn dated_state(
+    engine: &TestEngine,
+    owner: &FakeAccount,
+    photos: &[(&str, &str, i64, Option<i64>)],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    for (id, name, modified, created) in photos {
+        row(
+            &db,
+            id,
+            &format!("Backups/Invented phone/Camera/{name}"),
+            *modified,
+            FileStatus::CloudOnly,
+            false,
+        );
+        if let Some(created) = created {
+            db.set_server_created_at(id, *created).unwrap();
+        }
+    }
+    db.set_owner(&Identity::new(Some(&owner.user_id), Some(&owner.email)))
+        .unwrap();
+    engine.use_local_state_for_test(path);
+    dir
+}
+
+/// fa2-photos (run 2 of the VM lane): after the thumbnails of 580 photos were replaced they all sat under "Today",
+/// because the library was dated by the row's modified time. It is dated by when the photo was taken; a row no list
+/// gave a creation time keeps its modified time as the stand-in, never the other way round.
+#[test]
+fn the_library_is_dated_by_when_a_photo_was_taken_not_by_when_its_row_changed() {
+    const A: &str = "b0000000-0000-4000-8000-000000000a01";
+    const B: &str = "b0000000-0000-4000-8000-000000000a02";
+    const C: &str = "b0000000-0000-4000-8000-000000000a03";
+    const D: &str = "b0000000-0000-4000-8000-000000000a04";
+    let fake = fake("library-taken");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    // Every row changed "today" (9_000 and up) but A, B and D were taken long before; C has no taken date.
+    let _state = dated_state(
+        &engine,
+        &fake.first,
+        &[
+            (A, "a.heic", 9_500, Some(100)),
+            (B, "b.heic", 9_400, Some(300)),
+            (C, "c.heic", 7_000, None),
+            (D, "d.heic", 9_900, Some(5_000)),
+        ],
+    );
+    let library = engine.photos_library().expect("the library");
+    let order: Vec<&str> = library.photos.iter().map(|photo| photo.id.as_str()).collect();
+    // C has no taken date: its own 7,000 stands in. D 5,000, then B 300, then A 100: not 9,900, 9,500, 9,400.
+    assert_eq!(order, [C, D, B, A]);
+    let by_id = |id: &str| library.photos.iter().find(|photo| photo.id == id).unwrap();
+    assert_eq!(
+        (by_id(A).date(), by_id(A).taken_at, by_id(A).modified_at),
+        (100, Some(100), 9_500)
+    );
+    assert!(by_id(A).date_is_taken());
+    assert_eq!(
+        (by_id(C).date(), by_id(C).taken_at, by_id(C).modified_at),
+        (7_000, None, 7_000)
+    );
+    assert!(!by_id(C).date_is_taken(), "C's date is its modified time standing in");
+}
+
+/// fa2-photos: a thumbnail replaced or any other server operation changes the row's modified time, never the taken
+/// date: the photo stays where it was.
+#[test]
+fn a_row_touched_after_the_list_stays_where_its_taken_date_puts_it() {
+    const A: &str = "b0000000-0000-4000-8000-000000000b01";
+    const B: &str = "b0000000-0000-4000-8000-000000000b02";
+    let fake = fake("library-touched");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let state = dated_state(
+        &engine,
+        &fake.first,
+        &[(A, "a.heic", 500, Some(1_000)), (B, "b.heic", 600, Some(2_000))],
+    );
+    let before: Vec<String> = engine
+        .photos_library()
+        .unwrap()
+        .photos
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(before, [B, A]);
+    // Everything touched "now": the modified time of A jumps far past B's.
+    let db = StateDb::open(state.path().join("state.db")).unwrap();
+    row(
+        &db,
+        A,
+        "Backups/Invented phone/Camera/a.heic",
+        9_999_999,
+        FileStatus::CloudOnly,
+        false,
+    );
+    let after: Vec<String> = engine
+        .photos_library()
+        .unwrap()
+        .photos
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(after, [B, A], "a touched row did not move");
+}
+
 #[test]
 fn the_library_answers_nothing_signed_out_or_for_another_accounts_state() {
     let fake = fake("library-refused");
@@ -352,12 +466,132 @@ fn a_thumbnail_is_decrypted_in_memory_and_cut_as_asked() {
         .filter(|req| is_thumbnail(req))
         .map(|req| req.path.rsplit('/').next().unwrap().to_string())
         .collect();
-    assert_eq!(asked, ["medium", "medium", "large"]);
+    // The strip is cut from the medium picture the square kept (dm-156): one request each.
+    assert_eq!(asked, ["medium", "large"]);
 
     // Nothing about the file is recorded, and a `{:?}` prints no pixel.
     assert_eq!(db.get_file(HARBOUR).unwrap().unwrap().status, FileStatus::CloudOnly);
     assert_eq!(db.kept_rows().unwrap().len(), 1, "only the row the test kept");
     assert!(!format!("{square:?}").contains("200"));
+}
+
+/// Fix-all C1: a thumbnail only reads the local state, so it goes through the kept read handle. A read-write open
+/// per tile (the journal mode, `BEGIN IMMEDIATE` and the schema migration) queues behind the sync engine's writes:
+/// with a writer holding the write lock, such an open waits out its 5 s and the tile is refused as `Failed`.
+#[test]
+fn fixall_c1_a_thumbnail_is_read_while_the_sync_engine_holds_the_write_lock() {
+    let fake = fake("c1-write-lock");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (dir, _db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+
+    // The sync engine in the middle of a write: another connection holds the database's one write lock.
+    let writer = rusqlite::Connection::open(dir.path().join("state.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute(
+            "UPDATE files SET modified_at = modified_at WHERE file_id = ?1",
+            [NOTE],
+        )
+        .unwrap();
+
+    let began = std::time::Instant::now();
+    let square = engine.thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square);
+    let took = began.elapsed();
+    assert!(
+        square.is_ok(),
+        "a thumbnail is a read: it is not refused behind a write ({:?} after {took:?})",
+        square.as_ref().err()
+    );
+    assert!(took < Duration::from_secs(2), "it did not wait on the write lock: {took:?}");
+    // The kept picture (dm-156) is read the same way: still no wait, and no second request.
+    let began = std::time::Instant::now();
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("the kept picture");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(thumbnail_requests(&fake), 1);
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+/// Fix-all C1, the source pin: the thumbnail path asks for the read handle, never a handle for changes.
+#[test]
+fn fixall_c1_the_thumbnail_path_opens_no_handle_for_changes() {
+    let source = include_str!("photos_api.rs");
+    let start = source.find("pub fn thumbnail_pixels_for(").expect("the function");
+    let end = start + source[start..].find("\n    pub fn ").expect("the next function");
+    let body = &source[start..end];
+    assert!(body.contains("self.local_state()"));
+    // The one write a shared-folder tile may need (the folder's custody row, once per folder) is the only user of
+    // a handle for changes, and it is asked for only when `custody_write_due` says so.
+    assert!(!body.contains("local_state_for_work"));
+    assert_eq!(body.matches("local_state_for_changes").count(), 1);
+    assert!(body.contains("if writes_custody {"));
+}
+
+#[test]
+fn dm156_a_second_thumbnail_of_the_same_version_makes_no_server_request() {
+    let fake = fake("kept");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    // A version of its own (see the relaunch test): the store keeps the newest.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 600, FileStatus::CloudOnly, false);
+    let session = engine.session_turn();
+
+    let first = engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched");
+    assert_eq!(thumbnail_requests(&fake), 1);
+    let again = engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("from the store");
+    assert_eq!(thumbnail_requests(&fake), 1, "the second look makes no request");
+    assert_eq!((again.width, again.height), (first.width, first.height));
+    assert_eq!(pixel(&again, 0, 0), [200, 0, 0, 255]);
+
+    // A new version of the file: the kept picture is stale, so it is asked for again.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 601, FileStatus::CloudOnly, false);
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched again");
+    assert_eq!(thumbnail_requests(&fake), 2);
+}
+
+#[test]
+fn dm156_after_a_relaunch_100_tiles_draw_from_the_disk_with_no_request() {
+    let fake = fake("relaunch");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    // A version of its own: the tests share one state directory and one account key, and the store keeps the newest.
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", 700, FileStatus::CloudOnly, false);
+    let session = engine.session_turn();
+    engine
+        .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+        .expect("fetched once");
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // A relaunch: a new handle over the same state directory and account, the disk as it was left.
+    let (host, _messages) = ChannelHost::new(|| {});
+    let config = EngineConfig {
+        account_id: engine.config.account_id.clone(),
+        state_dir: engine.config.state_dir.clone(),
+        api_base: fake.api.base.clone(),
+    };
+    let again: Arc<TestEngine> =
+        Arc::new(Engine::open(&TEST, config, host, MemoryCredentials::default()).expect("the handle opens"));
+    signed_in(&again, &fake.first);
+    let path = _dir.path().join("state.db");
+    again.use_local_state_for_test(path);
+    let session = again.session_turn();
+    for _ in 0..100 {
+        again
+            .thumbnail_pixels_for(session, HARBOUR, ThumbCut::Square)
+            .expect("from the disk");
+    }
+    assert_eq!(thumbnail_requests(&fake), 1, "100 tiles, no new request");
 }
 
 #[test]
@@ -694,4 +928,91 @@ fn dm72_on_a_mac_a_kept_photos_copy_is_finders_and_an_online_only_photo_has_none
         assert!(copy.read().is_none());
     });
     assert_eq!(fake.api.requests().len(), 0, "nothing is asked of Beebeeb");
+}
+
+/// C2 (0.9.0-mac.46: 55 % of the thumbnail requests answered 404, asked again at every look and every fill pass):
+/// a 404 of the medium thumbnail is remembered for the session, at the file's version.
+#[test]
+fn c2_a_404_is_not_asked_again_in_the_session_until_the_file_or_its_flag_changes() {
+    let fake = fake("c2-404");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    let ask = || engine.thumbnail_pixels_for(session, NO_PICTURE, ThumbCut::Square).map(|_| ());
+
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 1, "the first look asks the server");
+    for _ in 0..5 {
+        assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    }
+    assert_eq!(thumbnail_requests(&fake), 1, "a 404 is not asked again");
+    // The strip is the same stored picture (medium): not asked either.
+    assert_eq!(
+        engine.thumbnail_pixels_for(session, NO_PICTURE, ThumbCut::Strip).map(|_| ()),
+        Err(ThumbRefused::NoThumbnail)
+    );
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // The file changed: what was remembered was of the version before.
+    row(&db, NO_PICTURE, &format!("Other/{NO_PICTURE}.jpg"), 11, FileStatus::CloudOnly, false);
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 2, "a new version is asked for once");
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 2);
+
+    // The server said it has one now (another device sent it; the sync wrote the row's flag): asked again.
+    assert!(db.set_server_has_thumbnail(NO_PICTURE, true).unwrap());
+    assert_eq!(ask(), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 3, "the row's flag changed since the 404");
+
+    // Another session of the same account starts with nothing remembered.
+    signed_in(&engine, &fake.first);
+    let _again = local_state(&engine, &fake.first);
+    assert_eq!(
+        engine
+            .thumbnail_pixels_for(engine.session_turn(), NO_PICTURE, ThumbCut::Square)
+            .map(|_| ()),
+        Err(ThumbRefused::NoThumbnail)
+    );
+    assert_eq!(thumbnail_requests(&fake), 4, "a new session asks once");
+}
+
+/// C2: a row the server's listing said has no thumbnail (`files.has_thumbnail` = 0 at its version, dc-168) is not
+/// fetched at all; one it said has one is, and a failure that is no 404 is not remembered.
+#[test]
+fn c2_a_row_the_server_said_has_no_thumbnail_costs_no_request() {
+    let fake = fake("c2-flag");
+    let engine = engine_at(&fake.api.base);
+    signed_in(&engine, &fake.first);
+    let (_dir, db) = local_state(&engine, &fake.first);
+    let session = engine.session_turn();
+    let ask = |id: &str| engine.thumbnail_pixels_for(session, id, ThumbCut::Square).map(|_| ());
+
+    assert!(db.set_server_has_thumbnail(NO_PICTURE, false).unwrap());
+    assert!(engine.medium_thumbnail_known_absent_for(session, NO_PICTURE));
+    for _ in 0..3 {
+        assert_eq!(ask(NO_PICTURE), Err(ThumbRefused::NoThumbnail));
+    }
+    assert_eq!(thumbnail_requests(&fake), 0, "the row said none: no request");
+
+    // The flag says there is one: fetched as before.
+    assert!(db.set_server_has_thumbnail(HARBOUR, true).unwrap());
+    assert!(!engine.medium_thumbnail_known_absent_for(session, HARBOUR));
+    ask(HARBOUR).expect("the picture");
+    assert_eq!(thumbnail_requests(&fake), 1);
+
+    // The server said it has one after all: asked.
+    assert!(db.set_server_has_thumbnail(NO_PICTURE, true).unwrap());
+    assert!(!engine.medium_thumbnail_known_absent_for(session, NO_PICTURE));
+    assert_eq!(ask(NO_PICTURE), Err(ThumbRefused::NoThumbnail));
+    assert_eq!(thumbnail_requests(&fake), 2);
+    assert!(engine.medium_thumbnail_known_absent_for(session, NO_PICTURE), "the 404 is remembered");
+
+    // A server error is no "none": asked again each time, and nothing is known of the file.
+    fake.mode.store(SERVER_ERROR, Ordering::SeqCst);
+    assert_eq!(ask(BROKEN), Err(ThumbRefused::Failed));
+    assert_eq!(ask(BROKEN), Err(ThumbRefused::Failed));
+    assert_eq!(thumbnail_requests(&fake), 4);
+    assert!(!engine.medium_thumbnail_known_absent_for(session, BROKEN));
 }

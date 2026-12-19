@@ -51,7 +51,7 @@ fn named_status(lower: &str) -> Option<u16> {
 pub fn classify_api_error(error: &crate::api_client::DesktopApiError) -> OperationFailureClass {
     use crate::api_client::DesktopApiError;
     match error {
-        DesktopApiError::HttpStatus { status, snippet } => {
+        DesktopApiError::HttpStatus { status, snippet, .. } => {
             classify(Some(status.as_u16()), &snippet.to_ascii_lowercase())
         }
         DesktopApiError::Transport(source) => classify(
@@ -115,6 +115,7 @@ mod tests {
         DesktopApiError::HttpStatus {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
             snippet: snippet.into(),
+            retry_after_secs: None,
         }
     }
 

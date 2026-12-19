@@ -148,6 +148,20 @@ fn fake() -> Fake {
                 *state = "none";
                 Reply::ok(json!({ "cancelled": true, "not_restored": [] }))
             }
+            // The Security page, which these tests open, reads its own values too: answered as the server's own tests
+            // pin them (the engine's fixtures), so that a read that failed says nothing over what is tested here.
+            "GET /api/v1/account/security-score" if authed => Reply::ok(
+                serde_json::from_str(include_str!(
+                    "../../../../crates/beebeeb-engine/tests/fixtures/security-score-api.json"
+                ))
+                .expect("a fixture is JSON"),
+            ),
+            "GET /api/v1/account/security" if authed => Reply::ok(
+                serde_json::from_str(include_str!(
+                    "../../../../crates/beebeeb-engine/tests/fixtures/security-api.json"
+                ))
+                .expect("a fixture is JSON"),
+            ),
             _ => rest(req),
         }
     }));

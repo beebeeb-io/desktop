@@ -188,6 +188,9 @@ fn test_recursive_pin_queues_hydration_for_cloud_only_descendants() {
     }
 }
 
+// Win-16: on Windows the limit frees through Free up space's reclaim on its own thread and flips no row here
+// (`free_up_space/windows_tests.rs`).
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn test_smart_cache_cleanup_never_evicts_effectively_pinned_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -243,6 +246,9 @@ fn test_smart_cache_cleanup_never_evicts_effectively_pinned_files() {
     );
 }
 
+// Win-16: on Windows the limit frees through Free up space's reclaim on its own thread and flips no row here
+// (`free_up_space/windows_tests.rs`).
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn test_local_cache_limit_counts_pinned_bytes_against_total_cap() {
     let dir = tempfile::tempdir().unwrap();
@@ -327,6 +333,9 @@ fn test_local_cache_limit_counts_pinned_bytes_against_total_cap() {
 /// Desktop 0.8.15 (deliverable 1): cache eviction is freeing work, so it waits for the
 /// start-up guard's pass, which now runs beside the engine instead of before it; and every
 /// caller goes through the process's one guard state.
+// Win-16: on Windows the limit frees through Free up space's reclaim on its own thread and flips no row here
+// (`free_up_space/windows_tests.rs`).
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn desktop_0815_cache_eviction_waits_for_the_start_up_pass() {
     let dir = tempfile::tempdir().unwrap();
@@ -485,6 +494,9 @@ fn shared_invite_id_match_does_not_match_same_root_wrong_invite() {
 
 /// Task 2526 (declared Verification): the automatic per-tick budget path flips rows and drops thumbnails, and
 /// deletes no file: an un-kept sync-folder copy over the budget is still on disk afterwards.
+// Win-16: on Windows the limit frees through Free up space's reclaim on its own thread and flips no row here
+// (`free_up_space/windows_tests.rs`).
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn test_smart_cache_cleanup_deletes_no_file() {
     let dir = tempfile::tempdir().unwrap();

@@ -53,7 +53,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
-use beebeeb_engine::app::setup_api::SetupRefused;
+use beebeeb_engine::app::setup_api::{LostFolderRefused, SetupRefused};
 use beebeeb_engine::app::{CredentialStores, Engine, SyncStart, SyncStartRefused};
 use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::signin::gate::GateState;
@@ -82,7 +82,7 @@ mod setup_passkey;
 #[path = "setup_tests.rs"]
 mod tests;
 
-pub use folder::start_now;
+pub use folder::{choose_another_after_loss, reopen_after_sign_in_without_folder, make_new_after_loss, start_now};
 pub use setup_passkey::SetupPasskeyEngine;
 
 /// Whether this PC still has its first run to do, as the shell's gate reads it on every frame: in memory, set
@@ -174,6 +174,21 @@ impl FirstRun {
 
     fn end(&self) {
         self.due.store(false, Ordering::SeqCst);
+    }
+
+    /// win-35: the sync folder was lost and let go of, and the folder step asks again: the first run is due, and
+    /// what this run knew of the folder (a start that worked, a choice, an unsaved folder) is forgotten.
+    pub fn reopen(&self) {
+        self.forget_folder();
+        self.due.store(true, Ordering::SeqCst);
+    }
+
+    /// win-35: what this run knew of the sync folder is forgotten (see [`Self::reopen`]).
+    fn forget_folder(&self) {
+        *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut turn = self.turn();
+        turn.started.clear();
+        turn.unsaved = None;
     }
 
     fn turn(&self) -> MutexGuard<'_, Turn> {
@@ -310,6 +325,11 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     fn keep_folder(&self, folder: &Path) -> Result<bool, SetupRefused>;
     /// Ask Windows again for the folder's entry in File Explorer; never stops or starts sync. BLOCKS.
     fn ask_explorer_again(&self);
+    /// win-35: let go of the sync folder the settings name when it is gone (`Engine::release_lost_sync_folder`).
+    /// BLOCKS. A fake that does not bind it lets go of nothing.
+    fn release_lost_folder(&self, _reopen_setup: bool) -> Result<(), LostFolderRefused> {
+        Err(LostFolderRefused::NotLost)
+    }
     /// The known folders this PC has, for step 3 (`Engine::backups_overview`). BLOCKS (a disk walk). Empty when
     /// they cannot be read: `None`, and the step then says it could not read them (never "not in this version").
     fn backup_choices(&self) -> Option<Vec<BackupChoice>> {
@@ -335,6 +355,16 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     /// Whether this engine binds app lock (step 2): the real one does.
     fn binds_app_lock(&self) -> bool {
         false
+    }
+    /// What app lock is on this computer while the person never chose (`Engine::app_lock_when_never_chosen`: core's
+    /// default, off on a Mac without Touch ID). Reads no store where the first run shows (Windows: nobody is asked
+    /// about Touch ID there); on a Mac it would ask the system and read the credential store.
+    fn app_lock_defaults_on(&self) -> bool {
+        true
+    }
+    /// The app lock as it is now (`Engine::app_lock_for`). BLOCKS (a store read). `None`: not known.
+    fn app_lock_now(&self, _session: SessionGeneration) -> Option<bool> {
+        None
     }
     /// Whether this engine binds photo previews (step 4): the real one does.
     fn binds_previews(&self) -> bool {
@@ -452,6 +482,9 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     fn ask_explorer_again(&self) {
         let _ = self.add_to_file_explorer_again();
     }
+    fn release_lost_folder(&self, reopen_setup: bool) -> Result<(), LostFolderRefused> {
+        self.release_lost_sync_folder(reopen_setup)
+    }
     fn backup_choices(&self) -> Option<Vec<BackupChoice>> {
         use beebeeb_engine::app::backups_api::FolderState;
         self.backups_overview()
@@ -486,6 +519,12 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     }
     fn binds_app_lock(&self) -> bool {
         true
+    }
+    fn app_lock_defaults_on(&self) -> bool {
+        Engine::app_lock_when_never_chosen(self)
+    }
+    fn app_lock_now(&self, session: SessionGeneration) -> Option<bool> {
+        Engine::app_lock_for(self, session).ok()
     }
     fn binds_previews(&self) -> bool {
         true
@@ -586,6 +625,8 @@ enum Answer {
     Backups(Option<Vec<BackupChoice>>),
     /// How Windows Hello's prompt for turning app lock off ended (`setup_app_lock.rs`).
     LockProved(crate::engine_host::hello::HelloResult),
+    /// App lock is on and step 2 asks for off: that is a weaker lock, the prompt comes (`setup_app_lock.rs`).
+    LockNeedsProof,
     /// Step 4's read of the account's preview setting and stored previews.
     PreviewsRead(
         Result<
@@ -1062,6 +1103,7 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                     self.backups_fresh = true;
                 }
                 Answer::LockProved(result) => self.app_lock_proved(result),
+                Answer::LockNeedsProof => self.prove_app_lock_off(),
                 Answer::PreviewsRead(read) => self.took_previews_read(read),
                 Answer::PreviewsSample(sample) => self.took_previews_sample(sample),
                 Answer::AfterProved(after, result) => self.lock_after_proved(after, result),
@@ -1177,5 +1219,10 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
     /// The step draws "Lock again after" when the engine stores it (the real one does).
     fn sets_lock_after(&self) -> bool {
         self.engine.binds_lock_after()
+    }
+    /// Step 2's switch starts where app lock is while the person never chose: core's default for this computer (a
+    /// first run follows an account's first sign-in here, which carries no lock setting).
+    fn app_lock_starts_on(&self) -> bool {
+        self.engine.app_lock_defaults_on()
     }
 }

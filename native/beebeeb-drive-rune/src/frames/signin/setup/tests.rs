@@ -356,6 +356,42 @@ fn not_now_on_the_lock_step_asks_the_switch_off_like_continue() {
     assert_eq!(*log.borrow(), ["set_app_lock false 5 min"]);
 }
 
+/// Fix-all 2, item 7a (the owner, 2026-12-15): where app lock is off while the person never chose (a Mac without
+/// Touch ID) step 2 draws its switch off and no delay row; "Continue" asks for what the switch shows; the switch
+/// still turns it on.
+#[test]
+fn where_app_lock_is_off_by_default_the_lock_step_starts_off_and_still_offers_it() {
+    let (ui_, log) = fixture(Script {
+        app_lock_off_at_first: true,
+        ..Script::default()
+    });
+    assert!(!ui_.lock_on, "the switch starts where the default is");
+    let mut rt = runtime_at(ui_, 2.0, false);
+    click(&mut rt, "btn-1"); // passkey: Not now
+    assert_eq!(ui_step(&mut rt), Step::Lock);
+    assert_eq!(count(&rt, "seg-0-3-tab"), 0, "off never locks: no delay row");
+    // The person turns it on: the delay row comes, and "Continue" asks for on.
+    click(&mut rt, "item-0-switch");
+    assert_eq!(count(&rt, "seg-0-3-tab"), 1);
+    click(&mut rt, "btn-0"); // Continue
+    assert_eq!(ui_step(&mut rt), Step::Backup);
+    assert_eq!(*log.borrow(), ["set_app_lock true 5 min"]);
+
+    // Left as it is: "Continue" asks for off, which is where it is.
+    let (ui_, log) = fixture(Script {
+        app_lock_off_at_first: true,
+        ..Script::default()
+    });
+    let mut rt = runtime_at(ui_, 2.0, false);
+    click(&mut rt, "btn-1"); // passkey: Not now
+    click(&mut rt, "btn-0"); // Continue
+    assert_eq!(ui_step(&mut rt), Step::Backup);
+    assert_eq!(*log.borrow(), ["set_app_lock false 5 min"]);
+    // The board's computer (Touch ID is there): on, as before.
+    let (ui_, _log) = fixture(Script::default());
+    assert!(ui_.lock_on);
+}
+
 #[test]
 fn a_cancelled_passkey_dialog_stays_on_step_one() {
     let (ui_, _) = fixture(Script {
@@ -743,4 +779,52 @@ fn the_compare_view_keeps_tab_inside_and_gives_focus_back_to_compare() {
     press(&mut rt, Key::Escape);
     assert_eq!(count(&rt, "sheet"), 0);
     assert_eq!(focused(&rt).as_deref(), Some("btn-0"), "focus returns to Compare");
+}
+
+/// Fix-all 2, item 7a: step 2 asked for "Touch ID" and said "Your Mac's password works if Touch ID doesn't" on a Mac with
+/// no Touch ID, and on a Mac with it the second half is not what happens (the way in after a finger is not recognised is
+/// the account's password, not the Mac's login). It says what opens the lock on this computer.
+#[test]
+fn the_lock_step_says_how_the_lock_opens_on_a_computer_with_and_without_touch() {
+    let said = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .flat_map(|e| [e.text, e.label])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        let words = said(&runtime("DW-0202"));
+        assert!(
+            words.contains(&beebeeb_engine::os_words::for_this_os(
+                "Ask for your account password when you open the app, so nobody else can look through your files on this PC."
+            )),
+            "{words}"
+        );
+        if cfg!(target_os = "macos") {
+            assert!(words.contains("Opens with your account password"), "{words}");
+        }
+        assert!(
+            !words.contains("Touch ID") && !words.contains("Windows Hello"),
+            "{words}"
+        );
+        assert!(!words.contains("Your Mac's password"), "{words}");
+    }
+    let words = said(&runtime("DW-0202"));
+    assert!(
+        words.contains(&beebeeb_engine::os_words::for_this_os(
+            "Ask for Windows Hello when you open the app, so nobody else can look through your files on this PC."
+        )),
+        "{words}"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            words.contains("Your account password works if Touch ID doesn't"),
+            "{words}"
+        );
+        assert!(!words.contains("Your Mac's password"), "{words}");
+    }
 }

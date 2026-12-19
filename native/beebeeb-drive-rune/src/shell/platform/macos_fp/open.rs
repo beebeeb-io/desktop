@@ -37,7 +37,11 @@ pub(crate) const LOGIN_ITEMS_URL: &str = "x-apple.systempreferences:com.apple.Lo
 /// Opens a System Settings address through the bridge's `NSWorkspace`.
 pub(crate) fn open_system_url(url: &str) -> Result<(), FpError> {
     let Ok(text) = CString::new(url) else {
-        return Err(FpError::new(BRIDGE_DOMAIN, bridge_code::NO_IDENTIFIER, "the address holds a NUL byte"));
+        return Err(FpError::new(
+            BRIDGE_DOMAIN,
+            bridge_code::NO_IDENTIFIER,
+            "the address holds a NUL byte",
+        ));
     };
     let mut out = BeebeebFpErrorC::zeroed();
     let code = unsafe { beebeeb_open_url(text.as_ptr(), &mut out) };
@@ -283,6 +287,14 @@ pub(crate) fn register_item(path: &std::path::Path, item_id: &str) {
     register(path, Target::Item(item_id.to_string()));
 }
 
+/// Whether a press registered `path` as a Finder (File Provider) place. `false`: an address, or an ordinary local
+/// folder or file of the app's own, which the File Provider knows nothing about (`engine_host::macos_start` opens
+/// those through `NSWorkspace`).
+pub(crate) fn is_registered(path: &std::path::Path) -> bool {
+    let targets = TARGETS.lock().unwrap_or_else(|p| p.into_inner());
+    targets.iter().any(|(known, _)| known == path)
+}
+
 /// The launch worker's start on a Mac: opens the location, opens the plain file or reveals the item the press
 /// registered for `path`. A path nobody registered is not a Finder location and is not opened.
 pub(crate) fn start_registered(path: &std::path::Path) -> Result<(), OpenFailure> {
@@ -292,11 +304,14 @@ pub(crate) fn start_registered(path: &std::path::Path) -> Result<(), OpenFailure
 pub(crate) fn start_registered_with<W: Workspace>(workspace: &W, path: &std::path::Path) -> Result<(), OpenFailure> {
     let target = {
         let targets = TARGETS.lock().unwrap_or_else(|p| p.into_inner());
-        targets.iter().find(|(known, _)| known == path).map(|(_, target)| match target {
-            Target::Location => Target::Location,
-            Target::Item(id) => Target::Item(id.clone()),
-            Target::OpenItem(id) => Target::OpenItem(id.clone()),
-        })
+        targets
+            .iter()
+            .find(|(known, _)| known == path)
+            .map(|(_, target)| match target {
+                Target::Location => Target::Location,
+                Target::Item(id) => Target::Item(id.clone()),
+                Target::OpenItem(id) => Target::OpenItem(id.clone()),
+            })
     };
     match target {
         Some(Target::Item(id)) => reveal_item_with(workspace, &id),

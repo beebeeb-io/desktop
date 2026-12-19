@@ -56,8 +56,12 @@ pub mod poison;
 pub mod mark_of_web;
 // A copy behind the current version, emptied in the measured order and given the new size.
 pub mod stale_copy;
+// Drive-complete win-04: the copy in the sync folder follows a save made in the app.
+pub mod own_save;
 // dc-103c: a placeholder holding ranges of a version the server moved past, emptied so the next open fetches the new one.
 pub mod stale_ranges;
+// Win-27: the one-time repair at start of the copies 0.9.x left with a zero tail.
+pub mod repair_zero_tail;
 // LD-0105 W2: the streaming fetch (range sessions, cancel, open completion, W3's decline).
 pub mod streaming;
 // LD-0105 S0: a fetch's byte progress reported to Cloud Files.
@@ -67,6 +71,14 @@ mod registration;
 pub use registration::*;
 // drive-complete-006b: the uninstaller's teardown of this identity's sync folders (keep downloaded files, or remove).
 pub mod registration_teardown;
+// win-34: a test run's registrations are removed when their temp folders are gone.
+#[cfg(any(test, feature = "test-support"))]
+mod registration_ledger;
+#[cfg(test)]
+mod registration_ledger_tests;
+// win-38: the keep-guard's lookup, on a QA root.
+#[cfg(test)]
+mod shell_lookup_native_tests;
 #[cfg(test)]
 mod reconcile_tests;
 // w36: an idle tick keeps no handle and does no per-row work.
@@ -82,6 +94,9 @@ mod ld0113_kfm_native_tests;
 mod ld0113_protect_native_tests;
 #[cfg(test)]
 mod sync_root_owner_native_tests; // a folder registered to another provider is read and refused // LD-0113 Amendment 9: a folder OneDrive moved, on a QA sync root.
+#[cfg(test)]
+// Win-32: the resize never uses the order without the dehydrate flag.
+mod resize_native_tests;
 // LD-0113 Amendments 7 and 8a: files under Backups are read-only; the "Read-only" badge on the root.
 pub mod read_only;
 // Windows Search and Defender pass over a cloud-only file without hydrating it.
@@ -114,10 +129,11 @@ use crate::identity::EngineIdentity;
 /// LD-0105 S7 (0.8.22): bumping it NO LONGER re-registers anything. Up to 0.8.21 a
 /// version that differed from (or could not be read back as) this constant made
 /// `register_shell_sync_root` run the WinRT `Unregister`, and an unregister deletes
-/// every cloud-only placeholder of the root. An existing registration is now kept as
-/// it is ([`shell_step`]); a policy change reaches existing installs through the Win32
-/// registration, which is re-applied with `CF_REGISTER_FLAG_UPDATE` on every start.
-/// A change that really needs a new Explorer registration needs its own migration.
+/// every cloud-only placeholder of the root. An existing registration is never unregistered
+/// ([`shell_step`]): one of another version is updated in place by Register over its Id (win-38,
+/// measured: placeholders and pins unchanged), an unreadable one is kept; a policy change also
+/// reaches existing installs through the Win32 registration, re-applied with
+/// `CF_REGISTER_FLAG_UPDATE` on every start.
 ///
 /// `1.0.0` → `1.1.0`: dropped `AutoDehydrationAllowed` from the hydration modifier.
 pub const PROVIDER_VERSION: &str = "1.1.0";
@@ -391,7 +407,32 @@ pub fn runtime() -> Option<tokio::runtime::Handle> {
 /// same provider id returns success.
 pub fn register_sync_root(identity: &'static EngineIdentity, sync_root_path: &std::path::Path) -> anyhow::Result<()> {
     crate::sync_root_owner::check(identity, sync_root_path).map_err(|refusal| anyhow::anyhow!(refusal))?;
+    note_shell_version_before(sync_root_path, &app_provider(identity));
     register_sync_root_with(sync_root_path, &app_provider(identity), HYDRATION_POLICY)
+}
+
+/// win-38: the Explorer registration of a root as it was BEFORE this process's first Win32 registration of
+/// it (that registration, with UPDATE, rewrites the ProviderVersion the Explorer lookup reports). The
+/// Explorer step takes it ([`register_shell_sync_root_seen`]). The first read wins until it is taken.
+static SHELL_SEEN_BEFORE: std::sync::Mutex<Option<(std::path::PathBuf, Option<Option<String>>)>> =
+    std::sync::Mutex::new(None);
+
+fn note_shell_version_before(sync_root: &std::path::Path, provider: &SyncProvider) {
+    let mut seen = SHELL_SEEN_BEFORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.as_ref().is_none_or(|(path, _)| path != sync_root) {
+        *seen = Some((sync_root.to_path_buf(), existing_shell_registration(sync_root, provider)));
+    }
+}
+
+fn take_shell_version_before(sync_root: &std::path::Path) -> Option<Option<Option<String>>> {
+    let mut seen = SHELL_SEEN_BEFORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match seen.take() {
+        Some((path, registered)) if path == sync_root => Some(registered),
+        other => {
+            *seen = other;
+            None
+        }
+    }
 }
 
 /// [`register_sync_root`] as `provider`, with the Win32 hydration policy `hydration` (a test passes
@@ -406,6 +447,8 @@ pub(crate) fn register_sync_root_with(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    #[cfg(any(test, feature = "test-support"))]
+    let preexisting = registration_ledger::already_registered(sync_root_path);
     let provider_version: Vec<u16> = provider.version.encode_utf16().chain(std::iter::once(0)).collect();
     let display_name: Vec<u16> = provider.name.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -502,6 +545,10 @@ pub(crate) fn register_sync_root_with(
         })?;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    if !preexisting {
+        registration_ledger::note_win32(sync_root_path);
+    }
     tracing::info!(
         sync_root = %sync_root_path.display(),
         "Cloud Files sync root registered"
@@ -541,11 +588,85 @@ pub(crate) fn register_sync_root_with(
 /// "already registered" error is swallowed as success.
 #[cfg(target_os = "windows")]
 pub fn register_shell_sync_root(identity: &'static EngineIdentity, sync_root: &std::path::Path) -> anyhow::Result<()> {
-    register_shell_sync_root_as(sync_root, &app_provider(identity))
+    register_shell_sync_root_seen(identity, sync_root, None)
 }
 
-/// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]).
+/// [`register_shell_sync_root`] with the registration as read BEFORE this start's Win32 registration
+/// (`seen`; else the one [`register_sync_root`] stashed; else read now). win-38: the Win32
+/// `CF_REGISTER_FLAG_UPDATE` registration that precedes it writes the same ProviderVersion the Explorer
+/// registration reports, so read after it the version always equals the current one and a changed version
+/// would never be seen.
+#[cfg(target_os = "windows")]
+pub(crate) fn register_shell_sync_root_seen(
+    identity: &'static EngineIdentity,
+    sync_root: &std::path::Path,
+    seen: Option<Option<Option<String>>>,
+) -> anyhow::Result<()> {
+    let provider = app_provider(identity);
+    let stashed = take_shell_version_before(sync_root);
+    let registered = seen
+        .or(stashed)
+        .unwrap_or_else(|| existing_shell_registration(sync_root, &provider));
+    register_shell_sync_root_inner(sync_root, &provider, false, registered)?;
+    #[cfg(any(test, feature = "test-support"))]
+    registration_ledger::note_identity(sync_root, identity);
+    Ok(())
+}
+
+/// The Explorer registration of `sync_root`, if any: `None` when there is none, else its recorded version
+/// (`None` inside when unreadable).
+///
+/// win-38: the WinRT lookup (by Id, or by folder) fails with `UNABLE_TO_MASK_PATH` (0x80070490) for a root
+/// whose path has a hidden folder above it (measured on the Windows test machine: a QA root under
+/// `%TEMP%`, inside the hidden `AppData`; a root in a visible folder is found). Such a root is still
+/// registered: its `SyncRootManager\<Id>` key exists. So when the lookup fails the key decides, and a
+/// found key with no readable version is kept as `version_unreadable_kept`, never registered over.
+#[cfg(target_os = "windows")]
+pub(crate) fn existing_shell_registration(sync_root: &std::path::Path, provider: &SyncProvider) -> Option<Option<String>> {
+    use windows::Storage::Provider::StorageProviderSyncRootManager;
+    use windows::core::HSTRING;
+    let id = shell_sync_root_id_as(sync_root, provider.name);
+    match StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id.as_str())) {
+        Ok(existing) => Some(existing.Version().ok().map(|h| h.to_string_lossy())),
+        Err(_) => shell_key_exists(&id).then_some(None),
+    }
+}
+
+/// Is `SyncRootManager\<id>` in HKLM (where Windows writes it)?
+#[cfg(target_os = "windows")]
+fn shell_key_exists(id: &str) -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
+    use windows::core::HSTRING;
+    let key = HSTRING::from(format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\{id}"
+    ));
+    // SAFETY: a read-only open of a key by name, closed again.
+    unsafe {
+        let mut handle = HKEY::default();
+        let found = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &key, 0, KEY_READ, &mut handle) == ERROR_SUCCESS;
+        if found {
+            let _ = RegCloseKey(handle);
+        }
+        found
+    }
+}
+
+/// [`register_shell_sync_root`] as `provider` (a test root registers as [`QA_PROVIDER`]). Only the tests call it.
+#[cfg(test)]
 pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider: &SyncProvider) -> anyhow::Result<()> {
+    let registered = existing_shell_registration(sync_root, provider);
+    register_shell_sync_root_inner(sync_root, provider, false, registered)
+}
+
+/// `register_over`: skip the keep guard and call Register even when a registration exists (a measurement
+/// only, win-38: what Register does over an existing Id; the app never passes it).
+pub(crate) fn register_shell_sync_root_inner(
+    sync_root: &std::path::Path,
+    provider: &SyncProvider,
+    register_over: bool,
+    registered: Option<Option<String>>,
+) -> anyhow::Result<()> {
     use windows::Foundation::Collections::IVector;
     use windows::Security::Cryptography::CryptographicBuffer;
     use windows::Storage::Provider::{
@@ -568,15 +689,26 @@ pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider:
         .get()
         .map_err(|e| anyhow::anyhow!("GetFolderFromPathAsync failed for sync root: {e}"))?;
 
-    // Idempotency guard (LD-0105 S7): an existing registration is kept, whatever version it
-    // recorded; see [`shell_step`]. Only a root with no registration is registered below.
-    let registered = StorageProviderSyncRootManager::GetSyncRootInformationForId(&id_h)
-        .ok()
-        .map(|existing| existing.Version().ok().map(|h| h.to_string_lossy()));
+    // Idempotency guard (LD-0105 S7, win-38): an existing registration is never unregistered; see
+    // [`shell_step`]. One of the current version, or of an unreadable one, is kept; one of another
+    // version is registered over in place below.
     let step = shell_step(registered.as_ref().map(|v| v.as_deref()));
     if let ShellStep::Keep(status) = step {
-        tracing::info!(status, "Explorer shell sync root already registered; kept as it is");
-        return Ok(());
+        // win-38: a registration of another version is updated IN PLACE: Register over the existing Id
+        // replaces it, never an Unregister (which deletes the root's cloud-only placeholders). Measured on
+        // the Windows test machine (QA root): Register over an existing Id returns Ok, the version read
+        // back is the new one, and every placeholder and pin is unchanged. An unreadable version stays
+        // kept: nothing says it differs.
+        if status == "other_version_kept" {
+            tracing::info!(
+                registered = registered.as_ref().and_then(|v| v.as_deref()).unwrap_or(""),
+                current = provider.version,
+                "Explorer shell sync root registration version differs; updating it in place"
+            );
+        } else if !register_over {
+            tracing::info!(status, "Explorer shell sync root already registered; kept as it is");
+            return Ok(());
+        }
     }
 
     let info = StorageProviderSyncRootInfo::new()
@@ -686,11 +818,17 @@ pub(crate) fn register_shell_sync_root_as(sync_root: &std::path::Path, provider:
     // collide.
     match StorageProviderSyncRootManager::Register(&info) {
         Ok(()) => {
+            #[cfg(any(test, feature = "test-support"))]
+            registration_ledger::note_shell(sync_root, &id);
             tracing::info!(
                 sync_root = %sync_root.display(),
                 shell_id = %id,
+                updated = matches!(step, ShellStep::Keep(_)),
                 "Explorer shell sync root registered (Status column + overlays + sidebar)"
             );
+            if matches!(step, ShellStep::Keep(_)) {
+                tracing::info!(sync_root = %sync_root.display(), "Explorer shell sync root registration updated");
+            }
             Ok(())
         }
         Err(e) => {

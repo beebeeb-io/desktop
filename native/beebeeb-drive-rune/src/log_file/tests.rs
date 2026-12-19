@@ -354,3 +354,37 @@ fn pass_is_a_credential_word_in_a_field_name_and_as_a_label() {
         assert!(!text.contains(secret), "{secret} reached the file: {text}");
     }
 }
+
+/// The pass line of the search-index push (`beebeeb_engine::desktop_search::push`) is written as it is: the words of a
+/// log call and three numbers. The real-app lane reads it from the file (pages left 0 after the first sync).
+#[test]
+fn the_search_index_pass_line_is_written_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = logged(dir.path(), MAX_FILE_BYTES, || {
+        tracing::info!(
+            target: "beebeeb_engine::desktop_search::push",
+            pages_pushed = 64_usize,
+            pages_left = 0_usize,
+            requests = 65_usize,
+            "desktop search index pass"
+        );
+        tracing::warn!(
+            target: "beebeeb_engine::desktop_search::push",
+            cap = 400_usize,
+            window_secs = 600_u64,
+            "search-index request cap reached; the push goes on when the window slides"
+        );
+    });
+    assert!(
+        text.contains(
+            " INFO beebeeb_engine::desktop_search::push desktop search index pass pages_pushed=64 pages_left=0 requests=65"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "search-index request cap reached; the push goes on when the window slides cap=400 window_secs=600"
+        ),
+        "{text}"
+    );
+}

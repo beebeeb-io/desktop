@@ -36,11 +36,12 @@ use super::settings_api::{AccountCallError, kind_of};
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::{AccountRuntime, SessionGeneration};
 use crate::api_client::ApiClient;
-use crate::drive_v2::model::{is_photo_or_video, leaf_name, live_rows_pinned, mime_for_name};
+use crate::drive_v2::model::{is_photo_or_video, leaf_name, live_rows_dated, mime_for_name, photo_date};
 use crate::drive_v2::photo_meta::{self, PhotoMeta};
 use crate::engine_bridge::{
     EngineBridge, ThumbnailNotYet, UnknownItem, error_http_status, local_file_path_under_sync_root,
 };
+use crate::preview_store::{PictureFormat, PictureSlot, StoredPicture};
 use crate::state_db::{FileStatus, StateDb};
 
 #[cfg(test)]
@@ -49,6 +50,47 @@ mod tests;
 
 /// How often a thumbnail under way asks whether its session ended.
 const ASK_EVERY: Duration = Duration::from_millis(50);
+
+/// C2: what a "no medium thumbnail" is known at: the row's time, its version, and what its `has_thumbnail` said then.
+/// A new version of the file, or a flag the sync wrote since (another device sent a thumbnail), is another fact.
+type AbsentAt = (i64, i64, Option<bool>);
+
+/// C2: the files whose medium thumbnail the server answered 404 for, in ONE session (0.9.0-mac.46 asked each again at
+/// every look and every pass of the background fill: 55 % of its thumbnail requests). Memory only, ids only; a new
+/// session starts empty. A file that gets a thumbnail is asked again because its row's flag or version changes.
+#[derive(Default)]
+pub(crate) struct NoThumbnailSeen(std::sync::Mutex<(Option<SessionGeneration>, HashMap<String, AbsentAt>)>);
+
+impl NoThumbnailSeen {
+    fn seen(&self, session: SessionGeneration, file_id: &str, at: AbsentAt) -> bool {
+        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.0 == Some(session) && held.1.get(file_id) == Some(&at)
+    }
+
+    fn note(&self, session: SessionGeneration, file_id: &str, at: AbsentAt) {
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.0 != Some(session) {
+            *held = (Some(session), HashMap::new());
+        }
+        held.1.insert(file_id.to_string(), at);
+    }
+}
+
+/// C2: where `file_id`'s row stands for [`AbsentAt`], and whether the server is known to hold no medium thumbnail of
+/// it there: the row's `has_thumbnail` says none (dc-168), or it answered 404 this session and the row did not
+/// change since. `None`: no such row. Reads only.
+fn medium_absent(
+    db: &StateDb,
+    seen: &NoThumbnailSeen,
+    session: SessionGeneration,
+    file_id: &str,
+) -> Option<(AbsentAt, bool)> {
+    let row = db.get_file(file_id).ok().flatten()?;
+    let version = db.get_file_contract_state(file_id).ok().flatten()?.current_version;
+    let flag = db.server_has_thumbnail(file_id, version).ok().flatten();
+    let at = (row.remote_updated_at, version, flag);
+    Some((at, flag == Some(false) || seen.seen(session, file_id, at)))
+}
 
 /// dm-96 (RC19/20): ONE API client per session for the Photos grid's thumbnails and the viewer's opens, so a picture
 /// does not pay a TLS handshake of its own, the direct-transfer discovery is asked once, and a 429 pauses every one
@@ -126,8 +168,14 @@ pub struct LibraryPhoto {
     /// The folders above it, outermost first.
     pub folders: Vec<String>,
     pub bytes: u64,
-    /// Modified, in Unix seconds: the capture time is inside the encrypted file, not in the local state.
+    /// Modified, in Unix seconds: when the row last changed (a new version, a rename). The change moves it; it is not
+    /// when the photo was taken.
     pub modified_at: i64,
+    /// When the photo was taken, in Unix seconds, as Beebeeb keeps it: the creation time the uploading device gave (an
+    /// iPhone's backup sends the capture time), as the last list carried it. `None`: no list read yet carried one;
+    /// the photo is then dated by `modified_at` ([`LibraryPhoto::date`]). The capture time inside the encrypted file is
+    /// not read for this: nothing is decrypted to date a photo.
+    pub taken_at: Option<i64>,
     pub video: bool,
     /// Kept on this PC (Available offline), by its own pin or a folder's.
     pub kept: bool,
@@ -147,6 +195,19 @@ impl std::fmt::Debug for LibraryPhoto {
             .field("bytes", &self.bytes)
             .field("video", &self.video)
             .finish_non_exhaustive()
+    }
+}
+
+impl LibraryPhoto {
+    /// The date Photos groups, sorts and titles the photo by, in Unix seconds: when it was taken if Beebeeb knows, else
+    /// its row's modified time. A thumbnail put, a rename or any other server operation moves neither.
+    pub fn date(&self) -> i64 {
+        photo_date(self.modified_at, self.taken_at)
+    }
+
+    /// Whether [`LibraryPhoto::date`] is a taken date (`true`) or the modified time standing in for one.
+    pub fn date_is_taken(&self) -> bool {
+        self.taken_at.is_some_and(|at| at > 0)
     }
 }
 
@@ -176,6 +237,9 @@ pub enum ThumbCut {
     Strip,
     /// The whole stored large picture, at its own proportions, at most `MAX_WHOLE` a side.
     Whole,
+    /// dm-172: the whole stored medium picture, at its own proportions (never cropped): what the viewer shows while
+    /// the large one is out or refused.
+    WholeMedium,
 }
 
 /// A square is handed over no larger than this a side.
@@ -191,6 +255,7 @@ impl ThumbCut {
             ThumbCut::Square => "medium",
             ThumbCut::Strip => "medium",
             ThumbCut::Whole => "large",
+            ThumbCut::WholeMedium => "medium",
         }
     }
 }
@@ -216,6 +281,8 @@ impl std::fmt::Debug for ThumbPixels {
 /// Why no thumbnail was handed over. Never the server's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThumbRefused {
+    /// The server answered 429: ask again after `retry_after` (its Retry-After; a minute when it named none).
+    RateLimited { retry_after: Duration },
     /// No session in memory, or not the one it was asked for.
     NotSignedIn,
     /// The server ended the session.
@@ -234,6 +301,7 @@ impl ThumbRefused {
     /// A fixed word for a log line.
     pub fn kind(self) -> &'static str {
         match self {
+            ThumbRefused::RateLimited { .. } => "rate limited",
             ThumbRefused::NotSignedIn => "not signed in",
             ThumbRefused::SessionEnded => "session ended",
             ThumbRefused::NotYours => "another account's state",
@@ -267,6 +335,9 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
     if matches!(error_http_status(&error), Some(403 | 404)) {
         return ThumbRefused::NoThumbnail;
     }
+    if let Some(retry_after) = rate_limit_of(&error) {
+        return ThumbRefused::RateLimited { retry_after };
+    }
     match kind_of(&error) {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
@@ -275,7 +346,103 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
     }
 }
 
+/// The wait a 429 asks for (its Retry-After seconds, a minute when it has none); `None` for any other error.
+pub(super) fn rate_limit_of(error: &anyhow::Error) -> Option<Duration> {
+    error.chain().find_map(|cause| {
+        match cause.downcast_ref::<crate::api_client::DesktopApiError>() {
+            Some(crate::api_client::DesktopApiError::HttpStatus {
+                status,
+                retry_after_secs,
+                ..
+            }) if status.as_u16() == 429 => Some(Duration::from_secs(retry_after_secs.unwrap_or(60))),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use crate::api_client::DesktopApiError;
+
+    fn status(code: u16, retry_after_secs: Option<u64>) -> anyhow::Error {
+        anyhow::Error::from(DesktopApiError::HttpStatus {
+            status: reqwest::StatusCode::from_u16(code).unwrap(),
+            snippet: String::new(),
+            retry_after_secs,
+        })
+    }
+
+    #[test]
+    fn a_429_with_retry_after_5_is_rate_limited_for_5_seconds() {
+        assert_eq!(
+            failure(status(429, Some(5))),
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(5)
+            }
+        );
+    }
+
+    #[test]
+    fn a_429_without_retry_after_waits_a_minute() {
+        assert_eq!(
+            failure(status(429, None)),
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(60)
+            }
+        );
+    }
+
+    /// The real `download_thumbnail` against a local mock: the header reaches the fill (seconds and HTTP date).
+    #[tokio::test]
+    async fn a_downloaded_thumbnail_429_reaches_the_fill_with_its_retry_after() {
+        use std::io::{Read, Write};
+        async fn refused_with(header: String) -> ThumbRefused {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    let reply = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\n{header}content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            let client = crate::api_client::ApiClient::new(base, "tok".into(), [0u8; 32]);
+            failure(client.download_thumbnail("f", "small").await.unwrap_err())
+        }
+        assert_eq!(
+            refused_with("Retry-After: 7\r\n".into()).await,
+            ThumbRefused::RateLimited {
+                retry_after: Duration::from_secs(7)
+            }
+        );
+        let date = (chrono::Utc::now() + chrono::Duration::seconds(40)).format("%a, %d %b %Y %H:%M:%S GMT");
+        let ThumbRefused::RateLimited { retry_after } = refused_with(format!("Retry-After: {date}\r\n")).await else {
+            panic!("not rate limited")
+        };
+        assert!((38..=40).contains(&retry_after.as_secs()), "{retry_after:?}");
+    }
+
+    #[test]
+    fn a_500_is_failed_not_rate_limited() {
+        assert_eq!(failure(status(500, Some(5))), ThumbRefused::Failed);
+    }
+}
+
 /// The decrypted picture as pixels, cut as asked. `None`: too large, or it does not decode.
+/// How the encoded picture the server sent is stored: by its own signature. Anything else is not kept.
+fn picture_format_of(encoded: &[u8]) -> Option<PictureFormat> {
+    match image::guess_format(encoded).ok()? {
+        image::ImageFormat::WebP => Some(PictureFormat::Webp),
+        image::ImageFormat::Jpeg => Some(PictureFormat::Jpeg),
+        image::ImageFormat::Png => Some(PictureFormat::Png),
+        _ => None,
+    }
+}
+
 fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<u8>>)> {
     if encoded.len() > MAX_ENCODED {
         return None;
@@ -295,7 +462,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     }
     // The part that is kept: the middle, at the proportions of the cut.
     let (keep_w, keep_h) = match cut {
-        ThumbCut::Whole => (w, h),
+        ThumbCut::Whole | ThumbCut::WholeMedium => (w, h),
         ThumbCut::Square => (w.min(h), w.min(h)),
         // 36 by 52: as high as the picture where it is wide enough, else as wide as it is.
         ThumbCut::Strip => {
@@ -311,7 +478,7 @@ fn cut_pixels(encoded: &[u8], cut: ThumbCut) -> Option<(u32, u32, Zeroizing<Vec<
     // Scaled down to the cut's cap, keeping its proportions.
     let cap = match cut {
         ThumbCut::Square => MAX_SQUARE,
-        ThumbCut::Strip | ThumbCut::Whole => MAX_WHOLE,
+        ThumbCut::Strip | ThumbCut::Whole | ThumbCut::WholeMedium => MAX_WHOLE,
     };
     let out = if keep_w > cap || keep_h > cap {
         let small = image::imageops::thumbnail(
@@ -378,7 +545,9 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<ThumbPixels, ThumbRefused> {
         // The account-bound handle first (it answers nothing for a session the server ended), then the token and
         // the key of the session asked for: copied under the session's lock, and only while it is that session.
-        let state = self.local_state_for_changes().map_err(refused)?;
+        // The read handle (fix-all C1): nothing here writes the local state, and a handle for changes is a fresh
+        // read-write open per tile (journal mode, write lock, schema migration) behind the sync engine's writes.
+        let state = self.local_state().map_err(refused)?;
         if self.acct.session.is_poisoned() {
             return Err(ThumbRefused::NotSignedIn);
         }
@@ -388,11 +557,61 @@ impl<C: CredentialStores> Engine<C> {
                 (Zeroizing::new(current.token.clone()), Zeroizing::new(current.master_key))
             })
             .ok_or(ThumbRefused::NotSignedIn)?;
-        let fetched = state
+        // The file's version and whether this PC is uploading a change of it, read once (dm-156): a picture kept for
+        // this version is the picture, whatever the network does.
+        let (version, uploading) = state
+            .with_shared(|db| match db.get_file(file_id) {
+                Ok(Some(row)) => (Some(row.remote_updated_at.max(0)), row.status == FileStatus::Uploading),
+                _ => (None, false),
+            })
+            .map_err(refused)?;
+        let slot = if cut == ThumbCut::Whole {
+            PictureSlot::Large
+        } else {
+            PictureSlot::Medium
+        };
+        // Kept bytes that do not decode are not trusted: fetched again below, and replaced.
+        if let (Some(version), false) = (version, uploading)
+            && let Some(kept) = self.stored_picture_at_for(session, file_id, slot, version)
+            && let Some((width, height, rgba)) = cut_pixels(&kept.bytes, cut)
+        {
+            if !self.session_is_still(session, &key) {
+                return Err(ThumbRefused::NotSignedIn);
+            }
+            return Ok(ThumbPixels {
+                session,
+                width,
+                height,
+                rgba,
+            });
+        }
+        let mut asked_at: Option<AbsentAt> = None;
+        // A file in a shared-with-me folder whose custody this PC has not remembered yet (or whose deferred index
+        // waits for it): the key path writes that once, so this one fetch goes through a handle for changes. Every
+        // later tile of the folder finds the custody row and reads only.
+        let writes_custody = state.with(|db| custody_write_due(db, file_id)).map_err(refused)?;
+        let change_state = if writes_custody {
+            Some(self.local_state_for_changes().map_err(refused)?)
+        } else {
+            None
+        };
+        let fetched = change_state
+            .as_ref()
+            .unwrap_or(&state)
             .with_shared(|db| {
                 // A file this PC is uploading a change of: the stored picture is the previous version's. Not yet.
                 if matches!(db.get_file(file_id), Ok(Some(row)) if row.status == FileStatus::Uploading) {
                     return Ok(Err(anyhow::Error::new(ThumbnailNotYet)));
+                }
+                // C2: the server is known to have none (the row's flag, or its 404 earlier this session): not asked.
+                // The flag is the medium picture's, so the large one is asked as before.
+                if cut != ThumbCut::Whole
+                    && let Some((at, absent)) = medium_absent(&db, &self.no_thumbnail, session, file_id)
+                {
+                    if absent {
+                        return Err(ThumbRefused::NoThumbnail);
+                    }
+                    asked_at = Some(at);
                 }
                 let api = self.session_api(session, token, &key);
                 let bridge = EngineBridge::new(self.identity, db, api);
@@ -410,8 +629,32 @@ impl<C: CredentialStores> Engine<C> {
                 })
             })
             .map_err(refused)??;
-        let encoded = fetched.map_err(failure)?;
+        let encoded = fetched.map_err(|error| {
+            // C2: a 404 (never a 403, a 429 or a failure) is remembered for this session, at the row as it was asked.
+            if let (Some(at), Some(404)) = (asked_at, error_http_status(&error)) {
+                self.no_thumbnail.note(session, file_id, at);
+            }
+            failure(error)
+        })?;
         let (width, height, rgba) = cut_pixels(&encoded, cut).ok_or(ThumbRefused::Unreadable)?;
+        // What the server sent is kept, sealed, for the next look (dm-156). Only a picture that decoded; a refusal
+        // of the store loses nothing here.
+        if let (Some(version), false) = (version, uploading)
+            && let Some(format) = picture_format_of(&encoded)
+        {
+            let _ = self.keep_picture_for(
+                session,
+                file_id,
+                StoredPicture {
+                    version,
+                    slot,
+                    format,
+                    px: width.max(height),
+                    server_bytes: None,
+                    bytes: Zeroizing::new(encoded.to_vec()),
+                },
+            );
+        }
         // The hand-over: only while the session in memory is the one the token and the key were copied from.
         if !self.session_is_still(session, &key) {
             return Err(ThumbRefused::NotSignedIn);
@@ -422,6 +665,17 @@ impl<C: CredentialStores> Engine<C> {
             height,
             rgba,
         })
+    }
+
+    /// C2: the server is known to hold no medium thumbnail of `file_id` at its version now, FOR `session`: asking
+    /// [`Engine::thumbnail_pixels_for`] for it makes no request. A read of the state database only; never the network.
+    pub fn medium_thumbnail_known_absent_for(&self, session: SessionGeneration, file_id: &str) -> bool {
+        match self.local_state() {
+            Ok(state) if state.session() == session => state
+                .with(|db| medium_absent(db, &self.no_thumbnail, session, file_id).is_some_and(|(_, absent)| absent))
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// The length in whole seconds of the video `file_id`, read from the head of the copy ON THIS PC, for `session`.
@@ -651,33 +905,43 @@ pub(crate) fn at_or_under(path: &str, folder: &str) -> bool {
 /// longer exists is ignored). `None`: it could not be read.
 fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
     let roots: Vec<String> = db.backups_roots().ok()?.into_iter().map(|(_, path)| path).collect();
-    let (live, pinned): (Vec<_>, HashSet<String>) = {
-        let rows = live_rows_pinned(db).ok()?;
-        let pinned = rows.iter().filter(|(_, p)| *p).map(|(row, _)| row.file_id.clone()).collect();
-        (rows.into_iter().map(|(row, _)| row).collect(), pinned)
+    // One scan: the rows, whether each is pinned, and the creation time the server last gave each (the stored column
+    // Photos dates a photo by: no file is opened and nothing decrypted for it).
+    let (live, pinned): (Vec<(crate::state_db::FileEntry, Option<i64>)>, HashSet<String>) = {
+        let rows = live_rows_dated(db).ok()?;
+        let pinned = rows
+            .iter()
+            .filter(|(_, p, _)| *p)
+            .map(|(row, _, _)| row.file_id.clone())
+            .collect();
+        (
+            rows.into_iter().map(|(row, _, created)| (row, created)).collect(),
+            pinned,
+        )
     };
     // Each hidden folder's path, from its own row.
     let hidden_paths: Vec<String> = if hidden.is_empty() {
         Vec::new()
     } else {
         live.iter()
-            .filter(|row| row.is_dir() && hidden.contains(&row.file_id))
-            .map(|row| row.path.trim_matches('/').to_string())
+            .filter(|(row, _)| row.is_dir() && hidden.contains(&row.file_id))
+            .map(|(row, _)| row.path.trim_matches('/').to_string())
             .filter(|path| !path.is_empty())
             .collect()
     };
     let mut rows: Vec<_> = live
         .into_iter()
-        .filter(|row| !row.is_dir())
-        .filter(|row| !hidden_paths.iter().any(|folder| at_or_under(&row.path, folder)))
-        .filter_map(|row| {
+        .filter(|(row, _)| !row.is_dir())
+        .filter(|(row, _)| !hidden_paths.iter().any(|folder| at_or_under(&row.path, folder)))
+        .filter_map(|(row, created)| {
             let name = leaf_name(&row);
-            is_photo_or_video(&name).then_some((row, name))
+            is_photo_or_video(&name).then_some((row, name, created.filter(|at| *at > 0)))
         })
         .collect();
+    // Newest first by the date Photos dates a photo by (taken, else modified), ties by path.
     rows.sort_by(|a, b| {
-        b.0.modified_at
-            .cmp(&a.0.modified_at)
+        photo_date(b.0.modified_at, b.2)
+            .cmp(&photo_date(a.0.modified_at, a.2))
             .then_with(|| a.0.path.cmp(&b.0.path))
     });
     // One read of every row's version, not one contract query per photo. Pinned comes with `live_rows`.
@@ -688,7 +952,7 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
         .map(|row| (row.file_id, row.current_version))
         .collect();
     let mut photos = Vec::with_capacity(rows.len());
-    for (row, name) in rows {
+    for (row, name, taken_at) in rows {
         let mut folders: Vec<String> = row
             .path
             .split('/')
@@ -702,6 +966,7 @@ fn library(db: &StateDb, hidden: &[String]) -> Option<Vec<LibraryPhoto>> {
             folders,
             bytes: u64::try_from(row.size_bytes).unwrap_or(0),
             modified_at: row.modified_at,
+            taken_at,
             kept: pinned.contains(&row.file_id),
             on_this_pc: row.status == FileStatus::Local,
             uploading: row.status == FileStatus::Uploading,
@@ -802,4 +1067,19 @@ mod session_client_tests {
         drop(runtime);
         assert_eq!(held.strong_count(), 0);
     }
+}
+
+/// Whether fetching a thumbnail of `file_id` will have to remember the custody of its shared folder: the file is in
+/// a shared-with-me folder and that folder's custody row is missing, or its index repair still waits for it.
+pub(crate) fn custody_write_due(db: &StateDb, file_id: &str) -> bool {
+    let Ok(Some(contract)) = db.get_file_contract_state(file_id) else {
+        return false;
+    };
+    if contract.namespace != crate::state_db::Namespace::SharedWithMe {
+        return false;
+    }
+    let Some(root) = contract.shared_root_id.as_deref() else {
+        return false;
+    };
+    !db.has_seen_folder_custody(root).unwrap_or(true) || db.shared_index_deferred(root).unwrap_or(false)
 }

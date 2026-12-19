@@ -1,31 +1,50 @@
-//! What Backups draws: the section (DW-0737, DW-1411), one device's backup (DW-0739), what
-//! could not back up (DW-0741), and the two dialogs (DW-1410, DW-0742).
+//! What Backups draws, on the settings kit of variant A (`design/desktop-settings-2026-12/A-backups-*`): the page
+//! (status card, "Couldn't back up N items", This Mac / This PC, Skipped folders, Other devices), one device's backup,
+//! what could not back up, and the dialogs (stop backing up, move to Trash, delete a backup). Every row ends with
+//! exactly one thing (an arrow, a switch, a button, a value) at -16; a row that does something is ONE control.
+//!
+//! Mail Backup's row is not drawn (BKP-11): its page and dialogs stay in `mail_view.rs` and open only where a source
+//! answers for them.
 
-use rune::{Cx, El, col, row};
+use rune::{col, el, row, Cx, El};
 
-use super::source::{Backed, BackupsSource, Device, DeviceKind, Folder, NotBackedUp, Part, Status};
-use super::{BackupsUi, Dialog, Page, mail_view};
-use crate::State;
+use super::source::{Backed, BackupsSource, Device, DeviceKind, FileKind, Folder, NotBackedUp, Part, Status};
+use super::{mail_view, BackupsUi, Dialog, Page};
 use crate::frames::settings;
 use crate::shell::{placeholder, registry};
-use crate::theme::scale::space;
 use crate::theme::icons as drive_icons;
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::{self, Theme};
-use crate::theme::file_icons::icon_for;
-use crate::ui::file_row::RowLook;
-use crate::ui::file_tile::{self, TilePicture, TileSize};
-use crate::ui::view_state::{ViewState, try_again, view_state};
-use crate::ui::backups_kit::{self as bk, Leading, Md, RowItem, TileTone};
-use crate::ui::settings_card as cards;
-use crate::ui::settings_controls::{self as controls, Emphasis};
-use crate::ui::settings_dialog as dialogs;
-use crate::ui::settings_list::{self as lists, Item, Role, Trailing};
+use crate::ui::account_form::{self, Field};
+use crate::ui::backups_kit as bk;
+use crate::ui::button::{self, ButtonState, Variant};
+use crate::ui::settings_grid::{
+    self as grid, buttons_under, empty_card, group, notice, page, row as grid_row, skeleton, summary, Back, End,
+    Header, Notice, NoticeTone, Row, SkelGroup, Summary,
+};
+use crate::ui::skin::{self, Skin};
 use crate::ui::{caption, settings_shell as shell};
+use crate::State;
+use std::cell::Cell;
+
+thread_local! {
+    /// Renders only (`scenes.rs`, A-backups-offline): draw the page as for a source that cannot reach Beebeeb. Per
+    /// thread, so a test that sets it cannot change another's page.
+    static RENDER_OFFLINE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A scene's switch for [`RENDER_OFFLINE`].
+pub(super) fn render_as_offline(on: bool) {
+    RENDER_OFFLINE.with(|c| c.set(on));
+}
+
+fn offline() -> bool {
+    RENDER_OFFLINE.with(Cell::get)
+}
 
 /// `1820` as "1,820".
-pub(super) fn thousands(n: u32) -> String {
-    let digits = n.to_string();
+pub(super) fn thousands(n: impl Into<u64>) -> String {
+    let digits = n.into().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -38,7 +57,7 @@ pub(super) fn thousands(n: u32) -> String {
 
 /// The settings sidebar with Backups selected: the shared list; Backups itself goes back to the
 /// section's own page, the rest through `settings::go`, which keeps the shell's route in step.
-fn sidebar(t: &Theme) -> El {
+fn sidebar(s: &State, t: &Theme) -> El {
     fn go(s: &mut State, frame: &'static str) {
         if frame == "DW-0737" {
             s.backups.show(Page::Section);
@@ -46,56 +65,72 @@ fn sidebar(t: &Theme) -> El {
             settings::go(s, frame);
         }
     }
-    shell::app_sidebar(Some("Backups"), true, go, t)
+    shell::app_sidebar(
+        crate::shell::app::SettingsPage::Backups,
+        crate::frames::account::head(s),
+        shell::SearchField::of(&s.settings.search),
+        go,
+        t,
+    )
 }
 
-/// The status card: all backed up with Back up now, or a backup running with its bar.
-/// Returns how many buttons it drew.
-fn status_card(status: &Status, t: &Theme) -> (El, usize) {
+/// A button of the page (the summary card's, the one under a card): 28 high.
+fn page_button(key: &str, label: &str, main: bool, t: &Theme) -> El {
+    button::button(
+        button::keys(key),
+        label,
+        None,
+        if main { Variant::Primary } else { Variant::Secondary },
+        button::Size::Md,
+        ButtonState::Enabled,
+        t,
+    )
+}
+
+fn try_again_button(key: &str, t: &Theme) -> El {
+    page_button(key, "Try again", false, t)
+}
+
+/// The status card: "Backed up" with Back up now, a backup running with its bar, or a state the engine says in words.
+fn status_card(status: &Status, t: &Theme) -> El {
     match status {
         Status::AllBackedUp { last, from_this_pc } => {
             // A source that has no count of the files says nothing of them (never "from this PC" with nothing before it).
             let words = if from_this_pc.is_empty() {
                 format!("Last backup {last}")
             } else {
-                format!(concat!("Last backup {} \u{00B7} {} from ", beebeeb_engine::device_word!()), last, from_this_pc)
-            };
-            let at = "Last backup ".len();
-            let card = bk::card(0, t)
-                .child(bk::tile(0, TileTone::Green, &ic::CHECK, 34.0, t))
-                .child(
-                    col()
-                        .key("card-0-words")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(cards::head(0, "All backed up", t))
-                        .child(bk::sub_rich(0, &words, &[at..at + last.len()], t)),
+                format!(
+                    concat!("Last backup {} \u{00B7} {} from ", beebeeb_engine::device_word!()),
+                    last, from_this_pc
                 )
-                .child(
-                    controls::button(0, "Back up now", None, Emphasis::Plain, t)
-                        .on_press(|s: &mut State| s.backups.back_up_now()),
-                );
-            (card, 1)
+            };
+            summary(
+                "summary-backups",
+                Summary {
+                    symbol: &ic::CHECK,
+                    title: "Backed up".into(),
+                    line: words,
+                    button: Some(
+                        page_button("backups-back-up-now", "Back up now", false, t)
+                            .on_press(|s: &mut State| s.backups.back_up_now()),
+                    ),
+                },
+                t,
+            )
         }
-        Status::Plain { title, sub, can_run } => {
-            let mut card = bk::card(0, t)
-                .child(bk::tile(0, TileTone::Neutral, &ic::SYNC, 34.0, t))
-                .child(
-                    col()
-                        .key("card-0-words")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(cards::head(0, title, t))
-                        .child(bk::sub_rich(0, sub, &[], t)),
-                );
-            if *can_run {
-                card = card.child(
-                    controls::button(0, "Back up now", None, Emphasis::Plain, t)
-                        .on_press(|s: &mut State| s.backups.back_up_now()),
-                );
-            }
-            (card, usize::from(*can_run))
-        }
+        Status::Plain { title, sub, can_run } => summary(
+            "summary-backups",
+            Summary {
+                symbol: &ic::SYNC,
+                title: title.clone(),
+                line: sub.clone(),
+                button: can_run.then(|| {
+                    page_button("backups-back-up-now", "Back up now", false, t)
+                        .on_press(|s: &mut State| s.backups.back_up_now())
+                }),
+            },
+            t,
+        ),
         Status::Running {
             folder,
             done,
@@ -103,8 +138,11 @@ fn status_card(status: &Status, t: &Theme) -> (El, usize) {
             minutes_left,
             first,
         } => {
-            let count = format!("{} of {}", thousands(*done), thousands(*total));
-            let mut words = format!("{count} files \u{00B7} about {minutes_left} min left");
+            let mut words = format!(
+                "{} of {} files \u{00B7} about {minutes_left} min left",
+                thousands(*done),
+                thousands(*total)
+            );
             if *first {
                 words.push_str(" \u{00B7} the first backup takes longest");
             }
@@ -114,59 +152,87 @@ fn status_card(status: &Status, t: &Theme) -> (El, usize) {
             } else {
                 (f64::from(*done) * 100.0 / f64::from(*total)).round()
             };
-            let card = bk::card(0, t)
-                .child(bk::tile(0, TileTone::Neutral, &ic::SYNC, 34.0, t))
-                .child(
-                    col()
-                        .key("card-0-words")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(space::S6)
-                        .child(cards::head(0, &format!("Backing up {folder}"), t))
-                        .child(bk::sub_rich(0, &words, &[0..count.len()], t))
-                        .child(bk::bar(
-                            "card-0-bar",
-                            percent as f32 / 100.0,
-                            &format!("Backing up {folder}, {percent:.0} per cent"),
-                            t,
-                        )),
-                );
-            (card, 0)
+            bk::running_card(
+                "summary-backups",
+                &ic::SYNC,
+                &format!("Backing up {folder}"),
+                &words,
+                percent as f32 / 100.0,
+                &format!("Backing up {folder}, {percent:.0} per cent"),
+                t,
+            )
         }
     }
 }
 
-fn folder_row(index: usize, folder: &Folder, button: usize, t: &Theme) -> El {
-    let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
-    let chosen = if folder.chosen_by_you {
-        " \u{00B7} chosen by you"
-    } else {
-        ""
-    };
-    let sub = format!(
-        "{} items \u{00B7} {}{chosen} \u{00B7} {last}",
-        thousands(folder.items),
-        folder.size
-    );
-    let mut item = Item::new(Some(&ic::FOLDER), folder.name.clone()).sub(sub);
-    if index > 0 {
-        item = item.ruled();
+/// "skips 3 folders: build output, caches, .git": what a backup leaves out, named by kind (not "build folders": caches and
+/// .git are not build output). Without the kinds, only the count.
+pub(super) fn skips_words(n: u64, kinds: &[&str]) -> String {
+    let mut words = format!("skips {} {}", thousands(n), if n == 1 { "folder" } else { "folders" });
+    if !kinds.is_empty() {
+        words.push_str(": ");
+        words.push_str(&kinds.join(", "));
     }
-    let id = folder.id.clone();
-    let control = if folder.chosen_by_you {
-        bk::ghost_button(button, "Remove", &format!("Remove {}", folder.name), t)
-            .on_press(move |s: &mut State| s.backups.ask_stop_folder(&id))
+    words
+}
+
+/// One folder a backup skipped, as Backups lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRow {
+    pub path: String,
+    /// The rule in words ("node_modules", "target beside Cargo.toml").
+    pub rule: String,
+}
+
+/// A folder's second line: "12,400 files · 3.1 GB · skips 41 build folders · chosen by you · Today, 09:30". The
+/// engine's last scan (LD-130) gives the first three; without one, only what is known, one separator between the
+/// parts (0 is not a count).
+pub(super) fn folder_sub(folder: &Folder, last: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(scan) = folder.scan {
+        parts.push(format!(
+            "{} {}",
+            thousands(scan.files),
+            if scan.files == 1 { "file" } else { "files" }
+        ));
+        parts.push(crate::frames::viewers::source::size_words(scan.bytes));
+        if scan.skipped_folders > 0 {
+            let n = scan.skipped_folders;
+            parts.push(skips_words(n, &[]));
+        }
     } else {
-        crate::ui::switch::switch_sized(&format!("{}-switch", &format!("item-0-{index}")), "", folder.on, true, crate::ui::button::Size::Md, t).label(&folder.name)
-            .on_press(move |s: &mut State| s.backups.toggle_folder(&id))
-    };
-    lists::item_with(0, index, &item, vec![control], t)
+        if folder.items > 0 || !folder.size.is_empty() {
+            parts.push(format!("{} items", thousands(folder.items)));
+        }
+        if !folder.size.is_empty() {
+            parts.push(folder.size.clone());
+        }
+    }
+    if folder.chosen_by_you {
+        parts.push("chosen by you".to_string());
+    }
+    parts.push(last.to_string());
+    parts.join(" \u{00B7} ")
 }
 
 /// What a device row and page say for a device whose status file this PC cannot read.
 pub(super) const CANT_READ: &str = "Can't read this device's backup.";
+/// Why, and what to do, in plain words.
+pub(super) const CANT_READ_WHY: &str = concat!(
+    "Its backup details haven't reached ",
+    beebeeb_engine::device_word!(),
+    ". Open Beebeeb on that device so it backs up again, or delete this backup if you no longer use it."
+);
+/// The device row's short form of the same.
+const CANT_READ_ROW: &str = "Can't read this device's backup. Open Beebeeb on it to fix.";
 /// Why a device that may be this PC's own backup has no "Delete this backup" (the engine refuses it too).
-pub(super) const MAY_BE_THIS_PC: &str = concat!("This may be ", beebeeb_engine::device_word!(), "'s own backup, so it can't be deleted from ", beebeeb_engine::device_word!(), ".");
+pub(super) const MAY_BE_THIS_PC: &str = concat!(
+    "This may be ",
+    beebeeb_engine::device_word!(),
+    "'s own backup, so it can't be deleted from ",
+    beebeeb_engine::device_word!(),
+    "."
+);
 
 fn device_icon(kind: DeviceKind) -> &'static rune::Icon {
     match kind {
@@ -198,147 +264,267 @@ fn backs_up_again(device: &Device) -> String {
     }
 }
 
-fn device_row(index: usize, device: &Device, t: &Theme) -> El {
-    let icon = device_icon(device.kind);
+/// A group title over a card of its own (the empty card has no rows to give `group`).
+fn titled_card(key: &str, title: &str, card: El, t: &Theme) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .child(
+            el().key(format!("{key}-title"))
+                .w_full()
+                .px(grid::grid::GROUP_INSET)
+                .pb(grid::grid::TITLE_TO_CARD)
+                .child(crate::ui::kit::label(
+                    format!("{key}-title-text"),
+                    title,
+                    grid::grid::GROUP_TITLE,
+                    t.text,
+                )),
+        )
+        .child(card)
+}
+
+/// One folder: a chosen one ends with Remove… (it asks first), a known folder with its switch.
+fn folder_row(folder: &Folder, t: &Theme) -> El {
+    let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
+    let r = Row::new(
+        &ic::FOLDER,
+        folder.name.clone(),
+        if folder.chosen_by_you {
+            End::Button {
+                label: "Remove".into(),
+                asks: true,
+            }
+        } else {
+            End::Switch {
+                on: folder.on,
+                enabled: true,
+            }
+        },
+    )
+    .description(folder_sub(folder, &last));
+    let key = format!("row-backups-folder-{}", shell::slug(&folder.id));
+    let id = folder.id.clone();
+    if folder.chosen_by_you {
+        grid_row(&key, r, t).on_press(move |s: &mut State| s.backups.ask_stop_folder(&id))
+    } else {
+        grid_row(&key, r, t).on_press(move |s: &mut State| s.backups.toggle_folder(&id))
+    }
+}
+
+fn device_row(device: &Device, t: &Theme) -> El {
     let when = match (&device.last_backup, device.signed_in) {
         (_, Some(false)) => "Not signed in".to_string(),
         (Some(last), _) => last.clone(),
         (None, _) => String::new(),
     };
-    let mut sub = backed_words(device.backed);
+    let mut sub = if device.backed == Backed::Unreadable {
+        CANT_READ_ROW.to_string()
+    } else {
+        backed_words(device.backed)
+    };
     if !when.is_empty() && device.backed != Backed::Unreadable {
         sub = format!("{sub} \u{00B7} {when}");
     }
     let id = device.id.clone();
-    lists::item(
-        1,
-        index,
-        &Item::new(Some(icon), device.name.clone()).sub(sub).opens(),
+    grid_row(
+        &format!("row-backups-device-{}", shell::slug(&device.id)),
+        Row::new(device_icon(device.kind), device.name.clone(), End::Arrow(None)).description(sub),
         t,
     )
     .on_press(move |s: &mut State| s.backups.show(Page::Device(id.clone())))
 }
 
-/// DW-0737, DW-1411. Returns the pane's children and how many buttons they hold.
-fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
+/// The page's loading shape: the status card, then two groups.
+const SHAPE: [SkelGroup; 3] = [
+    SkelGroup { title: false, rows: 1 },
+    SkelGroup { title: false, rows: 2 },
+    SkelGroup { title: false, rows: 3 },
+];
+
+const DESCRIPTION: &str = concat!(
+    "Copies of folders on ",
+    beebeeb_engine::device_word!(),
+    ", and what your other devices back up."
+);
+
+/// The page's header and body. `said`: what the source refused to do a moment ago (a folder that did not switch, a
+/// delete that was not done), above the first card.
+fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) -> (Header<'static>, Vec<El>) {
+    let header = Header::new("Backups").description(DESCRIPTION);
     // Nothing is drawn as read before the engine answered: the loading state, then the answer or why there is none.
     if source.loading() {
-        return (
-            vec![
-                shell::heading("Backups", None, t),
-                view_state(ViewState::Loading { words: concat!("Reading ", beebeeb_engine::device_word!(), "'s backup\u{2026}") }, t),
-            ],
-            0,
-        );
+        return (header, vec![skeleton(&SHAPE, t)]);
     }
     let refusal = source.refusal();
-    if let (Some(words), true) = (refusal, source.folders().is_empty()) {
-        let retry = try_again("backups-failed", t).on_press(|s: &mut State| s.backups.read_again());
-        return (
-            vec![
-                shell::heading("Backups", None, t),
-                view_state(
-                    ViewState::Failed {
-                        key: "backups-failed",
-                        title: concat!("Couldn't read ", beebeeb_engine::device_word!(), "'s backup"),
-                        why: words,
-                        retry: Some(retry),
-                    },
-                    t,
-                ),
-            ],
-            1,
-        );
-    }
-    let (mut children, mut buttons) = if source.wired(Part::Status) {
-        let (card, buttons) = status_card(&source.status(), t);
-        (vec![shell::heading("Backups", None, t), card], buttons)
-    } else {
-        (vec![shell::heading("Backups", None, t)], 0)
-    };
-    if let Some(words) = refusal {
-        children.push(controls::banner_toned(
-            0,
-            true,
-            &ic::WARN_CIRCLE,
-            words,
-            "What is shown below was read before.",
-            None,
-            t,
-        ));
-    }
-
-    let failures = if source.wired(Part::NotBackedUp) {
-        source.not_backed_up().iter().filter(|f| !f.excluded).count()
-    } else {
-        0
-    };
-    if failures > 0 {
-        let strong = if failures == 1 {
-            "1 item".to_string()
-        } else {
-            format!("{} items", thousands(failures as u32))
-        };
-        children.push(
-            bk::link_card(1, &ic::WARN_CIRCLE, "Couldn't back up", &strong, t)
-                .on_press(|s: &mut State| s.backups.show(Page::Failures)),
-        );
-    }
-
     let folders = source.folders();
-    let mut rows: Vec<El> = Vec::new();
-    for (i, folder) in folders.iter().enumerate() {
-        rows.push(folder_row(i, folder, buttons, t));
-        buttons += usize::from(folder.chosen_by_you);
-    }
-    // "Add a folder" is drawn only where a source adds one (the engine's settings hold the six known folders only).
-    if source.wired(Part::AddFolder) {
-        rows.push(
-            lists::item(
-                0,
-                folders.len(),
-                &Item::new(Some(&drive_icons::PLUS), "Add a folder\u{2026}").role(Role::Link),
-                t,
-            )
-            .on_press(|s: &mut State| s.backups.add_folder()),
-        );
-    }
-    if folders.is_empty() {
-        children.push(view_state(
-            ViewState::Empty {
-                key: "backups-empty",
-                icon: &drive_icons::BACKUPS,
-                title: "No folders are backed up",
-                body: if source.wired(Part::AddFolder) {
-                    "Choose a folder with Add a folder\u{2026} and Beebeeb copies it here."
-                } else {
-                    concat!(beebeeb_engine::device_word_cap!(), " has none of the folders Beebeeb backs up.")
-                },
+    let mut body: Vec<El> = Vec::new();
+    if let Some((words, sub)) = said {
+        body.push(notice(
+            "notice-backups-said",
+            Notice {
+                tone: NoticeTone::Error,
+                text: format!("{words} {sub}"),
                 action: None,
             },
             t,
         ));
     }
-    let root = source.root();
-    children.push(lists::list(
-        0,
-        Some(concat!(beebeeb_engine::device_word_cap!())),
-        rows,
-        Some(&format!(
-            concat!("Beebeeb copies these folders into Backups \u{203A} {}; they stay where they are. Deleting a file from ", beebeeb_engine::device_word!(), " keeps its backup."),
-            root.device_folder
-        )),
-        t,
-    ));
-    if source.wired(Part::AddFolder) {
-        children.push(controls::banner(
-            0,
-            &ic::CLOUD,
-            "OneDrive may back up Desktop, Documents and Pictures too",
-            "With OneDrive's folder backup on, these folders live in the OneDrive folder: add it with Add a folder\u{2026} to back it up.",
+    let failed_read = refusal.is_some() && folders.is_empty();
+    if failed_read {
+        let retry = try_again_button("backups-failed-retry", t).on_press(|s: &mut State| s.backups.read_again());
+        body.push(summary(
+            "summary-backups-failed",
+            Summary {
+                symbol: &ic::WARN_CIRCLE,
+                title: concat!("Couldn't read ", beebeeb_engine::device_word!(), "'s backup").into(),
+                line: refusal.unwrap_or_default().into(),
+                button: Some(retry),
+            },
+            t,
+        ));
+    } else if offline() {
+        let retry = try_again_button("backups-offline-retry", t).on_press(|s: &mut State| s.backups.read_again());
+        body.push(summary(
+            "summary-backups-offline",
+            Summary {
+                symbol: &ic::CLOUD,
+                title: "Can't reach Beebeeb".into(),
+                line: "Backups start again by themselves when the connection is back.".into(),
+                button: Some(retry),
+            },
+            t,
+        ));
+    } else {
+        // The frame has no status card when no folder is backed up (its words, "Nothing is backing up", are the engine's).
+        if source.wired(Part::Status) && !folders.is_empty() {
+            body.push(status_card(&source.status(), t));
+        }
+        if let Some(words) = refusal {
+            body.push(notice(
+                "notice-backups-refused",
+                Notice {
+                    tone: NoticeTone::Error,
+                    text: format!("{words} What is shown below was read before."),
+                    action: None,
+                },
+                t,
+            ));
+        }
+    }
+
+    let failures = if source.wired(Part::NotBackedUp) && !failed_read {
+        source.not_backed_up().iter().filter(|f| !f.excluded).count()
+    } else {
+        0
+    };
+    if failures > 0 {
+        let title = if failures == 1 {
+            "Couldn't back up 1 item".to_string()
+        } else {
+            format!("Couldn't back up {} items", thousands(failures as u32))
+        };
+        body.push(group(
+            "group-backups-failed",
+            None,
+            vec![grid_row(
+                "row-backups-failed",
+                Row::new(&ic::WARN_CIRCLE, title, End::Arrow(None)).description("Everything else is backed up"),
+                t,
+            )
+            .on_press(|s: &mut State| s.backups.show(Page::Failures))],
             None,
             t,
         ));
+    }
+
+    if !failed_read {
+        let this = beebeeb_engine::device_word_cap!();
+        if folders.is_empty() {
+            body.push(titled_card(
+                "group-backups-this-device",
+                this,
+                empty_card(
+                    "backups-empty",
+                    &drive_icons::BACKUPS,
+                    "No folders are backed up",
+                    if source.wired(Part::AddFolder) {
+                        "Choose a folder with Add a folder\u{2026} and Beebeeb copies it here."
+                    } else {
+                        concat!(
+                            beebeeb_engine::device_word_cap!(),
+                            " has none of the folders Beebeeb backs up."
+                        )
+                    },
+                    t,
+                ),
+                t,
+            ));
+        } else {
+            let rows: Vec<El> = folders.iter().map(|f| folder_row(f, t)).collect();
+            let root = source.root();
+            body.push(group(
+                "group-backups-this-device",
+                Some(this),
+                rows,
+                Some(&format!(
+                    concat!(
+                        "They stay where they are; Beebeeb copies them into Backups \u{203A} {}. Deleting a file from ",
+                        beebeeb_engine::device_word!(),
+                        " keeps its backup."
+                    ),
+                    root.device_folder
+                )),
+                t,
+            ));
+        }
+        // "Add a folder" is drawn only where a source adds one (the engine's settings hold the six known folders only).
+        if source.wired(Part::AddFolder) {
+            // Only where OneDrive's folder backup is on: it moves these folders into the OneDrive folder.
+            if source.onedrive_folder_backup_on() {
+                body.push(notice(
+                    "notice-backups-onedrive",
+                    Notice {
+                        tone: NoticeTone::Grey,
+                        text: "OneDrive may back up Desktop, Documents and Pictures too. With OneDrive's folder backup on, these folders live in the OneDrive folder: add it with Add a folder\u{2026} to back it up.".into(),
+                        action: None,
+                    },
+                    t,
+                ));
+            }
+            body.push(buttons_under(
+                "backups-add-folder-row",
+                page_button("backups-add-folder", "Add a folder\u{2026}", folders.is_empty(), t)
+                    .on_press(|s: &mut State| s.backups.add_folder()),
+                Vec::new(),
+                t,
+            ));
+        }
+        let skipped = source.skipped();
+        if !skipped.is_empty() {
+            let rows: Vec<El> = skipped
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let path = r.path.clone();
+                    grid_row(
+                        &format!("row-backups-skipped-{i}"),
+                        Row::new(
+                            &ic::FOLDER,
+                            r.path.clone(),
+                            End::Button {
+                                label: "Back this up anyway".into(),
+                                asks: false,
+                            },
+                        )
+                        .description(r.rule.clone()),
+                        t,
+                    )
+                    .on_press(move |s: &mut State| s.backups.allow_skipped(&path))
+                })
+                .collect();
+            body.push(group("group-backups-skipped", Some("Skipped folders"), rows, None, t));
+        }
     }
 
     let (devices, note, failed) = if source.wired(Part::Devices) {
@@ -346,127 +532,161 @@ fn section(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
     } else {
         (Vec::new(), None, false)
     };
-    let devices_retry = || try_again("backups-devices-failed", t).on_press(|s: &mut State| s.backups.read_again());
-    if failed && devices.is_empty() {
-        // Could not be read and nothing older is held: the failed state with Try again, as the other views.
-        children.push(lists::list(
-            1,
-            Some("Other devices"),
-            vec![view_state(
-                ViewState::Failed {
-                    key: "backups-devices-failed",
-                    title: "Couldn't read your other devices",
-                    why: "The list could not be read just now.",
-                    retry: Some(devices_retry()),
-                },
+    if source.wired(Part::Devices) {
+        if failed && devices.is_empty() {
+            // Could not be read and nothing older is held: the failed state with Try again.
+            body.push(group(
+                "group-backups-devices",
+                Some("Other devices"),
+                vec![grid_row(
+                    "row-backups-devices-failed",
+                    Row::new(
+                        &ic::WARN_CIRCLE,
+                        "Couldn't read your other devices",
+                        End::Button {
+                            label: "Try again".into(),
+                            asks: false,
+                        },
+                    )
+                    .description("The list could not be read just now"),
+                    t,
+                )
+                .on_press(|s: &mut State| s.backups.read_again())],
+                None,
+                t,
+            ));
+        } else if devices.is_empty() {
+            match note {
+                // Still reading, or why there is no list: said in the list's place.
+                Some(note) => body.push(group(
+                    "group-backups-devices",
+                    Some("Other devices"),
+                    vec![grid_row(
+                        "row-backups-devices-note",
+                        Row::new(&ic::PHONE, note, End::None),
+                        t,
+                    )],
+                    None,
+                    t,
+                )),
+                None => body.push(titled_card(
+                    "group-backups-devices",
+                    "Other devices",
+                    empty_card(
+                        "backups-devices-empty",
+                        &ic::PHONE,
+                        "No other devices",
+                        "When Beebeeb on your phone backs up photos, it shows up here.",
+                        t,
+                    ),
+                    t,
+                )),
+            }
+        } else {
+            let rows: Vec<El> = devices.iter().map(|d| device_row(d, t)).collect();
+            body.push(group("group-backups-devices", Some("Other devices"), rows, note, t));
+            if failed {
+                // The older list stays; Try again reads it again.
+                body.push(buttons_under(
+                    "backups-devices-retry-row",
+                    try_again_button("backups-devices-retry", t).on_press(|s: &mut State| s.backups.read_again()),
+                    Vec::new(),
+                    t,
+                ));
+            }
+        }
+    }
+    (header, body)
+}
+
+const UP: Back = Back {
+    label: "Backups",
+    go: |s| s.backups.show(Page::Section),
+};
+
+/// DW-0739: another device's backup. `links`: the source answers for "Open in Photos" and "Open in Files".
+fn device_page<'a>(device: &'a Device, links: bool, t: &Theme) -> (Header<'a>, Vec<El>) {
+    let header = Header::new(&device.name)
+        .description("What this device backed up to Beebeeb.")
+        .back(UP);
+    let unreadable = device.backed == Backed::Unreadable;
+    let mut body: Vec<El> = Vec::new();
+    if unreadable {
+        body.push(notice(
+            "notice-backups-device-unreadable",
+            Notice {
+                tone: NoticeTone::Error,
+                text: format!("{CANT_READ} {CANT_READ_WHY}"),
+                action: None,
+            },
+            t,
+        ));
+    } else {
+        let backed_up = match &device.size {
+            Some(size) => format!("{} \u{00B7} {size}", backed_words(device.backed)),
+            None => backed_words(device.backed),
+        };
+        let mut rows = vec![grid_row(
+            "row-backups-backed-up",
+            Row::new(&ic::IMAGE, "Backed up", End::Value(backed_up)),
+            t,
+        )];
+        if let Some(last) = &device.last_backup {
+            rows.push(grid_row(
+                "row-backups-last-backup",
+                Row::new(&ic::CLOCK, "Last backup", End::Value(last.clone())),
+                t,
+            ));
+        }
+        // Whether another device is signed in is not known on this PC (no server part says it): no Status then.
+        if let Some(signed_in) = device.signed_in {
+            rows.push(grid_row(
+                "row-backups-status",
+                Row::new(
+                    device_icon(device.kind),
+                    "Status",
+                    End::Value(if signed_in { "Signed in" } else { "Not signed in" }.into()),
+                ),
+                t,
+            ));
+        }
+        body.push(group("group-backups-facts", None, rows, None, t));
+    }
+    if let (true, Some(signed_in)) = (unreadable, device.signed_in) {
+        body.push(group(
+            "group-backups-facts",
+            None,
+            vec![grid_row(
+                "row-backups-status",
+                Row::new(
+                    device_icon(device.kind),
+                    "Status",
+                    End::Value(if signed_in { "Signed in" } else { "Not signed in" }.into()),
+                ),
                 t,
             )],
             None,
             t,
         ));
-        buttons += 1;
-    } else if !devices.is_empty() {
-        children.push(lists::list(
-            1,
-            Some("Other devices"),
-            devices.iter().enumerate().map(|(i, d)| device_row(i, d, t)).collect(),
-            note,
-            t,
-        ));
-        if failed {
-            // The older list stays, said under it; Try again reads it again.
-            children.push(row().px(space::S14).child(devices_retry()));
-            buttons += 1;
-        }
-    } else if let Some(note) = note {
-        // Still reading, or why there is no list: said in the list's place, never an empty card.
-        children.push(lists::list(
-            1,
-            Some("Other devices"),
-            vec![lists::item(1, 0, &Item::new(None, note), t)],
-            None,
-            t,
-        ));
-    }
-    if source.mail_backup_offered() {
-        children.push(lists::list(
-            2,
-            Some("Beebeeb services"),
-            vec![
-                lists::item(
-                    2,
-                    0,
-                    &Item::new(Some(&ic::MAIL), "Mail Backup")
-                        .trailing(Trailing::Value(
-                            if source.mail_backup_on() { "On" } else { "Off" }.into(),
-                        ))
-                        .opens(),
-                    t,
-                )
-                .on_press(|s: &mut State| s.backups.mail_backup()),
-            ],
-            Some(
-                "Each service is off until you turn it on, and keeps its files in its own protected folder inside Backups.",
-            ),
-            t,
-        ));
-    }
-    (children, buttons)
-}
-
-/// DW-0739: another device's backup. `links`: the source answers for "Open in Photos" and "Open in Files".
-fn device_page(device: &Device, links: bool, t: &Theme) -> Vec<El> {
-    let backed_up = match &device.size {
-        Some(size) => format!("{} \u{00B7} {size}", backed_words(device.backed)),
-        None => backed_words(device.backed),
-    };
-    let mut facts = vec![lists::item(
-        0,
-        0,
-        &Item::new(None, "Backed up").trailing(Trailing::Mono(backed_up)),
-        t,
-    )];
-    if let Some(last) = &device.last_backup {
-        facts.push(lists::item(
-            0,
-            facts.len(),
-            &Item::new(None, "Last backup")
-                .trailing(Trailing::Mono(last.clone()))
-                .ruled(),
-            t,
-        ));
-    }
-    // Whether another device is signed in is not known on this PC (no server part says it): no Status then.
-    if let Some(signed_in) = device.signed_in {
-        facts.push(lists::item(
-            0,
-            facts.len(),
-            &Item::new(None, "Status")
-                .trailing(Trailing::Value(
-                    if signed_in { "Signed in" } else { "Not signed in" }.into(),
-                ))
-                .ruled(),
-            t,
-        ));
     }
     let (photos, files, delete) = (device.id.clone(), device.id.clone(), device.id.clone());
-    let unreadable = device.backed == Backed::Unreadable;
-    let mut page = vec![
-        shell::crumb("Backups", t, |s: &mut State| s.backups.show(Page::Section)),
-        shell::heading(&device.name, unreadable.then_some(CANT_READ), t),
-    ];
-    if !unreadable {
-        page.push(lists::list(0, None, facts, None, t));
-    }
     if links {
-        page.push(lists::list(
-            1,
+        body.push(group(
+            "group-backups-see",
             Some("See it"),
             vec![
-                lists::item(1, 0, &Item::new(Some(&ic::IMAGE), "Open in Photos").opens(), t)
-                    .on_press(move |s: &mut State| s.backups.open_in_photos(&photos)),
-                lists::item(1, 1, &Item::new(Some(&ic::FOLDER), "Open in Files").opens(), t)
-                    .on_press(move |s: &mut State| s.backups.open_in_files(&files)),
+                grid_row(
+                    "row-backups-open-photos",
+                    Row::new(&ic::IMAGE, "Open in Photos", End::External),
+                    t,
+                )
+                .on_press(move |s: &mut State| s.backups.open_in_photos(&photos)),
+                grid_row(
+                    "row-backups-open-files",
+                    Row::new(&ic::FOLDER, "Open in Files", End::External),
+                    t,
+                )
+                .on_press(move |s: &mut State| s.backups.open_in_files(&files)),
             ],
             None,
             t,
@@ -474,172 +694,173 @@ fn device_page(device: &Device, links: bool, t: &Theme) -> Vec<El> {
     }
     // A folder that may be this PC's own (no layout names this PC's yet): never offered for delete, and said why.
     if !device.deletable {
-        page.push(lists::list(
-            2,
-            Some("Remove"),
-            vec![bk::row_item(
-                2,
-                0,
-                RowItem {
-                    leading: Leading::Icon(&ic::TRASH),
-                    title: "Can't delete this backup here".into(),
-                    title_color: None,
-                    sub: None,
-                    ruled: false,
-                    link: false,
-                    trailing: Vec::new(),
-                },
+        body.push(group(
+            "group-backups-delete",
+            None,
+            vec![grid_row(
+                "row-backups-delete",
+                Row::new(&ic::TRASH, "Can't delete this backup here", End::None),
                 t,
             )],
             Some(MAY_BE_THIS_PC),
             t,
         ));
-        return page;
+        return (header, body);
     }
-    page.push(lists::list(
-        2,
-        Some("Remove"),
-        vec![
-            bk::row_item(
-                2,
-                0,
-                RowItem {
-                    leading: Leading::Icon(&ic::TRASH),
-                    title: "Delete this backup".into(),
-                    title_color: Some(bk::red_text(t)),
-                    sub: None,
-                    ruled: false,
-                    link: true,
-                    trailing: Vec::new(),
+    body.push(group(
+        "group-backups-delete",
+        None,
+        vec![grid_row(
+            "row-backups-delete",
+            Row::new(
+                &ic::TRASH,
+                "Delete this backup",
+                End::Button {
+                    label: "Delete".into(),
+                    asks: true,
                 },
-                t,
             )
-            .on_press(move |s: &mut State| s.backups.ask_delete_device(&delete)),
-        ],
-        Some(&format!(
-            "Moves these copies to Trash for all your devices. {}",
-            backs_up_again(device)
-        )),
+            .description("Moves these copies to Trash for all your devices")
+            .danger(),
+            t,
+        )
+        .on_press(move |s: &mut State| s.backups.ask_delete_device(&delete))],
+        Some(&backs_up_again(device)),
         t,
     ));
-    page
+    (header, body)
 }
 
-/// A file row's tile: the shared small tile with the registry's icon for the name.
-fn file_tile(index: usize, name: &str, t: &Theme) -> El {
-    file_tile::tile(
-        &format!("tile-{index}"),
-        name,
-        TilePicture::Icon(icon_for(name, false, None)),
-        name,
-        None,
-        RowLook::default(),
-        TileSize::Small,
-        t,
-    )
-}
-
-/// DW-0741: what could not back up, and what never does. Returns the children and how many
-/// buttons they hold.
-fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Vec<El>, usize) {
+/// DW-0741: what could not back up, and what never does.
+fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Header<'static>, Vec<El>) {
     let all = source.not_backed_up();
     let failed: Vec<&NotBackedUp> = all.iter().filter(|f| !f.excluded).collect();
     let excluded: Vec<&NotBackedUp> = all.iter().filter(|f| f.excluded).collect();
-    let mut children = vec![
-        shell::crumb("Backups", t, |s: &mut State| s.backups.show(Page::Section)),
-        shell::heading(
-            "Couldn't back up",
-            Some("Beebeeb stopped trying these after several tries. Everything else is backed up."),
-            t,
-        ),
-    ];
-    let mut buttons = 0;
-    let mut list = 0;
+    let header = Header::new("Couldn't back up")
+        .description("Beebeeb stopped trying these after several tries. Everything else is backed up.")
+        .back(UP);
+    let mut body: Vec<El> = Vec::new();
     if !failed.is_empty() {
-        let rows = failed
+        let rows: Vec<El> = failed
             .iter()
             .enumerate()
             .map(|(i, f)| {
                 let id = f.id.clone();
-                let again = controls::button(i, "Try again", Some(&ic::REBUILD), Emphasis::Plain, t)
-                    .label(format!("Try again: {}", f.name))
-                    .on_press(move |s: &mut State| s.backups.retry(&id));
-                bk::row_item(
-                    list,
-                    i,
-                    RowItem {
-                        leading: Leading::El(file_tile(i, &f.name, t)),
-                        title: f.name.clone(),
-                        title_color: None,
-                        sub: Some(format!("{} \u{00B7} {}", f.folder, f.why)),
-                        ruled: i > 0,
-                        link: false,
-                        trailing: vec![again],
-                    },
+                grid_row(
+                    &format!("row-backups-failure-{i}"),
+                    Row::new(
+                        file_glyph(f.kind),
+                        f.name.clone(),
+                        End::Button {
+                            label: "Try again".into(),
+                            asks: false,
+                        },
+                    )
+                    .description(format!("{} \u{00B7} {}", f.folder, f.why)),
                     t,
                 )
+                .on_press(move |s: &mut State| s.backups.retry(&id))
             })
             .collect();
-        buttons = failed.len();
-        children.push(lists::list(list, None, rows, None, t));
-        children.push(
-            row().key("try-all-line").w_full().child(
-                bk::button_md(buttons, "Try all again", Some(&ic::REBUILD), Md::Plain, t)
-                    .on_press(|s: &mut State| s.backups.retry_all()),
-            ),
-        );
-        buttons += 1;
-        list += 1;
-    }
-    if !excluded.is_empty() {
-        let rows = excluded
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                bk::row_item(
-                    list,
-                    i,
-                    RowItem {
-                        leading: Leading::El(file_tile(failed.len() + i, &f.name, t)),
-                        title: f.name.clone(),
-                        title_color: None,
-                        sub: Some(f.folder.clone()),
-                        ruled: i > 0,
-                        link: false,
-                        trailing: Vec::new(),
-                    },
-                    t,
-                )
-            })
-            .collect();
-        children.push(lists::list(
-            list,
-            Some("Not backed up, by design"),
-            rows,
-            Some(concat!("Files larger than 4 GB are never backed up from ", beebeeb_engine::device_word!(), ". Everything else in the folders you back up is.")),
+        body.push(group("group-backups-failures", None, rows, None, t));
+        body.push(buttons_under(
+            "backups-try-all-row",
+            page_button("backups-try-all", "Try all again", false, t).on_press(|s: &mut State| s.backups.retry_all()),
+            Vec::new(),
             t,
         ));
     }
-    (children, buttons)
+    if !excluded.is_empty() {
+        let rows: Vec<El> = excluded
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                grid_row(
+                    &format!("row-backups-excluded-{i}"),
+                    Row::new(file_glyph(f.kind), f.name.clone(), End::Value("Over 4 GB".into()))
+                        .description(f.folder.clone()),
+                    t,
+                )
+            })
+            .collect();
+        body.push(group(
+            "group-backups-excluded",
+            Some("Not backed up, by design"),
+            rows,
+            Some(concat!(
+                "Files larger than 4 GB are never backed up from ",
+                beebeeb_engine::device_word!(),
+                ". Everything else in the folders you back up is."
+            )),
+            t,
+        ));
+    }
+    (header, body)
 }
 
-/// DW-1410: stop backing up a chosen folder, and what happens to its copy.
-fn stop_folder(folder: &Folder, first_button: usize, t: &Theme) -> El {
-    let buttons = vec![
-        bk::button_md(first_button, "Stop and keep the backup", None, Md::Plain, t)
-            .default_button()
-            .on_press(|s: &mut State| s.backups.stop_folder(false)),
-        bk::button_md(
-            first_button + 1,
-            "Stop and move the backup to Trash",
-            None,
-            Md::QuietRed,
+/// A file's picture in a row: a picture for images and video, a page for the rest.
+fn file_glyph(kind: FileKind) -> &'static rune::Icon {
+    match kind {
+        FileKind::Image | FileKind::Video => &ic::IMAGE,
+        _ => &ic::DOCUMENT,
+    }
+}
+
+/// The password field of a dialog: one bordered row, the padlock, "Account password" and the field at its end
+/// (A-backups-trash-1440), and what the last answer was under it.
+fn password_body(input_key: &'static str, refusal: Option<&'static str>, ui: &BackupsUi, t: &Theme) -> Vec<El> {
+    let field = account_form::bare_field(
+        0,
+        &Field {
+            label: "Account password",
+            icon: None,
+            message: refusal,
+            error: refusal.is_some(),
+            input_key,
+        },
+        &ui.code,
+        |s: &mut State| &mut s.backups.code,
+        t,
+    );
+    let mut body = vec![group(
+        "group-dlg-backups-password",
+        None,
+        vec![grid_row(
+            "row-dlg-backups-password",
+            Row::new(&ic::PADLOCK, "Account password", End::FieldNarrow(field)).description("To confirm it's you"),
             t,
-        )
-        .on_press(|s: &mut State| s.backups.stop_folder(true)),
-        bk::button_md(first_button + 2, "Cancel", None, Md::Quiet, t)
-            .on_press(|s: &mut State| s.backups.close_dialog()),
-    ];
+        )],
+        None,
+        t,
+    )];
+    if let Some(message) = refusal {
+        body.push(
+            crate::ui::kit::label("field-0-msg", message, grid::grid::ROW_DESC, tokens::red_text(t.dark))
+                .role("alert")
+                .wrap()
+                .w_full()
+                .px(grid::grid::GROUP_INSET),
+        );
+    }
+    body
+}
+
+fn cancel_button(t: &Theme) -> El {
+    page_button("backups-dialog-cancel", "Cancel", false, t).on_press(|s: &mut State| s.backups.close_dialog())
+}
+
+/// DW-1410: stop backing up a chosen folder, and what happens to its copy. Cancel, then Move to Trash… and Stop and
+/// keep the backup (the main one) on macOS; the actions first on Windows.
+fn stop_folder(folder: &Folder, t: &Theme) -> El {
+    let keep = page_button("backups-stop-keep", "Stop and keep the backup", true, t)
+        .default_button()
+        .on_press(|s: &mut State| s.backups.stop_folder(false));
+    let trash = page_button("backups-stop-trash", "Move to Trash\u{2026}", false, t)
+        .on_press(|s: &mut State| s.backups.stop_folder(true));
+    let both = match skin::current() {
+        Skin::Mac => row().key("backups-stop-actions").gap(8.0).child(trash).child(keep),
+        Skin::Windows => row().key("backups-stop-actions").gap(8.0).child(keep).child(trash),
+    };
     let title = format!("Stop backing up {}?", folder.name);
     // The engine has no size of a backed-up folder: the sentence then says what without a number, never a blank.
     let kept = if folder.size.is_empty() {
@@ -647,83 +868,69 @@ fn stop_folder(folder: &Folder, first_button: usize, t: &Theme) -> El {
     } else {
         format!("The {} already backed up", folder.size)
     };
-    bk::alert(
-        &title,
-        bk::tile(1, TileTone::Neutral, &ic::FOLDER, 36.0, t),
-        &title,
-        &format!(
-            "New changes in {} stop backing up. {kept} can stay in Backups or go to Trash.",
-            folder.name
-        ),
-        buttons,
-        t,
-    )
-    .modal(false, |s: &mut State| s.backups.close_dialog())
+    skin::current()
+        .dialog(
+            &title,
+            480.0,
+            &title,
+            Some(&format!(
+                "New changes in {} stop backing up. {kept} can stay in Backups or go to Trash.",
+                folder.name
+            )),
+            Vec::new(),
+            cancel_button(t),
+            both,
+            t,
+        )
+        .modal(false, |s: &mut State| s.backups.close_dialog())
 }
 
 /// The password field of DW-1410's second step (focus, tests).
 pub(super) const STOP_PASSWORD_KEY: &str = "stop-password";
 
-/// DW-1410's second step (NOT ON THE BOARD, flagged in `frames/this_pc/FRAMES.md`; lead ruling 2026-11-15): moving a
-/// chosen folder's backup to Trash proves the ACCOUNT PASSWORD first, drawn as "Delete this backup?" (DW-0742) draws
-/// it. Only where the source proves it (`BackupsSource::trash_needs_password`); the board's scene never opens it.
-fn stop_folder_password(ui: &BackupsUi, folder: &Folder, first_button: usize, t: &Theme) -> El {
-    let rest = " will be moved to Trash. It leaves every device and is deleted for good when Trash empties. \
-                Nothing on this PC is touched.";
-    let (words, mono) = if folder.size.is_empty() {
-        (format!("What is backed up from {}{rest}", folder.name), Vec::new())
+/// DW-1410's second step (lead ruling 2026-11-15): moving a chosen folder's backup to Trash proves the ACCOUNT
+/// PASSWORD first, as "Delete this backup?" does. Only where the source proves it (`BackupsSource::trash_needs_password`).
+fn stop_folder_password(ui: &BackupsUi, folder: &Folder, t: &Theme) -> El {
+    let rest = concat!(
+        " will be moved to Trash. It leaves every device and is deleted for good when Trash empties. Nothing on ",
+        beebeeb_engine::device_word!(),
+        " is touched."
+    );
+    let words = if folder.size.is_empty() {
+        format!("What is backed up from {}{rest}", folder.name)
     } else {
-        let at = "The ".len();
-        (
-            format!("The {} backed up from {}{rest}", folder.size, folder.name),
-            vec![at..at + folder.size.len()],
-        )
+        format!("The {} backed up from {}{rest}", folder.size, folder.name)
     };
     // While the move is on its way the button is off (one at a time) and says so.
     let moving = ui.stopping();
     let ready = ui.code_len() > 0 && !moving;
-    let refusal = ui.stop_refusal();
-    let body = vec![
-        bk::para(0, &words, &mono, t),
-        col()
-            .key("stop-password-room")
-            .w_full()
-            .pb(14.0)
-            .child(crate::ui::account_form::field(
-                0,
-                &crate::ui::account_form::Field {
-                    label: "Account password",
-                    input_key: STOP_PASSWORD_KEY,
-                    message: refusal,
-                    error: refusal.is_some(),
-                    ..Default::default()
-                },
-                &ui.code,
-                |s: &mut State| &mut s.backups.code,
-                t,
-            )),
-    ];
     let label = if moving { "Moving\u{2026}" } else { "Move to Trash" };
-    let mut trash = bk::button_md(first_button, label, None, Md::Danger(ready), t);
+    let mut trash = bk::button_md(0, label, None, bk::Md::Danger(ready), t);
     if ready {
         trash = trash.on_press(|s: &mut State| {
             s.backups.stop_folder_to_trash();
         });
     }
-    let foot = vec![
-        trash,
-        bk::button_md(first_button + 1, "Cancel", None, Md::Plain, t)
-            .on_press(|s: &mut State| s.backups.close_dialog()),
-    ];
     let title = format!("Move the backup of {} to Trash?", folder.name);
-    dialogs::dialog(&title, 420.0, &title, None, body, foot, t).modal(false, |s: &mut State| s.backups.close_dialog())
+    skin::current()
+        .dialog(
+            &title,
+            440.0,
+            &title,
+            Some(&words),
+            password_body(STOP_PASSWORD_KEY, ui.stop_refusal(), ui, t),
+            cancel_button(t),
+            trash,
+            t,
+        )
+        .modal(false, |s: &mut State| s.backups.close_dialog())
 }
 
 /// The password field of "Delete this backup?" (focus, tests).
 pub(super) const PASSWORD_KEY: &str = "delete-password";
 
 /// DW-0742: deleting a device's backup is a risky action, the account password first (owner ruling Q4).
-fn delete_device(ui: &BackupsUi, device: &Device, first_button: usize, t: &Theme) -> El {
+fn delete_device(ui: &BackupsUi, device: &Device, t: &Theme) -> El {
     let (what, rest) = match device.backed {
         Backed::Unreadable => (
             "This device's backup".to_string(),
@@ -735,51 +942,31 @@ fn delete_device(ui: &BackupsUi, device: &Device, first_button: usize, t: &Theme
         ),
     };
     let rest = format!("{rest}{}", backs_up_again(device));
-    let (words, mono) = match &device.size {
-        Some(size) => {
-            let at = what.len() + " and ".len();
-            (format!("{what} and {size}{rest}"), vec![at..at + size.len()])
-        }
-        None => (format!("{what}{rest}"), Vec::new()),
+    let words = match &device.size {
+        Some(size) => format!("{what} and {size}{rest}"),
+        None => format!("{what}{rest}"),
     };
     // While a delete is on its way the button is off (one at a time) and, in its own device's dialog, says so.
     let deleting = ui.deleting_for(&device.id);
     let ready = ui.code_len() > 0 && !ui.deleting();
-    let refusal = ui.delete_refusal();
-    let body = vec![
-        bk::para(0, &words, &mono, t),
-        // The password field keeps the room the board's code field had (14 pt taller), so the buttons stay where the board has them.
-        col()
-            .key("delete-password-room")
-            .w_full()
-            .pb(14.0)
-            .child(crate::ui::account_form::field(
-                0,
-                &crate::ui::account_form::Field {
-                    label: "Account password",
-                    input_key: PASSWORD_KEY,
-                    message: refusal,
-                    error: refusal.is_some(),
-                    ..Default::default()
-                },
-                &ui.code,
-                |s: &mut State| &mut s.backups.code,
-                t,
-            )),
-    ];
     let label = if deleting { "Deleting\u{2026}" } else { "Delete backup" };
-    let mut delete = bk::button_md(first_button, label, None, Md::Danger(ready), t);
+    let mut delete = bk::button_md(0, label, None, bk::Md::Danger(ready), t);
     if ready {
         delete = delete.on_press(|s: &mut State| {
             s.backups.delete_device();
         });
     }
-    let foot = vec![
-        delete,
-        bk::button_md(first_button + 1, "Cancel", None, Md::Plain, t)
-            .on_press(|s: &mut State| s.backups.close_dialog()),
-    ];
-    dialogs::dialog("Delete this backup?", 420.0, "Delete this backup?", None, body, foot, t)
+    skin::current()
+        .dialog(
+            "Delete this backup?",
+            440.0,
+            "Delete this backup?",
+            Some(&words),
+            password_body(PASSWORD_KEY, ui.delete_refusal(), ui, t),
+            cancel_button(t),
+            delete,
+            t,
+        )
         .modal(false, |s: &mut State| s.backups.close_dialog())
 }
 
@@ -797,32 +984,28 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let device = |id: &str| devices.iter().find(|d| d.id == id);
     // Mail Backup's page, while a source answers for it; the section otherwise.
     let mail = if ui.page == Page::Mail { source.mail() } else { None };
+    let said = if ui.page == Page::Section { ui.notice() } else { None };
     let mut mail_lists = 0;
-    let (children, buttons) = match &ui.page {
-        Page::Device(id) => match device(id) {
-            Some(d) => (device_page(d, source.wired(Part::OpenDevice), &t), 0),
-            None => section(source, &t),
-        },
-        Page::Failures => failures_page(source, &t),
-        Page::Mail => match &mail {
-            Some(mail) => {
-                let (children, lists, buttons) = mail_view::page(mail, ui.dialog.is_some(), &t);
-                mail_lists = lists;
-                (children, buttons)
-            }
-            None => section(source, &t),
-        },
-        Page::Section => section(source, &t),
+    let mut buttons = 0;
+    let pane_el = match (&ui.page, &mail) {
+        (Page::Mail, Some(mail)) => {
+            let (children, lists, n) = mail_view::page(mail, ui.dialog.is_some(), &t);
+            mail_lists = lists;
+            buttons = n;
+            shell::pane(children, &t)
+        }
+        _ => {
+            let (header, body) = match &ui.page {
+                Page::Device(id) => match device(id) {
+                    Some(d) => device_page(d, source.wired(Part::OpenDevice), &t),
+                    None => section(source, said, &t),
+                },
+                Page::Failures => failures_page(source, &t),
+                _ => section(source, said, &t),
+            };
+            page(header, body, &t)
+        }
     };
-    let mut children = children;
-    if let (Page::Section, Some((words, sub))) = (&ui.page, ui.notice()) {
-        // What the source refused to do (a folder that did not switch, a delete that was not done): said in the
-        // section, for a few seconds.
-        children.insert(
-            1,
-            controls::banner_toned(1, true, &ic::WARN_CIRCLE, words, sub, None, &t),
-        );
-    }
     let overlay = match &ui.dialog {
         Some(
             Dialog::MailTurnOn
@@ -839,12 +1022,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .find(|f| &f.id == id && f.chosen_by_you)
             .map(|f| {
                 if ui.stop_asks_password() {
-                    stop_folder_password(ui, f, buttons, &t)
+                    stop_folder_password(ui, f, &t)
                 } else {
-                    stop_folder(f, buttons, &t)
+                    stop_folder(f, &t)
                 }
             }),
-        Some(Dialog::DeleteDevice(id)) => device(id).map(|d| delete_device(ui, d, buttons, &t)),
+        Some(Dialog::DeleteDevice(id)) => device(id).map(|d| delete_device(ui, d, &t)),
         None => None,
     };
     let mut body = row()
@@ -852,8 +1035,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .child(crate::ui::focus::pane(row().h_full().child(sidebar(&t)), "backups-sidebar"))
-        .child(crate::ui::focus::pane(row().grow(1.0).min_w(0.0).h_full().child(shell::pane(children, &t)), "backups-main"));
+        .child(crate::ui::focus::pane(
+            row().h_full().child(sidebar(s, &t)),
+            "backups-sidebar",
+        ))
+        // One scroller per page (Rune keeps a scroller's offset by its path): a page opened from a page that was
+        // scrolled down starts at its own top.
+        .child(
+            row()
+                .key(format!("pane-{:?}", ui.page))
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .h_full()
+                .child(crate::ui::focus::pane(
+                    row().grow(1.0).min_w(0.0).h_full().child(pane_el),
+                    "backups-main",
+                )),
+        );
     if let Some(overlay) = overlay {
         body = body.child(overlay);
     }
@@ -869,6 +1068,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(body)
 }
 
-#[cfg(test)]
-#[path = "icon_tests.rs"]
-mod icon_tests;
+/// This page's own state (set-01's slot: the page task keeps what it holds open here).
+// until the S2 page tasks use it (set-01 kit)
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct Local;

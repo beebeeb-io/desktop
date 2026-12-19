@@ -1,243 +1,275 @@
-//! Storage insights (DW-0783): where the storage goes, by type and by the largest files;
-//! loading (DW-0783b), could not load (DW-0783c), nothing stored yet (DW-0783d).
+//! Storage insights on the settings kit of variant A (`design/desktop-settings-2026-12/A-insights-*`): where the storage
+//! goes, by type and by the largest files (a file opens its folder in Files). Loading is the page's own shape, could not
+//! load is a card with its retry, nothing stored yet is an empty card.
 
-use crate::State;
 use crate::theme::icons_settings as ic;
-use crate::theme::scale::{space as sp, text};
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::Theme;
 use crate::ui::kit;
-use crate::ui::settings_card as cards;
-use crate::ui::settings_meter as meters;
-use crate::ui::settings_shell::{self as shell, SUB};
-use crate::ui::view_state::{ViewState, try_again, view_state};
-use rune::tok::Family;
-use rune::{El, TextStyle, col, el, row};
+use crate::ui::settings_grid::{empty_card, grid, group, page, row, skeleton, Back, End, Header, Row, SkelGroup};
+use crate::ui::view_state::try_again;
+use crate::State;
+use rune::{col, el, row as hrow, El};
 
-use super::drive::{Insights, InsightsData};
+use super::drive::{Insights, InsightsData, KindShare};
+use super::storage::{failed_card, use_card};
 use super::{Intent, SettingsUi};
 
-/// 24px/650 mono on a 30px line, tracked -0.02em: a figure (`.mk-fig-v`).
-pub const FIGURE: TextStyle = TextStyle::new(24.0, 650.0)
-    .family(Family::Mono)
-    .lh(30.0)
-    .tracking(-0.48);
-/// 12px/500 on a 15px line: a kind's name (`.t-sub` in ink 2, medium).
-const KIND: TextStyle = text::SUB_STRONG;
-/// 12px mono: a path, and its size in semibold (`.mk-lrow .p`, `.s`).
-const PATH: TextStyle = text::MONO;
-const SIZE: TextStyle = TextStyle::new(12.0, 600.0).family(Family::Mono).lh(15.5);
-
-/// The inner width of a card on the pane's column (540 less 16 each side).
-const INNER: f32 = 508.0;
-
-pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
-    let mut children = vec![
-        shell::crumb("Storage", t, |s: &mut State| super::go(s, "DW-0712")),
-        shell::heading(
-            "Storage insights",
-            Some(
-                concat!("Where your storage goes, by type and by your largest files. Worked out on ", beebeeb_engine::device_word!(), ", from files that are already encrypted."),
-            ),
-            t,
-        ),
-    ];
-    match ui.drive.insights() {
-        Insights::Loading => children.push(view_state(
-            ViewState::Loading {
-                words: "Loading your insights…",
-            },
-            t,
-        )),
-        Insights::Failed(why) => children.push(view_state(
-            ViewState::Failed {
-                key: "insights-failed",
-                title: "Couldn't load your insights",
-                why,
-                retry: Some(
-                    try_again("insights-failed", t).on_press(|s: &mut State| s.settings.drive.reload_insights()),
-                ),
-            },
-            t,
-        )),
-        Insights::Empty => children.push(view_state(
-            ViewState::Empty {
-                key: "insights-empty",
-                icon: &ic::CLOUD,
-                title: "Nothing is stored yet",
-                body: "Once you add files, you'll see where your storage goes, by type and by your largest files.",
-                action: None,
-            },
-            t,
-        )),
-        Insights::Ready(data) => children.extend(ready(data, t)),
+fn kind_icon(kind: &str) -> &'static rune::Icon {
+    match kind {
+        "Media" => &ic::IMAGE,
+        "Documents" => &ic::DOCUMENT,
+        _ => &ic::BOX,
     }
-    (shell::pane(children, t), None)
 }
 
-/// A caption in mono (`.t-cap > .font-mono`), numbered within its card.
-fn cap(card: usize, index: usize, words: &str, t: &Theme) -> El {
-    kit::label(format!("card-{card}-cap-{index}"), words, type_::KBD, t.text_tertiary)
+/// A kind of file: its name over a bar against the largest kind's, its size at the end (no arrow: it opens nothing).
+fn kind_row(i: usize, kind: &KindShare, share: f32, t: &Theme) -> El {
+    let key = format!("row-insights-type-{i}");
+    let size = kind.says.split(" \u{b7} ").next().unwrap_or(&kind.says).to_string();
+    hrow()
+        .key(key.clone())
+        .role("listitem")
+        .label(format!("{}: {}", kind.name, kind.says))
+        .w_full()
+        .h(grid::ROW_H)
+        .px(grid::ROW_PAD)
+        .gap(grid::ROW_GAP)
+        .center_y()
+        .child(
+            el().key(format!("{key}-icon-box"))
+                .w(grid::ICON)
+                .h(grid::ICON)
+                .center()
+                .child(kit::glyph(
+                    format!("{key}-icon"),
+                    kind_icon(&kind.name),
+                    grid::ICON,
+                    t.text_secondary,
+                )),
+        )
+        .child(
+            col()
+                .key(format!("{key}-text"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(kit::label(
+                    format!("{key}-title"),
+                    kind.name.clone(),
+                    grid::ROW_TITLE,
+                    t.text,
+                ))
+                .child(type_bar(i, share, t)),
+        )
+        .child(
+            hrow()
+                .key(format!("{key}-value-box"))
+                .min_w(VALUE_MIN_W)
+                .justify_end()
+                .child(kit::label(format!("{key}-value"), size, grid::VALUE, t.text_tertiary)),
+        )
+}
+
+/// The value column is at least this wide, so every bar above it is the same length.
+const VALUE_MIN_W: f32 = 64.0;
+
+/// A bar's track is 4 pt thick (the grid's), the same length in every row.
+fn type_bar(i: usize, share: f32, t: &Theme) -> El {
+    let key = format!("insbar-{i}");
+    el().key(key.clone())
+        .w_full()
+        .h(4.0)
+        .fill(t.text.alpha(0.08))
+        .clip_rounded(2.0)
+        .child(
+            el().key(format!("{key}-fill"))
+                .w_frac(share.clamp(0.0, 1.0))
+                .h(4.0)
+                .radius(crate::theme::scale::radius::PILL)
+                .fill(t.text_secondary),
+        )
+}
+
+/// "221.6 GB · 3,140 files" -> (bytes, files); decimal units, as the board shows storage.
+fn parse_says(says: &str) -> Option<(f64, u64)> {
+    let mut parts = says.split(" \u{b7} ");
+    let mut size = parts.next()?.split_whitespace();
+    let n: f64 = size.next()?.replace(',', "").parse().ok()?;
+    let unit = match size.next()? {
+        "B" => 1.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    let files = parts
+        .next()
+        .and_then(|f| f.split_whitespace().next())
+        .and_then(|n| n.replace(',', "").parse().ok())
+        .unwrap_or(0);
+    Some((n * unit, files))
+}
+
+/// Each kind's bar against all the kinds together (the largest never fills its bar), by size.
+/// Falls back to the data's own share when a size does not read.
+fn shares(kinds: &[KindShare]) -> Vec<f32> {
+    let sizes: Vec<Option<f64>> = kinds.iter().map(|k| parse_says(&k.says).map(|s| s.0)).collect();
+    let total: f64 = sizes.iter().flatten().sum();
+    kinds
+        .iter()
+        .zip(&sizes)
+        .map(|(k, s)| match s {
+            Some(b) if total > 0.0 && sizes.iter().all(Option::is_some) => (b / total) as f32,
+            _ => k.share,
+        })
+        .collect()
+}
+
+/// "4,424 files: 3,140 media, 1,032 documents and 252 other."
+fn types_note(d: &InsightsData) -> String {
+    let files = d.totals.split(" \u{b7} ").next().unwrap_or(&d.totals);
+    let counts: Vec<String> = d
+        .kinds
+        .iter()
+        .filter_map(|k| parse_says(&k.says).map(|s| format!("{} {}", fmt_count(s.1), k.name.to_lowercase())))
+        .collect();
+    if counts.len() != d.kinds.len() || counts.is_empty() {
+        return files.to_string();
+    }
+    let (last, head) = counts.split_last().unwrap();
+    if head.is_empty() {
+        format!("{files}: {last}.")
+    } else {
+        format!("{files}: {} and {last}.", head.join(", "))
+    }
+}
+
+fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "The 50 largest are listed, down to 48 MB. A file opens in its folder in Files."
+fn largest_note(d: &InsightsData) -> String {
+    const TAIL: &str = "A file opens in its folder in Files.";
+    let Some((words, size)) = &d.more else {
+        return TAIL.into();
+    };
+    let more: usize = words
+        .split_whitespace()
+        .nth(1)
+        .and_then(|n| n.replace(',', "").parse().ok())
+        .unwrap_or(0);
+    format!(
+        "The {} largest are listed, down to {size}. {TAIL}",
+        d.largest.len() + more
+    )
 }
 
 fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
-    let spacer = |key: &str| el().key(key.to_string()).grow(1.0);
-
-    // Encrypted storage: the figure, the plan, the meter, and the meter in words.
-    let usage = cards::column(0, 16.0, 10.0, t)
-        .role("status")
-        .label(format!("Encrypted storage: {} of {}", d.used, d.total))
-        .child(
-            row()
-                .key("card-0-top")
-                .w_full()
-                .items_start()
-                .child(
-                    col()
-                        .key("card-0-figure")
-                        .gap(sp::S4)
-                        .child(kit::label(
-                            "card-0-cap-0",
-                            "Encrypted storage",
-                            type_::CAPTION,
-                            t.text_tertiary,
-                        ))
-                        .child(
-                            row()
-                                .key("card-0-figure-line")
-                                .gap(sp::S8)
-                                .items_start()
-                                .child(kit::label("fig-0", d.used.clone(), FIGURE, t.text))
-                                .child(el().key("card-0-sub-box").pt(12.0).child(meters::then_value(
-                                    "card-0-sub",
-                                    "of ",
-                                    &d.total,
-                                    SUB,
-                                    t.text_tertiary,
-                                ))),
-                        ),
-                )
-                .child(spacer("card-0-top-gap"))
-                .child(meters::chip(0, Some(&ic::SHIELD), &d.plan, t)),
-        )
-        .child(meters::meter(0, INNER, 9.0, &[(d.share, t.text)], t))
-        .child(
-            row()
-                .key("card-0-words")
-                .w_full()
-                .child(cap(0, 1, &d.used_says, t))
-                .child(spacer("card-0-words-gap"))
-                .child(cap(0, 2, &d.free_says, t)),
-        );
-
-    // By type: each kind's bar against the largest kind's; the largest is darkest.
-    let inks = [t.text_secondary, t.text_tertiary, t.text_quaternary];
-    let mut by_type = cards::column(1, 16.0, 14.0, t).child(
-        row()
-            .key("card-1-top")
-            .w_full()
-            .items_start()
-            .child(kit::label("card-1-head", "By type", type_::HEAD, t.text))
-            .child(spacer("card-1-top-gap"))
-            .child(el().key("card-1-cap-0-box").pt(2.0).child(cap(1, 0, &d.totals, t))),
+    let plan = d.plan.split(" \u{b7} ").next().unwrap_or(&d.plan);
+    // A plan named by its size ("1 TB plan") reads "Drive plan".
+    let plan = if plan.starts_with(|c: char| c.is_ascii_digit()) {
+        "Drive plan"
+    } else {
+        plan
+    };
+    let usage = use_card(
+        "summary-insights",
+        &d.used,
+        &d.total,
+        format!("{} \u{b7} {plan}", d.free_says),
+        d.share,
+        t,
     );
-    for (i, kind) in d.kinds.iter().enumerate() {
-        // The first name is also the card's own second line in the board's export.
-        let name_key = if i == 0 {
-            kit::note_text("insbar-0-name", "card-1-sub", &kind.name, KIND, t.text_secondary);
-            "card-1-sub".to_string()
-        } else {
-            format!("insbar-{i}-name")
-        };
-        by_type = by_type.child(
-            col()
-                .key(format!("kind-{i}"))
-                .role("listitem")
-                .label(format!("{}: {}", kind.name, kind.says))
-                .w_full()
-                .gap(sp::S6)
-                .child(
-                    row()
-                        .key(format!("kind-{i}-line"))
-                        .w_full()
-                        .items_start()
-                        .child(kit::label(name_key, kind.name.clone(), KIND, t.text_secondary))
-                        .child(spacer(&format!("kind-{i}-gap")))
-                        .child(
-                            el().key(format!("kind-{i}-says-box"))
-                                .pt(1.0)
-                                .child(cap(1, i + 1, &kind.says, t)),
-                        ),
-                )
-                .child(meters::bar(i, INNER, kind.share, inks[i.min(inks.len() - 1)], t)),
-        );
-    }
-
-    // Largest files: the path, its kind, its size; a row shows the file in Files.
-    let mut rows = col().key("card-2-rows").w_full().clip_rounded(10.0).child(
-        row()
-            .key("card-2-top")
-            .w_full()
-            .items_start()
-            .pt(12.0)
-            .px(sp::S16)
-            .pb(8.0)
-            .child(kit::label("card-2-head", "Largest files", type_::HEAD, t.text))
-            .child(spacer("card-2-top-gap"))
-            .child(
-                el().key("card-2-cap-0-box")
-                    .pt(2.0)
-                    .child(cap(2, 0, &d.largest_says, t)),
-            ),
+    let bars = shares(&d.kinds);
+    let kinds = d
+        .kinds
+        .iter()
+        .enumerate()
+        .map(|(i, k)| kind_row(i, k, bars[i], t))
+        .collect();
+    let by_type = group("group-insights-type", Some("By type"), kinds, Some(&types_note(d)), t);
+    // A file shows its name, its folders after it, and its size before the arrow; it opens in Files.
+    let files = d
+        .largest
+        .iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let id = file.id.clone();
+            let mut parts: Vec<&str> = file.path.split('/').collect();
+            let name = parts.pop().unwrap_or(&file.path).to_string();
+            let mut r = Row::new(kind_icon(&file.kind), name, End::Arrow(Some(file.size.clone())));
+            if !parts.is_empty() {
+                r = r.description(parts.join(" \u{203a} "));
+            }
+            row(&format!("row-insights-file-{i}"), r, t).on_press(move |s: &mut State| {
+                s.settings.ask(Intent::ShowInFiles(id.clone()));
+                super::go(s, "DW-0401");
+            })
+        })
+        .collect();
+    let largest = group(
+        "group-insights-largest",
+        Some("Largest files"),
+        files,
+        Some(&largest_note(d)),
+        t,
     );
-    for (i, file) in d.largest.iter().enumerate() {
-        let id = file.id.clone();
-        rows = rows.child(
-            row()
-                .key(format!("lrow-{i}"))
-                .role("link")
-                .label(format!("{}, {}, {}", file.path, file.kind, file.size))
-                .help(file.path.clone())
-                .w_full()
-                .h(36.0)
-                .px(sp::S16)
-                .gap(sp::S12)
-                .center_y()
-                .hover(t.hover)
-                .press(t.press)
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    s.settings.ask(Intent::ShowInFiles(id.clone()));
-                    super::go(s, "DW-0401");
-                })
-                .child(
-                    kit::label(format!("lrow-{i}-path"), file.shown.clone(), PATH, t.text_secondary)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(meters::chip(i + 1, None, &file.kind, t))
-                .child(
-                    kit::label(format!("lrow-{i}-size"), file.size.clone(), SIZE, t.text)
-                        .w(72.0)
-                        .align(rune::Align::End),
-                ),
-        );
-    }
-    if let Some((words, size)) = &d.more {
-        rows = rows.child(
-            row()
-                .key("lrow-more-row")
-                .w_full()
-                .h(30.0)
-                .px(sp::S16)
-                .center_y()
-                .child(meters::then_value("lrow-more", words, size, type_::CAPTION, t.text_tertiary).w(412.0)),
-        );
-    }
-    let largest = cards::column(2, 0.0, 0.0, t).child(rows);
     vec![usage, by_type, largest]
+}
+
+pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
+    let header = Header::new("Storage insights")
+        .description(concat!(
+            "Where your storage goes, by type and by your largest files.\nWorked out on ",
+            beebeeb_engine::device_word!(),
+            ", from files that are already encrypted."
+        ))
+        .back(Back {
+            label: "Storage",
+            go: |s| super::go(s, "DW-0712"),
+        });
+    let body = match ui.drive.insights() {
+        Insights::Loading => vec![skeleton(
+            &[
+                SkelGroup { title: false, rows: 1 },
+                SkelGroup { title: false, rows: 3 },
+                SkelGroup { title: false, rows: 7 },
+            ],
+            t,
+        )],
+        Insights::Failed(why) => vec![failed_card(
+            "insights-failed",
+            "Couldn't load your insights",
+            why,
+            try_again("insights-failed", t).on_press(|s: &mut State| s.settings.drive.reload_insights()),
+            t,
+        )],
+        Insights::Empty => vec![empty_card(
+            "insights-empty",
+            &ic::DATABASE,
+            "Nothing is stored yet",
+            "Once you add files, you'll see where your storage goes, by type and by your largest files.",
+            t,
+        )],
+        Insights::Ready(data) => ready(data, t),
+    };
+    (page(header, body, t), None)
 }
 
 #[cfg(test)]
 #[path = "tests_insights_reveal.rs"]
 mod reveal_tests;
+
+/// This page's own state (set-01's slot: a page task keeps what it holds open here).
+#[derive(Default)]
+pub struct Local;

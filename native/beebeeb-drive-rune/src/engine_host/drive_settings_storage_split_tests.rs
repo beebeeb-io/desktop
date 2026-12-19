@@ -38,3 +38,14 @@ fn storage_insights_count_backups_photos_and_the_rest_like_the_sidebar() {
     assert_eq!(says("Other").as_deref(), Some("700 bytes · 1 file"));
     assert_eq!(data.totals, "5 files · 9.2 MB");
 }
+
+#[test]
+fn the_limit_rows_used_figure_counts_in_the_limit_unit() {
+    const GIB: i64 = 1024 * 1024 * 1024;
+    // 5 GiB used under a 20 GiB limit: "5 GB of 20 GB", not "5.4 GB of 20".
+    assert_eq!(format!("{} of {} GB", binary_words(5 * GIB), 20), "5 GB of 20 GB");
+    // At the cap the used figure equals the limit, never above it.
+    assert_eq!(binary_words(20 * GIB), "20 GB");
+    assert_eq!(binary_words(512 * 1024 * 1024), "512 MB");
+    assert_eq!(binary_words(0), "0 bytes");
+}

@@ -624,6 +624,7 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
+pub mod fp_listing;
 // What this PC keeps, one query each (the native This PC and Sync pane).
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
@@ -634,12 +635,16 @@ mod ops;
 mod photo_folders;
 mod removals;
 mod schema;
+// Where the push of the search index to the server keeps its place (fix-all 2, item 16).
+mod search_push;
 mod search_recent;
 mod share_marks;
 pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
 // Task 2523: copies on this PC whose agreed content is behind the current version.
 mod stale_copies;
 pub use stale_copies::StaleCopy;
+mod place_writes;
+pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
@@ -651,12 +656,22 @@ mod sync;
 mod system_role;
 // dc-168: the server's `has_thumbnail` of a row.
 mod thumbnail_flag;
+// fa2-photos: the server's `created_at` of a row, the one date of a photo no later server operation touches.
+mod server_created;
 // dc-136b: a row whose newest server name could not be read.
 mod name_unreadable;
+// mac-253: the same marks asked for one folder.
+mod folder_marks;
+pub use name_unreadable::unlock_key_tag;
 // Folder digests (task 13): what the sync drift check trusts of the server tree, and the mirror reads it compares.
 pub(crate) mod folder_digests;
 // fd-18: the backup digest cache, kept across restarts.
 pub(crate) mod backup_digest_cache;
+// LD-133: each backup folder's last completed scan, kept across restarts.
+mod backup_scan_stats;
+// LD-142: "Back this up anyway" overrides, kept across restarts.
+mod backup_skip_overrides;
+pub use backup_scan_stats::BackupScanRow;
 mod test_hooks;
 // Task 2409: the changes "Not sent" counts, one row each.
 mod unsent;
@@ -677,18 +692,22 @@ mod types;
 use types::*;
 pub use types::{
     AcceptOutcome, BackupEnqueue, BackupLayout, BackupPassMark, BackupPassRecord, BackupStop, BackupStopWrite,
-    BackupUploadOp, BackupUploadResume, ClaimOutcome, ClaimedOp, EngineStartRepair, FileChange, FileContractState,
-    FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, FinderFolderRow, FinderWrite, FpChangeKind,
-    ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput, LandingOutcome, LocalActivityEvent,
-    LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace, NewBackupUpload, OpOrigin, OperationKind,
-    OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ, PERMISSION_SHARE, PERMISSION_WRITE, ParkReason,
-    PendingOperation, PinState, PrunedRow, PurgeGuardRead, QueueDiagnostics, RetireParked, RevokedSharedCache,
-    SnapshotVersion, TookOver, TransferActivity, TransferActivityInput, TransferBacklog, UploadFinalization,
-    UploadResume, WaitingRow, WriteOrigin,
+    BackupUploadOp, BackupUploadResume, ClaimOutcome, ClaimedOp, EngineStartRepair, FP_LOG_TOP, FileChange,
+    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, FinderFolderRow,
+    FinderWrite, FpChangeKind, ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput,
+    LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
+    NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
+    PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
+    QueueDiagnostics, RetireParked, RevokedSharedCache, SnapshotVersion, TookOver, TransferActivity,
+    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WaitingRow, WriteOrigin,
 };
 
 mod types_surface;
-pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, TreeRow};
+pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
+
+// Win-27: the one-time repair of the copies 0.9.x left with a zero tail (`windows_cf::repair_zero_tail`).
+mod zero_tail;
+pub use zero_tail::ZeroTailCandidate;
 
 mod sql;
 use sql::*;

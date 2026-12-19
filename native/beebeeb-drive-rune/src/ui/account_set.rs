@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! Account inside settings (`.au-set`): the scaffold and the rows of the account, security and
 //! sessions panes (DW-A51 to DW-A84a).
 //!
@@ -21,17 +22,17 @@
 //! Nothing here knows which panes exist or what a press does: a frame attaches `.on_press`.
 
 use crate::theme::icons_settings as ic;
-use crate::theme::tokens::{Theme, type_};
+use crate::theme::tokens::{type_, Theme};
 use rune::tok::Family;
-use rune::{Color, El, Icon, LineCap, Shape, TextStyle, canvas, col, el, row};
+use rune::{canvas, col, el, row, Color, El, Icon, LineCap, Shape, TextStyle};
 
 use super::au::{self, Tone};
 use super::button;
-use super::dialog::{self, Dialog, Foot, Head, scrim};
+use super::dialog::{self, scrim, Dialog, Foot, Head};
 use super::kit;
-use super::settings_dialog::{DIALOG_TITLE};
+use super::settings_dialog::DIALOG_TITLE;
 use super::settings_list::{VALUE, VALUE_MONO};
-use super::settings_shell::{PANE_TITLE};
+use super::settings_shell::PANE_TITLE;
 
 /// A pane's column (`.au-set-col`).
 pub const COLUMN_W: f32 = 520.0;
@@ -45,6 +46,7 @@ pub const SUB_MONO_ROW: TextStyle = TextStyle::new(11.5, 400.0).family(Family::M
 /// 12px/650: the initials on a 32 pt avatar.
 pub const INITIALS_32: TextStyle = TextStyle::new(12.0, 650.0);
 /// 13px/600 mono on a 17px line, tracked -0.006em: the count inside the score ring.
+#[allow(dead_code)] // the Security page uses the summary card now (set-02)
 pub const RING_COUNT: TextStyle = TextStyle::new(13.0, 600.0)
     .family(Family::Mono)
     .lh(17.0)
@@ -203,6 +205,7 @@ pub enum Tail {
         dot: bool,
     },
     /// Done: the plain checkmark in ink.
+    #[allow(dead_code)] // no row says done with a mark any more (set-02)
     Check,
     Chevron,
 }
@@ -314,7 +317,11 @@ pub fn item(list: usize, index: usize, it: &Row, extra: Vec<El>, t: &Theme) -> E
     // A link or selectable row is itself the focusable item, so a `roving_list` can hold it;
     // a row with buttons of its own stays text around them.
     r = if it.link {
-        r.role("link").hover(t.hover).press(t.press).focusable(true).focus_selected(it.selected)
+        r.role("link")
+            .hover(t.hover)
+            .press(t.press)
+            .focusable(true)
+            .focus_selected(it.selected)
     } else if it.selected && extra.is_empty() {
         r.role("listitem").focusable(true).focus_selected(true)
     } else {
@@ -431,7 +438,11 @@ pub fn button(
         Size::Small => button::Size::Sm,
         Size::Medium => button::Size::Md,
     };
-    let state = if dimmed { button::ButtonState::Disabled } else { button::ButtonState::Enabled };
+    let state = if dimmed {
+        button::ButtonState::Disabled
+    } else {
+        button::ButtonState::Enabled
+    };
     button::button(button::keys(key), label, icon, variant, size, state, t)
 }
 
@@ -442,6 +453,9 @@ pub fn button(
 /// `foot`: each button, and whether it has a drawn border. The board shares the foot's free
 /// width evenly AFTER each button's own padding and border (CSS `flex: 1` on content boxes), so
 /// a bordered button comes out 2 pt wider than a borderless one: the widths are set to that.
+///
+/// [`dialog`] and [`dialog_with`] sit over an account pane in Settings and keep 20 pt from the card's edge, as the
+/// Settings frames draw them; the `_enter` forms keep the board's 24 (the unsaved-changes guard uses them).
 pub fn dialog(
     name: &str,
     width: f32,
@@ -451,7 +465,18 @@ pub fn dialog(
     foot: Vec<(El, bool)>,
     t: &Theme,
 ) -> El {
-    dialog_enter(name, width, title, words, extra, foot, None, t)
+    let paragraph = kit::label("dlg-text-0", words, SUB, t.text_secondary).wrap().w_full();
+    build(
+        dialog::SETTINGS_SIDE,
+        name,
+        width,
+        title,
+        paragraph,
+        extra,
+        foot,
+        None,
+        t,
+    )
 }
 
 /// [`dialog`] where Enter presses foot button `enter` (never a destructive one).
@@ -481,7 +506,17 @@ pub fn dialog_with(
     foot: Vec<(El, bool)>,
     t: &Theme,
 ) -> El {
-    dialog_with_enter(name, width, title, paragraph, extra, foot, None, t)
+    build(
+        dialog::SETTINGS_SIDE,
+        name,
+        width,
+        title,
+        paragraph,
+        extra,
+        foot,
+        None,
+        t,
+    )
 }
 
 /// [`dialog_with`] where Enter presses foot button `enter` (never a destructive one).
@@ -496,24 +531,38 @@ pub fn dialog_with_enter(
     enter: Option<usize>,
     t: &Theme,
 ) -> El {
-    let mut body = vec![
-        col()
-            .key("dlg-h")
-            .w_full()
-            .gap(6.0)
-            .child(
-                kit::label("dlg-title", title, DIALOG_TITLE, t.text)
-                    .role("heading")
-                    .level(2)
-                    .wrap()
-                    .w_full(),
-            )
-            .child(paragraph),
-    ];
+    build(24.0, name, width, title, paragraph, extra, foot, enter, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build(
+    side: f32,
+    name: &str,
+    width: f32,
+    title: &str,
+    paragraph: El,
+    extra: Vec<El>,
+    foot: Vec<(El, bool)>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
+    let mut body = vec![col()
+        .key("dlg-h")
+        .w_full()
+        .gap(6.0)
+        .child(
+            kit::label("dlg-title", title, DIALOG_TITLE, t.text)
+                .role("heading")
+                .level(2)
+                .wrap()
+                .w_full(),
+        )
+        .child(paragraph)];
     body.extend(extra);
     let count = foot.len().max(1) as f32;
     let fixed = |bordered: bool| 24.0 + if bordered { 2.0 } else { 0.0 };
-    let free = width - 48.0 - 8.0 * (count - 1.0) - foot.iter().map(|(_, bordered)| fixed(*bordered)).sum::<f32>();
+    let free =
+        width - 2.0 * side - 8.0 * (count - 1.0) - foot.iter().map(|(_, bordered)| fixed(*bordered)).sum::<f32>();
     let buttons = foot
         .into_iter()
         .map(|(child, bordered)| child.w(free / count + fixed(bordered)))
@@ -527,6 +576,7 @@ pub fn dialog_with_enter(
                 body_top: Some(22.0),
                 foot: Foot::Row(buttons),
                 enter,
+                side: Some(side),
                 ..Dialog::new("dlg", name, width)
             },
             t,

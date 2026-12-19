@@ -455,3 +455,136 @@ fn seed_shared_root(db: &StateDb, file_id: &str, path: &str, permissions: i64) {
     contract.content_type = Some("public.folder".into());
     db.set_file_contract_state(&contract).unwrap();
 }
+
+// ------------------------------------------------------------------
+// mac-258: the `.mayAlreadyExist` check asks for ONE child by name and
+// kind (`FindFileProviderChild`) instead of listing the whole parent. It
+// must find exactly the item the listing would have matched, or a replayed
+// create is answered with the wrong item (data lost) or created twice.
+// ------------------------------------------------------------------
+
+fn seed_258(db: &StateDb, file_id: &str, path: &str, parent: Option<&str>, kind: ItemKind, status: FileStatus) {
+    db.upsert_file(&FileEntry {
+        file_id: file_id.into(),
+        path: path.into(),
+        status,
+        size_bytes: 3,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: kind.clone(),
+    })
+    .unwrap();
+    let mut contract = db.get_file_contract_state(file_id).unwrap().unwrap();
+    contract.parent_id = parent.map(str::to_string);
+    contract.item_kind = kind;
+    db.set_file_contract_state(&contract).unwrap();
+}
+
+#[test]
+fn mac258_find_child_matches_what_the_listing_matches() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_258(&db, "r-file", "/notes.txt", None, ItemKind::File, FileStatus::Local);
+    seed_258(&db, "r-folder", "/Projects", None, ItemKind::Folder, FileStatus::Local);
+    // A folder and a file with the same name under one parent: the kind picks one.
+    seed_258(
+        &db,
+        "p-twin-folder",
+        "/Projects/twin",
+        Some("r-folder"),
+        ItemKind::Folder,
+        FileStatus::Local,
+    );
+    seed_258(
+        &db,
+        "p-twin-file",
+        "/Projects/twin",
+        Some("r-folder"),
+        ItemKind::File,
+        FileStatus::CloudOnly,
+    );
+    seed_258(
+        &db,
+        "p-file",
+        "/Projects/a.txt",
+        Some("r-folder"),
+        ItemKind::File,
+        FileStatus::CloudOnly,
+    );
+    // Going to the trash: neither listed nor found.
+    seed_258(
+        &db,
+        "p-gone",
+        "/Projects/gone.txt",
+        Some("r-folder"),
+        ItemKind::File,
+        FileStatus::Trashing,
+    );
+    // Shared content is not a Finder surface at the root.
+    seed_shared_root(&db, "r-shared", "Team", PERMISSION_READ);
+
+    let containers = [FP_ROOT_APPLE, "r-folder", "no-such-folder"];
+    let names = [
+        "notes.txt",
+        "Projects",
+        "twin",
+        "a.txt",
+        "gone.txt",
+        "Team",
+        "A.TXT",
+        "",
+        "missing",
+    ];
+    let mut found = 0;
+    for container in containers {
+        let listed = list_file_provider_items(&db, container);
+        for name in names {
+            for kind in ["file", "folder"] {
+                let expected = listed
+                    .iter()
+                    .find(|item| item.filename == name && item.kind == kind)
+                    .map(|item| {
+                        (
+                            item.identifier.clone(),
+                            item.parent_identifier.clone(),
+                            item.content_version.clone(),
+                        )
+                    });
+                let got = find_file_provider_child(&db, container, name, kind)
+                    .map(|item| (item.identifier, item.parent_identifier, item.content_version));
+                assert_eq!(got, expected, "{container} / {name:?} / {kind}");
+                found += usize::from(got.is_some());
+            }
+        }
+    }
+    // The trash lists the trashed file, but nothing is created there: no child to match.
+    assert!(
+        list_file_provider_items(&db, FP_TRASH_APPLE)
+            .iter()
+            .any(|item| item.filename == "gone.txt")
+    );
+    assert!(find_file_provider_child(&db, FP_TRASH_APPLE, "gone.txt", "file").is_none());
+    // It checked something: root file + folder, both twins and the folder's file.
+    assert_eq!(found, 5, "five children are found");
+    assert_eq!(
+        find_file_provider_child(&db, "r-folder", "twin", "file").map(|item| item.identifier),
+        Some("p-twin-file".to_string())
+    );
+}
+
+#[test]
+fn mac258_find_child_request_and_reply_wire_shape() {
+    // The Swift bridge sends exactly this; the reply is an object, `item` null when not found.
+    let request: IpcRequest =
+        serde_json::from_str(r#"{"FindFileProviderChild":{"container_id":"x","filename":"a.txt","kind":"file"}}"#)
+            .unwrap();
+    assert!(matches!(
+        request,
+        IpcRequest::FindFileProviderChild { ref container_id, ref filename, ref kind }
+            if container_id == "x" && filename == "a.txt" && kind == "file"
+    ));
+    let reply = serde_json::to_string(&IpcResponse::FileProviderChild { item: None }).unwrap();
+    assert_eq!(reply, r#"{"FileProviderChild":{"item":null}}"#);
+}

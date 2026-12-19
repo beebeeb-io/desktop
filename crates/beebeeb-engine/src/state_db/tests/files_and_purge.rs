@@ -841,10 +841,12 @@ fn test_cache_eviction_preserves_pinned_and_uploading_files() {
     db.mark_cached("old", "/cache/old", 700, 30).unwrap();
     db.mark_cached("new", "/cache/new", 600, 40).unwrap();
 
+    // Win-16: the figure counts the local files only (700 + 600), as the list the limit picks from: the uploading
+    // file's 900 bytes are never counted against a limit that cannot free them. Freeing "old" is enough.
     let evicted = db.evict_unpinned_cache_until_under(1_000, 50).unwrap();
-    assert_eq!(evicted, vec!["old".to_string(), "new".to_string()]);
+    assert_eq!(evicted, vec!["old".to_string()]);
     assert_eq!(db.get_file("old").unwrap().unwrap().status, FileStatus::CloudOnly);
-    assert_eq!(db.get_file("new").unwrap().unwrap().status, FileStatus::CloudOnly);
+    assert_eq!(db.get_file("new").unwrap().unwrap().status, FileStatus::Local);
     assert_eq!(db.get_file("pinned").unwrap().unwrap().status, FileStatus::Local);
     assert_eq!(db.get_file("uploading").unwrap().unwrap().status, FileStatus::Uploading);
 }
@@ -1071,4 +1073,87 @@ fn a_purge_waits_for_another_writer_instead_of_failing() {
         return;
     }
     panic!("in 5 tries the purge never began while the other connection held the write lock");
+}
+
+/// Win-16 (2): the downloaded figure counts what Free up space and the limit can see: local files. A row a fetch
+/// left `cloud_only` (the size-mismatch fix, a streamed fetch that did not land whole) loses its counted bytes, and
+/// a row on its way up keeps them for when it lands.
+#[test]
+fn win16_the_downloaded_figure_counts_the_local_files_only() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    for (id, status) in [
+        ("local", FileStatus::Local),
+        ("flipped", FileStatus::Local),
+        ("flipped-if", FileStatus::Local),
+        ("edited", FileStatus::Local),
+    ] {
+        seed_contract_row(&db, id, &format!("/{id}.txt"), None, status, 100);
+        db.mark_cached(id, "", 100, 10).unwrap();
+    }
+    assert_eq!(db.cache_bytes_by_effective_pin(false).unwrap(), 400);
+
+    db.set_status("flipped", FileStatus::CloudOnly).unwrap();
+    assert!(
+        db.set_status_if("flipped-if", FileStatus::Local, FileStatus::CloudOnly)
+            .unwrap()
+    );
+    db.set_status("edited", FileStatus::Uploading).unwrap();
+    assert_eq!(
+        db.cache_bytes_by_effective_pin(false).unwrap(),
+        100,
+        "only the local file counts"
+    );
+    for id in ["flipped", "flipped-if"] {
+        let row = db.get_file_contract_state(id).unwrap().unwrap();
+        assert_eq!(
+            (row.cache_bytes, row.cache_path),
+            (0, None),
+            "{id}: online only, nothing counted"
+        );
+    }
+    db.set_status("edited", FileStatus::Local).unwrap();
+    assert_eq!(
+        db.cache_bytes_by_effective_pin(false).unwrap(),
+        200,
+        "an upload that lands counts its bytes again"
+    );
+}
+
+/// Win-16 (3): the files the Windows limit hands to Free up space: oldest opened first, until the figure is under
+/// the limit; never a kept file, a file on its way up or one opened just now.
+#[test]
+fn win16_the_limit_picks_the_oldest_opened_local_files_until_under() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_contract_row(&db, "pinned", "/Pinned.txt", None, FileStatus::Local, 800);
+    seed_contract_row(&db, "uploading", "/Uploading.txt", None, FileStatus::Uploading, 900);
+    seed_contract_row(&db, "old", "/Old.txt", None, FileStatus::Local, 700);
+    seed_contract_row(&db, "older", "/Older.txt", None, FileStatus::Local, 300);
+    seed_contract_row(&db, "fresh", "/Fresh.txt", None, FileStatus::Local, 600);
+    db.set_recursive_pin("pinned", true, 10).unwrap();
+    db.mark_cached("pinned", "", 800, 5).unwrap();
+    db.mark_cached("uploading", "", 900, 5).unwrap();
+    db.mark_cached("old", "", 700, 30).unwrap();
+    db.mark_cached("older", "", 300, 20).unwrap();
+    db.mark_cached("fresh", "", 600, 100).unwrap();
+
+    assert_eq!(db.unpinned_local_files_over_limit(1_600, 100).unwrap(), vec![]);
+    assert_eq!(
+        db.unpinned_local_files_over_limit(1_000, 100).unwrap(),
+        vec![
+            ("older".to_string(), "/Older.txt".to_string(), 300),
+            ("old".to_string(), "/Old.txt".to_string(), 700)
+        ],
+        "1,600 over 1,000: the two oldest; the file opened at 100 is spared"
+    );
+    assert_eq!(
+        db.unpinned_local_files_over_limit(1_300, 100).unwrap(),
+        vec![("older".to_string(), "/Older.txt".to_string(), 300)]
+    );
+    assert_eq!(
+        db.get_file("older").unwrap().unwrap().status,
+        FileStatus::Local,
+        "reading flips nothing"
+    );
 }

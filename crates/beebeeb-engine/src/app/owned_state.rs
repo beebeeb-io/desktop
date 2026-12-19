@@ -93,6 +93,8 @@ enum Mode {
     Read,
     /// Read-write, opened only after the owner was proven on a read-only connection.
     Change,
+    /// [`Mode::Change`] for a save made in the app: it waits longer for the write lock (`StateDb::open_for_save`).
+    Save,
 }
 
 /// Whether a session the server ended (the refusal run, `auth_health.is_expired()`) is refused.
@@ -211,6 +213,13 @@ impl<C: CredentialStores> Engine<C> {
     /// the session's, not even a schema migration.
     pub fn local_state_for_changes(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
         self.owned_state(Mode::Change, PERSON)
+    }
+
+    /// [`Self::local_state_for_changes`] for a save made in the app (the viewer's and the editors'): the save waits
+    /// for the engine's own writes, up to `SAVE_LOCK_WAIT`, where every other change gives up after 5 s. A worker's:
+    /// never called on the window's thread.
+    pub(super) fn local_state_for_save(&self) -> Result<OwnedState<'_>, LocalStateRefused> {
+        self.owned_state(Mode::Save, PERSON)
     }
 
     /// Why the local state is not handed out now, for a shell that says so; `None` while it is.
@@ -416,11 +425,25 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
+    /// win-35: the read handles kept on `state.db` end (a handle on the file keeps Windows from moving it aside).
+    pub(in crate::app) fn forget_kept_read_handles(&self) {
+        read_handles::forget(&self.acct);
+    }
+
     fn owned_state(&self, mode: Mode, call: Call) -> Result<OwnedState<'_>, LocalStateRefused> {
         self.owned_state_as(mode, call, Ended::Refused)
     }
 
     fn owned_state_as(&self, mode: Mode, call: Call, ended: Ended) -> Result<OwnedState<'_>, LocalStateRefused> {
+        let state = self.owned_state_open(mode, call, ended);
+        // A refusal ends whatever read handle was kept for this engine: the next ask opens and proves again.
+        if state.is_err() {
+            read_handles::forget(&self.acct);
+        }
+        state
+    }
+
+    fn owned_state_open(&self, mode: Mode, call: Call, ended: Ended) -> Result<OwnedState<'_>, LocalStateRefused> {
         // First, so a transition during anything below turns the handle into a refusal at its first read.
         let generation = self.acct.session_generation();
         self.person_asks(call)?;
@@ -429,10 +452,23 @@ impl<C: CredentialStores> Engine<C> {
         if !path.exists() {
             return Err(LocalStateRefused::NothingSynced);
         }
-        let proof = StateDb::open_read_only(&path).map_err(|error| match error {
-            ReadOnlyOpenError::NotFound => LocalStateRefused::NothingSynced,
-            _ => LocalStateRefused::Unreadable,
-        })?;
+        // mac-253: a read-only handle that already opened this very file for this very session is kept and reused
+        // (a fresh connection starts with a cold page cache). The owner is proven again on it every time, below.
+        let cacheable = mode == Mode::Read && ended == Ended::Refused;
+        let stamp = read_handles::file_stamp(&path);
+        let kept = if cacheable {
+            stamp.and_then(|stamp| read_handles::take(&self.acct, generation, &path, stamp, &session))
+        } else {
+            None
+        };
+        let reused = kept.is_some();
+        let proof = match kept {
+            Some(db) => db,
+            None => std::sync::Arc::new(StateDb::open_read_only(&path).map_err(|error| match error {
+                ReadOnlyOpenError::NotFound => LocalStateRefused::NothingSynced,
+                _ => LocalStateRefused::Unreadable,
+            })?),
+        };
         let owner = proof
             .owner()
             .map_err(|_| LocalStateRefused::Unreadable)?
@@ -456,25 +492,132 @@ impl<C: CredentialStores> Engine<C> {
             Mode::Read => proof,
             Mode::Change => {
                 drop(proof);
-                StateDb::open(&path).map_err(|_| LocalStateRefused::Unreadable)?
+                std::sync::Arc::new(StateDb::open(&path).map_err(|_| LocalStateRefused::Unreadable)?)
+            }
+            Mode::Save => {
+                drop(proof);
+                std::sync::Arc::new(StateDb::open_for_save(&path).map_err(|_| LocalStateRefused::Unreadable)?)
             }
         };
+        if cacheable && let Some(stamp) = stamp {
+            read_handles::keep(&self.acct, generation, &path, stamp, &session, &db, reused);
+        }
         let state = OwnedState {
             acct: &self.acct,
             writes: &self.writes,
             generation,
-            db: std::sync::Arc::new(db),
+            db,
             ended,
         };
         state.still_this_session()?;
         // A delete a session end could not make is made at the account's next open for changes.
-        if mode == Mode::Change
+        if matches!(mode, Mode::Change | Mode::Save)
             && ended == Ended::Refused
             && let Some(user_id) = session.user_id.as_deref()
         {
             self.make_due_recent_searches_delete(&state, user_id);
         }
         Ok(state)
+    }
+}
+
+/// mac-253: the read handle that already proved its owner, kept between reads. Held here, not on the engine: one
+/// entry per engine (its `AccountRuntime`), valid only for the session generation, the state path and the file (its
+/// identity on disk) it was opened for, and the session's identity. Any other ask, and every refusal, drops it, so a
+/// lock, a sign-out, a switch or a replaced file never gets a handle made before. The owner is still proven on it
+/// at every ask (`owned_state_open`).
+mod read_handles {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, Weak};
+
+    use crate::account::{AccountRuntime, SessionGeneration};
+    use crate::account_binding::Identity;
+    use crate::state_db::StateDb;
+
+    /// Which file is at the path: device and inode (Unix).
+    pub(super) type FileStamp = (u64, u64);
+
+    struct Kept {
+        engine: Weak<AccountRuntime>,
+        generation: SessionGeneration,
+        path: PathBuf,
+        stamp: FileStamp,
+        session: Identity,
+        db: Arc<StateDb>,
+    }
+
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+    fn lock() -> std::sync::MutexGuard<'static, Vec<Kept>> {
+        KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        }
+        // Windows: no handle is kept. An open handle would block the delete or move-aside of the file that a
+        // switch or a repair makes, and those do not pass through here.
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+
+    /// Drop this engine's kept handle (and any entry of an engine that is gone).
+    pub(super) fn forget(engine: &Arc<AccountRuntime>) {
+        let weak = Arc::downgrade(engine);
+        lock().retain(|kept| kept.engine.strong_count() > 0 && !Weak::ptr_eq(&kept.engine, &weak));
+    }
+
+    /// The engine's kept handle when it was made for exactly this session, path, file and identity; otherwise
+    /// none, and whatever was kept for the engine is dropped.
+    pub(super) fn take(
+        engine: &Arc<AccountRuntime>,
+        generation: SessionGeneration,
+        path: &Path,
+        stamp: FileStamp,
+        session: &Identity,
+    ) -> Option<Arc<StateDb>> {
+        let weak = Arc::downgrade(engine);
+        let mut all = lock();
+        let at = all.iter().position(|kept| Weak::ptr_eq(&kept.engine, &weak))?;
+        let kept = &all[at];
+        if kept.generation == generation && kept.path == path && kept.stamp == stamp && kept.session == *session {
+            return Some(kept.db.clone());
+        }
+        all.swap_remove(at);
+        None
+    }
+
+    /// Keep `db` (a read-only handle whose owner was just proven) for the engine's next read.
+    pub(super) fn keep(
+        engine: &Arc<AccountRuntime>,
+        generation: SessionGeneration,
+        path: &Path,
+        stamp: FileStamp,
+        session: &Identity,
+        db: &Arc<StateDb>,
+        already: bool,
+    ) {
+        if already {
+            return;
+        }
+        let weak = Arc::downgrade(engine);
+        let mut all = lock();
+        all.retain(|kept| kept.engine.strong_count() > 0 && !Weak::ptr_eq(&kept.engine, &weak));
+        all.push(Kept {
+            engine: weak,
+            generation,
+            path: path.to_path_buf(),
+            stamp,
+            session: session.clone(),
+            db: db.clone(),
+        });
     }
 }
 

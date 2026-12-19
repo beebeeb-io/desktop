@@ -84,6 +84,10 @@ pub enum Action {
     Quit,
     /// dc-111: the previous account's unsent files are kept as copies, then the switch goes on (after a confirmation).
     DiscardAndSwitch,
+    /// win-35: the sync folder is gone: make a new, empty one at the old path; sync fills it from the account.
+    MakeNewFolder,
+    /// win-35: the sync folder is gone: let go of it and choose another folder in the folder step.
+    ChooseAnotherFolder,
     /// dc-RC-b: the previous account's files move into a dated folder beside the sync folder, then one start.
     KeepAside,
     Close,
@@ -96,6 +100,8 @@ impl Action {
             Action::Quit => "Quit",
             Action::DiscardAndSwitch => "Discard and switch",
             Action::KeepAside => "Keep them aside",
+            Action::MakeNewFolder => "Make a new folder",
+            Action::ChooseAnotherFolder => "Choose another",
             Action::Close => "Close",
         }
     }
@@ -118,6 +124,12 @@ const RESTART: &[Action] = &[Action::Quit, Action::Close];
 const NO_FIX: &[Action] = &[Action::Close];
 const UNSENT: &[Action] = &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close];
 const LEFTOVER: &[Action] = &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close];
+const LOST: &[Action] = &[
+    Action::MakeNewFolder,
+    Action::ChooseAnotherFolder,
+    Action::TryAgain,
+    Action::Close,
+];
 const SUPPORT: &str = "support@beebeeb.io";
 
 /// The words for `off`, with the app's name (`AppIdentity::product_name`: "Beebeeb Test" in a test build).
@@ -149,11 +161,13 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         Refused::FolderMissing => (
             "The sync folder is gone".to_string(),
             format!(
-                "The folder {folder} isn\u{2019}t where {product} synced it. Sync doesn\u{2019}t start again in a \
-                 new, empty folder, so nothing was changed on this PC or in your account."
+                "The folder {folder} isn\u{2019}t where {product} synced it. Nothing was changed on this PC or in \
+                 your account."
             ),
-            "If you moved or renamed it, put it back where it was, then try again.".to_string(),
-            RETRY,
+            "If you moved or renamed it, put it back, then try again. Or make a new folder in the same place, or \
+             choose another: your files come back from your account. Nothing in your account is deleted."
+                .to_string(),
+            LOST,
         ),
         Refused::RegistrationFailed { code } => (
             "Windows didn\u{2019}t set up the sync folder".to_string(),
@@ -258,6 +272,8 @@ pub const DIALOG: DialogFrame = DialogFrame {
 
 /// The card's width (the size of the board's small dialogs, `.wn-dlg` at 440 px).
 pub const WIDTH: f32 = 440.0;
+/// The card with four buttons (a lost sync folder): they do not fit in a line at 440.
+pub const WIDE: f32 = 580.0;
 
 /// The card: the title, what happened, what to do, and the buttons (the fix first, Close last). Enter presses the
 /// first; Esc closes it (the shell's).
@@ -298,7 +314,9 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
                 }
             }),
             Action::DiscardAndSwitch => button.on_press(|s: &mut State| {
-                let Some(attempt) = s.shell.sync_off().map(|off| off.attempt) else { return };
+                let Some(attempt) = s.shell.sync_off().map(|off| off.attempt) else {
+                    return;
+                };
                 let actions = s.shell.actions.clone();
                 // dc-175: with nothing to discard (what kept the switch out is gone, or only empty folders are left,
                 // which the start removes itself) the press is a plain start rather than nothing at all.
@@ -313,12 +331,33 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
                 }
                 crate::shell::host::dispatch(s, Event::Escape);
             }),
+            Action::MakeNewFolder => button.on_press(|s: &mut State| {
+                if let Err(error) = s.shell.actions.clone().make_new_sync_folder() {
+                    tracing::warn!(?error, "a new sync folder was not asked");
+                }
+                crate::shell::host::dispatch(s, Event::Escape);
+            }),
+            Action::ChooseAnotherFolder => button.on_press(|s: &mut State| {
+                if let Err(error) = s.shell.actions.clone().choose_another_sync_folder() {
+                    tracing::warn!(?error, "another sync folder was not asked");
+                }
+                crate::shell::host::dispatch(s, Event::Escape);
+            }),
             Action::Close => button.on_press(|s: &mut State| {
                 crate::shell::host::dispatch(s, Event::Escape);
             }),
         });
     }
-    dialog::card(&words.title, WIDTH, &words.title, None, body, foot, &t).key("sync-off")
+    dialog::card(
+        &words.title,
+        if words.actions.len() > 3 { WIDE } else { WIDTH },
+        &words.title,
+        None,
+        body,
+        foot,
+        &t,
+    )
+    .key("sync-off")
 }
 
 #[cfg(test)]

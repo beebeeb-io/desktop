@@ -11,21 +11,21 @@
 use std::collections::BTreeMap;
 
 use rune::{
-    Align, Color, Cx, El, Icon, LineCap, Shape, Span, TextEdit, TextStyle, canvas, col, el, oklch, row, text,
-    text_input,
+    canvas, col, el, oklch, row, text, text_input, Align, Color, Cx, El, Icon, LineCap, Shape, Span, TextEdit,
+    TextStyle,
 };
 
 use super::{button, caption, kit};
+use crate::theme::tokens::{type_, Theme};
 use crate::State;
-use crate::theme::tokens::{Theme, type_};
 
 // ---------------------------------------------------------------------------
 // Type (the board's `.kit-p-desktop` scale, where `tokens::type_` has no entry yet)
 // ---------------------------------------------------------------------------
 
 pub mod type_au {
-    use rune::TextStyle;
     use rune::tok::Family;
+    use rune::TextStyle;
 
     /// `.t-large`: 22px/650 on 28px, tracked -0.022em.
     pub const LARGE: TextStyle = TextStyle::new(22.0, 650.0).lh(28.0).tracking(-0.484);
@@ -139,8 +139,12 @@ impl Keys {
 
 /// The three plain facts of the brand panel. Copy says Europe, never a provider or a city.
 pub const FACTS: [&str; 3] = [
-    concat!("Encrypted on ", beebeeb_engine::device_word!(), " before anything syncs. Beebeeb can't read it."),
-    "One Beebeeb account for Drive, Pass, VPN, Chat and Mail.",
+    concat!(
+        "Encrypted on ",
+        beebeeb_engine::device_word!(),
+        " before anything syncs. Beebeeb can't read it."
+    ),
+    "One Beebeeb account for Drive and Pass.",
     "Stored in Europe.",
 ];
 
@@ -481,6 +485,48 @@ pub fn banner(
     alert: bool,
     t: &Theme,
 ) -> El {
+    banner_spaced(keys, tone_, icon, title, body, alert, BannerSpacing::AU, t)
+}
+
+/// A banner's side padding, icon size and the gap between icon and words.
+#[derive(Clone, Copy)]
+pub struct BannerSpacing {
+    pub pad: f32,
+    pub icon: f32,
+    pub gap: f32,
+    /// The body text style.
+    pub text: TextStyle,
+}
+
+impl BannerSpacing {
+    /// The sign-in screens: 13 / 16 / 10.
+    pub const AU: Self = Self {
+        pad: 13.0,
+        icon: 16.0,
+        gap: 10.0,
+        text: type_au::BANNER_TEXT,
+    };
+    /// The settings notice (A-password-1440): the words start 48 from the card edge, icon 20.
+    pub const SETTINGS: Self = Self {
+        pad: 16.0,
+        icon: 20.0,
+        gap: 12.0,
+        text: TextStyle::new(12.0, 400.0).lh(17.0),
+    };
+}
+
+/// [`banner`] with its own spacing.
+#[allow(clippy::too_many_arguments)]
+pub fn banner_spaced(
+    keys: &mut Keys,
+    tone_: Tone,
+    icon: &'static Icon,
+    title: Option<&str>,
+    body: Option<&str>,
+    alert: bool,
+    sp: BannerSpacing,
+    t: &Theme,
+) -> El {
     let key = keys.next("banner");
     let (mark, _, wash) = tone(tone_, t);
     let mut words = col().gap(2.0).grow(1.0).min_w(0.0);
@@ -493,7 +539,7 @@ pub fn banner(
     }
     if let Some(body) = body {
         words = words.child(
-            kit::label(format!("{key}-text"), body, type_au::BANNER_TEXT, t.text_secondary)
+            kit::label(format!("{key}-text"), body, sp.text, t.text_secondary)
                 .wrap()
                 .w_full(),
         );
@@ -507,13 +553,13 @@ pub fn banner(
             rune::LiveRegion::Polite
         })
         .w_full()
-        .px(13.0)
+        .px(sp.pad)
         .py(11.0)
-        .gap(10.0)
+        .gap(sp.gap)
         .items_start()
         .radius(13.0)
         .fill(wash)
-        .child(kit::glyph(format!("{key}-icon"), icon, 16.0, mark).mt(1.0))
+        .child(kit::glyph(format!("{key}-icon"), icon, sp.icon, mark).mt(1.0))
         .child(words)
 }
 
@@ -563,6 +609,22 @@ pub fn gate_text(edit: &TextEdit) -> Option<std::borrow::Cow<'_, str>> {
         (true, false) => Some(std::borrow::Cow::Owned("\u{2022}".repeat(edit.text.chars().count()))),
         (true, true) => None,
     }
+}
+
+/// A press on a field's well anywhere but on its text input (the padding at its edges, its icon, the gap after the icon)
+/// puts the keyboard in the input (fix-all 2, item 15c: a click on the lock icon at the left of the password field did
+/// not focus it). To a person's eye the whole well is the field; the input is only the part where the text goes. A
+/// transparent layer under the input takes that press: decoration for assistive technology (the input is the control),
+/// keyless (the frame gate compares keyed elements) and not a Tab stop (the input is: Tab order stays what it was).
+/// The eye at the end of the field is its own button and stays its own: it sits above the layer.
+pub(crate) fn press_focuses_input(input_key: &'static str) -> El {
+    el().a11y_hidden()
+        .tab_index(-1)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .cursor(rune::Cursor::Text)
+        .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| tx.focus(input_key, tx.focus_visible()))
 }
 
 /// A labelled one-line field. `input_key` is the text input's own key (focus, tests).
@@ -630,6 +692,8 @@ pub fn field(
         well.box_shadow(kit::ring_inset(t.separator))
             .focus_within_ring(3.5, 0.0, t.accent.alpha(0.30))
     };
+    // The whole well is the field: a press on its edges and its icon goes to the input (item 15c).
+    well = well.child(press_focuses_input(input_key));
     if let Some(icon) = spec.icon {
         well = well.child(kit::glyph(format!("{key}-icon"), icon, 16.0, t.text_tertiary));
     }

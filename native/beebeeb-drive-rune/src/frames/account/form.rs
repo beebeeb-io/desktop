@@ -55,6 +55,8 @@ pub enum Problem {
 
 pub struct Form {
     pub name: TextEdit,
+    /// The name Beebeeb has: Save waits until the field says another.
+    pub name_was: String,
     pub email: TextEdit,
     /// The current password (secure): change email, change password, delete the account.
     pub current: TextEdit,
@@ -107,6 +109,7 @@ impl Default for Form {
     fn default() -> Self {
         Self {
             name: TextEdit::new(""),
+            name_was: String::new(),
             email: TextEdit::new(""),
             current: secure(),
             new: secure(),
@@ -248,6 +251,7 @@ pub fn arrive(ui: &mut AccountUi) {
         Pane::Name => {
             let name = ui.source.as_deref().map(|s| s.identity().name).unwrap_or_default();
             type_in(&mut f.name, &name);
+            f.name_was = name.trim().to_string();
             focus(f, Some(NAME_KEY));
         }
         Pane::Email => {

@@ -10,9 +10,74 @@
 //! still decodes every byte that plays, confined); a file that is not an ISO media file, or one whose boxes do not
 //! add up, has no length here and waits for the helper's `Opened` as before.
 
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
-use super::{MAX_DURATION_MS, MediaBytes};
+use zeroize::Zeroizing;
+
+use super::{Clock, MAX_DURATION_MS, MediaBytes, MediaOpener, Net, Refusal, lock};
+
+/// How far the open and the first reads have come (win-13, cause 1 of win-06): shared between the thread that does
+/// them and the worker that shows them, so the file's size and the reads reach the screen before the helper starts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Progress {
+    /// `total` is 0 until the open answered.
+    pub(super) net: Net,
+    /// The wall-clock time the last step ended (the press, the open, a read).
+    pub(super) last_ms: u64,
+}
+
+/// An item's bytes whose reads are counted in a shared [`Progress`].
+struct Counted<'a> {
+    inner: &'a mut dyn MediaBytes,
+    progress: &'a Mutex<Progress>,
+    clock: &'a dyn Clock,
+}
+
+impl MediaBytes for Counted<'_> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&mut self, offset: u64, len: u32, cancel: &AtomicBool) -> Result<Zeroizing<Vec<u8>>, ()> {
+        let started = self.clock.now_ms();
+        let got = self.inner.read_at(offset, len, cancel);
+        let now = self.clock.now_ms();
+        let mut progress = lock(self.progress);
+        if got.is_ok() {
+            progress.net.record_read(offset, len, now.saturating_sub(started));
+        }
+        progress.last_ms = now;
+        got
+    }
+}
+
+/// Opens `file_id` and reads its two ends ([`prime_and_probe`]), saying each step in `progress`: the size as soon as
+/// the open answered, then each read. Runs on its own thread (a slow network can take minutes here), so the worker
+/// can show the size, say it waits for the network and give up at its limit meanwhile.
+pub(super) fn open_and_prime(
+    opener: &dyn MediaOpener,
+    file_id: &str,
+    clock: &dyn Clock,
+    progress: &Mutex<Progress>,
+    cancel: &AtomicBool,
+) -> Result<(Box<dyn MediaBytes>, Option<u64>), Refusal> {
+    let mut bytes = opener.open(file_id)?;
+    {
+        let mut shared = lock(progress);
+        shared.net = Net::new(bytes.len());
+        shared.last_ms = clock.now_ms();
+    }
+    let probed = prime_and_probe(
+        &mut Counted {
+            inner: bytes.as_mut(),
+            progress,
+            clock,
+        },
+        cancel,
+    );
+    Ok((bytes, probed))
+}
 
 /// The most boxes read at one level (the file's top level, the `moov`'s children).
 pub(super) const MAX_BOXES: u32 = 64;

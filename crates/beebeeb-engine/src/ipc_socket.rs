@@ -686,6 +686,9 @@ mod tests {
     mod macos_socket_cache;
     mod payload_contracts;
     mod root_payloads;
+    mod fp_listing_by_parent;
+    // A row with no name is never handed to Finder (the framework ends the extension on one).
+    mod nameless_items;
     // LD-0113 D2: the payload of a protected item.
     mod ld0113_protect;
     mod presentation_write;

@@ -117,6 +117,7 @@ pub(crate) fn doc_of(pages: u32, zoom: u16, at: u32) -> Body {
     view.zoom = zoom;
     let mut body = DocBody::new(view, "English (UK)");
     body.page = at;
+    body.fit = false;
     Body::Doc(body)
 }
 
@@ -138,7 +139,9 @@ pub(crate) fn asked_pages_of(log: &Log) -> Vec<u32> {
         .borrow()
         .iter()
         .filter_map(|p| match p {
-            OfficePicture::Page { page, .. } | OfficePicture::Tile { page, .. } => Some(*page),
+            OfficePicture::Page { page, .. }
+            | OfficePicture::Backdrop { page, .. }
+            | OfficePicture::Tile { page, .. } => Some(*page),
             _ => None,
         })
         .collect();
@@ -174,11 +177,9 @@ fn office_docs_asks_tiles_at_150_and_whole_pages_below() {
     let keys = log.pictures.borrow().clone();
     assert!(!keys.is_empty());
     assert!(
-        keys.iter().all(|k| matches!(
-            k,
-            OfficePicture::Tile { .. } | OfficePicture::Page { zoom_pct: 100, .. }
-        )),
-        "at 150 % tiles (and the held page at the lowest scale), never a whole page at 150 %: {keys:?}"
+        keys.iter()
+            .all(|k| matches!(k, OfficePicture::Tile { .. } | OfficePicture::Backdrop { .. })),
+        "at 150 % tiles (and the held page at the lowest scale, its own key), never a whole page at 150 %: {keys:?}"
     );
     assert!(
         keys.iter()

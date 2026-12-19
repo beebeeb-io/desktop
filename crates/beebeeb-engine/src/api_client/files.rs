@@ -9,6 +9,17 @@
 
 use super::*;
 
+/// The `Retry-After` of a response in whole seconds: delta-seconds, or an HTTP date as the time from `now`
+/// (a date already past is 0). `None` when absent or unreadable.
+fn retry_after_of(headers: &reqwest::header::HeaderMap, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(u64::try_from((at.with_timezone(&chrono::Utc) - now).num_seconds()).unwrap_or(0))
+}
+
 impl ApiClient {
     /// `GET /api/v1/files[?parent_id=...]` — returns the children of a
     /// folder (or the root if `parent_id` is `None`). Each entry is a
@@ -151,15 +162,30 @@ impl ApiClient {
     /// for video, a downscaled still for images). Decryption with the per-file
     /// key is the caller's job (see `EngineBridge::fetch_thumbnail_to_memory`).
     ///
-    /// A `404` (no thumbnail for this file / variant) surfaces as an `Err` via
-    /// `error_for_status`; the caller treats any error as "no thumbnail" and lets
-    /// Explorer fall back to the file-type icon.
+    /// A non-2xx (a `404`: no thumbnail for this file / variant) surfaces as an `Err` carrying
+    /// [`DesktopApiError::HttpStatus`]: the status and, for a 429, the `Retry-After` (seconds or HTTP date);
+    /// the caller treats any other error as "no thumbnail" and lets Explorer fall back to the file-type icon.
     pub async fn download_thumbnail(&self, file_id: &str, variant: &str) -> anyhow::Result<Vec<u8>> {
-        let url = self.thumbnail_url(FileId::new(file_id), variant);
+        // Waits out a running shared 429 pause first, but is sent once, not through `send_paced`: a 429 here must
+        // reach the preview fill with its wait (it backs off on its own), not be retried inside this call.
+        self.rate_pause.wait().await;
         let resp = self
-            .send_paced(&self.client, || self.client.get(&url))
-            .await?
-            .error_for_status()?;
+            .client
+            .get(self.thumbnail_url(FileId::new(file_id), variant))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after_secs = retry_after_of(resp.headers(), chrono::Utc::now());
+            let snippet: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
+            return Err(DesktopApiError::HttpStatus {
+                status,
+                snippet,
+                retry_after_secs,
+            }
+            .into());
+        }
         Ok(resp.bytes().await?.to_vec())
     }
 
@@ -318,7 +344,7 @@ impl ApiClient {
         let resp = match sent {
             Ok(resp) => resp,
             // The 429 (sent once, never replayed) stays an answer of the call, with the wait its body names.
-            Err(DesktopApiError::HttpStatus { status, snippet })
+            Err(DesktopApiError::HttpStatus { status, snippet, .. })
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
             {
                 let answer = beebeeb_core::auth_flow::HttpResponse::from_text(

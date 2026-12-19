@@ -19,7 +19,6 @@
 //! DW-0009 shows no file name anywhere, and it is in the capture-exclusion decision as a whole
 //! (`FrameGroup::Locked`, `shell::registry`).
 
-use crate::State;
 use crate::frames::GateNotice;
 use crate::shell::app::{Event, GateState, Screen};
 use crate::shell::host;
@@ -27,13 +26,14 @@ use crate::shell::registry::{FeedbackPolicy, Frame, FrameGroup};
 use crate::theme::icons_settings as ic;
 use crate::theme::scale::{self, space};
 use crate::theme::tokens::{self, Theme};
-use crate::ui::button::{ButtonState, Size, Variant, button as ui_button, keys};
+use crate::ui::button::{button as ui_button, keys, ButtonState, Size, Variant};
 use crate::ui::settings_dialog::DIALOG_TITLE;
 use crate::ui::sidebar::{self, Standing};
 use crate::ui::status_bar::{self, Dot};
 use crate::ui::toolbar::{self, Closed};
 use crate::ui::{caption, kit};
-use rune::{Align, Cx, El, Icon, TextStyle, col, el, row};
+use crate::State;
+use rune::{col, el, row, Align, Cx, El, Icon, TextStyle};
 
 pub const CHECK_PLAN: &str = "check-plan";
 pub const SIGN_OUT: &str = "sign-out";
@@ -189,7 +189,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
 /// DW-0009: "Beebeeb is locked", and Unlock, which starts Windows Hello again. `said`: Windows Hello's last
 /// answer, when it was not a yes; "Use your password" shows with it, never before (the board's frame has one
 /// button).
-fn locked(said: Option<super::lock::Said>, t: &Theme) -> El {
+fn locked(password: bool, t: &Theme) -> El {
     let mut block = col().key("gate").items_center().gap(space::S8);
     for child in head(&ic::PADLOCK, "Beebeeb is locked", "Unlock to see your files.", false, t) {
         block = block.child(child);
@@ -207,7 +207,9 @@ fn locked(said: Option<super::lock::Said>, t: &Theme) -> El {
         .autofocus()
         .on_press_tx(super::act(super::Ui::unlock_screen)),
     );
-    if said.is_some() {
+    // Always drawn: Touch ID may never answer (lid closed, remote session) or end in "Use Password".
+    // (Not on the cover: no screen lock holds the window yet, and the press would ask nothing.)
+    if password {
         actions = actions.child(
             button(
                 USE_PASSWORD_KEY,
@@ -348,7 +350,7 @@ fn drawn(s: &State, cx: &mut Cx<State>, is_locked: bool) -> El {
             if s.shell.away.sign_in_offered() && current_gate != GateState::Locked {
                 cover_sign_in(&t)
             } else {
-                locked(lock_said, &t)
+                locked(current_gate == GateState::Locked, &t)
             },
             locked_line(s.shell.sync_runs()),
             Dot::Busy,

@@ -38,6 +38,10 @@ fn setup() -> (
                 Reply::json(200, serde_json::json!({}))
             };
         }
+        // Put back from the trash (fix-all 2, item 12's restore).
+        if route.starts_with("POST /api/v1/files/") && route.ends_with("/restore") {
+            return Reply::json(200, serde_json::json!({}));
+        }
         Reply::error(404, "not_found")
     }));
     let state_dir = crate::state_paths::init_for_test();
@@ -99,4 +103,55 @@ fn a_trash_the_server_refused_leaves_the_local_row_in_files() {
     let (_api, engine, db, _dir, turn) = setup();
     assert!(engine.trash_items_for(turn, &[REFUSED]).is_err());
     assert_eq!(db.get_file(REFUSED).unwrap().unwrap().status, FileStatus::CloudOnly);
+}
+
+/// Fix-all 2, item 12 (a Mac): a trash and a restore of the Files window tell Finder at once, through the working set
+/// and the folder the item is in and the trash, and a restore takes the row out of the trash view at once (the
+/// re-snapshot it asks for is the safety net, not the way the list and Finder learn of it).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_trash_and_a_restore_tell_finder_at_once() {
+    use crate::file_provider_port::{Container, FinderCopiesPort, with_port};
+    let (_api, engine, db, _dir, turn) = setup();
+    // `GONE` lives in a folder, as a person's file does.
+    let folder = "b0000000-0000-4000-8000-000000000810";
+    let entry = FileEntry {
+        file_id: folder.into(),
+        path: "docs".into(),
+        status: FileStatus::CloudOnly,
+        size_bytes: 0,
+        modified_at: 1_794_000_000,
+        content_hash: None,
+        remote_updated_at: 1_794_000_000,
+        parent_id: None,
+        item_kind: ItemKind::Folder,
+    };
+    db.upsert_file_with_contract(&entry, |c| c.item_kind = ItemKind::Folder)
+        .unwrap();
+    let mut gone = db.get_file(GONE).unwrap().unwrap();
+    gone.path = "docs/gone.txt".into();
+    db.upsert_file_with_contract(&gone, |c| c.parent_id = Some(folder.into()))
+        .unwrap();
+
+    let port = std::sync::Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || engine.trash_items_for(turn, &[GONE]).unwrap());
+    assert_eq!(db.get_file(GONE).unwrap().unwrap().status, FileStatus::Trashing);
+    assert_eq!(port.signals(), 1, "the working set, told from the call");
+    assert_eq!(
+        port.containers(),
+        vec![Container::Folder(folder.into()), Container::Trash]
+    );
+
+    let port = std::sync::Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || engine.restore_items_for(turn, &[GONE]).unwrap());
+    assert_eq!(
+        db.get_file(GONE).unwrap().unwrap().status,
+        FileStatus::CloudOnly,
+        "out of the trash view at once"
+    );
+    assert_eq!(port.signals(), 1);
+    assert_eq!(
+        port.containers(),
+        vec![Container::Folder(folder.into()), Container::Trash]
+    );
 }

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Win-16: a row the downloaded figure counts. The same rule as the lists Free up space and the limit pick from:
+/// a file whose row says it is on this computer (`local`), with its bytes counted. A row that left `local` (made
+/// online only, a fetch that did not land whole) is not counted, whatever `cache_bytes` it still holds.
+const DOWNLOADED_FILE: &str = "cache_bytes > 0 AND cache_path IS NOT NULL AND status = 'local' AND item_kind = 'file'";
+
+/// A row kept on this computer: its own pin, or the pin it inherits.
+const PINNED_SQL: &str = "pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned')";
+
 impl StateDb {
     /// Task 2240: sizes this connection's page cache to the DB ([`page_cache_limit_kib`]) and returns the limit in KiB.
     /// Only the Windows scan calls it, on the engine's long-lived connection, at the start of every pass (D1, D3): with
@@ -166,6 +174,50 @@ impl StateDb {
         )?;
         Ok(())
     }
+    /// Win-16: the files the downloaded limit makes online only on Windows, oldest opened first, until what the
+    /// unpinned figure ([`Self::cache_bytes_by_effective_pin`]) counts is at most `max_unpinned_cache_bytes`:
+    /// `(file_id, path, size_bytes)`, as [`Self::unpinned_local_files_for_dehydration`] gives them. Reads only:
+    /// Free up space's own guards decide each file and record what it freed. A file opened at or after
+    /// `opened_before` is left out: a fetch may still be writing its bytes.
+    pub fn unpinned_local_files_over_limit(
+        &self,
+        max_unpinned_cache_bytes: i64,
+        opened_before: i64,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut total: i64 = conn.query_row(
+            &format!("SELECT COALESCE(SUM(cache_bytes), 0) FROM files WHERE {DOWNLOADED_FILE} AND NOT ({PINNED_SQL})"),
+            [],
+            |row| row.get(0),
+        )?;
+        let max = max_unpinned_cache_bytes.max(0);
+        if total <= max {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT file_id, path, size_bytes, cache_bytes FROM files
+             WHERE {DOWNLOADED_FILE} AND NOT ({PINNED_SQL}) AND last_opened_at < ?1
+             ORDER BY last_opened_at ASC, modified_at ASC, file_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![opened_before], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut picked = Vec::new();
+        for row in rows {
+            if total <= max {
+                break;
+            }
+            let (file_id, path, size_bytes, cache_bytes) = row?;
+            total = total.saturating_sub(cache_bytes);
+            picked.push((file_id, path, size_bytes));
+        }
+        Ok(picked)
+    }
     pub fn cache_bytes_by_effective_pin(&self, pinned: impl Into<Pinned>) -> Result<i64> {
         let pinned: Pinned = pinned.into();
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -179,8 +231,7 @@ impl StateDb {
                 "
                 SELECT COALESCE(SUM(cache_bytes), 0)
                 FROM files
-                WHERE cache_bytes > 0
-                  AND cache_path IS NOT NULL
+                WHERE {DOWNLOADED_FILE}
                   AND ({predicate})
                 "
             ),
@@ -192,13 +243,7 @@ impl StateDb {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
         let mut total: i64 = tx.query_row(
-            "
-            SELECT COALESCE(SUM(cache_bytes), 0)
-            FROM files
-            WHERE cache_bytes > 0
-              AND cache_path IS NOT NULL
-              AND NOT (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))
-            ",
+            &format!("SELECT COALESCE(SUM(cache_bytes), 0) FROM files WHERE {DOWNLOADED_FILE} AND NOT ({PINNED_SQL})"),
             [],
             |row| row.get(0),
         )?;

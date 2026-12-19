@@ -64,6 +64,41 @@ fn office_docs_wheel_moves_the_stage_and_the_page_in_view() {
     assert!(measured(&rt).abs() < 0.6);
 }
 
+/// Fix-all 2, item 7b: a lock of the screen draws the lock screen in the window's place and the stage is mounted again
+/// from the top when it goes. The place the person was at is kept at the lock and the stage goes back to it, once: the
+/// state does not take the fresh mount's top for where the person scrolled to, and a scroll after it moves the state again.
+#[test]
+fn office_docs_a_lock_of_the_screen_keeps_the_place_and_the_stage_goes_back_to_it_once() {
+    let (mut rt, _log) = live_runtime(doc_of(60, 100, 1), 1.0, None);
+    wheel(&mut rt, -900.0);
+    assert!((measured(&rt) - 900.0).abs() < 0.6, "scrolled: {}", measured(&rt));
+    assert_eq!(doc(&mut rt).page, 2);
+    // The shell's edge at the lock keeps the place.
+    rt.update(|s, _| viewers::doc_mut(s).expect("a document").keep_place());
+    assert!((doc(&mut rt).restore.expect("a place to go back to") - 900.0).abs() < 0.6);
+    // The stage is at the top, as it is when it is mounted again: what the layout reports then is not the person's
+    // scroll (the state keeps the place), and the layout pass the mount brings (here: the window's size changed, which
+    // runs the stage's layout hook as a first layout does) puts the stage back where it stood.
+    wheel(&mut rt, 900.0);
+    assert!(measured(&rt).abs() < 0.6, "the stage is at the top: {}", measured(&rt));
+    assert!((doc(&mut rt).scroll_y - 900.0).abs() < 0.6, "and the state kept the place");
+    rt.set_viewport((1278.0, 780.0), 1.0);
+    settle(&mut rt);
+    assert!(
+        (measured(&rt) - 900.0).abs() < 0.6,
+        "the stage went back to where it stood: {}",
+        measured(&rt)
+    );
+    let d = doc(&mut rt);
+    assert!((d.scroll_y - 900.0).abs() < 0.6, "the state kept the place: {}", d.scroll_y);
+    assert_eq!(d.page, 2, "and the page in view");
+    assert_eq!(d.restore, None, "once");
+    // After it the state follows the stage again.
+    wheel(&mut rt, 900.0);
+    assert!(measured(&rt).abs() < 0.6, "scrolled back up: {}", measured(&rt));
+    assert!(doc(&mut rt).scroll_y.abs() < 0.6, "the state follows");
+}
+
 #[test]
 fn office_docs_a_small_scroll_runs_no_view() {
     let (mut rt, _log) = live_runtime(doc_of(60, 100, 1), 1.0, None);

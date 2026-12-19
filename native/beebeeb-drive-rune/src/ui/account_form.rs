@@ -1,3 +1,4 @@
+#![allow(dead_code)] // set-23 deletes this old kit
 //! The forms of the account sections (`.au-set`, DW-A58 to DW-A83): what a page with a field,
 //! a code, a secret or a result is made of.
 //!
@@ -76,6 +77,44 @@ pub fn field(
     t: &Theme,
 ) -> El {
     let key = format!("field-{index}");
+    let well = bare_field(index, spec, edit, on_edit, t);
+    let mut wrap = col().key(format!("{key}-wrap")).w_full().gap(6.0).child(
+        kit::label(
+            format!("{key}-label"),
+            spec.label,
+            type_au::FIELD_LABEL,
+            t.text_secondary,
+        )
+        .a11y_hidden()
+        .mx(2.0),
+    );
+    wrap = wrap.child(well);
+    if let Some(message) = spec.message {
+        wrap = wrap.child(
+            kit::label(
+                format!("{key}-msg"),
+                message,
+                type_au::FIELD_MSG,
+                if spec.error { au::red_text(t) } else { t.text_tertiary },
+            )
+            .role(if spec.error { "alert" } else { "note" })
+            .wrap()
+            .mx(4.0),
+        );
+    }
+    wrap
+}
+
+/// The field alone, [`field`] without its label above and its message below: for a row of the settings grid whose
+/// title is the label (`End::FieldNarrow`). It is as wide as its parent; keys `field-<N>`, `-icon`, `-value`, `-caret`.
+pub fn bare_field(
+    index: usize,
+    spec: &Field<'_>,
+    edit: &TextEdit,
+    on_edit: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static,
+    t: &Theme,
+) -> El {
+    let key = format!("field-{index}");
     let hidden = edit.is_secure() && !edit.is_revealed();
     let style = if hidden {
         type_au::FIELD_SECURE
@@ -132,6 +171,8 @@ pub fn field(
             .border(1.0, Color::TRANSPARENT)
             .box_shadow(kit::ring_inset(t.separator))
     };
+    // The whole well is the field: a press on its edges and its icon goes to the input (item 15c).
+    well = well.child(au::press_focuses_input(spec.input_key));
     if let Some(icon) = spec.icon {
         well = well.child(kit::glyph(format!("{key}-icon"), icon, 16.0, t.text_tertiary));
     }
@@ -180,32 +221,7 @@ pub fn field(
             );
         }
     }
-    well = well.child(inner);
-    let mut wrap = col().key(format!("{key}-wrap")).w_full().gap(6.0).child(
-        kit::label(
-            format!("{key}-label"),
-            spec.label,
-            type_au::FIELD_LABEL,
-            t.text_secondary,
-        )
-        .a11y_hidden()
-        .mx(2.0),
-    );
-    wrap = wrap.child(well);
-    if let Some(message) = spec.message {
-        wrap = wrap.child(
-            kit::label(
-                format!("{key}-msg"),
-                message,
-                type_au::FIELD_MSG,
-                if spec.error { au::red_text(t) } else { t.text_tertiary },
-            )
-            .role(if spec.error { "alert" } else { "note" })
-            .wrap()
-            .mx(4.0),
-        );
-    }
-    wrap
+    well.child(inner)
 }
 
 /// The strength line under the new password (`.kit-strength`): four bars, `bars` of them

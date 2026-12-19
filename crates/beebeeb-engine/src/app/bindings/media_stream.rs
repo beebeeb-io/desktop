@@ -71,6 +71,7 @@ use crate::app::{CredentialStores, Engine};
 use crate::download_pin::{PinLost, VersionGone};
 use crate::engine_bridge::{EngineBridge, EngineError};
 use crate::state_db::FileStatus;
+use crate::transfer_progress::FirstList;
 
 #[cfg(test)]
 #[path = "media_stream_tests.rs"]
@@ -99,6 +100,10 @@ const ASK_EVERY: Duration = Duration::from_millis(50);
 /// How long an open whose metadata read answered "not found" waits before it asks once more (the file list being
 /// rebuilt on this PC, or a folder above it being moved, answers that for a moment).
 const OPEN_AGAIN_AFTER: Duration = Duration::from_millis(750);
+/// How long an open keeps asking again while the account's file list is still coming in on this PC (win-13: a fresh
+/// list took more than 20 s, and the one ask again after [`OPEN_AGAIN_AFTER`] failed the video). The player gives up
+/// on its open at 60 s too (`media::player::OPENING_LIMIT_MS`, native).
+const OPEN_AGAIN_FOR: Duration = Duration::from_secs(60);
 /// How often the worker of an idle reader asks whether its session ended (a lock wipes the reader within this).
 const WATCH_EVERY: Duration = Duration::from_millis(250);
 /// What a chunk costs on the wire beyond its plaintext (nonce and tag), defined once in core.
@@ -378,6 +383,41 @@ impl fmt::Debug for MediaReader {
     }
 }
 
+/// `plan`, asked again after `wait` when it answers "not found": once whatever happens (RE3-b), then again while
+/// `listing` says the file list is still coming in, until `limit` passed since the first answer. Any other answer
+/// ends it (a session change answers "not signed in").
+fn plan_again_while_listing(
+    plan: &(dyn Fn() -> Result<Network, OpenFileError> + Send + Sync),
+    listing: &dyn Fn() -> bool,
+    wait: Duration,
+    limit: Duration,
+) -> Result<Network, OpenFileError> {
+    match plan() {
+        Err(OpenFileError::NotFound) => {}
+        other => return other,
+    }
+    tracing::warn!(branch = "metadata", "media open: not found, asked once more");
+    let started = std::time::Instant::now();
+    let mut asked = 1u32;
+    loop {
+        std::thread::sleep(wait);
+        asked += 1;
+        match plan() {
+            Err(OpenFileError::NotFound) => {}
+            other => {
+                if asked > 2 {
+                    tracing::info!(asked, "media open: found while the file list came in");
+                }
+                return other;
+            }
+        }
+        if !listing() || started.elapsed() >= limit {
+            tracing::warn!(branch = "metadata again", asked, "media open: not found");
+            return Err(OpenFileError::NotFound);
+        }
+    }
+}
+
 /// A refusal of the open, as a read answers it.
 fn from_open(error: OpenFileError) -> MediaReadError {
     match error {
@@ -423,19 +463,14 @@ impl<C: CredentialStores> Engine<C> {
         let (origin, len, network) = match &local {
             Some(local) => (MediaOrigin::ThisPc, local.len, None),
             None => {
-                let network = match (host.plan)() {
-                    // RE3-b: a "not found" while the file list is rebuilt is asked once more, a moment later.
-                    Err(OpenFileError::NotFound) => {
-                        tracing::warn!(branch = "metadata", "media open: not found, asked once more");
-                        std::thread::sleep(OPEN_AGAIN_AFTER);
-                        (host.plan)().inspect_err(|error| {
-                            if *error == OpenFileError::NotFound {
-                                tracing::warn!(branch = "metadata again", "media open: not found");
-                            }
-                        })?
-                    }
-                    other => other?,
-                };
+                // RE3-b: a "not found" while the file list is rebuilt is asked once more, a moment later; win-13: and
+                // again while the account's file list is still coming in, for at most [`OPEN_AGAIN_FOR`].
+                let network = plan_again_while_listing(
+                    &*host.plan,
+                    &|| self.first_listing().is_some() || self.first_list() != FirstList::Here,
+                    OPEN_AGAIN_AFTER,
+                    OPEN_AGAIN_FOR,
+                )?;
                 (MediaOrigin::Beebeeb, network.len, Some(Arc::new(network)))
             }
         };

@@ -46,8 +46,15 @@ impl Prompts {
     }
 }
 
+/// App lock is off until the person turns it on (win-22, the owner 12-15); turning it on asks nothing. For the tests of a
+/// lock that is on.
+fn lock_on(engine: &TestEngine) {
+    engine.set_app_lock_for(engine.session_turn(), true, None).unwrap();
+}
+
 fn with_prompts(server: &Server) -> (TestEngine, Source, Prompts) {
     let engine = signed_in(server);
+    lock_on(&engine);
     let prompts = Prompts::default();
     let mut source = Source::new(engine.clone()).with_hello(Box::new(prompts.clone()));
     opened(&mut source, Pane::Security);
@@ -73,14 +80,13 @@ fn the_switch_says_the_engines_value_and_nothing_before_it_answered() {
         "not known before the engine answered"
     );
     opened(&mut source, Pane::Security);
-    // On (the default), and the delay with no entry stored: five minutes (decision 2519), in the menu's words.
-    assert_eq!(source.security_facts().app_lock, Some((true, "5 min".to_string())));
-    engine
-        .set_app_lock_for(engine.session_turn(), false, Some(AppLockProof::PlatformVerified))
-        .unwrap();
+    // Off (the default for a person who never chose, win-22), and the delay with no entry stored: five minutes
+    // (decision 2519), in the menu's words.
+    assert_eq!(source.security_facts().app_lock, Some((false, "5 min".to_string())));
+    lock_on(&engine);
     source.closed();
     opened(&mut source, Pane::Security);
-    assert_eq!(switch(&source), Some(false), "read again when the page opens");
+    assert_eq!(switch(&source), Some(true), "read again when the page opens");
 }
 
 #[test]
@@ -141,6 +147,7 @@ fn turning_it_on_asks_nothing() {
 fn a_pc_without_a_prompt_keeps_it_on_and_says_why() {
     let server = server();
     let engine = signed_in(&server);
+    lock_on(&engine);
     let mut source = Source::new(engine.clone());
     opened(&mut source, Pane::Security);
     source.set_app_lock(false);
@@ -256,6 +263,7 @@ fn with_app_lock_off_no_delay_is_set() {
 fn a_longer_delay_on_a_pc_without_a_prompt_is_not_changed_and_says_why() {
     let server = server();
     let engine = signed_in(&server);
+    lock_on(&engine);
     let mut source = Source::new(engine.clone());
     opened(&mut source, Pane::Security);
     source.set_lock_after("60 min");
@@ -289,6 +297,7 @@ fn a_stored_delay_the_menu_does_not_have_is_drawn_as_not_known() {
     let engine = Arc::new(Engine::open(&TEST, config, host, credentials.clone()).expect("the engine opens"));
     engine.restore();
     sign_in(&engine, &server.people[0]);
+    lock_on(&engine);
     credentials
         .store_for("account-test-slot")
         .save_lock_flag(LockFlag::LockAfter, b"86400")
@@ -385,3 +394,43 @@ fn no_answer_after_cancel_reaches_the_app_lock() {
 /// "Use your password" (no board frame: D-2).
 #[path = "app_lock_password_tests.rs"]
 mod password;
+
+/// Fix-all 2, item 7a: the start says what the app lock decided, for the real-app lane's stderr and file log: whether this
+/// Mac can confirm by touch, whether the lock is on, whether that is the rule's default or the person's own choice,
+/// and the delay. Nothing is asked and nothing is written for it.
+#[test]
+fn the_start_says_what_the_app_lock_decided_and_where_it_came_from() {
+    use crate::engine_host::app_lock::log_decision;
+    use crate::engine_host::lock_log::take_lines;
+    let server = server();
+    let engine = signed_in(&server);
+    let turn = engine.session_turn();
+    let _ = take_lines();
+    {
+        let _no_touch = crate::shell::biometrics::force(false);
+        log_decision(&engine);
+    }
+    assert_eq!(
+        take_lines(),
+        ["app lock: biometrics=no lock=off source=default after=5 min"],
+        "never chosen: the default, off (win-22), and no Touch ID on this Mac"
+    );
+    // The person switched it on themselves: the same words for the lock, a different source.
+    engine.set_app_lock_for(turn, true, None).unwrap();
+    {
+        let _touch = crate::shell::biometrics::force(true);
+        log_decision(&engine);
+    }
+    assert_eq!(
+        take_lines(),
+        ["app lock: biometrics=yes lock=on source=person after=5 min"]
+    );
+    engine
+        .set_app_lock_for(turn, false, Some(AppLockProof::PlatformVerified))
+        .unwrap();
+    log_decision(&engine);
+    assert_eq!(
+        take_lines(),
+        ["app lock: biometrics=yes lock=off source=person after=5 min"]
+    );
+}

@@ -28,6 +28,33 @@ pub const PREFIX: &str = "beebeeb-unit-";
 /// How old a sandbox left by an earlier test process must be before the next run removes it.
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Raise this process's soft fd limit to the hard limit, once. One started engine holds a handful of fds, but the
+/// lib's tests run one engine per thread in parallel and Linux's default soft limit is 1024: past it the engine's
+/// runtime cannot start ("could not start the engine's runtime"). A no-op off unix; a failure leaves the limit.
+pub fn raise_fd_limit() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: getrlimit/setrlimit on a local struct.
+            unsafe {
+                let mut lim: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                    // macOS rejects a soft limit above OPEN_MAX even when the hard one is unlimited.
+                    #[cfg(target_os = "macos")]
+                    let want = lim.rlim_max.min(10_240);
+                    #[cfg(not(target_os = "macos"))]
+                    let want = lim.rlim_max;
+                    if want > lim.rlim_cur {
+                        lim.rlim_cur = want;
+                        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// The directory `<test binary dir>/beebeeb-unit-<pid>/<name>`, created. Empty at the start of
 /// every test process.
 pub fn dir(name: &str) -> Result<PathBuf, String> {

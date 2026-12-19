@@ -3,14 +3,15 @@
 //!
 //! Keys: `banner`, `banner-icon`, `banner-text` (the sentence's box; its figures are
 //! `banner-figure-<i>`), and where drawn `banner-action`, `banner-action-label`,
-//! `banner-dismiss`, `banner-dismiss-icon`.
+//! `banner-dismiss`, `banner-dismiss-icon`. A notice of several paragraphs ([`banner_paragraphs`]) has
+//! `banner-text-box` and `banner-text-<i>` instead of `banner-text`.
 //!
 //! It is a status (`role="status"` on the board): read when there is a pause, never an alert.
 
 use crate::State;
 use crate::theme::tokens::Theme;
 use rune::tok::Family;
-use rune::{Color, El, Icon, Key, KeyEvent, LiveRegion, TextStyle, Tx, el, oklch, row};
+use rune::{Color, El, Icon, Key, KeyEvent, LiveRegion, TextStyle, Tx, col, el, oklch, row};
 
 use super::button::{self as btn, ButtonKeys, ButtonState, Size, Variant};
 use super::{global_icons, kit};
@@ -127,11 +128,60 @@ pub fn runs_line(key: &str, figure: &str, runs: &[Run], words: TextStyle, figure
 
 /// The banner, as wide as the content area less its 14 pt margins, 10 pt under the toolbar.
 pub fn banner(b: &Banner, t: &Theme) -> El {
+    let text = runs_line("banner-text", "banner-figure", b.runs, TEXT, FIGURE, t.text_secondary)
+        .grow(1.0)
+        .min_w(0.0);
+    frame(b, sentence(b.runs), text, false, t)
+}
+
+/// What assistive technology reads of paragraphs: one after the other, a space between.
+pub fn paragraphs_label(runs: &[Run]) -> String {
+    runs.iter()
+        .map(|run| match run {
+            Run::Words(s) | Run::Figure(s) => s.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// [`banner`] for a notice with more to say than one sentence (what is wrong, what it means, what to do): each
+/// run is a paragraph of its own, one under another, and wraps at the banner's width instead of being cut. The
+/// glyph and the button stand at the top, beside the first paragraph. Same wash, glyph, button and cross.
+/// Keys: as [`banner`], with `banner-text-<i>` for paragraph `i`.
+pub fn banner_paragraphs(b: &Banner, t: &Theme) -> El {
+    let label = paragraphs_label(b.runs);
+    // The same one text element for assistive technology as `runs_line` makes (a Text's UIA Name is its value); the
+    // paragraphs inside stay out of the tree so the notice is not read twice.
+    let mut text = col()
+        .key("banner-text-box")
+        .role("text")
+        .label(label.clone())
+        .a11y_value(label.clone())
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0);
+    for (i, run) in b.runs.iter().enumerate() {
+        let (words, style) = match run {
+            Run::Words(s) => (s, TEXT),
+            Run::Figure(s) => (s, FIGURE),
+        };
+        text = text.child(
+            kit::label(format!("banner-text-{i}"), words.clone(), style, t.text_secondary)
+                .wrap()
+                .a11y_hidden(),
+        );
+    }
+    frame(b, label, text, true, t)
+}
+
+/// The banner's wash, glyph, button and cross around `text`. `label` is what assistive technology reads; `top`:
+/// the glyph and the button stand at the top of a text of several lines, not in the middle of it.
+fn frame(b: &Banner, label: String, text: El, top: bool, t: &Theme) -> El {
     let (wash, mark) = tone(b.tone, t);
     let mut out = row()
         .key("banner")
         .role("status")
-        .label(sentence(b.runs))
+        .label(label)
         .live_region(LiveRegion::Polite)
         .mt(10.0)
         .mx(14.0)
@@ -140,15 +190,10 @@ pub fn banner(b: &Banner, t: &Theme) -> El {
         .pl(12.0)
         .pr(10.0)
         .gap(10.0)
-        .items_center()
         .radius(10.0)
-        .fill(wash)
-        .child(kit::glyph("banner-icon", b.icon, 16.0, mark))
-        .child(
-            runs_line("banner-text", "banner-figure", b.runs, TEXT, FIGURE, t.text_secondary)
-                .grow(1.0)
-                .min_w(0.0),
-        );
+        .fill(wash);
+    out = if top { out.items_start() } else { out.items_center() };
+    out = out.child(kit::glyph("banner-icon", b.icon, 16.0, mark)).child(text);
     if let Some((word, run)) = b.action {
         // `.kit-btn.kit-btn-sm`, outlined.
         out = out.child(pressable(

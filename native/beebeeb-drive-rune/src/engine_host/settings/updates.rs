@@ -363,6 +363,95 @@ fn busy(state: &State) -> bool {
     )
 }
 
+/// Fixed words for the updater's log (no path, no URL, no server words: only a status number).
+pub(crate) const LOG_NO_UPDATER_TEST: &str = "updater: no updater: test build";
+pub(crate) const LOG_NO_UPDATER_NOT_RELEASE: &str = "updater: no updater: not a release build";
+
+/// The line for a build that has no updater (a test build, or a build that is not a release).
+pub(crate) fn no_updater_words() -> &'static str {
+    if cfg!(test) { LOG_NO_UPDATER_TEST } else { LOG_NO_UPDATER_NOT_RELEASE }
+}
+
+/// Where the channel a start used came from.
+#[cfg(any(windows, test))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> &'static str {
+    match config {
+        Some(c) if built.is_some() && c.installed_release_channel.is_none() => "this build's channel",
+        Some(_) => "the settings file",
+        None => "the default",
+    }
+}
+
+/// The start line of a build with an updater, or of one that has none (`NotARelease`).
+#[cfg(any(windows, test))]
+pub(crate) fn setup_words(setup: &ReleaseSetup, version: Option<&str>, channel: Channel, origin: &str) -> String {
+    match setup {
+        ReleaseSetup::NotARelease => no_updater_words().to_string(),
+        ReleaseSetup::Broken => "updater: could not start".to_string(),
+        ReleaseSetup::Ready { .. } => format!(
+            "updater: started, version {}, channel {} (from {origin})",
+            version.unwrap_or("unknown"),
+            line(channel).as_str()
+        ),
+    }
+}
+
+fn failure_words(failure: Failure) -> String {
+    match failure {
+        Failure::Offline => "no answer from the release server".to_string(),
+        Failure::ServerStatus(404) => "nothing published on this channel (status 404)".to_string(),
+        Failure::ServerStatus(n) => format!("the release server answered with status {n}"),
+        Failure::Refused(r) => format!("refused: {r:?}"),
+        Failure::WrongSize => "wrong size".to_string(),
+        Failure::BadSignature => "not the signed file".to_string(),
+        Failure::DownloadInterrupted { .. } => "download interrupted".to_string(),
+        Failure::DowngradeChanged => "the older version on offer changed".to_string(),
+        Failure::Disk => "could not write to disk".to_string(),
+        Failure::EngineStillRunning => "sync did not stop".to_string(),
+        Failure::InstallerDidNotStart => "the installer did not start".to_string(),
+        Failure::InstallUnsupported => "installing in place is not supported".to_string(),
+        Failure::DownloadPageDidNotOpen => "the download page did not open".to_string(),
+    }
+}
+
+/// The line when the worker takes `event` up: a check (its channel, by a person or in the background), a download,
+/// the hand-off.
+pub(crate) fn start_words(event: &Event) -> Option<String> {
+    match event {
+        Event::Check { channel, intent } => Some(format!(
+            "updater: check started, channel {}, {}",
+            channel.as_str(),
+            if *intent == Intent::Manual { "by a person" } else { "in the background" }
+        )),
+        Event::Download => Some("updater: download started".to_string()),
+        Event::Apply => Some("updater: handing off to the installer".to_string()),
+        _ => None,
+    }
+}
+
+/// The line when `event` settled in `state`.
+pub(crate) fn end_words(event: &Event, state: &State) -> Option<String> {
+    match (event, state) {
+        (Event::Check { .. }, State::UpToDate { .. }) => Some("updater: check ended, up to date".to_string()),
+        (Event::Check { .. }, State::Available { offer }) => {
+            Some(format!("updater: check ended, update offered, version {}", offer.version))
+        }
+        (Event::Check { .. }, State::Failed { failure, .. }) => {
+            Some(format!("updater: check ended, failed: {}", failure_words(*failure)))
+        }
+        (Event::Download, State::ReadyToRestart { .. }) => Some("updater: download ended, signature checked".to_string()),
+        (Event::Download, State::Failed { failure, .. }) => {
+            Some(format!("updater: download ended, failed: {}", failure_words(*failure)))
+        }
+        (Event::Apply, State::Restarting { .. }) => Some("updater: the installer started".to_string()),
+        (Event::Apply, State::Failed { failure, .. }) => {
+            Some(format!("updater: hand-off failed: {}", failure_words(*failure)))
+        }
+        _ => None,
+    }
+}
+
 #[path = "updates_worker.rs"]
 mod worker;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -395,7 +484,14 @@ impl UpdatesPart {
             let (channel, from) = channels(config, built_channel());
             let folder = rune::dirs::AppDirs::new(crate::shell::identity::AppIdentity::CURRENT.state_dir_id())
                 .map(|dirs| crate::shell::local_data_of(&dirs, "windows"));
-            match release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder) {
+            let setup = release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder);
+            log(setup_words(
+                &setup,
+                option_env!("BEEBEEB_RELEASE_VERSION"),
+                channel,
+                channel_origin(config, built_channel()),
+            ));
+            match setup {
                 ReleaseSetup::NotARelease => None,
                 ReleaseSetup::Broken => {
                     log("settings: this release build could not set its updater up");
@@ -455,6 +551,7 @@ impl UpdatesPart {
         #[cfg(not(any(all(windows, not(test)), all(target_os = "macos", not(test)))))]
         {
             let _ = (engine, identity, config);
+            log(no_updater_words());
             None
         }
     }

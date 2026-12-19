@@ -57,3 +57,42 @@ pub struct BandwidthSample {
     /// Duration of the measurement window (seconds).
     pub period_secs: u32,
 }
+
+/// A save of one file that is staged on this computer and waiting for its upload: the held write's queued op and the
+/// staged copy it carries ([`StateDb::staged_save_source`]). A `{:?}` prints numbers, never the copy's place or the
+/// op's metadata.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StagedSaveSource {
+    /// The queued op that sends it.
+    pub op_id: String,
+    /// The write the file holds (`files.held_write_id`): the op carries the same id.
+    pub write_id: String,
+    /// The version the op is sent over now (0: none, a create's): see [`StateDb::staged_save_source`].
+    pub base: i64,
+    /// The held write's `b`, the base its token names (-1 when none was recorded): the token is
+    /// `{token_base}:w{write_id}`.
+    pub token_base: i64,
+    /// Where the staged copy is.
+    pub payload_path: String,
+    /// The op's attempts are used up: nothing sends it until the person settles it.
+    pub parked: bool,
+    /// Unix seconds the save was queued.
+    pub queued_at: i64,
+    /// The op's metadata, as it was queued with (the staged copy's length, whether it is sealed): what the reader of
+    /// the staged copy checks it against.
+    pub metadata: Option<serde_json::Value>,
+    /// The version the file's row holds now.
+    pub current_version: i64,
+}
+
+impl std::fmt::Debug for StagedSaveSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedSaveSource")
+            .field("base", &self.base)
+            .field("token_base", &self.token_base)
+            .field("parked", &self.parked)
+            .field("queued_at", &self.queued_at)
+            .field("current_version", &self.current_version)
+            .finish_non_exhaustive()
+    }
+}

@@ -52,6 +52,13 @@ impl Platform for MacPlatform {
     fn file_provider(&self) -> Option<std::sync::Arc<dyn beebeeb_engine::file_provider_port::FileProviderPort>> {
         Some(std::sync::Arc::new(macos_fp::FileProviderBridgePort))
     }
+    /// `NSWindow.sharingType` of every window of the app (`macos_capture`): the handle is not needed.
+    fn set_capture_exclusion(&self, _window: Option<&rune::WindowHandle>, exclude: bool) -> Result<(), PlatformError> {
+        super::macos_capture::exclude(exclude)
+    }
+    fn refresh_capture_exclusion(&self) {
+        super::macos_capture::refresh();
+    }
     fn show_start_refusal(&self, title: &str, message: &str) {
         eprintln!("{title}: {message}");
     }

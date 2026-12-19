@@ -238,14 +238,15 @@ impl<C: CredentialStores> Engine<C> {
     /// How one call ended, for the engine's run of 401s: a 401 advances it, an answer clears it, any other failure
     /// leaves it. Only while the session in memory is still `session`; `false`: it moved on, nothing was noted.
     pub(super) fn note_action(&self, session: SessionGeneration, failed_as: Option<ActionError>) -> bool {
+        if failed_as == Some(ActionError::SessionEnded) {
+            // A 401 is the session's only when `GET /auth/me` says so (see `refusal_confirm`).
+            return self.confirm_account_refusal(session);
+        }
         self.acct
-            .while_session_is(&self.writes, session, |_| match failed_as {
-                None => self.acct.auth_health.note_result(None),
-                Some(ActionError::SessionEnded) => {
-                    let refusal = anyhow::anyhow!("401 Unauthorized");
-                    self.acct.auth_health.note_result(Some(&refusal));
+            .while_session_is(&self.writes, session, |_| {
+                if failed_as.is_none() {
+                    self.acct.auth_health.note_result(None)
                 }
-                Some(_) => {}
             })
             .is_some()
     }
@@ -315,9 +316,14 @@ impl<C: CredentialStores> Engine<C> {
             let response = auth_transport::send_to(&self.config.api_base, &self.client, Some(token), request)
                 .await
                 .map_err(|_| ActionError::Offline)?;
-            // The first leg carries no proof of the password: a 401 there is about the session.
+            // The first leg carries no proof of the password, but a 401 there is not always the session's: a locked
+            // account answers it too (and so does a session too old for a confirmation). `GET /auth/me` says.
             if first_leg && response.status == 401 {
-                return Err(ActionError::SessionEnded);
+                return Err(match super::refusal_confirm::ask_me(&self.config.api_base, token).await {
+                    super::refusal_confirm::MeAnswer::Refused => ActionError::SessionEnded,
+                    super::refusal_confirm::MeAnswer::Accepted => ActionError::Failed,
+                    super::refusal_confirm::MeAnswer::NoAnswer => ActionError::Offline,
+                });
             }
             first_leg = false;
             match flow.on_response(response) {

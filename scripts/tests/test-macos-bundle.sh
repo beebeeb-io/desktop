@@ -26,6 +26,8 @@ check "LSMinimumSystemVersion" eq "$(ex LSMinimumSystemVersion)" 14.0
 check "category" eq "$(ex LSApplicationCategoryType)" public.app-category.productivity
 check "URL scheme" eq "$(ex CFBundleURLTypes.0.CFBundleURLSchemes.0)" beebeeb-test
 check "icon" test -f "$APP/Contents/Resources/icon.icns"
+check "licence notice in Resources (About > Open-source licences)" test -s "$APP/Contents/Resources/THIRD-PARTY-LICENSES.md"
+check "no licence notice beside the executable (it would break the seal)" test ! -e "$APP/Contents/MacOS/THIRD-PARTY-LICENSES.md"
 check "appex inside" test -x "$APP/Contents/PlugIns/BeebeebFileProvider.appex/Contents/MacOS/BeebeebFileProvider"
 check "helper inside" test -x "$APP/Contents/MacOS/BeebeebFileProviderCtl"
 # The Office helper ships as the app's XPC service, named by its identifier, and nowhere else.

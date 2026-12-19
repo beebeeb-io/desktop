@@ -21,8 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::DriveError;
 use super::dto::{DriveItem, LocalState};
+use super::DriveError;
 use crate::state_db::{FileEntry, FileStatus, PrunedRow, StateDb};
 
 /// How the volume under the account's folder compares names.
@@ -99,6 +99,12 @@ pub fn spelled_as_on_disk(sync_root: &Path, rel: &str, rule: CaseRule) -> io::Re
     spelled_in(&mut Listings::default(), sync_root, rel, rule)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: how many folders `spelled_in` read from disk on this thread.
+    static READ_DIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The names of each folder read so far, so a pass over many rows reads each folder once. `None`: not there.
 #[derive(Default)]
 struct Listings(HashMap<PathBuf, Option<Names>>);
@@ -118,6 +124,8 @@ fn spelled_in(listings: &mut Listings, sync_root: &Path, rel: &str, rule: CaseRu
     let mut dir = sync_root.to_path_buf();
     for name in rel.trim_matches('/').split('/').filter(|name| !name.is_empty()) {
         if !listings.0.contains_key(&dir) {
+            #[cfg(test)]
+            READ_DIRS.with(|n| n.set(n.get() + 1));
             let names = match std::fs::read_dir(&dir) {
                 Ok(entries) => {
                     let spelled = entries
@@ -199,6 +207,12 @@ pub struct PlaceCheck<'a> {
     rule: CaseRule,
     listings: Listings,
     held: Option<HashMap<String, Vec<String>>>,
+    /// When set: the folded places that more than one row of the folder holds (a case twin). A row at any other place
+    /// has no row to clash with by case, so the disk is not read for it.
+    twins: Option<HashSet<String>>,
+    /// When set: the places more than one live row holds ([`StateDb::doubled_live_places`]); a row at any other place
+    /// shares no exact path, so its two reads are skipped.
+    doubled: Option<HashSet<(String, bool)>>,
 }
 
 impl<'a> PlaceCheck<'a> {
@@ -209,7 +223,21 @@ impl<'a> PlaceCheck<'a> {
             rule,
             listings: Listings::default(),
             held: None,
+            twins: None,
+            doubled: None,
         }
+    }
+
+    /// Ask for an exact-path twin only of rows whose place is in `doubled`.
+    fn with_doubled(mut self, doubled: HashSet<(String, bool)>) -> Self {
+        self.doubled = Some(doubled);
+        self
+    }
+
+    /// Read the disk only for rows whose folded place is in `twins`.
+    fn with_twins(mut self, twins: HashSet<String>) -> Self {
+        self.twins = Some(twins);
+        self
     }
 
     pub fn sync_root(&self) -> &'a Path {
@@ -219,8 +247,19 @@ impl<'a> PlaceCheck<'a> {
     /// Whether the entry at `entry`'s place is another row's, and why ([`place_is_another_rows`]). `Err`: a folder on
     /// the way or the local state could not be read.
     pub fn clash(&mut self, entry: &FileEntry) -> Result<Option<Clash>, DriveError> {
-        if shares_its_exact_path(self.db, entry)? {
+        let may_share = self
+            .doubled
+            .as_ref()
+            .is_none_or(|doubled| doubled.contains(&(entry.path.trim_matches('/').to_string(), entry.is_dir())));
+        if may_share && shares_its_exact_path(self.db, entry)? {
             return Ok(Some(Clash::SameName));
+        }
+        if self
+            .twins
+            .as_ref()
+            .is_some_and(|twins| !twins.contains(&self.rule.fold(&entry.path)))
+        {
+            return Ok(None);
         }
         match spelled_in(&mut self.listings, self.sync_root, &entry.path, self.rule) {
             Ok(true) => Ok(None),
@@ -260,11 +299,46 @@ pub fn place_is_another_rows(db: &StateDb, sync_root: &Path, entry: &FileEntry) 
 /// `sync_root` under [`CaseRule::host`]: each folder on the way is read once. A row whose place cannot be read, or that
 /// the local state does not have, keeps the state it had.
 pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem]) {
-    let mut places = PlaceCheck::new(db, sync_root, CaseRule::host());
+    let rule = CaseRule::host();
     let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
     let Ok(entries) = db.get_files_by_ids(&ids) else {
         return;
     };
+    let mut places = PlaceCheck::new(db, sync_root, rule);
+    // One read for the whole listing; if it cannot be read, every row is asked, as before.
+    // Asked for the folders the rows are in (mac-253), not the whole table; the whole table only where the index
+    // that makes that cheap is not there yet.
+    let mut folders: Vec<Option<&str>> = entries.values().map(|entry| entry.parent_id.as_deref()).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    let scoped: Result<HashSet<(String, bool)>, _> = folders.iter().try_fold(HashSet::new(), |mut all, folder| {
+        all.extend(db.doubled_live_places_in_folder(*folder)?);
+        Ok::<_, rusqlite::Error>(all)
+    });
+    if let Ok(doubled) = scoped.or_else(|_| db.doubled_live_places()) {
+        places = places.with_doubled(doubled);
+    }
+    if rule == CaseRule::Insensitive {
+        // The disk is read only for a row that has a case twin: one query per parent folder, none per row.
+        let mut twins = HashSet::new();
+        let mut parents: HashSet<Option<&str>> = HashSet::new();
+        for entry in entries.values() {
+            if !parents.insert(entry.parent_id.as_deref()) {
+                continue;
+            }
+            let Ok((children, _)) = db.children_paged(entry.parent_id.as_deref(), 0, -1) else {
+                return;
+            };
+            let mut seen = HashSet::new();
+            for (child, _, _) in &children {
+                let folded = rule.fold(&child.path);
+                if !seen.insert(folded.clone()) {
+                    twins.insert(folded);
+                }
+            }
+        }
+        places = places.with_twins(twins);
+    }
     for item in items {
         let Some(entry) = entries.get(&item.id) else {
             continue;
@@ -365,4 +439,68 @@ pub fn removable_by_identity(
             own
         })
         .collect()
+}
+
+#[cfg(test)]
+mod read_dir_tests {
+    use super::*;
+    use crate::state_db::ItemKind;
+
+    fn put(db: &StateDb, id: &str, path: &str) {
+        let entry = FileEntry {
+            file_id: id.to_string(),
+            path: path.to_string(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1_700_000_000,
+            content_hash: None,
+            remote_updated_at: 1_700_000_000,
+            parent_id: None,
+            item_kind: ItemKind::File,
+        };
+        db.upsert_file_with_contract(&entry, |c| c.item_kind = ItemKind::File)
+            .unwrap();
+    }
+
+    fn mark(db: &StateDb, root: &Path, ids: &[&str]) -> Vec<Option<LocalState>> {
+        let mut items: Vec<DriveItem> = ids
+            .iter()
+            .map(|id| {
+                let entry = db.get_file(id).unwrap().unwrap();
+                super::super::model::item_from(&entry, None, None)
+            })
+            .collect();
+        with_rule_for_test(CaseRule::Insensitive, || mark_shared_places(db, root, &mut items));
+        items.into_iter().map(|i| i.local).collect()
+    }
+
+    #[test]
+    fn a_folder_without_case_twins_reads_no_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..50).map(|i| format!("f{i}")).collect();
+        for id in &ids {
+            put(&db, id, &format!("{id}.txt"));
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        READ_DIRS.with(|n| n.set(0));
+        mark(&db, root.path(), &refs);
+        assert_eq!(READ_DIRS.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn a_case_twin_still_reads_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Report.pdf"), b"x").unwrap();
+        put(&db, "upper", "Report.pdf");
+        put(&db, "lower", "report.pdf");
+        READ_DIRS.with(|n| n.set(0));
+        let marks = mark(&db, root.path(), &["upper", "lower"]);
+        assert!(READ_DIRS.with(std::cell::Cell::get) >= 1);
+        assert_ne!(marks[0], Some(LocalState::NameSharedButCase));
+        assert_eq!(marks[1], Some(LocalState::NameSharedButCase));
+    }
 }

@@ -180,6 +180,16 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
 
 fn on_discard(s: &mut State, tx: &mut Tx) {
     if let Some(then) = s.viewer.leave.as_ref().map(|l| l.then) {
+        // What the person drops is dropped for good. The quit's own flush (`shell::host::on_quit`) seals every open
+        // editor's unsaved work as a draft: it would put back, after this answer, the very draft that was discarded, and
+        // the next start would offer it. The draft goes first and the editor's draft door is shut (mac-268).
+        let how = match then {
+            Then::Quit => "quit prompt",
+            Then::GateSignOut => "sign-out prompt",
+        };
+        if let Some(ui) = s.viewer.ui.as_mut() {
+            ui.office_discard_draft(how);
+        }
         proceed(s, tx, then, true);
     }
 }

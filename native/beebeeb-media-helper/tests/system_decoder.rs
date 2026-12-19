@@ -295,7 +295,7 @@ fn system_decoder_plays_hevc_frames_at_the_asked_size() {
 fn adts_of_ts(ts: &[u8]) -> Vec<u8> {
     let mut audio_pid = None;
     let mut out = Vec::new();
-    for packet in ts.chunks_exact(188) {
+    for packet in ts.as_chunks::<188>().0 {
         assert_eq!(packet[0], 0x47, "a 188-byte transport stream");
         let start = packet[1] & 0x40 != 0;
         let pid = (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2]);

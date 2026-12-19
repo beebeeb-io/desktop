@@ -43,6 +43,12 @@ use windows::core::PCWSTR;
 mod create;
 pub(super) use create::{MintSpec, mint, mint_batch};
 pub use create::{create_placeholder, create_placeholder_with, entry_name_at};
+// The resize to a decrypted length (win-32), in its own file under the size ratchet.
+#[path = "placeholder_resize.rs"]
+mod resize;
+#[cfg(any(test, feature = "test-support"))]
+pub use resize::oplock_break;
+pub use resize::resize_placeholder;
 
 /// Remove the on-disk Cloud Files placeholder at `path` as part of reconciling a
 /// REMOTE deletion (a file/folder trashed or hard-deleted on another client) back
@@ -210,7 +216,7 @@ pub fn open_exclusive_without_write_data(path: &std::path::Path) -> std::io::Res
 
 /// Tasks 2270 / 2280 (spec §3): [`open_exclusive_without_write_data`] without read-data access either, for a
 /// cloud-only placeholder: its open fetches nothing (probe K0), and `CfUpdatePlaceholder` accepts it (probe K1).
-fn open_exclusive_without_data(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(super) fn open_exclusive_without_data(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, SYNCHRONIZE, WRITE_DAC,
@@ -608,8 +614,11 @@ pub fn dehydrate_placeholder(path: &std::path::Path) -> anyhow::Result<u64> {
     // SAFETY: `path_wide` is alive for the whole call; the handle is closed on
     // every exit path.
     unsafe {
-        let handle = open_cf_least_access(path, &path_wide)
-            .map_err(|e| anyhow::anyhow!("CfOpenFileWithOplock (dehydrate): {e}"))?;
+        // The platform's error stays inside (`dehydrate_refused_in_use` reads its code).
+        let handle = open_cf_least_access(path, &path_wide).map_err(|e| {
+            let words = format!("CfOpenFileWithOplock (dehydrate): {e}");
+            anyhow::Error::new(e).context(words)
+        })?;
 
         // length = -1 → dehydrate from `startingoffset` to EOF. NONE flags =
         // synchronous foreground dehydration (we want the bytes gone now so
@@ -630,7 +639,8 @@ pub fn dehydrate_placeholder(path: &std::path::Path) -> anyhow::Result<u64> {
             if e.code() == NOT_IN_SYNC || e.code() == NOT_A_CLOUD_FILE {
                 return Ok(0);
             }
-            return Err(anyhow::anyhow!("CfDehydratePlaceholder: {e}"));
+            let words = format!("CfDehydratePlaceholder: {e}");
+            return Err(anyhow::Error::new(e).context(words));
         }
     }
 
@@ -956,20 +966,64 @@ pub fn placeholder_in_sync(path: &std::path::Path) -> Option<bool> {
     Some(info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC)
 }
 
+/// Why [`local_bytes_agreed`] keeps the bytes of a file (win-16: Free up space says it per file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NotAgreed {
+    /// Not in sync and only part of the file is on disk: its bytes cannot be compared.
+    Partly,
+    /// An upload of the file's content is queued: the bytes are not sent yet.
+    Queued,
+    /// The bytes differ from the agreed content and nothing is queued: a change that is not sent.
+    Changed,
+    /// No agreed content is recorded (a file of unknown content).
+    Unknown,
+    /// The engine's own placement that failed (`SyncFolderContent::OwnPlacement`).
+    OwnPlacement,
+    /// The state database could not answer.
+    CheckFailed,
+}
+
 /// Whether the engine may mark the placeholder at `path` in sync or free its bytes:
 /// they are the content this device last agreed with the server on. A placeholder in sync is;
 /// one that is not is agreed only when it is wholly on disk and its hash is the agreed one.
 /// Anything not known to be agreed (an unsent edit, a queued upload, no agreed content
-/// recorded) is not: its bytes stay.
-pub fn local_bytes_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std::path::Path) -> bool {
+/// recorded) is not: its bytes stay, and the answer says why.
+pub fn local_bytes_agreed(
+    db: &crate::state_db::StateDb,
+    file_id: &str,
+    path: &std::path::Path,
+) -> Result<(), NotAgreed> {
+    use crate::engine_bridge::SyncFolderContent;
     let in_sync = placeholder_in_sync(path);
     if in_sync != Some(true) && !fully_on_disk(path) {
-        return false;
+        return Err(NotAgreed::Partly);
     }
-    matches!(
-        crate::engine_bridge::sync_folder_content(db, file_id, path, in_sync),
-        Ok(crate::engine_bridge::SyncFolderContent::Agreed)
-    )
+    match crate::engine_bridge::sync_folder_content(db, file_id, path, in_sync) {
+        Ok(SyncFolderContent::Agreed) => Ok(()),
+        Ok(SyncFolderContent::Queued) => Err(NotAgreed::Queued),
+        Ok(SyncFolderContent::Changed { .. }) => Err(NotAgreed::Changed),
+        Ok(SyncFolderContent::Unknown) => Err(NotAgreed::Unknown),
+        Ok(SyncFolderContent::OwnPlacement) => Err(NotAgreed::OwnPlacement),
+        Err(_) => Err(NotAgreed::CheckFailed),
+    }
+}
+
+/// Win-16: whether [`dehydrate_placeholder`] failed because another program has the file open (the exclusive
+/// open was refused, or the platform says the file is in use), not for another reason.
+pub fn dehydrate_refused_in_use(error: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_CLOUD_FILE_IN_USE, ERROR_LOCK_VIOLATION, ERROR_OPLOCK_NOT_GRANTED, ERROR_SHARING_VIOLATION,
+    };
+    error.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+        [
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+            ERROR_OPLOCK_NOT_GRANTED,
+            ERROR_CLOUD_FILE_IN_USE,
+        ]
+        .iter()
+        .any(|code| e.code() == code.to_hresult())
+    })
 }
 
 /// Task 1640 (review N2, N6): what the entry at `path` holds, as the platform reports it: in sync
@@ -1098,22 +1152,31 @@ pub fn promote_fetched_content(
 /// [`finalize_wholly_local`] does), so no write can land between them. `Ok(false)`: not
 /// marked (already in sync, not wholly on disk, an upload queued, no agreed content, other bytes,
 /// an identity other than `file_id`, or the file is open elsewhere: the next pass tries again).
+///
+/// Drive-complete win-04: a PLAIN file at the row's path whose bytes are the row's agreed content is the row's file
+/// too. A program that saves by replacing the file (Word, LibreOffice: a new file moved over the name) takes the
+/// placeholder away with the old file; this PC then sent the new file's bytes as the row's next version, and nothing
+/// gave the new file the row's identity again: no status icon, never in sync, never freed, and no later version
+/// ever reached that path. Under the same handle and the same checks it becomes the row's placeholder, in sync, and
+/// kept on this PC when the row says so (the pin went with the old file).
 pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std::path::Path) -> anyhow::Result<bool> {
     super::refuse_alias(path)?;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     // Task 2284 A1.2: this process's own fetch of the file is refused until the pass returns (S1).
     let _scope = crate::no_fetch_scope::enter(&[file_id]);
-    if placeholder_in_sync(path) != Some(false) || !fully_on_disk(path) {
+    // `None`: not a placeholder (or not readable; the handle below tells the two apart).
+    let state = placeholder_in_sync(path);
+    if state == Some(true) || !fully_on_disk(path) {
         return Ok(false);
     }
     if db.sync_folder_upload_queued(file_id)? {
         return Ok(false);
     }
-    let Some(agreed) = db
-        .get_file_contract_state(file_id)?
-        .and_then(|contract| contract.local_hash)
-    else {
+    let Some(contract) = db.get_file_contract_state(file_id)? else {
+        return Ok(false);
+    };
+    let Some(agreed) = contract.local_hash.as_deref() else {
         return Ok(false);
     };
     // Task 2199 N4: hash through a SHARED read handle first, so a user's open during the hash is not refused; only
@@ -1135,26 +1198,33 @@ pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std:
     if !handle_fully_on_disk(&file) {
         return Ok(false);
     }
-    // Spec S1: only a placeholder that carries this file's server id is marked; one naming another file, or no
-    // file, never is.
-    if read_identity(HANDLE(file.as_raw_handle()))?.as_deref() != Some(file_id.as_bytes()) {
-        return Ok(false);
-    }
+    let handle = HANDLE(file.as_raw_handle());
+    // Spec S1: only a placeholder that carries this file's server id is marked; one naming another file never is.
+    // A file that is no placeholder at all (read through this handle) is adopted, as the doc above says.
+    let plain = match read_identity(handle)? {
+        Some(identity) if identity == file_id.as_bytes() => false,
+        Some(_) => return Ok(false),
+        None => true,
+    };
     let Ok(meta) = file.metadata() else {
         return Ok(false);
     };
     if (meta.len(), meta.modified().ok()) != before.1 {
         return Ok(false);
     }
+    if plain {
+        stamp_identity(handle, false, file_id, true)?;
+        if matches!(contract.effective_pin_state(), crate::state_db::PinState::Pinned)
+            // SAFETY: the handle belongs to `file`, open for the whole call.
+            && unsafe { CfSetPinState(handle, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE, None) }.is_err()
+        {
+            tracing::warn!(file_id = %file_id, "a replaced file is the row's placeholder again, but its pin was not set");
+        }
+        tracing::info!(file_id = %file_id, "a file a program replaced is the row's placeholder again");
+        return Ok(true);
+    }
     // SAFETY: the handle belongs to `file`, open for the whole call.
-    unsafe {
-        CfSetInSyncState(
-            HANDLE(file.as_raw_handle()),
-            CF_IN_SYNC_STATE_IN_SYNC,
-            CF_SET_IN_SYNC_FLAG_NONE,
-            None,
-        )
-    }?;
+    unsafe { CfSetInSyncState(handle, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None) }?;
     Ok(true)
 }
 
@@ -1209,129 +1279,55 @@ pub fn list_dir_attributes(dir: &std::path::Path) -> std::io::Result<std::collec
     Ok(entries)
 }
 
-/// Resize the Cloud Files placeholder at `path` so its `FileSize` matches
-/// the AES-256-GCM-authenticated decrypted plaintext length, and re-stamp
-/// it in-sync. This is **Tier-1 of the hydration resolve-or-error path**
-/// (task 0783): when `hydrate_file` decrypts successfully but the decrypted
-/// length disagrees with the placeholder's recorded size (the server stored
-/// the *encrypted* size on some upload paths — see the 0783 decision file),
-/// the decrypted length is ground truth, so we correct the placeholder to it.
+/// `size_bytes` and `modified_at` on the EMPTY placeholder behind `handle`, marked in sync (it stands for content
+/// this PC or the server holds whole). The FileIdentity is kept. The ONE way the engine gives an emptied placeholder
+/// another size: the stale-copy and stale-ranges passes and the place of a save made in the app all call it.
 ///
-/// ## Why this runs AFTER the fetch fails, not during it
+/// The size goes in with `CF_UPDATE_FLAG_DEHYDRATE`, in the same call. Measured on Windows 11 (the data loss of
+/// 2026-12-17, `board/evidence/drive-complete/win/a-docx/dataloss/`): a placeholder that held bytes once and is then
+/// given a SMALLER size by an update without that flag stores the last, partial 4 KiB page of its next fetch as
+/// zeros, while every transfer succeeds and the platform reports the file wholly on disk (every size that is not a
+/// multiple of 4096: 17611 to 17525, 47 to 11, 9000000 to 17525; right after `CfDehydratePlaceholder` or long after
+/// the file was freed). With the flag the next fetch is whole: after a `CfDehydratePlaceholder` or without one,
+/// larger, smaller or the same size, and for a placeholder that never held bytes (26 of 26 size pairs each).
 ///
-/// `CfUpdatePlaceholder` cannot legally resize a placeholder that has an
-/// in-flight hydration: the file is in-use by the active `FETCH_DATA`
-/// transfer, and the call returns `ERROR_CLOUD_FILE_IN_USE`. The documented
-/// way to abort a hydration mid-callback is `CfExecute(TRANSFER_DATA)` with a
-/// non-success status (our `fail_transfer`). So the callback fails THIS fetch
-/// cleanly first, THEN calls this to correct the size out-of-band. The file
-/// stays openable: the very next open fires a fresh `FETCH_DATA` against the
-/// now-aligned size and hydrates successfully. The end state — an openable
-/// file whose size equals the decrypted length — is reached, just one open
-/// later, which is the only point at which the resize is API-legal.
+/// The flag asks what the callers have anyway: an exclusive handle (the platform does not check it), no pin, and
+/// nothing on disk that the platform could lose (they checked that nothing is).
 ///
-/// ## What we change
-///
-/// We pass a `CF_FS_METADATA` carrying ONLY the corrected `FileSize` plus
-/// `FILE_ATTRIBUTE_NORMAL`; the `FILE_BASIC_INFO` timestamp fields are left at
-/// 0, which Windows treats as "do not change" so the file keeps its real
-/// Date Modified. `CF_UPDATE_FLAG_MARK_IN_SYNC` re-anchors the placeholder to
-/// the corrected metadata so Windows does not treat the resize as a local
-/// edit needing re-upload. We pass `None` for the file identity (keep the
-/// existing UTF-8 `file_id` blob) and no dehydrate range. The failed fetch
-/// delivered nothing, but ranges an earlier fetch put on disk may stay (task
-/// 1640 review F1/F8), so the caller marks the file's local content mixed
-/// first (`StateDb::poison_local_content`).
-///
-/// Best-effort: opens an exclusive, write CF handle via `CfOpenFileWithOplock`
-/// and always closes it before returning. A failure here leaves the
-/// placeholder at the stale size (the file is no worse off than before this
-/// path existed — Tier-2 still surfaced a real error on the failed fetch), so
-/// the caller only logs.
-///
-/// SAFETY: `path_wide` lives for the whole call; the handle is closed on every
-/// exit path.
-pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyhow::Result<()> {
-    super::refuse_alias(path)?;
-    // LD-0113 Amendment 7: the engine's own change of a read-only Backups file (the open needs write access; the
-    // update writes FILE_ATTRIBUTE_NORMAL, so the attribute is set again after it).
-    let _read_only = super::read_only::Lifted::new(path);
-    // Marked in sync only when it already was. A placeholder out of sync may hold
-    // local writes in ranges the failed fetch did not cover; marking it in sync would let the
-    // platform free them.
-    let flags = if placeholder_in_sync(path) == Some(true) {
-        CF_UPDATE_FLAG_MARK_IN_SYNC
-    } else {
-        CF_UPDATE_FLAG_NONE
+/// SAFETY: `handle` is open, exclusively.
+pub(super) unsafe fn set_emptied_metadata(
+    handle: windows::Win32::Foundation::HANDLE,
+    size_bytes: i64,
+    modified_at: i64,
+) -> windows::core::Result<()> {
+    let metadata = CF_FS_METADATA {
+        BasicInfo: FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: unix_to_filetime(modified_at),
+            ChangeTime: 0,
+            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+        },
+        FileSize: size_bytes.max(0),
     };
-    let path_wide: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // SAFETY: `path_wide` is alive for the whole call; `metadata` lives on this
-    // stack frame and `CfUpdatePlaceholder` copies what it needs before return.
+    // SAFETY: the caller's contract; `metadata` outlives the call, which copies what it needs.
     unsafe {
-        let handle = CfOpenFileWithOplock(
-            PCWSTR(path_wide.as_ptr()),
-            CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS,
-        )
-        .map_err(|e| anyhow::anyhow!("CfOpenFileWithOplock (resize): {e}"))?;
-
-        let metadata = CF_FS_METADATA {
-            BasicInfo: FILE_BASIC_INFO {
-                // 0 timestamps = "leave unchanged" so the placeholder keeps its
-                // real Date Modified; only the size is being corrected here.
-                CreationTime: 0,
-                LastAccessTime: 0,
-                LastWriteTime: 0,
-                ChangeTime: 0,
-                // A non-zero attribute is required; NORMAL matches what
-                // create_placeholder mints for a file.
-                FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
-            },
-            // The correction: the placeholder's logical size becomes the
-            // decrypted plaintext length (clamped non-negative).
-            FileSize: true_size_bytes.max(0),
-        };
-
-        let result = CfUpdatePlaceholder(
+        CfUpdatePlaceholder(
             handle,
             Some(&metadata as *const CF_FS_METADATA),
-            // Keep the existing FileIdentity blob (the UTF-8 file_id) — passing
-            // None means "do not touch the identity".
             None,
             0,
-            // No dehydrate range. The failed fetch delivered nothing, but ranges an
-            // earlier fetch put on disk may stay (task 1640 review F1/F8): the caller
-            // marks the file's local content mixed before this resize.
             None,
-            // MARK_IN_SYNC (when it was in sync): the corrected metadata IS the latest
-            // truth, so don't let Windows read the resize as a local modification.
-            flags,
+            EMPTIED_UPDATE_FLAGS,
             None,
             None,
-        );
-
-        CfCloseHandle(handle);
-
-        if let Err(e) = result {
-            // ERROR_NOT_A_CLOUD_FILE (0x80070178) — the path isn't a placeholder
-            // (e.g. it was hydrated to a plain file or removed). Nothing to
-            // resize; treat as the end state rather than erroring the sweep.
-            const NOT_A_CLOUD_FILE: windows::core::HRESULT = windows::core::HRESULT(0x80070178u32 as i32);
-            if e.code() == NOT_A_CLOUD_FILE {
-                return Ok(());
-            }
-            return Err(anyhow::anyhow!("CfUpdatePlaceholder (resize): {e}"));
-        }
+        )
     }
-
-    // Zero-knowledge: log the corrected size only, never the decrypted path.
-    tracing::debug!(true_size_bytes, "resized cloud placeholder to decrypted length");
-    Ok(())
 }
+
+/// The flags of [`set_emptied_metadata`]: never without the dehydrate flag (see there).
+pub(super) const EMPTIED_UPDATE_FLAGS: CF_UPDATE_FLAGS =
+    CF_UPDATE_FLAGS(CF_UPDATE_FLAG_MARK_IN_SYNC.0 | CF_UPDATE_FLAG_DEHYDRATE.0);
 
 /// Number of seconds between the Windows FILETIME epoch (1601-01-01) and
 /// the Unix epoch (1970-01-01).

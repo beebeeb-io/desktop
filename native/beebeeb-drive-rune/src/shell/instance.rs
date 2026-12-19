@@ -45,6 +45,9 @@ pub const API_BASE_FLAG: &str = "--api-base";
 /// is handed to the check whole, which refuses it (`Refused::Glued`), so the spelling never turns
 /// into a run on the default server.
 pub const API_BASE_GLUED: &str = "--api-base=";
+/// Development only: draw the settings in another skin (`mac` or `win`) for `--snap` and `--gate-export`
+/// (`ui::skin`). The app reads it itself: Rune is never handed it.
+pub const SKIN_FLAG: &str = "--skin";
 /// Development only: the frame gate's element export (`ui::gate::run_from_args`).
 pub const GATE_EXPORT_FLAG: &str = "--gate-export";
 
@@ -81,6 +84,8 @@ pub struct Launch {
     /// followed it. A whole `--api-base=<url>` argument ([`API_BASE_GLUED`]), which the check
     /// refuses.
     pub api_base: Option<String>,
+    /// `--skin mac|win` (dev builds only), unchecked: `ui::skin::parse` reads it.
+    pub skin: Option<String>,
     /// `--feedback-dir <path>` (dev builds with the `feedback` feature only).
     #[cfg(feature = "feedback")]
     pub feedback_dir: Option<PathBuf>,
@@ -191,6 +196,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, dev: bool, api_base: 
             launch.api_base = Some(arg);
         } else if !dev {
             // A shipped build: nothing else means anything.
+        } else if arg == SKIN_FLAG {
+            launch.skin = args.next_if(|word| !word.starts_with("--"));
+            // A render's choice, made as soon as it is read (the settings draw in this skin from the first frame).
+            if let Some(skin) = launch.skin.as_deref().and_then(crate::ui::skin::parse) {
+                crate::ui::skin::set_override(Some(skin));
+            }
         } else if arg == DB_FLAG {
             launch.db = Some(match args.next() {
                 Some(path) if !path.is_empty() && !path.starts_with("--") => Ok(PathBuf::from(path)),
@@ -205,6 +216,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, dev: bool, api_base: 
         // The installer's call is never a renderer and never opens a database.
         launch.tooling = false;
         launch.db = None;
+        launch.skin = None;
         launch.api_base = None;
         launch.rune_args.clear();
         #[cfg(feature = "feedback")]

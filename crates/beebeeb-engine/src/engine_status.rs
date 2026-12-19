@@ -25,9 +25,11 @@
 //!   `sync_status` read this, so nothing a user sees today changes before the
 //!   flip (slice 6). Absent on payloads that never had a new state (the pause
 //!   toggle's `{state}`), where `state` itself is the legacy value.
-//! - `last_tick_ok_at`: unix seconds of the last tick that returned `Ok` AND in
-//!   which no request failed at the link level. `null` until there is one. Never
-//!   faked: the popover's "Last checked 2 min ago" tooltip is dropped when null.
+//! - `last_tick_ok_at`: unix seconds of the last tick that returned `Ok`, whose pull
+//!   came back from the server, AND in which no request failed at the link level
+//!   ([`pulled_outcome`]: a tick that made no pull, or whose pull failed, is no check).
+//!   `null` until there is one. Never faked: the popover's "Last checked 2 min ago"
+//!   tooltip is dropped when null.
 //! - `changes`: RC2-6b, how many ticks of this engine run changed what the windows list (items applied, a queued
 //!   operation finished, a conflict, a native pin or "Free up space" reconciled). `last_tick_ok_at` moves on every
 //!   check; this moves only on one that changed something, so a window reads its lists again only then (on a large
@@ -46,7 +48,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::link_health::{self, LinkFailure, LinkFailureKind, LinkReason, LinkSnapshot};
 use crate::surfaces::phase::Connectivity;
@@ -285,12 +287,28 @@ pub enum Down {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Returned `Ok` and no request in it failed at the link level.
+    /// Returned `Ok`, its pull came back from the server, and no request in it failed at the link level.
     Synced,
     /// `error` is the tick's own `Err` text, `None` when the tick returned `Ok`
     /// but a request inside it failed at the link level (`sync_tick` swallows a
     /// failed `GET /sync/ops`; see `link_health`).
     Down { down: Down, error: Option<String> },
+    /// Fix-all 2 (04-first-sync): the tick made no pull: the wait a failed first list left held it ([`Pull::Held`]). It
+    /// checked nothing, so it says nothing new: the state the last tick left stays and the time of the last good check
+    /// does not move. Counted as a good check, it put "Up to date" under a banner that said the files could not be loaded.
+    Held,
+}
+
+/// How the pull of a tick that returned `Ok` ended (`engine_bridge::SyncTickOutcome`): what [`pulled_outcome`] reads
+/// besides the link monitor.
+#[derive(Debug, Clone, Copy)]
+pub enum Pull<'a> {
+    /// The pull came back from the server (a snapshot or the ops).
+    Reached,
+    /// The pull went out and failed (`pull_failure`): offline, a 5xx, a refusal.
+    Failed(&'a anyhow::Error),
+    /// No pull was made: a wait holds the first list.
+    Held,
 }
 
 fn down_from_link(failure: LinkFailure) -> Down {
@@ -322,27 +340,56 @@ pub fn tick_outcome(result: Result<(), &anyhow::Error>, link: &LinkSnapshot, tic
             },
             None => Outcome::Synced,
         },
-        Err(e) => {
-            let text = e.to_string();
-            let down = if let Some(failure) = link_health::classify_error(e).or(fresh_link_failure) {
-                down_from_link(failure)
-            } else if matches!(
-                crate::engine_bridge::classify_operation_error(&text),
-                crate::engine_bridge::OperationFailureClass::Auth
-            ) {
-                Down::Auth(Reason::auth())
-            } else {
-                Down::Engine(Reason::engine_error())
-            };
-            Outcome::Down {
-                down,
-                error: Some(text),
-            }
-        }
+        Err(e) => Outcome::Down {
+            down: down_for_error(e, fresh_link_failure),
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+/// Why a failed request counts as down: the error's own class first (a timeout, a refused connection, a 5xx in its
+/// text), then a link failure recorded during the tick, then 401, then "the engine failed for a reason that is not the link".
+fn down_for_error(e: &anyhow::Error, fresh_link_failure: Option<LinkFailure>) -> Down {
+    if let Some(failure) = link_health::classify_error(e).or(fresh_link_failure) {
+        down_from_link(failure)
+    } else if matches!(
+        crate::engine_bridge::classify_operation_error(&e.to_string()),
+        crate::engine_bridge::OperationFailureClass::Auth
+    ) {
+        Down::Auth(Reason::auth())
+    } else {
+        Down::Engine(Reason::engine_error())
+    }
+}
+
+/// Decide what a tick that returned `Ok` means, with how its pull ended (fix-all 2, 04-first-sync). [`tick_outcome`] of
+/// `Ok` says a link failure during the tick made it down; beyond that, `Ok` is a good check only when the pull came back:
+/// - `Pull::Reached`: a good check;
+/// - `Pull::Failed`: the request went out and no usable answer came back, whatever the link monitor saw (it records
+///   connect failures, timeouts, resets and 5xx, not a 403 or a 404): down, with no error text (the tick itself did not
+///   fail, as with a link failure), so an old consumer still reads `idle`;
+/// - `Pull::Held`: no request was made: [`Outcome::Held`].
+///
+/// Never `Synced` for a pull that did not come back: no surface says "Up to date" for it.
+pub fn pulled_outcome(link: &LinkSnapshot, tick_started_at: i64, pull: Pull<'_>) -> Outcome {
+    let outcome = tick_outcome(Ok(()), link, tick_started_at);
+    if outcome != Outcome::Synced {
+        return outcome;
+    }
+    match pull {
+        Pull::Reached => Outcome::Synced,
+        Pull::Held => Outcome::Held,
+        Pull::Failed(e) => Outcome::Down {
+            down: down_for_error(e, None),
+            error: None,
+        },
     }
 }
 
 // ── The tracker ─────────────────────────────────────────────────────────────
+
+/// How many ticks in a row an engine failure may end while files wait before it is shown as the error, not "Syncing".
+const LASTING_ENGINE_ERROR_TICKS: u32 = 3;
 
 #[derive(Debug)]
 struct Inner {
@@ -362,6 +409,9 @@ struct Inner {
     /// RC5-1: the change feed's last answer to "a change waits for the scan" (the pulse's `changes_pending`), so a
     /// tick that ends in the seconds before the scan does not say `idle` either.
     changes_pending: bool,
+    /// Consecutive ticks that ended in an engine failure while files were still waiting (dm-125 reads those as
+    /// "Syncing"); at [`LASTING_ENGINE_ERROR_TICKS`] the error shows as the error.
+    engine_error_ticks: u32,
     /// What the pre-popover emitter last said for this state (`running` until the first tick
     /// ends, then `idle`, `error`, `paused`, `stopped`). The pulse repeats it, so a user who
     /// reads the tray tooltip sees the same words while a file moves as before this slice.
@@ -389,6 +439,7 @@ impl StatusTracker {
                 showing_syncing: false,
                 showing_checking: false,
                 changes_pending: false,
+                engine_error_ticks: 0,
                 legacy_state: "running",
             }),
         }
@@ -454,9 +505,15 @@ impl StatusTracker {
     /// flight after the tick.
     pub fn finish_tick(&self, outcome: &Outcome, now: i64, activity: Activity) -> StatusPayload {
         let mut inner = self.inner.lock().expect("status tracker poisoned");
-        inner.showing_syncing = false;
-        inner.showing_checking = false;
+        // A tick that made no pull checked nothing: the flags the pulse keeps stay too (a file that moves meanwhile is
+        // the pulse's to say).
+        if *outcome != Outcome::Held {
+            inner.showing_syncing = false;
+            inner.showing_checking = false;
+        }
         match outcome {
+            // What the last tick said stays: its state, its reason and the time of the last good check.
+            Outcome::Held => Self::payload(&inner, inner.legacy_state, Some(activity)),
             Outcome::Synced => {
                 // RC4-1: a good check with files still to send is not `idle` (the status line reads `idle` as
                 // "Up to date"); the pulse says `idle` when the last one is gone.
@@ -473,6 +530,7 @@ impl StatusTracker {
                 };
                 inner.showing_syncing = working;
                 inner.showing_checking = checking;
+                inner.engine_error_ticks = 0;
                 inner.error = None;
                 inner.reason = None;
                 inner.last_tick_ok_at = Some(now);
@@ -480,10 +538,24 @@ impl StatusTracker {
                 Self::payload(&inner, "idle", Some(activity))
             }
             Outcome::Down { down, error } => {
+                let engine_error_ticks = match down {
+                    Down::Engine(_) => inner.engine_error_ticks.saturating_add(1),
+                    _ => 0,
+                };
+                inner.engine_error_ticks = engine_error_ticks;
                 let (state, reason) = match down {
                     Down::Offline(reason) => (State::Offline, reason),
+                    // dm-125: one file's failed step ends a tick with an error while the other files still go up and
+                    // the next tick tries again: that is not "Sync stopped". Only an engine failure is read this way;
+                    // the server not answering and a refused session stay as they were.
+                    Down::Engine(reason)
+                        if activity.files_remaining > 0 && engine_error_ticks < LASTING_ENGINE_ERROR_TICKS =>
+                    {
+                        (State::Syncing, reason)
+                    }
                     Down::NoAnswer(reason) | Down::Engine(reason) | Down::Auth(reason) => (State::Error, reason),
                 };
+                inner.showing_syncing = state == State::Syncing;
                 inner.state = state;
                 inner.error = error.clone();
                 inner.reason = Some(reason.clone());

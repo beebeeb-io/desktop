@@ -47,7 +47,7 @@ fn signed_in() -> (Arc<Engine<MemoryCredentials>>, FakeApi) {
 fn rig_on(engine: &Arc<Engine<MemoryCredentials>>, key: &TestKey) -> Rig {
     let release = Publish::new(Line::Stable, "0.9.2", testkit::artifact_bytes(4096));
     let options = Options {
-        presence: Presence::of_engine(engine.clone()),
+        presence: presence_of(engine),
         ..Options::default()
     };
     rig_with(key, "0.9.1", Channel::Stable, serving(key, &[release]), options)
@@ -167,7 +167,7 @@ fn press_with_during_the_stop<T: Send + 'static>(
             starts: true,
             syncing_at_start: syncing_at_start.clone(),
         },
-        presence: Presence::of_engine(engine.clone()),
+        presence: presence_of(engine),
         ..Options::default()
     };
     let mut rig = rig_with(&key, "0.9.1", Channel::Stable, serving(&key, &[release]), options);
@@ -295,7 +295,7 @@ fn presence_refuses_once_a_session_step_was_asked() {
 #[test]
 fn a_sign_out_asked_while_the_step_is_held_refuses_the_hand_off() {
     let (engine, _api) = signed_in();
-    let presence = Presence::of_engine(engine.clone());
+    let presence = presence_of(&engine);
     assert!(presence.press());
     assert!(presence.holds());
     let (turn, before) = (engine.session_turn(), engine.session_steps_asked());
@@ -337,7 +337,7 @@ fn an_installer_that_fails_with_the_person_present_says_it_did_not_start() {
             starts: false,
             syncing_at_start: syncing_at_start.clone(),
         },
-        presence: Presence::of_engine(engine.clone()),
+        presence: presence_of(&engine),
         ..Options::default()
     };
     let mut rig = rig_with(&key, "0.9.1", Channel::Stable, serving(&key, &[release]), options);

@@ -60,7 +60,8 @@ pub fn speed_figure(bytes_per_s: u64) -> Option<(String, String)> {
 
 /// "Right now" from the engine's newest transfer rate (`rate`: up, down bytes per second; `None`: no recent sample)
 /// and whether sync is held on a metered network. Returns the card's line and the two directions.
-pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool) -> (String, Flow, Flow) {
+/// `up_to_date`: the Sync card's line when the engine reports up to date; it says the idle Upload line.
+pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool, up_to_date: Option<String>) -> (String, Flow, Flow) {
     let (up, down) = rate.unwrap_or((0, 0));
     let flow = |bytes, busy: &str, idle: &str| {
         let speed = speed_figure(bytes);
@@ -75,7 +76,12 @@ pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool) -> (String, F
             "Waiting for another network".into(),
             Flow {
                 speed: None,
-                says: concat!("Waiting: ", beebeeb_engine::device_word!(), " is on a metered connection").into(),
+                says: concat!(
+                    "Waiting: ",
+                    beebeeb_engine::device_word!(),
+                    " is on a metered connection"
+                )
+                .into(),
             },
             Flow {
                 speed: None,
@@ -90,7 +96,7 @@ pub fn live_flows(rate: Option<(u64, u64)>, waiting_metered: bool) -> (String, F
     };
     (
         now.into(),
-        flow(up, "Encrypting and uploading", "Nothing is uploading"),
+        flow(up, "Encrypting and uploading", up_to_date.as_deref().unwrap_or("Nothing is uploading")),
         flow(down, "Downloading", "Files download when you open them"),
     )
 }
@@ -118,7 +124,8 @@ pub struct History {
 
 impl History {
     pub fn is_empty(&self) -> bool {
-        self.up_mb.is_empty()
+        // All-zero counts as empty: a flat line on an invented scale says nothing.
+        self.up_mb.iter().chain(&self.down_mb).all(|v| *v <= 0.0)
     }
 
     /// "06:20" for a count of minutes after the first bucket's start.
@@ -360,7 +367,12 @@ impl BoardBandwidth {
                 done("35.2", "Mbps", "3 of 3 \u{b7} 30 MB"),
                 done("94.0", "Mbps", "3 of 3 \u{b7} 30 MB"),
             ],
-            concat!("Measured just now, from ", beebeeb_engine::device_word!(), " to Beebeeb's servers in Europe. The test moved 60 MB.").into(),
+            concat!(
+                "Measured just now, from ",
+                beebeeb_engine::device_word!(),
+                " to Beebeeb's servers in Europe. The test moved 60 MB."
+            )
+            .into(),
         )
     }
     /// No ping answered (DW-0786d).
@@ -506,7 +518,11 @@ impl BoardBandwidth {
                 "Waiting for another network",
                 flow(
                     None,
-                    concat!("Waiting: ", beebeeb_engine::device_word!(), " is on a metered connection \u{b7} 7 changes wait"),
+                    concat!(
+                        "Waiting: ",
+                        beebeeb_engine::device_word!(),
+                        " is on a metered connection \u{b7} 7 changes wait"
+                    ),
                 ),
                 flow(None, "Files you open still download"),
             )
@@ -518,12 +534,11 @@ impl BoardBandwidth {
             )
         } else {
             let says = match limited {
-                Some(mbps) => format!("Limited to {mbps} Mbps \u{b7} 12 files, 48 MB left"),
-                // The board keeps "48 MB" together when the line wraps.
-                None => "Encrypting and uploading 12 files \u{b7} 48\u{a0}MB left".into(),
+                Some(mbps) => format!("Limited to {mbps} Mbps \u{b7} 12 files left"),
+                None => "12 files \u{b7} 48 MB left".into(),
             };
             (
-                "2 of 3 devices syncing",
+                "Syncing",
                 flow(Some((&speed, &unit)), &says),
                 flow(Some(("410", "KB/s")), "2 files from Anna's iPhone"),
             )
