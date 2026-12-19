@@ -70,13 +70,10 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
     // SAFETY: `path_wide` is alive for the whole call; `metadata` lives on this
     // stack frame and `CfUpdatePlaceholder` copies what it needs before return.
     unsafe {
-        let handle = CfOpenFileWithOplock(
-            PCWSTR(path_wide.as_ptr()),
-            CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS,
-        )
-        .map_err(|e| anyhow::anyhow!("CfOpenFileWithOplock (resize): {e}"))?;
-        #[cfg(any(test, feature = "test-support"))]
-        oplock_break::fire(oplock_break::When::AfterOpen, path);
+        // Referenced from here until the release below, and every call runs on its Win32 handle: another open
+        // that breaks the exclusive oplock (a scanner, the indexer) then waits for the release, where through
+        // the protected handle every call after the break fails with `0x80070006` (as in `poison`).
+        let (handle, win32) = open_referenced(path, &path_wide)?;
 
         let metadata = CF_FS_METADATA {
             BasicInfo: FILE_BASIC_INFO {
@@ -97,7 +94,7 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
 
         let update = |flags: CF_UPDATE_FLAGS| {
             CfUpdatePlaceholder(
-                handle,
+                win32,
                 Some(&metadata as *const CF_FS_METADATA),
                 // Keep the existing FileIdentity blob (the UTF-8 file_id) — passing
                 // None means "do not touch the identity".
@@ -116,24 +113,16 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
         // 2026-12-18: a size correction left a kept file unpinned), and with the dehydrate flag the platform
         // refuses a pinned file (0x80070188). So the pin comes off for the update and goes back right after it,
         // as the stale-copy refresh does; a pin the handle cannot put back is set by path once it is closed.
-        let win32 = CfReferenceProtectedHandle(handle)
-            .as_bool()
-            .then(|| CfGetWin32HandleFromProtectedHandle(handle));
-        let pin = win32
-            .and_then(crate::windows_cf::poison::standard_info)
+        let pin = crate::windows_cf::poison::standard_info(win32)
             .map(|(pin, _)| pin)
             .filter(|pin| *pin != CF_PIN_STATE_UNSPECIFIED);
-        if let (Some(win32), Some(_)) = (win32, pin) {
+        if pin.is_some() {
             let _ = crate::windows_cf::poison::set_pin(win32, CF_PIN_STATE_UNSPECIFIED);
         }
         #[cfg(any(test, feature = "test-support"))]
         let other_open = oplock_break::fire(oplock_break::When::AfterReference, path);
         // Out of sync: emptied only when it holds nothing (read through the handle; unreadable is not nothing).
-        let holds_nothing = || {
-            win32
-                .and_then(crate::windows_cf::poison::standard_info)
-                .is_some_and(|(_, held)| held == 0)
-        };
+        let holds_nothing = || crate::windows_cf::poison::standard_info(win32).is_some_and(|(_, held)| held == 0);
         let result = if in_sync || holds_nothing() {
             // MARK_IN_SYNC: the corrected metadata IS the latest truth, so don't let Windows read the
             // resize as a local modification.
@@ -148,13 +137,8 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
             );
             Err(ResizeRefused::HoldsChange)
         };
-        let pin_lost = match (win32, pin) {
-            (Some(win32), Some(pin)) if !crate::windows_cf::poison::set_pin(win32, pin) => Some(pin),
-            _ => None,
-        };
-        if win32.is_some() {
-            CfReleaseProtectedHandle(handle);
-        }
+        let pin_lost = pin.filter(|pin| !crate::windows_cf::poison::set_pin(win32, *pin));
+        CfReleaseProtectedHandle(handle);
 
         CfCloseHandle(handle);
         #[cfg(any(test, feature = "test-support"))]
@@ -189,6 +173,59 @@ pub fn resize_placeholder(path: &std::path::Path, true_size_bytes: i64) -> anyho
     // Zero-knowledge: log the corrected size only, never the decrypted path.
     tracing::debug!(true_size_bytes, "resized cloud placeholder to decrypted length");
     Ok(())
+}
+
+/// How many times the file is opened for the resize when another open keeps the exclusive oplock from being held.
+const OPEN_ATTEMPTS: u32 = 4;
+/// The wait before the next open, times the number of the tries made.
+const REOPEN_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `CfOpenFileWithOplock(EXCLUSIVE | WRITE_ACCESS)` of `path`, the protected handle referenced
+/// (`CfReferenceProtectedHandle`), with its Win32 handle. Another open of the file (a scanner, the indexer: the
+/// windows-latest runner of desktop PR 518 lost the update of a freed copy to it, `0x80070006`) breaks the oplock: a
+/// handle that cannot be referenced any more is one whose oplock broke since the open, and every call through it
+/// fails. It is closed and the file opened again, a few times, once the other open has let go (a sharing violation
+/// is the same case, seen at the open). A file that stays in use is an error, as any refusal of the resize is: its
+/// callers keep the correction pending and retry it.
+///
+/// SAFETY: `path_wide` is `path`, NUL-terminated. On `Ok` the caller releases the reference
+/// (`CfReleaseProtectedHandle`) and closes the protected handle (`CfCloseHandle`), once each, and uses the Win32
+/// handle in between only.
+unsafe fn open_referenced(
+    path: &std::path::Path,
+    path_wide: &[u16],
+) -> anyhow::Result<(windows::Win32::Foundation::HANDLE, windows::Win32::Foundation::HANDLE)> {
+    let in_use = windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult();
+    for tried in 0..OPEN_ATTEMPTS {
+        if tried > 0 {
+            std::thread::sleep(REOPEN_AFTER * tried);
+        }
+        // SAFETY: `path_wide` is NUL-terminated and outlives the call.
+        let handle = match unsafe {
+            CfOpenFileWithOplock(
+                PCWSTR(path_wide.as_ptr()),
+                CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+            )
+        } {
+            Ok(handle) => handle,
+            Err(e) if e.code() == in_use => continue,
+            Err(e) => return Err(anyhow::anyhow!("CfOpenFileWithOplock (resize): {e}")),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        oplock_break::fire(oplock_break::When::AfterOpen, path);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = path;
+        // SAFETY: the protected handle opened above; closed here when it cannot be referenced, else by the caller.
+        if unsafe { CfReferenceProtectedHandle(handle) }.as_bool() {
+            // SAFETY: referenced, so its Win32 handle stays open until the caller's release.
+            return Ok((handle, unsafe { CfGetWin32HandleFromProtectedHandle(handle) }));
+        }
+        // SAFETY: as above.
+        unsafe { CfCloseHandle(handle) };
+    }
+    Err(anyhow::anyhow!(
+        "CfOpenFileWithOplock (resize): the file stayed in use by another open ({OPEN_ATTEMPTS} tries)"
+    ))
 }
 
 /// Why [`resize_placeholder`] left the size as it was.
