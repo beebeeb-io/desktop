@@ -235,13 +235,22 @@ fn unpinned_metadata(version: &Version, edit: impl FnOnce(&mut serde_json::Map<S
     metadata
 }
 
+/// A version of `size` bytes in chunks of `stride`. No chunk of it begins with `{`. A chunk's nonce is random, so one frame in 256 would (CI, 2026-12-19: the cap of
+/// a binary body read as an envelope's, and the test that wants it given up while it streams was red); the cap is
+/// told by a body's first byte (`BodyCap::of`), so the frames here are drawn again until none does. A frame that
+/// does begin with `{` has its own test: `a_binary_body_that_begins_with_a_brace_gets_the_envelopes_room`.
 fn version_of(stride: u64, size: usize) -> Version {
-    Version::new(
-        &file_key(KEY, TEST_FILE_ID),
-        "11111111-2222-4333-8444-555555555555",
-        stride,
-        content(size, 11),
-    )
+    loop {
+        let version = Version::new(
+            &file_key(KEY, TEST_FILE_ID),
+            "11111111-2222-4333-8444-555555555555",
+            stride,
+            content(size, 11),
+        );
+        if version.frames.iter().all(|frame| frame.first() != Some(&b'{')) {
+            return version;
+        }
+    }
 }
 
 fn chunk_requests(api: &Mock) -> usize {
@@ -382,6 +391,39 @@ async fn with_no_version_one_oversized_chunk_body_is_given_up_while_it_streams()
     assert_eq!(open(&bridge, 399_999).await, Came::OverLimit(0, false));
     // Under the limit the same file opens: the cap is not a refusal of long chunks.
     assert_eq!(open(&bridge, 400_000).await, Came::Opened(version.plain.clone()));
+}
+
+/// The cap is told by a body's first byte: a binary chunk whose random nonce begins with `{` is read like an old
+/// envelope and gets the envelope's room, so it is not given up while it streams. It is read, decrypted, and the
+/// chunk is dropped before it is added (the plaintext is held to the limit exactly). Nothing past the limit is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binary_body_that_begins_with_a_brace_gets_the_envelopes_room() {
+    const PLAIN: u64 = 200_000;
+    let key = file_key(KEY, TEST_FILE_ID);
+    let version = loop {
+        let version = Version::new(
+            &key,
+            "11111111-2222-4333-8444-555555555555",
+            PLAIN,
+            content(PLAIN as usize, 11),
+        );
+        if version.frames[0].first() == Some(&b'{') {
+            break version;
+        }
+    };
+    let api = unpinned_api(
+        version.clone(),
+        unpinned_metadata(&version, |row| {
+            row.insert("size_bytes".into(), json!(10));
+            row.remove("chunk_size_bytes");
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = bridge_on(dir.path(), &api.base, Transport::Auto);
+    // Past the binary cap (limit and framing) yet within four times the limit: read whole, then dropped.
+    assert!(version.frames[0].len() as u64 > 100_000 + CAPPED_FRAME_ROOM);
+    assert_eq!(open(&bridge, 100_000).await, Came::OverLimit(0, false));
+    assert_eq!(open(&bridge, PLAIN).await, Came::Opened(version.plain.clone()));
 }
 
 /// The limit and the cap on a chunk's body, for each shape a body of a file with no version can have, each run
