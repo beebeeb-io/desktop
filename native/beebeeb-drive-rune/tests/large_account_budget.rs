@@ -8,6 +8,8 @@
 //!
 //! Run: cargo test --locked --release --config profile.release.debug-assertions=true --test large_account_budget
 //! (the engine refuses test-support in a release build without debug assertions; that guard stays.)
+//! Add `-- --exact large_account_stays_inside_its_budgets`: the modules below carry the app's whole unit suite into this binary,
+//! and CI (`scripts/native-rune-test.sh`) runs only this test here (the suite runs once, in the bin).
 //! One test: the account is seeded once and all views are measured on it. Budgets can be raised on a slow machine by
 //! BB_BUDGET_SCALE (a number, default 1), never lowered by code. An unoptimised build (the plain `cargo test` of the
 //! whole suite, `BEEBEEB_OPT_LEVEL` 0 from build.rs) measures and prints every number but holds none: the budgets

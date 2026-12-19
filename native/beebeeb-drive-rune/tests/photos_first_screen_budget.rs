@@ -13,6 +13,8 @@
 //!   budget, as `large_account_budget.rs`: an unoptimised build prints the number and does not hold it.
 //!
 //! Run: cargo test --locked --release --config profile.release.debug-assertions=true --test photos_first_screen_budget -- --nocapture
+//! Add `-- --exact the_first_screen_of_photos_draws_while_the_sync_engine_writes`: as in `large_account_budget.rs`, the included
+//! modules carry the app's whole unit suite into this binary, and CI runs only this test here.
 //! BB_BUDGET_SCALE (a number, default 1) raises the time budget on a slow machine; the counts are never scaled.
 #![allow(warnings)]
 
