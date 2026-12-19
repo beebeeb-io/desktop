@@ -603,14 +603,10 @@ enum UnknownVerdict {
 
 /// Win-20: every byte of the file at `path` is on this PC (reading it fetches nothing).
 fn wholly_on_disk(path: &Path) -> bool {
-    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return false;
-    }
+    let is_file = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
     #[cfg(target_os = "windows")]
-    if !crate::windows_cf::placeholders::fully_on_disk(path) {
-        return false;
-    }
-    true
+    let is_file = is_file && crate::windows_cf::placeholders::fully_on_disk(path);
+    is_file
 }
 
 /// Win-20: what tells a change of a file's bytes during the check: its size and last write time.

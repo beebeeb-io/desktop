@@ -174,7 +174,7 @@ async fn a_gateway_that_says_the_api_is_down_is_unreachable_and_a_500_is_a_check
     }
     let server = FakeApi::start(Arc::new(|_| Reply::error(500, "server_error")));
     let refused = verify_vault_key_from_phrase(&client, &server.base, TOKEN, &phrase).await;
-    let said = refused.err().expect("a 500 proves nothing");
+    let said = refused.expect_err("a 500 proves nothing");
     assert!(said.contains("500"), "{said}");
     assert_ne!(
         said,

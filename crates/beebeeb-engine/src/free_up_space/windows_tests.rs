@@ -147,7 +147,7 @@ fn win16_the_limit_frees_the_oldest_files_bytes_on_disk() {
         8192,
         "the figure follows"
     );
-    assert!(LIMIT_SPARES_OPENED_SECS > 1);
+    const { assert!(LIMIT_SPARES_OPENED_SECS > 1) };
 }
 
 /// The data rules on the limit's path: a kept file and a file holding a change that is not sent stay byte for byte,

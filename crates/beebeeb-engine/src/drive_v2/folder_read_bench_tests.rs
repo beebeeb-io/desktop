@@ -69,6 +69,7 @@ fn folder_read_bench() {
 
 /// 300,000 rows: the folders `big` (4,500 rows, listed by the load), `k1000` (1,000), `one` (1), the rest in filler
 /// folders of 5,000. Written in write batches, as the first pull does.
+#[cfg(unix)]
 fn big_account(total: usize) -> (tempfile::TempDir, StateDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
@@ -129,12 +130,14 @@ fn big_account(total: usize) -> (tempfile::TempDir, StateDb) {
     (dir, db)
 }
 
+#[cfg(unix)]
 fn p95(mut ms: Vec<f64>) -> f64 {
     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ms[(ms.len() * 95).div_ceil(100) - 1]
 }
 
 /// The folder read as it was before mac-267: each step takes the connection lock for itself.
+#[cfg(unix)]
 fn read_in_steps(db: &StateDb, folder: &str, sync_root: &std::path::Path) -> usize {
     let (mut rows, _) = model::children_of(db, Some(folder), Sort::default(), 0, usize::MAX).unwrap();
     case_place::mark_shared_places(db, sync_root, &mut rows);
