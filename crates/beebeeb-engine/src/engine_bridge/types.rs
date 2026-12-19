@@ -318,7 +318,7 @@ impl DueOperations {
 
     /// The time a later listing of the pass asks at: `now` is the second the pass began in, and a pass that sends
     /// an upload takes seconds. A save queued meanwhile is due from its own, later, second: asked at `now` it was
-    /// not listed, and waited for the next tick, half a minute (drive-complete win-04, VM 401: the save typed a
+    /// not listed, and waited for the next tick, half a minute (drive-complete win-04, the Windows test machine: the save typed a
     /// second after the one before it landed 33 s late). So: `now`, moved on by what the pass took, and one second
     /// more for the part of its second that `now` left out (never behind the present; a retry time may be met up to
     /// a second early).

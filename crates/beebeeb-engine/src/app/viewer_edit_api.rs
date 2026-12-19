@@ -1307,7 +1307,7 @@ mod queued_save_tests {
         );
     }
 
-    /// Drive-complete win-04 (VM 401, two saves back to back: "Someone else saved first" on the person's own
+    /// Drive-complete win-04 (the Windows test machine, two saves back to back: "Someone else saved first" on the person's own
     /// version): the first save's wait ends (it gave up, or it landed) while the second is on its way. The second
     /// keeps its record, so its landing is read as the opening's own; and a save from the version the view still
     /// shows continues from the head when every version in between is one of this opening's.

@@ -35,7 +35,7 @@ impl StateDb {
     }
     /// [`Self::open`] for a save a person made in the app: it waits [`SAVE_LOCK_WAIT`] for the write lock, not the
     /// usual 5 s. Drive-complete win-04: the engine's own connection holds that lock for seconds at a stretch while
-    /// it works (VM 401, a probe from outside the app: 4.2, 5.8 and 6.3 s in the first minute after a sign-in), and a
+    /// it works (the Windows test machine, a probe from outside the app: 4.2, 5.8 and 6.3 s in the first minute after a sign-in), and a
     /// save that met such a stretch gave up after 5 s and told the person "Not saved", with nothing wrong.
     pub(crate) fn open_for_save(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_waiting(path.as_ref(), SAVE_LOCK_WAIT)
