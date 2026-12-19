@@ -296,6 +296,13 @@ impl BoardAccount {
         self.new_email = Some(address.into());
         self
     }
+    /// An account without two-factor: Settings shows it Off, and deleting asks no code.
+    #[cfg(test)]
+    pub fn without_two_factor(mut self) -> Self {
+        self.two_factor.on = false;
+        self.two_factor.codes_left = 0;
+        self
+    }
     /// DW-A81, DW-A82: a deletion that waits for its link, or is scheduled.
     pub fn with_deletion(mut self, deletion: Deletion) -> Self {
         self.deletion = deletion;
@@ -880,7 +887,9 @@ impl AccountSource for BoardAccount {
         self.deletion.clone()
     }
     fn request_deletion(&mut self, confirmation: StepUp, code: &str) -> Result<(), DeletionRefused> {
-        if code != BOARD_CODE && code != BOARD_BACKUP_CODE {
+        // As the server: a code is asked only of an account with two-factor on.
+        let asked = self.two_factor.on;
+        if asked && code != BOARD_CODE && code != BOARD_BACKUP_CODE {
             return Err(DeletionRefused {
                 why: CodeRefused::Wrong,
                 confirmation: Some(confirmation),

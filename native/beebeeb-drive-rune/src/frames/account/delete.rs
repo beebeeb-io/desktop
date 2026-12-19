@@ -195,6 +195,21 @@ pub(super) fn check_password(ui: &mut AccountUi) -> Option<&'static str> {
     match source.step_up(Password::from_field(&f.current.text), Purpose::DeleteAccount) {
         Ok(confirmation) => {
             f.confirmation = Some(confirmation);
+            // Without two-factor there is no code to ask (the server asks one only of a 2FA account, and takes
+            // the request without): the password step sends the link.
+            if !source.two_factor().on {
+                f.code = rune::TextEdit::new("").secure().revealed(true);
+                match send_link(ui) {
+                    Some(frame) => return Some(frame),
+                    // Beebeeb wants a code after all (what we know of the account was stale): ask for it.
+                    None if ui.form.confirmation.is_some() => {
+                        ui.form.problem = None;
+                        ui.pane = Pane::DeleteFactor;
+                        return Some("DW-A80");
+                    }
+                    None => return None,
+                }
+            }
             ui.pane = Pane::DeleteFactor;
             Some("DW-A80")
         }
@@ -627,3 +642,44 @@ pub fn undone(name: &str, t: &Theme, cx: &mut Cx<State>) -> El {
 /// This page's own state (set-01's slot: a page task keeps what it holds open here).
 #[derive(Default)]
 pub struct Local;
+
+#[cfg(test)]
+mod tests {
+    use super::super::source::{BoardAccount, Deletion, BOARD_CODE, BOARD_PASSWORD};
+    use super::super::tests::{click, settle, window};
+    use super::super::{form, Pane};
+    use crate::init;
+
+    fn delete_page(board: BoardAccount) -> rune::Runtime<crate::State> {
+        let mut state = init();
+        assert!(super::super::scene("DW-A58", &mut state));
+        state.account.source = Some(Box::new(board));
+        window(state)
+    }
+
+    fn password_step(rt: &mut rune::Runtime<crate::State>) {
+        rt.update(|s, _| form::type_in(&mut s.account.form.current, BOARD_PASSWORD));
+        settle(rt);
+        click(rt, "btn-1");
+    }
+
+    /// No two-factor: there is no code to ask, so the password step sends the link and the page moves on.
+    #[test]
+    fn without_two_factor_the_password_goes_straight_to_the_final_step() {
+        let mut rt = delete_page(BoardAccount::new().without_two_factor());
+        password_step(&mut rt);
+        assert_ne!(rt.state.account.pane, Pane::DeleteFactor, "no code step without 2FA");
+        assert_eq!(rt.state.account.pane, Pane::DeleteLink);
+        assert_eq!(rt.state.account.source.as_ref().unwrap().deletion(), Deletion::LinkSent);
+    }
+
+    /// Two-factor on: the code step, as before.
+    #[test]
+    fn with_two_factor_the_password_asks_the_code() {
+        let mut rt = delete_page(BoardAccount::new());
+        password_step(&mut rt);
+        assert_eq!(rt.state.account.pane, Pane::DeleteFactor);
+        assert_eq!(rt.state.account.source.as_ref().unwrap().deletion(), Deletion::None);
+        let _ = BOARD_CODE;
+    }
+}
