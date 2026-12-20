@@ -1,41 +1,41 @@
-# Beebeeb Desktop 0.9.0 - Windows: the new native app
+# Beebeeb Desktop 0.9.2 - safer saves on Windows, a new Settings, faster uploads
 
-0.9.0 is a new Beebeeb for Windows, rebuilt from the ground up as a native app. It starts faster, uses less memory and no longer needs a web view. This release is for Windows and Linux; macOS follows in a later version.
+0.9.2 is the second alpha of the native Beebeeb Drive app for Windows and Mac. It fixes a Windows bug that could lose part of a Word file saved in the sync folder, redesigns Settings, and uploads large files faster. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **Linux:** the Linux app cannot sign in yet, because it has no support for a system password store.
-- **Office files:** you can open and view Word, Excel and PowerPoint files. Editing them follows in a later version.
+- **Dark theme:** Settings is drawn for light and dark; the other screens are not finished in dark yet.
 
 ### What's New
 
-- **A new native app.** Files, Photos, Shared, Trash and Search are built into one fast window.
-- **Photos, PDFs, Office files, video and audio open inside Beebeeb.** Video and audio play in the app.
-- **Sharing.** Create a link, set when it expires, add a password, or ask others to send you files.
-- **Backups.** Back up your Documents, Desktop and Pictures folders.
-- **Settings.** Choose your theme, storage location, notifications and speed limit, and lock Beebeeb again after a set time.
-- **Sign-in.** Sign in with a password, a passkey or Windows Hello. If you quit while Windows Hello is asking, the prompt closes.
+- **New Settings.** Every Settings page is redesigned, in light and dark.
+- **Sign-up, master key first.** Setting up a new account shows your master key first, then asks for a password for this device. The screens that asked you to type words back are gone.
+- **Faster uploads.** A large file is sent in up to four pieces at once. When the server asks the app to slow down, it pauses once for the whole account and then carries on, instead of retrying every file.
+- **Office drafts.** Unsaved changes to an Office document survive a crash of the document helper or the app: the next time you open the file, Beebeeb offers to restore or discard them.
+- **Sync progress.** The Sync card shows how many files and how much data are left.
+- **A lost sync folder.** If your sync folder is moved or deleted, Beebeeb offers to make a new folder, choose another one, or try again, instead of stopping.
 
 ### Bug Fixes / Hardening
 
-- **Sign-out:** signing out clears what the app kept for your account on this PC.
-- **Window size:** the window stays inside your screen the first time you open it.
-- **Shared view:** the footer shows your own account and storage use.
-- **First load:** your file list appears faster when you open the app.
-- **Video:** video streams and plays in the app without a full download first.
-- **Video:** video plays in the app while it downloads, with a buffering indicator.
-- **Backup:** backup no longer lists your whole tree every 10 minutes.
-- **First load:** the app downloads your file list once at start.
-- **Loading:** a loading state shows while your files load, instead of "Nothing here yet".
-- **Paused sync:** when sync is paused, the app shows Resume.
-- **Sign-in:** a sign-in problem found on real accounts is fixed.
-- **Dates:** file dates show correctly.
-- **System files:** system files are hidden from your lists.
-- **Search, Trash and folders:** fixes to search, to Trash and to folders.
+- **Word files saved in the sync folder (Windows):** saving a document over a file in the sync folder could leave its end filled with zeros. The app now updates the file in one step with its new size, and repairs affected files once when it starts. Verified by the Windows engine test suite and by saving documents in the Windows real-app check.
+- **Explorer registration (Windows):** after an update the sync folder's Explorer registration is updated in place and never removed and added again, so Explorer keeps showing the folder. Verified on a Windows 11 test machine ("registration updated", then "kept").
+- **Photo previews (Windows and Mac):** a slow photo list no longer makes the Photos page say you are offline. Verified by a test that fails without the fix.
+- **App lock:** app lock is off until you turn it on. When you are offline, unlocking falls back to the check on this device, and a server that does not answer no longer holds the lock screen.
+- **Lock and sign-out:** locking or signing out also clears the key and the document text the editor held.
+- **Account deletion:** deleting your account works without two-factor authentication, and a pending deletion can be undone from the app.
 
 ### Verification
 
-- Real hardware smoke test: not run on this release yet.
-- Not verified: Linux on real hardware; macOS is not in this release.
+- Test suite, CI run 50551585673 on the merge of pull request #518 (0ed46d9cf):
+  - Engine crate, Linux: 3661 passed; 0 failed; 9 ignored.
+  - Engine crate, macOS: 3696 passed; 0 failed; 8 ignored.
+  - Engine crate, Windows: 3567 passed; 1 failed, then passed on retry (a listed Cloud Files timing test); 13 ignored. The job is marked failed by the test-count guard, not by a test (fixed in pull request #519).
+  - Native app, Linux: 4035 passed; 0 failed; 8 ignored.
+  - Updater crate: 88 passed (Windows-only tests: 89 passed); 0 failed.
+  - Media helper: 59 passed; Office renderer: 29 passed; 0 failed.
+- Windows 11 test machine, on the integration branch at 150baae57 (before the last review fixes): engine crate 3768 passed, 0 failed, 14 ignored (all 52 test targets); native app 4057 passed, 0 failed, 11 ignored; release builds of the app and both helpers.
+- Real hardware smoke test: a Windows test build of the integration branch (0.9.395, at 73cf20dbb) on a Windows 11 test machine, each flow once: sign-in, sync, Office drafts (restore after the helper and the app were killed), a lost sync folder, shared folders, the dark theme in Settings. The macOS release candidates were run on a Mac test machine.
+- Not verified: the 0.9.2 installer itself and the in-app update to it on real hardware; Linux on real hardware.
 
 ### Install / Update
 
@@ -43,25 +43,24 @@ This release is published to the alpha channel first. Windows installs following
 
 macOS: not in this release; it follows in a later version.
 
-For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
+The macOS `.dmg` is attached to this release page once it is notarised. For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
 <!-- changelog
-title: Desktop 0.9.0: the new native app for Windows
-date: 2026-11-21
+title: Desktop 0.9.2: safer saves on Windows, a new Settings, faster uploads
+date: 2026-12-20
 tags: desktop
-release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.0
-summary: Beebeeb for Windows is now a native app that starts faster and opens your files inside Beebeeb.
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.2
+summary: The second alpha of the native app: a Windows fix for Word files in the sync folder, a redesigned Settings and faster uploads.
 new:
-- A new native app with Files, Photos, Shared, Trash and Search in one window
-- Photos, PDFs, Word, Excel and PowerPoint files open inside Beebeeb, and video and audio play there
-- Create share links with an expiry date and a password
-- Back up your Documents, Desktop and Pictures folders
-- Sign in with a password, a passkey or Windows Hello
+- A redesigned Settings, in light and dark
+- Unsaved Office changes survive a crash and can be restored
+- A way out when the sync folder is moved or deleted
 improved:
-- The window stays inside your screen the first time you open it
+- Large files upload faster, and the app slows down once for the whole account when asked
+- Sign-up shows your master key first
+- The Sync card shows files and data left
 fixed:
-- The Shared view now shows your own account and storage use
-- Signing out clears what the app kept for your account on this PC
-security:
-note: Windows only for now: macOS follows in a later version.
+- Word files saved in the Windows sync folder could lose their end
+- A slow photo list no longer shows the Photos page as offline
+note: Alpha channel only.
 -->
