@@ -81,9 +81,11 @@ under the authored notes). It is written by hand as the hidden `<!-- changelog .
 1. Author the block with the notes, in plain user-facing language: what a customer sees, not what changed in code.
 2. Commit it with the notes. The `release-native-windows.yml` job `publish-release` fails closed, with an `::error`
    naming the file, when the block is missing; that is late (after the build), so check for it before dispatching.
-3. After the release is published, the site team turns the block into the website entry from the site repo:
-   `bun scripts/changelog-publish.ts --release desktop desktop-v<version>` (dry run: validates and prints), then
-   `--create` for a draft or `--publish`. Never publish the entry before the GitHub release is published.
+3. After the release is published, whoever cut the release turns the block into the website entry, from the site
+   repo (there is no separate site team): `bun scripts/changelog-publish.ts --release desktop desktop-v<version>`
+   (dry run: validates and prints), then `--create` for a draft and `--publish`. It needs the tunnel and token
+   described in that repo's `scripts/changelog-publish/README.md`. Never publish the entry before the GitHub
+   release is published.
 
 The release workflow enforces these rules (`node scripts/release-channel-checks.mjs notes <version> <channel>`,
 tested in `tests/releaseChannelChecks.test.ts`):
