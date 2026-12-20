@@ -7,7 +7,7 @@ name: Desktop release (native macOS)
 # the channel manifest (keeping the Windows entries, native-channel-manifest.mjs --existing), signs and verifies the
 # manifest, and publishes.
 #
-# Its own GitHub environment, `desktop-release-macos`, holds the updater key as the secrets UPDATER_V2_PRIVATE_KEY and
+# The `desktop-release` environment (shared with Windows, behind the release approval) holds the updater key as the secrets UPDATER_V2_PRIVATE_KEY and
 # UPDATER_V2_PRIVATE_KEY_PASSWORD. Secrets appear only in `env:` of the step that uses them, never on a command line.
 # It shares the per-channel concurrency group (desktop-manifest-<channel>) of release-native-windows.yml: both write the same channel file, one at a time.
 # It fails closed while RELEASE_BLOCKERS.md lists a macOS item.
@@ -121,7 +121,7 @@ jobs:
     name: Sign and publish the macOS entry
     needs: gate
     runs-on: ubuntu-latest
-    environment: desktop-release-macos
+    environment: desktop-release
     # One publish per channel at a time: release-native-windows.yml uses the same group, so a macOS and a Windows publish
     # never read-modify-write the same manifest together. GitHub keeps one pending run per group and CANCELS the oldest
     # pending one when a third is dispatched: if a run shows as cancelled, redispatch it. The push to the releases repo
@@ -231,7 +231,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
-            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release-macos environment."
+            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release environment."
             exit 1
           fi
           ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../work/mac/Beebeeb_${VER}_aarch64.app.tar.gz" > /dev/null
@@ -278,7 +278,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
-            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release-macos environment."
+            echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release environment."
             exit 1
           fi
           ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../stage/desktop/v2/$MANIFEST_FILE" > /dev/null
