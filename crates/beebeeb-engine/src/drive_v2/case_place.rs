@@ -188,7 +188,14 @@ fn places_held(db: &StateDb, rule: CaseRule) -> Result<HashMap<String, Vec<Strin
     Ok(held)
 }
 
-/// Why the entry at a row's place on disk is another row's.
+/// Whether every name on `rel` (server path, `/`-separated) holds only characters Windows allows in a file name. The
+/// characters alone: a name it refuses for another reason is learned from its own answer when a placeholder is made.
+pub fn windows_allows(rel: &str) -> bool {
+    !rel.chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '\u{0}'..='\u{1f}'))
+}
+
+/// Why a row has no entry of its own at its place on disk: it is another row's, or there can be none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clash {
     /// Another server item of its kind has exactly its name in its folder: one entry on every system, and nothing in
@@ -197,6 +204,8 @@ pub enum Clash {
     /// Another row has its name but for letter case, and the entry on disk carries a spelling that is not this row's
     /// (a volume that compares names without case).
     Case,
+    /// This system allows no entry with that name (Windows, [`windows_allows`]): the item is only in the cloud.
+    NotAllowed,
 }
 
 /// Many places asked in one pass (a folder's listing, a reclaim over many files): each folder on the way is read once,
@@ -247,6 +256,9 @@ impl<'a> PlaceCheck<'a> {
     /// Whether the entry at `entry`'s place is another row's, and why ([`place_is_another_rows`]). `Err`: a folder on
     /// the way or the local state could not be read.
     pub fn clash(&mut self, entry: &FileEntry) -> Result<Option<Clash>, DriveError> {
+        if cfg!(target_os = "windows") && !windows_allows(&entry.path) {
+            return Ok(Some(Clash::NotAllowed));
+        }
         let may_share = self
             .doubled
             .as_ref()
@@ -346,6 +358,7 @@ pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem
         match places.clash(entry) {
             Ok(Some(Clash::SameName)) => item.local = Some(LocalState::NameShared),
             Ok(Some(Clash::Case)) => item.local = Some(LocalState::NameSharedButCase),
+            Ok(Some(Clash::NotAllowed)) => item.local = Some(LocalState::NameNotAllowed),
             Ok(None) | Err(_) => {}
         }
     }

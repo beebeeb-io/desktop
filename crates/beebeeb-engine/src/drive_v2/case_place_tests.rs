@@ -619,3 +619,14 @@ fn the_listing_marks_each_row_whose_place_is_another_rows() {
     assert_eq!(marks(CaseRule::Insensitive), all(LocalState::NameSharedButCase));
     assert_eq!(marks(CaseRule::Sensitive), all(LocalState::OnlineOnly));
 }
+
+#[test]
+fn a_name_with_a_character_windows_refuses_is_not_allowed() {
+    for name in ["say \"hi\".txt", "a:b", "why?", "a|b", "a<b", "a>b", "a*b", "a\\b", "tab\t"] {
+        assert!(!windows_allows(name), "{name}");
+        assert!(!windows_allows(&format!("{name}/inside.txt")), "below {name}");
+    }
+    for name in ["/notes/plain.txt", "it's fine (2).txt", "déjà vu.md", "a.b.c", "50% & more!.txt"] {
+        assert!(windows_allows(name), "{name}");
+    }
+}

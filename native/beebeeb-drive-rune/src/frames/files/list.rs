@@ -527,10 +527,11 @@ fn file_row_full(
 /// What the PC column says of a row whose place on this PC is another item's (`case_place`, the engine's mark): its
 /// presses on disk are refused, and the message of each says why. `None`: any other row.
 pub(crate) fn name_shared(pc_status: Option<&str>) -> Option<&'static str> {
-    use crate::source_engine::{NAME_SHARED, NAME_SHARED_BUT_CASE};
+    use crate::source_engine::{NAME_NOT_ALLOWED, NAME_SHARED, NAME_SHARED_BUT_CASE};
     match pc_status {
         Some(NAME_SHARED) => Some("Same name as another item here"),
         Some(NAME_SHARED_BUT_CASE) => Some("Same name as another item here, except for capital letters"),
+        Some(NAME_NOT_ALLOWED) => Some("Windows doesn't allow this name"),
         _ => None,
     }
 }

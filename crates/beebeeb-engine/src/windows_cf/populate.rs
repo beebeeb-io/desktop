@@ -5,6 +5,7 @@
 #![cfg(target_os = "windows")]
 
 use super::placeholders;
+use crate::drive_v2::case_place;
 
 // dc-164: one create call per folder batch; placeholders while the first pull still writes rows.
 #[cfg(test)]
@@ -80,12 +81,6 @@ pub fn placeholder_passes(sync_root: &std::path::Path) -> (crate::runner::PassOu
 /// The names in `dir`, one listing (`FindFirstFile`/`FindNextFile`: no entry is opened). `None`: it could not be listed.
 fn names_in(dir: &std::path::Path) -> Option<std::collections::HashSet<std::ffi::OsString>> {
     Some(std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name()).collect())
-}
-
-/// Whether every name on `rel` (server path, `/`-separated) holds only characters Windows allows in a file name. The
-/// characters alone: a name it refuses for another reason is learned from its answer ([`placeholders::NameRefused`]).
-fn windows_allows(rel: &str) -> bool {
-    !rel.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '\u{0}'..='\u{1f}'))
 }
 
 /// dc-164: placeholders per `CfCreatePlaceholders` call, at most (one call per folder holds up to this many).
@@ -312,7 +307,7 @@ impl Pass<'_> {
         }
         // Before anything touches the disk by this path: a `:` would open an alternate data stream, and a refused
         // folder name fails for every row below it.
-        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| at == rel) || !windows_allows(rel) {
+        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| at == rel) || !case_place::windows_allows(rel) {
             self.refuse(entry, rel);
             return None;
         }
