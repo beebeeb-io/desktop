@@ -41,7 +41,7 @@ use windows::core::PCWSTR;
 // The single-placeholder create (LD-0113: read-only under Backups), in its own file under the size ratchet.
 #[path = "placeholder_create.rs"]
 mod create;
-pub(super) use create::{MintSpec, mint, mint_batch};
+pub(super) use create::{MintSpec, NameRefused, mint, mint_batch};
 pub use create::{create_placeholder, create_placeholder_with, entry_name_at};
 // The resize to a decrypted length (win-32), in its own file under the size ratchet.
 #[path = "placeholder_resize.rs"]

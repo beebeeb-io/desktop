@@ -11,7 +11,9 @@
 //! They still run in full: on the first tick of a run, when the feed cannot say ([`Changes::Unknown`], or no feed
 //! at all off Windows / without a journal), after the machine slept, once an hour as the backstop, on the tick after
 //! one that ran because something happened (a listing that showed an attribute change late is read again before the
-//! journal record that named it is forgotten), and on the tick after a pass that left work to retry.
+//! journal record that named it is forgotten), and on the tick after a pass that left work to retry. A pass that
+//! keeps leaving work waits longer each time ([`retry_after`]): one row that can never be placed must not keep the
+//! whole drive being read.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +25,16 @@ pub const PASS_BACKSTOP: Duration = Duration::from_secs(60 * 60);
 /// A gap between two ticks this long means the machine slept (the tick is 30 s; the scan uses 4 × its interval):
 /// the journal may have wrapped meanwhile.
 pub const SLEPT_GAP: Duration = Duration::from_secs(5 * 60);
+
+/// How long the passes wait after the `failed`th run in a row that left work to retry: the next tick for the first
+/// three (a folder or listing that lagged), then 1, 2, 4, ... minutes, at most [`PASS_BACKSTOP`]. A change still runs
+/// them at once.
+fn retry_after(failed: u32) -> Duration {
+    match failed {
+        0..=3 => Duration::ZERO,
+        n => (Duration::from_secs(60) * 2u32.saturating_pow((n - 4).min(6))).min(PASS_BACKSTOP),
+    }
+}
 
 /// What this tick did besides the passes, as far as the gate cares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,7 +56,7 @@ pub struct PassOutcome {
 /// Why the passes run this tick; `None` from [`PassGate::due`] when they do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunWhy {
-    /// First tick of this run, or the last run asked for another.
+    /// First tick of this run, the follow-up of a change, or the last run left work and its wait is over.
     Owed,
     /// The journal feed could not say what changed.
     FeedUnknown,
@@ -71,6 +83,10 @@ pub struct PassGate {
     last_full: Option<Instant>,
     last_tick: Option<SystemTime>,
     owed: bool,
+    /// Runs in a row that left work to retry.
+    failed: u32,
+    /// When that work is tried again.
+    retry_at: Option<Instant>,
 }
 
 impl Default for PassGate {
@@ -79,6 +95,8 @@ impl Default for PassGate {
             last_full: None,
             last_tick: None,
             owed: true,
+            failed: 0,
+            retry_at: None,
         }
     }
 }
@@ -93,7 +111,7 @@ impl PassGate {
             .last_tick
             .is_some_and(|last| wall.duration_since(last).is_ok_and(|gap| gap >= SLEPT_GAP));
         self.last_tick = Some(wall);
-        if self.owed {
+        if self.owed || self.retry_at.is_some_and(|at| now >= at) {
             Some(RunWhy::Owed)
         } else if changes == Changes::Unknown {
             Some(RunWhy::FeedUnknown)
@@ -114,7 +132,13 @@ impl PassGate {
     /// `PassOutcome { retry: true }`.
     pub fn ran(&mut self, why: RunWhy, outcome: PassOutcome, now: Instant) {
         self.last_full = Some(now);
-        self.owed = outcome.retry || why.was_a_change();
+        self.owed = why.was_a_change();
+        self.failed = if outcome.retry {
+            self.failed.saturating_add(1)
+        } else {
+            0
+        };
+        self.retry_at = outcome.retry.then(|| now + retry_after(self.failed));
     }
 
     /// The whole gated step: decides, runs `passes` when due, records what it reported. `None`: skipped.

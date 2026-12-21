@@ -5,6 +5,7 @@
 #![cfg(target_os = "windows")]
 
 use super::placeholders;
+use crate::drive_v2::case_place;
 
 // dc-164: one create call per folder batch; placeholders while the first pull still writes rows.
 #[cfg(test)]
@@ -23,6 +24,9 @@ pub struct PopulateStats {
     pub created: usize,
     pub already_existed: usize,
     pub create_errors: usize,
+    /// Rows whose name (or a folder's on their path) Windows does not allow: no placeholder, no call, and no retry
+    /// until the path changes. The file stays in the cloud.
+    pub refused: usize,
     /// Rows skipped because a folder on their path reaches a different folder (an 8.3 short name).
     pub name_conflicts: usize,
     /// Rows skipped because that check could not finish (retried next pass).
@@ -52,6 +56,8 @@ pub struct PopulateStats {
 pub struct PlacedMemo {
     root: std::path::PathBuf,
     placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
+    /// Rows Windows refused by name, by file id with the path it refused.
+    refused: std::collections::HashMap<String, String>,
 }
 
 /// RC2-6b: the tick's two per-row passes, [`super::refresh_placeholders`] then [`super::reconcile_placeholder_state`], run only
@@ -61,7 +67,8 @@ pub fn placeholder_passes(sync_root: &std::path::Path) -> (crate::runner::PassOu
     let placed = super::refresh_placeholders(sync_root);
     let reconciled = super::reconcile_placeholder_state(sync_root);
     // Left for the next pass: a folder not made or not on disk yet, a create that failed, a name check that did not
-    // finish, a folder the reconcile could not list. Not `skipped` / `name_conflicts`: those wait for a change.
+    // finish, a folder the reconcile could not list. Not `skipped` / `name_conflicts` / `refused`: those wait for a
+    // change (38 names with a `"` kept a 341,597-row account in a full pass on every tick for days, 2026-12-21).
     let retry = placed.ensure_dir_errors
         + placed.create_errors
         + placed.name_check_errors
@@ -120,6 +127,7 @@ pub(super) fn populate_placeholders_in(
         *memo = PlacedMemo {
             root: sync_root.to_path_buf(),
             placed: Default::default(),
+            refused: Default::default(),
         };
     }
     let started = std::time::Instant::now();
@@ -156,7 +164,7 @@ pub(super) fn populate_placeholders_in(
             rel.rsplit_once('/').map_or("", |(parent, _)| parent).to_string(),
         )
     });
-    let placed = {
+    let (placed, refused) = {
         let mut pass = Pass {
             db,
             sync_root,
@@ -164,6 +172,8 @@ pub(super) fn populate_placeholders_in(
             earlier: &memo.placed,
             // Rebuilt every pass, so a row that left the cloud-only set leaves the memo.
             placed: std::collections::HashMap::with_capacity(memo.placed.len()),
+            earlier_refused: &memo.refused,
+            refused: Default::default(),
             listings: Default::default(),
             needs_identity: db.files_needing_identity().unwrap_or_default(),
             // LD-0113: the Backups tree, read once for the pass.
@@ -182,9 +192,17 @@ pub(super) fn populate_placeholders_in(
         for folder in entries.chunk_by(|a, b| folder_of(a) == folder_of(b)) {
             pass.folder(folder);
         }
-        pass.placed
+        (pass.placed, pass.refused)
     };
+    if refused.len() != memo.refused.len() {
+        // A count only: the names are the user's.
+        tracing::warn!(
+            files = refused.len(),
+            "files whose names Windows does not allow stay in the cloud, not in Explorer"
+        );
+    }
     memo.placed = placed;
+    memo.refused = refused;
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     stats
 }
@@ -205,6 +223,8 @@ struct Pass<'a> {
     mode: Mode,
     earlier: &'a std::collections::HashMap<String, (String, std::ffi::OsString)>,
     placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
+    earlier_refused: &'a std::collections::HashMap<String, String>,
+    refused: std::collections::HashMap<String, String>,
     listings: std::collections::HashMap<std::path::PathBuf, Option<std::collections::HashSet<std::ffi::OsString>>>,
     needs_identity: std::collections::HashSet<String>,
     backups: crate::backup_protect::BackupsTree,
@@ -283,6 +303,12 @@ impl Pass<'_> {
         // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never in the drive.
         if self.backups.is_hidden(rel) {
             self.stats.skipped += 1;
+            return None;
+        }
+        // Before anything touches the disk by this path: a `:` would open an alternate data stream, and a refused
+        // folder name fails for every row below it.
+        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| at == rel) || !case_place::windows_allows(rel) {
+            self.refuse(entry, rel);
             return None;
         }
         let local_path = self.sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -370,6 +396,12 @@ impl Pass<'_> {
         Some(row)
     }
 
+    /// `entry` has a name Windows does not allow: remembered with its path, so it is left alone until that changes.
+    fn refuse(&mut self, entry: &crate::state_db::FileEntry, rel: &str) {
+        self.stats.refused += 1;
+        self.refused.insert(entry.file_id.clone(), rel.to_string());
+    }
+
     /// The name the folder lists for `row`'s entry, when one is there (see [`Self::prepare`]).
     fn already_there(&mut self, row: &ToMint<'_>) -> Option<std::ffi::OsString> {
         let os_name = std::ffi::OsStr::new(&row.name);
@@ -453,6 +485,10 @@ impl Pass<'_> {
                 {
                     tracing::debug!(error = %e, file_id = %entry.file_id, "could not record the placeholder's version");
                 }
+                false
+            }
+            Err(e) if e.is::<placeholders::NameRefused>() => {
+                self.refuse(entry, rel);
                 false
             }
             Err(e) => {
