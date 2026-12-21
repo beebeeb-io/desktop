@@ -241,7 +241,7 @@ impl Toast {
                  ", beebeeb_engine::device_word!(), ".")
             }
             ActionError::NameNotAllowed => {
-                " Windows doesn't allow this name. Rename it on the web to use it on this PC."
+                concat!(" Windows doesn't allow this name. Rename it on the web to use it on ", beebeeb_engine::device_word!(), ".")
             }
             _ => "",
         };
