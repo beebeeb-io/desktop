@@ -203,3 +203,33 @@ fn dirs_listed_on_the_next_tick_when_a_pass_left_work_to_retry() {
         (0, 0, None)
     );
 }
+
+/// 2026-12-21, a 341,597-row account: 38 names Windows refuses kept both passes running in full on every tick, for
+/// days. A pass that always leaves work slows down to the hourly backstop; a change still runs it at once.
+#[test]
+fn a_pass_that_always_leaves_work_is_retried_less_and_less() {
+    let (t0, w0) = (Instant::now(), SystemTime::now());
+    let mut gate = PassGate::default();
+    let mut feed = told([]);
+    let mut ran = Vec::new();
+    // Four hours of 30 s ticks.
+    for i in 0..480u64 {
+        let at = Duration::from_secs(30 * i);
+        if gate
+            .step(&mut feed, TickWork::default(), t0 + at, w0 + at, || PassOutcome { retry: true })
+            .is_some()
+        {
+            ran.push(i / 2);
+        }
+    }
+    assert_eq!(ran, [0, 0, 1, 1, 2, 4, 8, 16, 32, 64, 124, 184], "the minutes it ran at");
+
+    // A change does not wait for the retry.
+    let at = Duration::from_secs(30 * 480);
+    let work = TickWork {
+        applied_items: 1,
+        finished_ops: 0,
+    };
+    let why = gate.step(&mut feed, work, t0 + at, w0 + at, PassOutcome::default);
+    assert_eq!(why.map(|(why, _)| why), Some(RunWhy::TickWork));
+}
