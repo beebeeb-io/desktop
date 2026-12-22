@@ -470,6 +470,8 @@ jobs:
           body_path: RELEASE_NOTES.md
           generate_release_notes: true
           make_latest: 'false'
+          # GitHub marks it "Pre-release" until it is on stable (mark-latest takes the mark off).
+          prerelease: ${{ inputs.channel != 'stable' }}
           fail_on_unmatched_files: true
           files: artifacts/**/*
         env:
@@ -691,8 +693,9 @@ jobs:
           TAG: desktop-v${{ inputs.version }}
         run: |
           set -euo pipefail
+          # A build that came through alpha or beta is still marked Pre-release, and GitHub refuses one of those as Latest.
           id="$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.id')"
-          gh api -X PATCH "repos/$REPO/releases/$id" -f make_latest=true --jq '.tag_name'
+          gh api -X PATCH "repos/$REPO/releases/$id" -F prerelease=false -f make_latest=true --jq '.tag_name'
 
   # docs/RELEASING.md step 11, as a job: after a stable publish, the v2 stable manifest and GitHub's Latest release
   # must name the same version. Read-only (no token, no secrets); a red run is a failed release.

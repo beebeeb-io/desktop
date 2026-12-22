@@ -471,7 +471,8 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   `releases.beebeeb.io` is served from (repository variable `DESKTOP_RELEASE_PUBLISH_TARGET`; default: the
   `beebeeb-io/releases` checkout). Installs on 0.8.24 or older never see a native release: they first update to
   0.8.25, the bridge (`docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`).
-- GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`).
+- GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`). Until then
+  the release is marked Pre-release (`channel` alpha or beta); `mark-latest` takes that mark off. Nobody sets either by hand.
 
 ## Style Notes
 
