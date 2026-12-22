@@ -242,6 +242,9 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// How long the small question after a failed list may take: does the server answer this session at all.
+const SERVER_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(super) fn after_failed_snapshot(
     bridge: &EngineBridge,
     cursor: i64,
@@ -795,17 +798,33 @@ async fn sync_tick_pull(
     // already resets blocked_fingerprint on every pass.
     // P1-B: mark done only AFTER the snapshot succeeds (see below); requesting
     // here and marking after bootstrap prevents a lost heal on network failure.
+    #[cfg(not(target_os = "macos"))]
+    let mut heal_asked = false;
     let needs_envelope_heal = if bridge.db().envelope_heal_done()? {
         false
     } else if bridge.db().has_blocked_or_nameless_rows()? {
-        tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
-        bridge.db().request_resnapshot()?;
+        // 0.9.3: with a growing wait between two requests (on a Mac a failed list has its own back-off).
+        #[cfg(target_os = "macos")]
+        let due = true;
+        #[cfg(not(target_os = "macos"))]
+        let due = bridge.db().envelope_heal_list_due(now_secs)?;
+        if due {
+            tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
+            bridge.db().request_resnapshot()?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                heal_asked = true;
+            }
+        }
         true
     } else {
         // (b) Healthy DB: mark done so the json_extract scan does not run every tick.
         bridge.db().mark_envelope_heal_done()?;
         false
     };
+
+    // 0.9.3: the list that settles trashed rows, asked for again when its wait is over (`state_db/trash_settle.rs`).
+    bridge.db().ask_owed_trash_list(now_secs)?;
 
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
@@ -905,6 +924,7 @@ async fn sync_tick_pull(
                 asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
                 "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
             );
+            let settling_try = bridge.db().count_trash_list_try(unix_now_secs())?;
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
@@ -930,13 +950,20 @@ async fn sync_tick_pull(
                 }
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
-                    // 0.9.3: the request was taken before the list was asked for. The one that settles an older
-                    // version's trashed rows is asked again until it came whole: nothing else puts them right.
-                    #[cfg(not(target_os = "macos"))]
-                    if bridge.db().trash_list_owed()? {
-                        bridge.db().request_resnapshot()?;
+                    let e: anyhow::Error = e.into();
+                    // 0.9.3: the list that settles an older version's trashed rows is asked again after a wait
+                    // (`ask_owed_trash_list`); the ticks until then pull and send as always. The try stands only when
+                    // the server answers this session now: a dead network looks like a slow list (both time out), and
+                    // a server that is down refuses everything.
+                    if settling_try {
+                        let check = tokio::time::timeout(SERVER_ANSWERS_WITHIN, bridge.api().session_check()).await;
+                        bridge.db().trash_list_try_failed(unix_now_secs(), matches!(check, Ok(Ok(()))))?;
                     }
-                    after_failed_snapshot(bridge, c, e.into())?
+                    #[cfg(not(target_os = "macos"))]
+                    if heal_asked {
+                        bridge.db().envelope_heal_list_failed(unix_now_secs())?;
+                    }
+                    after_failed_snapshot(bridge, c, e)?
                 }
             }
         }
@@ -986,7 +1013,7 @@ async fn sync_tick_pull(
         match bridge.api().sync_snapshot().await {
             Ok(mut snap) if snap.seq_id < cursor => {
                 snap.nodes = bridge
-                    .prepare_owned_rows(&snap.nodes)
+                    .prepare_owned_rows_reporting(std::mem::take(&mut snap.nodes), &mut |_| {})
                     .await?
                     .into_iter()
                     .map(|p| p.row)
@@ -1314,6 +1341,10 @@ pub(super) async fn bootstrap_from_snapshot(
     // prune freshness cutoff that never prunes a row a concurrent local
     // completion stamps while this snapshot is in flight (see `prune_absent`).
     let started = std::time::Instant::now();
+    // 0.9.3: on a Mac the request is kept until a list came whole, so a process that dies inside one is found by the
+    // next engine run (`note_list_never_ended`). The mark goes at every way out of here.
+    #[cfg(target_os = "macos")]
+    let _runs = bridge.db().list_runs()?;
     crate::resnapshot_stage::listing_asked();
     let snapshot = bridge.api().sync_snapshot().await?;
     let fetch_ms = started.elapsed().as_millis() as u64;
@@ -1380,7 +1411,7 @@ pub(crate) async fn ingest_snapshot(
 ) -> Result<Vec<String>, EngineError> {
     let fetched_at = now_secs;
     let prepared = bridge
-        .prepare_owned_rows_reporting(&snapshot.nodes, &mut |done| progress.decrypted(done))
+        .prepare_owned_rows_reporting(std::mem::take(&mut snapshot.nodes), &mut |done| progress.decrypted(done))
         .await;
     let prepared = match prepared {
         Ok(prepared) => prepared,

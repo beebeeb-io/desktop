@@ -886,13 +886,15 @@ fn process_metadata_row_decided(
         // `prune_absent` removes the row; if the `file_trash` op echo arrives first
         // `apply_sync_op` deletes it. Either way it converges WITHOUT resurrecting.
         Some(entry) if entry.status == FileStatus::Trashing => {
-            // 0.9.3: except once, in the list asked for after the update (`settle_trash_once`): an item it lists, with
-            // no trash of it queued here, was restored under a version that did not take that into its rows.
+            // 0.9.3: except once, in the list asked for after the update (`settle_trash_once`): an item it lists that
+            // was in the Trash at the update, with no trash of it queued here, was restored under a version that did
+            // not take that into its rows. One moved to the Trash since stays there.
             if source == RowSource::Snapshot
-                && bridge.db().trash_list_owed()?
+                && bridge.db().is_settling(file_id)?
                 && !bridge.db().has_pending_trash(file_id)?
             {
                 bridge.db().set_status(file_id, FileStatus::CloudOnly)?;
+                bridge.db().forget_settling(file_id)?;
                 return apply(bridge);
             }
             // Still report path/kind so a (rare) trashing folder's independent

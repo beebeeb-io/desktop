@@ -23,6 +23,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 35] = [
     "kept_copies",
     // Task 1640 (review F3): folders deleted elsewhere that stay on disk for what they hold (names): the account's.
     "removed_folders",
+    // 0.9.3: the items in the Trash an older version's rows are settled for (file ids): the account's.
+    "settling_trash",
     // Task 2191: the check state of files of unknown content (file ids): the account's.
     "unknown_checks",
     // Task 2191 (D12): placeholders left at another path that hold unknown bytes (names): the account's.

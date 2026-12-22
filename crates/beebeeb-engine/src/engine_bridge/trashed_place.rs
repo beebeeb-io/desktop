@@ -100,11 +100,25 @@ pub(super) fn put_back_unsent(db: &StateDb, sync_root: &Path, back: &[crate::sta
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MADE_LATER_SECS: i64 = 86_400;
 
+/// Whether the folder at `dir` was made since the rows an older version left were settled
+/// ([`StateDb::settle_trash_once`]): then it is no leftover of that version, whatever item had its name.
+fn made_since_settled(db: &StateDb, dir: &Path) -> bool {
+    let made = std::fs::symlink_metadata(dir)
+        .and_then(|meta| meta.created())
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    match (made, db.trash_settled_at()) {
+        (Some(made), Ok(Some(settled))) => made.as_secs() as i64 >= settled,
+        _ => false,
+    }
+}
+
 /// What a trash made in the app under an older version left in the sync folder (it marked the rows only), removed once:
 /// after the list that says which items are still in the Trash (`settle_trash_once`), never for an item it lists
 /// (`listed`). A file goes only when its placeholder names that item; one changed since is kept as a copy, as for a
 /// trash made elsewhere, and one on this PC whose content was never recorded stays. An ordinary folder goes only when it
-/// is empty and not newer than the item.
+/// is empty, not newer than the item, made before this version settled the rows, and the item was in the Trash then
+/// ([`StateDb::is_settling`]).
 #[cfg(target_os = "windows")]
 pub(super) fn remove_older_leftovers(
     db: &StateDb,
@@ -129,6 +143,9 @@ pub(super) fn remove_older_leftovers(
             }
             // A folder made on this PC has no identity on disk.
             row.was_trashing = false;
+            if !db.is_settling(&row.file_id).unwrap_or(false) || made_since_settled(db, &path) {
+                return false;
+            }
             let made = meta.created().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
             let known = db.get_file(&row.file_id).ok().flatten().map(|entry| entry.modified_at);
             return match (made, known) {
@@ -290,9 +307,16 @@ impl EngineBridge {
             }
         };
         let empty = || std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
-        // Not while the list that settles an older version's trashed rows is owed: an empty folder may be the leftover of
-        // the trashed one ([`remove_older_leftovers`]).
-        let new_and_empty = !placeholder && !self.db.trash_list_owed().unwrap_or(true) && empty();
+        // Over an item an older version may have left in the Trash, an empty folder may be its leftover until the list
+        // that settles it came ([`remove_older_leftovers`]), unless it was made since. Over any other it is new.
+        let may_be_leftover = || {
+            let rows = relative_db_path(sync_root, dir).map(|rel| self.db.file_rows_at_path(&rel));
+            let Some(Ok(rows)) = rows else {
+                return true;
+            };
+            rows.iter().any(|row| self.db.is_settling(&row.file_id).unwrap_or(true))
+        };
+        let new_and_empty = !placeholder && empty() && (made_since_settled(&self.db, dir) || !may_be_leftover());
         if !wanted && !new_and_empty && !self.holds_something_new(sync_root, dir, 0) {
             return None;
         }
