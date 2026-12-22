@@ -229,9 +229,11 @@ else; a link can only show a place. **The scheme is not registered in 0.9.0**;
 `autostart.rs`: `HKCU\…\CurrentVersion\Run`, value `Beebeeb` (this identity's), the value 0.8.x's autostart plugin
 writes, so the setting carries over; ours is `"<exe>" --autostart`. A value 0.8.x left for this same
 program path is rewritten at start (`Platform::adopt_autostart`); a value for another path (another
-install, a development build) is never touched, so an installer that moves the program updates it.
-`autostart::plan(wish, existing, exe)` is the one decision (enable, disable, adopt): whatever the
-wish, a value that starts a program at another path is never written over and never deleted, and
+install, a development build) is never touched while that program is there. When it is gone (the 0.8.x MSI's program
+in Program Files, after the move to a per-user install), a value for a program of the same file name is taken over at
+start; the installer does the same (`installer.nsi`, section Install), for a start at login before the app ran once.
+`autostart::plan(wish, existing, exe, gone)` is the one decision (enable, disable, adopt): whatever the
+wish, a value that starts a program that is there at another path is never written over and never deleted, and
 turning the switch on then fails with "set for another copy of this app".
 
 ## Stubbed or not here

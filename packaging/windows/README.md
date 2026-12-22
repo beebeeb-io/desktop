@@ -250,7 +250,9 @@ Variants, each a full run from step 3 (uninstall "Beebeeb Test" first, keep `$da
   `& "$work\site\Beebeeb_0.9.0_x64-setup.exe" /P /R /UPDATE` by hand): same assertions.
 - **B3, from an MSI install:** in step 3 build with `--bundles msi`, install the `.msi`; expected: one UAC prompt
   (the MSI is removed), then a per-user install; `verify-install.ps1` must still report exactly one uninstall
-  entry.
+  entry. Turn "Start at login" on in the 0.8.25 app first: afterwards
+  `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).'Beebeeb Test'` must name the per-user exe
+  with `--autostart`.
 - **B4, the bridge** (after the `main` lane has built 0.8.25 from
   `docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`): write the manifest to `desktop\v2\stable.json`, sign it
   (`bun run tauri signer sign`), keep a `desktop\latest.json` that still says 0.8.25; expected: the server shows

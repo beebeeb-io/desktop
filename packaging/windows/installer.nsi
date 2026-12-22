@@ -705,6 +705,21 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
 
+  ; Beebeeb: this install took the place of an MSI install, whose uninstall leaves the start-at-login value behind,
+  ; naming a program that is gone. On stays on: it now starts this app, in the app's own form (shell/autostart.rs,
+  ; command_line). Off (no value) stays off. An MSI that is still there (/S does not remove it) keeps its value.
+  ${If} $WixMode = 1
+    ReadRegStr $R0 HKLM "$R6" "UninstallString"
+    ReadRegStr $R1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${If} $R0 == ""
+    ${AndIf} $R1 != ""
+      ${StrLoc} $R2 $R1 "\${MAINBINARYNAME}.exe" ">"
+      ${If} $R2 != ""
+        WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateOrUpdateStartMenuShortcut
