@@ -2,8 +2,9 @@
 //!
 //! Expiry: Day, Week, Month or Never, as Files' Share dialog words them; one press sends the change and closes the
 //! card (an answer Beebeeb refused is said over the lists, by the source's notice). Password: a secure field (set or
-//! change; Remove password, for a link that has one, takes it off; Save waits for the shortest password core takes). The field is wiped when the card closes, however it closes, and the window
-//! is kept out of screen captures while it shows ([`shows_secret`], checked in `shell::host`).
+//! change; Remove password, for a link that has one, takes it off; Save waits for the shortest password core takes).
+//! The field is wiped when the card closes, however it closes, and the window is kept out of screen captures while it
+//! shows ([`shows_secret`], checked in `shell::host`).
 //!
 //! Must not: draw, log or keep a typed password beyond the press that sends it.
 
@@ -83,11 +84,12 @@ fn expiry_card(t: &Theme) -> El {
 fn password_card(s: &State, has_password: bool, t: &Theme) -> El {
     let title = if has_password { "Change password" } else { "Add a password" };
     let edit = &s.frames.shared.fields.link_password;
+    let hint = format!("At least {MIN_PASSPHRASE_LEN} characters");
     let field = kit::field(
         &Field {
             key: "field-0",
             label: "Password for the link",
-            placeholder: "",
+            placeholder: &hint,
             input_key: LINK_PASSWORD_INPUT,
             inner_w: WIDTH - 48.0 - 24.0,
         },
@@ -98,7 +100,7 @@ fn password_card(s: &State, has_password: bool, t: &Theme) -> El {
     );
     let note = crate::ui::kit::label(
         "link-password-note",
-        format!("Anyone with the link needs it to open the file. At least {MIN_PASSPHRASE_LEN} characters."),
+        "Anyone with the link needs it to open the file.",
         kit::NOTE,
         t.text_secondary,
     )
