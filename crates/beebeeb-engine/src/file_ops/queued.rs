@@ -11,6 +11,8 @@
 //! The checks are `file_ops`' own, read from the state alone (nothing under the sync root is looked at): the name rules,
 //! a read-only share, the Backups tree (`backup_protect`), and a taken name in the folder (case-insensitive). The 8.3
 //! short-name check (`name_alias::conflict_below`) guards a name on a disk folder; here there is none.
+//! Windows queues one of these too: the rename of an item whose name it allows no file for. That one does look at the
+//! disk, at the new name ([`refuse_anothers_place`], [`online_only_where_nothing_is`]).
 //! The bridge itself refuses a read-only share and the Backups tree again for a rename and a move, as for Finder's.
 
 use std::fs::File;
@@ -20,11 +22,12 @@ use super::{
     backup_protect, copy_name, folder_rel, join_rel, refuse_if_protected, refuse_if_shared_read_only, validate_name,
     vault_tree, Mutation,
 };
-use crate::drive_v2::DriveError;
+use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::{
     is_ignored_finder_name, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
 };
-use crate::state_db::{FileEntry, StateDb};
+use crate::state_db::{FileEntry, FileStatus, StateDb};
+use crate::unknown_check::{entry_identity_at, ownership, EntryIdentity, Ownership};
 
 /// The label the staged copy of a window's bytes is journaled under (never a path, never opened).
 const LABEL: &str = "files-window";
@@ -211,6 +214,95 @@ pub fn rename(bridge: &EngineBridge, entry: &FileEntry, name: &str) -> Result<St
     }
     let new_rel = join_rel(&parent_rel, &name);
     rename_queue(bridge, entry, &name, entry.parent_id.clone(), &new_rel)
+}
+
+/// Windows, before the queued [`rename`] of an item whose name it allows no file for: `NameTaken` when something that
+/// is not known to be the item's own is on disk at the new name (a file that is not listed yet, an entry another item
+/// left behind). The row would take that entry for its own.
+pub fn refuse_anothers_place(
+    db: &StateDb,
+    sync_root: &Path,
+    entry: &FileEntry,
+    name: &str,
+) -> Result<(), DriveError> {
+    // A name the rename refuses itself.
+    let Ok(name) = validate_name(name) else { return Ok(()) };
+    let old_rel = entry.path.trim_matches('/');
+    let rel = join_rel(old_rel.rsplit_once('/').map_or("", |(parent, _)| parent), &name);
+    if anothers_entry_at(db, sync_root, entry, &rel)? {
+        return Err(DriveError::NameTaken);
+    }
+    Ok(())
+}
+
+/// Whether an entry that is not known to be `entry`'s is on disk at `rel`, or, in a folder that is there, at the place
+/// of one of the items in it.
+fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &str) -> Result<bool, DriveError> {
+    if !case_place::windows_allows(rel) {
+        // Its own name, or a folder's above it: nothing can be there.
+        return Ok(false);
+    }
+    let Some(place) = EngineBridge::placeholder_path_under(sync_root, rel) else {
+        return Ok(true);
+    };
+    let meta = match std::fs::symlink_metadata(&place) {
+        Ok(meta) => meta,
+        Err(error) => return Ok(error.kind() != std::io::ErrorKind::NotFound),
+    };
+    let identity = entry_identity_at(&place);
+    let own = match &identity {
+        // A folder made on this PC stays a plain folder: it may be this one's own, left at its old name.
+        EntryIdentity::NotPlaceholder => entry.is_dir() && meta.is_dir(),
+        EntryIdentity::Names(_) => ownership(db, &identity, &entry.file_id, rel) == Ownership::Own,
+        EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
+    };
+    if !own {
+        return Ok(true);
+    }
+    if entry.is_dir() {
+        for (child, _) in db.children_of(Some(entry.file_id.as_str())).map_err(DriveError::db)? {
+            let path = child.path.trim_matches('/');
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            if anothers_entry_at(db, sync_root, &child, &join_rel(rel, leaf))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Windows, after the queued [`rename`] of an item whose name it allowed no file for: a file of it that was downloaded
+/// under an older name has nothing at its new place, so it is online only there and the placeholder pass makes its
+/// entry. What is left at the older name stays on disk as it is.
+pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) -> Result<(), DriveError> {
+    let Some(entry) = db.get_file(id).map_err(DriveError::db)? else {
+        return Ok(());
+    };
+    if !sync_root.is_dir() {
+        return Ok(());
+    }
+    for (file_id, path) in db.local_rows_at_or_under(&entry.path).map_err(DriveError::db)? {
+        if !case_place::windows_allows(&path) {
+            continue;
+        }
+        let Some(place) = EngineBridge::placeholder_path_under(sync_root, &path) else {
+            continue;
+        };
+        // Read before the look at the disk: a fetch recorded since is not wiped.
+        let Some(seq) = db.content_seq(&file_id).map_err(DriveError::db)? else {
+            continue;
+        };
+        let missing =
+            std::fs::symlink_metadata(&place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if missing {
+            // While the row is still `Local`: the change to online only moves the agreed content into the fetch record.
+            db.wipe_fetched_content_if_unchanged(&file_id, seq)
+                .map_err(DriveError::db)?;
+            db.set_status_if(&file_id, FileStatus::Local, FileStatus::CloudOnly)
+                .map_err(DriveError::db)?;
+        }
+    }
+    Ok(())
 }
 
 /// Move `entries` into `target` (`None`: the top). All are checked before the first is queued.

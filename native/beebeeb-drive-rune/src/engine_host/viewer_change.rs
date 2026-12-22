@@ -285,6 +285,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         };
         self.changes.openings += 1;
         opening.session = session;
+        // The window still holds the edit of the earlier opening: its refused saves are this one's to replace.
+        engine.carry_saves(file_id, opening.epoch, epoch);
         opening.epoch = epoch;
         opening.edit = Some(edit);
         opening.serial = self.changes.openings;
@@ -371,13 +373,20 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     return (Settled::Failed, None);
                 }
                 match content_of(shows, &bytes, &cancel).body.take() {
-                    Some(body) => (
-                        Settled::Opened {
+                    Some(body) => {
+                        let opened = Settled::Opened {
                             body,
                             version: u32::try_from(now.version).unwrap_or(0),
-                        },
-                        Some(now.version),
-                    ),
+                        };
+                        // Only once the other version is here: with the refused save gone the file is no longer
+                        // unsettled, and a read could take the copy in the sync folder. Not dropped: the edit stays
+                        // open, and the question can be answered again.
+                        if engine.discard_saves(session, &id, epoch).is_err() {
+                            wipe(opened);
+                            return (Settled::Failed, None);
+                        }
+                        (opened, Some(now.version))
+                    }
                     None => (Settled::Failed, None),
                 }
             }
@@ -385,7 +394,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // does not move.
             Keep::Both => {
                 let at = hhmm();
-                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at) {
+                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at, epoch) {
                     Ok(copy) => match body_of_text(&text, shows) {
                         Some(body) => Settled::Saved {
                             id: copy.id,

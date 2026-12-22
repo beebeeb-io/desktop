@@ -47,7 +47,7 @@ fn a_syncing_payload_carries_files_and_bytes_and_still_says_idle_to_old_consumer
         json!({
             "state": "syncing", "legacy_state": "idle", "sync_root": ROOT, "error": null,
             "files_remaining": 14, "bytes_total": 1_288_490_189_u64, "bytes_done": 489_626_271_u64,
-            "last_tick_ok_at": 100, "changes": 0, "reason": null
+            "last_tick_ok_at": 100, "changes": 1, "reason": null
         })
     );
 }
@@ -757,4 +757,24 @@ fn a_failed_pull_keeps_idle_for_old_consumers() {
     assert_eq!(p["legacy_state"], "idle");
     assert_eq!(p["error"], Value::Null);
     assert_eq!(p["last_tick_ok_at"], Value::Null);
+}
+
+/// 2026-12-22, the real app: a folder of 356 files copied into the sync folder was sent in one tick of 194 s, and the
+/// window listed none of it until the end, because `changes` moved only as the tick ended. While files move it moves as
+/// the work starts and then every few seconds, but not while the number left stands still.
+#[test]
+fn while_files_move_the_windows_are_told_to_list_again() {
+    let t = tracker();
+    t.finish_tick(&Outcome::Synced, 1, busy(0, 0, 0));
+    let mut changes = Vec::new();
+    // One file sent a second, for 12 seconds.
+    for left in (89..=100).rev() {
+        changes.push(t.pulse(false, true, || busy(left, 1_000, 10)).unwrap().changes.unwrap());
+    }
+    assert_eq!(changes, [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
+    // One big file on its way: the last small one is listed, then the number left stands still and nothing is new.
+    let big: Vec<_> = (0..20).map(|_| t.pulse(false, true, || busy(89, 1_000, 10)).unwrap().changes.unwrap()).collect();
+    assert_eq!((big[2], big[3], big[19]), (3, 4, 4), "{big:?}");
+    // The way back to idle does not count one: the end of the tick does.
+    assert_eq!(t.pulse(false, false, || busy(0, 0, 0)).unwrap().changes, Some(4));
 }

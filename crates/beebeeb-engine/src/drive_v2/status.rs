@@ -205,6 +205,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     }
     Some(match change.group.as_str() {
         "gave_up" => "Stopped after 5 tries.",
+        "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
@@ -265,7 +266,12 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
 
 /// A change counts as a problem when it stopped, is blocked or parked, or was uploaded but not marked as synced.
 pub fn is_problem(change: &UnsentChange) -> bool {
-    change.blocked.is_some() || change.parked || matches!(change.group.as_str(), "gave_up" | "not_marked_synced")
+    change.blocked.is_some()
+        || change.parked
+        || matches!(
+            change.group.as_str(),
+            "gave_up" | "folder_in_trash" | "not_marked_synced"
+        )
 }
 
 /// The Uploads panel: what moves now (the transfer board's uploads), then the queue's changes not sent yet. A

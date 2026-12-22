@@ -1130,7 +1130,9 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
             .map(|choice| Folder {
                 name: choice.name.clone(),
                 // A bounded count of the files; the engine has no size of a folder (never a guess).
-                summary: choice.items.map_or_else(String::new, |n| format!("{n} items")),
+                summary: choice.items.map_or_else(String::new, |n| {
+                    crate::source::count_items(i64::try_from(n).unwrap_or(i64::MAX))
+                }),
                 on: choice.on,
             })
             .collect()

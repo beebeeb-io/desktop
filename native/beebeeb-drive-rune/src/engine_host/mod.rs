@@ -2141,11 +2141,22 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             .local(|_, _| Ok(()))
             .and_then(|()| self.engine.queued_rename(&item.id, name).map_err(map_drive_err));
         #[cfg(not(target_os = "macos"))]
-        return self.local(|db, sync_root| {
-            let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
-            file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
-            Ok(())
-        });
+        {
+            // Renamed on disk, where the item is, unless Windows allows no file with its name: then nothing is on
+            // disk, and the rename of its row is queued as on a Mac.
+            let on_disk = self.local(|db, sync_root| {
+                let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
+                if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::windows_allows(&entry.path) {
+                    return Ok(false);
+                }
+                file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
+                Ok(true)
+            })?;
+            if on_disk {
+                return Ok(());
+            }
+            self.engine.queued_rename(&item.id, name).map_err(map_drive_err)
+        }
     }
 
     fn move_to(&mut self, items: &[DriveItem], folder: Option<&str>) -> Result<(), ActionError> {

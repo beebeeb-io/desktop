@@ -81,9 +81,11 @@ under the authored notes). It is written by hand as the hidden `<!-- changelog .
 1. Author the block with the notes, in plain user-facing language: what a customer sees, not what changed in code.
 2. Commit it with the notes. The `release-native-windows.yml` job `publish-release` fails closed, with an `::error`
    naming the file, when the block is missing; that is late (after the build), so check for it before dispatching.
-3. After the release is published, the site team turns the block into the website entry from the site repo:
-   `bun scripts/changelog-publish.ts --release desktop desktop-v<version>` (dry run: validates and prints), then
-   `--create` for a draft or `--publish`. Never publish the entry before the GitHub release is published.
+3. After the release is published, whoever cut the release turns the block into the website entry, from the site
+   repo (there is no separate site team): `bun scripts/changelog-publish.ts --release desktop desktop-v<version>`
+   (dry run: validates and prints), then `--create` for a draft and `--publish`. It needs the tunnel and token
+   described in that repo's `scripts/changelog-publish/README.md`. Never publish the entry before the GitHub
+   release is published.
 
 The release workflow enforces these rules (`node scripts/release-channel-checks.mjs notes <version> <channel>`,
 tested in `tests/releaseChannelChecks.test.ts`):
@@ -463,6 +465,13 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   `releases.beebeeb.io` is served from (repository variable `DESKTOP_RELEASE_PUBLISH_TARGET`; default: the
   `beebeeb-io/releases` checkout). Installs on 0.8.24 or older never see a native release: they first update to
   0.8.25, the bridge (`docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`).
+- **0.9.3, folder backups belong to one account.** The 0.9.3 `RELEASE_NOTES.md` says: "Folder backup now belongs to
+  one account. If more than one account has used Beebeeb on this PC, open Backups and check which folders are on. If a
+  folder you backed up is off after the update, switch it on again in Backups."
+- **Going back from 0.9.3 to 0.9.2** (a withdrawal, or the older installer by hand) turns off the backup of Desktop,
+  Documents, Pictures, Music, Videos and Downloads for every account on the PC, and it stays off after the next update:
+  the folders are switched on again in Backups. The 0.9.3 notes say so under the known limitations: "If you go back to
+  0.9.2, turn the backup of your folders on again in Backups, and once more after you update."
 - GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`).
 
 ## Style Notes

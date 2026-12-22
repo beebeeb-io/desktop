@@ -4,8 +4,6 @@
 //!
 //! BLOCKS: the state database. Must not: log a name, a path or a byte.
 
-use std::path::Path;
-
 use super::{QueuedSave, landed_version};
 use crate::state_db::StateDb;
 
@@ -33,8 +31,10 @@ pub(super) fn link_down_since(
 pub(super) enum Fate {
     /// The upload landed as this version (the one its own write recorded).
     Landed(i64),
-    /// The server's version moved past the base; the save was taken out of the queue (nothing is sent, the bytes stay
-    /// with the editor) and the person decides. `theirs`: the version the file is at now.
+    /// The server's version moved past the base: nothing is sent and the person decides. `theirs`: the version the file
+    /// is at now. The save stays parked with its staged copy: the window may be closed, and then nothing else
+    /// holds what was saved. Only what replaces it retires it, in that write's own transaction (the person's answer,
+    /// `state_db/superseded.rs`).
     Conflict { theirs: i64 },
     /// The save will not be sent by itself (its tries are used up for another reason): not saved.
     Failed,
@@ -46,8 +46,7 @@ pub(super) enum Fate {
     Waiting,
 }
 
-/// The fate of `queued`, saved from `base`. A stale-base park is retired here (the same transaction as Keep the other:
-/// the op, its session row and the file's held write go), so a Keep mine that follows queues behind nothing.
+/// The fate of `queued`, saved from `base`.
 pub(super) fn look(db: &StateDb, file_id: &str, queued: &QueuedSave, base: i64) -> Result<Fate, rusqlite::Error> {
     if let Some(version) = landed_version(db, file_id, queued).filter(|version| *version > base) {
         return Ok(Fate::Landed(version));
@@ -65,23 +64,14 @@ pub(super) fn look(db: &StateDb, file_id: &str, queued: &QueuedSave, base: i64) 
     if theirs <= base {
         return Ok(Fate::ParkedStale);
     }
-    match db.drop_parked(&queued.op_id, theirs)? {
-        Some(released) => {
-            if let Some(path) = released {
-                crate::staged_payload::remove_or_log(db, Path::new(&path));
-            }
-            Ok(Fate::Conflict { theirs })
-        }
-        // Not settleable now (a later op of the file, a folder on the move): the save was refused and is still parked,
-        // never "saved".
-        None => Ok(Fate::ParkedStale),
-    }
+    Ok(Fate::Conflict { theirs })
 }
 
 /// `look`, once the server itself has named the file's head (`head`: its version and size, asked at once after a
 /// stale-base refusal; this PC's pull would only learn it at its next tick, 30 s). A head past `base` that this PC has
 /// not seen is taken in the way a snapshot's newer version is (only the version moves, the queued write keeps its own
-/// size), so the refused save is settled in this very look: the person is asked now, and Keep mine saves from the head.
+/// size), so the refused save is a conflict in this very look: the person is asked now, and Keep mine saves from the
+/// head.
 pub(super) fn look_with_head(
     db: &StateDb,
     file_id: &str,

@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use super::{CredentialStores, Engine};
 use crate::api_client::ApiClient;
-use crate::drive_v2::DriveError;
+use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::EngineBridge;
 use crate::file_ops::{self, queued};
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
 use crate::file_provider_port::{FinderTell, containers_of, tell_finder};
 
 /// The most bytes of one file a Duplicate holds in memory (the viewer's limit).
@@ -35,21 +36,28 @@ impl<C: CredentialStores> Engine<C> {
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
                 // What the edit logs for the working set is read from here on: the folders a move left are in it.
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
                 let tip = db.fp_change_tip().unwrap_or(0);
                 let mut ids = Vec::new();
                 let answer = queue(&EngineBridge::new(self.identity, db.clone(), api), &mut ids);
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
                 let containers = containers_of(&db, &ids, tip);
+                #[cfg(not(any(target_os = "macos", test, feature = "test-support")))]
+                let containers = ();
                 (answer, ids, containers)
             })
             .map_err(|_| DriveError::SignedOut)?;
         if !ids.is_empty() {
             // At once, from a thread of its own: the rows and the log are written, so the extension's next read has the
             // change. A working set that could not be told is owed to the next tick (`tell_finder`).
+            #[cfg(any(target_os = "macos", test, feature = "test-support"))]
             tell_finder(FinderTell {
                 working_set: true,
                 ids,
                 containers,
             });
+            #[cfg(not(any(target_os = "macos", test, feature = "test-support")))]
+            let () = containers;
             self.nudge_runner();
         }
         answer
@@ -75,11 +83,28 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
-    /// Rename the item `id`.
+    /// Rename the item `id`. On Windows only an item whose name it allows no file for: any other is renamed on disk.
     pub fn queued_rename(&self, id: &str, name: &str) -> Result<(), DriveError> {
+        let sync_root = if cfg!(target_os = "windows") {
+            Some(self.sync_root().map_err(|_| DriveError::Failed("sync root"))?)
+        } else {
+            None
+        };
         self.queued_files(|bridge, ids| {
             let entry = file_ops::resolve(bridge.db(), id)?;
+            if let Some(sync_root) = &sync_root {
+                // Renamed elsewhere since the caller looked: its entry may be on disk now.
+                if case_place::windows_allows(&entry.path) {
+                    return Err(DriveError::Conflict);
+                }
+                queued::refuse_anothers_place(bridge.db(), sync_root, &entry, name)?;
+            }
             ids.push(queued::rename(bridge, &entry, name)?);
+            if let Some(sync_root) = &sync_root
+                && let Err(error) = queued::online_only_where_nothing_is(bridge.db(), sync_root, id)
+            {
+                tracing::warn!(?error, "queued rename: could not set the files that are not on disk to online only");
+            }
             Ok(())
         })
     }

@@ -146,6 +146,9 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if !holds(s) {
         return false;
     }
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        ui.note_refusal_seen();
+    }
     if s.viewer.leave.is_none() {
         s.viewer.leave = Some(Leave {
             then,
@@ -189,7 +192,10 @@ fn on_discard(s: &mut State, tx: &mut Tx) {
         };
         if let Some(ui) = s.viewer.ui.as_mut() {
             ui.office_discard_draft(how);
+            ui.discard_refused();
         }
+        // Before the session or the process ends.
+        crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
         proceed(s, tx, then, true);
     }
 }

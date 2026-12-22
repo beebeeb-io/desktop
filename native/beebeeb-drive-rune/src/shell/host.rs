@@ -19,7 +19,7 @@ use super::flyout_window::FlyoutState;
 use super::instance::{self, Forwarded};
 use super::platform::{self, Platform, PlatformError, TrayEvent, TrayHandler, TrayIcon};
 use super::surfaces::WindowKind;
-use super::tray::{EngineState, LeftClick, MenuAction, TrayInputs, TrayModel, tray_model};
+use super::tray::{EngineState, LeftClick, MenuAction, ReadAgain, TrayInputs, TrayModel, tray_model};
 use super::tray_tip_window::{self, TipState};
 use super::window_state::{self, Observed, SavedWindows};
 use super::{registry, surfaces};
@@ -117,7 +117,7 @@ pub struct Shell {
     /// What the flyout was last told of the away lock's cover (`registry::covered`): `Some(sync runs)` while covered.
     pub(crate) flyout_covered: Option<bool>,
     /// The engine finished a check since [`poll`] last looked (the b's engine state turned Idle, or it reported a new
-    /// `TrayInputs::changes`: a check that changed something): Photos reads its library again, and the Files window the folder it shows
+    /// `TrayInputs::changes`: a check that changed something, [`TrayInputs::read_again`]): Photos reads its library again, and the Files window the folder it shows
     /// ([`read_again_after_a_check`]).
     check_finished: bool,
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
@@ -285,12 +285,13 @@ impl Shell {
         let changed = self.app.apply(Event::Session(self.actions.session())) == Outcome::Changed;
         let inputs = self.actions.tray_inputs();
         if inputs != self.tray_inputs {
-            // A finished check: the engine's state turned Idle, or it reported a check that changed something (one
-            // that moved no file stays Idle throughout; what another device changed comes in that way). RC2-6b: not
-            // every check: on a large idle account the lists read after each one were 16 MB of state.db every 30 s.
-            let another_check = inputs.changes.is_some() && inputs.changes != self.tray_inputs.changes;
-            let turned_idle = inputs.engine == EngineState::Idle && self.tray_inputs.engine != EngineState::Idle;
-            self.check_finished |= another_check || turned_idle;
+            // RC2-6b: not every check: on a large idle account the lists read after each one were 16 MB of state.db
+            // every 30 s.
+            match self.tray_inputs.read_again(&inputs) {
+                ReadAgain::Nothing => {}
+                ReadAgain::Folder => self.files_reread_due = true,
+                ReadAgain::Everything => self.check_finished = true,
+            }
             // The flyout reads the inputs themselves (counts), not only what the b shows.
             self.tray_inputs = inputs;
             self.flyout_behind = true;
@@ -659,6 +660,7 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= super::redraw::follow_engine(s, changed);
     #[cfg(target_os = "macos")]
     follow_menu(s);
+    super::frame_stats::note(&s.shell, changed);
     changed
 }
 
@@ -1512,6 +1514,8 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
     flush_office_drafts();
+    // An edit the person just dropped is not offered again at the next start.
+    crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
     s.shell.actions.stop_for_quit();
     s.shell.stopped_for_quit = true;
     if let Some(tray) = &s.shell.tray {

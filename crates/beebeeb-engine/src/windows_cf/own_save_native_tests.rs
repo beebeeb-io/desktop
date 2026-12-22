@@ -280,6 +280,43 @@ fn own_save_native_the_place_takes_a_save_and_is_served_it_from_this_pc() {
     *OWN_SAVE.lock().unwrap() = None;
 }
 
+/// S5: a save the server refused as stale stays queued (parked), so the tick's sweep leaves its bytes in the sync
+/// folder. Only once no upload carries the save does the place go back.
+#[test]
+fn own_save_native_a_parked_save_keeps_its_bytes_in_the_sync_folder() {
+    let _serial = OWN_SAVE_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let mut qa = QaRoot::new(crate::windows_cf::HYDRATION_POLICY);
+    qa.connect(own_save_fetch);
+    let state = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(StateDb::open(state.path().join("state.db")).unwrap());
+    *OWN_SAVE.lock().unwrap() = Some((db.clone(), qa.root.clone()));
+    let staging = tempfile::tempdir().unwrap();
+    let old = b"version one";
+    let saved = b"a save made in the app, refused by the server";
+    own_save_place(&qa, &db, "qa-parked", "parked.txt", old, saved.len(), false);
+    let write = own_save_queued(&db, staging.path(), "qa-parked", "w1", saved);
+    let path = qa.path("parked.txt");
+    assert_eq!(own_save::bind(&db, &write, "op-w1", &path), Bound::Taken { fetch: true });
+    assert_eq!(own_save_fetched(&path).0, saved);
+
+    db.test_execute(
+        "UPDATE operation_queue SET attempts = max_attempts, last_error = 'stale_base',
+                last_error_class = 'stale_base' WHERE op_id = 'op-w1'",
+    )
+    .unwrap();
+    db.test_execute("UPDATE files SET current_version = 2, status = 'error' WHERE file_id = 'qa-parked'")
+        .unwrap();
+    assert!(db.list_dead_place_writes().unwrap().is_empty(), "the parked upload carries the save");
+    assert!(own_save::sweep(&db, &qa.root).is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the bytes stay");
+
+    // The control: with no upload carrying it, the same sweep does put the place back.
+    db.test_execute("DELETE FROM operation_queue WHERE op_id = 'op-w1'").unwrap();
+    own_save::sweep(&db, &qa.root);
+    assert_eq!(census_of(&path).0, OnDisk::Nothing);
+    *OWN_SAVE.lock().unwrap() = None;
+}
+
 // The data loss of 2026-12-17 (`board/evidence/drive-complete/win/a-docx/dataloss/` in the workspace).
 
 /// `len` bytes with no zero among them, different for every `salt`.

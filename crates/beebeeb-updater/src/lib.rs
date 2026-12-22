@@ -7,11 +7,9 @@
 //! - [`policy`]: the rules a manifest passes before a byte is downloaded (signed, right channel, not replayed,
 //!   trusted address, a signature that names the file and the version, never below the first native release).
 //! - [`machine`]: one [`State`] and one `step`: check, resumable download, verify, stage, hand to the installer.
-//! - [`handoff`]: the note the bridge release 0.8.25 leaves for the first native start.
 //! - [`host`]: the small real pieces: the system clock, the JSON record on disk, the NSIS launch (Windows).
 //! - `net` (feature `net`): the https client.
 
-pub mod handoff;
 pub mod host;
 pub mod machine;
 pub mod manifest;

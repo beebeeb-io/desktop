@@ -95,6 +95,7 @@ impl State {
                     | ActionError::TooLarge
                     | ActionError::NameShared
                     | ActionError::NameSharedButCase
+                    | ActionError::NameNotAllowed
                     | ActionError::PinLimit
             )
             && match action {

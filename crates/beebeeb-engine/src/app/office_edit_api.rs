@@ -152,7 +152,8 @@ impl<C: CredentialStores> Engine<C> {
         self.stage_office_bytes(session, file_id, bytes, base, opening)
     }
 
-    /// See the module's doc: Keep both. `device` and `hhmm` name the copy as every conflict copy is named.
+    /// See the module's doc: Keep both. `device` and `hhmm` name the copy as every conflict copy is named. `opening`:
+    /// as for [`Self::save_text_copy_for`].
     pub fn save_office_copy_for(
         &self,
         session: SessionGeneration,
@@ -160,9 +161,10 @@ impl<C: CredentialStores> Engine<C> {
         bytes: &Zeroizing<Vec<u8>>,
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         check_package(bytes).map_err(|_| EditRefused::Failed)?;
-        self.save_bytes_copy_for(session, file_id, bytes, device, hhmm)
+        self.save_bytes_copy_for(session, file_id, bytes, device, hhmm, opening)
     }
 
     /// See the module's doc: a new document called `name` in the folder `folder` (`None`: the top). Its id.

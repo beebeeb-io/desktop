@@ -175,7 +175,7 @@ fn walk(path: &Path, report: &mut TeardownReport) {
 }
 
 /// `CfRevertPlaceholder` on `path`. `Ok(false)` when it is not a cloud file after all.
-fn revert(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn revert(path: &Path) -> std::io::Result<bool> {
     const NOT_A_CLOUD_FILE: windows::core::HRESULT = windows::core::HRESULT(0x8007_0178_u32 as i32);
     let _writable = super::read_only::Lifted::new(path);
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();

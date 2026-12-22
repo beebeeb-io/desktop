@@ -202,7 +202,8 @@ pub(super) fn folder_sub(folder: &Folder, last: &str) -> String {
         }
     } else {
         if folder.items > 0 || !folder.size.is_empty() {
-            parts.push(format!("{} items", thousands(folder.items)));
+            let noun = if folder.items == 1 { "item" } else { "items" };
+            parts.push(format!("{} {noun}", thousands(folder.items)));
         }
         if !folder.size.is_empty() {
             parts.push(folder.size.clone());
@@ -286,7 +287,10 @@ fn titled_card(key: &str, title: &str, card: El, t: &Theme) -> El {
 
 /// One folder: a chosen one ends with Remove… (it asks first), a known folder with its switch.
 fn folder_row(folder: &Folder, t: &Theme) -> El {
-    let last = folder.last_backup.clone().unwrap_or_else(|| "off".into());
+    let last = folder
+        .last_backup
+        .clone()
+        .unwrap_or_else(|| if folder.on { "waiting to back up" } else { "off" }.into());
     let r = Row::new(
         &ic::FOLDER,
         folder.name.clone(),

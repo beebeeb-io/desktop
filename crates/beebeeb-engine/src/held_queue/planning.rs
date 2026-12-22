@@ -39,7 +39,7 @@ pub fn plan(
         .filter_map(|op| op.file_id.as_deref())
         .collect();
     let mut server_folders: HashMap<Option<&str>, Vec<&Row>> = HashMap::new();
-    for row in rows.iter().filter(|r| r.is_folder && r.server_known) {
+    for row in rows.iter().filter(|r| r.is_folder && r.server_known && !r.trashed) {
         server_folders.entry(row.parent_id.as_deref()).or_default().push(row);
     }
     // D6, before D2: the parent of a create queued with none, by path. The rest of the plan reads the parents it sets.

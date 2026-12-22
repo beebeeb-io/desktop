@@ -63,7 +63,7 @@ pub(super) fn parents_by_path<'a>(
         };
         let folders_at = folders_at.get_or_insert_with(|| {
             let mut at: HashMap<String, Vec<&Row>> = HashMap::new();
-            for row in rows.iter().filter(|r| r.is_folder) {
+            for row in rows.iter().filter(|r| r.is_folder && !r.trashed) {
                 at.entry(fold(row.path.trim_matches('/'), opts.case_insensitive))
                     .or_default()
                     .push(row);
@@ -181,7 +181,7 @@ pub(super) fn file_twins<'a>(
             let mut by_parent: HashMap<Option<&str>, Vec<&Row>> = HashMap::new();
             for row in rows
                 .iter()
-                .filter(|r| !r.is_folder && r.server_known && !busy.contains(r.file_id.as_str()))
+                .filter(|r| !r.is_folder && r.server_known && !r.trashed && !busy.contains(r.file_id.as_str()))
             {
                 by_parent.entry(row.parent_id.as_deref()).or_default().push(row);
             }

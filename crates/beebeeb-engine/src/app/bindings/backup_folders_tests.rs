@@ -115,7 +115,7 @@ fn settings_with(folders: &[&ChosenFolder]) -> DesktopConfig {
     let mut config = DesktopConfig::default();
     for folder in folders {
         config.backup_chosen_folders.push((*folder).clone());
-        config.set_known_folder(&folder.key(), true);
+        config.set_backup_for(None, &folder.key(), true);
     }
     config
 }
@@ -264,7 +264,7 @@ fn an_add_names_the_folder_once_and_switches_it_on() {
         config.backup_chosen_folders,
         vec![chosen("Projects (2)", projects.clone())]
     );
-    assert!(config.known_folder_enabled(&key));
+    assert!(config.backup_enabled_for(Some(&me()), &key));
     let before = config.backup_chosen_folders.clone();
     assert_eq!(
         add_to(&mut config, &projects, &[], &me()),
@@ -304,8 +304,8 @@ fn remove_keep_leaves_the_copy() {
     assert!(trashed.borrow().is_empty(), "nothing is moved to Trash");
     let config = config.into_inner();
     assert_eq!(config.backup_chosen_folders, vec![recipes.clone()]);
-    assert!(!config.known_folder_enabled(&key), "it is no longer backed up");
-    assert!(config.known_folder_enabled(&recipes.key()));
+    assert!(!config.backup_enabled_for(Some(&me()), &key), "it is no longer backed up");
+    assert!(config.backup_enabled_for(Some(&me()), &recipes.key()));
     assert_eq!(
         pending(&db),
         vec!["r-1".to_string()],
@@ -345,7 +345,7 @@ fn remove_trash_moves_only_that_folders_copy() {
         leave_from(&config, &db, &key),
         |copy, password| {
             // The folder left the set before its backup is sent.
-            assert!(!config.borrow().known_folder_enabled(&key));
+            assert!(!config.borrow().backup_enabled_for(Some(&me()), &key));
             trashed.borrow_mut().push((copy.to_string(), password.to_vec()));
             Ok(())
         },
@@ -357,7 +357,7 @@ fn remove_trash_moves_only_that_folders_copy() {
         vec![(PROJECTS.to_string(), b"invented password".to_vec())]
     );
     assert_eq!(config.borrow().backup_chosen_folders, vec![recipes.clone()]);
-    assert!(config.borrow().known_folder_enabled(&recipes.key()));
+    assert!(config.borrow().backup_enabled_for(Some(&me()), &recipes.key()));
 
     // The password refused: nothing was sent, the folder is back where it was, on.
     let config = RefCell::new(settings_with(&[&projects, &recipes]));
@@ -376,7 +376,7 @@ fn remove_trash_moves_only_that_folders_copy() {
         config.borrow().backup_chosen_folders,
         vec![projects.clone(), recipes.clone()]
     );
-    assert!(config.borrow().known_folder_enabled(&key));
+    assert!(config.borrow().backup_enabled_for(Some(&me()), &key));
     assert_eq!(
         RemoveRefused::PasswordRefused(DeleteBackupError::WrongPassword).words(),
         "That password isn't right. Nothing was changed."
@@ -392,7 +392,7 @@ fn remove_trash_moves_only_that_folders_copy() {
         |_: Removed| panic!("a move that may have happened is not undone"),
     );
     assert_eq!(removed, Err(RemoveRefused::TrashNotDone(DeleteBackupError::Offline)));
-    assert!(!config.borrow().known_folder_enabled(&key));
+    assert!(!config.borrow().backup_enabled_for(Some(&me()), &key));
 }
 
 /// A chosen folder's backup is the folder whose id its entry holds, never another folder of its name: with a kept
@@ -798,7 +798,7 @@ fn a_not_found_puts_the_folder_back() {
         Err(RemoveRefused::PasswordRefused(DeleteBackupError::NotFound))
     );
     assert_eq!(config.borrow().backup_chosen_folders, vec![projects.clone()]);
-    assert!(config.borrow().known_folder_enabled(&key), "back on, as it was");
+    assert!(config.borrow().backup_enabled_for(Some(&me()), &key), "back on, as it was");
     assert!(!removed.unwrap_err().stopped_backing_up());
 }
 
@@ -898,7 +898,7 @@ fn a_folder_inside_a_known_folder_follows_its_switch() {
 
     // On: refused both ways, and the folder itself is backed up already.
     let mut on = DesktopConfig::default();
-    on.set_known_folder("documents", true);
+    on.set_backup_for(Some(&me()), "documents", true);
     let taken = taken_paths_with(&on, &me(), paths());
     assert_eq!(taken, vec![documents.clone()]);
     assert_eq!(check_chosen(&projects, &root, &taken), Err(AddRefused::InsideBackedUp));
@@ -960,12 +960,12 @@ fn a_known_folder_is_not_switched_on_over_a_chosen_folder_that_is_backed_up() {
 
     // Projects stopped (its switch off): Documents may be switched on; then "Back up again" on Projects is refused.
     let mut stopped = settings_with(&[&mine]);
-    stopped.set_known_folder("custom:Projects", false);
+    stopped.set_backup_for(None, "custom:Projects", false);
     assert_eq!(
         switch_on_refusal_with(&stopped, "documents", Some(&me()), paths()),
         None
     );
-    stopped.set_known_folder("documents", true);
+    stopped.set_backup_for(Some(&me()), "documents", true);
     let refused = switch_on_refusal_with(&stopped, "custom:Projects", Some(&me()), paths()).unwrap();
     assert_eq!(
         refused,

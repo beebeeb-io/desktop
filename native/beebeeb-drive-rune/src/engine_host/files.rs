@@ -149,7 +149,10 @@ fn marks_in(
             if let Some(sync_root) = sync_root {
                 beebeeb_engine::drive_v2::case_place::mark_shared_places(db, sync_root, std::slice::from_mut(&mut row));
             }
-            let shared = matches!(row.local, Some(LocalState::NameShared | LocalState::NameSharedButCase));
+            let shared = matches!(
+                row.local,
+                Some(LocalState::NameShared | LocalState::NameSharedButCase | LocalState::NameNotAllowed)
+            );
             if kept && nothing_unsent && !entry.is_dir() && !shared {
                 return Some(Some("available_offline".to_string()));
             }
@@ -161,10 +164,11 @@ fn marks_in(
 /// Why Keep on this PC or Remove from this PC left an item, from the engine's fixed words: another item at its place
 /// on this PC (`kept_api::SHARED_PLACE*`: asking again changes nothing), else a plain failure.
 pub(crate) fn kept_refusal(why: &str) -> ActionError {
-    use beebeeb_engine::app::kept_api::{SHARED_PLACE, SHARED_PLACE_BUT_CASE};
+    use beebeeb_engine::app::kept_api::{NAME_NOT_ALLOWED, SHARED_PLACE, SHARED_PLACE_BUT_CASE};
     match why {
         SHARED_PLACE => ActionError::NameShared,
         SHARED_PLACE_BUT_CASE => ActionError::NameSharedButCase,
+        NAME_NOT_ALLOWED => ActionError::NameNotAllowed,
         _ => ActionError::Failed,
     }
 }

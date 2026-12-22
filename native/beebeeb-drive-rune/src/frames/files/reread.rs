@@ -145,15 +145,27 @@ impl State {
         self.listing = Listing { folder, path, items };
         self.list_error = None;
         self.remember_listing();
-        let row_of = |s: &State, id: &str| s.listing.items.iter().position(|item| item.id == id);
-        self.selected = focus.and_then(|id| row_of(self, id.as_str()));
-        self.actions.anchor = anchor.and_then(|id| row_of(self, id.as_str()));
-        self.actions.selection = chosen.iter().filter_map(|id| row_of(self, id.as_str())).collect();
+        // Each id's row, read once: with every row of a large folder chosen, a search per id would stop the window.
+        let row_of: HashMap<&str, usize> = self
+            .listing
+            .items
+            .iter()
+            .enumerate()
+            .map(|(row, item)| (item.id.as_str(), row))
+            .collect();
+        let row = |id: &String| row_of.get(id.as_str()).copied();
+        let selected = focus.as_ref().and_then(row);
+        let anchor = anchor.as_ref().and_then(row);
+        let selection = chosen.iter().filter_map(row).collect();
+        let held = held.map(|(before, id)| (before, row(&id)));
+        self.selected = selected;
+        self.actions.anchor = anchor;
+        self.actions.selection = selection;
         if let Some(y) = self.apply_reveal() {
             return Some(y);
         }
-        let (before, id) = held?;
-        let now = row_of(self, id.as_str())?;
+        let (before, now) = held?;
+        let now = now?;
         (now != before).then(|| (scrolled + (now as f32 - before as f32) * ROW_H).max(0.0))
     }
 }

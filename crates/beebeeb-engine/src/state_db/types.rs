@@ -253,6 +253,10 @@ pub struct FileChange {
     pub new_parent_id: Option<String>,
 }
 
+/// 0.9.3: the `last_error` of a change that stopped because its folder is in the Trash here. Written only then, so a
+/// change that has it and a live folder is one whose folder was restored.
+pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
+
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on
 /// Windows: the `file_id` (for logging / dedupe), the server-relative `path`
@@ -276,6 +280,9 @@ pub struct PrunedRow {
     /// engine, a remote deletion may reach such a file before the guard has marked it, and the
     /// platform's in-sync state is then not trusted for it.
     pub fetched_hash: Option<String>,
+    /// 0.9.3: the row was in the Trash when it was read (`Trashing`): its name was free, so the entry at its path is
+    /// another item's unless that entry's placeholder names this one.
+    pub was_trashing: bool,
 }
 
 /// One row in the `files` table.

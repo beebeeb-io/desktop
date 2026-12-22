@@ -93,7 +93,7 @@ fn content_seq_moves_on_every_fetch_and_every_content_change() {
     assert!(seq(&db) > before_baseline, "a baseline (the trigger)");
     let settled = seq(&db);
     db.set_status(FILE, FileStatus::Downloading).unwrap();
-    db.mark_cloud_only_after_dehydrate(&[], 9).unwrap();
+    db.mark_cloud_only_after_dehydrate(&[]).unwrap();
     assert_eq!(seq(&db), settled, "no content column changed");
 }
 
@@ -146,7 +146,7 @@ fn range_wipe_empties_a_baseline_before_the_cloud_only_fold() {
     db.record_local_baseline(FILE, 2, "h2").unwrap();
     let before = seq(&db);
     assert!(db.wipe_fetched_content_if_unchanged(FILE, before).unwrap());
-    db.mark_cloud_only_after_dehydrate(&[FILE.to_string()], 5).unwrap();
+    db.mark_cloud_only_after_dehydrate(&[FILE.to_string()]).unwrap();
     assert_eq!(agreed(&db).1, None);
     assert_eq!(db.fetched_content(FILE).unwrap(), None, "nothing folded in");
     db.record_fetched_version(FILE, 3, "h3").unwrap();

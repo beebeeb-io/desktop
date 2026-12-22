@@ -89,8 +89,7 @@ pub mod setup_api;
 pub mod speed_test_api;
 // Storage use and quota from the server.
 mod new_file_api;
-// The Files window's changes on a Mac, through the Finder-write queue.
-#[cfg(target_os = "macos")]
+// The Files window's changes on a Mac, through the Finder-write queue; on Windows the rename of an item it allows no file for.
 pub mod queued_files_api;
 mod storage_usage_api;
 pub mod support_bundle_api;
@@ -951,6 +950,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             // (7) The local data is bound to the session's account (another account's data refuses, nothing reset).
             let data = self.local_data_for_start(&sync_root, &identity)?;
+            // An older version's folder backups get their owner before anything records a new one (S13).
+            self.settle_older_backup_settings(&data, &identity)?;
             // Another account's data goes first.
             let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {

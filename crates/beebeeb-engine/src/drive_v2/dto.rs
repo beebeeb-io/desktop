@@ -21,6 +21,8 @@ pub enum LocalState {
     /// The entry at its place on this computer is another item's whose name differs only by letter case
     /// (`case_place::Clash::Case`): its presses on disk are refused.
     NameSharedButCase,
+    /// This system allows no file with its name (`case_place::Clash::NotAllowed`): its presses on disk are refused.
+    NameNotAllowed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

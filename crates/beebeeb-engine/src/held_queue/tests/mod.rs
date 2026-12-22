@@ -3,6 +3,8 @@
 //! They reach the parent's private helpers through `use super::*`.
 use super::*;
 
+mod trashed_rows;
+
 const NOT_FOUND: &str = "HTTP status client error (404 Not Found) for url (https://api.example/api/v1/uploads/init)";
 
 fn opts() -> Options {
@@ -19,6 +21,7 @@ fn folder(id: &str, parent: Option<&str>, path: &str, server_known: bool) -> Row
         path: path.to_string(),
         is_folder: true,
         server_known,
+        trashed: false,
         current_version: if server_known { 3 } else { 0 },
     }
 }
@@ -30,6 +33,7 @@ fn file(id: &str, parent: Option<&str>, path: &str, server_known: bool, current_
         path: path.to_string(),
         is_folder: false,
         server_known,
+        trashed: false,
         current_version,
     }
 }

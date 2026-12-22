@@ -545,8 +545,7 @@ fn settle(db: &crate::state_db::StateDb, file_id: &str, outcome: &Emptied, kind:
         Emptied::Emptied | Emptied::Gone => {
             // Nothing of the failed attempt is on disk: the row says so too (as "Free up space" does).
             if *outcome == Emptied::Emptied
-                && let Err(e) =
-                    db.mark_cloud_only_after_dehydrate(&[file_id.to_string()], chrono::Utc::now().timestamp())
+                && let Err(e) = db.mark_cloud_only_after_dehydrate(&[file_id.to_string()])
             {
                 tracing::warn!(error = %e, file_id = %file_id, "poison sweep: emptied, but the row could not be marked cloud-only");
             }
