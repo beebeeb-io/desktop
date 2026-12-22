@@ -193,7 +193,7 @@ enum Verdict {
 
 impl Run {
     fn go(mut self, sources: &[(String, PathBuf)]) {
-        background_priority();
+        background_priority(true);
         let ended = self.check(sources).is_err();
         let Counts {
             recorded,
@@ -234,7 +234,11 @@ impl Run {
         if bridge.is_stopping() {
             return Err(Ended);
         }
-        call(bridge.db()).map_err(|_| Ended)
+        // At normal priority: a slow write in the background mode would keep every other user of the database waiting.
+        background_priority(false);
+        let answer = call(bridge.db());
+        background_priority(true);
+        answer.map_err(|_| Ended)
     }
 
     /// Compare every record of one backup with its folder's listing. The records come in key order, so a folder is
@@ -552,9 +556,12 @@ fn unix_ms(time: SystemTime) -> i64 {
     }
 }
 
-/// The run's own thread reads behind everything else on the PC (disk and processor).
-fn background_priority() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+/// The run's own thread reads behind everything else on the PC (disk and processor), or (`false`) runs as any other.
+fn background_priority(on: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    };
+    let mode = if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
     // SAFETY: the pseudo handle of this thread, which the run alone uses and which ends with it.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), mode) };
 }
