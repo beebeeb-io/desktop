@@ -603,7 +603,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 key: "trash-empty",
                 icon: &icons::TRASH,
                 title: "Trash is empty",
-                body: "Files you delete stay here until you delete them for good.",
+                body: "Deleted files appear here for 30 days before they are permanently deleted.",
                 action: None,
             },
             &t,
