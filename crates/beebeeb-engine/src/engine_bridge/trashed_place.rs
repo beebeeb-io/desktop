@@ -87,6 +87,16 @@ pub(super) fn put_back_unsent(db: &StateDb, sync_root: &Path, back: &[crate::sta
         else {
             continue;
         };
+        // M13: a damaged copy never becomes the person's file; its upload finds the damage and says so.
+        let damaged = match db.staged_payload_hash(&staged) {
+            Ok(recorded) => recorded.is_some_and(|recorded| {
+                !matches!(super::sha256_file_hex(Path::new(&staged)), Ok(hash) if hash == recorded)
+            }),
+            Err(_) => true,
+        };
+        if damaged {
+            continue;
+        }
         let put = std::fs::create_dir_all(dir).and_then(|()| copy_back(Path::new(&staged), &path));
         if let Err(e) = put {
             tracing::warn!(kind = ?e.kind(), "a restored file that was not sent could not be put back; it is only uploaded");

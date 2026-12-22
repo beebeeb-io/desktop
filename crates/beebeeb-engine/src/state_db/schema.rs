@@ -429,6 +429,12 @@ impl StateDb {
             BEGIN
                 DELETE FROM held_edits WHERE file_id = OLD.file_id;
             END;
+            CREATE TRIGGER IF NOT EXISTS files_held_edit_goes_with_trash
+            AFTER UPDATE OF status ON files
+            WHEN NEW.status = 'trashing' AND OLD.status != 'trashing'
+            BEGIN
+                DELETE FROM held_edits WHERE file_id = NEW.file_id;
+            END;
             CREATE TABLE IF NOT EXISTS unknown_orphans (
                 path TEXT PRIMARY KEY,
                 file_id TEXT NOT NULL,
