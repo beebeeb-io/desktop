@@ -820,7 +820,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
                 line.push_str(", with password");
             }
             LinkShare {
-                kind: kind(false, &link.name),
+                kind: kind(link.is_folder, &link.name),
                 id: link.share_id,
                 name: link.name,
                 line,

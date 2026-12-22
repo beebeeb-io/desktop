@@ -33,12 +33,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             });
         }
         if let Some(item) = held.link_items.get(id) {
-            // A link row does not say whether its item is a folder; a link to a folder is a share with people too.
-            let is_folder = held
-                .people
-                .iter()
-                .find(|p| p.id == *item)
-                .is_some_and(|p| matches!(p.kind, RowKind::Folder));
+            let is_folder = held.links.iter().any(|link| link.id == id && matches!(link.kind, RowKind::Folder));
             return Some(RowTarget::Item {
                 id: item.clone(),
                 is_folder,

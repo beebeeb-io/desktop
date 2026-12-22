@@ -5,7 +5,8 @@
 //! (`share_list`, `share_people`, `share_accept`, `share_set_access`, `share_revoke` with a member); those commands
 //! are left as they were.
 //!
-//! From the SERVER only, for the session in memory: nothing is read from this computer's local state. A name is
+//! From the SERVER, for the session in memory. One thing is read from this computer's local state: whether a link's
+//! item is a folder, which the server's link row does not say. A name is
 //! decrypted here, with the session's vault key: an incoming item's through core's member key flow
 //! (`share_flow::open_member_file_key`), one of the account's own through `owner_keys::display_name`. No crypto step
 //! is built here. A name that cannot be opened is fixed words, never a field the server sent.
@@ -29,6 +30,7 @@ use zeroize::Zeroizing;
 use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
+use crate::state_db::ItemKind;
 use crate::{auth_transport, owner_keys};
 
 const INCOMING: &str = "/api/v1/shares/invites/incoming";
@@ -100,6 +102,8 @@ pub struct OwnedLink {
     pub share_ids: Vec<String>,
     pub item_id: String,
     pub name: String,
+    /// Known to be a folder, from this computer's own list or a share with people. `false`: a file, or not known.
+    pub is_folder: bool,
     pub expires_at: Option<String>,
     pub has_password: bool,
 }
@@ -202,6 +206,24 @@ impl<C: CredentialStores> Engine<C> {
         .ok()
     }
 
+    /// Marks the links to folders, from this computer's own list. A list that cannot be read marks none.
+    fn mark_folder_links(&self, session: SessionGeneration, links: &mut [OwnedLink]) {
+        if links.is_empty() {
+            return;
+        }
+        let Ok(state) = self.local_state() else { return };
+        if state.session() != session {
+            return;
+        }
+        let ids: Vec<&str> = links.iter().map(|link| link.item_id.as_str()).collect();
+        let Ok(Ok(rows)) = state.with(|db| db.get_files_by_ids(&ids)) else {
+            return;
+        };
+        for link in links {
+            link.is_folder |= rows.get(&link.item_id).is_some_and(|row| row.item_kind == ItemKind::Folder);
+        }
+    }
+
     /// Everything Shared shows (see [`SharesOverview`]): four reads, every name decrypted here. No session in memory,
     /// or a session that changed while the call ran: [`AccountCallError::NotSignedIn`], and the answer is dropped.
     pub fn shares_overview(&self) -> Result<SharesOverview, AccountCallError> {
@@ -222,7 +244,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         let master = MasterKey::from_bytes(*key);
         let by_me = sent_shares(&bodies[1], &key);
-        let overview = SharesOverview {
+        let mut overview = SharesOverview {
             session,
             owner_email,
             incoming: list(&bodies[0], "invites")
@@ -232,6 +254,7 @@ impl<C: CredentialStores> Engine<C> {
             by_me,
             requests: list(&bodies[3], "file_requests").filter_map(request_row).collect(),
         };
+        self.mark_folder_links(session, &mut overview.links);
         // The hand-over, as the Trash listing's: only while the session in memory is the very one the token and the
         // key were copied from, asked with no session change half done.
         if !self.session_is_still(session, &key) {
@@ -514,6 +537,7 @@ fn owned_links(mine: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<
                 || link_name(share, item, master_key),
                 |s| s.name.clone(),
             ),
+            is_folder: by_me.iter().any(|s| s.item_id == item && s.is_folder),
             expires_at: text(share, "expires_at").map(str::to_string),
             has_password: flag(share, "has_passphrase"),
         });
