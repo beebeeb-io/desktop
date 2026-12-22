@@ -208,6 +208,11 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb.",
+        "account_refused" => {
+            "Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost."
+        }
+        "permission" => parked_words(Some("permission_denied"), &[]),
+        "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
         "waiting_for_folder" => "Waiting for its folder to upload.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
@@ -264,13 +269,20 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
     }
 }
 
-/// A change counts as a problem when it stopped, is blocked or parked, or was uploaded but not marked as synced.
+/// A change counts as a problem when it stopped, is blocked or parked, was refused (0.9.4: such a delete, rename or
+/// move was listed nowhere), or was uploaded but not marked as synced.
 pub fn is_problem(change: &UnsentChange) -> bool {
     change.blocked.is_some()
         || change.parked
         || matches!(
             change.group.as_str(),
-            "gave_up" | "folder_in_trash" | "not_marked_synced"
+            "gave_up"
+                | "folder_in_trash"
+                | "not_marked_synced"
+                | "quota"
+                | "account_refused"
+                | "permission"
+                | "locked"
         )
 }
 

@@ -505,6 +505,12 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
         ))?;
+        // 0.9.4: `queue_hold_summary`'s groups of changes the account cannot take now read this alone, as the one above.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_account_refused
+                 ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
+                 WHERE {WAITS_FOR_THE_ACCOUNT_SQL};"
+        ))?;
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
         // with the database locked, on 341,000 rows).
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;

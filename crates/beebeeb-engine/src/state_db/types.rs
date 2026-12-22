@@ -257,6 +257,11 @@ pub struct FileChange {
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
+/// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is
+/// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
+pub const WAITS_FOR_SPACE: &str = "quota_exceeded";
+pub const WAITS_FOR_ACCOUNT: &str = "account_refused";
+
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on
 /// Windows: the `file_id` (for logging / dedupe), the server-relative `path`

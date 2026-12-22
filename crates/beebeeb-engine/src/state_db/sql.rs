@@ -246,6 +246,10 @@ pub(super) const HELD_FOLDER_CTE: &str = "held_folder(file_id) AS (
          WHERE inner_create.file_id IS NOT NULL
      )";
 
+/// 0.9.4: a change the account cannot take now ([`WAITS_FOR_SPACE`], [`WAITS_FOR_ACCOUNT`]). Word for word the condition
+/// of `idx_operation_queue_account_refused`, or that index is not used.
+pub(super) const WAITS_FOR_THE_ACCOUNT_SQL: &str = "last_error IN ('quota_exceeded', 'account_refused')";
+
 /// Task 2204: a Windows rename (`metadata.local_rename`) not sent yet: unclaimed, and neither
 /// parked nor paused.
 pub(super) const PENDING_LOCAL_RENAME_SQL: &str = "kind IN ('rename_file', 'move_file')

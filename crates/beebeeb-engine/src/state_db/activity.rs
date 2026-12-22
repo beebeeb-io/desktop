@@ -369,6 +369,36 @@ impl StateDb {
         } else {
             gave_up
         };
+        // 0.9.4: a change the account cannot take now is tried again with a growing wait, and says why it waits. From
+        // `idx_operation_queue_account_refused` alone. One was sent, so its folder is there: never one of those above.
+        let waiting = if waiting > 0 {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT last_error, COUNT(*), MIN(created_at), MAX(created_at)
+                 FROM operation_queue
+                 WHERE {WAITS_FOR_THE_ACCOUNT_SQL} AND paused_reason IS NULL
+                   AND attempts < max_attempts AND {UNSENT_KINDS_SQL}
+                 GROUP BY last_error"
+            ))?;
+            let groups = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            let mut left = waiting;
+            for (word, count, oldest_at, newest_at) in groups {
+                let group = if word == WAITS_FOR_SPACE { "quota" } else { WAITS_FOR_ACCOUNT };
+                add(group.to_string(), count, oldest_at, newest_at);
+                left -= count;
+            }
+            left.max(0)
+        } else {
+            waiting
+        };
         // Task 2270 (spec U1): uploads this PC could not mark as synced for a lasting reason, dated by when each was
         // held. Not a pause reason, and not an operation: the upload itself landed.
         let (count, oldest_at, newest_at) = conn.query_row(

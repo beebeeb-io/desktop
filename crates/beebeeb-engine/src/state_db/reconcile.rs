@@ -47,7 +47,7 @@ fn reconcile_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::held_queue::
 /// Whether an upload's staged copy is still on disk, as the pass asks it. Gone means `NotFound`, as the uploader reads
 /// it (`engine_bridge/upload.rs`: any other read error retries); a copy that cannot be read just now is not gone
 /// (task 2414 self-review: `Path::exists` said gone on a permission error).
-fn payload_on_disk(path: &str) -> bool {
+pub(super) fn payload_on_disk(path: &str) -> bool {
     !matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
