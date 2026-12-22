@@ -430,7 +430,7 @@ pub(super) fn send_again_conn(conn: &Connection, op_id: &str, now: i64) -> Resul
             params![file_id],
         )? == 1
     {
-        record_file_change_conn(conn, &file_id, FpChangeKind::Modified, None)?;
+        record_file_change_conn(&conn, &file_id, FpChangeKind::Modified, None)?;
     }
     Ok(true)
 }
