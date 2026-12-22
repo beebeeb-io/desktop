@@ -5,26 +5,30 @@ use super::*;
 use crate::staged_payload::{StagedCopyDamaged, StagedPayload};
 
 impl EngineBridge {
-    /// How the attempt that found it ends: a retry when the sync folder still holds the very bytes that were staged (a
-    /// new copy of them took the damaged one's place), else a park the person sees.
+    /// How the attempt that found it ends: a retry when a new copy from the sync folder took the damaged one's place, or
+    /// when that file could not be read just now (open in a program); else a park the person sees.
     pub(super) fn after_damaged_copy(
         &self,
         op: &PendingOperation,
         claim: Option<&ClaimedOp>,
         sync_root: &Path,
     ) -> EngineError {
-        if let Some(claim) = claim
-            && self
-                .stage_again_from_sync_folder(op, claim, sync_root)
-                .unwrap_or(false)
-        {
-            tracing::warn!(op_id = %op.op_id, "upload: the staged copy was damaged; it is taken again from the sync folder");
-            return anyhow::Error::new(StagedCopyDamaged).into();
+        if let Some(claim) = claim {
+            match self.stage_again_from_sync_folder(op, claim, sync_root) {
+                Ok(true) => {
+                    tracing::warn!(op_id = %op.op_id, "upload: the staged copy was damaged; it is taken again from the sync folder");
+                    return anyhow::Error::new(StagedCopyDamaged).into();
+                }
+                Err(_) if claim.write.is_none() => return anyhow::Error::new(StagedCopyDamaged).into(),
+                Ok(false) | Err(_) => {}
+            }
         }
         anyhow::Error::new(ParkNow(ParkReason::PayloadDamaged)).into()
     }
 
-    /// `true`: the op names a new copy with the hash the damaged one was given. Any doubt is `false`.
+    /// `true`: the op names a new copy. A save made in the app needs the hash the damaged copy was given. A change of the
+    /// sync folder (no write id) takes what the folder holds now, a later save on the same base: while the op waits, no
+    /// later save is queued, so nothing else would send it. Any doubt is `false`.
     fn stage_again_from_sync_folder(
         &self,
         op: &PendingOperation,
@@ -48,8 +52,14 @@ impl EngineBridge {
         if !crate::windows_cf::placeholders::fully_on_disk(&place) {
             return Ok(false);
         }
+        // The place must be this item's own: without the equal hash nothing else says so.
+        let identity = crate::unknown_check::entry_identity_at(&place);
+        if crate::unknown_check::ownership(&self.db, &identity, file_id, &row.path) != crate::unknown_check::Ownership::Own
+        {
+            return Ok(false);
+        }
         let staged = StagedPayload::copy(self.db.clone(), &place, self.finder_staging_root()?)?;
-        if staged.content_hash()? != hash
+        if (claim.write.is_some() && staged.content_hash()? != hash)
             || !self
                 .db
                 .swap_staged_payload_claimed(&op.op_id, &claim.claim_id, damaged, staged.path())?

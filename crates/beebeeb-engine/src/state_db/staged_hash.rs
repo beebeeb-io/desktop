@@ -27,7 +27,7 @@ impl StateDb {
             .flatten())
     }
 
-    /// The claimed upload `op_id` sends the copy at `new` (the same bytes, staged again) in place of the damaged one at
+    /// The claimed upload `op_id` sends the copy at `new` (taken again from the sync folder) in place of the damaged one at
     /// `old`, which is released for the caller to unlink. `false`: the op moved since the claim; nothing was written.
     pub fn swap_staged_payload_claimed(&self, op_id: &str, claim_id: &str, old: &str, new: &str) -> Result<bool> {
         let claim = ClaimId::parse(claim_id).map_err(StateDbError::into_sql)?;

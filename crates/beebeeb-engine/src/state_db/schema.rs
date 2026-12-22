@@ -603,7 +603,9 @@ impl StateDb {
                  ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';",
         )?;
         // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
+        let first = !has_column(conn, "files", "minted_version_number")?;
         ensure_column(conn, "files", "minted_version_number", "INTEGER")?;
+        super::over_placeholder::follow_the_place(conn, first)?;
         // LD-0105 S6: placeholders a failed fetch wrote into, until the empty step has dehydrated them.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cf_poison (
