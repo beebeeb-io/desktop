@@ -243,7 +243,8 @@ impl StateDb {
         Ok(marked)
     }
     /// Task 2191: the guarded rows whose mark is still to be made, at most `limit`, oldest first.
-    /// A flag left on a row that is no longer guarded is cleared here.
+    /// A flag left on a row that is no longer guarded is cleared here. `CROSS JOIN` keeps the pending marks as the outer
+    /// loop: with `idx_files_unknown` SQLite would walk every file of unknown content on each tick instead.
     pub fn list_mark_pending(&self, limit: usize) -> Result<Vec<GuardedRow>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
@@ -260,7 +261,7 @@ impl StateDb {
         )?;
         let mut stmt = conn.prepare(&format!(
             "SELECT f.file_id, f.path, f.status, f.fetched_min_version
-             FROM unknown_checks AS u JOIN files AS f ON f.file_id = u.file_id
+             FROM unknown_checks AS u CROSS JOIN files AS f ON f.file_id = u.file_id
              WHERE u.mark_pending = 1 AND {}
              ORDER BY u.updated_at, u.file_id LIMIT ?1",
             GUARDED_SQL

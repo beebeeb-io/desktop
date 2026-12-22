@@ -60,8 +60,8 @@ pub enum ReadAgain {
     /// Files are on their way: the folder shown, so they are listed as they go. `changes` moves every few seconds
     /// then, and the other lists ask Beebeeb (Trash, Shared) or read the whole library (Photos).
     Folder,
-    /// A finished check: the engine turned Idle, or a check that moved no file changed something (what another device
-    /// changed comes in that way).
+    /// A finished check: the engine turned Idle, or a check changed something (what another device changed comes in
+    /// that way, also while files still move: `last_check` moves with it, and not with the count of files on their way).
     Everything,
 }
 
@@ -72,7 +72,7 @@ impl TrayInputs {
             ReadAgain::Everything
         } else if !changed {
             ReadAgain::Nothing
-        } else if next.engine == EngineState::Syncing {
+        } else if next.engine == EngineState::Syncing && next.last_check == self.last_check {
             ReadAgain::Folder
         } else {
             ReadAgain::Everything
@@ -428,6 +428,13 @@ mod tests {
         assert_eq!(syncing.read_again(&at(EngineState::Checking, Some(3))), ReadAgain::Everything);
         assert_eq!(idle.read_again(&at(EngineState::Idle, Some(2))), ReadAgain::Everything);
         assert_eq!(idle.read_again(&at(EngineState::NotRunning, None)), ReadAgain::Nothing);
+        // A check that ends while files still move brought something from another device: Trash and Shared too.
+        let checked = |changes| TrayInputs {
+            last_check: Some(2_000),
+            ..at(EngineState::Syncing, changes)
+        };
+        assert_eq!(syncing.read_again(&checked(Some(3))), ReadAgain::Everything);
+        assert_eq!(syncing.read_again(&checked(Some(2))), ReadAgain::Nothing, "it changed nothing");
     }
 
     /// DW-1201: "locked, […] signed out after 90 days, […] paused, storage full, offline,
