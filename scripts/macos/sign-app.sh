@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sign a bundled Beebeeb .app inside out: extension (its entitlements), the File Provider helper, the Office helper's
-# XPC service (its own one entitlement: the App Sandbox the system starts it in), then the app.
+# XPC service (its own one entitlement: the App Sandbox the system starts it in), the install service (no entitlement:
+# it replaces the app, which a sandbox forbids), then the app.
 # Ad hoc without APPLE_SIGNING_IDENTITY (local bundle checks only). APPLE_SIGNING_IDENTITY may be a
 # certificate name or its 40-hex SHA-1 (preferred: names can match several certificates).
 # BEEBEEB_MACOS_HARDENED_RUNTIME=1 adds --options runtime and a secure timestamp (a notarised release).
@@ -24,6 +25,10 @@ OFFICE="${OFFICE_XPCS[0]}"
 OFFICE_ENT="packaging/macos/office-render.entitlements"
 [[ -f "$HELPER" ]] || { printf 'helper missing: %s\n' "$HELPER" >&2; exit 1; }
 [[ ${#OFFICE_XPCS[@]} == 1 && -x "$OFFICE/Contents/MacOS/beebeeb-office-render" ]] || { printf 'office helper service missing: %s\n' "$OFFICE" >&2; exit 1; }
+# The install service: exactly one, <bundle id>.update-install.xpc.
+INSTALL_XPCS=("$APP"/Contents/XPCServices/*.update-install.xpc)
+INSTALL="${INSTALL_XPCS[0]}"
+[[ ${#INSTALL_XPCS[@]} == 1 && -x "$INSTALL/Contents/MacOS/beebeeb-update-install" ]] || { printf 'install service missing: %s\n' "$INSTALL" >&2; exit 1; }
 # The helper's old place, beside the app's executable: a child there would inherit the app's sandbox. Never shipped.
 [[ ! -e "$APP/Contents/MacOS/beebeeb-office-render" ]] || { printf 'office helper beside the app executable: remove it\n' >&2; exit 1; }
 
@@ -42,10 +47,12 @@ fi
 codesign --force --sign "$IDENTITY" ${OPTS[@]+"${OPTS[@]}"} --entitlements "$EXT_ENT" "$APPEX"
 codesign --force --sign "$IDENTITY" ${OPTS[@]+"${OPTS[@]}"} "$HELPER"
 codesign --force --sign "$IDENTITY" ${OPTS[@]+"${OPTS[@]}"} --entitlements "$OFFICE_ENT" "$OFFICE"
+codesign --force --sign "$IDENTITY" ${OPTS[@]+"${OPTS[@]}"} "$INSTALL"
 codesign --force --sign "$IDENTITY" ${OPTS[@]+"${OPTS[@]}"} --entitlements "$APP_ENT" "$APP"
 
 codesign --verify --strict --verbose=2 "$APPEX"
 codesign --verify --strict --verbose=2 "$HELPER"
 codesign --verify --strict --verbose=2 "$OFFICE"
+codesign --verify --strict --verbose=2 "$INSTALL"
 codesign --verify --deep --strict --verbose=2 "$APP"
 printf 'Signed %s\n' "$APP"

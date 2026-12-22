@@ -1,5 +1,5 @@
 # cargo-about configuration for the third-party licence notice (packaging/licences/generate.sh).
-# Every licence a crate in the three shipped binaries' Cargo.lock graphs may be under must be named here; a crate
+# Every licence a crate in the four shipped binaries' Cargo.lock graphs may be under must be named here; a crate
 # under one that is not named fails the run (--fail), so a new dependency is a decision, never an accident.
 # Dev and build dependencies are listed too: the notice is a superset of what ships, never a subset.
 accepted = [
