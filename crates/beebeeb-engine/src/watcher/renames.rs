@@ -174,12 +174,18 @@ fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
     if !item.is_shared() {
         return false;
     }
-    let Some(folder) = folder else { return true };
-    match db.get_file_contract_state(folder) {
-        Ok(Some(to)) => !to.is_shared() || to.shared_root_id != item.shared_root_id,
-        // Not known: the server says.
-        Ok(None) | Err(_) => false,
+    let mut above = folder.map(str::to_string);
+    for _ in 0..MAX_ABOVE {
+        let Some(id) = above else { return true };
+        match db.get_file_contract_state(&id) {
+            Ok(Some(to)) if to.is_shared() => return to.shared_root_id != item.shared_root_id,
+            // An own folder, or one made here in the share and not listed yet: the folder it is in says.
+            Ok(Some(to)) => above = to.parent_id,
+            // Not known: the server says.
+            Ok(None) | Err(_) => return false,
+        }
     }
+    false
 }
 
 /// The entry of `file_id` is at `target` now: the account gets its new name and folder (R5). One transaction queues the
@@ -328,6 +334,13 @@ pub(super) fn send_rename(
     let read_only = matches!(db.get_file_contract_state(file_id),
         Ok(Some(contract)) if contract.is_shared() && !contract.can_write());
     let leaves_its_share = !same_folder && leaves_its_share(db, file_id, parent_id.as_deref());
+    // Another item whose entry this one was dropped on: it comes back at its place, also when the move is not sent.
+    let replaced: Vec<FileEntry> = db
+        .file_rows_at_path(&new_path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|other| other.file_id != file_id && other.status != FileStatus::Trashing)
+        .collect();
     if refused.is_some() || read_only || leaves_its_share {
         if let Err(e) = entry_is_at(db, sync_root, target, &target_rel, file_id) {
             tracing::warn!(error = %e, "upload driver: a change that is not allowed could not be put back");
@@ -338,14 +351,11 @@ pub(super) fn send_rename(
             crate::backup_protect::note_refusal(&words);
         }
         tracing::info!(read_only, leaves_its_share, "upload driver: a rename or move that is not allowed is not sent; it is put back");
+        for other in replaced {
+            note_without_entry(bridge, sync_root, &other, None);
+        }
         return Rename::Known;
     }
-    let replaced: Vec<FileEntry> = db
-        .file_rows_at_path(&new_path)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|other| other.file_id != file_id && other.status != FileStatus::Trashing)
-        .collect();
     let modify = FinderWriteTarget {
         file_id: Some(file_id.to_string()),
         parent_id,
