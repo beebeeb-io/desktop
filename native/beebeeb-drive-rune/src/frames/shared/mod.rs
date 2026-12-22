@@ -473,8 +473,15 @@ impl SharedUi {
             Tab::WithMe => ("Shared with you", MENU_WITH_ME, 220.0),
             // A share with people offers People and Stop sharing instead of the link items.
             Tab::ByMe if i < self.snapshot().people.len() => ("Shared with people", MENU_PEOPLE, 210.0),
-            Tab::ByMe if !self.source.can_change_link() => ("Link", MENU_LINK_AS_MADE, 210.0),
-            Tab::ByMe => ("Link", MENU_LINK, 210.0),
+            Tab::ByMe => {
+                let snap = self.snapshot();
+                let link = snap.links.get(i - snap.people.len());
+                let change = link.is_some_and(|l| self.source.can_change_link(&l.id));
+                let menu = if change { MENU_LINK } else { MENU_LINK_AS_MADE };
+                // Copy link, the first, is for a link to a file: this app does not make a folder's again.
+                let folder = link.is_some_and(|l| l.kind == parts::table::Kind::Folder);
+                ("Link", if folder { &menu[1..] } else { menu }, 210.0)
+            }
             Tab::Requests => match self.snapshot().requests.get(i).map(|r| r.state) {
                 Some(RequestState::Open) if !self.source.can_change_request_expiry() => {
                     ("File request", MENU_REQUEST_AS_MADE, 200.0)

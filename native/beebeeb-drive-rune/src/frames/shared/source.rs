@@ -356,8 +356,8 @@ pub trait SharedSource {
     fn can_leave(&self, _id: &str) -> bool {
         true
     }
-    /// Whether a link's Change expiry and Password are offered.
-    fn can_change_link(&self) -> bool {
+    /// Whether a link row's Change expiry and Password are offered.
+    fn can_change_link(&self, _id: &str) -> bool {
         true
     }
     /// Whether an open request's Change expiry is offered.

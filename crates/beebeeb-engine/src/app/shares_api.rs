@@ -43,6 +43,8 @@ use crate::{auth_transport, owner_keys};
 const INCOMING: &str = "/api/v1/shares/invites/incoming";
 const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
+/// The links made for a folder itself (the web app's), all of the account's: `mine` lists them as revoked.
+const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
 
 /// How long the overview waits for the names of folders the sync side has not read yet; the ones that did not come
 /// in time read [`OPENING_SHARED_FOLDER`] until the next read.
@@ -130,6 +132,11 @@ pub struct OwnedLink {
     pub links: Vec<OneLink>,
     pub item_id: String,
     pub name: String,
+    /// Known to be a folder, from this computer's own list or a share with people. `false`: a file, or not known.
+    pub is_folder: bool,
+    /// Made for the folder itself: [`ShareChange::RevokeFolderLinks`] ends it, and nothing here copies or changes it.
+    /// An item with links of both kinds has a row for each.
+    pub folder_link: bool,
     /// When the last of the links that still open ends; `None`: one of them never does. Every link past its expiry:
     /// the last of those dates.
     pub expires_at: Option<String>,
@@ -192,6 +199,8 @@ pub enum ShareChange {
     CancelInvites { invite_ids: Vec<String> },
     /// Take links of the account's off: revoke each (one already revoked counts as done).
     RevokeLinks { share_ids: Vec<String> },
+    /// The same for links made for a folder itself ([`OwnedLink::folder_link`]), which `RevokeLinks` never reaches.
+    RevokeFolderLinks { share_ids: Vec<String> },
     /// Close a file request of the account's: no new uploads, what arrived stays.
     CloseRequest { request_id: String },
     /// Take a CLOSED file request off the account's list (`POST /file-requests/{id}/hide`): the row stays on the
@@ -286,17 +295,18 @@ impl<C: CredentialStores> Engine<C> {
         .ok()
     }
 
-    /// Everything Shared shows (see [`SharesOverview`]): four reads, every name decrypted here. No session in memory,
+    /// Everything Shared shows (see [`SharesOverview`]): five reads, every name decrypted here. No session in memory,
     /// or a session that changed while the call ran: [`AccountCallError::NotSignedIn`], and the answer is dropped.
     pub fn shares_overview(&self) -> Result<SharesOverview, AccountCallError> {
         let (token, key, owner_email, session) = self.share_session().ok_or(AccountCallError::NotSignedIn)?;
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| AccountCallError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
         let read = self.runtime.block_on(async {
-            let mut bodies = Vec::with_capacity(4);
+            let mut bodies = Vec::with_capacity(5);
             for path in [INCOMING, SENT, MINE, FILE_REQUESTS_PATH] {
                 bodies.push(fetch(base, &client, &token, path).await?);
             }
+            bodies.push(fetch_folder_links(base, &client, &token).await?);
             Ok::<_, AccountCallError>(bodies)
         });
         let bodies = read?;
@@ -319,7 +329,7 @@ impl<C: CredentialStores> Engine<C> {
                     item
                 })
                 .collect(),
-            links: owned_links(&bodies[2], &by_me, &key),
+            links: owned_links(&bodies[2], &bodies[4], &by_me, &key),
             by_me,
             requests: list(&bodies[3], "file_requests").filter_map(request_row).collect(),
         };
@@ -538,6 +548,13 @@ fn change_requests(change: &ShareChange) -> Result<(Vec<HttpRequest>, bool), Sha
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((reqs, true))
         }
+        ShareChange::RevokeFolderLinks { share_ids } => {
+            let reqs = share_ids
+                .iter()
+                .map(|id| share_flow::folder::revoke_folder_link_request(canonical(id)?).map_err(not_found))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((reqs, true))
+        }
         ShareChange::CloseRequest { request_id } => {
             let req = share_flow::request::close_request(canonical(request_id)?).map_err(not_found)?;
             Ok((vec![req], false))
@@ -587,7 +604,23 @@ fn request(method: Method, path: String) -> HttpRequest {
     req
 }
 
+/// The account's live links to folders. A server without them (501: not for this account, 404: no such route) has none.
+async fn fetch_folder_links(base: &str, client: &reqwest::Client, token: &str) -> Result<Value, AccountCallError> {
+    fetch_or_none(base, client, token, FOLDER_LINKS, &[404, 501]).await
+}
+
 async fn fetch(base: &str, client: &reqwest::Client, token: &str, path: &str) -> Result<Value, AccountCallError> {
+    fetch_or_none(base, client, token, path, &[]).await
+}
+
+/// A listing; a status of `none` answers an empty one.
+async fn fetch_or_none(
+    base: &str,
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+    none: &[u16],
+) -> Result<Value, AccountCallError> {
     let resp = auth_transport::send_to(base, client, Some(token), request(Method::Get, path.to_string()))
         .await
         .map_err(|_| AccountCallError::Offline)?;
@@ -595,6 +628,7 @@ async fn fetch(base: &str, client: &reqwest::Client, token: &str, path: &str) ->
         200..=299 if resp.body.is_object() => Ok(resp.body),
         200..=299 => Err(AccountCallError::Unreadable),
         401 => Err(AccountCallError::SessionEnded),
+        status if none.contains(&status) => Ok(json!({})),
         _ => Err(AccountCallError::ServerError),
     }
 }
@@ -717,36 +751,45 @@ fn link_name(share: &Value, item: &str, master_key: &[u8; 32]) -> String {
     }
 }
 
-/// The account's live links, one per item. An item also shared with people has the name read there, any other the
-/// name sealed on its link row, and only a name that does not open reads [`SHARED_ITEM`].
-fn owned_links(mine: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<OwnedLink> {
+/// The account's live links, one per item (and kind of link). An item also shared with people has the name read there, any other the
+/// name sealed on its link row (a folder link's own row in `folder_links` has none: its row in `mine` does), and only a name that does not open reads [`SHARED_ITEM`].
+fn owned_links(mine: &Value, folder_links: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<OwnedLink> {
     let mut out: Vec<OwnedLink> = Vec::new();
-    for share in list(mine, "shares") {
-        let (Some(item), Some(id)) = (text(share, "file_id"), text(share, "id")) else {
+    let links = list(mine, "shares").map(|share| (share, false));
+    for (share, folder_link) in links.chain(list(folder_links, "links").map(|share| (share, true))) {
+        let item = text(share, if folder_link { "folder_id" } else { "file_id" });
+        let (Some(item), Some(id)) = (item, text(share, "id")) else {
             continue;
         };
-        if flag(share, "revoked") {
+        if flag(share, "revoked") || text(share, "revoked_at").is_some() {
             continue;
         }
         let one = OneLink {
             share_id: id.to_string(),
             expires_at: text(share, "expires_at").map(str::to_string),
-            has_password: flag(share, "has_passphrase"),
+            has_password: flag(share, if folder_link { "passphrase_protected" } else { "has_passphrase" }),
         };
-        // One row per item; its other live links are changed and revoked with it, or they would still open it.
-        if let Some(link) = out.iter_mut().find(|link| link.item_id == item) {
+        // One row per item (and kind of link); its other live links are changed and revoked with it, or they would still open it.
+        let same = |link: &&mut OwnedLink| link.item_id == item && link.folder_link == folder_link;
+        if let Some(link) = out.iter_mut().find(same) {
             link.links.push(one);
             continue;
         }
+        let named = match folder_link {
+            true => list(mine, "shares").find(|row| text(row, "id") == Some(id)).unwrap_or(share),
+            false => share,
+        };
         out.push(OwnedLink {
             share_id: id.to_string(),
             links: vec![one],
             item_id: item.to_string(),
             // The invite names it; else the link row's own sealed name (`file`); else the fixed words.
             name: by_me.iter().find(|s| s.item_id == item).map_or_else(
-                || link_name(share, item, master_key),
+                || link_name(named, item, master_key),
                 |s| s.name.clone(),
             ),
+            is_folder: folder_link || by_me.iter().any(|s| s.item_id == item && s.is_folder),
+            folder_link,
             expires_at: None,
             has_password: false,
         });

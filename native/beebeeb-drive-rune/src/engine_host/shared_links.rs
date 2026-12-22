@@ -53,7 +53,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         let session = held.session;
         let item = held.link_items.get(id).cloned();
         let request = held.requests.iter().any(|r| r.id == id);
-        if item.is_none() && !request {
+        if (item.is_none() && !request) || held.folder_links.contains(id) {
             return false;
         }
         if self.changing.contains(id) {
@@ -86,7 +86,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
     /// Sent once per press, for a link row of the current session's lists.
     pub(super) fn shared_links_change_link(&mut self, share_id: &str, edit: LinkEdit) -> bool {
         let now = Local::now().timestamp();
-        let Some((session, mut open)) = self.current().and_then(|held| {
+        let Some((session, mut open)) = self.current().filter(|held| !held.folder_links.contains(share_id)).and_then(|held| {
             let open = held.link_shares.get(share_id)?.iter().filter(|(_, ends)| ends.is_none_or(|at| at > now));
             Some((held.session, open.map(|(id, _)| id.clone()).collect::<Vec<_>>()))
         }) else {

@@ -232,7 +232,8 @@ fn the_lists_are_read_when_shared_opens_and_drawn_from_what_beebeeb_answered() {
 
     assert!(opened(&mut source).is_empty());
     assert_eq!(source.loaded(), Loaded::Ready);
-    assert_eq!(asked(&fake.fake), PATHS);
+    assert_eq!(asked(&fake.fake)[..4], PATHS);
+    assert_eq!(asked(&fake.fake)[4..], ["GET /api/v1/shares/folder-links"]);
 
     let invitations = source.invitations();
     assert_eq!(invitations.len(), 1);
@@ -307,7 +308,7 @@ fn the_lists_are_read_when_shared_opens_and_drawn_from_what_beebeeb_answered() {
 
     // Opening again while the lists are fresh reads nothing.
     assert!(opened(&mut source).is_empty());
-    assert_eq!(asked(&fake.fake).len(), 4);
+    assert_eq!(asked(&fake.fake).len(), 5);
 }
 
 #[test]

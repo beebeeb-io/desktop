@@ -12,7 +12,7 @@
 //! Bound changes ([`Engine::share_change`], by id, for the session the row was drawn under): `accept`, `set_access`,
 //! `remove_access` (the view confirms it, DW-0512b), `decline` (`/decline`: the sender sees it declined; 409 is "Already
 //! accepted."), `stop_sharing` (a people share: `CancelInvites` for every invite; a link row: `RevokeLinks` for every live link
-//! of the item), `close_request` (`CloseRequest`, an open request only), `remove_request` ("Remove from my list" is the server's `/hide`, never DELETE, which destroys the key;
+//! of the item, `RevokeFolderLinks` for links made for a folder itself), `close_request` (`CloseRequest`, an open request only), `remove_request` ("Remove from my list" is the server's `/hide`, never DELETE, which destroys the key;
 //! 409 is "Close the request first."). A change is never drawn before Beebeeb confirmed it: the rows
 //! are the server's, read again after the answer; one change per id at a time. NOT bound, each answers `false` and a
 //! notice the view draws ("Not available yet"): the old synchronous `invite` (it cannot wait for the server). `keep_offline` is bound (`shared_offline.rs`):
@@ -145,6 +145,8 @@ pub(crate) struct Held {
     /// A link row's id to every live link behind it (what Stop sharing revokes and a change goes to), each with when
     /// it ends.
     pub(crate) link_shares: HashMap<String, Vec<(String, Option<i64>)>>,
+    /// The link rows made for a folder itself: ended through their own route, never changed or copied here.
+    pub(crate) folder_links: HashSet<String>,
     /// A link row's id to the item it is a link to (OwnedLink.item_id).
     pub(crate) link_items: HashMap<String, String>,
     pub(crate) requests: Vec<Request>,
@@ -559,8 +561,10 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             }
             ShareChange::CancelInvites { invite_ids }
         } else if let Some(share_ids) = held.link_shares.get(id) {
-            ShareChange::RevokeLinks {
-                share_ids: share_ids.iter().map(|(id, _)| id.clone()).collect(),
+            let share_ids = share_ids.iter().map(|(id, _)| id.clone()).collect();
+            match held.folder_links.contains(id) {
+                true => ShareChange::RevokeFolderLinks { share_ids },
+                false => ShareChange::RevokeLinks { share_ids },
             }
         } else {
             return false;
@@ -576,8 +580,8 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     fn can_leave(&self, id: &str) -> bool {
         self.routes().leave == Some(true) || self.current().is_some_and(|held| held.claimed.contains(id))
     }
-    fn can_change_link(&self) -> bool {
-        self.routes().link_change == Some(true)
+    fn can_change_link(&self, id: &str) -> bool {
+        self.routes().link_change == Some(true) && self.current().is_some_and(|held| !held.folder_links.contains(id))
     }
     fn can_change_request_expiry(&self) -> bool {
         self.routes().request_expiry == Some(true)
@@ -843,6 +847,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
     }
     let mut link_shares = HashMap::new();
     let mut link_items = HashMap::new();
+    let mut folder_links = HashSet::new();
     let links = overview
         .links
         .into_iter()
@@ -850,6 +855,9 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
             let ends = |one: OneLink| (one.share_id, one.expires_at.as_deref().and_then(seconds_of));
             link_shares.insert(link.share_id.clone(), link.links.into_iter().map(ends).collect());
             link_items.insert(link.share_id.clone(), link.item_id.clone());
+            if link.folder_link {
+                folder_links.insert(link.share_id.clone());
+            }
             let expiry = link.expires_at.as_deref().and_then(seconds_of);
             let expired = expiry.is_some_and(|at| at <= now.timestamp());
             let mut line = match expiry {
@@ -861,7 +869,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
                 line.push_str(", with password");
             }
             LinkShare {
-                kind: kind(false, &link.name),
+                kind: kind(link.is_folder, &link.name),
                 id: link.share_id,
                 name: link.name,
                 line,
@@ -911,6 +919,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
         members,
         links,
         link_shares,
+        folder_links,
         link_items,
         requests,
         invites,
