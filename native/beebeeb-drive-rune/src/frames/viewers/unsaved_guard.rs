@@ -516,10 +516,6 @@ pub(crate) fn back_key(s: &State) -> &'static str {
     }
 }
 
-fn locked(s: &State) -> bool {
-    s.shell.app.gate() == crate::shell::app::GateState::Locked || crate::shell::registry::covered(s)
-}
-
 /// The window with the question over it, while it is up; else `behind` as it is.
 pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let Some(leave) = s.viewer.leave.as_ref() else {
