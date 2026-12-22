@@ -734,7 +734,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     ui.was_open = open;
     let pumped = source.pump();
-    let mut changed = pumped.changed;
+    // Only the pane draws what the source holds, and opening it draws.
+    let mut changed = pumped.changed && open;
     if let Some(words) = pumped.refusal {
         ui.notice = Some((words, NOTHING_CHANGED, std::time::Instant::now()));
         changed = true;
