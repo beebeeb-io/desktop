@@ -54,6 +54,8 @@ mod windows_packet;
 #[cfg(windows)]
 mod windows_photo;
 #[cfg(windows)]
+mod windows_preparing;
+#[cfg(windows)]
 mod windows_save;
 #[cfg(windows)]
 mod windows_share;
@@ -266,6 +268,13 @@ pub trait Platform: Send + Sync {
     fn adopt_flyout_window(&self, _window: &rune::WindowHandle) {}
     /// Tells the person why the app will not start, when there is no window to say it in.
     fn show_start_refusal(&self, title: &str, message: &str);
+    /// Runs `work` and returns when it is done. When it takes longer than a moment a small window with `title` and
+    /// `words` stands until then. Called before the app's own windows exist.
+    fn while_preparing(&self, _title: &str, _words: [&str; 2], work: Box<dyn FnOnce() + Send>) {
+        work();
+    }
+    /// Brings [`Platform::while_preparing`]'s window forward, when it stands.
+    fn show_preparing(&self) {}
     /// Serves this identity's control channel for the current user only. Succeeding IS being
     /// the one running instance.
     fn serve_control(

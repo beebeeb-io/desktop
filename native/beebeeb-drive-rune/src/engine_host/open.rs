@@ -35,6 +35,12 @@ use url::{Host, Url};
 
 use crate::shell::instance::{API_BASE_FLAG, API_BASE_GLUED};
 
+/// What the window says while an older version's list of files gets its new form ([`open`]).
+const PREPARING_WORDS: [&str; 2] = [
+    "Preparing your files for this version.",
+    "This happens once. Beebeeb opens when it is done.",
+];
+
 /// The handle, whose it is, and what the stored session said at start.
 pub struct Opened<C: CredentialStores> {
     pub engine: Arc<Engine<C>>,
@@ -443,6 +449,16 @@ pub fn open<C: CredentialStores>(
     if !identity.is_real() {
         let entries = stored_account_entries(&stores.for_account(identity, &account_id));
         bind_to_server(&state_dir, entries, api_base)?;
+    }
+    super::new_app_note::look(identity);
+    // An older version's database gets its new form here, with a window that says so: the main one needs the engine.
+    if beebeeb_engine::local_state::state_db_has_an_older_form(&state_dir) {
+        let folder = state_dir.clone();
+        crate::shell::platform::current().while_preparing(
+            crate::shell::identity::AppIdentity::CURRENT.product_name(),
+            PREPARING_WORDS,
+            Box::new(move || beebeeb_engine::local_state::give_state_db_todays_form(&folder)),
+        );
     }
     let (host, messages) = ChannelHost::with_file_provider(wake, crate::shell::platform::current().file_provider());
     let config = EngineConfig {

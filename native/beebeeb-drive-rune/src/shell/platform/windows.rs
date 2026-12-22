@@ -300,6 +300,14 @@ impl Platform for WindowsPlatform {
         };
     }
 
+    fn while_preparing(&self, title: &str, words: [&str; 2], work: Box<dyn FnOnce() + Send>) {
+        super::windows_preparing::run(title, words, work);
+    }
+
+    fn show_preparing(&self) {
+        super::windows_preparing::bring_forward();
+    }
+
     fn serve_control(
         &self,
         identity: AppIdentity,
