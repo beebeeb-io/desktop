@@ -396,6 +396,11 @@ impl EngineBridge {
             .collect()
     }
 
+    /// Whether one of them is not sent yet.
+    pub(crate) fn any_renamed_here(&self) -> bool {
+        !self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+    }
+
     /// 0.9.4 (R17): the live item `file_id` has no entry at its own place, and where it is instead is not certain.
     /// `last_seen`: where the last event took it (a delete there is then its delete). Nothing is concluded before one
     /// full walk went by.

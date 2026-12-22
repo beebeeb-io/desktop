@@ -379,7 +379,8 @@ pub(crate) fn run_scan(
     memo.folders = folders.into_inner();
     memo.renames_left = send_found_renames(bridge, sync_root, renames_sent.get());
     memo.retry.extend(ask_again.into_inner());
-    memo.owe_full |= owe_full.get();
+    // Renames left for a next pass: this walk is not over, or the placeholder pass would make their old entries again.
+    memo.owe_full |= owe_full.get() || (only.is_none() && memo.renames_left);
 
     if dispatched > 0 {
         tracing::debug!(dispatched, "enumeration scan queued new local files");

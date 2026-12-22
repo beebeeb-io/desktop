@@ -10,8 +10,9 @@ use crate::engine_bridge::{EntryFound, FinderWriteItemKind, FinderWriteTarget, P
 use crate::state_db::{FileEntry, FileStatus, StateDb};
 use crate::unknown_check::{EntryIdentity, entry_identity_at};
 
-/// How many renames one pass sends; a whole tree moved item by item takes more passes. A moved folder is one.
-pub(super) const MAX_RENAMES_PER_SCAN: usize = 256;
+/// How many renames one pass sends; a whole tree moved item by item takes more passes. A moved folder is one. High
+/// enough that tens of thousands are through before the placeholder pass stops waiting for the first walk.
+pub(super) const MAX_RENAMES_PER_SCAN: usize = 2_000;
 
 /// How many folders above a place are followed.
 const MAX_ABOVE: usize = 64;
@@ -303,7 +304,7 @@ fn has_own_entry(db: &StateDb, sync_root: &Path, row: &FileEntry) -> bool {
 /// `row`'s entry is not at its own place and nothing says for certain where it is: one full walk looks for it first
 /// ([`settle_without_entry`]). `last_seen`: where a rename event took it.
 pub(super) fn note_without_entry(bridge: &EngineBridge, sync_root: &Path, row: &FileEntry, last_seen: Option<&str>) {
-    if row.status == FileStatus::Local && !has_own_entry(bridge.db(), sync_root, row) {
+    if (row.status == FileStatus::Local || last_seen.is_some()) && !has_own_entry(bridge.db(), sync_root, row) {
         bridge.note_without_entry(&row.file_id, last_seen);
     }
 }
@@ -322,6 +323,11 @@ pub(super) fn note_named_without_entry(bridge: &EngineBridge, sync_root: &Path, 
 /// R17: a full walk went by since `noted` was noted. An item that still has no entry is only online from now on, and
 /// the placeholder pass makes it one. It is never trashed: what took the entry away is not known for certain.
 pub(super) fn settle_without_entry(bridge: &EngineBridge, sync_root: &Path, noted: Vec<String>) {
+    // A rename that was found and cannot be sent yet: the entry of a noted item may be that one, or in that folder.
+    // Nothing is done with these then; their rows stay as they are.
+    if bridge.any_renamed_here() {
+        return;
+    }
     let db = bridge.db();
     let mut online_only = 0usize;
     for file_id in noted {
