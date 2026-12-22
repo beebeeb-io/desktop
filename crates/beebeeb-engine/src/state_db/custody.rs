@@ -89,20 +89,26 @@ impl StateDb {
     /// The shared roots that `file_id` and everything under it belong to, read from the contract rows.
     /// A trash, delete or move changes what each of those roots' index must list.
     pub fn shared_roots_in_subtree(&self, file_id: &str) -> Result<Vec<String>> {
-        let rows = self.list_files()?;
-        let mut roots = std::collections::BTreeSet::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![file_id.to_string()];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(root) = self.get_file_contract_state(&id)?.and_then(|c| c.shared_root_id) {
-                roots.insert(root);
-            }
-            stack.extend(rows.iter().filter(|r| r.parent_id.as_deref() == Some(&id)).map(|r| r.file_id.clone()));
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // Most accounts have no such row, and `idx_files_shared_root` says so at once.
+        let any: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM files WHERE shared_root_id >= '')")?
+            .query_row([], |row| row.get(0))?;
+        if !any {
+            return Ok(Vec::new());
         }
-        Ok(roots.into_iter().collect())
+        // CROSS JOIN keeps the order as written: per item its children (`idx_files_parent_id`), never all rows.
+        conn.prepare_cached(
+            "WITH RECURSIVE sub(file_id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
+             )
+             SELECT DISTINCT f.shared_root_id FROM sub CROSS JOIN files f ON f.file_id = sub.file_id
+              WHERE f.shared_root_id IS NOT NULL ORDER BY f.shared_root_id",
+        )?
+        .query_map([file_id], |row| row.get(0))?
+        .collect()
     }
     /// The shared root of one row alone (a move's new parent), not its subtree.
     pub fn shared_roots_in_subtree_root_only(&self, file_id: &str) -> Result<Vec<String>> {
