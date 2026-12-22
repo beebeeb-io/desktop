@@ -474,6 +474,29 @@ fn a_sign_out_with_unsaved_changes_asks_save_discard_or_cancel() {
     assert_eq!(asked(&rt), Vec::new());
 }
 
+/// Something typed while the sign-out was out refuses it: over Settings the question is up again, though the confirm
+/// was closed; elsewhere the open document says it.
+#[test]
+fn a_sign_out_refused_later_for_unsaved_changes_is_said_where_the_person_is() {
+    use super::source::SignOutAnswer;
+    use crate::shell::app::{Event, Route, Section};
+    use crate::frames::viewers::{source::FixtureViewerSource, source::board, Ui};
+    let mut rt = sign_out_page(SignOutMode::After(u32::MAX));
+    rt.update(|s, _| {
+        s.account.dialog = None;
+        super::sign_out::settle_late(s, false, SignOutAnswer::Unsaved);
+        assert_eq!(s.account.dialog, Some(Dialog::SignOutApp));
+        assert!(s.account.signing_out.unsaved);
+
+        crate::shell::host::dispatch(s, Event::Navigate(Route::section(Section::Files)));
+        s.viewer.ui = Ui::open(Box::new(FixtureViewerSource::new()), board::NOTES).ok();
+        super::sign_out::settle_late(s, false, SignOutAnswer::Unsaved);
+        assert_eq!(s.account.dialog, None);
+        let toast = s.viewer.ui.as_ref().and_then(|ui| ui.toast.clone());
+        assert_eq!(toast.as_deref(), Some("Not signed out: Meeting notes 4 Nov.md has unsaved changes."));
+    });
+}
+
 /// Only an explicit Discard drops the changes: it signs out and leaves for the sign-in screen.
 #[test]
 fn a_sign_out_with_unsaved_changes_is_done_only_by_discard() {

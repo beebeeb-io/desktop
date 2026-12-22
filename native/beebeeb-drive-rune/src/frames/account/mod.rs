@@ -514,7 +514,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     if let Some((all, answer)) = answered {
         s.account.signing_out.waiting = None;
-        security_overview::settle_sign_out(s, all, answer);
+        sign_out::settle_late(s, all, answer);
         return true;
     }
     if let Some(frame) = named {

@@ -170,7 +170,7 @@ impl<C: CredentialStores + 'static> Actions<C> {
                 // clear and, last, the server revoke: all inside the engine's sign-out. A removal that cannot be
                 // confirmed does not stop the sign-out. Where no reconciler runs this is a no-op.
                 // Unsaved edits refuse the engine's sign-out: then the location stays (the person is still signed in).
-                if sign_out_refused_for_unsaved(discard_unsaved, crate::engine_host::office_host::unsaved_count()) {
+                if sign_out_refused_for_unsaved(discard_unsaved, crate::engine_host::viewer::viewer_office::text_draft::unsaved_count()) {
                     return Err(ActionError::UnsavedEdits);
                 }
                 let removed = crate::engine_host::finder_setup::sign_out();
