@@ -158,9 +158,10 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                     action_button("share", "Share\u{2026}", &icons::SHARE, t)
                         .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.ask_share(tx)),
                 )
-                .child(
+                // A folder has no versions.
+                .children((!item.is_folder).then(|| {
                     action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
-                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413"))),
-                ),
+                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413")))
+                })),
         )
 }

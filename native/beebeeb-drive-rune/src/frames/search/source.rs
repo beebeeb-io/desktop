@@ -124,6 +124,10 @@ pub trait SearchSource {
     fn search(&self, query: &str, narrow: Narrow) -> Answer;
     /// The details panel's facts of the result with this id; `None`: not known, and no panel.
     fn details(&self, id: &str) -> Option<Details>;
+    /// Is this result the person's own, so they can share it? One shared with them cannot be.
+    fn can_share(&self, _id: &str) -> bool {
+        true
+    }
     /// Try again after search was unavailable: a source that builds an index builds it again now. Never from a draw.
     fn rebuild(&mut self) {}
     /// Search opened: a source that reads late reads now, when what it holds is old. Never from a draw.

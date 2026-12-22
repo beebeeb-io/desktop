@@ -25,7 +25,7 @@ use crate::theme::{icons, tokens};
 use crate::ui::kit;
 use parts::controls::{ButtonKind, ButtonSize, Tone, button, button_keyed, count_words, pill, segments_counted};
 use parts::menu::{Entry, Open, Took, Trail};
-use parts::table::{Columns, Row, header, rows, table_row, tile};
+use parts::table::{Columns, Kind, Row, header, rows, table_row, tile};
 use parts::toolbar::{Bar, slot_sep, toolbar};
 use parts::{chrome, list, style};
 use crate::ui::file_row::ROW_H;
@@ -466,6 +466,10 @@ impl SharedUi {
             Tab::WithMe => ("Shared with you", MENU_WITH_ME, 220.0),
             // A share with people offers People and Stop sharing instead of the link items.
             Tab::ByMe if i < self.snapshot().people.len() => ("Shared with people", MENU_PEOPLE, 210.0),
+            // A link to a folder (made on the web) cannot be copied here: the engine copies links to files only.
+            Tab::ByMe if self.snapshot().links.get(i - self.snapshot().people.len()).is_some_and(|l| l.kind == Kind::Folder) => {
+                ("Link", MENU_LINK_FOLDER, 210.0)
+            }
             Tab::ByMe => ("Link", MENU_LINK, 210.0),
             Tab::Requests => match self.snapshot().requests.get(i).map(|r| r.state) {
                 Some(RequestState::Open) => ("File request", MENU_REQUEST, 200.0),
@@ -543,6 +547,13 @@ const MENU_WITH_ME: &[Entry] = &[
 ];
 const MENU_LINK: &[Entry] = &[
     Entry::new("Copy link"),
+    Entry::new("Change expiry").more(),
+    Entry::new("Password\u{2026}"),
+    Entry::new("Open").keys("Enter"),
+    Entry::new("People").rule(),
+    Entry::new("Stop sharing").danger(),
+];
+const MENU_LINK_FOLDER: &[Entry] = &[
     Entry::new("Change expiry").more(),
     Entry::new("Password\u{2026}"),
     Entry::new("Open").keys("Enter"),

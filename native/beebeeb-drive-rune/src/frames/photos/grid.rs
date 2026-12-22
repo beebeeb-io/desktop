@@ -238,12 +238,13 @@ pub fn bulk(ui: &Ui, t: &Theme) -> El {
                 .on_press(|s: &mut State| s.photos.select_all()),
         )
         .child(el().key("ph-bulk-spacer").grow(1.0))
-        .child(
+        // A link is to one file: with several selected there is nothing Share… could do.
+        .children((s.photos.selected.len() == 1).then(|| {
             action(0, "Share\u{2026}", Some(&shared::SHARE), Tone::Plain).on_press(|s: &mut State| {
                 let ids = s.photos.selected.keys().copied().collect();
                 s.photos.ask(Intent::ShareSeveral(ids));
-            }),
-        )
+            })
+        }))
         .child(
             action(1, "Make available offline", Some(&icons::OFFLINE), Tone::Plain).on_press(|s: &mut State| {
                 let ids = s.photos.selected.keys().copied().collect();

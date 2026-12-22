@@ -219,7 +219,7 @@ fn open_result_menu(s: &mut State, id: &str) -> bool {
 
 fn result_entries(s: &State, id: &str) -> Vec<Entry> {
     let folder = item_of(s, id).is_some_and(|i| i.is_folder);
-    vec![
+    let mut entries = vec![
         Entry::keyed("open", "Open", "Enter"),
         Entry::item("show-in-files", "Show in Files"),
         Entry::Sep,
@@ -227,7 +227,11 @@ fn result_entries(s: &State, id: &str) -> Vec<Entry> {
         Entry::item("versions", "Version history\u{2026}").dimmed(folder),
         Entry::Sep,
         Entry::keyed("details", "Details", "Alt+Enter"),
-    ]
+    ];
+    if !s.frames.find.source.can_share(id) {
+        entries.retain(|e| e.id() != Some("share"));
+    }
+    entries
 }
 
 fn entries(s: &State, of: &MenuOf) -> Vec<Entry> {

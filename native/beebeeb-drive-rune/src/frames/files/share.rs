@@ -52,6 +52,11 @@ pub struct Share {
     pub menu: Option<Menu>,
 }
 
+/// Can a link be made to these? The engine makes one to ONE file only: not to a folder, not to several items.
+pub fn link_works(items: &[DriveItem]) -> bool {
+    matches!(items, [one] if !one.is_folder)
+}
+
 /// Is a password field on screen? The window is then kept out of screen captures.
 #[cfg(test)]
 pub fn shows_secret(s: &State) -> bool {
@@ -69,8 +74,9 @@ impl State {
     /// Share… for these items, whatever Files' list has selected (Search, Photos and the viewer ask it): the same
     /// dialog, defaults, source call and password field as [`State::begin_share`].
     pub fn begin_share_for(&mut self, items: Vec<DriveItem>) -> bool {
-        // No dialog for nothing, and none for a protected item, whoever asks.
-        if items.is_empty() || self.protects(&items) {
+        // No dialog for nothing or for several (neither a link nor an invitation works for them), and none for a
+        // protected item, whoever asks.
+        if items.len() != 1 || self.protects(&items) {
             return false;
         }
         self.close_menu();
@@ -89,6 +95,9 @@ impl State {
     /// Share… (the file menu, the details panel): the dialog; for a protected item the refusal,
     /// said under its own label and with no Try again (there is nothing to repeat).
     pub fn ask_share(&mut self, tx: &mut Tx) {
+        if self.selected_rows().len() > 1 {
+            return;
+        }
         if self.protects_selection() {
             self.failed(Action::Share, super::source::ActionError::Protected, tx);
         } else {
@@ -146,7 +155,7 @@ impl State {
         let Some(Dialog::Share(share)) = self.actions.dialog.clone() else {
             return;
         };
-        if self.needs_session(tx) {
+        if !link_works(&share.items) || self.needs_session(tx) {
             return;
         }
         // One link at a time (`link.rs`). Refused before anything is read or closed: the dialog stays as it is,
@@ -325,13 +334,10 @@ pub fn view(s: &State, share: &Share, t: &Theme) -> El {
     let Some(first) = share.items.first() else {
         return el().key("dialog-share-empty");
     };
-    // Several files share as one link to a read-only folder view: the head says how many.
-    let (name, sub) = if share.items.len() == 1 {
-        (first.name.clone(), first.size.map(format_size).unwrap_or_default())
-    } else {
-        let total: i64 = share.items.iter().filter_map(|i| i.size).sum();
-        (format!("{} items", share.items.len()), format_size(total))
-    };
+    // A folder has no link: its dialog holds the invitation only.
+    let link = link_works(&share.items);
+    let name = first.name.clone();
+    let sub = first.size.map(format_size).unwrap_or_default();
 
     let pop = |menu: Menu, choice: &str| Trailing::Pop {
         choice: choice.to_string(),
@@ -387,11 +393,11 @@ pub fn view(s: &State, share: &Share, t: &Theme) -> El {
             t,
         ),
     ];
-    let mut body = vec![
-        file_head(first, &name, &sub, true, 36.0, t),
-        lists::list(0, None, rows, None, t),
-    ];
-    if share.password_on {
+    let mut body = vec![file_head(first, &name, &sub, true, 36.0, t)];
+    if link {
+        body.push(lists::list(0, None, rows, None, t));
+    }
+    if link && share.password_on {
         let message = if share.password_missing {
             "Type a password, or turn Password off."
         } else {
@@ -415,27 +421,26 @@ pub fn view(s: &State, share: &Share, t: &Theme) -> El {
             t,
         ));
     }
-    body.push(
-        kit::label(
-            "dlg-text-0",
-            if share.items.len() == 1 {
-                "The link carries the key to this file. Beebeeb never sees it."
-            } else {
-                "The link carries the key to these files. Beebeeb never sees it."
-            },
-            type_::CAPTION,
-            t.text_tertiary,
-        )
-        .wrap(),
-    );
+    if link {
+        body.push(
+            kit::label(
+                "dlg-text-0",
+                "The link carries the key to this file. Beebeeb never sees it.",
+                type_::CAPTION,
+                t.text_tertiary,
+            )
+            .wrap(),
+        );
+    }
 
+    let copy = link.then(|| {
+        button::button(button::keys("btn-0"), "Copy link", Some(&icons::LINK), button::Variant::Primary, button::Size::Md, button::ButtonState::Enabled, t)
+            .w_full()
+            .default_button()
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_copy_link(tx))
+    });
     let foot = col()
-        .child(
-            button::button(button::keys("btn-0"), "Copy link", Some(&icons::LINK), button::Variant::Primary, button::Size::Md, button::ButtonState::Enabled, t)
-                .w_full()
-                .default_button()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_copy_link(tx)),
-        )
+        .children(copy)
         .child(
             // Enter on a focused button presses THAT button, never the default one (the Files
             // window has no web focus, so Rune would send Return to Copy link).

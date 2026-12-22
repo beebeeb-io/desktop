@@ -742,6 +742,12 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
         }
     }
 
+    fn can_share(&self, id: &str) -> bool {
+        // Only a result that is known to be shared with the person is held back.
+        self.current()
+            .is_none_or(|held| !held.index.records.get(id).is_some_and(|record| record.shared_with_me))
+    }
+
     fn details(&self, id: &str) -> Option<Details> {
         let held = self.current()?;
         let record = held.index.records.get(id).filter(|record| !record.shared_with_me)?;
