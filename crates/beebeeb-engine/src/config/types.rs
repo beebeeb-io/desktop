@@ -282,6 +282,7 @@ pub struct DesktopConfig {
     /// uploads/downloads while the OS reports the connection as metered
     /// (`power::decide`) and resumes when it is not. Unreadable OS state
     /// never pauses.
+    /// 0.8.0 to 0.8.5 stored the opposite; a read tells them apart (`config/backup_accounts.rs`).
     #[serde(default)]
     pub metered: Option<bool>,
     /// Files On-Demand: when `Some(true)` (or unset), new remote files are

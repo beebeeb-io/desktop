@@ -53,6 +53,9 @@ struct Carried {
     accounts: BTreeMap<String, AccountBackups>,
     unsure: BTreeMap<String, Vec<String>>,
     chosen: Vec<crate::backup::sources::ChosenFolder>,
+    /// `metered` was set by this version, where it means "wait on a metered network".
+    #[serde(default)]
+    metered: bool,
 }
 
 fn is_chosen_key(key: &str) -> bool {
@@ -63,7 +66,11 @@ impl DesktopConfig {
     /// The settings as the file holds them: with what 0.8.25 reads and keeps (the module's "Going back").
     pub(super) fn with_carried_backups(&self) -> Self {
         let mut file = self.clone();
-        if file.backup_accounts.is_empty() && file.backup_owner_unsure.is_empty() && file.backup_chosen_folders.is_empty() {
+        if file.backup_accounts.is_empty()
+            && file.backup_owner_unsure.is_empty()
+            && file.backup_chosen_folders.is_empty()
+            && file.metered != Some(true)
+        {
             return file;
         }
         let carried = Carried {
@@ -71,6 +78,7 @@ impl DesktopConfig {
             accounts: file.backup_accounts.clone(),
             unsure: file.backup_owner_unsure.clone(),
             chosen: file.backup_chosen_folders.clone(),
+            metered: file.metered == Some(true),
         };
         if let Some(account) = carried.accounts.get(&carried.current) {
             for key in &account.on {
@@ -87,13 +95,18 @@ impl DesktopConfig {
     }
 
     /// The other way, right after a read. `ours`: this version wrote the file last (it has `backup_current`).
-    pub(super) fn take_back_carried_backups(&mut self, ours: bool) {
+    /// `native`: this version has opened on this PC and nothing older has saved since (it has `native_setup_done`).
+    pub(super) fn take_back_carried_backups(&mut self, ours: bool, native: bool) {
         let carried = self
             .known_folder_backup
             .iter()
             .find_map(|entry| serde_json::from_str::<Carried>(entry.strip_prefix(CARRY)?).ok());
         self.known_folder_backup.retain(|entry| !entry.starts_with(CARRY));
         self.backup_current.take_if(|tag| tag.is_empty());
+        // 0.8.0 to 0.8.5 wrote `metered = true` for "Sync on metered connections" on; later ones kept it unread.
+        if !native && !carried.as_ref().is_some_and(|carried| carried.metered) {
+            self.metered.take_if(|metered| *metered);
+        }
         let Some(mut carried) = carried else {
             return;
         };
