@@ -1,7 +1,7 @@
 //! drive-complete-006b: `beebeeb-drive.exe --uninstall-sync-folder keep|remove [forget-sign-in]`, run by the
 //! uninstaller (`packaging/windows/hooks.nsh`, `BB_UNINSTALL_SYNC_FOLDER`) once the app has stopped and before its
-//! files go. Tears down this build's sync folders (`beebeeb_engine::windows_cf::registration_teardown`) and exits: no
-//! window, no tray, no engine. RC2-7: with `forget-sign-in` (passed only when "delete … the saved sign-in" is ticked)
+//! files go. Tears down this build's sync folders (`beebeeb_engine::windows_cf::registration_teardown`), takes File
+//! Explorer's four right-click items away (`windows_verbs::remove_menu`) and exits: no window, no tray, no engine. RC2-7: with `forget-sign-in` (passed only when "delete … the saved sign-in" is ticked)
 //! it also deletes every Credential Manager entry of THIS build's identity (`beebeeb_engine::keychain::forget_sign_in`).
 //! Exit code 0 when nothing was left, 1 when something was, 2 for a wrong argument.
 //!
@@ -36,6 +36,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Option<i32> {
         // Counts only: never a name.
         eprintln!("beebeeb-drive: uninstall {report:?}");
         let mut failures = report.failures;
+        // File Explorer's four right-click items start this program, which goes now.
+        if let Err(error) = crate::shell::platform::windows_verbs::remove_menu(crate::shell::identity::AppIdentity::CURRENT) {
+            eprintln!("beebeeb-drive: uninstall: File Explorer's menu items: {error}");
+            failures += 1;
+        }
         if forget {
             let forgot = beebeeb_engine::keychain::forget_sign_in(identity);
             eprintln!("beebeeb-drive: uninstall {forgot:?}");

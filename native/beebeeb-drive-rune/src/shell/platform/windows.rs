@@ -114,7 +114,7 @@ fn reg_read(key: &str, name: &str, flags: u32) -> Result<Option<Vec<u8>>, Platfo
     Ok(Some(buffer))
 }
 
-fn reg_read_string(key: &str, name: &str) -> Result<Option<String>, PlatformError> {
+pub(super) fn reg_read_string(key: &str, name: &str) -> Result<Option<String>, PlatformError> {
     let Some(bytes) = reg_read(key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND)? else {
         return Ok(None);
     };

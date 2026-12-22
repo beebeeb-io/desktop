@@ -101,7 +101,7 @@ Remove-NetFirewallRule -DisplayName 'Beebeeb Test: no network'
 # 6. Uninstall silently (the uninstaller copies itself to %TEMP% and returns at once: wait for the folder to go).
 Start-Process -FilePath "$env:LOCALAPPDATA\Beebeeb Test\uninstall.exe" -ArgumentList '/S' -Wait
 1..30 | ForEach-Object { if (Test-Path "$env:LOCALAPPDATA\Beebeeb Test") { Start-Sleep 1 } }
-# 7. Verify: must end with "VERIFY uninstalled: 6 passed, 0 failed".
+# 7. Verify: must end with "VERIFY uninstalled: 7 passed, 0 failed".
 .\verify-install.ps1 -Mode test -Version 0.9.0 -Phase uninstalled
 
 # 8. The real Beebeeb was never closed: the same process ids as before step 1. Must print True. Without a real

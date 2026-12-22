@@ -34,7 +34,7 @@
 ; here. The app unregisters THIS identity's sync folder from Cloud Files and Explorer (navigation-pane entry, status
 ; flyout and thumbnail handlers), then keeps downloaded files as plain files ("Keep downloaded files" ticked, the
 ; default, and always in a silent uninstall) or removes the folder (unticked). Engine:
-; windows_cf::registration_teardown. An update (/UPDATE) changes nothing here. A failure leaves the uninstall going.
+; windows_cf::registration_teardown. The four right-click entries in Explorer go too. An update (/UPDATE) changes nothing here. A failure leaves the uninstall going.
 ; RC2-7: with "delete … the saved sign-in" ticked, the same run also deletes the saved sign-in (session tokens, wrapped
 ; keys, account emails, parked sessions): every Credential Manager entry named "<credential service>/…" of THIS
 ; identity only (engine keychain::forget_sign_in; io.beebeeb.app never matches io.beebeeb.app.test, nor the reverse).

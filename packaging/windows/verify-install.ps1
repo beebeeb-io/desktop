@@ -6,8 +6,8 @@
   -Phase installed    files, uninstall entry (exactly one), install-location key, Start-menu and desktop shortcut,
                       and no WebView2: none in the binary, no EBWebView profile left. (That the installer itself
                       carries none is checked by build-installer.ps1 on the script: the built file is compressed.)
-  -Phase uninstalled  the install folder, the uninstall entry, the shortcuts and the autostart entry are gone, and
-                      the app's data folder is still there if it was (a silent uninstall never deletes data).
+  -Phase uninstalled  the install folder, the uninstall entry, the shortcuts, the autostart entry and the right-click entries
+                      are gone, and the app's data folder is still there if it was (a silent uninstall never deletes data).
 
   Ends with one count line, "VERIFY <phase>: N passed, M failed", and exits 1 unless M is 0 and N is the expected
   number of checks (a run that checked nothing is a failure).
@@ -31,8 +31,8 @@ $ErrorActionPreference = 'Stop'
 # Not a parameter default: under `powershell -File` $PSScriptRoot is still empty when the defaults are read.
 if (!$InstallerScript) { $InstallerScript = Join-Path $PSScriptRoot 'installer.nsi' }
 
-if ($Mode -eq 'release') { $product = 'Beebeeb'; $bundleId = 'io.beebeeb.app'; $binary = 'beebeeb-desktop.exe' }
-else { $product = 'Beebeeb Test'; $bundleId = 'io.beebeeb.app.test'; $binary = 'beebeeb-desktop-test.exe' }
+if ($Mode -eq 'release') { $product = 'Beebeeb'; $menuName = 'Beebeeb'; $bundleId = 'io.beebeeb.app'; $binary = 'beebeeb-desktop.exe' }
+else { $product = 'Beebeeb Test'; $menuName = 'BeebeebTest'; $bundleId = 'io.beebeeb.app.test'; $binary = 'beebeeb-desktop-test.exe' }
 
 $installDir = if ($InstallDir) { $InstallDir } else { Join-Path $env:LOCALAPPDATA $product }
 $exe = Join-Path $installDir $binary
@@ -115,7 +115,7 @@ if ($Phase -eq 'installed') {
   Check 'the binary does not load WebView2' (!$webviewInBinary)
   Check 'no WebView2 profile is left in the app data folder' (!(Test-Path -LiteralPath (Join-Path $dataDir 'EBWebView')))
 } else {
-  $expected = 6
+  $expected = 7
   Check 'the install folder is gone' (!(Test-Path -LiteralPath $installDir))
   Check 'the uninstall entry is gone' (!(Test-Path -LiteralPath $uninstKey))
   $entries = UninstallEntries
@@ -123,6 +123,9 @@ if ($Phase -eq 'installed') {
   Check 'the Start-menu shortcut is gone' (!(Test-Path -LiteralPath $startLnk))
   Check 'the desktop shortcut is gone' (!(Test-Path -LiteralPath $desktopLnk))
   Check 'the autostart entry is gone' ($null -eq (RegValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' $product))
+  # LiteralPath: the key really is named "*" (every file's menu). The keys are "<name>.<place>.<verb>" (windows_verbs.rs).
+  $menu = @(Get-ChildItem -LiteralPath 'HKCU:\Software\Classes\*\shell' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "$menuName.*" })
+  Check 'the right-click entries are gone' ($menu.Count -eq 0) "$($menu.Count) left"
   if (Test-Path -LiteralPath $dataDir) { "note  the data folder is kept: $dataDir" } else { "note  no data folder: $dataDir" }
 }
 

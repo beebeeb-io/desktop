@@ -508,3 +508,31 @@ fn a_verb_under_the_wake_cover_waits_for_its_end() {
     settle(&mut rt);
     assert!(!waits(), "the window's poll took what waited");
 }
+
+/// The uninstaller takes all four items away with everything under them, and nothing beside them. On a key of the
+/// test's own: the real ones may belong to an installed app. Mutant: leave the last verb out in `remove_menu`.
+#[test]
+fn the_four_items_go_with_the_app() {
+    let base = format!("Software\\beebeeb-unit-test-{}", std::process::id());
+    let here = |key: &str| key.replace("Software\\Classes\\*\\shell", &base);
+    let read = |key: &str, name: &str| super::super::windows::reg_read_string(key, name).unwrap();
+    let values = menu_entries(AppIdentity::CURRENT, r"C:\App\beebeeb.exe", Path::new(ROOT));
+    for value in &values {
+        reg_set(&here(&value.key), value.name, &value.data).unwrap();
+        assert_eq!(read(&here(&value.key), value.name).as_ref(), Some(&value.data));
+    }
+    let other = format!("{base}\\Other.1.share");
+    reg_set(&other, "MUIVerb", "theirs").unwrap();
+
+    let engine = crate::shell::identity::engine_identity();
+    let removed = remove_keys(ExplorerVerb::ALL.map(|verb| here(&verb_key(engine, verb))));
+    let left: Vec<_> = values.iter().filter_map(|value| read(&here(&value.key), value.name)).collect();
+    let others = read(&other, "MUIVerb");
+    reg_delete_tree(&base).unwrap();
+
+    assert!(removed.is_ok());
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(others.as_deref(), Some("theirs"));
+    // Nothing there: not an error (an app that never signed in).
+    assert!(remove_keys([format!("{base}\\gone")]).is_ok());
+}
