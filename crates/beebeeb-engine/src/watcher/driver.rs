@@ -29,6 +29,9 @@ pub enum NotifyEvent {
         file_id: Option<String>,
         by_this_process: bool,
     },
+    /// 0.9.4: the change journal says that a folder of the account is gone ([`local_folders`]). Not from a callback;
+    /// judged once more here, then handled as a `Delete`.
+    FolderGone(GoneFolder),
 }
 
 /// Owned handle to the running upload driver. Dropping it signals BOTH the
@@ -112,7 +115,16 @@ pub(super) async fn debounce_loop(
                 break;
             }
             maybe_event = event_rx.recv() => {
+                let maybe_event = match maybe_event {
+                    Some(event) => match local_folders::as_delete(&bridge, &sync_root, event) {
+                        Some(event) => Some(event),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 match maybe_event {
+                    // `as_delete` gives none.
+                    Some(NotifyEvent::FolderGone(_)) => {}
                     Some(NotifyEvent::CloseCompletion(path)) => {
                         // Debounce: record/refresh the settle timer for this path.
                         pending.insert(path, Instant::now());

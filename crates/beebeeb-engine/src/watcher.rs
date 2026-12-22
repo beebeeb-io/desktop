@@ -125,7 +125,12 @@ use scan::*;
 pub use scan::{DiskStamp, ScanMemo, scan_tick};
 
 pub(crate) mod change_feed;
-pub use change_feed::{ChangeFeed, Changes, Gathered, NoFeed, changes_pending};
+pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered, NoFeed, changes_pending};
+
+mod local_folders;
+#[cfg(target_os = "windows")]
+pub(crate) use local_folders::folder_gone_here;
+pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 
 mod suppression;
 use suppression::*;
@@ -213,6 +218,7 @@ pub(crate) fn run_scan(
         // Idempotent: `ensure_local_folder` returns the existing id on later scans.
         |dir_path: &std::path::Path, stamp: &DiskStamp| {
             visited.set(visited.get() + 1);
+            memo.folders.saw(dir_path, stamp);
             // RE-e (11-24: 12 POST /files/folder on prod right after the first load): a Cloud Files placeholder
             // folder was minted by the engine from a server row, so it is never a new local folder, even while no
             // row is found at its path (the first pull still writing, a remote rename or a prune not reconciled
@@ -833,6 +839,11 @@ pub async fn handle_rename_with(
         // drive and the server agree. Minting it again at its old place would leave this copy untracked,
         // to be uploaded as a new item (self-review, 2026-11-06).
         tracing::warn!("protected item: it could not be put back; the change is sent as made");
+    }
+    // 0.9.4: moved out of the sync folder: no new name or folder of the item, so nothing is sent.
+    if crate::engine_bridge::relative_db_path(sync_root, target).is_none() {
+        tracing::debug!("upload driver: an item was moved out of the sync folder; nothing is sent");
+        return;
     }
     let existing = match event_row(bridge, sync_root, &source_rel, identity, Some(target), check) {
         Ok(Some(entry)) => entry,

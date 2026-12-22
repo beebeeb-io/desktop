@@ -287,6 +287,8 @@ pub struct ScanMemo {
     pub(super) owe_full: bool,
     /// dc-166: the enabled backup folders the last pass saw; a change (a folder enabled again) walks everything.
     pub(super) backup_keys: Option<std::collections::HashSet<String>>,
+    /// 0.9.4: the folders of this run, for the ones made or deleted on this PC.
+    pub(super) folders: local_folders::Folders,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -334,6 +336,7 @@ pub(super) async fn scan_loop(
     let mut feed: Option<Gathered> = None;
     let mut last_tick = std::time::SystemTime::now();
     set_changes_pending(false);
+    local_folders::start();
     loop {
         // Wait one interval OR a shutdown signal. We sleep FIRST so the very
         // first scan happens one interval after startup — by then the initial
@@ -364,8 +367,9 @@ pub(super) async fn scan_loop(
             })
             .await
             {
-                Ok(gathered) => {
+                Ok(mut gathered) => {
                     set_changes_pending(gathered.named());
+                    memo.owe_full |= memo.folders.note(gathered.take_folders());
                     feed = Some(gathered);
                 }
                 // As for a scan: the feed is lost, the next pass opens a new one and walks everything.
@@ -420,10 +424,13 @@ pub fn scan_tick(
     use super::change_feed::Changes;
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
+    memo.owe_full |= memo.folders.note(feed.take_folders());
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
     let full = backstop || memo.owe_full || changes == Changes::Unknown || backup_keys_changed(bridge, memo);
     if full {
-        return run_scan(bridge, sync_root, memo, None);
+        memo.folders.begin_full_walk();
+        run_scan(bridge, sync_root, memo, None);
+        return memo.folders.settle(bridge, sync_root, true);
     }
     let mut paths = match changes {
         Changes::Paths(paths) => paths,
@@ -434,9 +441,10 @@ pub fn scan_tick(
         memo.classified = 0;
         memo.skipped = 0;
         memo.visited = 0;
-        return;
+        return memo.folders.settle(bridge, sync_root, false);
     }
     run_scan(bridge, sync_root, memo, Some(&paths));
+    memo.folders.settle(bridge, sync_root, false);
 }
 
 /// The enabled backup folders differ from the ones the last pass saw (one config read, outside the sync root).
