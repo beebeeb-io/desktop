@@ -219,7 +219,7 @@ hands over one request (`show`, `open <link>`, `quit-for-update`), waits for `ok
 first instance does not answer in 5 seconds, or the channel is unusable, it says so in a native
 message box and exits 1: it never starts a second instance. Rune's `single_instance` is not used.
 While the first instance is still starting it answers `ok` at once and hands the request to its window
-when that runs (`ControlTarget`), a `quit-for-update` too; an older version's `state.db` gets its new form behind Windows' own
+when that is made (`ControlTarget`), a `quit-for-update` too; an older version's `state.db` gets its new form behind Windows' own
 progress window meanwhile (`Platform::while_preparing`), which that request brings forward.
 `EngineActions::profile_holder` (the sync lock of `lockfile.rs`, once the engine is linked) refuses a
 start beside a running 0.8.x app.

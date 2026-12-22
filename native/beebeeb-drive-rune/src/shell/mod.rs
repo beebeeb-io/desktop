@@ -203,8 +203,8 @@ const CONTROL_ACK_WAIT: Duration = Duration::from_secs(3);
 /// not answering. Longer than [`CONTROL_ACK_WAIT`], so a "busy" arrives as such.
 const CONTROL_SEND_WAIT: Duration = Duration::from_secs(5);
 
-/// Whom the control channel hands a request to: the window thread, or, before it runs, the list it takes over with its
-/// first turn (`run`).
+/// Whom the control channel hands a request to: the window thread, or, before the first window is made, the list it
+/// takes over then (`run`).
 #[derive(Default)]
 struct ControlTarget {
     main: Option<rune::AppHandle<State>>,
@@ -604,18 +604,22 @@ pub fn run() {
             s.shell.start_tray();
             s.shell.start_sync();
         });
-        // The window thread takes over a later launch's requests itself, in its first turn: until then they wait in the
-        // list and are answered at once, however long the first window takes. The ones that waited go first.
+        // The window thread takes over a later launch's requests itself, once the first window is made: until then they
+        // wait in the list and are answered at once, however long that takes. The ones that waited go first. Queued from
+        // inside an update: Rune runs what is queued here before it makes the window, and what that queues after it.
         let handle = main.clone();
-        main.update(move |s, tx| {
-            let waiting = {
-                let mut target = control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                target.main = Some(handle);
-                std::mem::take(&mut target.waiting)
-            };
-            for request in waiting {
-                host::on_control(s, request, tx);
-            }
+        main.update(move |_, _| {
+            let main = handle.clone();
+            handle.update(move |s, tx| {
+                let waiting = {
+                    let mut target = control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    target.main = Some(main);
+                    std::mem::take(&mut target.waiting)
+                };
+                for request in waiting {
+                    host::on_control(s, request, tx);
+                }
+            });
         });
     }
 
@@ -743,6 +747,8 @@ fn engine_not_opened(
                 identity.product_name()
             );
             host::log(&message);
+            // Ended on purpose: the next start does not say that Beebeeb closed unexpectedly.
+            crate::log_file::crash::clean_end();
             platform.show_start_refusal(identity.product_name(), &message);
             1
         }
