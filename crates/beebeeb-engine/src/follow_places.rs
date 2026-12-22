@@ -451,7 +451,7 @@ impl Pass<'_> {
     /// The entry stays where it is for now. `None`: for something of our own, tried again at the next tick first.
     fn waits(&self, seen: &MovedPlace, wait: Option<PlaceWait>) -> rusqlite::Result<Step> {
         let before = if seen.wait == wait { seen.attempts } else { 0 };
-        let doubling = |times: i64| (30i64 << times.clamp(0, 5)).min(LONGEST_WAIT_SECS);
+        let doubling = |times: u32| (30i64 << times.min(5)).min(LONGEST_WAIT_SECS);
         let retry_at = match wait {
             // Until its row's path changes (the trigger).
             Some(PlaceWait::NameRefused) => i64::MAX,
