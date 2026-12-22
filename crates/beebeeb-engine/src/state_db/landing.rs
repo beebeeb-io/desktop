@@ -713,11 +713,15 @@ impl StateDb {
             // §9.1 (m-8): a Finder write's landing leaves a `Trashing` row in the trash until its
             // trash op finishes; it never becomes writable or evictable on the way out.
             // Write-keyed (`?5`): other landings keep today's status, except (0.9.3) of an item deleted here before its
-            // upload landed: it stays in the trash too, so what a person puts back at its path is a new file.
+            // upload landed, or whose folder is in the Trash: it stays in the trash too, so what a person puts back at
+            // its path is a new file, and a restore of the folder brings it back.
             tx.execute(
                 "UPDATE files SET status = CASE WHEN status = 'trashing'
                                       AND (?5 OR EXISTS (SELECT 1 FROM operation_queue
-                                                         WHERE file_id = ?1 AND kind = 'trash_file'))
+                                                         WHERE file_id = ?1 AND kind = 'trash_file')
+                                              OR EXISTS (SELECT 1 FROM files AS folder
+                                                         WHERE folder.file_id = files.parent_id
+                                                           AND folder.status = 'trashing'))
                                     THEN status ELSE ?2 END,
                                   size_bytes = ?3, modified_at = ?4
                  WHERE file_id = ?1",
@@ -993,9 +997,9 @@ impl StateDb {
         )?
         .query_row(params![file_id], |r| r.get(0))
     }
-    /// 0.9.3: the renames and moves still queued of `file_id` and of every folder it is in: the path the row of the
-    /// moved item has, and the new name the op gives it. Not one the server refused or that is given up: its item has
-    /// its old place in the account for good.
+    /// 0.9.3: the renames and moves still queued of `file_id` and of every folder it is in whose row has not followed
+    /// yet: the path the row of the moved item has, and the new name the op gives it. Not one the server refused or that
+    /// is given up: its item has its old place in the account for good.
     pub fn queued_moves_at_or_above(&self, file_id: &str) -> Result<Vec<(String, String)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(
@@ -1008,7 +1012,9 @@ impl StateDb {
              JOIN files f ON f.file_id = up.id
              JOIN operation_queue o ON o.file_id = up.id
              WHERE o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL
-               AND o.attempts < o.max_attempts AND (o.paused_reason IS NULL OR o.paused_reason = 'auth')",
+               AND o.attempts < o.max_attempts AND (o.paused_reason IS NULL OR o.paused_reason = 'auth')
+               AND COALESCE(CASE WHEN json_valid(o.metadata_json)
+                                 THEN json_extract(o.metadata_json, '$.local_rename') END, 0) != 1",
         )?
         .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()

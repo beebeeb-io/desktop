@@ -715,14 +715,13 @@ fn event_row(
     };
     let id = item_id_of(db, identity)?;
     let named = db.get_file(&id)?;
-    // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file on
-    // this PC at its path is the item then, as up to 0.9.2. An item in the Trash has its row, and one known under another
+    // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
+    // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
     // id has that id; neither gets here. Nor does the original of a kept copy: its item is gone.
     if named.is_none() && id == identity && !db.is_kept_original(rel)? {
         let mut files = live_at_rel()?;
         if let Some(file) = files.pop().filter(|_| files.is_empty())
             && !file.is_dir()
-            && file.status != FileStatus::CloudOnly
         {
             return Ok(Some(file));
         }

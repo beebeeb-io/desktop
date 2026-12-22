@@ -69,6 +69,11 @@ impl EngineBridge {
             rearmed: self.db.rearm_ops_of_restored_folders(now)?,
             ..StrandedOps::default()
         };
+        // Not while the list that says which folders are really in the Trash is owed: such a folder may be live again, and
+        // the change belongs in it.
+        if self.db.trash_list_owed()? {
+            return Ok(done);
+        }
         let mut stranded = self.db.ops_under_trashed()?;
         // A folder before what is in it, and a file's move before its later edits: both look at what the first one set.
         stranded.sort_by_key(|(op, folder)| {
