@@ -23,7 +23,7 @@ pub struct RebuiltCheckPass {
 }
 
 /// Whose entry is at `path`, and whether Windows reports it in sync (`None`: not a placeholder), in one read.
-fn entry_state(path: &Path) -> (EntryIdentity, Option<bool>) {
+pub(super) fn entry_state(path: &Path) -> (EntryIdentity, Option<bool>) {
     #[cfg(all(target_os = "windows", not(test)))]
     {
         use crate::unknown_check::PlatformView;

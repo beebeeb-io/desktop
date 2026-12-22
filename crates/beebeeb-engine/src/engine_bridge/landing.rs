@@ -786,7 +786,7 @@ pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, Str
 /// The bytes of `path`, flushed, under an ignored temporary name in `dir`, and their SHA-256. Nothing is left when it
 /// fails.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
-fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf, String)> {
+pub(super) fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf, String)> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));

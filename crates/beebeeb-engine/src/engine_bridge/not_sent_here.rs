@@ -57,13 +57,33 @@ pub(super) fn looked_at(path: &Path, rel: &str, why: Option<NotSentHere>, now: i
     }
 }
 
+/// How long a file's folder may be unknown before the person hears of it: a folder made a moment ago is not one yet.
+const FOLDER_SETTLES: i64 = 60;
+
 /// The files that are still there, oldest first, at most `limit`.
 pub fn files_not_sent(limit: usize) -> Vec<FileNotSent> {
     let mut listed = listed();
     listed.1.retain(|path, _| std::fs::symlink_metadata(path).is_ok());
-    let mut files: Vec<FileNotSent> = listed.1.values().cloned().collect();
+    let settled = super::now_secs() - FOLDER_SETTLES;
+    let mut files: Vec<FileNotSent> = listed
+        .1
+        .values()
+        .filter(|file| file.why != NotSentHere::NoFolder || file.since <= settled)
+        .cloned()
+        .collect();
     drop(listed);
     files.sort_by_key(|file| file.seq);
     files.truncate(limit);
     files
+}
+
+/// Where the file listed as `seq` is.
+pub(super) fn listed_place(seq: u64) -> Option<PathBuf> {
+    let listed = listed();
+    listed.1.iter().find(|(_, file)| file.seq == seq).map(|(path, _)| path.clone())
+}
+
+/// Why the file at `path` is on the list, if it is.
+pub(super) fn listed_why(path: &Path) -> Option<NotSentHere> {
+    listed().1.get(path).map(|file| file.why)
 }

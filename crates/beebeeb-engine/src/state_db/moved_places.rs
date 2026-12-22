@@ -237,8 +237,26 @@ fn place_from_row(row: &rusqlite::Row<'_>) -> Result<MovedPlace> {
     })
 }
 
-/// A line (`m`, its row `f`) a person is told about.
-const SHOWN_WAIT_SQL: &str = "m.wait IN ('name_refused', 'name_taken', 'in_use') AND f.status != 'trashing'";
+/// A line (`m`, its row `f`) a person is told about. An entry in use is no news on the first try: most are free again
+/// within a minute.
+const SHOWN_WAIT_SQL: &str = "f.status != 'trashing' AND (m.wait IN ('name_refused', 'name_taken')
+     OR (m.wait = 'in_use' AND m.attempts >= 2 AND m.since <= CAST(strftime('%s', 'now') AS INTEGER) - 60))";
+
+/// The problem id of the row that stands for every waiting entry with no row of its own ([`StateDb::retry_waiting_place`]).
+pub const WAITING_PLACES_REST: &str = "more";
+
+/// An entry that waits for something a person can see ([`StateDb::waiting_places`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingPlace {
+    pub file_id: String,
+    /// The row's path: what the account calls it.
+    pub path: String,
+    pub is_dir: bool,
+    pub wait: PlaceWait,
+    pub since: i64,
+    /// What its entry is still called here, when that is another name than the row's (`None`: it was moved only).
+    pub old_name: Option<String>,
+}
 
 const PLACE_COLUMNS: &str = "m.file_id, m.parent_id, m.name, m.wait, m.attempts, m.retry_at";
 
@@ -532,22 +550,45 @@ impl StateDb {
             })
             .collect()
     }
-    /// The entries that wait for something a person can see: `(file_id, row path, why, since)`, oldest first.
-    pub fn waiting_places(&self, limit: u32) -> Result<Vec<(String, String, PlaceWait, i64)>> {
+    /// The entries that wait for something a person can see: the ones that need the person first, then the ones that are
+    /// in use, oldest first.
+    pub fn waiting_places(&self, limit: u32) -> Result<Vec<WaitingPlace>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let rows = conn
             .prepare_cached(&format!(
-                "SELECT m.file_id, f.path, m.wait, m.since FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id
-                 WHERE {SHOWN_WAIT_SQL} ORDER BY m.since, m.file_id LIMIT ?1"
+                "SELECT m.file_id, f.path, f.item_kind = 'folder', m.wait, m.since, m.name
+                 FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id
+                 WHERE {SHOWN_WAIT_SQL} ORDER BY m.wait = 'in_use', m.since, m.file_id LIMIT ?1"
             ))
             .and_then(|mut rows| {
-                rows.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?)))?
-                    .collect::<Result<Vec<(String, String, String, i64)>>>()
+                rows.query_map(params![limit], |r| {
+                    let (path, wait, name): (String, String, String) = (r.get(1)?, r.get(3)?, r.get(5)?);
+                    let leaf = |path: &str| path.trim_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+                    let old = leaf(&name);
+                    let (file_id, is_dir, since) = (r.get(0)?, r.get(2)?, r.get(4)?);
+                    Ok(PlaceWait::from_str(&wait).map(|wait| WaitingPlace {
+                        file_id,
+                        is_dir,
+                        wait,
+                        since,
+                        // Never the mover's own name for an entry that swaps places with another.
+                        old_name: (old != leaf(&path) && !crate::follow_places::is_temporary_name(&old)).then_some(old),
+                        path,
+                    }))
+                })?
+                .collect::<Result<Vec<_>>>()
             });
-        Ok(or_empty(&conn, rows, Vec::new())?
-            .into_iter()
-            .filter_map(|(id, path, wait, since)| Some((id, path, PlaceWait::from_str(&wait)?, since)))
-            .collect())
+        Ok(or_empty(&conn, rows, Vec::new())?.into_iter().flatten().collect())
+    }
+    /// "Try again" on a waiting entry (`which`: its file id, or [`WAITING_PLACES_REST`]: every one a try can help). One
+    /// that waits for nothing any more is done: no error, nothing written.
+    pub fn retry_waiting_place(&self, which: &str) -> Result<()> {
+        if which != WAITING_PLACES_REST {
+            return self.try_moved_place_now(which).map(|_| ());
+        }
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let tried = conn.execute("UPDATE moved_places SET retry_at = 0 WHERE wait IN ('name_taken', 'in_use')", []);
+        or_empty(&conn, tried.map(|_| ()), ())
     }
     /// How many entries wait for something a person can see, per reason (the ones [`Self::waiting_places`] lists).
     pub fn waiting_place_counts(&self) -> Result<Vec<(PlaceWait, u64)>> {

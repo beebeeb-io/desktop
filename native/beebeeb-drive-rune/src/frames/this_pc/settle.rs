@@ -23,6 +23,9 @@ pub const REMOVE_WORDS: &str = concat!(beebeeb_engine::device_word_cap!(), " no 
 /// The two-versions question's title.
 pub const KEEP_TITLE: &str = "Two versions";
 
+/// 0.9.4: the title of the question about a file that is not sent: it is no version of anything.
+pub const NEW_FILE_TITLE: &str = "Upload as a new file?";
+
 /// What each answer does, said before it is pressed: one line per answer the row offers.
 pub fn keep_line(exit: Exit) -> Option<&'static str> {
     Some(match exit {
@@ -33,6 +36,9 @@ pub fn keep_line(exit: Exit) -> Option<&'static str> {
             concat!("Keeping the other one keeps the version in Beebeeb and puts ", beebeeb_engine::device_word!(), "'s version in Changes not sent, in Beebeeb's app data.")
         }
         Exit::KeepThisPcs => concat!("Keeping ", beebeeb_engine::device_word!(), "'s sends it as the newest version; the other stays in the file's history."),
+        Exit::UploadAsNew => {
+            concat!("A copy with ", beebeeb_engine::device_word!(), "'s name and the time added goes up as a new file. This one goes once the copy is there. Nothing in Beebeeb is replaced.")
+        }
         Exit::TryAgain | Exit::RemoveFromList => return None,
     })
 }
@@ -43,6 +49,7 @@ pub fn label(exit: Exit) -> &'static str {
         Exit::KeepBoth => "Keep both",
         Exit::KeepOther => "Keep the other",
         Exit::KeepThisPcs => concat!("Keep ", beebeeb_engine::device_word!(), "'s"),
+        Exit::UploadAsNew => "Upload as a new file",
         Exit::RemoveFromList => "Remove from the list",
         Exit::TryAgain => "Try again",
     }
@@ -53,6 +60,7 @@ fn press(exit: Exit) -> banner::Handler {
         Exit::KeepBoth => |s: &mut State, _| s.this_pc.settle(Exit::KeepBoth),
         Exit::KeepOther => |s: &mut State, _| s.this_pc.settle(Exit::KeepOther),
         Exit::KeepThisPcs => |s: &mut State, _| s.this_pc.settle(Exit::KeepThisPcs),
+        Exit::UploadAsNew => |s: &mut State, _| s.this_pc.settle(Exit::UploadAsNew),
         Exit::RemoveFromList => |s: &mut State, _| s.this_pc.settle(Exit::RemoveFromList),
         Exit::TryAgain => |s: &mut State, _| {
             s.this_pc.ask_cancelled();
@@ -77,7 +85,11 @@ pub fn ask(asking: &Asking, t: &Theme) -> El {
                     .w_full()
             })
             .collect();
-        ("Two versions", KEEP_TITLE, lines)
+        if asking.exits == [Exit::UploadAsNew] {
+            ("Upload as a new file", NEW_FILE_TITLE, lines)
+        } else {
+            ("Two versions", KEEP_TITLE, lines)
+        }
     };
     let mut foot = rune::col().key("settle-foot").w_full().gap(space::S8);
     for (i, exit) in asking.exits.iter().enumerate() {
