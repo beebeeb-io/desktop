@@ -164,32 +164,81 @@ pub(crate) enum SearchPage<'a> {
     Walk { after: &'a str, limit: usize },
 }
 
-/// Every row with an item in one of `buckets` (`None`: every row), in id order.
-fn scan_conn(
+/// The rows a quick search still has to look at. SQLite leaves out what cannot be an answer: handing a row over costs
+/// several times what reading it does. What is left may hold rows that are none; every answer is among them.
+pub(crate) struct SearchWanted<'a> {
+    /// Rows after this id.
+    pub after: &'a str,
+    /// Every answer has one of these in its normalized name or at the start of a token. None: any row may be one.
+    pub words: &'a [&'a str],
+    /// There are answers enough whose name starts with the first; only one that does too, and is not after the second
+    /// in lower case, can still be better.
+    pub starts: Option<(&'a str, &'a str)>,
+}
+
+/// More words than this are not looked for in SQL (an expression has a greatest depth).
+const MOST_WORDS: usize = 8;
+
+/// The rows `wanted` leaves, in id order, until `each` answers `false`.
+fn find_conn(
     conn: &Connection,
-    buckets: Option<u64>,
-    mut each: impl FnMut(&SearchRow<'_>) -> Result<()>,
+    wanted: &SearchWanted<'_>,
+    mut each: impl FnMut(&SearchRow<'_>) -> Result<bool>,
 ) -> Result<()> {
-    let all = "SELECT file_id, normalized, tokens, lower, shared FROM search_names";
-    let mut stmt = match buckets {
-        None => conn.prepare_cached(all)?,
-        Some(_) => conn.prepare_cached(&format!("{all} WHERE (buckets & ?1) != 0"))?,
-    };
-    let mut rows = match buckets {
-        None => stmt.query([])?,
-        // The mask is an `i64` of the same bits.
-        Some(mask) => stmt.query(params![mask as i64])?,
-    };
+    let mut sql =
+        String::from("SELECT file_id, normalized, tokens, lower, shared FROM search_names WHERE file_id > ?1");
+    let mut values: Vec<rusqlite::types::Value> = vec![wanted.after.to_string().into()];
+    if let Some((needle, last)) = wanted.starts {
+        // A name that starts with what may be white space can be the whole query without starting with it, and one that
+        // is the whole query is better than the last whatever it sorts as: '!' to '~' are the characters that settle it.
+        sql.push_str(
+            " AND (normalized < '!' OR normalized >= char(127) OR (instr(normalized, ?2) = 1
+               AND (coalesce(lower, normalized) <= ?3 OR substr(normalized, ?4, 1) NOT BETWEEN '!' AND '~')))",
+        );
+        values.extend([
+            needle.to_string().into(),
+            last.to_string().into(),
+            (needle.chars().count() as i64 + 1).into(),
+        ]);
+    } else if (1..=MOST_WORDS).contains(&wanted.words.len()) {
+        let mut any = Vec::new();
+        for word in wanted.words {
+            any.push(format!(
+                "instr(normalized, ?{}) OR instr(tokens, ?{})",
+                values.len() + 1,
+                values.len() + 2
+            ));
+            values.extend([word.to_string().into(), format!("\n{word}").into()]);
+        }
+        sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+    }
+    sql.push_str(" ORDER BY file_id");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    each_row(stmt.query(rusqlite::params_from_iter(values))?, |row| each(row))
+}
+
+/// Every row with an item in one of `buckets`, in id order.
+fn scan_conn(conn: &Connection, buckets: u64, mut each: impl FnMut(&SearchRow<'_>) -> Result<()>) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT file_id, normalized, tokens, lower, shared FROM search_names WHERE (buckets & ?1) != 0",
+    )?;
+    // The mask is an `i64` of the same bits.
+    each_row(stmt.query(params![buckets as i64])?, |row| each(row).map(|()| true))
+}
+
+fn each_row(mut rows: rusqlite::Rows<'_>, mut each: impl FnMut(&SearchRow<'_>) -> Result<bool>) -> Result<()> {
     let optional = |value: ValueRef<'_>| matches!(value, ValueRef::Null);
     while let Some(row) = rows.next()? {
         let (tokens, lower) = (row.get_ref(2)?, row.get_ref(3)?);
-        each(&SearchRow {
+        if !each(&SearchRow {
             file_id: row.get_ref(0)?.as_str()?,
             normalized: row.get_ref(1)?.as_str()?,
             tokens: if optional(tokens) { None } else { Some(tokens.as_str()?) },
             lower: if optional(lower) { None } else { Some(lower.as_str()?) },
             shared_with_me: row.get_ref(4)?.as_i64()? != 0,
-        })?;
+        })? {
+            break;
+        }
     }
     Ok(())
 }
@@ -359,11 +408,23 @@ impl StateDb {
         Ok((changed, next))
     }
 
-    /// Every row of `search_names` with an item in one of `buckets` (`None`: every row), in id order. `each` runs with
+    /// The rows of `search_names` a quick search still has to look at, in id order, until `each` answers `false`. `each`
+    /// runs as in [`scan_search_names`](Self::scan_search_names).
+    pub(crate) fn find_search_names(
+        &self,
+        wanted: &SearchWanted<'_>,
+        mut each: impl FnMut(&SearchRow<'_>, &SearchPaths<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let paths = SearchPaths(&conn);
+        find_conn(&conn, wanted, |row| each(row, &paths))
+    }
+
+    /// Every row of `search_names` with an item in one of `buckets`, in id order. `each` runs with
     /// the connection taken: it must not call this `StateDb`; the live paths are its second argument.
     pub(crate) fn scan_search_names(
         &self,
-        buckets: Option<u64>,
+        buckets: u64,
         mut each: impl FnMut(&SearchRow<'_>, &SearchPaths<'_>) -> Result<()>,
     ) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -401,7 +462,7 @@ impl StateDb {
             .fold(0u64, |mask, bucket| mask | (1 << bucket));
         let mut made = vec![0u128; count as usize];
         if missing != 0 {
-            scan_conn(&tx, Some(missing), |row| {
+            scan_conn(&tx, missing, |row| {
                 add(row, missing, &mut made);
                 Ok(())
             })?;

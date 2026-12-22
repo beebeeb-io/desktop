@@ -209,6 +209,8 @@ fn the_search_index_of_a_large_library_does_not_live_in_memory() {
         ("mage_nothing", false),
         ("340995", true),
         ("index.ts", true),
+        ("0", true),
+        ("report", true),
     ] {
         // Five, and the fastest counts for the time: the machine that runs this builds other things meanwhile.
         for run in 1..=5 {

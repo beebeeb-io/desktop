@@ -18,7 +18,7 @@ use super::digest::BucketDigests;
 use super::{DesktopSearchIndexState, DesktopSearchResponse, DesktopSearchResult, leaf_name};
 use crate::backup_protect::BackupsTree;
 use crate::state_db::StateDb;
-use crate::state_db::search::{SearchName, SearchPage, SearchRow, SearchSource};
+use crate::state_db::search::{SearchName, SearchPage, SearchPaths, SearchRow, SearchSource, SearchWanted};
 
 /// Rows read and written in one transaction.
 const PAGE: usize = 1_000;
@@ -165,7 +165,7 @@ pub(super) fn digests(db: &StateDb) -> anyhow::Result<BucketDigests> {
 /// name of a file whose own record is in the bucket, and of any other only its tokens there: core makes no page of the
 /// rest, and a word half the library has would otherwise bring half the library's names.
 pub(super) fn add_bucket(db: &StateDb, bucket: u32, into: &mut SearchIndex) -> anyhow::Result<()> {
-    db.scan_search_names(Some(1 << bucket), |row, paths| {
+    db.scan_search_names(1 << bucket, |row, paths| {
         if into.shard_for_file(row.file_id) != bucket {
             let here: Vec<&str> = tokens_of(row)
                 .into_iter()
@@ -188,7 +188,7 @@ pub(super) fn add_bucket(db: &StateDb, bucket: u32, into: &mut SearchIndex) -> a
 /// Every file of the index whose own record is in `bucket`, with its name.
 pub(super) fn each_file_of(db: &StateDb, bucket: u32, mut each: impl FnMut(&str, &str)) -> anyhow::Result<()> {
     let buckets = bucketing();
-    db.scan_search_names(Some(1 << bucket), |row, paths| {
+    db.scan_search_names(1 << bucket, |row, paths| {
         if buckets.shard_for_file(row.file_id) == bucket
             && let Some(path) = paths.path(row.file_id)?
         {
@@ -203,6 +203,12 @@ pub(super) fn each_file_of(db: &StateDb, bucket: u32, mut each: impl FnMut(&str,
 pub(super) fn name_of(db: &StateDb, file_id: &str) -> anyhow::Result<Option<String>> {
     Ok(db.get_file(file_id)?.map(|entry| leaf_name(&entry.path)))
 }
+
+/// The rank of a name that starts with the whole query; only one that is the query is better.
+const RANK_STARTS: u8 = 1;
+
+/// Rows a quick search looks at before it tells SQLite what cannot be better any more.
+const LOOKED_AT: usize = if cfg!(test) { 20 } else { 2_000 };
 
 /// A query as core reads it, ready to be held against many rows.
 struct Asked {
@@ -267,6 +273,15 @@ impl Asked {
         (starts, false)
     }
 
+    /// What is in every name that answers, in one of them: the words, and the whole query when no word is in it.
+    fn words(&self) -> Vec<&str> {
+        let mut words: Vec<&str> = self.tokens.iter().map(|asked| asked.token.as_str()).collect();
+        if !words.iter().any(|word| self.needle.contains(word)) {
+            words.push(&self.needle);
+        }
+        words
+    }
+
     /// How well the row answers, best first; `None` when it does not. A file matches when a token of the query starts
     /// one of its tokens, or the whole query is somewhere in its name (core's `SearchIndex::query`).
     fn rank(&self, row: &SearchRow<'_>) -> Option<u8> {
@@ -276,7 +291,7 @@ impl Asked {
                 return Some(0);
             }
             if row.normalized.starts_with(&self.needle) {
-                return Some(1);
+                return Some(RANK_STARTS);
             }
         }
         if !inside && self.one_word && row.tokens.is_none() {
@@ -304,6 +319,39 @@ struct Candidate {
     shared_with_me: bool,
 }
 
+/// Puts the row among the `limit` best when it is one.
+fn offer(
+    best: &mut BinaryHeap<Candidate>,
+    limit: usize,
+    rank: u8,
+    row: &SearchRow<'_>,
+    paths: &SearchPaths<'_>,
+) -> rusqlite::Result<()> {
+    let lower = row.lower.unwrap_or(row.normalized);
+    let full = best.len() >= limit;
+    if full
+        && best
+            .peek()
+            .is_some_and(|worst| (rank, lower) > (worst.rank, worst.lower.as_str()))
+    {
+        return Ok(());
+    }
+    let Some(path) = paths.path(row.file_id)? else {
+        return Ok(());
+    };
+    best.push(Candidate {
+        rank,
+        lower: lower.to_string(),
+        lower_path: path.to_lowercase(),
+        file_id: row.file_id.to_string(),
+        shared_with_me: row.shared_with_me,
+    });
+    if full {
+        best.pop();
+    }
+    Ok(())
+}
+
 /// Quick search: the `limit` best files for `query`, read from the index in `state.db`. Holds those and nothing else.
 ///
 /// `exclude_shared` drops shared-with-me rows BEFORE the limit (task 1885 fix round 2, n1): see
@@ -319,45 +367,44 @@ pub fn search_local(
         tracing::debug!(error = %error, "quick search: the index was not brought up to date");
     }
     let mut best: BinaryHeap<Candidate> = BinaryHeap::new();
-    // Counted on the way: a count of its own reads the whole table once more.
-    let mut files = None;
     if limit > 0
         && let Some(asked) = Asked::new(query.trim())
     {
-        let mut seen = 0;
-        db.scan_search_names(None, |row, paths| {
-            seen += 1;
-            if exclude_shared && row.shared_with_me {
-                return Ok(());
-            }
-            let Some(rank) = asked.rank(row) else {
-                return Ok(());
+        let words = asked.words();
+        let (mut after, mut more) = (String::new(), true);
+        while more {
+            more = false;
+            // The worst of the best so far: with enough names that start with the query, most rows cannot beat it and
+            // SQLite leaves them out.
+            let last = best
+                .peek()
+                .filter(|worst| best.len() >= limit && worst.rank <= RANK_STARTS)
+                .map(|worst| worst.lower.clone());
+            let wanted = SearchWanted {
+                after: &after.clone(),
+                words: &words,
+                starts: last.as_deref().map(|last| (asked.needle.as_str(), last)),
             };
-            let lower = row.lower.unwrap_or(row.normalized);
-            let full = best.len() >= limit;
-            if full
-                && best
-                    .peek()
-                    .is_some_and(|worst| (rank, lower) > (worst.rank, worst.lower.as_str()))
-            {
-                return Ok(());
-            }
-            let Some(path) = paths.path(row.file_id)? else {
-                return Ok(());
-            };
-            best.push(Candidate {
-                rank,
-                lower: lower.to_string(),
-                lower_path: path.to_lowercase(),
-                file_id: row.file_id.to_string(),
-                shared_with_me: row.shared_with_me,
-            });
-            if full {
-                best.pop();
-            }
-            Ok(())
-        })?;
-        files = Some(seen);
+            let mut looked_at = 0;
+            db.find_search_names(&wanted, |row, paths| {
+                looked_at += 1;
+                if !(exclude_shared && row.shared_with_me)
+                    && let Some(rank) = asked.rank(row)
+                {
+                    offer(&mut best, limit, rank, row, paths)?;
+                }
+                // Ask again when there is a better question to ask.
+                more = looked_at >= LOOKED_AT
+                    && best.len() >= limit
+                    && best.peek().is_some_and(|worst| {
+                        worst.rank <= RANK_STARTS && last.as_ref().is_none_or(|last| worst.lower < *last)
+                    });
+                if more {
+                    row.file_id.clone_into(&mut after);
+                }
+                Ok(!more)
+            })?;
+        }
     }
     let mut results = Vec::with_capacity(best.len());
     for found in best.into_sorted_vec() {
@@ -377,10 +424,7 @@ pub fn search_local(
     Ok(DesktopSearchResponse {
         query: query.to_string(),
         index_state: DesktopSearchIndexState::Ready,
-        indexed_file_count: match files {
-            Some(files) => files,
-            None => db.search_name_count()?,
-        },
+        indexed_file_count: db.search_name_count()?,
         results,
     })
 }

@@ -30,6 +30,16 @@ fn library() -> Vec<(String, String)> {
         "日本語 ファイル.txt",
         "a_b_a.txt",
         "aab ab.txt",
+        // Beside the hundred names that start with it: the whole query, whatever is around it, is still found.
+        "scan",
+        " SCAN",
+        "Scan ",
+        "\u{3000}scan",
+        "scán",
+        "scan!",
+        "scan\u{E9}",
+        "SCAN 0.pdf",
+        "myScan.txt",
     ];
     names.extend(
         odd.iter()
@@ -41,7 +51,11 @@ fn library() -> Vec<(String, String)> {
     names
 }
 
-const QUERIES: [&str; 34] = [
+const QUERIES: [&str; 38] = [
+    "scan",
+    "sca",
+    "scan!",
+    "one two three four five six seven eight scan",
     "report",
     "Report",
     " report ",
