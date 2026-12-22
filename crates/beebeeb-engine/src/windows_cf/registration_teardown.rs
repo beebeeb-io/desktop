@@ -279,7 +279,7 @@ pub enum Uploads {
     NotKnown,
 }
 
-/// How long [`uploads`] looks: the uninstaller's page waits for it. A downloaded file costs one open for its attributes.
+/// How long [`uploads`] looks: the uninstaller's page waits for it. A file costs one open for its attributes.
 const UPLOADS_LIMIT: Duration = Duration::from_secs(15);
 
 /// Whether deleting the sync folders of `identity` would lose a file. `state_dir` holds its `state.db`. Read-only: it
@@ -309,22 +309,32 @@ pub fn uploads(identity: &'static EngineIdentity, state_dir: &Path) -> Uploads {
     answer
 }
 
+/// Whether deleting the app data in `state_dir`, with the copies of files saved in the app beside it, would lose a new or
+/// changed file that is still to send. The sync folder does not matter here: it may stay. Read-only, as [`uploads`].
+pub fn uploads_in_app_data(state_dir: &Path) -> Uploads {
+    answer_from_state(&state_dir.join(crate::state_paths::STATE_DB_FILENAME), |db| db.new_or_changed_file_waits())
+}
+
 /// What the local state says: a new or changed file in the folder still to send, or a file whose "not in sync" mark
 /// is still to be made, so the mark on disk cannot be trusted ([`uploads_in_folder`]). No database: nothing waits.
 fn uploads_in_state(path: &Path) -> Uploads {
+    answer_from_state(path, |db| {
+        if !db.mark_pending_ids()?.is_empty() || !db.list_pending_unknown_orphans(1)?.is_empty() {
+            return Ok(true);
+        }
+        db.new_or_changed_file_waits()
+    })
+}
+
+/// `waits` asked of the database at `path`, opened read-only. No database: nothing waits.
+fn answer_from_state(path: &Path, waits: impl Fn(&crate::state_db::StateDb) -> rusqlite::Result<bool>) -> Uploads {
     use crate::state_db::{ReadOnlyOpenError, StateDb};
     let db = match StateDb::open_read_only(path) {
         Ok(db) => db,
         Err(ReadOnlyOpenError::NotFound) => return Uploads::AllUploaded,
         Err(_) => return Uploads::NotKnown,
     };
-    let waits = || -> rusqlite::Result<bool> {
-        if !db.mark_pending_ids()?.is_empty() || !db.list_pending_unknown_orphans(1)?.is_empty() {
-            return Ok(true);
-        }
-        db.new_or_changed_file_waits()
-    };
-    match waits() {
+    match waits(&db) {
         Ok(true) => Uploads::MayNotBeUploaded,
         Ok(false) => Uploads::AllUploaded,
         Err(_) => Uploads::NotKnown,
@@ -332,10 +342,11 @@ fn uploads_in_state(path: &Path) -> Uploads {
 }
 
 /// What the folder says: a file with bytes here that Windows does not hold as in sync (made or changed here and not
-/// sent). Links are not followed, a cloud-only file is on the server. Windows' and Office's own small files do not count;
+/// sent), also when only a part of it is here. Links are not followed, an untouched cloud-only file is on the server. Windows' and Office's own small files do not count;
 /// other names the app never uploads (`.part`, `.tmp`, `name~`) do: such a file is only here.
 /// Stops at the first one, and at `deadline`.
 fn uploads_in_folder(root: &Path, deadline: Instant) -> Uploads {
+    use crate::engine_bridge::LocalEntry;
     let mut answer = Uploads::AllUploaded;
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -358,7 +369,13 @@ fn uploads_in_folder(root: &Path, deadline: Instant) -> Uploads {
                 continue;
             };
             match entry_action(metadata.is_dir(), metadata.file_type().is_symlink(), metadata.file_attributes()) {
-                EntryAction::Leave | EntryAction::RemoveCloudOnly => {}
+                EntryAction::Leave => {}
+                // Changed here before all of it was downloaded: Windows still calls it cloud-only.
+                EntryAction::RemoveCloudOnly => match super::placeholders::placeholder_local_entry(&entry.path()) {
+                    LocalEntry::InSync | LocalEntry::NothingLocal => {}
+                    LocalEntry::WhollyLocal | LocalEntry::PartlyLocal => return Uploads::MayNotBeUploaded,
+                    LocalEntry::Unreadable => answer = Uploads::NotKnown,
+                },
                 EntryAction::Revert if metadata.is_dir() => folders.push(entry.path()),
                 EntryAction::Revert => {
                     let system = crate::engine_bridge::is_system_file_name(&entry.file_name().to_string_lossy());

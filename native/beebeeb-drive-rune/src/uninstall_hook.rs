@@ -7,13 +7,14 @@
 //!
 //! `--uninstall-check`, run when the person unticks "Keep downloaded files" (`installer.nsi`, `un.ConfirmLeave`):
 //! changes nothing, and says whether deleting the folder loses a file. 0: every file is uploaded; 3: some may not be;
-//! 1: not known.
+//! 1: not known. With `data`, run when "Delete the application data" is ticked, it answers the same for that data: a file
+//! saved in the app and not sent yet is only there.
 
 /// The exit code when the arguments ask for the uninstall teardown or its check; `None` for any other start.
 pub fn run(mut args: impl Iterator<Item = String>) -> Option<i32> {
     match args.next().as_deref() {
         Some("--uninstall-sync-folder") => {}
-        Some("--uninstall-check") => return Some(check()),
+        Some("--uninstall-check") => return Some(check(args.next().as_deref())),
         _ => return None,
     }
     #[cfg(windows)]
@@ -55,17 +56,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Option<i32> {
     }
 }
 
-/// `--uninstall-check`: the exit code for what the engine found.
+/// `--uninstall-check [data]`: the exit code for what the engine found.
 #[cfg(windows)]
-fn check() -> i32 {
-    use beebeeb_engine::windows_cf::registration_teardown::{Uploads, uploads};
+fn check(what: Option<&str>) -> i32 {
+    use beebeeb_engine::windows_cf::registration_teardown::{Uploads, uploads, uploads_in_app_data};
     let identity = crate::shell::identity::AppIdentity::CURRENT;
     let Some(dirs) = rune::dirs::AppDirs::new(identity.state_dir_id()) else {
         return 1;
     };
     let engine = crate::shell::identity::engine_identity();
     let state_dir = engine.state_dir_in(&crate::shell::local_data_of(&dirs, std::env::consts::OS));
-    match uploads(engine, &state_dir) {
+    let answer = match what {
+        None => uploads(engine, &state_dir),
+        Some("data") => uploads_in_app_data(&state_dir),
+        Some(_) => return 2,
+    };
+    match answer {
         Uploads::AllUploaded => 0,
         Uploads::MayNotBeUploaded => 3,
         Uploads::NotKnown => 1,
@@ -73,7 +79,7 @@ fn check() -> i32 {
 }
 
 #[cfg(not(windows))]
-fn check() -> i32 {
+fn check(_what: Option<&str>) -> i32 {
     2
 }
 

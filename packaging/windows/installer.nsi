@@ -11,7 +11,8 @@
 ;      (keep-copies.nsh);
 ;   5. over another version the page starts at "Do not uninstall", and over an MSI install it only says what happens;
 ;   6. start at login goes on after an MSI install (section Install);
-;   7. deleting the Beebeeb folder says it when files in it are not uploaded yet (un.ConfirmLeave).
+;   7. deleting the Beebeeb folder or the app data says it when files in it are not uploaded yet (un.ConfirmLeave);
+;   8. over an install that stays there is no folder page (SkipFolderPage).
 ; Everything else is kept line for line on purpose: 0.8.x's updater starts this installer with `/P /R /UPDATE /ARGS`
 ; and expects what the old one did (close the running app, replace it in the same folder, start it again), and an
 ; install over 0.8.x must find the old install by the same registry keys. Do not "tidy" it.
@@ -426,6 +427,12 @@ Function PageLeaveReinstall
 
     ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
 
+    ; Beebeeb: the MSI is gone when its entry is, also when it asks for a restart, or when a per-user install sits beside it.
+    ${If} $WixMode = 1
+      ReadRegStr $R1 HKLM "$R6" "UninstallString"
+      ${IfThen} $R1 == "" ${|} Goto reinst_done ${|}
+    ${EndIf}
+
     ${If} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
       ; User cancelled wix uninstaller? return to select un/reinstall page
@@ -447,7 +454,9 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Beebeeb: not over an install that stays: it is replaced where it is. In another folder the old program would stay, and
+; go on starting at login.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipFolderPage
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -528,23 +537,47 @@ Function un.ConfirmShow ; Add add a `Delete app data` check box
   SendMessage $KeepFilesCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
+; Beebeeb: asks the app what deleting would lose (uninstall_hook.rs); $0 is its answer: 0 nothing, 3 maybe a file that is
+; not uploaded, anything else not known. The window stands still meanwhile, so the header says why.
+!macro BB_UNINSTALL_CHECK words
+  StrCpy $0 "missing"
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro MUI_HEADER_TEXT "$(MUI_UNTEXT_CONFIRM_TITLE)" "$(checkingUploads)"
+    nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" ${words}'
+    Pop $0
+    !insertmacro MUI_HEADER_TEXT "$(MUI_UNTEXT_CONFIRM_TITLE)" "$(MUI_UNTEXT_CONFIRM_SUBTITLE)"
+  ${EndIf}
+!macroend
 Function un.ConfirmLeave
   SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
   SendMessage $KeepFilesCheckbox ${BM_GETCHECK} 0 0 $KeepFilesCheckboxState
-  ; Beebeeb: unticked deletes the folder. Ask the app whether every file in it is uploaded (uninstall_hook.rs: 0 yes,
-  ; 3 some may not be, anything else not known) and say so when not. No ticks the box again and stays on this page.
+  StrCpy $2 "" ; "yes": the person already said that files may be lost
+  ; Beebeeb: unticked deletes the folder. Say it when a file in it may not be uploaded. No ticks the box again and stays
+  ; on this page.
   ${If} $KeepFilesCheckboxState <> ${BST_CHECKED}
-    StrCpy $0 "missing"
-    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" --uninstall-check'
-      Pop $0
-    ${EndIf}
+    !insertmacro BB_UNINSTALL_CHECK "--uninstall-check"
     ${If} $0 != "0"
       StrCpy $1 "$(deleteFolderNotKnown)"
       ${IfThen} $0 == "3" ${|} StrCpy $1 "$(deleteFolderNotUploaded)" ${|}
       ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$1$\n$\n$(deleteFolderAnyway)" IDNO`
         SendMessage $KeepFilesCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
         StrCpy $KeepFilesCheckboxState ${BST_CHECKED}
+        Abort
+      ${EndIf}
+      StrCpy $2 "yes"
+    ${EndIf}
+  ${EndIf}
+  ; Beebeeb: the app data holds files saved in the app until they are uploaded, also when the folder stays. No unticks the
+  ; box and stays on this page.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $2 == ""
+    !insertmacro BB_UNINSTALL_CHECK "--uninstall-check data"
+    ${If} $0 != "0"
+      StrCpy $1 "$(deleteDataNotKnown)"
+      ${IfThen} $0 == "3" ${|} StrCpy $1 "$(deleteDataNotUploaded)" ${|}
+      ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$1$\n$\n$(deleteDataAnyway)" IDNO`
+        SendMessage $DeleteAppDataCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+        StrCpy $DeleteAppDataCheckboxState 0
         Abort
       ${EndIf}
     ${EndIf}
@@ -924,6 +957,15 @@ FunctionEnd
 
 Function Skip
   Abort
+FunctionEnd
+
+Function SkipFolderPage
+  ${IfThen} $PassiveMode = 1 ${|} Abort ${|}
+  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} $R1 != ""
+  ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe"
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Function SkipIfPassive

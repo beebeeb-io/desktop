@@ -27,4 +27,8 @@ LangString keepDownloadedFiles ${LANG_ENGLISH} "Keep downloaded files: files alr
 LangString deleteFolderNotUploaded ${LANG_ENGLISH} "Some files in the ${PRODUCTNAME} folder may not be uploaded yet. If you delete the folder, those files are lost."
 LangString deleteFolderNotKnown ${LANG_ENGLISH} "${PRODUCTNAME} could not check whether every file in the ${PRODUCTNAME} folder is uploaded. If you delete the folder, files that are not uploaded are lost."
 LangString deleteFolderAnyway ${LANG_ENGLISH} "Delete the folder anyway?"
+LangString deleteDataNotUploaded ${LANG_ENGLISH} "Some new or changed files may not be uploaded yet. If you delete the application data, they may be lost."
+LangString deleteDataNotKnown ${LANG_ENGLISH} "${PRODUCTNAME} could not check whether every new or changed file is uploaded. If you delete the application data, files that are not uploaded may be lost."
+LangString deleteDataAnyway ${LANG_ENGLISH} "Delete the application data anyway?"
+LangString checkingUploads ${LANG_ENGLISH} "Checking whether your files are uploaded. This can take up to 30 seconds."
 LangString uninstallKeepsData ${LANG_ENGLISH} "${PRODUCTNAME} has been uninstalled. These stay on this PC: your settings and sync state, any temporary copies of opened files and the saved sign-in (session and key). To remove these too, install ${PRODUCTNAME} again and uninstall it with 'Delete the application data' ticked."
