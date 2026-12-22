@@ -500,7 +500,7 @@ impl EngineBridge {
         });
         if sealed.is_some() {
             payload[STAGED_SEAL_KEY] = serde_json::json!(STAGED_SEAL_OFFICE);
-        } else if record_hash && let Ok(hash) = sha256_file_hex(Path::new(&staged_path)) {
+        } else if record_hash && let Ok(hash) = staged.content_hash() {
             // The landing records it as the content this device agrees with the server on.
             payload[CONTENT_SHA256_KEY] = serde_json::json!(hash);
         }

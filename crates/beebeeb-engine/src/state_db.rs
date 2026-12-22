@@ -646,6 +646,9 @@ pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
 mod stale_copies;
 pub use stale_copies::StaleCopy;
 mod place_writes;
+// M13: a staged copy's hash. W4: the version a plain file over an online-only one is based on.
+mod staged_hash;
+mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;

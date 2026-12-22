@@ -4,8 +4,74 @@ use crate::state_db::StateDb;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+
+/// The bytes of a staged copy are not the bytes that were staged (M13: a power cut, a bad disk). It is never sent.
+#[derive(Debug)]
+pub struct StagedCopyDamaged;
+
+impl std::fmt::Display for StagedCopyDamaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("staged upload payload is damaged")
+    }
+}
+
+impl std::error::Error for StagedCopyDamaged {}
+
+/// Compares the bytes an upload seals with the hash its staged copy was given (M13), as they are read: what is
+/// compared is what is sent, and a large copy is not read twice. The caller asks [`Self::verify`] when the last chunk
+/// was read and before it is sent, so a session with every chunk acknowledged always holds a whole copy.
+pub struct CopyCheck {
+    expected: String,
+    seen: Arc<Mutex<sha2::Sha256>>,
+}
+
+impl CopyCheck {
+    pub fn new(expected: String) -> Self {
+        use sha2::Digest;
+        Self {
+            expected,
+            seen: Arc::new(Mutex::new(sha2::Sha256::new())),
+        }
+    }
+
+    /// `source`, with every byte read from it taken into the hash.
+    pub fn read<R: Read + Send + 'static>(&self, source: R) -> impl Read + Send + 'static {
+        HashedRead {
+            source,
+            seen: self.seen.clone(),
+        }
+    }
+
+    /// Whether the bytes read so far are the whole copy as it was staged.
+    pub fn verify(&self) -> Result<(), StagedCopyDamaged> {
+        use sha2::Digest;
+        let seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if format!("{:x}", seen.finalize()) == self.expected {
+            Ok(())
+        } else {
+            Err(StagedCopyDamaged)
+        }
+    }
+}
+
+struct HashedRead<R> {
+    source: R,
+    seen: Arc<Mutex<sha2::Sha256>>,
+}
+
+impl<R: Read> Read for HashedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.source.read(buf)?;
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(&buf[..n]);
+        Ok(n)
+    }
+}
 
 pub struct StagedPayload {
     db: Arc<StateDb>,
@@ -17,6 +83,8 @@ pub struct StagedPayload {
     retained: bool,
 }
 impl StagedPayload {
+    /// The copy is on the disk (flushed, its directory entry too) and its hash is recorded when this returns: the
+    /// queue row that names it is written after, so a power cut never leaves a row whose copy did not make it (M13).
     pub fn copy(db: Arc<StateDb>, source: &Path, root: PathBuf) -> anyhow::Result<Self> {
         anyhow::ensure!(source.is_file(), "Upload source is not a file");
         std::fs::create_dir_all(&root)?;
@@ -33,7 +101,8 @@ impl StagedPayload {
             source_file: None,
             retained: false,
         };
-        std::fs::copy(source, &staged.path)?;
+        let hash = copy_open_file(&std::fs::File::open(source)?, Path::new(&staged.path))?;
+        staged.record_hash(hash)?;
         Ok(staged)
     }
     /// [`Self::copy`] from a file the caller already holds open and checked
@@ -62,8 +131,33 @@ impl StagedPayload {
             source_file: Some(source_file),
             retained: false,
         };
-        copy_open_file(file, Path::new(&staged.path))?;
+        let hash = copy_open_file(file, Path::new(&staged.path))?;
+        staged.record_hash(hash)?;
         Ok(staged)
+    }
+    /// Records the copy's `hash` (`None`: a clone too large to read here). A copy of another staged copy ("Keep both")
+    /// is refused when the bytes are not the ones that one was staged with: a new hash would hide the damage.
+    fn record_hash(&self, hash: Option<String>) -> anyhow::Result<()> {
+        if let Some(expected) = self.db.staged_payload_hash(&self.source.to_string_lossy())? {
+            let hash = match &hash {
+                Some(hash) => hash.clone(),
+                None => crate::engine_bridge::sha256_file_hex(Path::new(&self.path))?,
+            };
+            anyhow::ensure!(hash == expected, StagedCopyDamaged);
+        }
+        if let Some(hash) = hash {
+            self.db.set_staged_payload_hash(&self.path, &hash)?;
+        }
+        Ok(())
+    }
+    /// SHA-256 (hex) of the copy: the recorded one, else (a large clone) read now and recorded.
+    pub fn content_hash(&self) -> anyhow::Result<String> {
+        if let Some(hash) = self.db.staged_payload_hash(&self.path)? {
+            return Ok(hash);
+        }
+        let hash = crate::engine_bridge::sha256_file_hex(Path::new(&self.path))?;
+        self.db.set_staged_payload_hash(&self.path, &hash)?;
+        Ok(hash)
     }
     pub fn path(&self) -> &str {
         &self.path
@@ -313,12 +407,21 @@ fn same_bytes_as_open_file(path: &Path, open: &std::fs::File) -> std::io::Result
     same_contents(std::fs::File::open(path)?, open)
 }
 
-/// Copy everything in `source` (from its start) into a new file at `dest`.
+/// Copy everything in `source` (from its start) into a new, private file at `dest`, flushed to the disk with its
+/// directory entry (M13). Returns its SHA-256 (hex), taken from the bytes as they are written.
 /// On macOS this first tries an APFS clone of the open file
 /// (`fclonefileat`), which is what `std::fs::copy` does by path: instant and
-/// no extra disk blocks for a large file.
-fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<()> {
-    use std::io::Seek;
+/// no extra disk blocks for a large file. A clone reads nothing, so its hash costs a read of its own: taken up to
+/// [`CLONE_HASHED_UP_TO`], `None` above it (such a copy is sent without the check, as before).
+fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, Write};
+    // A copy that fails partway is never kept: a partial plaintext copy would outlive its write,
+    // and the drop would keep it as "not a duplicate". The file is this call's own (`create_new`, or its clone).
+    let or_remove = |error: std::io::Error| {
+        let _ = std::fs::remove_file(dest);
+        error
+    };
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
@@ -332,16 +435,20 @@ fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<()> {
             // The clone keeps the source's mode: make the copy private through the file itself
             // (`fchmod`). A copy that cannot be made private is not kept.
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let private = std::fs::OpenOptions::new()
+            return std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(dest)
-                .and_then(|copy| copy.set_permissions(std::fs::Permissions::from_mode(0o600)));
-            if let Err(error) = private {
-                let _ = std::fs::remove_file(dest);
-                return Err(error);
-            }
-            return Ok(());
+                .and_then(|copy| {
+                    copy.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    flush_file(&copy)?;
+                    flush_entry(dest)?;
+                    if copy.metadata()?.len() > CLONE_HASHED_UP_TO {
+                        return Ok(None);
+                    }
+                    crate::engine_bridge::sha256_file_hex(dest).map(Some)
+                })
+                .map_err(or_remove);
         }
         // Not clonable (another volume, a filesystem without clones): copy
         // the bytes below. A failed clone creates nothing at `dest`.
@@ -356,13 +463,72 @@ fn copy_open_file(source: &std::fs::File, dest: &Path) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut writer = options.open(dest)?;
-    // A copy that fails partway is never kept: a partial plaintext copy would outlive its write,
-    // and the drop would keep it as "not a duplicate". The file is this call's own (`create_new`).
-    if let Err(error) = std::io::copy(&mut reader, &mut writer) {
-        drop(writer);
-        let _ = std::fs::remove_file(dest);
-        return Err(error);
+    let mut copy = || -> std::io::Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buf = zeroize::Zeroizing::new(vec![0u8; COPY_STEP]);
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    writer.write_all(&buf[..n])?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // The copy has the source's time, as Windows' own copy call gave it: a save's row takes its time from here.
+        #[cfg(windows)]
+        if let Ok(modified) = source.metadata().and_then(|meta| meta.modified()) {
+            writer.set_modified(modified)?;
+        }
+        flush_file(&writer)?;
+        flush_entry(dest)?;
+        Ok(format!("{:x}", hasher.finalize()))
+    };
+    let copied = copy();
+    drop(writer);
+    copied.map(Some).map_err(or_remove)
+}
+
+/// How much one step of a copy reads.
+const COPY_STEP: usize = 1024 * 1024;
+
+/// macOS: a cloned copy up to this size is read once for its hash when it is staged. A larger one would hold up the
+/// system's hand-over of the write for as long as reading it takes.
+#[cfg(target_os = "macos")]
+const CLONE_HASHED_UP_TO: u64 = 64 * 1024 * 1024;
+
+/// The file's bytes are on the disk before anything written after this (M13).
+///
+/// macOS: `F_BARRIERFSYNC`, never `F_FULLFSYNC` (what `File::sync_all` does there, and which empties the whole drive's
+/// cache for every save). What is needed is the order: the copy before the queue row that names it. The barrier gives
+/// exactly that; the row itself (SQLite's own `fsync`) is no more durable than the copy, so a cut can lose both,
+/// never leave the row with a torn copy. A volume without the barrier gets a plain `fsync`.
+fn flush_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for both calls; neither takes a pointer.
+        let flushed =
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) != -1 || libc::fsync(file.as_raw_fd()) == 0 };
+        if flushed { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()
+}
+
+/// The directory entry of `path` is on the disk too. On Windows the file's own flush writes it.
+fn flush_entry(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        return match flush_file(&std::fs::File::open(folder)?) {
+            // A filesystem that cannot flush a folder: the copy itself is flushed.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
+            flushed => flushed,
+        };
+    }
+    let _ = path;
     Ok(())
 }
 

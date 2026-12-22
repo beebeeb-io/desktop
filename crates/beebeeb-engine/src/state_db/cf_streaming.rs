@@ -55,7 +55,8 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(conn.execute(
             "UPDATE files SET minted_object_version_id =
-               CASE WHEN size_bytes = ?2 THEN current_object_version_id ELSE NULL END
+               CASE WHEN size_bytes = ?2 THEN current_object_version_id ELSE NULL END,
+               minted_version_number = CASE WHEN size_bytes = ?2 THEN current_version ELSE NULL END
              WHERE file_id = ?1",
             params![file_id, minted_size],
         )? == 1)

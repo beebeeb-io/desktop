@@ -127,6 +127,8 @@ mod hydrate;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
+mod over_placeholder; // W4: a plain file put over an online-only one.
+mod staged_damage; // M13: an upload whose staged copy is damaged.
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
 #[cfg(target_os = "windows")]
 pub(crate) use trashed_place::restore_in_place;

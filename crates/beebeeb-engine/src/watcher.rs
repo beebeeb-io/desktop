@@ -619,6 +619,12 @@ pub(crate) async fn handle_delete_with(
         handle_settled_path(bridge, sync_root, &vacated_on_disk);
         return;
     }
+    // W4, M6: the placeholder went because a file was put in its place: that is a change of the item, never its delete.
+    // Nothing is queued here (the file may still be written): its close or the next scan sends it.
+    if identity.is_some() && same_place(&entry.path, &rel) && bridge.is_replaced_by_plain_file(path, &entry) {
+        tracing::info!("upload driver: a file took the place of a synced one; not a delete");
+        return;
+    }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
     match bridge.queue_finder_delete_decided(&entry.file_id) {
         Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
