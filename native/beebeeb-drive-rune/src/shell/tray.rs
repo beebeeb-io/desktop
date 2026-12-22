@@ -242,8 +242,13 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
         // Only `Idle` is left: the engine's last check reached Beebeeb and left nothing to do.
         (I::UpToDate, "Up to date", "up to date")
     };
+    let left_click = if inputs.signed_in || inputs.session_expired {
+        LeftClick::ToggleFlyout
+    } else {
+        LeftClick::OpenSignIn
+    };
     // Signed out, a click opens the sign-in window, which says it too.
-    let state = if !inputs.signed_in && inputs.update.is_some() {
+    let state = if left_click == LeftClick::OpenSignIn && inputs.update.is_some() {
         "signed out, update available"
     } else {
         state
@@ -272,11 +277,6 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
         // Quit lives only here, and always works.
         item(MenuAction::Quit, format!("Quit {name}"), true),
     ];
-    let left_click = if inputs.signed_in || inputs.session_expired {
-        LeftClick::ToggleFlyout
-    } else {
-        LeftClick::OpenSignIn
-    };
     TrayModel {
         icon,
         label,

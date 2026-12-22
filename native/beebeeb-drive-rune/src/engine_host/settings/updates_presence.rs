@@ -30,9 +30,14 @@ type Now = Box<dyn Fn() -> (Option<SessionGeneration>, bool, u64) + Send + Sync>
 
 /// Whether a press may be taken under this lock: open, or nobody signed in. Signed out, a person can still update (a
 /// build that breaks sign-in is repaired that way), and a sign-in after the press moves the turn, so the hand-off
-/// waits. A locked screen or vault takes none.
-pub(super) fn takes_presses(lock: LockState) -> bool {
-    matches!(lock, LockState::Open | LockState::SignedOut)
+/// waits. A session the server ended (`ended`) closed the vault by itself and only a sign-in opens it: as signed out.
+/// A screen or vault the person locked takes none.
+pub(super) fn takes_presses(lock: LockState, ended: bool) -> bool {
+    match lock {
+        LockState::Open | LockState::SignedOut => true,
+        LockState::VaultClosed => ended,
+        LockState::ScreenLocked => false,
+    }
 }
 
 /// What a press was taken in: the session turn, and the count of session-ending steps asked at that moment.
@@ -75,7 +80,7 @@ impl Presence {
             now: Box::new(move || {
                 (
                     Some(engine.session_turn()),
-                    takes_presses(engine.lock_state()),
+                    takes_presses(engine.lock_state(), engine.view().session_ended),
                     engine.session_steps_asked(),
                 )
             }),
