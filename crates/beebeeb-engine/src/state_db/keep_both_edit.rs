@@ -93,6 +93,15 @@ pub struct RefusingVersion<'a> {
     pub moved: bool,
 }
 
+/// The refused edits by their own index, then each one's row: without it every tick reads the whole queue. That index is
+/// not made on a Mac (`schema.rs`), which never asks this.
+const REFUSED_EDITS_SQL: &str = if cfg!(target_os = "macos") {
+    "operation_queue AS this JOIN files AS file ON file.file_id = this.file_id"
+} else {
+    "operation_queue AS this INDEXED BY idx_operation_queue_refused_edit
+             CROSS JOIN files AS file ON file.file_id = this.file_id"
+};
+
 impl StateDb {
     /// Up to `limit` edits the rule names, oldest first.
     pub fn list_refused_edits(&self, limit: usize) -> Result<Vec<RefusedEdit>> {
@@ -100,7 +109,7 @@ impl StateDb {
         let mut stmt = conn.prepare(&format!(
             "SELECT this.op_id, this.file_id, file.path, file.parent_id, this.payload_path, this.base_version,
                     this.created_at, file.current_version, COALESCE(file.local_hash, file.fetched_hash)
-             FROM operation_queue AS this JOIN files AS file ON file.file_id = this.file_id
+             FROM {REFUSED_EDITS_SQL}
              WHERE {KEEPABLE_SQL} ORDER BY this.rowid LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
