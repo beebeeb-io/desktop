@@ -57,6 +57,17 @@ mod scenarios {
         pub completes: usize,
         /// Every request of an upload, the reads of its row included, between the first init and the last complete.
         pub requests: usize,
+        /// Parts of a file are not answered while this is set.
+        pub hold_parts: bool,
+        pub parts_held: usize,
+    }
+
+    /// Lets go of held parts when a scenario ends, also by a failed check: the server waits for its answers.
+    pub struct LetGo(pub Arc<Mutex<Seen>>);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).hold_parts = false;
+        }
     }
 
     pub fn start() -> (common::Setup, Arc<Mutex<Seen>>) {
@@ -74,6 +85,12 @@ mod scenarios {
                     }
                 }
                 std::thread::sleep(ANSWER);
+                if upload && req.path.contains("/chunks/") && watch.lock().unwrap().hold_parts {
+                    watch.lock().unwrap().parts_held += 1;
+                    while watch.lock().unwrap().hold_parts {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
                 let reply = inner(req);
                 if upload && req.path.ends_with("/complete") && reply.status == 200 {
                     let mut seen = watch.lock().unwrap();
@@ -182,6 +199,45 @@ fn small_files_go_up_together_and_another_devices_change_lands_meanwhile() {
         let (after, _) = landed.unwrap();
         assert!(after <= Duration::from_secs(30), "the other device's change took {after:?}");
         s.engine.stop();
+    });
+}
+
+/// One large file that takes hours: the other device's change is here within 30 s, and so is the next one. Then the app
+/// stops with the server still silent: within 3 s, and nothing is sent after.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_change_lands_while_one_large_file_goes_up_and_a_stop_ends_it() {
+    use scenarios::*;
+    use std::time::{Duration, Instant};
+    in_own_process("a_change_lands_while_one_large_file_goes_up_and_a_stop_ends_it", || {
+        let (s, seen) = start();
+        let _let_go = LetGo(seen.clone());
+        seen.lock().unwrap().hold_parts = true;
+        std::fs::write(s.home.join("Beebeeb Test").join("large.bin"), vec![7u8; 24 * 1024 * 1024]).unwrap();
+        s.engine.list_new_file("large.bin");
+        assert!(
+            common::wait_until(90, || seen.lock().unwrap().parts_held > 0),
+            "the large file did not begin"
+        );
+        for version in 2..4 {
+            s.account.push_newer_version(REMOTE, format!("version {version}").as_bytes()).unwrap();
+            let pushed = Instant::now();
+            assert!(
+                common::wait_until(30, || remote_version(&s) == version),
+                "version {version} is not here after 30 s"
+            );
+            eprintln!("measured: beside one large file remote_change_ms={}", pushed.elapsed().as_millis());
+        }
+        assert_eq!((queued(&s), seen.lock().unwrap().completes), (1, 0), "the large file is still going up");
+        let stop = Instant::now();
+        s.engine.stop();
+        let took = stop.elapsed();
+        eprintln!("measured: stop_ms={}", took.as_millis());
+        assert!(took <= Duration::from_secs(3), "the stop took {took:?}");
+        let requests = seen.lock().unwrap().requests;
+        seen.lock().unwrap().hold_parts = false;
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(seen.lock().unwrap().requests, requests, "something was sent after the stop");
     });
 }
 
