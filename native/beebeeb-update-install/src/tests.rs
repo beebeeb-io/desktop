@@ -11,8 +11,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use tar::{Builder, EntryType, Header};
 
-use crate::finish::{Host, Outcome, Plan, Started, finish};
-use crate::stage::{Installed, enclosing_app, prepare, replaceable, staged};
+use crate::finish::{Host, Outcome, Plan, Started, finish, is_program_of};
+use crate::stage::{Installed, disk, enclosing_app, prepare, replaceable, staged};
 use crate::{Check, MacRefusal, Request};
 
 struct Allow;
@@ -239,7 +239,17 @@ struct Fake {
     swaps: Cell<u32>,
     starts: RefCell<Vec<(String, String, String)>>,
     answers: RefCell<Vec<Started>>,
+    /// Copies the person opened: the program each runs, its number, and what becomes of it.
+    runs: RefCell<Vec<Opened>>,
+    /// One that is opened at the same moment as ours.
+    beside_ours: Cell<Option<Opened>>,
+    ended: RefCell<Vec<i32>>,
+    /// Whether the check refuses the app once it is in place.
+    refuses: bool,
+    swap_error: io::ErrorKind,
 }
+
+type Opened = (&'static str, i32, Started);
 
 impl Fake {
     fn new(quits: bool, swaps: u32, answers: &[Started]) -> Self {
@@ -249,20 +259,29 @@ impl Fake {
             swaps: Cell::new(swaps),
             starts: RefCell::default(),
             answers,
+            runs: RefCell::default(),
+            beside_ours: Cell::new(None),
+            ended: RefCell::default(),
+            refuses: false,
+            swap_error: io::ErrorKind::PermissionDenied,
         }
     }
 }
 
 impl Host for Fake {
     fn check(&self, _: &Path, _: &str, _: &str) -> Result<(), MacRefusal> {
-        Ok(())
+        if self.refuses {
+            Err(MacRefusal::WrongTeam)
+        } else {
+            Ok(())
+        }
     }
     fn wait_for_quit(&self) -> bool {
         self.quits
     }
     fn swap(&self, staged: &Path, installed: &Path) -> io::Result<()> {
         if self.swaps.get() == 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(self.swap_error.into());
         }
         self.swaps.set(self.swaps.get() - 1);
         #[cfg(target_os = "macos")]
@@ -275,13 +294,41 @@ impl Host for Fake {
             fs::rename(&aside, staged)
         }
     }
-    fn start(&self, app: &Path, arguments: [&str; 2]) -> Started {
-        let program = fs::read_to_string(app.join("Contents/MacOS/app")).unwrap();
-        self.starts
-            .borrow_mut()
-            .push((program, arguments[0].into(), arguments[1].into()));
-        self.answers.borrow_mut().pop().unwrap()
+    fn open(&self, app: &Path, arguments: [&str; 2]) -> (Option<i32>, Started) {
+        self.runs.borrow_mut().extend(self.beside_ours.take());
+        let mut starts = self.starts.borrow_mut();
+        starts.push((program_at(app), arguments[0].into(), arguments[1].into()));
+        (
+            Some(100 + starts.len() as i32),
+            self.answers.borrow_mut().pop().unwrap(),
+        )
     }
+    // By what is at `app` now: a copy moves along with its files.
+    fn running(&self, app: &Path, seen: &[i32]) -> Option<(i32, Started)> {
+        let program = program_at(app);
+        let mut runs = self.runs.borrow_mut();
+        let at = runs
+            .iter()
+            .position(|(of, pid, _)| *of == program && !seen.contains(pid))?;
+        let (_, pid, started) = runs[at];
+        if started == Started::No {
+            runs.remove(at);
+        }
+        Some((pid, started))
+    }
+    fn end(&self, app: &Path) {
+        let program = program_at(app);
+        self.runs.borrow_mut().retain(|(of, pid, _)| {
+            if *of == program {
+                self.ended.borrow_mut().push(*pid);
+            }
+            *of != program
+        });
+    }
+}
+
+fn program_at(app: &Path) -> String {
+    fs::read_to_string(app.join("Contents/MacOS/app")).unwrap()
 }
 
 /// Prepares the good update and carries it out with `host`; true when our folder is gone afterwards.
@@ -342,11 +389,146 @@ fn a_new_version_that_does_not_start_is_swapped_back() {
 #[test]
 fn the_old_copy_stays_while_nobody_knows_whether_the_new_version_runs() {
     let place = Place::new();
-    assert_eq!(
-        carry_out(&place, &Fake::new(true, 1, &[Started::Unknown])),
-        (Outcome::Unconfirmed, false)
-    );
+    let host = Fake::new(true, 1, &[Started::Unknown, Started::No]);
+    assert_eq!(carry_out(&place, &host), (Outcome::Unconfirmed, false));
     assert_eq!(place.program(), "new");
+    // The new version, if it does run, is what this one hands over to.
+    let beside = start("old", "--update-refused", "stuck");
+    assert_eq!(*host.starts.borrow(), [start("new", "--updated-from", "1.0.0"), beside]);
+}
+
+#[test]
+fn an_old_copy_that_cannot_be_put_back_is_started_from_beside_the_app() {
+    let updated = start("new", "--updated-from", "1.0.0");
+    let beside = start("old", "--update-refused", "stuck");
+    for (refuses, answers, starts) in [
+        (false, &[Started::No, Started::Yes][..], &[updated, beside.clone()][..]),
+        (true, &[Started::Yes], &[beside]),
+    ] {
+        let place = Place::new();
+        let host = Fake {
+            refuses,
+            runs: RefCell::new(vec![("new", 7, Started::No)]),
+            ..Fake::new(true, 1, answers)
+        };
+        assert_eq!(carry_out(&place, &host), (Outcome::Stuck, false), "{refuses}");
+        assert_eq!(place.program(), "new");
+        assert_eq!(*host.starts.borrow(), starts, "{refuses}");
+        assert!(host.runs.borrow().is_empty(), "{refuses}");
+    }
+}
+
+#[test]
+fn a_new_version_the_person_opened_counts_as_started() {
+    // Before ours: ours is not opened at all.
+    let place = Place::new();
+    let host = Fake {
+        runs: RefCell::new(vec![("new", 7, Started::Yes)]),
+        ..Fake::new(true, 1, &[])
+    };
+    assert_eq!(carry_out(&place, &host), (Outcome::Updated, true));
+    assert!(host.starts.borrow().is_empty());
+    // Together with ours: ours hands over and ends, or the system gives no process for it.
+    for ours in [Started::No, Started::Unknown] {
+        let place = Place::new();
+        let host = Fake {
+            beside_ours: Cell::new(Some(("new", 7, Started::Yes))),
+            ..Fake::new(true, 1, &[ours])
+        };
+        assert_eq!(carry_out(&place, &host), (Outcome::Updated, true), "{ours:?}");
+        assert_eq!(place.program(), "new");
+        assert!(host.ended.borrow().is_empty());
+    }
+}
+
+#[test]
+fn a_copy_the_person_opened_that_ends_leaves_the_start_to_ours() {
+    let place = Place::new();
+    let host = Fake {
+        runs: RefCell::new(vec![("new", 7, Started::No)]),
+        ..Fake::new(true, 1, &[Started::Yes])
+    };
+    assert_eq!(carry_out(&place, &host), (Outcome::Updated, true));
+    assert_eq!(*host.starts.borrow(), [start("new", "--updated-from", "1.0.0")]);
+}
+
+#[test]
+fn copies_that_keep_ending_are_not_looked_at_for_ever() {
+    let place = Place::new();
+    let host = Fake {
+        runs: RefCell::new((1..=9).map(|pid| ("new", pid, Started::No)).collect()),
+        ..Fake::new(true, 2, &[Started::Yes])
+    };
+    assert_eq!(carry_out(&place, &host), (Outcome::KeptOld, true));
+    assert_eq!(*host.ended.borrow(), [5, 6, 7, 8, 9]);
+    assert_eq!(place.program(), "old");
+}
+
+#[test]
+fn nothing_keeps_running_from_a_refused_version_that_is_moved_away() {
+    let place = Place::new();
+    let before = place.everything();
+    let host = Fake {
+        refuses: true,
+        runs: RefCell::new(vec![("new", 7, Started::Yes)]),
+        ..Fake::new(true, 2, &[Started::Yes])
+    };
+    assert_eq!(carry_out(&place, &host), (Outcome::KeptOld, true));
+    assert_eq!(place.everything(), before);
+    assert_eq!(*host.ended.borrow(), [7]);
+    assert_eq!(*host.starts.borrow(), [start("old", "--update-refused", "wrong_team")]);
+}
+
+#[test]
+fn an_old_copy_opened_before_the_swap_is_not_the_new_version() {
+    let place = Place::new();
+    let host = Fake {
+        runs: RefCell::new(vec![("old", 7, Started::Yes)]),
+        ..Fake::new(true, 2, &[Started::No])
+    };
+    // Ours hands over to it and ends; back in its place, it is the old app that runs.
+    assert_eq!(carry_out(&place, &host), (Outcome::KeptOld, true));
+    assert_eq!(*host.starts.borrow(), [start("new", "--updated-from", "1.0.0")]);
+    assert!(host.ended.borrow().is_empty());
+    assert_eq!(place.program(), "old");
+}
+
+#[test]
+fn a_program_is_of_the_app_whose_folder_it_is_in() {
+    let place = Place::new();
+    let app = place.installed().app;
+    let link = place.root.path().join("link");
+    std::os::unix::fs::symlink(app.parent().unwrap(), &link).unwrap();
+    assert!(is_program_of(&app.join("Contents/MacOS/app"), &app));
+    assert!(is_program_of(&link.join("Beebeeb.app/Contents/MacOS/app"), &app));
+    let stage = place.prepare(&good(), &Allow).unwrap();
+    let (folder, unpacked) = stage.names().unwrap();
+    let (_, beside) = staged(&app, folder, unpacked).unwrap();
+    assert!(!is_program_of(&beside.join("Contents/MacOS/app"), &app));
+    assert!(is_program_of(&beside.join("Contents/MacOS/app"), &beside));
+    let service = "Contents/XPCServices/x.xpc/Contents/MacOS/app";
+    for other in ["Contents/MacOS/in/app", "Contents/app", service] {
+        assert!(!is_program_of(&app.join(other), &app), "{other}");
+    }
+}
+
+#[test]
+fn a_full_disk_is_named() {
+    for code in [libc::ENOSPC, libc::EDQUOT] {
+        assert_eq!(disk(&io::Error::from_raw_os_error(code)), MacRefusal::NoSpace);
+    }
+    assert_eq!(
+        disk(&io::Error::from_raw_os_error(libc::EROFS)),
+        MacRefusal::NotWritable
+    );
+    assert_eq!(disk(&io::Error::from_raw_os_error(libc::EIO)), MacRefusal::SwapFailed);
+    let place = Place::new();
+    let host = Fake {
+        swap_error: io::ErrorKind::StorageFull,
+        ..Fake::new(true, 0, &[Started::Yes])
+    };
+    assert_eq!(carry_out(&place, &host), (Outcome::KeptOld, true));
+    assert_eq!(*host.starts.borrow(), [start("old", "--update-refused", "no_space")]);
 }
 
 #[test]

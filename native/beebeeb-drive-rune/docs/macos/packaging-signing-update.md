@@ -78,7 +78,7 @@ From `src-tauri/tauri.macos.conf.json` (the census row) and `src-tauri/tauri.con
    the app does not: it hands the verified archive, as an open file, to its bundled service
    `Contents/XPCServices/<app id>.update-install.xpc` (`native/beebeeb-update-install`, no sandbox), which checks it again, waits
    for the app to quit, swaps the two apps and starts the new one with `--updated-from <version>`, or the old one with
-   `--update-refused <code>`. "Restart to update" downloads, checks the signature, stops sync, hands over and quits
+   `--update-refused <code>` (from the folder beside the app, code `stuck`, when it cannot be put back). "Restart to update" downloads, checks the signature, stops sync, hands over and quits
    (`engine_host/settings/updates_mac.rs`). Before anything is stopped it refuses when the app runs translocated or from the
    disk image, its folder cannot be written, a document has unsaved edits, or files are still uploading; nothing is dropped.
    After a refusal the way out is beebeeb.io/download. A channel downgrade is never installed on a Mac
