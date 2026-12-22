@@ -23,7 +23,9 @@ const ASKS: &str = "trashed_rows_list_asks";
 /// The second before which the owed list is not asked for again.
 const NEXT_AT: &str = "trashed_rows_list_next_at";
 /// The same two for the list of the envelope heal (task 2445).
+#[cfg(not(target_os = "macos"))]
 const HEAL_ASKS: &str = "envelope_heal_2445_asks";
+#[cfg(not(target_os = "macos"))]
 const HEAL_NEXT_AT: &str = "envelope_heal_2445_next_at";
 /// The wait after each try; the last one from there on. After [`MAX_TRIES`] the owed list is given up.
 const WAITS_SECS: [i64; 4] = [60, 300, 900, 1800];
