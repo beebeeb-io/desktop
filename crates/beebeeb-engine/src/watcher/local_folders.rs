@@ -138,6 +138,9 @@ struct PlainIds {
     deleted: HashMap<u64, String>,
     /// Deletes Windows reported that the scan has to judge first ([`withhold`]): where the folder was, and its item.
     withheld: Vec<(PathBuf, String)>,
+    /// The folder each item's placeholder was last seen as: a rename keeps the id, so a plain folder with another one at
+    /// its place is not that item, also before Windows' word of the rename is handled.
+    placeholder_of: HashMap<String, u64>,
     /// Other folders seen at the place of an item whose own folder is known ([`in_a_folder_in_doubt`]), and since when.
     in_its_place: HashMap<u64, Instant>,
 }
@@ -162,7 +165,7 @@ impl PlainFolders {
     /// left without a word is not waited for, and this one is the item from then on. `None`: nothing is known of the item.
     fn is_another(&self, folder: u64, item: &str) -> Option<bool> {
         let mut ids = self.ids();
-        let known = *ids.folder_of.get(item)?;
+        let known = *ids.folder_of.get(item).or_else(|| ids.placeholder_of.get(item))?;
         if known == folder {
             return Some(false);
         }
@@ -171,6 +174,7 @@ impl PlainFolders {
         }
         ids.in_its_place.remove(&folder);
         ids.forget(known);
+        ids.placeholder_of.remove(item);
         Some(false)
     }
 
@@ -184,18 +188,24 @@ impl PlainFolders {
         ids.item_of.insert(folder, item.to_string());
         ids.folder_of.insert(item.to_string(), folder);
     }
+
+    /// Whether no folder of this run is known to be an item: then none can be told from another by its file id.
+    fn none_known(&self) -> bool {
+        let ids = self.ids();
+        ids.folder_of.is_empty() && ids.placeholder_of.is_empty()
+    }
 }
 
 /// Whether a folder above `path` may be another one than the item that has its place by the rows: the item was renamed or
 /// moved, and a new folder has its old name. A plain folder has no name on it, so until the first walk of this run ended,
 /// or while a rename that was found is not sent, nothing in it is taken for something in that item, nor for a file that
-/// has the same place in it. Asked again by the pass after. (One made in this run is known by its file id.)
+/// has the same place in it. Asked again by the pass after. (After that walk each folder is known by its file id.)
 pub(crate) fn in_a_folder_in_doubt(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> bool {
     if !cfg!(any(target_os = "windows", test)) {
         return false;
     }
     let walk_owed = crate::state_db::first_walk_owed();
-    if !walk_owed && !bridge.any_renamed_here() && bridge.plain_folders.ids().folder_of.is_empty() {
+    if !walk_owed && !bridge.any_renamed_here() && bridge.plain_folders.none_known() {
         return false;
     }
     let db = bridge.db();
@@ -779,6 +789,9 @@ impl Folders {
                     if let Some(before) = ids.folder_of.get(&item).copied() {
                         ids.forget(before);
                     }
+                    if cfg!(target_os = "windows") {
+                        ids.placeholder_of.insert(item.clone(), id);
+                    }
                     drop(ids);
                     (Some(item), false)
                 }
@@ -807,9 +820,13 @@ impl Folders {
         let mut rows = bridge.db().file_rows_at_disk(&rel).ok()?;
         rows.retain(|row| row.status != FileStatus::Trashing);
         let row = rows.pop().filter(|row| rows.is_empty() && row.is_dir())?;
-        let is_it = match bridge.plain_folders.ids().folder_of.get(&row.file_id) {
-            Some(known) => *known == folder,
-            None => !self.moved.contains_key(&row.file_id),
+        let known = bridge.plain_folders.ids().folder_of.get(&row.file_id).copied();
+        let is_it = match known {
+            Some(known) => known == folder,
+            None => {
+                !self.moved.contains_key(&row.file_id)
+                    && bridge.plain_folders.is_another(folder, &row.file_id) != Some(true)
+            }
         };
         let stays = is_it
             && bridge.db().queued_moves_at_or_above(&row.file_id).is_ok_and(|moves| moves.is_empty());
@@ -868,7 +885,10 @@ impl Folders {
                 Ok(true) => {
                     made += 1;
                     self.plain.remove(&path);
-                    bridge.plain_folders.ids().forget(folder);
+                    let mut ids = bridge.plain_folders.ids();
+                    ids.forget(folder);
+                    ids.placeholder_of.insert(item.clone(), folder);
+                    drop(ids);
                     if let Some(known) = self.known.get_mut(&folder) {
                         (known.item, known.plain) = (Some(item), false);
                     }

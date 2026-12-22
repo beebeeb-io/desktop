@@ -217,6 +217,11 @@ impl EngineBridge {
             }
             // Its folder may be a new one at the place of an item that was renamed: then no row at this path is this file's.
             EntryIdentity::NotPlaceholder if crate::watcher::in_a_folder_in_doubt(self, sync_root, path) => {
+                // The end of the first walk settles most of them. After it a rename that cannot be sent (into the new folder
+                // itself) can keep the folder in doubt for good, so the person sees the file.
+                if !crate::state_db::first_walk_owed() {
+                    *not_sent = Some(NotSentHere::NoFolder);
+                }
                 return LocalPathVerdict::Skip;
             }
             EntryIdentity::Nameless | EntryIdentity::NotPlaceholder => {}

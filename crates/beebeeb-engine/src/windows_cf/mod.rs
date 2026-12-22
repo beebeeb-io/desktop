@@ -1801,8 +1801,12 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         }
         let in_sync = placeholders::placeholder_in_sync(&local_path);
         // `stamp_if_agreed` marks no ordinary file yet, and those must not use up the pass; nor one whose item has an entry
-        // at another name that is not sent.
-        if in_sync.is_none() && (walk_owed || renames.takes_along(file_id)) {
+        // at another name that is not sent, or that is in a new folder at a renamed one's old place.
+        if in_sync.is_none()
+            && (walk_owed
+                || renames.takes_along(file_id)
+                || crate::watcher::in_a_folder_in_doubt(&bridge, sync_root, &local_path))
+        {
             continue;
         }
         if in_sync == Some(true) {
