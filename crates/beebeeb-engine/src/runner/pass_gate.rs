@@ -13,7 +13,8 @@
 //! one that ran because something happened (a listing that showed an attribute change late is read again before the
 //! journal record that named it is forgotten), and on the tick after a pass that left work to retry. A pass that
 //! keeps leaving work waits longer each time ([`retry_after`]): one row that can never be placed must not keep the
-//! whole drive being read.
+//! whole drive being read. When the number of rows left changes, the waits start again: a new file that failed must not
+//! wait the hour the old row has reached.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,6 +36,11 @@ fn retry_after(failed: u32) -> Duration {
         n => (Duration::from_secs(60) * 2u32.saturating_pow((n - 4).min(6))).min(PASS_BACKSTOP),
     }
 }
+
+/// The waits start again for a changed number of rows left at most this often: a number that moves on every run (files
+/// another program holds for a moment) would otherwise read the whole drive on every tick. A change seen inside this
+/// time starts them again when it is over.
+const RESTART_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// What this tick did besides the passes, as far as the gate cares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -83,8 +89,10 @@ pub struct PassGate {
     last_full: Option<Instant>,
     last_tick: Option<SystemTime>,
     owed: bool,
-    /// Runs in a row that left work to retry.
+    /// Runs in a row that left work to retry, since the waits last started.
     failed: u32,
+    /// The number of rows left when the waits last started, and when that was.
+    waits_for: Option<(usize, Instant)>,
     /// When that work is tried again.
     retry_at: Option<Instant>,
 }
@@ -96,6 +104,7 @@ impl Default for PassGate {
             last_tick: None,
             owed: true,
             failed: 0,
+            waits_for: None,
             retry_at: None,
         }
     }
@@ -133,12 +142,22 @@ impl PassGate {
     pub fn ran(&mut self, why: RunWhy, outcome: PassOutcome, now: Instant) {
         self.last_full = Some(now);
         self.owed = why.was_a_change();
-        self.failed = if outcome.left > 0 {
-            self.failed.saturating_add(1)
+        if outcome.left == 0 {
+            (self.failed, self.waits_for, self.retry_at) = (0, None, None);
+            return;
+        }
+        // Another number than the waits started for: when they start again.
+        let restart_at = self
+            .waits_for
+            .map(|(left, since)| (left != outcome.left).then(|| since + RESTART_EVERY));
+        if restart_at.is_none_or(|at| at.is_some_and(|at| now >= at)) {
+            (self.failed, self.waits_for) = (1, Some((outcome.left, now)));
+            self.retry_at = Some(now + retry_after(1));
         } else {
-            0
-        };
-        self.retry_at = (outcome.left > 0).then(|| now + retry_after(self.failed));
+            self.failed = self.failed.saturating_add(1);
+            let next = now + retry_after(self.failed);
+            self.retry_at = Some(restart_at.flatten().map_or(next, |at| next.min(at)));
+        }
     }
 
     /// The whole gated step: decides, runs `passes` when due, records what it reported. `None`: skipped.

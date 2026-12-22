@@ -283,3 +283,25 @@ fn a_number_of_rows_that_never_settles_still_slows_down() {
     }
     assert!(runs < 150, "{runs} runs in 480 ticks");
 }
+
+/// A second new file that fails soon after the first waits for the quarter of an hour to end, no longer, however many
+/// changes ran the passes meanwhile.
+#[test]
+fn a_second_change_soon_after_the_first_starts_the_waits_again_within_a_quarter_of_an_hour() {
+    let (t0, w0) = (Instant::now(), SystemTime::now());
+    let mut gate = PassGate::default();
+    let mut feed = told([]);
+    let mut ran = Vec::new();
+    for i in 0..60u64 {
+        let at = Duration::from_secs(30 * i);
+        let work = TickWork {
+            applied_items: usize::from((5..20).contains(&i)),
+            finished_ops: 0,
+        };
+        let left = if i < 10 { 1 } else { 2 };
+        if gate.step(&mut feed, work, t0 + at, w0 + at, || PassOutcome { left }).is_some() && i > 20 {
+            ran.push(i);
+        }
+    }
+    assert_eq!(ran[..3], [30, 31, 32], "{ran:?}");
+}

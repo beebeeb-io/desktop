@@ -896,7 +896,7 @@ pub(super) fn removed_folder_paths(db: &StateDb, sync_root: &Path) -> HashSet<Pa
 /// Task 2283: the entry at `path` by its placeholder's identity. Only Windows has placeholders here; elsewhere every
 /// entry reads as an ordinary one, decided by the row's content rules.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
-fn entry_identity(path: &Path) -> crate::unknown_check::EntryIdentity {
+pub(super) fn entry_identity(path: &Path) -> crate::unknown_check::EntryIdentity {
     #[cfg(target_os = "windows")]
     {
         crate::windows_cf::placeholders::entry_identity(path)

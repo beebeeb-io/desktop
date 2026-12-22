@@ -303,10 +303,12 @@ impl EngineBridge {
         }
     }
 
-    /// The Files window's rename or move of an item on a Mac: the same op a Finder rename queues (the one the extension's
+    /// The Files window's rename or move of an item on a Mac (on Windows: a rename of an item whose name Windows allows
+    /// no file to have, so nothing is on disk to rename): the same op a Finder rename queues (the one the extension's
     /// `QueueFinderModify` makes), with the row moved to `new_path` (and a folder's descendants) in the transaction that
     /// queues it ([`StateDb::enqueue_app_rename`]). Checked as every Finder modify is (a read-only share, the Backups
-    /// tree: [`DriveGuard::Check`]). `old_path` is the row's path as stored.
+    /// tree: [`DriveGuard::Check`]). `old_path` is the row's path as stored. The op is marked `made_in_app`: only
+    /// such a one is put back when the server refuses it for good (`put_back`), never a rename seen in Explorer.
     #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-support"))), allow(dead_code))]
     pub fn queue_app_rename(
         &self,
@@ -322,6 +324,7 @@ impl EngineBridge {
         let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let row = self.db.get_file(&file_id)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
+        payload["made_in_app"] = serde_json::Value::Bool(true);
         // Where the item was, as `queue_local_rename_guarded` records it: a move of a subtree with foreign items is
         // judged against its old parent when the op is sent (`owner_keys/moves.rs`).
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();

@@ -1,0 +1,224 @@
+//! A refused rename made in the app, put back while the item may be on disk under its new name (`put_back.rs`): what
+//! may go from the disk with it, and on real Windows placeholders that it does, and that nothing of the person's does.
+
+use super::*;
+use crate::engine_bridge::put_back::disk_can_follow;
+use crate::state_db::PrunedRow;
+
+fn row(id: &str, path: &str, is_dir: bool) -> PrunedRow {
+    PrunedRow {
+        file_id: id.into(),
+        path: path.into(),
+        is_dir,
+        local_hash: Some("agreed".into()),
+        fetched_hash: None,
+    }
+}
+
+/// A folder on disk with one file, and their rows.
+fn folder_with_a_file(root: &Path) -> Vec<PrunedRow> {
+    std::fs::create_dir(root.join("Best of")).unwrap();
+    std::fs::write(root.join("Best of/notes.txt"), b"bytes").unwrap();
+    vec![row("file", "Best of/notes.txt", false), row("folder", "Best of", true)]
+}
+
+#[test]
+fn the_disk_follows_a_put_back_only_when_all_that_is_there_is_the_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let rows = folder_with_a_file(&root);
+    let follows = |state: LocalEntry| disk_can_follow(&db, &root, &rows, &move |_, _| state);
+    assert!(follows(LocalEntry::InSync));
+    assert!(follows(LocalEntry::NothingLocal));
+    // An edit, a download half way, a file another program holds.
+    assert!(!follows(LocalEntry::WhollyLocal));
+    assert!(!follows(LocalEntry::PartlyLocal));
+    assert!(!follows(LocalEntry::Unreadable));
+    // A file of the person's no row knows yet.
+    std::fs::write(root.join("Best of/new.txt"), b"mine").unwrap();
+    assert!(!follows(LocalEntry::InSync));
+}
+
+#[test]
+fn nothing_on_disk_never_stands_in_the_way_of_a_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let rows = [row("file", "gone/notes.txt", false), row("folder", "gone", true)];
+    assert!(disk_can_follow(&db, dir.path(), &rows, &|_, _| LocalEntry::Unreadable));
+}
+
+/// An edit queued for a file under the folder makes the put-back wait out; an earlier rename the window made does not.
+#[test]
+fn a_change_still_queued_for_what_is_under_the_folder_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(&dir.path().join("state.db"));
+    let (folder, file) = ("a1700000-0000-4000-8000-0000000000d1", "a1700000-0000-4000-8000-0000000000d2");
+    seed_folder_row(&bridge, folder, "Docs");
+    seed_bridge_row(&bridge, file, "Docs/a.txt", Some(folder), FileStatus::Local, 0);
+    let target = |name: &str| FinderWriteTarget {
+        file_id: Some(folder.into()),
+        parent_id: None,
+        filename: name.into(),
+        rel_path: None,
+        kind: FinderWriteItemKind::Folder,
+        contents_path: None,
+        content_type: None,
+        base_version_identifier: None,
+    };
+    bridge.queue_app_rename(target("First"), "Docs", "First").unwrap();
+    bridge.queue_app_rename(target("Second"), "First", "Second").unwrap();
+    let op = |name: &str| {
+        let ops = bridge.db().list_due_operations(i64::MAX / 2).unwrap();
+        ops.into_iter().find(|op| op.target_path.as_deref() == Some(name)).unwrap()
+    };
+    assert_eq!(bridge.db().app_rename_rows(&op("First")).unwrap(), None, "the item is elsewhere now");
+    let found = bridge.db().app_rename_rows(&op("Second")).unwrap().unwrap();
+    assert!(!found.busy);
+    let paths: Vec<&str> = found.rows.iter().map(|row| row.path.as_str()).collect();
+    assert_eq!(paths, ["Second/a.txt", "Second"], "children first");
+
+    let mut edit = op("Second");
+    edit.op_id = "edit".into();
+    edit.kind = OperationKind::UploadVersion;
+    edit.file_id = Some(file.into());
+    edit.metadata_json = None;
+    bridge.db().enqueue_operation(&edit).unwrap();
+    assert!(bridge.db().app_rename_rows(&op("Second")).unwrap().unwrap().busy);
+}
+
+#[cfg(windows)]
+mod windows_cf {
+    use super::*;
+    use crate::windows_cf::placeholders::{convert_to_in_sync_placeholder, convert_to_unsynced_placeholder};
+
+    const KEY: [u8; 32] = [98u8; 32];
+    const FOLDER: &str = "a1700000-0000-4000-8000-0000000000e1";
+    const CHILD: &str = "a1700000-0000-4000-8000-0000000000e2";
+    const TOP: &str = "a1700000-0000-4000-8000-0000000000e3";
+
+    struct Rig {
+        bridge: EngineBridge,
+        root: PathBuf,
+        server: Option<SyncMockServer>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Rig {
+        /// A registered scratch root; a file and a folder (with a file) renamed in the app from names Windows refuses,
+        /// their placeholders made under the new names, and a server that refuses every rename.
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            crate::windows_cf::register_test_sync_root(&root).unwrap();
+            let server = SyncMockServer::start(vec![(
+                "403 Forbidden".into(),
+                serde_json::json!({ "error": "forbidden" }),
+            )]);
+            let bridge = test_bridge_with_api(&temp.path().join("state.db"), server.base_url.clone(), KEY);
+            let list = serde_json::from_value(serde_json::json!({
+                "seq_id": 7,
+                "nodes": [
+                    snap_node(&KEY, FOLDER, "The \"best\" of", None, true, 100),
+                    snap_node(&KEY, CHILD, "notes.txt", Some(FOLDER), false, 100),
+                    snap_node(&KEY, TOP, "say \"hi\".txt", None, false, 100),
+                ],
+            }))
+            .unwrap();
+            apply_snapshot(&bridge, &root, &list, 1_000, 1_000, &mut Vec::new()).unwrap();
+            let rig = Self { bridge, root, server: Some(server), _temp: temp };
+            for (id, name) in [(TOP, "say hi.txt"), (FOLDER, "Best of")] {
+                let row = crate::file_ops::resolve(rig.bridge.db(), id).unwrap();
+                crate::file_ops::queued::rename(&rig.bridge, &row, name).unwrap();
+            }
+            crate::windows_cf::restore_placeholders(rig.bridge.db(), &rig.root);
+            assert!(rig.root.join("say hi.txt").exists() && rig.root.join("Best of").join("notes.txt").exists());
+            rig
+        }
+
+        async fn send(&self) {
+            self.bridge.process_due_operations(&self.root, now_secs() + 3600).await.unwrap();
+        }
+
+        fn path(&self, id: &str) -> String {
+            self.bridge.db().get_file(id).unwrap().unwrap().path
+        }
+
+        /// The file `rel` holds `bytes` on disk, `in_sync` or changed since, and its row says it is on this PC.
+        fn downloaded(&self, id: &str, rel: &str, bytes: &[u8], in_sync: bool) {
+            let path = self.root.join(rel);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            convert_to_unsynced_placeholder(&path, id).unwrap();
+            if in_sync {
+                convert_to_in_sync_placeholder(&path, id).unwrap();
+            }
+            let db = self.bridge.db();
+            db.set_status(id, FileStatus::Local).unwrap();
+            let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+            contract.local_hash = Some("a".repeat(64));
+            db.set_file_contract_state(&contract).unwrap();
+        }
+
+        fn nothing_is_trashed(&self) {
+            let ops = self.bridge.db().list_due_operations(i64::MAX / 2).unwrap();
+            assert!(ops.iter().all(|op| op.kind != OperationKind::TrashFile), "{ops:?}");
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            if let Some(server) = self.server.take() {
+                drop(server.finish());
+            }
+            crate::windows_cf::unregister_any_sync_root(&self.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_put_back_takes_its_placeholders_from_the_disk() {
+        let rig = Rig::new();
+        rig.downloaded(TOP, "say hi.txt", b"the server's bytes", true);
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "say \"hi\".txt");
+        assert_eq!(rig.path(FOLDER), "The \"best\" of");
+        assert_eq!(rig.path(CHILD), "The \"best\" of/notes.txt");
+        let left: Vec<_> = std::fs::read_dir(&rig.root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let status = rig.bridge.db().get_file(TOP).unwrap().unwrap().status;
+        assert_eq!(status, FileStatus::CloudOnly, "no file here can have that name");
+        assert!(rig.bridge.db().list_kept_copies().unwrap().is_empty());
+        rig.nothing_is_trashed();
+        // The next pass makes nothing for them.
+        assert_eq!(crate::windows_cf::restore_placeholders(rig.bridge.db(), &rig.root), 0);
+    }
+
+    #[tokio::test]
+    async fn an_edited_file_and_a_folder_with_a_new_file_keep_their_new_names() {
+        let rig = Rig::new();
+        rig.downloaded(TOP, "say hi.txt", b"edited here, not sent", false);
+        std::fs::write(rig.root.join("Best of").join("mine.txt"), b"new, not sent").unwrap();
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "say hi.txt");
+        assert_eq!(rig.path(FOLDER), "Best of");
+        assert_eq!(std::fs::read(rig.root.join("say hi.txt")).unwrap(), b"edited here, not sent");
+        assert_eq!(std::fs::read(rig.root.join("Best of").join("mine.txt")).unwrap(), b"new, not sent");
+        assert!(rig.root.join("Best of").join("notes.txt").exists());
+        rig.nothing_is_trashed();
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_in_explorer_since_keeps_that_name() {
+        let rig = Rig::new();
+        std::fs::rename(rig.root.join("say hi.txt"), rig.root.join("mine.txt")).unwrap();
+        let (from, to) = (rig.root.join("say hi.txt"), rig.root.join("mine.txt"));
+        crate::watcher::handle_rename(&rig.bridge, &rig.root, &from, &to).await;
+        assert_eq!(rig.path(TOP), "mine.txt");
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "mine.txt");
+        assert!(rig.root.join("mine.txt").exists());
+        rig.nothing_is_trashed();
+    }
+}

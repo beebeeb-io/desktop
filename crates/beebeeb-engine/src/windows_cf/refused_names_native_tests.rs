@@ -65,7 +65,8 @@ fn names_windows_refuses_for_a_placeholder() {
             // A folder of its own, so one name never meets another's entry.
             let parent = r.root.join(format!("p{i}{}", if is_dir { "d" } else { "f" }));
             std::fs::create_dir(&parent).unwrap();
-            let made = placeholders::mint(&parent, "a1700000-0000-4000-8000-0000000000aa", name, 5, 1_700_000_000, is_dir, false);
+            let id = "a1700000-0000-4000-8000-0000000000aa";
+            let made = placeholders::mint(&parent, id, name, 5, 1_700_000_000, is_dir, false);
             let refused = matches!(&made, Err(e) if e.is::<placeholders::NameRefused>());
             let answer = match &made {
                 Ok(true) => "created".to_string(),

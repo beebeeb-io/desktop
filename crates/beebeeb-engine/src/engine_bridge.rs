@@ -125,6 +125,10 @@ mod local_classify;
 mod local_layout;
 mod operations;
 mod shared_roots;
+// A rename or move of the Files window that the server refused for good, put back.
+mod put_back;
+#[cfg(target_os = "windows")]
+pub(crate) use put_back::take_put_back;
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;
 #[cfg(all(target_os = "windows", test))]
@@ -286,6 +290,7 @@ mod tests {
     mod stale_2523;
     // The data loss of 2026-12-17: bytes the engine placed itself are never the person's change.
     mod own_placement;
+    mod put_back; // A refused rename made in the app, put back while the item is on disk under its new name.
     // S6: a hydrate's start look; a save made after it is never replaced (Linux).
     mod start_look_s6;
     mod cursor_2272; // Task 2272: a failed op apply holds the cursor, retries, then parks.

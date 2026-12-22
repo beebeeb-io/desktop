@@ -995,6 +995,11 @@ async fn run(
                             || !tick.conflicts.is_empty()
                             || tick.rebuilt_agreed > 0
                             || shared_roots_changed;
+                        // A refused rename the queue put back, in this tick or in a nudge's step beside one.
+                        #[cfg(target_os = "windows")]
+                        {
+                            tick_changed |= crate::engine_bridge::take_put_back();
+                        }
                         enforce_cache_budget(&app, &bridge, &mut quota_warning_notifications);
 
                         // Windows Cloud Files: rows discovered by this and later ticks need a placeholder minted

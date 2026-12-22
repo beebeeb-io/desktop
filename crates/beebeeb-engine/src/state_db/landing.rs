@@ -807,7 +807,8 @@ impl StateDb {
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
-    /// The window's own rename or move on a Mac (the Files window's changes reach the engine through the Finder-write
+    /// The window's own rename or move on a Mac, and on Windows its rename of an item whose name Windows allows no file
+    /// to have (the Files window's changes reach the engine through the Finder-write
     /// queue, never the folder): `op` queued, the row (and a folder's descendants, found by parent_id and rewritten by path prefix) moved to `new_path` and
     /// `new_parent_id`, and the change logged for the working set, all in ONE transaction, so the list shows the row at
     /// once and Finder is told. A file's op carries `metadata.local_rename`, which holds the row against a stale pull
@@ -872,10 +873,11 @@ impl StateDb {
     /// row against the server's rows (`local_rename` off). The op itself stays in the queue, paused or out of attempts,
     /// for the words the window already has for a change that was not sent. The row goes back only while it is still
     /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
-    /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
-    /// `true`: the row was put back. A Windows rename is never put back by this (its file is renamed on disk); the
-    /// caller is the Mac's.
-    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way. So is a
+    /// later rename made in Explorer that gave the item this very name again: its file has that name on disk.
+    /// `true`: the row was put back. The caller asks it for the window's own renames only, never for one made in
+    /// Explorer (`EngineBridge::put_back_a_refused_rename`). On Windows the old name is one no file there may have, so
+    /// the files that go back are in the cloud only.
     pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
         let Some(file_id) = op.file_id.as_deref() else {
             return Ok(false);
@@ -908,10 +910,21 @@ impl StateDb {
             tx.commit()?;
             return Ok(false);
         };
-        let leaf = current_path.trim_matches('/').rsplit('/').next().unwrap_or_default();
-        if current_parent != op.parent_id || op.target_path.as_deref() != Some(leaf) {
+        if !is_where_op_put_it(op, &current_path, current_parent.as_deref())
+            || renamed_in_explorer_since(&tx, op, file_id)?
+        {
             tx.commit()?;
             return Ok(false);
+        }
+        if cfg!(target_os = "windows") {
+            tx.execute(
+                "UPDATE files SET status = 'cloud_only'
+                 WHERE status = 'local' AND item_kind = 'file'
+                   AND file_id IN (WITH RECURSIVE d(id) AS (
+                      SELECT ?1 UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+                  SELECT id FROM d)",
+                params![file_id],
+            )?;
         }
         tx.execute(
             "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
@@ -938,6 +951,55 @@ impl StateDb {
         record_file_change_conn(&tx, file_id, kind, current_parent)?;
         tx.commit()?;
         Ok(true)
+    }
+    /// The rows a put-back of `op` takes back ([`Self::revert_app_rename`]): the item and, for a folder, everything
+    /// under it, at their places now, children before parents. `None`: the item is no longer where `op` put it.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn app_rename_rows(&self, op: &PendingOperation) -> Result<Option<AppRenameRows>> {
+        let Some(file_id) = op.file_id.as_deref() else {
+            return Ok(None);
+        };
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let row: Option<(String, Option<String>)> = conn
+            .prepare_cached("SELECT path, parent_id FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if !row.is_some_and(|(path, parent)| is_where_op_put_it(op, &path, parent.as_deref())) {
+            return Ok(None);
+        }
+        const SUBTREE: &str = "WITH RECURSIVE d(id) AS (
+                  SELECT ?1 UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)";
+        // Every other change still in the queue for them, sent or not, but for the window's own renames: those are
+        // rows only, and hold nothing on disk.
+        let busy = conn.query_row(
+            &format!(
+                "{SUBTREE}
+                 SELECT EXISTS(SELECT 1 FROM operation_queue
+                   WHERE op_id != ?2 AND kind != 'pin_tree' AND (file_id IN d OR parent_id IN d)
+                     AND NOT {MADE_IN_APP_SQL})
+                   OR EXISTS(SELECT 1 FROM files
+                     WHERE file_id IN d AND item_kind = 'file' AND status NOT IN ('local', 'cloud_only', 'trashing'))"
+            ),
+            params![file_id, op.op_id],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{SUBTREE}
+             SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END
+             FROM files WHERE file_id IN d ORDER BY length(TRIM(path, '/')) DESC"
+        ))?;
+        let rows = stmt
+            .query_map(params![file_id], |r| {
+                Ok(PrunedRow {
+                    file_id: r.get(0)?,
+                    path: r.get(1)?,
+                    is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
+                    local_hash: r.get(3)?,
+                    fetched_hash: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(AppRenameRows { rows, busy }))
     }
     /// mac-276: a create (folder, file or upload) for `file_id`, or for `parent_id` the item sits in, is still queued, so
     /// the server may not know the item yet: a 404 for its rename is "not yet", not a refusal.
@@ -1061,4 +1123,35 @@ impl StateDb {
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
+}
+
+/// What a put-back of a refused rename takes back ([`StateDb::app_rename_rows`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRenameRows {
+    pub rows: Vec<PrunedRow>,
+    /// Something else of theirs is queued or on its way (an edit, a delete, a rename made in Explorer, a download).
+    pub busy: bool,
+}
+
+/// An op the Files window queued (`EngineBridge::queue_app_rename`).
+const MADE_IN_APP_SQL: &str = "COALESCE(CASE WHEN json_valid(metadata_json)
+       THEN json_extract(metadata_json, '$.made_in_app') END = 1, 0)";
+
+/// The item is where `op`, a rename or move, put it: its parent and the name it ends in are the op's.
+fn is_where_op_put_it(op: &PendingOperation, path: &str, parent_id: Option<&str>) -> bool {
+    let leaf = path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+    parent_id == op.parent_id.as_deref() && op.target_path.as_deref() == Some(leaf)
+}
+
+/// A rename or move of `file_id` made in Explorer after `op` is still queued.
+fn renamed_in_explorer_since(conn: &Connection, op: &PendingOperation, file_id: &str) -> Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+               WHERE file_id = ?1 AND op_id != ?2 AND kind IN ('rename_file', 'move_file') AND created_at >= ?3
+                 AND NOT {MADE_IN_APP_SQL})"
+        ),
+        params![file_id, op.op_id, op.created_at],
+        |r| r.get(0),
+    )
 }
