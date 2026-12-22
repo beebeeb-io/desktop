@@ -19,7 +19,7 @@ impl StateDb {
     ///
     /// The engine's connection is shared by the sync tick, the transfers and the Cloud Files callbacks too, so the pages
     /// their queries read stay cached as well: this connection's cache can grow to the whole limit (the DB plus an
-    /// eighth, at most 128 MiB) and stays there. That is the memory bound D2 accepts.
+    /// eighth, at most 32 MiB) and stays there. That is the memory bound D2 accepts.
     pub fn fit_page_cache(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
