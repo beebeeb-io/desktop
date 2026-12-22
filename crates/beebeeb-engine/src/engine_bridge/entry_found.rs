@@ -22,6 +22,34 @@ pub(crate) fn item_id_of(db: &StateDb, identity: &str) -> Result<String, rusqlit
     Ok(identity.to_string())
 }
 
+/// What an identity that nothing here knows stands for by its place ([`item_by_place`]).
+#[derive(Debug, Clone)]
+pub(crate) enum ByPlace {
+    /// Not such an identity, or the place does not say whose it is.
+    No,
+    /// It may be this place's item; not certain before one whole walk ended.
+    Later,
+    Item(FileEntry),
+}
+
+/// Up to 0.8.20 a file sent from this PC could keep a throwaway id on its placeholder: no row, alias or upload knows it.
+/// The one live file whose entry is at that place (`rel`, on disk) is the item then. Not the original of a kept copy,
+/// whose item is gone. Not before `places_known` either: under an older version a rename elsewhere may have given that
+/// path to a row whose own entry is still at its old name, and this entry is what a purged item left.
+pub(crate) fn item_by_place(db: &StateDb, identity: &str, rel: &str) -> Result<ByPlace, rusqlite::Error> {
+    if item_id_of(db, identity)? != identity || db.get_file(identity)?.is_some() || db.is_kept_original(rel)? {
+        return Ok(ByPlace::No);
+    }
+    let mut rows = db.file_rows_at_disk(rel)?;
+    rows.retain(|row| row.status != FileStatus::Trashing);
+    match rows.pop() {
+        Some(row) if rows.is_empty() && !row.is_dir() => {
+            Ok(if db.places_known()? { ByPlace::Item(row) } else { ByPlace::Later })
+        }
+        _ => Ok(ByPlace::No),
+    }
+}
+
 /// Whether two stored paths are one place in the sync folder (Windows reads names whatever their case).
 pub(crate) fn same_place(a: &str, b: &str) -> bool {
     a.trim_matches('/').to_lowercase() == b.trim_matches('/').to_lowercase()
@@ -46,12 +74,28 @@ pub fn try_entry_place(
 
 /// Whether what is at `place` may be emptied, replaced or removed as `file_id`'s: its placeholder names that item, or it
 /// is an ordinary file, which has no name on it (its place and its content decide). Not read, or another item's: no.
+/// One with an id nothing knows is that item's when its place says so ([`item_by_place`]).
 pub fn is_items_own(db: &StateDb, place: &Path, file_id: &str) -> bool {
     match entry_identity_at(place) {
         EntryIdentity::NotPlaceholder => true,
-        EntryIdentity::Names(id) => id == file_id || item_id_of(db, &id).is_ok_and(|id| id == file_id),
+        EntryIdentity::Names(id) => {
+            id == file_id
+                || item_id_of(db, &id).is_ok_and(|id| id == file_id)
+                || is_own_by_place(db, place, &id, file_id).unwrap_or(false)
+        }
         EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
     }
+}
+
+fn is_own_by_place(db: &StateDb, place: &Path, identity: &str, file_id: &str) -> Result<bool, rusqlite::Error> {
+    let Some(row) = db.get_file(file_id)? else {
+        return Ok(false);
+    };
+    let rel = db.disk_path_of(file_id, &row.path)?;
+    let rel = rel.trim_matches('/');
+    Ok(!rel.is_empty()
+        && place.ends_with(rel)
+        && matches!(item_by_place(db, identity, rel)?, ByPlace::Item(item) if item.file_id == file_id))
 }
 
 /// Whether the placeholder at `place` names another item than `file_id`: a press on `file_id` never reaches it. A folder
@@ -191,6 +235,10 @@ pub(crate) fn entry_found(
     };
     // The row's own path in the folder as it is on disk, without the item's own line.
     let row_path = row.path.trim_matches('/');
+    // A name that could not be read is no place: nothing is concluded, and never sent over it.
+    if row_path.is_empty() {
+        return Ok(EntryFound::Later);
+    }
     let home = match row_path.rsplit_once('/') {
         Some((above, leaf)) => format!("{}/{leaf}", db.disk_path_at(above)?),
         None => row_path.to_string(),
@@ -220,7 +268,12 @@ pub(crate) fn entry_found(
     if path.file_name().and_then(|name| name.to_str()).is_none_or(is_ignored_finder_name) {
         return Ok(EntryFound::Later);
     }
+    // Windows allows no entry with this name: nothing is there, and nothing can be read there.
+    let cannot_be = |place: &str| cfg!(target_os = "windows") && !crate::follow_places::allowed(place.trim_matches('/'));
     for place in [&own, &home] {
+        if cannot_be(place) {
+            continue;
+        }
         let Some(place) = EngineBridge::placeholder_path_under(sync_root, place) else {
             continue;
         };
@@ -242,7 +295,8 @@ pub(crate) fn entry_found(
         if moved_here_to(db, &row, &rel)? {
             return Ok(EntryFound::InPlace(row));
         }
-        if db.places_known()? {
+        // An item whose name Windows refuses never had its entry there, so nobody renamed it away from it.
+        if db.places_known()? && !cannot_be(&home) {
             return Ok(EntryFound::RenamedHere(row));
         }
     }

@@ -16,7 +16,7 @@
 //! The decisions are pure and cross-platform so the macOS suite reaches them; the Windows
 //! adapters live in `windows_cf`.
 
-use crate::engine_bridge::{EntryFound, entry_found, item_id_of};
+use crate::engine_bridge::{ByPlace, EntryFound, entry_found, item_by_place, item_id_of};
 use crate::state_db::{FileStatus, GuardedRow, StateDb};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -553,6 +553,15 @@ pub fn verify_orphan(
             return Ok(false);
         }
     };
+    // An id nothing knows, at the place of a live file: that file's own entry, never an orphan.
+    match item_by_place(db, &identity, rel_path)? {
+        ByPlace::No => {}
+        ByPlace::Later => return Ok(false),
+        ByPlace::Item(_) => {
+            db.forget_unknown_orphan(rel_path)?;
+            return Ok(false);
+        }
+    }
     let identity = item_id_of(db, &identity)?;
     if matches!(
         entry_found(db, sync_root, &path, &EntryIdentity::Names(identity.clone()))?,

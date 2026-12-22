@@ -366,6 +366,20 @@ impl EngineBridge {
                 if let Some(row) = rows.iter().find(|row| row.file_id == named) {
                     return self.classify_tracked_edit(path, row.clone(), os_in_sync);
                 }
+                // An id nothing here knows: its place says which file it is.
+                let unknown = match identity {
+                    EntryIdentity::Names(id) => item_by_place(&self.db, id, rel),
+                    _ => Ok(ByPlace::No),
+                };
+                match unknown {
+                    Ok(ByPlace::Item(row)) => return self.classify_tracked_edit(path, row, os_in_sync),
+                    Ok(ByPlace::No) => {}
+                    Ok(ByPlace::Later) => return LocalPathVerdict::Skip,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "classify_local_path: whose entry a file is could not be read; skipping to be safe");
+                        return LocalPathVerdict::Skip;
+                    }
+                }
                 // Task 2191 (D12): recorded, so its bytes are never deleted unasked; the tick's retry looks at it.
                 if let Err(e) = self.db.note_untracked_orphan(rel) {
                     tracing::debug!(error = %e, "classify_local_path: could not record an untracked placeholder");
