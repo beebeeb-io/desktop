@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::state_db::PrunedRow;
+use crate::unknown_check::{Ownership, ownership};
 
 /// Whether a rename was put back since the runner last asked ([`take_put_back`]). A nudge's queue step runs beside the
 /// tick and reports nothing to it.
@@ -140,7 +141,7 @@ pub(super) fn disk_can_follow(
             Ok(_) => {}
             Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
         }
-        if crate::unknown_check::ownership(db, &entry_identity(&path), &row.file_id, &row.path) != Ownership::Own {
+        if ownership(db, &entry_identity(&path), &row.file_id, &row.path) != Ownership::Own {
             return false;
         }
         if row.is_dir {
