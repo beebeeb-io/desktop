@@ -21,6 +21,7 @@ use crate::frames::viewers::new_file::{self, Kind, NAME_INPUT, NewFile, Step};
 use crate::frames::viewers::source::{Settled, ViewerSource};
 use crate::theme::tokens::{Theme, type_};
 use crate::ui::dialog::{self, Sub};
+use crate::ui::banner;
 use crate::ui::field;
 use crate::ui::kit;
 use crate::ui::settings_dialog::{Weight, button};
@@ -346,7 +347,8 @@ pub fn card(nf: &NewFile, t: &Theme) -> El {
                 .default_button()
                 .on_press(create),
         )
-        .child(button(1, "Cancel", Weight::Quiet, t).on_press(new_file::close));
+        // Enter on the focused Cancel is Cancel's, never Create's (the Files window has no web focus).
+        .child(banner::pressable(button(1, "Cancel", Weight::Quiet, t), |s: &mut State, _: &mut Tx| new_file::close(s)));
     dialog::card(TITLE, 460.0, TITLE, Some(Sub::Wrap("Docs, Sheets or Slides")), body, foot, t)
 }
 

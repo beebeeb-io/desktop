@@ -20,7 +20,7 @@ use crate::theme::scale;
 use crate::theme::tokens::{self, type_, Theme};
 use crate::ui::dialog::{self, Sub};
 use crate::ui::settings_dialog::{button, Weight};
-use crate::ui::{field, kit, pill};
+use crate::ui::{banner, field, kit, pill};
 use crate::State;
 
 /// Whether this build offers the Office editor's way to make a file: "New document…" (DW-1520) and the
@@ -565,6 +565,11 @@ fn type_tile(kind: Kind, on: bool, x: f32, t: &Theme) -> El {
     }
 }
 
+/// Both steps' Cancel: Enter on it is its own, never the main button's (the Files window has no web focus).
+fn cancel(t: &Theme) -> El {
+    banner::pressable(button(1, "Cancel", Weight::Quiet, t), |s: &mut State, _: &mut Tx| close(s))
+}
+
 /// DW-1521: what to make.
 fn pick(nf: &NewFile, t: &Theme) -> El {
     let label = kit::label("dlg-label", "PICK A TYPE", type_::SECTION_LABEL, t.text_tertiary).w_full();
@@ -591,7 +596,7 @@ fn pick(nf: &NewFile, t: &Theme) -> El {
                 .default_button()
                 .on_press(go_on),
         )
-        .child(button(1, "Cancel", Weight::Quiet, t).on_press(close));
+        .child(cancel(t));
     dialog::card(
         "New file",
         560.0,
@@ -721,7 +726,7 @@ fn name(nf: &NewFile, t: &Theme) -> El {
                 .default_button()
                 .on_press(create),
         )
-        .child(button(1, "Cancel", Weight::Quiet, t).on_press(close));
+        .child(cancel(t));
     dialog::card(nf.kind.title(), 460.0, nf.kind.title(), None, body, foot, t)
 }
 

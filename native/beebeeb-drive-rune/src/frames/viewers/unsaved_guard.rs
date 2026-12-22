@@ -12,6 +12,7 @@ use rune::{Cx, El, Tx};
 
 use crate::State;
 use crate::theme::tokens::{self, Theme};
+use crate::ui::banner;
 use crate::ui::account_set::{self as set, Look, Size};
 use crate::ui::skin;
 
@@ -149,13 +150,17 @@ pub(crate) fn question(
         .label(format!("{discard}, destructive"));
     // Cancel stays on while a save runs: it ends the question, not the save, so a save that never answers cannot hold
     // the app open.
-    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
+    // Enter on a focused button presses THAT button: the question stands over windows without web focus too.
+    let cancel_b =
+        banner::pressable(set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t), on_cancel);
     if !saving {
         save_b = save_b.on_press_tx(on_save);
-        discard_b = discard_b.on_press_tx(on_discard);
+        discard_b = banner::pressable(discard_b, on_discard);
     }
-    // Enter presses Save in both orders.
+    // From anywhere else Enter presses Save, in both orders.
     let card = if skin::current() == skin::Skin::Mac {
+        // Cancel comes first in a sheet: the keyboard arrives on Save all the same.
+        let save_b = if saving { save_b } else { save_b.autofocus() };
         set::sheet_enter(title, 440.0, title, words, vec![cancel_b, discard_b, save_b], Some(2), t)
     } else {
         let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];

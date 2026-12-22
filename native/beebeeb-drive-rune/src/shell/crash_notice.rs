@@ -10,13 +10,13 @@
 //! text is reduced by shape on reading: a version, `main`/`other` and `<file>.rs:<line>`, never a name, path,
 //! email, key or token.
 
-use rune::{Cx, El, el, row};
+use rune::{Cx, El, Tx, el, row};
 
 use crate::State;
 use crate::log_file::crash::{self, CrashRecord};
 use crate::theme::tokens;
 use crate::ui::toast::{self, Lead};
-use crate::ui::{global_icons, kit};
+use crate::ui::{banner, global_icons, kit};
 
 pub const WORDS: &str = "Beebeeb closed unexpectedly last time";
 
@@ -79,7 +79,6 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .press(t.press)
         .focusable(true)
         .center()
-        .on_press(send)
         .child(kit::label(
             "crash-notice-send-text",
             "Send a report",
@@ -96,7 +95,6 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .press(t.press)
         .focusable(true)
         .center()
-        .on_press(dismiss)
         .child(kit::glyph(
             "crash-notice-dismiss-icon",
             &global_icons::CLOSE,
@@ -107,8 +105,8 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .key("crash-notice-buttons")
         .center_y()
         .gap(3.0)
-        .child(send_button)
-        .child(dismiss_button);
+        .child(banner::pressable(send_button, |s: &mut State, _: &mut Tx| send(s)))
+        .child(banner::pressable(dismiss_button, |s: &mut State, _: &mut Tx| dismiss(s)));
     window.child(
         // Two toast lines above a toast's own place: it stands until pressed, above the late-password notice's line.
         row()

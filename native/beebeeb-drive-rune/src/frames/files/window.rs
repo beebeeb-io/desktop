@@ -6,7 +6,7 @@ use super::{select_bar, toolbar};
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{self, Theme};
-use crate::ui::{button, caption, empty, file_list, kit, menu, status_line, toast};
+use crate::ui::{banner, button, caption, empty, file_list, kit, menu, status_line, toast};
 use crate::State;
 use rune::{col, el, row, Cx, El, Tx};
 
@@ -174,17 +174,19 @@ fn toast_button(
 ) -> El {
     let mut keys = button::keys("toast-action");
     keys.label = "toast-action-text".to_string();
-    let b = button::button(
-        keys,
-        words,
-        None,
-        button::Variant::Ghost,
-        button::Size::Sm,
-        button::ButtonState::Enabled,
-        t,
-    )
-    .label(name)
-    .on_press_tx(move |s: &mut State, tx: &mut Tx| run(s, tx));
+    let b = banner::pressable(
+        button::button(
+            keys,
+            words,
+            None,
+            button::Variant::Ghost,
+            button::Size::Sm,
+            button::ButtonState::Enabled,
+            t,
+        )
+        .label(name),
+        run,
+    );
     match shortcut {
         Some(keys) => b.shortcut_hint(keys),
         None => b,
