@@ -366,7 +366,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .child(
                     super::protected::column_headers(s, &t)
-                        .unwrap_or_else(|| list::column_headers(s.actions.sort, file_list::Fit::of_list(cx), &t)),
+                        .unwrap_or_else(|| list::column_headers(s.actions.sort, file_list::Fit::of_list(cx, &s.listing.items), &t)),
                 )
                 // A folder that could not be read says so. It never draws as an empty folder.
                 .child(match s.list_error {

@@ -28,7 +28,7 @@ const COL_GAP: f32 = 12.0;
 /// The rows, virtualised. Keys as `ui::file_list`: `rows`, `file-list`, `row-<i>` and its parts.
 pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     // The columns this list has room for, by its own width (`ui::file_list::Fit`).
-    let fit = Fit::of_list(cx);
+    let fit = Fit::of_list(cx, &s.listing.items);
     if s.skeleton() {
         let columns = super::protected::columns_of(s).unwrap_or_else(|| fit.columns());
         return skeleton_rows(&columns, s.skeleton_known(), t);
@@ -245,12 +245,13 @@ pub fn row_name(item: &DriveItem, date: &str, size: &str) -> String {
     if !size.is_empty() {
         parts.push(size.to_string());
     }
-    parts.push(match (item.shared_badges.len(), item.shared_type.as_deref()) {
-        (0, Some("Link")) => "shared by link".to_string(),
-        (0, _) => "not shared".to_string(),
-        (1, _) => "shared with 1 person".to_string(),
-        (n, _) => format!("shared with {n} people"),
-    });
+    // Nothing is said where nothing is known: a row without share facts is not "not shared".
+    match (item.shared_badges.len(), item.shared_type.as_deref()) {
+        (0, Some("Link")) => parts.push("shared by link".to_string()),
+        (0, _) => {}
+        (1, _) => parts.push("shared with 1 person".to_string()),
+        (n, _) => parts.push(format!("shared with {n} people")),
+    }
     if let Some(words) = name_shared(item.pc_status.as_deref()) {
         parts.push(words.to_lowercase());
     } else if let Some(state) = PcState::of(item.pc_status.as_deref()) {

@@ -59,6 +59,19 @@ impl Fit {
     /// Every column (the board's).
     pub const ALL: Fit = Fit { shared: true, pc: true };
 
+    /// The columns the list of `items` shows at `list_w`: as [`Fit::of`], and no Shared column while no row says
+    /// anything about sharing (an empty column would read as "not shared", which is not known).
+    pub fn of_rows(list_w: Option<f32>, items: &[DriveItem]) -> Fit {
+        if items.iter().any(|item| item.shared_type.is_some() || !item.shared_badges.is_empty()) {
+            return Fit::of(list_w);
+        }
+        let pc = Fit { shared: false, pc: true };
+        match list_w.filter(|w| *w > 0.0) {
+            Some(w) if pc.name_w(w) < NAME_MIN_W => Fit { shared: false, pc: false },
+            _ => pc,
+        }
+    }
+
     /// The columns a list `list_w` wide shows (`None`: not laid out yet, every column): Shared gives way when
     /// the name would be narrower than [`NAME_MIN_W`], then PC. Date and Size always stay.
     pub fn of(list_w: Option<f32>) -> Fit {
@@ -80,9 +93,9 @@ impl Fit {
         })
     }
 
-    /// The width of a list's `rows` (`Cx::layout_size`, the last frame's), as [`Fit::of`] reads it.
-    pub fn of_list<S>(cx: &Cx<S>) -> Fit {
-        Fit::of(cx.layout_size("rows").map(|[w, _]| w))
+    /// The width of a list's `rows` (`Cx::layout_size`, the last frame's), as [`Fit::of_rows`] reads it.
+    pub fn of_list<S>(cx: &Cx<S>, items: &[DriveItem]) -> Fit {
+        Fit::of_rows(cx.layout_size("rows").map(|[w, _]| w), items)
     }
 
     /// What the Name column has in a list `list_w` wide.
@@ -245,7 +258,7 @@ impl State {
 pub fn file_list(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     let count = s.listing.items.len();
     let t = *t;
-    let fit = Fit::of_list(cx);
+    let fit = Fit::of_list(cx, &s.listing.items);
 
     col()
         .key("rows")

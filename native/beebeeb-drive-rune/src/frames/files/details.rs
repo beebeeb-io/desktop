@@ -91,7 +91,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
     if let Some(v) = &d.versions {
         facts = facts.child(meta_row("detail-version-history", "Version history", v, true, t));
     }
-    facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    if !d.shared.is_empty() {
+        facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    }
 
     let offline = offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t);
     // `.mk-det > button.kit-btn-ghost`: as wide as the panel, words and mark in its middle, no

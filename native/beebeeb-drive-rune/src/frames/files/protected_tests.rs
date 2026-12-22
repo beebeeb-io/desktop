@@ -204,10 +204,8 @@ fn a_device_opens_what_it_backed_up_read_only() {
         info(&rt, "row-2").label.as_deref(),
         Some("Projects, changed Today, 09:28, 46 items, Chosen folder, online only")
     );
-    assert_eq!(
-        [text(&rt, "col-date"), text(&rt, "col-shared")],
-        ["Date changed", "Shared"]
-    );
+    assert_eq!(text(&rt, "col-date"), "Date changed");
+    assert!(find(&rt, "col-shared").is_none(), "no share facts in a backup, so no Shared column");
     assert!(!info(&rt, "new-btn").focusable, "New is dimmed");
     // Rename and Duplicate there: said, and the source is not asked.
     click(&mut rt, "row-1-date");

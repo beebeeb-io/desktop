@@ -465,8 +465,7 @@ pub const SECTION: Frame = Frame {
 
 const COL_DATE_W: f32 = 132.0;
 const COL_SIZE_W: f32 = 84.0;
-const COL_SHARED_W: f32 = 92.0;
-/// `.mk-cols` of Backups: Status is wider than Shared.
+/// `.mk-cols` of Backups: its Status column.
 const COL_STATUS_W: f32 = 150.0;
 const COL_PC_W: f32 = 34.0;
 /// The Status column's words (`.mk-row .t-cap`).
@@ -518,16 +517,13 @@ pub fn columns_of(s: &State) -> Option<Vec<Column>> {
     } else {
         is_root(s)
     };
-    let (date, shared, shared_w) = if root {
-        ("Last backup", "Status", COL_STATUS_W)
-    } else {
-        ("Date changed", "Shared", COL_SHARED_W)
-    };
-    let columns = [
+    // Backups says Status; a folder in one has no share facts, so no Shared column.
+    let date = if root { "Last backup" } else { "Date changed" };
+    let status = root.then(|| Column::new("shared", "Status", Width::Fixed(COL_STATUS_W)));
+    let mut columns = vec![
         Column::new("name", "Name", Width::Flex(1.0)),
         Column::new("date", date, Width::Fixed(COL_DATE_W)),
         Column::new("size", "Size", Width::Fixed(COL_SIZE_W)).align(Align::End),
-        Column::new("shared", shared, Width::Fixed(shared_w)),
         Column::new(
             "pc",
             if cfg!(target_os = "macos") { "Mac" } else { "PC" },
@@ -536,7 +532,10 @@ pub fn columns_of(s: &State) -> Option<Vec<Column>> {
             .align(Align::Center)
             .spoken(concat!("On ", beebeeb_engine::device_word!())),
     ];
-    Some(columns.to_vec())
+    if let Some(status) = status {
+        columns.insert(3, status);
+    }
+    Some(columns)
 }
 
 /// One row of a protected folder (`.mk-row`): a device, a service's folder, or what is in one.
@@ -608,30 +607,25 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
     if let Some(state) = pc_state {
         pc = pc.child(pc_glyph(format!("{k}-pc"), state, t.bg, t));
     }
-    let last = if root {
+    let last = root.then(|| {
         let cell = row().key("status-cell").w(COL_STATUS_W).min_w(0.0).center_y();
         match status {
             Some(words) => cell.child(kit::label(format!("{k}-dash"), words, STATUS, meta).truncate()),
             None => cell,
         }
-    } else {
-        row()
-            .key("shared-cell")
-            .w(COL_SHARED_W)
-            .min_w(0.0)
-            .center_y()
-            .child(kit::label(format!("{k}-dash"), "\u{2014}", type_::META_MONO, meta))
-    };
-    let cells = vec![
+    });
+    let mut cells = vec![
         kit::label(format!("{k}-date"), date, type_::META_MONO, meta)
             .w(COL_DATE_W)
             .truncate(),
         kit::label(format!("{k}-size"), size, type_::META_MONO, meta)
             .w(COL_SIZE_W)
             .align(Align::End),
-        last,
         pc,
     ];
+    if let Some(last) = last {
+        cells.insert(2, last);
+    }
     let look = RowLook {
         selected,
         ..RowLook::default()

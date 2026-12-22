@@ -23,10 +23,9 @@ pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
         (false, true) => place.to_string(),
         (true, _) => size.clone(),
     };
+    // Empty: not known. The engine's rows hold no links and no people, so nothing is claimed for them.
     let shared = if item.shared_type.is_some() {
         "Anyone with the link".to_string()
-    } else if item.shared_badges.is_empty() {
-        "Only you".to_string()
     } else {
         item.shared_badges
             .iter()
