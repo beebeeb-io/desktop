@@ -707,9 +707,13 @@ impl StateDb {
             // `Local`: no later write. The save-time presentation is split off (spec §12).
             // §9.1 (m-8): a Finder write's landing leaves a `Trashing` row in the trash until its
             // trash op finishes; it never becomes writable or evictable on the way out.
-            // Write-keyed (`?5`): other landings keep today's status.
+            // Write-keyed (`?5`): other landings keep today's status, except (0.9.3) of an item deleted here before its
+            // upload landed: it stays in the trash too, so what a person puts back at its path is a new file.
             tx.execute(
-                "UPDATE files SET status = CASE WHEN status = 'trashing' AND ?5 THEN status ELSE ?2 END,
+                "UPDATE files SET status = CASE WHEN status = 'trashing'
+                                      AND (?5 OR EXISTS (SELECT 1 FROM operation_queue
+                                                         WHERE file_id = ?1 AND kind = 'trash_file'))
+                                    THEN status ELSE ?2 END,
                                   size_bytes = ?3, modified_at = ?4
                  WHERE file_id = ?1",
                 params![
@@ -983,6 +987,36 @@ impl StateDb {
                  AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1)",
         )?
         .query_row(params![file_id], |r| r.get(0))
+    }
+    /// 0.9.3: the renames and moves still queued of `file_id` and of every folder it is in: the path the row of the
+    /// moved item has, and the new name the op gives it.
+    pub fn queued_moves_at_or_above(&self, file_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT f.parent_id FROM files f JOIN up ON f.file_id = up.id
+                  WHERE f.parent_id IS NOT NULL AND f.parent_id != '')
+             SELECT f.path, o.target_path FROM up
+             JOIN files f ON f.file_id = up.id
+             JOIN operation_queue o ON o.file_id = up.id
+             WHERE o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL",
+        )?
+        .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    }
+    /// 0.9.3: whether something of the folder `folder_id` was put on this PC: an item made or downloaded here, or a
+    /// placeholder made for it (also when it is in the Trash since).
+    pub fn has_items_put_in(&self, folder_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE parent_id = ?1
+               AND (status NOT IN ('cloud_only', 'trashing') OR local_hash IS NOT NULL
+                    OR minted_object_version_id IS NOT NULL))",
+            params![folder_id],
+            |r| r.get(0),
+        )
     }
     /// Task 2204 S0.4: `path` was vacated by a Windows rename that is still waiting to be sent
     /// (unclaimed, not parked or paused). A file there waits too: a safe save may still fold

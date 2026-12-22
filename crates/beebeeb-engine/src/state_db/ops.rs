@@ -282,13 +282,14 @@ impl StateDb {
             .optional()?;
         Ok(found.is_some())
     }
-    /// 0.9.3: whether a `TrashFile` operation for `file_id` is still to be sent: queued, backing off or paused, and not
-    /// out of attempts.
+    /// 0.9.3: whether a `TrashFile` operation for `file_id` is still to be sent: queued, backing off or waiting for a
+    /// sign-in, and not out of attempts. Any other pause (the server refused it) does not end by itself.
     pub fn has_waiting_trash(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM operation_queue
-                           WHERE file_id = ?1 AND kind = 'trash_file' AND attempts < max_attempts)",
+                           WHERE file_id = ?1 AND kind = 'trash_file' AND attempts < max_attempts
+                             AND (paused_reason IS NULL OR paused_reason = 'auth'))",
             params![file_id],
             |row| row.get(0),
         )
