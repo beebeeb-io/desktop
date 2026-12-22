@@ -50,6 +50,8 @@ pub struct EngineTraySource<C: CredentialStores> {
     live: Arc<LiveEngine<C>>,
     /// Beebeeb is in File Explorer, as the shell's tray state says ([`TraySource::follow`]).
     explorer_ready: bool,
+    /// The update on offer, as the shell's tray state says.
+    update: Option<crate::shell::update_notice::UpdateNotice>,
     storage: Arc<Mutex<StorageRead>>,
 }
 
@@ -69,6 +71,7 @@ impl<C: CredentialStores> EngineTraySource<C> {
         Self {
             live,
             explorer_ready: false,
+            update: None,
             storage: Arc::default(),
         }
     }
@@ -98,6 +101,7 @@ impl<C: CredentialStores> EngineTraySource<C> {
             local,
             storage: if ready { self.storage() } else { None },
             unreadable,
+            update: self.update.clone(),
         }
     }
 
@@ -209,6 +213,7 @@ impl<C: CredentialStores> TraySource for EngineTraySource<C> {
 
     fn follow(&mut self, shell: &TrayInputs) {
         self.explorer_ready = shell.explorer_ready;
+        self.update = shell.update.clone();
     }
 }
 

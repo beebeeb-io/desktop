@@ -12,6 +12,7 @@ use super::app::{AccountId, GateState, Session};
 use super::instance::ProfileHolder;
 use super::platform::{Platform, PlatformError};
 use super::tray::{EngineState, TrayInputs};
+use super::update_notice::UpdateNotice;
 use crate::frames::global::sync_off::SyncOff;
 use crate::frames::signin::discard_switch::Ask as DiscardAsk;
 
@@ -164,6 +165,9 @@ pub trait ShellActions: Send + Sync {
     fn stop_for_quit(&self);
     fn resume_after_cancelled_quit(&self);
     fn tray_inputs(&self) -> TrayInputs;
+    /// The update the updater offers now: part of [`Self::tray_inputs`] from here on. The updater lives in the
+    /// window's state, not in the engine.
+    fn set_update(&self, _update: Option<UpdateNotice>) {}
     fn pause_sync(&self) -> Result<(), ActionError>;
     fn resume_sync(&self) -> Result<(), ActionError>;
     /// See [`EngineActions::sync_anyway`].
@@ -229,11 +233,16 @@ pub trait ShellActions: Send + Sync {
 pub struct HostActions {
     engine: Arc<dyn EngineActions>,
     platform: Arc<dyn Platform>,
+    update: std::sync::Mutex<Option<UpdateNotice>>,
 }
 
 impl HostActions {
     pub fn new(engine: Arc<dyn EngineActions>, platform: Arc<dyn Platform>) -> HostActions {
-        HostActions { engine, platform }
+        HostActions {
+            engine,
+            platform,
+            update: Default::default(),
+        }
     }
 }
 
@@ -256,7 +265,12 @@ impl ShellActions for HostActions {
         self.engine.resume_after_cancelled_quit();
     }
     fn tray_inputs(&self) -> TrayInputs {
-        self.engine.tray_inputs()
+        let mut inputs = self.engine.tray_inputs();
+        inputs.update = self.update.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        inputs
+    }
+    fn set_update(&self, update: Option<UpdateNotice>) {
+        *self.update.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = update;
     }
     fn pause_sync(&self) -> Result<(), ActionError> {
         self.engine.pause_sync()

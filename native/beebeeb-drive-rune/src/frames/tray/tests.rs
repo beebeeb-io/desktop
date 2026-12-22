@@ -1,6 +1,7 @@
 //! Tests of the tray group: every flyout frame's words and button, what each control asks
 //! for, the keyboard, names and roles, and that a locked flyout shows no file name.
 
+use crate::shell::update_notice::UpdateNotice;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::source::{Action, BoardFixture, Changes, FRAMES, Status, TraySource, count};
@@ -353,7 +354,8 @@ fn each_status_button_does_what_the_board_says() {
         (
             "DW-1210",
             Action::RestartToUpdate,
-            &[Intent::OpenSettings, Close],
+            // M11: the press is Settings' own, and the flyout stays to say each step.
+            &[Intent::InstallUpdate],
             "Version 0.9.2 is available",
         ),
         ("DW-1214", Action::RestartToUpdate, &[Intent::OpenSettings, Close], "Update Beebeeb"),
@@ -691,7 +693,7 @@ fn the_fixture_follows_the_shells_tray_state_in_the_boards_order() {
         (with(|i| i.engine = EngineState::Offline), "DW-1206"),
         (with(|i| i.engine = EngineState::Error), "DW-1207"),
         (with(|i| i.storage_full = true), "DW-1209"),
-        (with(|i| i.update_available = true), "DW-1210"),
+        (with(|i| i.update = Some(UpdateNotice::sample())), "DW-1210"),
         (with(|i| i.locked = true), "DW-1211"),
         (with(|i| i.explorer_ready = false), "DW-1215"),
         (
@@ -714,7 +716,7 @@ fn the_fixture_follows_the_shells_tray_state_in_the_boards_order() {
         i.storage_full = true;
         i.engine = EngineState::Offline;
         i.conflicts = 1;
-        i.update_available = true;
+        i.update = Some(UpdateNotice::sample());
     });
     let mut inputs = all.clone();
     let mut seen = Vec::new();
@@ -724,7 +726,7 @@ fn the_fixture_follows_the_shells_tray_state_in_the_boards_order() {
         |i| i.storage_full = false,
         |i| i.engine = EngineState::Syncing,
         |i| i.conflicts = 0,
-        |i| i.update_available = false,
+        |i| i.update = None,
     ] {
         seen.push(frame_for(&inputs));
         clear(&mut inputs);
@@ -741,7 +743,7 @@ fn the_fixture_follows_the_shells_tray_state_in_the_boards_order() {
         i.engine = EngineState::Checking;
         i.storage_full = true;
         i.conflicts = 1;
-        i.update_available = true;
+        i.update = Some(UpdateNotice::sample());
     });
     assert_eq!(frame_for(&checking), "DW-1212");
     assert_eq!(

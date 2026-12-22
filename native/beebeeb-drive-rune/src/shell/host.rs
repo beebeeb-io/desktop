@@ -264,6 +264,11 @@ impl Shell {
         self.wiring.window.clone()
     }
 
+    /// The update on offer changed (`update_notice::follow`): the next [`Shell::refresh`] shows it.
+    pub(crate) fn set_update(&self, update: Option<super::update_notice::UpdateNotice>) {
+        self.actions.set_update(update);
+    }
+
     /// Asks the engine to start syncing; refused while another agent holds the profile.
     pub fn start_sync(&self) {
         if let Err(error) = self.actions.start_sync() {
@@ -695,6 +700,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     let locked = s.shell.app.gate() == super::app::GateState::Locked || s.shell.covered();
     changed |= s.signin.as_mut().is_some_and(|ui| ui.follow_print(locked));
     changed |= crate::frames::settings::poll(s, tx);
+    changed |= super::update_notice::follow(s);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
@@ -1047,6 +1053,17 @@ fn print_phrase(s: &mut State) {
         job.finish(super::platform::PrintAnswer::Failed);
         log("the print could not start");
     }
+}
+
+/// The update button outside Settings (the Files window's line, the sign-in window, the flyout): what Settings'
+/// button does, with its question about an open document's unsaved changes.
+pub(crate) fn install_update(s: &mut State) {
+    let press = match s.global.update.as_ref().map(|update| update.stage) {
+        Some(super::update_notice::Stage::Working) | None => return,
+        Some(_) => crate::frames::settings::source::Press::Restart,
+    };
+    crate::frames::settings::press_update_asking(s, press);
+    super::update_notice::follow(s);
 }
 
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished

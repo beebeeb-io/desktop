@@ -881,6 +881,9 @@ fn engine() -> Arc<Engine<MemoryCredentials>> {
     Arc::new(engine)
 }
 
+#[path = "updates_notice_tests.rs"]
+mod notice;
+
 /// The source's three methods and About on the part: without one (every test build, macOS, Linux) nothing of the
 /// updater is offered; with one, Check now and the channel go to it and About draws what it answered.
 #[test]
