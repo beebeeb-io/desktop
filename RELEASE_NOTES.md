@@ -21,7 +21,7 @@
 
 ### Bug Fixes / Hardening
 
-- **Sign-out:** signing out removes your key from this PC, but files you downloaded or opened stay on it and can be opened without signing in.
+- **Sign-out (Windows):** signing out removes your key from this PC, but files you downloaded or opened stay on it and can be opened without signing in.
 - **Names of items in the Trash:** a new file or folder with the name of one in the Trash is a new item. Before, it could stay on this computer without being sent, and deleting or renaming it could change the old one.
 - **Documents someone else saved first:** your version is kept until you choose what happens with it, also after a restart.
 - **Backups with more than one account:** the switch for Desktop, Documents and Pictures belongs to the account that turned it on. If Beebeeb cannot tell which account that was, the backup is off and its row says why: turn it on again.
