@@ -430,13 +430,24 @@ impl EngineBridge {
             .insert(path.to_path_buf(), file_id.to_string());
     }
 
-    /// 0.9.4: the entries walks found renamed or moved on this PC with no event since the last call: where each is now,
-    /// and its item, folders before what is in them. Whoever takes them sends them (R5d), after looking again: only
-    /// while [`entry_found`] still says so.
-    pub(crate) fn take_renamed_here(&self) -> Vec<(PathBuf, String)> {
-        std::mem::take(&mut *self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-            .into_iter()
+    /// 0.9.4: the entries found renamed or moved on this PC that are not sent yet: where each is now, and its item,
+    /// folders before what is in them. Whoever sends them (R5d) looks again first: only while [`entry_found`] still says
+    /// so. Each stays noted until [`Self::forget_renamed_here`], so the mover and the placeholder pass leave it alone.
+    pub(crate) fn noted_renamed_here(&self) -> Vec<(PathBuf, String)> {
+        self.renamed_here
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(path, file_id)| (path.clone(), file_id.clone()))
             .collect()
+    }
+
+    /// The rename of `file_id` to `path` is sent, or there is nothing to send.
+    pub(crate) fn forget_renamed_here(&self, path: &Path, file_id: &str) {
+        let mut noted = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if noted.get(path).is_some_and(|id| id == file_id) {
+            noted.remove(path);
+        }
     }
 
     /// 0.9.4 (R17): the live item `file_id` has no entry at its own place, and where it is instead is not certain.

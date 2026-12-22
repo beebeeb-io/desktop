@@ -165,6 +165,23 @@ fn taken_back(
     Ok(Some(Rename::Known))
 }
 
+/// Whether a move into `folder` takes an item someone shared with this person out of its share. The server always refuses
+/// that, so it is never queued: a waiting move would hold the item at the wrong place here for hours.
+fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
+    let Ok(Some(item)) = db.get_file_contract_state(file_id) else {
+        return false;
+    };
+    if !item.is_shared() {
+        return false;
+    }
+    let Some(folder) = folder else { return true };
+    match db.get_file_contract_state(folder) {
+        Ok(Some(to)) => !to.is_shared() || to.shared_root_id != item.shared_root_id,
+        // Not known: the server says.
+        Ok(None) | Err(_) => false,
+    }
+}
+
 /// The entry of `file_id` is at `target` now: the account gets its new name and folder (R5). One transaction queues the
 /// change, moves the row (a folder with everything in it) and ends its line. `check`: whether the Backups rule still
 /// has to be asked (a walk); a refused change gets a line, and the entry is moved back to its row's place.
@@ -310,7 +327,8 @@ pub(super) fn send_rename(
         .flatten();
     let read_only = matches!(db.get_file_contract_state(file_id),
         Ok(Some(contract)) if contract.is_shared() && !contract.can_write());
-    if refused.is_some() || read_only {
+    let leaves_its_share = !same_folder && leaves_its_share(db, file_id, parent_id.as_deref());
+    if refused.is_some() || read_only || leaves_its_share {
         if let Err(e) = entry_is_at(db, sync_root, target, &target_rel, file_id) {
             tracing::warn!(error = %e, "upload driver: a change that is not allowed could not be put back");
             return Rename::Later;
@@ -319,7 +337,7 @@ pub(super) fn send_rename(
         if let Some(words) = refused {
             crate::backup_protect::note_refusal(&words);
         }
-        tracing::info!(read_only, "upload driver: a rename or move that is not allowed is not sent; it is put back");
+        tracing::info!(read_only, leaves_its_share, "upload driver: a rename or move that is not allowed is not sent; it is put back");
         return Rename::Known;
     }
     let replaced: Vec<FileEntry> = db
@@ -420,20 +438,21 @@ pub(super) fn send_found_renames(bridge: &EngineBridge, sync_root: &Path, mut se
     let mut left = false;
     let mut waiting = 0usize;
     let before = sent;
-    for (path, file_id) in bridge.take_renamed_here() {
+    for (path, file_id) in bridge.noted_renamed_here() {
         if sent >= MAX_RENAMES_PER_SCAN || bridge.is_stopping() {
             left = true;
-            bridge.note_renamed_here(&path, &file_id);
-            continue;
+            break;
         }
         match send_found(bridge, sync_root, &path) {
             Rename::Sent => sent += 1,
             Rename::Known | Rename::Stale => {}
+            // Stays noted.
             Rename::Later => {
                 waiting += 1;
-                bridge.note_renamed_here(&path, &file_id);
+                continue;
             }
         }
+        bridge.forget_renamed_here(&path, &file_id);
     }
     if sent > before || waiting > 0 {
         tracing::info!(sent = sent - before, waiting, left, "enumeration scan: renames made on this PC");

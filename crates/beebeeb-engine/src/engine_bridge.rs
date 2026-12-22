@@ -89,7 +89,7 @@ pub struct EngineBridge {
     /// reason: content unknown, then base unknown. A hold made between passes (a file's close) is counted
     /// in the next pass's line.
     newly_held: [std::sync::atomic::AtomicUsize; 2],
-    /// 0.9.4: entries a walk found renamed on this PC ([`Self::take_renamed_here`]): where each is, and its item.
+    /// 0.9.4: entries a walk found renamed on this PC ([`Self::noted_renamed_here`]): where each is, and its item.
     renamed_here: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>>,
     /// 0.9.4: items an event left without an entry at their own place, each with where the event took it
     /// ([`Self::note_without_entry`]).

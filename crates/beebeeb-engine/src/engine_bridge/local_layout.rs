@@ -4,7 +4,7 @@ use super::*;
 
 impl EngineBridge {
     /// 0.9.4: the items with an entry that was renamed or moved on this PC and is not sent yet
-    /// ([`Self::take_renamed_here`]): their entry is at another place than their row's, and no new one is made for them.
+    /// ([`Self::noted_renamed_here`]): their entry is at another place than their row's, and no new one is made for them.
     pub(crate) fn renamed_here_ids(&self) -> HashSet<String> {
         let renamed = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         renamed.values().cloned().collect()
