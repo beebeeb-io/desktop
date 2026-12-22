@@ -76,9 +76,12 @@
       Push "$APPDATA\${BB_FOLDER}"
       Call un.BbDeleteExceptCopies
       RMDir /r "$LOCALAPPDATA\${BB_FOLDER}"
-      ; the real app's temp copies sit directly in %TEMP% and cannot be told apart from other programs' files: only the
-      ; test build has a folder of its own there
-      !if "${BB_FOLDER}" != "beebeeb"
+      ; files opened from the Files window that have no place in the Beebeeb folder: in %TEMP%\beebeeb-open, a name both
+      ; builds use, so only the real app's uninstall removes it. The real app's other temp copies sit directly in %TEMP%
+      ; and cannot be told apart from other programs' files; the test build has a folder of its own there
+      !if "${BB_FOLDER}" == "beebeeb"
+        RMDir /r "$TEMP\beebeeb-open"
+      !else
         RMDir /r "$TEMP\${BB_FOLDER}"
       !endif
       ; staging inside the install folder

@@ -128,7 +128,7 @@ have not run):**
    printed `ok` (`test result: ok. 78 passed; 0 failed`). Not yet run on the lead's PC or the build VM.
 
 Prove the checker can fail before trusting it: run step 4 with `-Version 9.9.9` (must print `FAIL  uninstall entry:
-DisplayVersion` and exit 1), and step 7 while the app is still installed (must fail 5 of 6).
+DisplayVersion` and exit 1), and step 7 while the app is still installed (must fail 5 of 7).
 
 What a silent uninstall leaves, on purpose. Measured after a signed-out start: the settings file
 `%APPDATA%\beebeeb-test\desktop.toml` and the install-location key `HKCU\Software\beebeeb\Beebeeb Test` (the 0.8.25
@@ -250,9 +250,10 @@ Variants, each a full run from step 3 (uninstall "Beebeeb Test" first, keep `$da
   `& "$work\site\Beebeeb_0.9.0_x64-setup.exe" /P /R /UPDATE` by hand): same assertions.
 - **B3, from an MSI install:** in step 3 build with `--bundles msi`, install the `.msi`; expected: one UAC prompt
   (the MSI is removed), then a per-user install; `verify-install.ps1` must still report exactly one uninstall
-  entry. Turn "Start at login" on in the 0.8.25 app first: afterwards
-  `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).'Beebeeb Test'` must name the per-user exe
-  with `--autostart`.
+  entry. Start at login can only be checked with the release identity on both sides: the two test builds' programs have
+  different names, so the value is left alone. Turn it on in the 0.8.25 app first; afterwards
+  `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).Beebeeb` must name the per-user exe with
+  `--autostart`.
 - **B4, the bridge** (after the `main` lane has built 0.8.25 from
   `docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`): write the manifest to `desktop\v2\stable.json`, sign it
   (`bun run tauri signer sign`), keep a `desktop\latest.json` that still says 0.8.25; expected: the server shows
