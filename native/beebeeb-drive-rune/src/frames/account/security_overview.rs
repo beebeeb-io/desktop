@@ -172,7 +172,11 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
     // this computer (a passkey on a Mac) is still left; the line says so, and the To do group does not list it.
     let left = of - ok;
     let here = factors.iter().filter(|f| can_fix(f, source)).count();
+    // All that was told is done, but a step was left out: that is not "nothing to do".
+    let told = |kind| factors.iter().any(|f| f.kind == kind);
+    let whole = told(FactorKind::RecoveryPhraseSaved) && told(FactorKind::Sessions);
     let mut says = match left {
+        0 if !whole => "Nothing left of the steps Beebeeb can check.".to_string(),
         0 => "Nothing to do.".to_string(),
         1 => "One thing left to do.".to_string(),
         n => format!("{} things left to do.", count_in_words(n)),
@@ -182,7 +186,8 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
         1 => says.push_str(" One can't be done in this app."),
         n => says.push_str(&format!(" {} can't be done in this app.", count_in_words(n))),
     }
-    // A progress ring of the steps done, with a check inside when all are, a small shield while some are left.
+    // A progress ring of the steps done, with a check inside when all are, a small shield while some are left
+    // or not known.
     let ring = el()
         .key("summary-security-symbol")
         .a11y_hidden()
@@ -191,7 +196,7 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
         .child(set::ring("summary-security-ring", 40.0, 3.0, ok as f32 / of as f32, t.text, t).absolute(0.0, 0.0))
         .child(kit::glyph(
             "summary-security-mark",
-            if ok == of { &ic::CHECK } else { &ic::SHIELD },
+            if ok == of && whole { &ic::CHECK } else { &ic::SHIELD },
             18.0,
             t.text,
         ));

@@ -731,7 +731,10 @@ fn a_step_beebeeb_left_out_is_not_counted_as_done() {
     }
     let rt = page_knowing(three_of_three, false);
     assert_eq!(says(&rt, "summary-security-title"), "3 of 3 security steps done");
-    assert_eq!(says(&rt, "summary-security-line"), "Nothing to do.");
+    assert_eq!(
+        says(&rt, "summary-security-line"),
+        "Nothing left of the steps Beebeeb can check."
+    );
     let text = every_text(&rt);
     for never in ["of 7", "Every device is recognized"] {
         assert!(!text.contains(never), "says {never:?}");
