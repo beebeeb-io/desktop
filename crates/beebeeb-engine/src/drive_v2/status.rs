@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::dto::DriveItem;
+use crate::engine_bridge::{FileNotSent, NotSentHere};
 use crate::state_db::{FileEntry, HeldEdits, UnsentChange};
 use crate::transfer_progress::{ActiveTransferDto, Direction};
 

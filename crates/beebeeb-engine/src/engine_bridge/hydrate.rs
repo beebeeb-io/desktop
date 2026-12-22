@@ -140,7 +140,7 @@ impl EngineBridge {
         let path = entry
             .ok_or_else(|| anyhow::anyhow!("no state.db row for {file_id}"))?
             .path;
-        let place = local_file_path_under_sync_root(sync_root, &path)?;
+        let place = try_entry_place(&self.db, sync_root, file_id, &path)?;
         let seen = PlaceSeen::take_async(&place).await?;
         if self.place_holds_an_unsent_change(file_id, &place, true, false)? {
             tracing::warn!("hydrate refused: the local file holds a change that is not sent");
@@ -179,6 +179,9 @@ impl EngineBridge {
         // only copy. It refuses, and the file keeps its bytes. A Finder fetch (macOS) writes
         // to the extension's own staging copy, never there.
         let in_sync_folder = self.dest_is_files_sync_folder_place(file_id, dest_path, allowed_roots)?;
+        if in_sync_folder {
+            self.refuse_another_items(dest_path, file_id)?;
+        }
         // Dm-72: on a Mac the bytes of a Finder fetch become the file's one copy on this computer (Finder's). Not
         // while a change of the file's own is on its way out (a held Finder write, a queued upload): its landing
         // records the content.

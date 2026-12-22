@@ -892,13 +892,15 @@ impl EngineBridge {
                     .file_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("hydrate operation missing file_id"))?;
-                let dest = if let Some(target_path) = op.target_path.as_deref() {
-                    local_file_path_under_sync_root(sync_root, target_path)?
-                } else if let Some(entry) = self.db.get_file(file_id)? {
-                    local_file_path_under_sync_root(sync_root, &entry.path)?
-                } else {
+                // The op names a path of the row's side; the file is written where the item's entry is.
+                let target = match op.target_path.clone() {
+                    Some(target) => Some(target),
+                    None => self.db.get_file(file_id)?.map(|entry| entry.path),
+                };
+                let Some(target) = target else {
                     return Err(anyhow::anyhow!("hydrate operation target missing from state").into());
                 };
+                let dest = try_entry_place(&self.db, sync_root, file_id, &target)?;
                 // Task 2523 (review P1-1): a re-download of a copy behind its version writes only into the file's own
                 // place, where the hydrate's guards look. A destination the row has left (moved since it was queued)
                 // may hold the person's file at the old name: the re-download is dropped, never written there.

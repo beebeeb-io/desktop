@@ -54,6 +54,61 @@ pub fn is_items_own(db: &StateDb, place: &Path, file_id: &str) -> bool {
     }
 }
 
+/// Whether the placeholder at `place` names another item than `file_id`: a press on `file_id` never reaches it. A folder
+/// that names one no longer in the account is not another's: a live folder can have taken the place of a trashed one.
+pub(crate) fn names_another(db: &StateDb, place: &Path, file_id: &str) -> Result<bool, rusqlite::Error> {
+    let EntryIdentity::Names(id) = entry_identity_at(place) else {
+        return Ok(false);
+    };
+    let id = item_id_of(db, &id)?;
+    if id == file_id {
+        return Ok(false);
+    }
+    let live = db.get_file(&id)?.is_some_and(|row| row.status != FileStatus::Trashing);
+    Ok(live || !place.is_dir())
+}
+
+/// `rows` with the path each one's entry has on disk, for a pass that lists the folder. A row whose path another item's
+/// entry still has is left out: what the pass would read there is not this row's.
+pub(crate) fn rows_where_they_are(
+    db: &StateDb,
+    mut rows: Vec<(FileEntry, bool)>,
+) -> Result<Vec<(FileEntry, bool)>, rusqlite::Error> {
+    if !db.any_moved_place()? {
+        return Ok(rows);
+    }
+    let mut lines = HashMap::new();
+    for (line, row) in db.due_moved_places(i64::MAX, usize::MAX)? {
+        lines.insert(line.file_id, db.disk_path_of(&row.file_id, &row.path)?);
+    }
+    let taken: HashSet<String> = lines.values().map(|place| place.trim_matches('/').to_lowercase()).collect();
+    // One lookup per folder, not per row.
+    let mut folders: HashMap<String, String> = HashMap::new();
+    for (row, _) in &mut rows {
+        if let Some(place) = lines.get(&row.file_id) {
+            row.path.clone_from(place);
+            continue;
+        }
+        let rel = row.path.trim_matches('/').to_string();
+        let (above, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
+        if !above.is_empty() {
+            let on_disk = match folders.get(above) {
+                Some(on_disk) => on_disk.clone(),
+                None => {
+                    let on_disk = db.disk_path_at(above)?;
+                    folders.insert(above.to_string(), on_disk.clone());
+                    on_disk
+                }
+            };
+            row.path = format!("{}/{name}", on_disk.trim_matches('/'));
+        }
+    }
+    rows.retain(|(row, _)| {
+        lines.contains_key(&row.file_id) || !taken.contains(&row.path.trim_matches('/').to_lowercase())
+    });
+    Ok(rows)
+}
+
 fn names_item(db: &StateDb, identity: &EntryIdentity, file_id: &str) -> Result<bool, rusqlite::Error> {
     Ok(match identity {
         EntryIdentity::Names(id) => id == file_id || item_id_of(db, id)? == file_id,

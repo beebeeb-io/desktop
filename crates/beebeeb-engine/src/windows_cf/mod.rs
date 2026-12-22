@@ -1485,7 +1485,9 @@ pub fn reconcile_placeholder_state_with(
     // `file_overview_rows` pairs each row with its EFFECTIVE-pinned flag, computed
     // with the same predicate the in-app "Files" tab uses — exactly the current
     // pin truth we must diff the OS-reported pin against.
-    let rows = match db.file_overview_rows() {
+    // Listed where each entry is on disk (`state_db::moved_places`).
+    let rows = db.file_overview_rows().and_then(|rows| crate::engine_bridge::rows_where_they_are(db, rows));
+    let rows = match rows {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "reconcile_placeholder_state: could not list files");
@@ -1761,7 +1763,9 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         if rel.is_empty() {
             continue;
         }
-        let local_path = sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Some(local_path) = crate::engine_bridge::entry_place(bridge.db(), sync_root, file_id, rel) else {
+            continue;
+        };
         // Skip placeholders that don't exist on disk yet. They will be
         // minted by `refresh_placeholders` (which runs before this pass) and
         // will be stamped on the next tick once they appear.
@@ -1791,6 +1795,10 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
                 continue;
             }
             checked += 1;
+            // Another item's bytes are never recorded as this one's.
+            if !crate::engine_bridge::is_items_own(bridge.db(), &local_path, file_id) {
+                continue;
+            }
             match placeholders::promote_fetched_content(bridge.db(), file_id, &local_path) {
                 Ok(true) => {
                     in_sync_seen()

@@ -79,7 +79,8 @@ impl StateDb {
             .flatten();
         let copy = match row {
             Some((_, true)) => payload.as_deref().map(PathBuf::from),
-            Some((rel, false)) => path_of(&rel),
+            // Where its entry is: a folder above it may still wait to be moved.
+            Some((rel, false)) => path_of(&super::moved_places::disk_path_conn(&tx, &file_id, &rel)?),
             None => None,
         };
         let Some(path) = copy else {

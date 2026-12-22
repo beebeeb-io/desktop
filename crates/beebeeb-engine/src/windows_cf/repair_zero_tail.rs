@@ -109,7 +109,7 @@ pub fn repair_all(db: &StateDb, sync_root: &Path, stop: &dyn Fn() -> bool) -> ru
             break;
         }
         pass.looked_at += 1;
-        let Some(place) = crate::engine_bridge::EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+        let Some(place) = crate::engine_bridge::entry_place(db, sync_root, &row.file_id, &row.path) else {
             pass.fine += 1;
             continue;
         };

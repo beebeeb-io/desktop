@@ -455,7 +455,7 @@ pub(crate) async fn check_unknown_content(bridge: &EngineBridge, sync_root: &Pat
         {
             continue;
         }
-        let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+        let Some(path) = entry_place(&bridge.db, sync_root, &row.file_id, &row.path) else {
             continue;
         };
         if !wholly_on_disk(&path) {
@@ -514,7 +514,7 @@ pub(crate) async fn check_unknown_before_freeing(
         .filter(|(file_id, _, _)| matches!(bridge.db.is_unknown_content(file_id), Ok(true)))
         .filter(|(file_id, _, _)| !unknown_skipped(sync_root, file_id, now, false))
         .filter_map(|(file_id, rel, _)| {
-            let path = local_file_path_under_sync_root(sync_root, rel).ok()?;
+            let path = entry_place(&bridge.db, sync_root, file_id, rel)?;
             wholly_on_disk(&path).then_some((file_id.as_str(), rel.as_str(), path))
         })
         .collect();
@@ -699,13 +699,14 @@ fn settle_ended_downloads(bridge: &EngineBridge, sync_root: &Path) {
         if in_flight(&row.file_id) {
             continue;
         }
-        let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+        let Some(path) = entry_place(&bridge.db, sync_root, &row.file_id, &row.path) else {
             continue;
         };
         if matches!(
             crate::windows_cf::placeholders::placeholder_local_entry(&path),
             LocalEntry::Unreadable
-        ) {
+        ) || matches!(names_another(&bridge.db, &path, &row.file_id), Ok(true) | Err(_))
+        {
             continue;
         }
         let whole = crate::windows_cf::placeholders::fully_on_disk(&path);

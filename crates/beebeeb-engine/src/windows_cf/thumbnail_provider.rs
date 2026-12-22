@@ -241,7 +241,14 @@ fn resolve_file_id_for_path(path: &str) -> Option<(u64, String)> {
         return None;
     }
 
-    let entry = bridge.db().get_file_by_path(&rel_str).ok().flatten()?;
+    // 0.9.4: the item the placeholder names, else the one whose entry is there (`state_db::moved_places`).
+    if let crate::unknown_check::EntryIdentity::Names(id) = crate::unknown_check::entry_identity_at(p)
+        && let Ok(id) = crate::engine_bridge::item_id_of(bridge.db(), &id)
+        && matches!(bridge.db().get_file(&id), Ok(Some(_)))
+    {
+        return Some((bridge.generation_id(), id));
+    }
+    let entry = bridge.db().get_file_by_disk_path(&rel_str).ok().flatten()?;
     Some((bridge.generation_id(), entry.file_id))
 }
 
