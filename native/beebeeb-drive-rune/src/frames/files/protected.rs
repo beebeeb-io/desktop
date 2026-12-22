@@ -86,7 +86,7 @@ pub const REBUILT_WORDS: &str = concat!(
     ". Nothing was lost; your files are on the server."
 );
 
-/// What the window says once to a person whose 0.8.x became this app.
+/// What the window says once to a person whose 0.8.x became this app, in the same banner (`Ui::rebuilt`).
 pub const NEW_APP_WORDS: &str = "This is the new Beebeeb for Windows. Your files, your Beebeeb folder and your settings \
                                  are where they were. Nothing was moved.";
 
@@ -129,8 +129,7 @@ pub struct Ui {
     told: Option<(u64, Option<String>)>,
     /// When the source was last told.
     told_at: Option<std::time::Instant>,
-    /// The "local file list was rebuilt" words, or [`NEW_APP_WORDS`], taken from the source once and shown until
-    /// Dismiss (the engine says
+    /// The "local file list was rebuilt" words, taken from the source once and shown until Dismiss (the engine says
     /// it once per move, so it is gone after a restart too).
     pub rebuilt: Option<String>,
 }
