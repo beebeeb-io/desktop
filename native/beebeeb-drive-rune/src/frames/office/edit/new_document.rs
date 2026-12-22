@@ -343,9 +343,11 @@ pub fn card(nf: &NewFile, t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            button(0, if creating { "Creating\u{2026}" } else { "Create" }, Weight::Primary, t)
-                .default_button()
-                .on_press(create),
+            banner::pressable(
+                button(0, if creating { "Creating\u{2026}" } else { "Create" }, Weight::Primary, t),
+                |s: &mut State, _: &mut Tx| create(s),
+            )
+            .default_button(),
         )
         // Enter on the focused Cancel is Cancel's, never Create's (the Files window has no web focus).
         .child(banner::pressable(button(1, "Cancel", Weight::Quiet, t), |s: &mut State, _: &mut Tx| new_file::close(s)));

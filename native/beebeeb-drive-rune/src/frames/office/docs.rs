@@ -833,7 +833,7 @@ fn window_with(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: &DocBody, pics: &Pic
         .min_h(0.0)
         .w_full()
         .child(row().key("body").w_full().h_full().child(side_bar).child(main));
-    if let Some(over) = viewers::office_over::over(ui, &t) {
+    if let Some(over) = viewers::office_over::over(ui, cx, &t) {
         under = under.child(over);
     }
     if let Some(words) = &ui.toast {

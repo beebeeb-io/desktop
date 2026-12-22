@@ -824,7 +824,7 @@ fn window_with(
     // What is open over the deck (the command search, the question before leaving, About) and the window's notice
     // are drawn here as over a document: without them Ctrl+K opened a search nobody could see, which then held the
     // keys.
-    if let Some(over) = viewers::office_over::over(ui, &t) {
+    if let Some(over) = viewers::office_over::over(ui, cx, &t) {
         under = under.child(over);
     }
     if let Some(words) = &ui.toast {

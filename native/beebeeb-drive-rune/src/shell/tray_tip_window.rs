@@ -104,6 +104,8 @@ fn dismiss(s: &mut TipState, _tx: &mut Tx) {
 
 pub fn view(_s: &TipState, cx: &mut Cx<TipState>) -> El {
     crate::ui::focus::install(cx);
+    // Enter presses "Got it" while it has the keyboard, as Space does.
+    cx.web_focus();
     let t = tokens::theme(crate::theme::dark(cx));
     col()
         .key("tray-tip")

@@ -7,7 +7,7 @@
 //! Rules live in [`OfficeState`] (the host maps the engine's answer to it at O-CP3); the window only binds.
 //! DW-1556's "THE REASON LINE IS ONE OF" card is a design note and is not drawn (board fix DW-1556).
 
-use rune::{Color, Cx, El, Icon, TextStyle, col, el, row};
+use rune::{Color, Cx, El, Icon, TextStyle, Tx, col, el, row};
 
 use crate::theme::scale::{self as sc, space};
 use crate::State;
@@ -18,7 +18,7 @@ use crate::theme::icons;
 use crate::theme::tokens::{self, Theme, type_};
 use crate::ui::button::{self, ButtonState, Size, Variant};
 use crate::ui::view_state::{self, ViewState};
-use crate::ui::{caption, kit, sidebar};
+use crate::ui::{banner, caption, kit, sidebar};
 
 // ---------------------------------------------------------------------------
 // The rules
@@ -284,7 +284,7 @@ fn viewer_bar(t: &Theme) -> El {
         )
         .child(el().key("vbar-gap").grow(1.0))
         .child(
-            ui_button("elsewhere", OPEN_ELSEWHERE, true, t).on_press(|s: &mut State| {
+            banner::pressable(ui_button("elsewhere", OPEN_ELSEWHERE, true, t), |s: &mut State, _: &mut Tx| {
                 if let Some(ui) = viewers::ui(s) {
                     ui.intent(Intent::OpenInAnotherApp);
                 }
@@ -298,14 +298,14 @@ pub fn failure_panel(body: &StateBody, t: &Theme) -> El {
     let reason = body.state.reason_line().unwrap_or_default();
     let why = format!("{reason}. {NOT_CHANGED}");
     let retry = body.state.try_again_shown().then(|| {
-        view_state::try_again("empty", t).on_press(|s: &mut State| {
+        banner::pressable(view_state::try_again("empty", t), |s: &mut State, _: &mut Tx| {
             // A file in a renderer is opened again by its source (`viewers::office_try_again`).
             viewers::office_try_again(s);
         })
     });
     let mut actions = row().key("empty-actions").gap(space::S8).center_y();
     if body.state.open_elsewhere_offered(body.kept) {
-        actions = actions.child(ui_button("empty-btn-1", OPEN_ELSEWHERE, false, t).on_press(|s: &mut State| {
+        actions = actions.child(banner::pressable(ui_button("empty-btn-1", OPEN_ELSEWHERE, false, t), |s: &mut State, _: &mut Tx| {
             if let Some(ui) = viewers::ui(s) {
                 ui.intent(Intent::OpenInAnotherApp);
             }
@@ -313,7 +313,7 @@ pub fn failure_panel(body: &StateBody, t: &Theme) -> El {
     } else {
         actions = actions
             .child(kit::label("empty-keep-first", KEEP_FIRST, SUB, t.text_secondary))
-            .child(ui_button("empty-keep", KEEP_ACTION, false, t).on_press(|s: &mut State| {
+            .child(banner::pressable(ui_button("empty-keep", KEEP_ACTION, false, t), |s: &mut State, _: &mut Tx| {
                 if let Some(ui) = viewers::ui(s) {
                     ui.intent(Intent::KeepOffline);
                 }

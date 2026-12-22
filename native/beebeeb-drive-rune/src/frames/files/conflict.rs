@@ -240,10 +240,11 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
     let keep_there = format!("Keep {}'s", conflict.there.device);
     let foot = col()
         .child(
-            settings_dialog::button(0, "Keep both", Weight::Primary, &t)
-                .w_full()
-                .default_button()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.keep_version(Keep::Both, tx)),
+            banner::pressable(
+                settings_dialog::button(0, "Keep both", Weight::Primary, &t).w_full(),
+                |s: &mut State, tx: &mut Tx| s.keep_version(Keep::Both, tx),
+            )
+            .default_button(),
         )
         // `.flex-1` between the default and the other answers: one more gap.
         .child(el().key("dlg-foot-gap").h(0.0))

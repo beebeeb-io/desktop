@@ -592,9 +592,8 @@ fn pick(nf: &NewFile, t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            button(0, "Continue", Weight::Primary, t)
-                .default_button()
-                .on_press(go_on),
+            banner::pressable(button(0, "Continue", Weight::Primary, t), |s: &mut State, _: &mut Tx| go_on(s))
+                .default_button(),
         )
         .child(cancel(t));
     dialog::card(
@@ -722,9 +721,8 @@ fn name(nf: &NewFile, t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            button(0, "Create file", Weight::Primary, t)
-                .default_button()
-                .on_press(create),
+            banner::pressable(button(0, "Create file", Weight::Primary, t), |s: &mut State, _: &mut Tx| create(s))
+                .default_button(),
         )
         .child(cancel(t));
     dialog::card(nf.kind.title(), 460.0, nf.kind.title(), None, body, foot, t)

@@ -150,11 +150,12 @@ pub(crate) fn question(
         .label(format!("{discard}, destructive"));
     // Cancel stays on while a save runs: it ends the question, not the save, so a save that never answers cannot hold
     // the app open.
-    // Enter on a focused button presses THAT button: the question stands over windows without web focus too.
+    // Enter on a focused button presses THAT button: the question stands over windows without web focus too. Save
+    // is one as well: on a Mac, Tab reaches only the buttons that hear their own keys.
     let cancel_b =
         banner::pressable(set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t), on_cancel);
     if !saving {
-        save_b = save_b.on_press_tx(on_save);
+        save_b = banner::pressable(save_b, on_save);
         discard_b = banner::pressable(discard_b, on_discard);
     }
     // From anywhere else Enter presses Save, in both orders.

@@ -699,9 +699,8 @@ fn new_folder(s: &State, new: &NewFolder, t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            settings_dialog::button(0, "Create", Weight::Primary, t)
-                .default_button()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.create_folder(tx)),
+            banner::pressable(settings_dialog::button(0, "Create", Weight::Primary, t), State::create_folder)
+                .default_button(),
         )
         // Enter on the focused Cancel is Cancel's, never Create's (the Files window has no web focus).
         .child(banner::pressable(
@@ -856,6 +855,8 @@ fn move_to(m: &MoveTo, t: &Theme) -> El {
             .focusable(true)
             // The keyboard arrives here, not on the path's links: Enter is Move.
             .autofocus()
+            // Its keys are the dialog's (`dialog_key`). On a Mac, Tab stops only at what has a key handler of its own.
+            .on_key(|_: &mut State, _: &KeyEvent, _: &mut Tx| false)
             .no_focus_ring()
             .w_full()
             .radius(radius::LG)
@@ -888,9 +889,7 @@ fn move_to(m: &MoveTo, t: &Theme) -> El {
         // The items are in that folder already.
         primary.opacity(0.4).disabled(true)
     } else {
-        let primary = primary
-            .default_button()
-            .on_press_tx(|s: &mut State, tx: &mut Tx| s.commit_move(tx));
+        let primary = banner::pressable(primary, State::commit_move).default_button();
         // A folder without folders has no list to arrive on.
         if m.choices.is_empty() { primary.autofocus() } else { primary }
     };
