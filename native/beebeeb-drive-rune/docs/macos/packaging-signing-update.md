@@ -22,7 +22,7 @@ scripts and `sign-macos-updater-artifact.yml`. This is the macOS phase's packagi
 | §5 git mv `src-tauri/entitlements.plist` → `packaging/macos/entitlements.plist` | the containing app's entitlements, each named | 1 |
 | §5 git mv `src-tauri/icons/icon.icns` → `packaging/macos/icon.icns` | the app icon | 1 |
 | §5 `src-tauri/tauri.macos.conf.json` | the macOS windows and the menu-bar icon (and, from `tauri.conf.json`, the bundle values) | 2 |
-| §5 `src-tauri/src/update_window.rs` (macOS install path) | a Mac never installs in place | 3 |
+| §5 `src-tauri/src/update_window.rs` (macOS install path) | 0.8.x never installed in place; the native app does | 3 |
 | §5 `src-tauri/src/mac_update_tests.rs` | 3 tests | 3, 8 |
 | §5 `src-tauri/src/keychain_isolation_tests.rs` | 2 tests | 7, 8 |
 | §4 `.github/workflows/sign-macos-updater-artifact.yml` | the updater artefact's signing in CI | 5 |
@@ -73,18 +73,21 @@ From `src-tauri/tauri.macos.conf.json` (the census row) and `src-tauri/tauri.con
 
 ## 3. Updates on a Mac
 
-1. **Never in place** (task 2176): the App Sandbox denies replacing the running bundle, so an in-place install can only fail after the
-   download. A Mac is offered a download instead (two-surface spec §0 ruling 5). Both install commands refuse first, before they touch
-   the updater, with `update_install_unsupported: Beebeeb on a Mac downloads updates and cannot install them in place.`
-   (`in_app_install_refusal`, `src-tauri/src/update_window.rs:468`); a caller tells a refusal from a failure by the code. Only those
-   two commands install; the update loop never downloads, it only announces (`update-available`).
+1. **One press installs** (epic drive-mac-093). The App Sandbox still denies the app replacing its own bundle (task 2176), so
+   the app does not: it hands the verified archive, as an open file, to its bundled service
+   `Contents/XPCServices/<app id>.update-install.xpc` (`native/beebeeb-update-install`, no sandbox), which checks it again, waits
+   for the app to quit, swaps the two apps and starts the new one with `--updated-from <version>`, or the old one with
+   `--update-refused <code>`. "Restart to update" downloads, checks the signature, stops sync, hands over and quits
+   (`engine_host/settings/updates_mac.rs`). Before anything is stopped it refuses when the app runs translocated or from the
+   disk image, its folder cannot be written, a document has unsaved edits, or files are still uploading; nothing is dropped.
+   After a refusal the way out is beebeeb.io/download. A channel downgrade is never installed on a Mac
+   (`update_install_unsupported`). 0.9.2 and earlier have no installer: going from them to a newer version is a download by hand.
 2. **One install at a time** and the rest of the install machine moved to `crates/beebeeb-updater` (`machine.rs`, with tests);
    channel choice, downgrade hold, signature check and stop-the-engine-before-install are there too (T0, `update_window.rs` row).
 3. **The relaunch flag** the updater leaves before a restart is C5 §7.
 4. **The macOS updater artefact** (0.8.x): `Beebeeb.app.tar.gz`, a single top-level `Beebeeb.app`, recreated from the STAPLED app with
    `COPYFILE_DISABLE=1` (no AppleDouble files), signed with the updater key in CI (section 5); its signature is the `darwin-aarch64`
-   entry of the channel manifest (`alpha.json`, `beta.json`, `latest.json` for stable). How the native 0.9.0 updater serves a Mac is
-   the macOS phase's to decide; the rules above are the floor.
+   entry of the channel manifest (`alpha.json`, `beta.json`, `latest.json` for stable). The native updater takes this artefact (rule 1).
 
 ## 4. The release procedure (from `scripts/release-macos-local.sh`, 13 steps)
 

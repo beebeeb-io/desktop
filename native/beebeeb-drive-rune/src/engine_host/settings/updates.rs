@@ -44,15 +44,20 @@
 //! - **Not per account.** The updater is this PC's: no request carries an account, an email, a file or a token, and
 //!   its answers are not an account's, so they are not stamped with the session the way account reads are.
 //!
-//! Windows only: the release line of 0.9.0 is the Windows installer. On macOS and Linux no updater is built
-//! ([`UpdatesPart::for_this_pc`] is `None`) and About draws the versions only.
+//! - **A Mac does the same press** (`updates_mac`): it asks first what keeps it from installing, then hands the
+//!   verified archive to the app's install service, which replaces the app once it has quit and starts it again with
+//!   `--updated-from` (the row says so) or `--update-refused` (the failed card, with the reason). After a refusal the
+//!   way out is the download page. A channel downgrade is never installed there.
+//!
+//! Release builds of Windows and macOS only. On Linux no updater is built ([`UpdatesPart::for_this_pc`] is `None`)
+//! and About draws the versions only.
 //!
 //! Must not: log a path, a URL, or a server's words; show a string from the network other than a release's own
 //! version number and notes.
 
-// On macOS and Linux the part is never built in a build that ships (no release line there yet): its code is
-// compiled, and unused.
-#![cfg_attr(not(any(windows, test)), allow(dead_code))]
+// On Linux the part is never built in a build that ships (no release line there yet): its code is compiled, and
+// unused.
+#![cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 
 use std::cell::Cell;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -62,7 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use beebeeb_engine::app::SyncStop;
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::config::{DesktopConfig, ReleaseChannel};
@@ -109,10 +114,6 @@ pub const NO_DISK: &str = "The update could not be saved on this PC. Nothing was
 /// that it stopped, only what is known. A new start of sync needs a restart of Beebeeb in both cases.
 pub const SYNC_UNCONFIRMED: &str =
     "Beebeeb could not confirm that sync stopped, so the update was not started. Restart Beebeeb, then update.";
-/// A Mac's button, and what it says when it cannot do its one thing. A Mac never installs in place and never offers
-/// "Restart to update" (`beebeeb_updater::INSTALL_UNSUPPORTED`).
-#[cfg_attr(windows, allow(dead_code))] // a Mac's button; not used on Windows
-pub const DOWNLOAD_UPDATE: &str = "Download update";
 pub const PAGE_NOT_OPENED: &str = "The download page did not open. Nothing was downloaded.";
 pub const INSTALLER_DID_NOT_START: &str = "The installer did not start. Nothing was installed.";
 /// The press was taken; the worker has not reported its first step yet.
@@ -122,6 +123,8 @@ pub const VERIFYING: &str = "Checking the download's signature…";
 /// starts. Never "Restarting" before the installer started.
 pub const HANDING_OFF: &str = "Signature checked. Stopping sync, then starting the installer…";
 pub const RESTARTING: &str = "Restarting to update…";
+/// [`HANDING_OFF`] on a Mac, where no installer starts: the install service takes the file.
+pub const HANDING_OFF_MAC: &str = "Signature checked. Stopping sync, then installing…";
 /// The press's hand-off did not run: Beebeeb was locked, or the session changed (a sign-out, another sign-in) since
 /// the press. Nothing stopped, nothing started; the verified file is kept for the person's next press. Also when that
 /// was seen only right before the installer (during the hand-off's stop): no installer was asked to start, and the
@@ -327,9 +330,10 @@ pub(crate) struct UpdatesPart {
     presence: Arc<Presence>,
     /// `Restarting` was seen and the quit asked for: once.
     quit_asked: bool,
-    /// A Mac: the one button is "Download update" (opens the download page); nothing is downloaded or installed here,
-    /// and "Restart to update" is never offered nor taken.
-    download_only: bool,
+    /// This part serves a Mac.
+    mac: bool,
+    /// This start is the one after an installed update (`--updated-from`): the row says so.
+    updated: bool,
 }
 
 fn channel_of(channel: ReleaseChannel) -> Channel {
@@ -462,7 +466,7 @@ mod presence;
 pub(crate) use presence::Presence;
 
 impl UpdatesPart {
-    /// The updater of this PC, when this build has one: a release build of the Windows app. `None` on macOS and
+    /// The updater of this computer, when this build has one: a release build of the Windows or Mac app. `None` on
     /// Linux, and in every test build of this crate (a test hands in its own with [`UpdatesPart::live`]): no test
     /// can reach the release server through it.
     pub(crate) fn for_this_pc<C: CredentialStores + 'static>(
@@ -505,7 +509,10 @@ impl UpdatesPart {
                 }
                 ReleaseSetup::Ready { config, record } => {
                     let presence = Presence::of_engine(engine.clone());
-                    let make = release::updater(engine.clone(), identity, config, record, presence.clone());
+                    let (held, asks) = (engine.clone(), presence.clone());
+                    let make = release::updater(config, record, move |sync_back| {
+                        EngineApply::new(held, identity, sync_back, asks)
+                    });
                     let woken = engine.clone();
                     let tuning = Tuning::standard(Box::new(move || woken.wake_host()));
                     Some(Self::live_tuned(
@@ -527,23 +534,38 @@ impl UpdatesPart {
             let (channel, from) = channels(config, None);
             let folder = rune::dirs::AppDirs::new(crate::shell::identity::AppIdentity::CURRENT.state_dir_id())
                 .map(|dirs| crate::shell::local_data_of(&dirs, "macos"));
+            let started = updates_mac::take_started_after();
             match mac_release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder) {
                 ReleaseSetup::NotARelease => None,
                 ReleaseSetup::Broken => {
                     log("settings: this release build could not set its updater up");
                     Some(
                         Self::with_mode(Mode::NoWorker, identity, channel, from, super::version_words())
-                            .download_only(),
+                            .for_mac()
+                            .after(started),
                     )
                 }
                 ReleaseSetup::Ready { config, record } => {
                     let presence = Presence::of_engine(engine.clone());
-                    let make = mac_release::updater(config, record);
+                    let asked = engine.clone();
+                    presence.guard(move || {
+                        updates_mac::refusal_now(
+                            &asked,
+                            updates_mac::place_refusal,
+                            crate::engine_host::office_host::unsaved_count,
+                        )
+                    });
+                    let (held, asks) = (engine.clone(), presence.clone());
+                    let make = release::updater(config, record, move |sync_back| {
+                        let hand_over = updates_mac::hand_over(asks.clone(), updates_mac::service_install());
+                        EngineApply::handing_over(held, identity, sync_back, asks, hand_over, MacApply::new())
+                    });
                     let woken = engine.clone();
                     let tuning = Tuning::standard(Box::new(move || woken.wake_host()));
                     Some(
                         Self::live_tuned(make, identity, channel, from, super::version_words(), tuning, presence)
-                            .download_only(),
+                            .for_mac()
+                            .after(started),
                     )
                 }
             }
@@ -636,29 +658,34 @@ impl UpdatesPart {
             sync_back: SyncBack::default(),
             presence: Presence::closed(),
             quit_asked: false,
-            download_only: false,
+            mac: false,
+            updated: false,
         }
     }
 
-    /// This part serves a Mac: it only offers "Download update".
+    /// This part serves a Mac.
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn download_only(mut self) -> Self {
-        self.download_only = true;
+    pub(crate) fn for_mac(mut self) -> Self {
+        self.mac = true;
         self
     }
 
-    /// The words of the update's button now: a Mac's is always "Download update"; elsewhere the press's own.
-    #[cfg_attr(windows, allow(dead_code))] // a Mac's button; not used on Windows
-    pub(crate) fn button(&self) -> &'static str {
-        if self.download_only { DOWNLOAD_UPDATE } else { self.press().label() }
+    /// What the install service's start of this app said (`updates_mac::AfterUpdate`).
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn after(mut self, started: Option<updates_mac::AfterUpdate>) -> Self {
+        match started {
+            Some(updates_mac::AfterUpdate::Updated) => self.updated = true,
+            Some(updates_mac::AfterUpdate::Refused(words)) => self.presence.say(words),
+            None => {}
+        }
+        self
     }
 
-    /// A Mac's "Download update": opens the download page of the newer version on offer, in the browser, and nothing
-    /// else (the app stays as it is; no sync stops, nothing is downloaded here). Not while an order or a channel is
-    /// out, and never for an older version.
-    #[cfg_attr(windows, allow(dead_code))] // a Mac's button; not used on Windows
+    /// A Mac's way out after a step of the press failed or was refused: the download page of the newer version, in the
+    /// browser, and nothing else. No button of the card reaches it yet: the card has one, "Try again".
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn download_update(&mut self) {
-        if !self.download_only || self.asked.is_some() || self.saving.is_some() || self.upgrade().is_none() {
+        if !self.mac || self.press() != Press::Retry || self.upgrade().is_none() {
             return;
         }
         self.send(Work::Event(Event::OpenDownloadPage));
@@ -710,6 +737,7 @@ impl UpdatesPart {
         if self.updating().is_some() {
             return;
         }
+        self.presence.unsay();
         let event = Event::Check {
             channel: line(self.channel),
             intent: Intent::Manual,
@@ -725,8 +753,7 @@ impl UpdatesPart {
     /// nothing here sends). The press is taken in the session of now ([`Presence::press`]): the hand-off runs only in
     /// that one, with its lock open.
     pub(crate) fn restart_to_update(&mut self) {
-        // A Mac never restarts to update: it downloads (`download_update`).
-        if self.download_only || self.press() == Press::Wait {
+        if self.press() == Press::Wait {
             return;
         }
         let Some(version) = self.upgrade().map(|offer| offer.version).or_else(|| self.retry()) else {
@@ -922,6 +949,9 @@ impl UpdatesPart {
         if self.asked.is_some() || self.saving.is_some() || self.sync_unconfirmed || !self.presence.lock_open() {
             return Press::Wait;
         }
+        if self.presence.said().is_some() {
+            return Press::Retry;
+        }
         match self.shown() {
             // A verified file at rest: the press's hand-off waited for the person (the session changed or locked).
             Some(State::Available { .. } | State::ReadyToRestart { .. }) => Press::Restart,
@@ -943,6 +973,7 @@ impl UpdatesPart {
                 offer, received, total, ..
             }) => downloading(offer, *received, *total),
             Some(State::Verifying { .. }) => VERIFYING.into(),
+            Some(State::ReadyToRestart { .. }) if self.mac => HANDING_OFF_MAC.into(),
             Some(State::ReadyToRestart { .. }) => HANDING_OFF.into(),
             Some(State::Restarting { .. }) => RESTARTING.into(),
             // Not reported yet: the order has not begun its first step.
@@ -996,6 +1027,10 @@ impl UpdatesPart {
         if self.updating().is_some() {
             return UpdateCheck::Working(self.step_words());
         }
+        // Why a Mac did not install, also before the launch check after a refused update has answered.
+        if let Some(words) = self.presence.said() {
+            return UpdateCheck::Checked(words.into());
+        }
         if self.asked.is_some() || self.saving.is_some() {
             return UpdateCheck::Checking;
         }
@@ -1014,6 +1049,9 @@ impl UpdatesPart {
         match state {
             State::Idle => checked(NOT_CHECKED.into()),
             State::Checking { .. } | State::Rechecking { .. } => UpdateCheck::Checking,
+            State::UpToDate { installed, .. } if self.updated => {
+                checked(format!("Updated to {installed} · checked {when}"))
+            }
             State::UpToDate { installed, .. } => checked(format!("{installed} is the newest version · checked {when}")),
             State::Available { offer } if offer.downgrade => checked(format!(
                 "No newer version on the {} channel · checked {when}",
@@ -1162,10 +1200,14 @@ pub(crate) fn seed_first_run(path: &std::path::Path, built: Option<ReleaseChanne
     .is_ok()
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "updates_mac.rs"]
+pub(crate) mod updates_mac;
+
 #[cfg(any(windows, target_os = "macos", test))]
 #[path = "updates_apply.rs"]
 mod apply;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) use apply::EngineApply;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use apply::MacApply;
@@ -1266,18 +1308,14 @@ pub(crate) fn release_setup(build_time: Option<u64>, version: Option<&str>, fold
 }
 
 /// The release build's updater: the trust baked into this build, the one host, this PC's record and folder.
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
 mod release {
     use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use beebeeb_engine::app::{CredentialStores, Engine};
-    use beebeeb_engine::identity::EngineIdentity;
     use beebeeb_updater::host::{FileStore, SystemClock};
     use beebeeb_updater::net::HttpsClient;
     use beebeeb_updater::{Http, Response, Unreachable};
 
-    use super::{Drive, EngineApply, MakeDrive, Presence, Watching};
+    use super::{Drive, MakeDrive, SyncBack, Watching};
     use crate::engine_host::log;
 
     /// The https client, or none when it could not be built: every check then ends offline, in sight.
@@ -1295,12 +1333,11 @@ mod release {
         }
     }
 
-    pub(super) fn updater<C: CredentialStores + 'static>(
-        engine: Arc<Engine<C>>,
-        identity: &'static EngineIdentity,
+    /// The updater on the release host; `apply` makes this system's hand-off on the worker's thread.
+    pub(super) fn updater<A: beebeeb_updater::Apply + 'static>(
         config: beebeeb_updater::Config,
         record: PathBuf,
-        presence: Arc<Presence>,
+        apply: impl FnOnce(SyncBack) -> A + Send + 'static,
     ) -> MakeDrive {
         Box::new(move |sync_back| {
             let client = HttpsClient::new().map_or_else(
@@ -1311,48 +1348,7 @@ mod release {
                 Client::Https,
             );
             let store = FileStore::new(record);
-            let apply = EngineApply::new(engine, identity, sync_back, presence);
-            Box::new(Watching::new(config, client, SystemClock, store, apply)) as Box<dyn Drive>
-        })
-    }
-}
-
-/// A Mac's updater: the check on the release host; the hand-off only opens the download page (`MacApply`).
-#[cfg(all(target_os = "macos", not(test)))]
-mod mac_release {
-    use std::path::PathBuf;
-
-    use beebeeb_updater::host::{FileStore, SystemClock};
-    use beebeeb_updater::net::HttpsClient;
-    use beebeeb_updater::{Http, Response, Unreachable};
-
-    use super::{Drive, MacApply, MakeDrive, Watching};
-    use crate::engine_host::log;
-
-    enum Client {
-        Https(HttpsClient),
-        None,
-    }
-
-    impl Http for Client {
-        fn get(&mut self, url: &str, from: u64) -> Result<Response, Unreachable> {
-            match self {
-                Client::Https(client) => client.get(url, from),
-                Client::None => Err(Unreachable),
-            }
-        }
-    }
-
-    pub(super) fn updater(config: beebeeb_updater::Config, record: PathBuf) -> MakeDrive {
-        Box::new(move |_sync_back| {
-            let client = HttpsClient::new().map_or_else(
-                |_| {
-                    log("settings: the updater's https client could not be built");
-                    Client::None
-                },
-                Client::Https,
-            );
-            Box::new(Watching::new(config, client, SystemClock, FileStore::new(record), MacApply::new())) as Box<dyn Drive>
+            Box::new(Watching::new(config, client, SystemClock, store, apply(sync_back))) as Box<dyn Drive>
         })
     }
 }
