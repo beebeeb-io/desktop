@@ -647,6 +647,9 @@ mod stale_copies;
 pub use stale_copies::StaleCopy;
 mod place_writes;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
+// 0.9.4: items whose entry in the sync folder is not where their row says.
+mod moved_places;
+pub use moved_places::{FOLLOWS_PLACES, MovedPlace, PlaceWait, first_walk_owed};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
