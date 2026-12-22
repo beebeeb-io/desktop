@@ -74,12 +74,14 @@ struct Rig {
     _dir: tempfile::TempDir,
 }
 
+type AtQuestion = Box<dyn Fn(usize, &Person, &Mutex<Option<&'static str>>) + Send + Sync>;
+
 struct Options {
     /// What the service answers.
     answer: Result<(), &'static str>,
     started: Option<AfterUpdate>,
     /// Runs at each question before the stop (the number of the question, from 1).
-    at_question: Box<dyn Fn(usize, &Person, &Mutex<Option<&'static str>>) + Send + Sync>,
+    at_question: AtQuestion,
     installed: &'static str,
 }
 
