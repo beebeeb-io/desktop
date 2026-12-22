@@ -893,21 +893,6 @@ pub(super) fn removed_folder_paths(db: &StateDb, sync_root: &Path) -> HashSet<Pa
         .collect()
 }
 
-/// Task 2283: the entry at `path` by its placeholder's identity. Only Windows has placeholders here; elsewhere every
-/// entry reads as an ordinary one, decided by the row's content rules.
-#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
-fn entry_identity(path: &Path) -> crate::unknown_check::EntryIdentity {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windows_cf::placeholders::entry_identity(path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        crate::unknown_check::EntryIdentity::NotPlaceholder
-    }
-}
-
 /// Remove the on-disk entries of `rows` (a remote deletion), each through [`remove_pruned_entry`],
 /// with `local` the platform's view of each file.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
@@ -937,7 +922,7 @@ pub(super) fn remove_pruned_entries(
         // Task 2283: the entry is removed (or copied) only when it is this row's: a placeholder whose identity names
         // another file (a local rename the row has not followed, two server items at one path) is left as it is, and
         // the row is forgotten. One that cannot be read is kept for the retry (a folder: left).
-        match crate::unknown_check::ownership(db, &entry_identity(&path), &row.file_id, &row.path) {
+        match crate::unknown_check::ownership(db, &crate::unknown_check::entry_identity_at(&path), &row.file_id, &row.path) {
             Ownership::Own => {}
             Ownership::Other => {
                 tracing::warn!(
@@ -1104,7 +1089,7 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
         // there): nothing of the deleted file is there, so the entry resolves and that file is left.
         match crate::unknown_check::ownership(
             db,
-            &entry_identity(&original),
+            &crate::unknown_check::entry_identity_at(&original),
             &copy.original_file_id,
             &copy.original_path,
         ) {

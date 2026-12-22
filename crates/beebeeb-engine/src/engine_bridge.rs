@@ -123,6 +123,8 @@ pub(crate) use finder_edit::is_sealed_office;
 mod hydrate;
 mod local_classify;
 mod local_layout;
+mod trashed_place;
+pub(crate) use trashed_place::{ParentFolder, trash_landing};
 mod operations;
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.

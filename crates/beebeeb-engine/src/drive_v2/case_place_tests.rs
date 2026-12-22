@@ -387,6 +387,7 @@ fn pruned(id: &str, path: &str, is_dir: bool) -> PrunedRow {
         is_dir,
         local_hash: None,
         fetched_hash: None,
+        was_trashing: false,
     }
 }
 

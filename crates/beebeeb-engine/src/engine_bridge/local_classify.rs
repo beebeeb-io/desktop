@@ -137,7 +137,7 @@ impl EngineBridge {
             tracing::debug!("classify_local_path: the path a pending rename vacated; skipped this pass");
             return LocalPathVerdict::Skip;
         }
-        match self.row_judging_bytes_at(&rel, path) {
+        match self.row_judging_bytes_at(sync_root, &rel, path) {
             Ok(RowAtPath::One(existing)) => return self.classify_tracked_edit(path, existing, file_name, rel),
             Ok(RowAtPath::Ambiguous { file_ids, rows }) => {
                 // file ids and the row count, never the path.
@@ -182,7 +182,14 @@ impl EngineBridge {
         // directory maps to a known server FOLDER row, attach the new file to it;
         // otherwise upload at the root (None). We never attach to a row that isn't
         // a folder.
-        let parent_id = self.resolve_parent_id_for(sync_root, path);
+        let parent_id = match self.parent_folder_of(sync_root, path) {
+            ParentFolder::Live(folder_id) => Some(folder_id),
+            ParentFolder::Root | ParentFolder::Unknown => None,
+            ParentFolder::Trashed => {
+                tracing::debug!("classify_local_path: its folder is in the Trash; skipped until the folder is made again");
+                return LocalPathVerdict::Skip;
+            }
+        };
         tracing::debug!(
             nested = parent_id.is_some(),
             "classify_local_path: accepted new local file"
@@ -450,33 +457,36 @@ impl EngineBridge {
     /// only such row, or the one whose agreed content the bytes are. With no such row it is the
     /// path's first, as before. With several and bytes that are none of them, no row is guessed.
     /// Choosing among several reads the bytes once, and only when they are wholly on this PC.
-    fn row_judging_bytes_at(&self, rel: &str, path: &Path) -> Result<RowAtPath, EngineError> {
+    /// 0.9.3: a row in the Trash judges only its own leftover: the placeholder that names it, or a plain
+    /// file while its trash still waits ([`Self::trashed_row_of_plain_file`]; task 2230 before it).
+    fn row_judging_bytes_at(&self, sync_root: &Path, rel: &str, path: &Path) -> Result<RowAtPath, EngineError> {
         let mut rows = self.db.file_rows_at_path(rel)?;
-        if rows.len() < 2 {
-            // Task 2230: a lone `Trashing` row answers only for the file it records; bytes of
-            // another size or hash are a file re-created at the path before the trash landed.
-            if let Some(row) = rows.first()
-                && row.status == FileStatus::Trashing
-                && !row.is_dir()
-            {
-                let recreated = match std::fs::metadata(path) {
-                    Ok(m) if m.len() as i64 != row.size_bytes => true,
-                    Ok(_) => match &row.content_hash {
-                        Some(recorded) => {
-                            #[cfg(target_os = "windows")]
-                            if !crate::windows_cf::placeholders::fully_on_disk(path) {
-                                return Ok(RowAtPath::NotWhollyOnDisk);
-                            }
-                            cached_sha256_file_hex(&row.file_id, path)? != *recorded
-                        }
-                        None => false,
-                    },
-                    Err(_) => false,
-                };
-                if recreated {
-                    return Ok(RowAtPath::None);
+        if rows.iter().any(|row| row.status == FileStatus::Trashing) {
+            use crate::unknown_check::EntryIdentity;
+            let live = rows.iter().any(|row| row.status != FileStatus::Trashing);
+            match crate::unknown_check::entry_identity_at(path) {
+                EntryIdentity::Names(id) => {
+                    let id = self.db.resolve_alias(&id)?.unwrap_or(id);
+                    let named = rows
+                        .iter()
+                        .position(|row| row.file_id == id && row.status == FileStatus::Trashing);
+                    if let Some(at) = named {
+                        return Ok(RowAtPath::One(rows.swap_remove(at)));
+                    }
+                    if !live {
+                        return Ok(RowAtPath::None);
+                    }
                 }
+                EntryIdentity::Nameless if !live => return Ok(RowAtPath::One(rows.swap_remove(0))),
+                EntryIdentity::Unreadable => return Ok(RowAtPath::NotWhollyOnDisk),
+                EntryIdentity::NotPlaceholder if !live => {
+                    return self.trashed_row_of_plain_file(sync_root, rel, path, rows);
+                }
+                EntryIdentity::Nameless | EntryIdentity::NotPlaceholder => {}
             }
+            rows.retain(|row| row.status != FileStatus::Trashing);
+        }
+        if rows.len() < 2 {
             return Ok(rows.pop().map_or(RowAtPath::None, RowAtPath::One));
         }
         let mut recorded = Vec::new();

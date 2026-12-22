@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::state_db::{FileEntry, ItemKind, Namespace, PendingOperation};
+use crate::unknown_check::identity_for_tests::names;
 use std::path::{Path, PathBuf};
 
 const OLD: &str = "00000000-0000-4000-8000-0000000d0001";
@@ -181,16 +182,94 @@ fn a_file_named_alone_in_a_remade_folder_makes_the_folder_first() {
     assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
 }
 
+/// What the trashed folder left behind (its own placeholder, with its own files) is no new folder.
 #[test]
-fn a_file_in_a_leftover_of_a_trashed_folder_is_not_sent_to_the_top_level() {
+fn a_leftover_of_a_trashed_folder_is_not_made_again() {
     let f = Fixture::new();
     f.folder(OLD, "Reports", None, FileStatus::Trashing);
-    let path = f.write("Reports/a.txt", b"bytes");
-    // The folder on disk is the trashed one's own placeholder: it is not made again.
-    crate::watcher::scan::placeholder_dirs_for_tests::mark(&f.root.join("Reports"));
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    let path = f.write("Reports/a.txt", b"hello");
+    names(&f.root.join("Reports"), OLD);
+    names(&path, OLD_CHILD);
     f.scan();
     assert!(!dispatch_local_create(&f.bridge, &f.root, &path, "notify"));
-    assert!(f.ops().is_empty(), "held, not sent: {:?}", f.ops());
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// A folder made on this PC is a plain folder: with only the trashed files' placeholders in it, it is a leftover too.
+#[test]
+fn a_plain_leftover_with_only_the_trashed_files_is_not_made_again() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/Q1/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    f.folder(NEW, "Reports/Q1", Some(OLD), FileStatus::Trashing);
+    let path = f.write("Reports/Q1/a.txt", b"hello");
+    names(&path, OLD_CHILD);
+    f.scan();
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// A new file put in a leftover of a trashed folder is a person's: it goes up, in a new folder, never at the top level.
+#[test]
+fn a_new_file_in_a_leftover_of_a_trashed_folder_makes_a_new_folder() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    let left = f.write("Reports/a.txt", b"hello");
+    names(&f.root.join("Reports"), OLD);
+    names(&left, OLD_CHILD);
+    f.write("Reports/new.txt", b"new bytes");
+    f.scan();
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_ne!(live.file_id, OLD);
+    assert_eq!(f.at("Reports/new.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+    assert!(f.at("Reports/a.txt").is_empty(), "the leftover is not sent");
+}
+
+#[test]
+fn an_empty_new_folder_with_a_trashed_folders_name_is_made() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    fs::create_dir(f.root.join("Reports")).unwrap();
+    f.scan();
+    assert_eq!(f.at("Reports").len(), 1);
+    assert_ne!(f.at("Reports")[0].file_id.as_deref(), Some(OLD));
+}
+
+/// Deleted and put back while the trash waits: made and sent once the trash landed, with no change to name the folder.
+#[test]
+fn a_folder_put_back_while_its_trash_waits_goes_up_once_it_landed() {
+    let f = Fixture::new();
+    f.folder(OLD, "Reports", None, FileStatus::Trashing);
+    f.file(OLD_CHILD, "Reports/a.txt", Some(OLD), FileStatus::Trashing, 5);
+    f.trash_queued(OLD);
+    f.write("Reports/a.txt", b"hello");
+    let mut memo = ScanMemo::default();
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut crate::watcher::NoFeed);
+    assert_eq!(f.ops().len(), 1, "only the trash: {:?}", f.ops());
+    f.db.remove_operation("trash-op").unwrap();
+    struct Quiet;
+    impl crate::watcher::ChangeFeed for Quiet {
+        fn take(&mut self) -> crate::watcher::Changes {
+            crate::watcher::Changes::Nothing
+        }
+    }
+    scan_tick(&f.bridge, &f.root, &mut memo, &mut Quiet);
+    let live = f.db.get_file_by_path("Reports").unwrap().unwrap();
+    assert_eq!(f.at("Reports/a.txt")[0].parent_id.as_deref(), Some(live.file_id.as_str()));
+}
+
+/// The leftover placeholder of a trashed file is not an edit of the new file that has its name.
+#[test]
+fn a_leftover_placeholder_is_not_an_edit_of_the_live_file() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    f.agreed(NEW, &sha(b"second"));
+    let path = f.write("a.txt", b"hello");
+    names(&path, OLD);
+    f.scan();
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
 }
 
 #[test]
@@ -369,6 +448,28 @@ async fn a_file_moved_into_a_remade_folder_moves_into_the_new_folder() {
     assert_eq!(moved[0].kind, OperationKind::MoveFile);
     assert_eq!(moved[0].parent_id.as_deref(), Some(live.file_id.as_str()));
     assert_eq!(f.path_of(NEW), "Reports/a.txt");
+}
+
+/// The entry an item left at its old place (it moved elsewhere, and its new entry is there) is not the item.
+#[tokio::test]
+async fn deleting_what_a_moved_item_left_behind_does_not_trash_it() {
+    let f = Fixture::new();
+    f.file(OLD, "Moved/a.txt", None, FileStatus::CloudOnly, 5);
+    f.file(NEW, "a.txt", None, FileStatus::Local, 6);
+    let now_at = f.write("Moved/a.txt", b"hello");
+    names(&now_at, OLD);
+    f.deleted(&f.root.join("a.txt"), Some(OLD)).await;
+    assert!(f.ops().is_empty(), "{:?}", f.ops());
+}
+
+/// A row whose path is behind (a child of a folder just renamed) is still the item its placeholder names.
+#[tokio::test]
+async fn deleting_an_item_whose_row_is_behind_trashes_that_item() {
+    let f = Fixture::new();
+    f.file(NEW, "Before/a.txt", None, FileStatus::Local, 6);
+    f.deleted(&f.root.join("After/a.txt"), Some(NEW)).await;
+    assert_eq!(f.ops().len(), 1);
+    assert_eq!(f.ops()[0].file_id.as_deref(), Some(NEW));
 }
 
 /// An old child left live inside a folder deleted in Explorer was matched to a file of the folder made again.

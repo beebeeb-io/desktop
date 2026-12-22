@@ -276,6 +276,9 @@ pub struct PrunedRow {
     /// engine, a remote deletion may reach such a file before the guard has marked it, and the
     /// platform's in-sync state is then not trusted for it.
     pub fetched_hash: Option<String>,
+    /// 0.9.3: the row was in the Trash when it was read (`Trashing`): its name was free, so the entry at its path is
+    /// another item's unless that entry's placeholder names this one.
+    pub was_trashing: bool,
 }
 
 /// One row in the `files` table.
