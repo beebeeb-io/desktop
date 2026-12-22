@@ -139,6 +139,10 @@ pub use suppression::{cancel_engine_delete_suppression, suppress_engine_delete};
 mod tuning;
 use tuning::*;
 
+mod missing_files;
+mod trash_hold;
+pub(crate) use trash_hold::TrashHold;
+
 /// One pass of the enumeration scan: walk the tree under `sync_root` and
 /// dispatch every genuinely-new file for upload, and every change of a tracked
 /// one (task 1640). Synchronous — called inside [`tokio::task::spawn_blocking`]
@@ -209,6 +213,9 @@ pub(crate) fn run_scan(
     // 0.9.3: folders left as they are while a trash of their name waits: asked again next pass, no change names them.
     let ask_again = std::cell::RefCell::new(Vec::<PathBuf>::new());
 
+    // 0.9.4: what this walk sees, to find the synced files that are gone (`missing_files`).
+    let seen_now = memo.missing.walk_begins(bridge, sync_root, only.is_none());
+
     let mut on_dir =
         // on_dir (PRE-ORDER, parents before children): scaffold a server vault
         // folder for every directory that has no row yet, so a nested file
@@ -219,6 +226,9 @@ pub(crate) fn run_scan(
         |dir_path: &std::path::Path, stamp: &DiskStamp| {
             visited.set(visited.get() + 1);
             memo.folders.saw(dir_path, stamp);
+            if let Some(walk) = &seen_now {
+                walk.saw_folder(sync_root, dir_path);
+            }
             // RE-e (11-24: 12 POST /files/folder on prod right after the first load): a Cloud Files placeholder
             // folder was minted by the engine from a server row, so it is never a new local folder, even while no
             // row is found at its path (the first pull still writing, a remote rename or a prune not reconciled
@@ -277,6 +287,9 @@ pub(crate) fn run_scan(
         let disk = *disk;
         let row = crate::engine_bridge::relative_db_path(sync_root, file_path)
             .and_then(|rel| bridge.db().file_row_stamp_by_path(&rel).ok().flatten());
+        if let Some(walk) = &seen_now {
+            walk.saw_file(sync_root, file_path, disk.len, row.is_some());
+        }
         let seen = match row {
             None => memo.untracked.get(file_path).copied(),
             Some(row) => memo.settled.get(file_path).filter(|(_, r)| *r == row).map(|(d, _)| *d),
@@ -341,13 +354,19 @@ pub(crate) fn run_scan(
             }
         }
     };
-    match only {
+    let whole = match only {
         None => walk_dir(sync_root, sync_root, 0, &mut on_dir, &mut on_file),
-        Some(paths) => visit_paths(sync_root, paths, &mut on_dir, &mut on_file),
-    }
+        Some(paths) => {
+            visit_paths(sync_root, paths, &mut on_dir, &mut on_file);
+            false
+        }
+    };
     memo.visited = visited.get();
     memo.retry.extend(ask_again.into_inner());
     memo.owe_full |= owe_full.get();
+    if let Some(walk) = seen_now.filter(|_| whole && !memo.owe_full) {
+        memo.missing.walk_ended(bridge, &walk);
+    }
 
     if dispatched > 0 {
         tracing::debug!(dispatched, "enumeration scan queued new local files");

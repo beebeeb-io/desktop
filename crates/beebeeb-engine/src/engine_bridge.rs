@@ -104,6 +104,8 @@ pub struct EngineBridge {
     superseded: (String, Vec<String>),
     /// 0.9.4: the account refuses uploads: the others wait a moment ([`retry_rule`]).
     refusal_brake: retry_rule::RefusalBrake,
+    /// 0.9.4: whether deletes are still arriving from the sync folder; the trashes queued meanwhile wait for the end.
+    pub(crate) trash_hold: crate::watcher::TrashHold,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }

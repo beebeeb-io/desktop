@@ -106,6 +106,8 @@ pub(super) async fn debounce_loop(
     // once its last event is older than DEBOUNCE (it has stopped changing).
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(DEBOUNCE_TICK);
+    // 0.9.4: trashes the last run left waiting for more deletes: none come any more.
+    trash_hold::release(&bridge);
 
     loop {
         tokio::select! {
@@ -143,6 +145,7 @@ pub(super) async fn debounce_loop(
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
                             let check = ProtectionCheck::unless(by_this_process);
+                            bridge.trash_hold.delete_arrived();
                             handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check).await;
                         }
                     }
@@ -162,6 +165,9 @@ pub(super) async fn debounce_loop(
                 // task 0806: sweep stale engine-delete suppressions so a registered
                 // delete whose NOTIFY never arrived can't shadow a later user delete.
                 prune_stale_engine_suppressions();
+                if bridge.trash_hold.ended() {
+                    trash_hold::release(&bridge);
+                }
                 let now = Instant::now();
                 let ready: Vec<PathBuf> = pending
                     .iter()

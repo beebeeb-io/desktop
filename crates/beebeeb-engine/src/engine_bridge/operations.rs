@@ -72,7 +72,7 @@ impl EngineBridge {
         let owner_only = creates_an_item(&kind, &metadata)
             .then(|| self.owner_only_notice(file_id.as_deref(), parent_id.as_deref()))
             .flatten();
-        let op = self.finder_operation(
+        let mut op = self.finder_operation(
             kind.clone(),
             file_id.clone(),
             parent_id,
@@ -82,6 +82,7 @@ impl EngineBridge {
             base_version,
             base_object_version_id,
         )?;
+        self.trash_hold.hold(&mut op);
         let op_id = op.op_id.clone();
         // Spec 2026-10-10 §5.2 step 6: the sign-out's fence is read in the transaction that queues the op, and a
         // folder's row is written in it too.

@@ -409,7 +409,7 @@ impl StateDb {
                 params![op_id],
                 |row| row.get(0),
             )?;
-            if earlier {
+            if earlier || super::trash_fold::trash_waits_for_its_create_conn(&tx, &op)? {
                 return Ok(ClaimOutcome::Wait);
             }
         }

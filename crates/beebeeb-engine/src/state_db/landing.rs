@@ -1151,6 +1151,7 @@ impl StateDb {
             set_file_contract_state_conn(&tx, &contract)?;
         }
         insert_operation_conn(&tx, op)?;
+        super::trash_fold::drop_trashes_inside_conn(&tx, op)?;
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
