@@ -413,6 +413,26 @@ impl StateDb {
                 return Ok(ClaimOutcome::Wait);
             }
         }
+        // Audit M5: only a folder has something moved out of it. Read in the transaction that claims, so no send lane
+        // passes a move that is queued or being sent.
+        if op.kind == OperationKind::TrashFile {
+            let waits: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM operation_queue AS this
+                        JOIN operation_queue AS earlier ON earlier.op_id != this.op_id
+                        WHERE this.op_id = ?1
+                          AND EXISTS (SELECT 1 FROM files WHERE file_id = this.file_id AND item_kind = 'folder')
+                          AND ({EARLIER_IN_QUEUE_SQL})
+                          AND {MOVE_OUT_BEFORE_TRASH_SQL})"
+                ),
+                params![op_id],
+                |row| row.get(0),
+            )?;
+            if waits {
+                return Ok(ClaimOutcome::Wait);
+            }
+        }
         // Steps 3 and 4, with the hand-over (spec §8.4): a parked predecessor this spec
         // minted hands its role to this op, in this transaction. The loop runs again on
         // what the op inherited: a pending base, or the predecessor's own predecessor.

@@ -49,6 +49,7 @@ pub mod explorer_command;
 pub mod file_ops;
 pub mod file_provider_port;
 pub mod folder_digest;
+pub mod follow_places;
 pub mod finder_setup;
 pub mod first_list_retry;
 #[cfg(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))]

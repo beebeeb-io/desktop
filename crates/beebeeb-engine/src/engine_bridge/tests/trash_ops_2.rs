@@ -509,7 +509,6 @@ fn ingestion_writers_use_the_single_transaction_api() {
     }
     for (writer, calls) in [
         ("pub async fn refresh_shared_roots(", 1),
-        ("pub fn queue_finder_create_from(", 1),
         ("fn apply_shared_metadata_file_row(", 1),
         ("fn apply_metadata_file_row(", 1),
     ] {
@@ -529,11 +528,14 @@ fn ingestion_writers_use_the_single_transaction_api() {
             && held.contains("tx.commit()"),
         "{held}"
     );
-    // Spec 2026-10-10 §5.2 step 6: a Finder folder create writes its row and its contract in the same
-    // transaction as its op, behind the sign-out's fence, so a refused create leaves no row.
-    assert!(
-        body(&production, "pub fn queue_finder_create_from(").contains("Some(crate::state_db::FinderFolderRow {"),
-        "the folder branch hands its row to the fenced enqueue"
+    // Spec 2026-10-10 §5.2 step 6, audit L4: a Finder create, of a folder or a file, writes its row and its contract
+    // in the same transaction as its op, behind the sign-out's fence, so a refused create leaves no row.
+    assert_eq!(
+        body(&production, "pub fn queue_finder_create_from(")
+            .matches("crate::state_db::QueuedRow::New {")
+            .count(),
+        2,
+        "the folder and the file branch hand their row to the fenced enqueue"
     );
     let fenced = body(&state_db, "    pub fn enqueue_finder_change(");
     assert!(

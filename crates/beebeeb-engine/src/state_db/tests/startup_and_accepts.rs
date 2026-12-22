@@ -609,7 +609,7 @@ fn a_finder_change_waiting_behind_the_close_queues_nothing() {
             .unwrap();
         let change = std::thread::spawn(move || {
             let outcome = engine
-                .enqueue_finder_change(&queued_op("rename", OperationKind::RenameFile, "f"), None)
+                .enqueue_finder_change(&queued_op("rename", OperationKind::RenameFile, "f"), QueuedRow::Unchanged)
                 .unwrap();
             (outcome, engine.list_operations_for_file("f").unwrap().len())
         });

@@ -180,7 +180,7 @@ impl EngineBridge {
             if backed_off || plan.iter().any(|planned| planned.file_id == row.file_id) {
                 continue;
             }
-            let Ok(place) = local_file_path_under_sync_root(sync_root, &row.path) else {
+            let Some(place) = entry_place(&self.db, sync_root, &row.file_id, &row.path) else {
                 continue;
             };
             plan.push(KeptPlace {

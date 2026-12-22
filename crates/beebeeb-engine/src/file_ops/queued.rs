@@ -24,7 +24,7 @@ use super::{
 };
 use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::{
-    is_ignored_finder_name, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
+    entry_place, is_ignored_finder_name, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
 };
 use crate::state_db::{FileEntry, FileStatus, StateDb};
 use crate::unknown_check::{entry_identity_at, ownership, EntryIdentity, Ownership};
@@ -242,7 +242,8 @@ fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &st
         // Its own name, or a folder's above it: nothing can be there.
         return Ok(false);
     }
-    let Some(place) = EngineBridge::placeholder_path_under(sync_root, rel) else {
+    let on_disk = db.disk_path_at(rel).map_err(DriveError::db)?;
+    let Some(place) = EngineBridge::placeholder_path_under(sync_root, &on_disk) else {
         return Ok(true);
     };
     let meta = match std::fs::symlink_metadata(&place) {
@@ -253,7 +254,7 @@ fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &st
     let own = match &identity {
         // A folder made on this PC stays a plain folder: it may be this one's own, left at its old name.
         EntryIdentity::NotPlaceholder => entry.is_dir() && meta.is_dir(),
-        EntryIdentity::Names(_) => ownership(db, &identity, &entry.file_id, rel) == Ownership::Own,
+        EntryIdentity::Names(_) => ownership(db, &identity, &entry.file_id, &on_disk) == Ownership::Own,
         EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
     };
     if !own {
@@ -285,7 +286,7 @@ pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) ->
         if !case_place::windows_allows(&path) {
             continue;
         }
-        let Some(place) = EngineBridge::placeholder_path_under(sync_root, &path) else {
+        let Some(place) = entry_place(db, sync_root, &file_id, &path) else {
             continue;
         };
         // Read before the look at the disk: a fetch recorded since is not wiped.

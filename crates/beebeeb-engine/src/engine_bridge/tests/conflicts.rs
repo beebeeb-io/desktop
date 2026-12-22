@@ -182,7 +182,7 @@ async fn test_resolve_keep_mine_uploads_local_payload_and_commits_state() {
 
     let requests = server.finish();
     // A new version of an existing file reads the row first: its record as the server holds it.
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 4);
     assert_eq!(
         (requests[0].method.as_str(), requests[0].path.as_str()),
         ("GET", "/api/v1/files/6d2d20bc-321b-533d-931c-778b0b34a9fc")
@@ -199,11 +199,10 @@ async fn test_resolve_keep_mine_uploads_local_payload_and_commits_state() {
         init_body.get("base_version_number").is_none(),
         "Keep Mine is an explicit conflict override, not a stale-base retry"
     );
-    assert_eq!(requests[1].method, "PATCH");
-    assert_eq!(requests[1].path, "/api/v1/files/6d2d20bc-321b-533d-931c-778b0b34a9fc");
-    assert_eq!(requests[2].method, "PUT");
-    assert_eq!(requests[2].path, "/api/v1/uploads/upload-session-1/chunks/0");
-    assert_ne!(requests[2].body, b"mine upload payload");
+    // No metadata update: Keep Mine decides the content, never where the file is.
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].path, "/api/v1/uploads/upload-session-1/chunks/0");
+    assert_ne!(requests[1].body, b"mine upload payload");
 
     let master_key = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
     let file_key = beebeeb_core::kdf::derive_file_key(&master_key, b"6d2d20bc-321b-533d-931c-778b0b34a9fc");
@@ -211,8 +210,8 @@ async fn test_resolve_keep_mine_uploads_local_payload_and_commits_state() {
         uploaded_plaintext(requests, &file_key, "6d2d20bc-321b-533d-931c-778b0b34a9fc"),
         b"mine upload payload"
     );
-    assert_eq!(requests[3].method, "POST");
-    assert_eq!(requests[3].path, "/api/v1/uploads/upload-session-1/complete");
+    assert_eq!(requests[2].method, "POST");
+    assert_eq!(requests[2].path, "/api/v1/uploads/upload-session-1/complete");
 }
 
 #[tokio::test]

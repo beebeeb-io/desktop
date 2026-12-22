@@ -421,6 +421,37 @@ pub(super) fn apply_shared_context(metadata: &mut serde_json::Value, contract: O
     metadata["uploaded_by"] = serde_json::json!("authenticated_desktop_user");
 }
 
+/// The name a server row gives its item, and whether it carries one that cannot be read. Empty: there is none to take.
+fn server_leaf(
+    db: &StateDb,
+    f: &serde_json::Value,
+    existing: Option<&FileEntry>,
+    file_id: &str,
+    master_key: &[u8; 32],
+) -> Result<(String, bool), EngineError> {
+    let stored = crate::owner_keys::stored_name(db, file_id, master_key)?;
+    // P3-2 (task 2445): the typed return distinguishes blocked from named.
+    // A blocked record keeps the path empty so the row retries its name on
+    // the next sync with the right key; it is never stored as the path.
+    // dc-136b: a name the server sent that does not decrypt (a wrong key, a damaged blob) never becomes a path. The
+    // leaf stays empty, so the row keeps its last good path below, and the row is marked.
+    // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
+    let mut name_unreadable = false;
+    let leaf = match stored {
+        crate::owner_keys::StoredName::Blocked => String::new(),
+        crate::owner_keys::StoredName::Name(name) => name,
+        crate::owner_keys::StoredName::None => match read_server_name(f, existing, file_id, master_key) {
+            ServerName::Readable(name) => name,
+            ServerName::Unreadable => {
+                name_unreadable = true;
+                String::new()
+            }
+            ServerName::Absent => resolve_relative_path(f, file_id, master_key),
+        },
+    };
+    Ok((leaf, name_unreadable))
+}
+
 // Mirrors the server row plus its ownership context; callers pass each part from a different place.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_metadata_file_row(
@@ -446,26 +477,7 @@ pub(super) fn apply_metadata_file_row(
     let existing = db.get_file(file_id)?;
     let size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
     let remote_updated = json_timestamp_secs(f, &["updated_at"]).unwrap_or(0);
-    let stored = crate::owner_keys::stored_name(db, file_id, master_key)?;
-    // P3-2 (task 2445): the typed return distinguishes blocked from named.
-    // A blocked record keeps the path empty so the row retries its name on
-    // the next sync with the right key; it is never stored as the path.
-    // dc-136b: a name the server sent that does not decrypt (a wrong key, a damaged blob) never becomes a path. The
-    // leaf stays empty, so the row keeps its last good path below, and the row is marked.
-    // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
-    let mut name_unreadable = false;
-    let leaf = match stored {
-        crate::owner_keys::StoredName::Blocked => String::new(),
-        crate::owner_keys::StoredName::Name(name) => name,
-        crate::owner_keys::StoredName::None => match read_server_name(f, existing.as_ref(), file_id, master_key) {
-            ServerName::Readable(name) => name,
-            ServerName::Unreadable => {
-                name_unreadable = true;
-                String::new()
-            }
-            ServerName::Absent => resolve_relative_path(f, file_id, master_key),
-        },
-    };
+    let (leaf, name_unreadable) = server_leaf(db, f, existing.as_ref(), file_id, master_key)?;
     // Compose the nested path. An empty leaf means the name didn't decrypt;
     // keep it empty so the placeholder seeder skips the row (and retries next
     // tick) rather than seeding a bare parent dir. A leaf that already carries
@@ -616,10 +628,12 @@ pub(super) fn apply_metadata_file_row(
     // places are recorded for the tick's retry (Windows), which keeps one only when the identity
     // there names a file of unknown content living elsewhere (`unknown_check::verify_orphan`).
     if moved && cfg!(any(target_os = "windows", any(test, feature = "test-support"))) && is_file {
+        // 0.9.4: as places on disk. Its own entry is where its line says (its old place), which the retry finds to be no
+        // orphan; at the new path another file's may still be.
         if let Some(previous) = existing.as_ref() {
-            db.put_unknown_orphan(&previous.path, file_id, true)?;
+            db.put_unknown_orphan(&db.disk_path_of(file_id, &previous.path)?, file_id, true)?;
         }
-        db.put_unknown_orphan(&entry.path, file_id, true)?;
+        db.put_unknown_orphan(&db.disk_path_at(&entry.path)?, file_id, true)?;
     }
     Ok(Some(entry))
 }
@@ -979,7 +993,15 @@ fn process_metadata_row_decided(
             if matches!(entry.status, FileStatus::CloudOnly | FileStatus::Downloading) || heal_empty {
                 return apply(bridge);
             }
-            Ok(Some((entry.path, entry.item_kind)))
+            // Audit S12: its content is this device's to send or settle, its name and folder are the server's.
+            let (leaf, _) = server_leaf(bridge.db(), f, Some(&entry), file_id, bridge.api().master_key())?;
+            let path = bridge.db().follow_server_place(
+                file_id,
+                Some(leaf.as_str()),
+                f["parent_id"].as_str().filter(|parent| !parent.is_empty()),
+                parent_rel_path,
+            )?;
+            Ok(Some((path.unwrap_or(entry.path), entry.item_kind)))
         }
     }
 }

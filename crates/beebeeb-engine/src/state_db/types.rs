@@ -288,6 +288,16 @@ pub struct PrunedRow {
     /// 0.9.3: the row was in the Trash when it was read (`Trashing`): its name was free, so the entry at its path is
     /// another item's unless that entry's placeholder names this one.
     pub was_trashing: bool,
+    /// 0.9.4: where the item's entry is in the sync folder, when that is not at `path` (`moved_places`; read with the
+    /// row, whose line goes with it).
+    pub disk: Option<String>,
+}
+
+impl PrunedRow {
+    /// Where the item's entry is in the sync folder.
+    pub fn entry_path(&self) -> &str {
+        self.disk.as_deref().unwrap_or(&self.path)
+    }
 }
 
 /// One row in the `files` table.
@@ -881,10 +891,27 @@ pub enum FinderEnqueue {
     AcceptsClosed,
 }
 
-/// A Finder folder create's row, written in the same transaction as its op, so a refused create leaves no row behind.
-pub struct FinderFolderRow<'a> {
-    pub entry: &'a FileEntry,
-    pub parent_id: Option<&'a str>,
+/// What a queued Finder or sync-folder change does to its item's row, in the transaction that queues it
+/// ([`StateDb::enqueue_finder_change`]).
+#[derive(Debug, Clone, Copy)]
+pub enum QueuedRow<'a> {
+    /// Nothing: a rename or move whose row follows the server's answer.
+    Unchanged,
+    /// A create's row, so a refused create leaves no row behind.
+    New {
+        entry: &'a FileEntry,
+        parent_id: Option<&'a str>,
+    },
+    /// An edit: the row is `Uploading` and describes the bytes the op holds.
+    Written {
+        file_id: &'a str,
+        size_bytes: i64,
+        modified_at: i64,
+    },
+    /// A delete in Finder: the item's own row; what is in a folder follows with the server's word of the trash.
+    Trashed { file_id: &'a str },
+    /// A delete in the sync folder: the row and everything in it.
+    TrashedWithContents { file_id: &'a str },
 }
 
 /// A successor's direct predecessor, as the claim reads it (spec §8.4).

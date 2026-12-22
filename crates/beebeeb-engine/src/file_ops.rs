@@ -89,6 +89,33 @@ pub fn full_path(sync_root: &Path, rel: &str) -> Result<PathBuf, DriveError> {
     Ok(full)
 }
 
+/// Where the row's entry is inside the sync root: its state DB path, or the place it still has while a rename or move
+/// made elsewhere waits here (`state_db::moved_places`).
+pub fn entry_path(db: &StateDb, sync_root: &Path, entry: &FileEntry) -> Result<PathBuf, DriveError> {
+    let rel = db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?;
+    full_path(sync_root, &rel)
+}
+
+/// The place on disk of a child named `name` in the folder `parent_id` at the state DB path `parent_rel`.
+fn child_path(
+    db: &StateDb,
+    sync_root: &Path,
+    parent_id: Option<&str>,
+    parent_rel: &str,
+    name: &str,
+) -> Result<PathBuf, DriveError> {
+    full_path(sync_root, &join_rel(&folder_on_disk(db, parent_id, parent_rel)?, name))
+}
+
+/// Where the folder `parent_id` at the state DB path `parent_rel` is inside the sync root.
+fn folder_on_disk(db: &StateDb, parent_id: Option<&str>, parent_rel: &str) -> Result<String, DriveError> {
+    let rel = match parent_id {
+        Some(id) if !parent_rel.is_empty() => db.disk_path_of(id, parent_rel),
+        _ => db.disk_path_at(parent_rel),
+    };
+    Ok(rel.map_err(DriveError::db)?.trim_matches('/').to_string())
+}
+
 /// Whether a child named `name` exists in `parent_rel`, as Windows and macOS compare names
 /// (case-insensitively): on disk, or in the mirror (a cloud-only item has no bytes but has a name).
 pub fn name_taken(db: &StateDb, sync_root: &Path, parent_id: Option<&str>, parent_rel: &str, name: &str) -> bool {
@@ -100,7 +127,7 @@ pub fn name_taken(db: &StateDb, sync_root: &Path, parent_id: Option<&str>, paren
     {
         return true;
     }
-    let Ok(dir) = full_path(sync_root, parent_rel) else {
+    let Ok(dir) = folder_on_disk(db, parent_id, parent_rel).and_then(|rel| full_path(sync_root, &rel)) else {
         return true;
     };
     std::fs::read_dir(dir)
@@ -155,7 +182,8 @@ pub fn create_folder(
     }
     // Into a folder whose place on disk is another row's, the new folder would land in that row's folder.
     case_place::refuse_shared_place(db, sync_root, parent)?;
-    std::fs::create_dir(full_path(sync_root, &rel)?).map_err(DriveError::io)?;
+    let place = child_path(db, sync_root, parent.map(|p| p.file_id.as_str()), &parent_rel, &name)?;
+    std::fs::create_dir(place).map_err(DriveError::io)?;
     Ok(rel)
 }
 
@@ -178,8 +206,28 @@ pub fn rename(db: &StateDb, sync_root: &Path, entry: &FileEntry, name: &str) -> 
     // The entry at the row's place is renamed: never one that is another row's (`case_place`).
     case_place::refuse_shared_place(db, sync_root, Some(entry))?;
     let new_rel = join_rel(&parent_rel, &name);
-    std::fs::rename(full_path(sync_root, &old_rel)?, full_path(sync_root, &new_rel)?).map_err(DriveError::io)?;
+    // Renamed where its entry is; the folder it is in there may be one it has left elsewhere, with other names in it.
+    let from = entry_path(db, sync_root, entry)?;
+    let to = from.with_file_name(&name);
+    refuse_onto_another(&from, &to)?;
+    std::fs::rename(from, to).map_err(DriveError::io)?;
     Ok(new_rel)
+}
+
+/// `NameTaken` when something else is at `to`: [`name_taken`] asked for the row's name and folder, and a rename replaces
+/// a file. `Conflict` when the entry is there already: that rename would change nothing on disk, so nothing would be
+/// sent of it.
+fn refuse_onto_another(from: &Path, to: &Path) -> Result<(), DriveError> {
+    if from == to {
+        return Err(DriveError::Conflict);
+    }
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    match std::fs::symlink_metadata(to) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // A change of case only.
+        _ if folded(from) == folded(to) => Ok(()),
+        _ => Err(DriveError::NameTaken),
+    }
 }
 
 /// Move items into `target`. All are checked before the first one moves.
@@ -217,7 +265,12 @@ pub fn move_items(
             return Err(DriveError::NameTaken);
         }
         case_place::refuse_shared_place(db, sync_root, Some(entry))?;
-        plan.push((full_path(sync_root, &old_rel)?, full_path(sync_root, &new_rel)?));
+        // The name on disk is kept, so only the move is this press's (a rename made elsewhere may still wait here).
+        let from = entry_path(db, sync_root, entry)?;
+        let leaf = from.file_name().ok_or(DriveError::NotFound)?.to_string_lossy().into_owned();
+        let to = child_path(db, sync_root, target_id, &target_rel, &leaf)?;
+        refuse_onto_another(&from, &to)?;
+        plan.push((from, to));
     }
     for (from, to) in plan {
         std::fs::rename(from, to).map_err(DriveError::io)?;
@@ -282,7 +335,8 @@ pub fn duplicate(db: &StateDb, sync_root: &Path, entry: &FileEntry) -> Result<St
             continue;
         }
         let new_rel = join_rel(&parent_rel, &candidate);
-        copy_recursive(&full_path(sync_root, &old_rel)?, &full_path(sync_root, &new_rel)?).map_err(DriveError::io)?;
+        let to = child_path(db, sync_root, entry.parent_id.as_deref(), &parent_rel, &candidate)?;
+        copy_recursive(&entry_path(db, sync_root, entry)?, &to).map_err(DriveError::io)?;
         return Ok(new_rel);
     }
     Err(DriveError::NameTaken)
@@ -299,7 +353,7 @@ pub fn copy_in(
     refuse_if_shared_read_only(db, parent)?;
     case_place::refuse_shared_place(db, sync_root, parent)?;
     let parent_rel = folder_rel(parent);
-    let dir = full_path(sync_root, &parent_rel)?;
+    let dir = full_path(sync_root, &folder_on_disk(db, parent.map(|p| p.file_id.as_str()), &parent_rel)?)?;
     if !dir.is_dir() {
         return Err(DriveError::NotFound);
     }
@@ -389,7 +443,7 @@ pub fn resolve_folder(db: &StateDb, id: Option<&str>) -> Result<Option<FileEntry
 /// another row's (`drive_v2::case_place`: two items whose names differ only by case, or two with one name). That entry
 /// is never handed over as this one. There is no way to the path without the local state.
 pub fn item_path_for(db: &StateDb, sync_root: &Path, entry: &FileEntry) -> Result<PathBuf, DriveError> {
-    let path = full_path(sync_root, &entry.path)?;
+    let path = entry_path(db, sync_root, entry)?;
     case_place::refuse_shared_place(db, sync_root, Some(entry))?;
     Ok(path)
 }

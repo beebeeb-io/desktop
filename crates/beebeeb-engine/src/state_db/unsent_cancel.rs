@@ -81,9 +81,10 @@ impl StateDb {
             .flatten();
         let copy = match row {
             Some((_, true)) => payload.as_deref().map(PathBuf::from),
+            // Where its entry is: a folder above it may still wait to be moved.
             Some((rel, false)) => {
                 let staged = payload.as_deref().map(PathBuf::from).filter(|staged| staged.is_file());
-                match (path_of(&rel), staged) {
+                match (path_of(&super::moved_places::disk_path_conn(&tx, &file_id, &rel)?), staged) {
                     (Some(place), Some(staged)) => match holds_the_copy(&tx, &rel, &file_id, &place)? {
                         Some(true) => Some(place),
                         Some(false) => Some(staged),

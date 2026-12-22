@@ -136,8 +136,17 @@ fn stamp(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result<
         return Ok(Outcome::Done);
     }
     let server_path = server_row.map(|entry| entry.path);
-    let on_disk = crate::engine_bridge::local_file_path_under_sync_root(root, &row.target_path)?;
+    // 0.9.4: where the item's entry is, which is not its row's path while a rename made elsewhere is not done here yet.
+    let place = server_path.as_deref().unwrap_or(&row.target_path);
+    let there = db.disk_path_of(&row.server_file_id, place)?;
+    let on_disk = crate::engine_bridge::local_file_path_under_sync_root(root, &there)?;
     let view = placeholders::platform_view(&on_disk);
+    // A row renamed or moved since the landing: its entry is stamped where it is, when it names this upload or has not
+    // left the place it was sent from.
+    let named = crate::engine_bridge::same_place(&there, &row.target_path)
+        || matches!(&view, crate::unknown_check::PlatformView::Placeholder { identity: Some(id), .. }
+        if *id == row.local_file_id || *id == row.server_file_id);
+    let server_path = server_path.map(|path| if named { row.target_path.clone() } else { path });
     let applied = match first_step(row, server_path.as_deref(), &view) {
         Step::Done => return Ok(Outcome::Done),
         Step::Review(reason) => return Ok(Outcome::Review(reason)),

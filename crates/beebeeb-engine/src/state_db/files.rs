@@ -135,6 +135,78 @@ impl StateDb {
         tx.commit()?;
         Ok(entry.path)
     }
+    /// Audit S12: the server's name (`leaf`; `None`: it could not be read) and folder (`parent_id`, at `parent_rel`) for
+    /// a row whose content this device still has to send or settle (`Uploading`, `Error`, `Conflict`). Only its place
+    /// changes: status, size, version, times and the agreed content stay. What this device itself still has to send of
+    /// it, a rename or a move, keeps the row as it is until that is sent, each on its own ([`own_place_unsent_conn`]);
+    /// so does a create that did not land. Decided in the write's transaction, as [`Self::upsert_server_file_row`]
+    /// does. A folder this device does not know is never read as the top level: nothing is written.
+    ///
+    /// The queued edits name the new folder too: the server refuses an upload into one that went to the Trash.
+    /// Returns the path written, `None` when nothing changed.
+    pub fn follow_server_place(
+        &self,
+        file_id: &str,
+        leaf: Option<&str>,
+        parent_id: Option<&str>,
+        parent_rel: &str,
+    ) -> Result<Option<String>> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = get_file_conn(&tx, file_id)? else {
+            return Ok(None);
+        };
+        let own = row.path.trim_matches('/');
+        if own.is_empty() || !matches!(row.status, FileStatus::Uploading | FileStatus::Error | FileStatus::Conflict) {
+            return Ok(None);
+        }
+        let (own_name, own_folder) = own_place_unsent_conn(&tx, file_id)?;
+        let leaf = leaf.map(|leaf| leaf.trim_matches('/')).filter(|leaf| !leaf.is_empty() && !own_name);
+        let (parent_id, parent_rel) = if own_folder {
+            (row.parent_id.as_deref(), own.rsplit_once('/').map_or("", |(folder, _)| folder))
+        } else {
+            (parent_id, parent_rel.trim_matches('/'))
+        };
+        if !own_folder
+            && let Some(parent) = parent_id
+            && get_file_conn(&tx, parent)?.is_none()
+        {
+            return Ok(None);
+        }
+        let leaf = leaf.unwrap_or_else(|| path_leaf(own));
+        let path = match parent_rel {
+            "" => leaf.to_string(),
+            folder => format!("{folder}/{leaf}"),
+        };
+        let moved = row.parent_id.as_deref() != parent_id;
+        if path == own && !moved {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+            params![file_id, path, parent_id],
+        )?;
+        tx.execute(
+            "UPDATE operation_queue SET target_path = ?2
+             WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL",
+            params![file_id, path],
+        )?;
+        if moved {
+            tx.execute(
+                "UPDATE operation_queue SET parent_id = ?2
+                 WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file')",
+                params![file_id, parent_id],
+            )?;
+        }
+        // The top level is named as the folder left, as `apply_save_name_and_parent_conn` does.
+        let left = match row.parent_id {
+            None if moved => Some(FP_LOG_TOP.to_string()),
+            parent => parent,
+        };
+        record_file_change_conn(&tx, file_id, FpChangeKind::Reparented, left)?;
+        tx.commit()?;
+        Ok(Some(path))
+    }
     /// Task 2191: `file_id` is a file of unknown content, whatever its status (the guarded set).
     pub fn is_unknown_content(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");

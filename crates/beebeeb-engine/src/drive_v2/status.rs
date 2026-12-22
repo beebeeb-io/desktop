@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::dto::DriveItem;
+use crate::engine_bridge::{FileNotSent, NotSentHere};
 use crate::state_db::{FileEntry, HeldEdits, UnsentChange};
 use crate::transfer_progress::{ActiveTransferDto, Direction};
 
@@ -483,6 +484,50 @@ pub fn held_edit_problems(held: &HeldEdits) -> Vec<SyncProblem> {
         });
     }
     out
+}
+
+/// 0.9.4: why a file no row of the account can hold is not sent, and what to do.
+fn not_sent_here_words(why: NotSentHere) -> &'static str {
+    match why {
+        NotSentHere::NoFolder => concat!(
+            "Not sent: the folder this file is in can’t be synced. Move the file to another folder to send it. Your copy stays on ",
+            device_word!(),
+            ". Nothing was lost."
+        ),
+        NotSentHere::LeftBehind => concat!(
+            "Not sent: this is a changed second copy of a file that has its place somewhere else in Beebeeb. Save it under a new name to send it. Your copy stays on ",
+            device_word!(),
+            ". Nothing was lost."
+        ),
+        NotSentHere::NoItem => concat!(
+            "Not sent: this file is no longer in your account. Save it under a new name to send it. Your copy stays on ",
+            device_word!(),
+            ". Nothing was lost."
+        ),
+    }
+}
+
+/// 0.9.4: the files on this PC that are not sent and have no row to be held on (`engine_bridge::files_not_sent`), as
+/// problems (id `held:here:<number>`).
+pub fn not_sent_here_problems(files: &[FileNotSent]) -> Vec<SyncProblem> {
+    files
+        .iter()
+        .map(|file| {
+            let (name, folder) = leaf(&file.rel);
+            SyncProblem {
+                id: format!("held:here:{}", file.seq),
+                file_id: None,
+                name,
+                folder,
+                reason: not_sent_here_words(file.why),
+                retryable: false,
+                backup: false,
+                at: (file.since > 0).then(|| super::model::iso(file.since)),
+                exits: Vec::new(),
+                version: None,
+            }
+        })
+        .collect()
 }
 
 /// One Available-offline row (DW-0715): a kept item that no kept folder holds, with a folder's file count and bytes.

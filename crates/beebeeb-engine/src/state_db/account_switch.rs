@@ -41,12 +41,12 @@ impl StateDb {
             return Ok(None);
         }
         let mut items = conn.prepare(
-            "SELECT f.path FROM operation_queue o JOIN files f ON f.file_id = o.file_id
-             UNION SELECT f.path FROM held_edits h JOIN files f ON f.file_id = h.file_id
+            "SELECT f.path, f.file_id FROM operation_queue o JOIN files f ON f.file_id = o.file_id
+             UNION SELECT f.path, f.file_id FROM held_edits h JOIN files f ON f.file_id = h.file_id
              ORDER BY 1",
         )?;
-        let items = items.query_map([], |row| row.get::<_, String>(0))?;
-        items.collect::<Result<Vec<_>>>().map(Some)
+        let items = items.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<Vec<_>>>()?;
+        places_on_disk_conn(&conn, items).map(Some)
     }
 
     /// RC3-1: forgets the waiting work of [`Self::work_in_the_folder`], in one transaction, once a person's answer
@@ -100,12 +100,18 @@ impl StateDb {
     /// Where each file row of unknown content is, as the database writes paths (w27). Such a row alone is no work of
     /// a person's: a document made in the app is one, with nothing of it in the folder. It keeps another account out
     /// only while the item there may hold bytes on this PC, which the OS answers (`SyncRootPort::may_hold_bytes`).
+    /// 0.9.4: where the item is on disk, which its row's path is not while a rename made elsewhere waits here.
     pub fn guarded_paths(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut rows = conn.prepare(&format!("SELECT path FROM files WHERE {GUARDED_SQL} ORDER BY rowid"))?;
-        let paths = rows.query_map([], |row| row.get::<_, String>(0))?;
-        paths.collect()
+        let mut rows = conn.prepare(&format!("SELECT path, file_id FROM files WHERE {GUARDED_SQL} ORDER BY rowid"))?;
+        let paths = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<Vec<_>>>()?;
+        places_on_disk_conn(&conn, paths)
     }
+}
+
+/// Where each of `rows` (its path and its id) has its entry in the sync folder.
+fn places_on_disk_conn(conn: &rusqlite::Connection, rows: Vec<(String, String)>) -> Result<Vec<String>> {
+    rows.iter().map(|(path, id)| super::moved_places::disk_path_conn(conn, id, path)).collect()
 }
 
 /// Whether any waiting work is more than items in the sync folder (see [`StateDb::work_in_the_folder`]): another
