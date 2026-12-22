@@ -625,7 +625,7 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
-pub(crate) use files::held_name_in;
+pub(crate) use files::{RENAME_HOLDS_THE_NAME_ONLY, held_name_in};
 pub mod fp_listing;
 // What this PC keeps, one query each (the native This PC and Sync pane).
 mod kept;

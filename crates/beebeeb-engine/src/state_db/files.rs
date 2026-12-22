@@ -4,7 +4,7 @@ use super::*;
 
 /// 0.9.4: a rename that waits holds the item's name against the server's rows and no folder, so a move made elsewhere
 /// is followed under the held name. Not on macOS, where a rename or move of the window holds both until it is gone.
-pub(super) const RENAME_HOLDS_THE_NAME_ONLY: bool = cfg!(any(
+pub(crate) const RENAME_HOLDS_THE_NAME_ONLY: bool = cfg!(any(
     target_os = "windows",
     all(not(target_os = "macos"), any(test, feature = "test-support"))
 ));
