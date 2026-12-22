@@ -459,7 +459,9 @@ impl Pass<'_> {
         }
     }
 
-    /// A live row other than `own` whose entry belongs at `disk`: by its line, or by its path.
+    /// A live row other than `own` whose entry belongs at `disk`: by its line, or by its path. Not one that is only online
+    /// and has no line: it has no entry there yet (made elsewhere under a name whose item was renamed), so it does not
+    /// make `own`'s file or folder there another's.
     fn other_row_at(&self, disk: &str, own: &str) -> rusqlite::Result<Option<FileEntry>> {
         let (folder, name) = split(disk);
         let folder = match folder {
@@ -471,6 +473,7 @@ impl Pass<'_> {
         for row in rows {
             if row.file_id != own
                 && row.status != FileStatus::Trashing
+                && (row.status != FileStatus::CloudOnly || self.db.moved_place(&row.file_id)?.is_some())
                 && self.db.disk_path_of(&row.file_id, &row.path)?.trim_matches('/') == disk
             {
                 return Ok(Some(row));
