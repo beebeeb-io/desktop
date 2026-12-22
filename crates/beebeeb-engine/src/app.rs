@@ -62,6 +62,11 @@ mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
+// S14: files found in the sync folder of an install that never had an account's list.
+mod found_files;
+// M11: the changes a lost sync folder's database still had to send.
+mod lost_folder_keep;
+pub use lost_folder_keep::{KeptFromLostFolder, LostFolderWord};
 use session_revoke::revoke;
 pub mod account_twofactor_status_api;
 pub mod backups_api;
@@ -169,6 +174,9 @@ pub enum SyncStartRefused {
     /// since they synced), which a switch never removes unasked. The person keeps them aside or discards them
     /// (`app::account_switch`); until then every sign-in of another account is refused here.
     LeftoverFilesOfAnotherAccount,
+    /// S14: this PC never had an account's list for the folder, and the folder already holds files: they are never
+    /// uploaded unasked. The person keeps them aside (`app::found_files`) or chooses another folder.
+    FilesFoundInFolder,
     /// Whose this PC's local data is, or whose the session is, could not be confirmed.
     IdentityUnknown,
     /// An earlier engine did not confirm it stopped: only a restart of the app helps.
@@ -192,6 +200,7 @@ impl SyncStartRefused {
             Self::OtherAccountsData => "other_accounts_data",
             Self::UnsentFileOfAnotherAccount => "unsent_file_of_another_account",
             Self::LeftoverFilesOfAnotherAccount => "leftover_files_of_another_account",
+            Self::FilesFoundInFolder => "files_found_in_folder",
             Self::IdentityUnknown => "identity_unknown",
             Self::StopUnconfirmed => "stop_unconfirmed",
             Self::StopFinishing => "stop_finishing",
@@ -243,6 +252,9 @@ impl std::fmt::Display for SyncStartRefused {
             Self::LeftoverFilesOfAnotherAccount => f.write_str(
                 "The account that was signed in before left files in the sync folder. Nothing was uploaded or deleted.",
             ),
+            Self::FilesFoundInFolder => {
+                f.write_str("The sync folder already has files or folders in it. Nothing was uploaded or deleted.")
+            }
             Self::IdentityUnknown => f.write_str(account_binding::IDENTITY_UNKNOWN),
             Self::StopUnconfirmed => f.write_str(account_binding::ENGINE_STOP_UNCONFIRMED),
             Self::StopFinishing => f.write_str(account_binding::ENGINE_STOP_FINISHING),
@@ -321,6 +333,8 @@ pub struct Engine<C: CredentialStores> {
     recent_searches_due: Mutex<std::collections::BTreeSet<String>>,
     /// Explorer's command: the binding a stop removes, and the folder an engine started in (`explorer_api`).
     explorer: Mutex<explorer_api::ExplorerSeat>,
+    /// M11: what became of the changes a lost sync folder's database held (`lost_folder_keep`), for the window.
+    lost_folder: Mutex<Option<LostFolderWord>>,
     /// Test builds only: where the account-bound handle reads (`Engine::use_local_state_for_test`).
     #[cfg(any(test, feature = "test-support"))]
     local_state_for_test: Mutex<Option<PathBuf>>,
@@ -429,6 +443,7 @@ impl<C: CredentialStores> Engine<C> {
             session_user_id: Mutex::new(None),
             recent_searches_due: Mutex::default(),
             explorer: Mutex::new(explorer_api::ExplorerSeat::new(identity)),
+            lost_folder: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             local_state_for_test: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -954,6 +969,8 @@ impl<C: CredentialStores> Engine<C> {
             self.settle_older_backup_settings(&data, &identity)?;
             // Another account's data goes first.
             let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
+            // S14: files found in the folder of a new install are asked about before anything is recorded.
+            self.refuse_found_files(&data, &identity, &sync_root, port)?;
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {
                 let refused = match (kept_out_by, SyncStartRefused::of_binding(&error)) {
                     (Some(its_files), SyncStartRefused::OtherAccountsData) => its_files,

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 /// The folder's name under the container's `Documents` (§7.1).
 pub const KEPT_FOLDER_NAME: &str = "Changes not sent";
+/// The folder beside the sync folder that takes what is not uploaded (`found_while_paused`, `app::found_files`,
+/// `app::lost_folder_keep`), in a dated folder each time.
+pub const BESIDE_FOLDER_NAME: &str = "Beebeeb - not uploaded";
 /// The longest file name APFS takes, in UTF-8 bytes.
 pub const MAX_NAME_BYTES: usize = 255;
 
