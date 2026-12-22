@@ -7,8 +7,9 @@
 use super::*;
 use crate::state_db::{OperationKind, PendingOperation};
 
-/// How long after the last delete the trashes still wait, once a scan that began after it has ended.
-const QUIET: Duration = Duration::from_secs(15);
+/// How long after the last delete the trashes still wait, once a scan that began after it has ended. Longer than two
+/// scans: a folder without a callback is found gone by the first and handled as deleted at the second.
+const QUIET: Duration = Duration::from_secs(25);
 /// The longest wait after the first delete.
 const LONGEST: Duration = Duration::from_secs(10 * 60);
 /// The retry time a waiting trash gets: past [`LONGEST`], for when nothing releases it.

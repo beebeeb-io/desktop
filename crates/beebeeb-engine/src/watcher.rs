@@ -359,7 +359,7 @@ pub(crate) fn run_scan(
     memo.retry.extend(ask_again.into_inner());
     memo.owe_full |= owe_full.get();
     if let Some(walk) = seen_now.filter(|_| whole && !memo.owe_full) {
-        memo.missing.walk_ended(bridge, sync_root, &walk);
+        memo.missing.walk_ended(bridge, &walk);
     }
 
     if dispatched > 0 {

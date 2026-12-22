@@ -116,7 +116,7 @@ impl MissingFiles {
     }
 
     /// `walk` ended and read every folder.
-    pub(super) fn walk_ended(&mut self, bridge: &EngineBridge, sync_root: &Path, walk: &Walk) {
+    pub(super) fn walk_ended(&mut self, bridge: &EngineBridge, walk: &Walk) {
         let found = match missing_from(bridge, walk) {
             Ok(found) => found,
             Err(e) => {

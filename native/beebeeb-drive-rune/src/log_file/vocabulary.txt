@@ -227,6 +227,7 @@ codec
 coinitializeex
 column
 com
+come
 comes
 commit
 commits
@@ -310,6 +311,7 @@ dehydrated
 delete
 delete_count
 deleted
+deletes
 delivered
 depth
 descendant
@@ -1331,6 +1333,7 @@ transferred
 transport
 trash
 trashed
+trashes
 trashing
 tree
 tried
