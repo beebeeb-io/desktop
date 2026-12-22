@@ -496,7 +496,8 @@ pub(super) fn apply_metadata_file_row(
     // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
     // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
     // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back.
-    // 0.9.4: a folder renamed on Windows is held the same way, and what is in it is written under its held path.
+    // 0.9.4: a folder renamed on Windows is held the same way, and what is in it is written under its held path. A rename
+    // holds the name alone there: a move made elsewhere is followed, or trashing the old folder would take the item along.
     let held = match existing.as_ref() {
         // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
@@ -518,7 +519,12 @@ pub(super) fn apply_metadata_file_row(
     {
         tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
     }
-    let path = held.as_ref().map_or(path, |entry| entry.path.clone());
+    let holds_folder = held.is_some() && db.rename_holds_folder(file_id, f["parent_id"].as_str())?;
+    let path = match held.as_ref() {
+        Some(entry) if holds_folder => entry.path.clone(),
+        Some(entry) => crate::state_db::held_name_in(&entry.path, parent_rel_path),
+        None => path,
+    };
     // P1-2 (task 2445): never overwrite a non-empty stored path with an empty one.
     // A blocked record must not blank a name the previous sync already resolved.
     let path = if path.is_empty() {
@@ -554,14 +560,14 @@ pub(super) fn apply_metadata_file_row(
     };
     let is_file = item_kind == ItemKind::File;
     let server_parent_id = match held.as_ref() {
-        Some(entry) => entry.parent_id.clone(),
-        None => f["parent_id"].as_str().map(str::to_string),
+        Some(entry) if holds_folder => entry.parent_id.clone(),
+        _ => f["parent_id"].as_str().map(str::to_string),
     };
 
     // Fix-all 2, item 12: a row this PC held at the top level that the server now places in a folder was MOVED (a new row
     // is logged before its parent is written, and reads the same). The move is logged once more with the top named as
     // the parent it left, so Finder, which holds the top, is told it went even when that folder was never listed.
-    let moved_from_the_top = held.is_none()
+    let moved_from_the_top = !holds_folder
         && server_parent_id.is_some()
         && existing
             .as_ref()

@@ -652,7 +652,8 @@ impl EngineBridge {
                     }
                     let words = protected_folder_refusal(&error).unwrap_or_default();
                     self.restore_after_protected_refusal(&op, sync_root, &words);
-                    // The Files window moved the row when it queued the op; the server will never have the change.
+                    // The Files window moved the row when it queued the op; the server will never have the change. (On
+                    // Windows `restore_after_protected_refusal` did that already.)
                     #[cfg(target_os = "macos")]
                     self.put_back_a_refused_rename(&op, &mut outcome);
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
@@ -680,10 +681,11 @@ impl EngineBridge {
                     } else {
                         AttemptState::FinderWriteFinal
                     };
-                    // Fix-all 2, item 17 (a Mac): a rename or move the server refused for good. Its row was moved by
-                    // the Files window when the op was queued, and it holds against the server's rows until the op is
-                    // gone or put back: the old place comes back here, with the file under a folder's new name.
-                    #[cfg(target_os = "macos")]
+                    // Fix-all 2, item 17 (0.9.4: on Windows too): a rename or move the server refused for good. Its row
+                    // was moved by the Files window (or the watcher) when the op was queued, and it holds against the
+                    // server's rows until the op is gone or put back: the old place comes back here, with the file under
+                    // a folder's new name.
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
                     let refused_rename = !completed
                         && is_final_refusal(class, &error)
                         // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
@@ -700,7 +702,7 @@ impl EngineBridge {
                                 log_queue_state_moved(&op.op_id, "pause");
                                 continue;
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "windows"))]
                             if refused_rename {
                                 self.put_back_a_refused_rename(&op, &mut outcome);
                             }
@@ -771,9 +773,10 @@ impl EngineBridge {
                                 outcome.invalidated_item_ids.extend(op.file_id.clone());
                             }
                             // A rename or move the server answered for good (a 403 never gets here: it pauses), or one
-                            // given up, is not coming: the old place is the server's.
-                            #[cfg(target_os = "macos")]
-                            if refused_rename || (uses_up_attempts && attempts >= op.max_attempts) {
+                            // given up, is not coming: the old place is the server's. On Windows only one given up: it is
+                            // tried until then, and the entry on disk would go back and forth.
+                            #[cfg(any(target_os = "macos", target_os = "windows"))]
+                            if (cfg!(target_os = "macos") && refused_rename) || (uses_up_attempts && attempts >= op.max_attempts) {
                                 self.put_back_a_refused_rename(&op, &mut outcome);
                             }
                             outcome.retried_op_ids.push(op.op_id);
@@ -787,7 +790,7 @@ impl EngineBridge {
     }
 
     /// mac-276: the item (or its folder) of `op` still has a create waiting in the queue.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn create_not_landed(&self, op: &PendingOperation) -> bool {
         let Some(file_id) = op.file_id.as_deref() else {
             return false;
@@ -795,19 +798,28 @@ impl EngineBridge {
         self.db
             .has_queued_create_for(file_id, op.parent_id.as_deref())
             .unwrap_or(false)
+            // A file made in the sync folder is queued as an upload that says so.
+            || (cfg!(target_os = "windows") && self.db.has_unsent_create(file_id).unwrap_or(true))
     }
 
-    /// Fix-all 2, item 17 (a Mac): `op` is a rename or move of the Files window that the server will never have (it
+    /// Fix-all 2, item 17: `op` is a rename or move of the Files window that the server will never have (it
     /// refused it for good, or the attempts are used up). The window moved the row when it queued the op, so the old
     /// place is put back here (`StateDb::revert_app_rename`: the row and a folder's descendants, the change logged
     /// for Finder, the hold on the row let go), and the item is signalled by the caller's `invalidated_item_ids`.
-    /// The op stays in the queue for the words the window has for a change that was not sent. Never a Windows rename.
-    #[cfg(target_os = "macos")]
+    /// The op stays in the queue for the words the window has for a change that was not sent.
+    /// 0.9.4, on Windows: a rename or move made in the folder too. The row's change writes a line, and the mover brings
+    /// the entry back (`follow_places`). Not an item the server never had: its name is only this PC's to say.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn put_back_a_refused_rename(&self, op: &PendingOperation, outcome: &mut TransferLoopOutcome) {
         if !matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
             return;
         }
-        match self.db.revert_app_rename(op) {
+        if cfg!(target_os = "windows") && self.create_not_landed(op) {
+            return;
+        }
+        // Read again: a pull may have taken the item to another folder while the op was being sent.
+        let queued = self.db.get_operation(&op.op_id).ok().flatten();
+        match self.db.revert_app_rename(queued.as_ref().unwrap_or(op)) {
             Ok(true) => {
                 // Zero-knowledge: the op and the item by id only.
                 tracing::warn!(
@@ -1082,10 +1094,10 @@ impl EngineBridge {
     }
 }
 
-/// Fix-all 2, item 17 (a Mac): the server answered the Files window's rename or move for good, so asking again does not
+/// Fix-all 2, item 17: the server answered a rename or move for good, so asking again does not
 /// change it: a refusal of permission (403), or any other 4xx but the ones that wait or sign in again (401, 408, 425,
 /// 429). A network failure, a 5xx and a lock are not: they are retried, and the row keeps the name the window gave it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn is_final_refusal(class: OperationFailureClass, error: &anyhow::Error) -> bool {
     class == OperationFailureClass::Permission
         || error_http_status(error)

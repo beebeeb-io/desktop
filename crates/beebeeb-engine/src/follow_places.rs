@@ -105,7 +105,7 @@ pub struct Followed {
 /// Whether Windows lets an entry have every name on `rel`: the characters (`case_place::windows_allows`), no dot or
 /// space at the end (it would be left off, and another name made), and no device name. A longer rule (the length) is
 /// learned from the rename's own answer.
-fn allowed(rel: &str) -> bool {
+pub(crate) fn allowed(rel: &str) -> bool {
     crate::drive_v2::case_place::windows_allows(rel)
         && rel.split('/').all(|name| {
             let stem = name.split('.').next().unwrap_or(name).trim_end();
@@ -436,7 +436,8 @@ impl Pass<'_> {
 
     /// Whether what is at `at` is the entry of `row`: its identity names the item. A folder without an identity (made
     /// here and not marked yet), or with that of a folder that is gone while things were put in this one, counts only
-    /// for a folder row, and only when no other live row's entry is at that place.
+    /// for a folder row, and only when no other live row's entry is at that place. A file with an id nothing knows is
+    /// its place's item (`item_by_place`).
     fn is_item(&self, there: &Seen, row: &FileEntry, at: &str) -> rusqlite::Result<bool> {
         match there {
             Seen::Names(identity) => {
@@ -444,8 +445,11 @@ impl Pass<'_> {
                 if id == row.file_id {
                     return Ok(true);
                 }
-                Ok(row.is_dir()
-                    && self.db.get_file(&id)?.is_none_or(|other| other.status == FileStatus::Trashing)
+                if !row.is_dir() {
+                    return Ok(matches!(crate::engine_bridge::item_by_place(self.db, identity, at)?,
+                        crate::engine_bridge::ByPlace::Item(item) if item.file_id == row.file_id));
+                }
+                Ok(self.db.get_file(&id)?.is_none_or(|other| other.status == FileStatus::Trashing)
                     && self.db.moved_place(&id)?.is_none()
                     && self.db.has_items_put_in(&row.file_id)?
                     && self.other_row_at(at, &row.file_id)?.is_none())

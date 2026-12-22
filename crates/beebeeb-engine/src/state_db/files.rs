@@ -2,6 +2,91 @@
 
 use super::*;
 
+/// 0.9.4: a rename that waits holds the item's name against the server's rows and no folder, so a move made elsewhere
+/// is followed under the held name. Not on macOS, where a rename or move of the window holds both until it is gone.
+pub(super) const RENAME_HOLDS_THE_NAME_ONLY: bool = cfg!(any(
+    target_os = "windows",
+    all(not(target_os = "macos"), any(test, feature = "test-support"))
+));
+
+/// Whether the queued `local_rename` ops of an item hold its folder too: one of them is a move, or the server puts it in
+/// a folder this device does not know (never read as the top level).
+fn rename_holds_folder_conn(conn: &Connection, file_id: &str, server_parent: Option<&str>) -> Result<bool> {
+    if !RENAME_HOLDS_THE_NAME_ONLY {
+        return Ok(true);
+    }
+    let moved: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'move_file'
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1)",
+        )?
+        .query_row(params![file_id], |r| r.get(0))?;
+    Ok(match server_parent.filter(|parent| !parent.is_empty()) {
+        Some(parent) => moved || get_file_conn(&conn, parent)?.is_none(),
+        None => moved,
+    })
+}
+
+/// The held name of `held` (a row's path) in `folder`; `held` as it is stored while that is its folder already.
+pub(crate) fn held_name_in(held: &str, folder: &str) -> String {
+    let own = held.trim_matches('/');
+    let folder = folder.trim_matches('/');
+    let (own_folder, leaf) = own.rsplit_once('/').unwrap_or(("", own));
+    match folder {
+        _ if own_folder == folder || leaf.is_empty() => held.to_string(),
+        "" => leaf.to_string(),
+        folder => format!("{folder}/{leaf}"),
+    }
+}
+
+/// The pull took `file_id` from the folder `was_in` to `now_in`, whose path is `folder`, while renames made here wait.
+/// They say where the item goes back to when one is folded or refused: its old name in the new folder. Its entry is still
+/// in the old one on disk, which the op keeps as `vacated_line` (a folder id and a name, as a line of `moved_places`).
+fn waiting_renames_follow_conn(
+    conn: &Connection,
+    file_id: &str,
+    was_in: Option<&str>,
+    now_in: Option<&str>,
+    folder: &str,
+) -> Result<()> {
+    let ops: Vec<(String, String)> = conn
+        .prepare_cached(
+            "SELECT op_id, metadata_json FROM operation_queue WHERE file_id = ?1 AND kind = 'rename_file'
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1",
+        )?
+        .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_>>()?;
+    for (op_id, metadata) in ops {
+        let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&metadata) else {
+            continue;
+        };
+        let Some(vacated) = metadata["vacated_path"].as_str().map(|path| path.trim_matches('/').to_string()) else {
+            continue;
+        };
+        let back = held_name_in(&vacated, folder);
+        // Another id for the folder the path names already is no move.
+        if was_in != now_in && back != vacated {
+            let leaf = path_leaf(&vacated);
+            if !metadata["vacated_line"].is_object() {
+                let name = if was_in.is_some() { leaf } else { vacated.as_str() };
+                metadata["vacated_line"] = serde_json::json!({ "parent_id": was_in, "name": name });
+            }
+            // Back in the folder its entry is in: that is the row's place, which has no line.
+            let line = &metadata["vacated_line"];
+            if line["parent_id"].as_str() == now_in && line["name"].as_str() == Some(leaf) {
+                metadata["vacated_line"] = serde_json::Value::Null;
+            }
+        }
+        metadata["vacated_path"] = back.into();
+        metadata["vacated_parent_id"] = now_in.into();
+        conn.execute(
+            "UPDATE operation_queue SET parent_id = ?2, metadata_json = ?3 WHERE op_id = ?1",
+            params![op_id, now_in, metadata.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 impl StateDb {
     /// dc-163: open a write batch on this thread: the rows written on it commit together, every
     /// `every` rows (see [`super::WriteBatch`]). Other threads wait while a batch is open, so keep
@@ -96,7 +181,9 @@ impl StateDb {
     /// [`Self::upsert_file_with_contract`], with the rename hold decided in the same
     /// transaction: while a `local_rename` op of the item (a file or a folder) is queued, the row keeps its current
     /// path and parent whatever `entry` and `update` say (fix-all 2, item 17: a folder too, as the Mac window's
-    /// `enqueue_app_rename` and, from 0.9.4, a rename on Windows moves one). Returns the path written.
+    /// `enqueue_app_rename` and, from 0.9.4, a rename on Windows moves one). 0.9.4, not on macOS: a rename holds only the
+    /// name; the row goes to the server's folder (`entry.parent_id`, the folder of `entry.path`) under it, and what the
+    /// queued rename says about where it came from follows. Returns the path written.
     pub fn upsert_server_file_row(
         &self,
         entry: &FileEntry,
@@ -121,19 +208,53 @@ impl StateDb {
             None
         };
         let mut entry = entry.clone();
+        let mut holds_folder = false;
         if let Some((path, _)) = &held {
-            entry.path = path.clone();
+            holds_folder = rename_holds_folder_conn(&tx, &entry.file_id, entry.parent_id.as_deref())?;
+            entry.path = if holds_folder {
+                path.clone()
+            } else {
+                held_name_in(path, entry.path.trim_matches('/').rsplit_once('/').map_or("", |(folder, _)| folder))
+            };
         }
         upsert_file_conn(&tx, &entry)?;
         let mut contract =
             get_file_contract_state_conn(&tx, &entry.file_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         update(&mut contract);
-        if let Some((_, parent_id)) = held {
-            contract.parent_id = parent_id;
+        match held {
+            Some((_, parent_id)) if holds_folder => contract.parent_id = parent_id,
+            Some((path, parent_id)) if path != entry.path || parent_id != contract.parent_id => {
+                let folder = entry.path.trim_matches('/').rsplit_once('/').map_or("", |(folder, _)| folder);
+                waiting_renames_follow_conn(
+                    &tx,
+                    &entry.file_id,
+                    parent_id.as_deref(),
+                    contract.parent_id.as_deref(),
+                    folder,
+                )?;
+            }
+            _ => {}
         }
         set_file_contract_state_conn(&tx, &contract)?;
         tx.commit()?;
         Ok(entry.path)
+    }
+    /// Whether the create of `file_id` is still queued, as the kinds a sync folder queues it with.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn has_unsent_create(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1
+               AND (kind = 'create_folder' OR (kind IN ('upload_version', 'upload_file')
+                    AND CASE WHEN json_valid(metadata_json)
+                        THEN json_extract(metadata_json, '$.operation') END = 'create_file')))",
+        )?
+        .query_row(params![file_id], |r| r.get(0))
+    }
+    /// Whether a queued `local_rename` of `file_id` holds its folder against the server's (`server_parent`) as well as its
+    /// name, as [`Self::upsert_server_file_row`] decides it.
+    pub fn rename_holds_folder(&self, file_id: &str, server_parent: Option<&str>) -> Result<bool> {
+        rename_holds_folder_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id, server_parent)
     }
     /// Audit S12: the server's name (`leaf`; `None`: it could not be read) and folder (`parent_id`, at `parent_rel`) for
     /// a row whose content this device still has to send or settle (`Uploading`, `Error`, `Conflict`). Only its place
@@ -198,6 +319,7 @@ impl StateDb {
                 params![file_id, parent_id],
             )?;
         }
+        waiting_renames_follow_conn(&tx, file_id, row.parent_id.as_deref(), parent_id, parent_rel)?;
         // The top level is named as the folder left, as `apply_save_name_and_parent_conn` does.
         let left = match row.parent_id {
             None if moved => Some(FP_LOG_TOP.to_string()),
