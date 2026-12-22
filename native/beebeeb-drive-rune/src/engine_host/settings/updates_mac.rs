@@ -212,12 +212,8 @@ pub(crate) fn hand_over(presence: Arc<Presence>, mut install: Install) -> HandOv
             Ok(()) => true,
             Err(code) => {
                 let words = refusal_words(code);
-                // Only a code this build names is logged: never a text of the service's own.
-                log(if words == NOT_INSTALLED {
-                    "settings: the install service did not install the update".to_string()
-                } else {
-                    format!("settings: the install service refused the update ({code})")
-                });
+                // The fixed words of the refusal, never a text of the service's own.
+                log(words);
                 presence.say(words);
                 false
             }
