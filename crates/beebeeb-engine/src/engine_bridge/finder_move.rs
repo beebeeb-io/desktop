@@ -21,7 +21,8 @@ fn folder_of(path: &str) -> &str {
 
 impl EngineBridge {
     /// The File Provider's rename or move of an item that has a row. A tag or a date alone names the item's own place
-    /// and queues nothing.
+    /// and queues nothing. Any name is taken, one that a new item is ignored under too: the item is in the account, and
+    /// an answer without an item makes the system delete it on disk.
     pub(super) fn queue_finder_place(
         &self,
         target: FinderWriteTarget,
@@ -43,9 +44,6 @@ impl EngineBridge {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Finder modify callback did not include a file id"))?;
         let Some(row) = self.db.get_file(&file_id)? else {
-            if is_ignored_finder_name(&target.filename) {
-                return Ok(FpWrite::plain(ignored_finder_item(&target.filename)));
-            }
             return Err(anyhow::Error::new(UnknownItem {
                 requested_id: present_as.unwrap_or(file_id),
             }));
@@ -56,9 +54,6 @@ impl EngineBridge {
         }
         let leaf = row.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
         let same_name = target.filename == leaf;
-        if !same_name && is_ignored_finder_name(&target.filename) {
-            return Ok(FpWrite::plain(ignored_finder_item(&target.filename)));
-        }
         let same_parent = target.parent_id == row.parent_id;
         if same_name && same_parent {
             return Ok(placed(where_it_is(file_id, "unchanged place; nothing to send")));

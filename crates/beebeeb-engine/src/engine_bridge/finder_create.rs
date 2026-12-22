@@ -5,7 +5,7 @@ use super::*;
 impl EngineBridge {
     /// mac-258: one line per File Provider create the engine queued, so a Finder create that never
     /// reached the engine shows by its absence (mac-255 had none to look for). The kind only: no
-    /// name and no id. An ignored create (a temporary Finder item) queued nothing and logs nothing.
+    /// name and no id. An ignored create (`ignored_names.rs`) queued nothing and logs nothing.
     /// The IPC create calls it with the engine's answer; the create paths themselves are pinned
     /// (`refusals_3`).
     pub fn log_finder_create_queued(outcome: &FinderWriteOutcome, kind: &'static str) {
@@ -133,7 +133,7 @@ impl EngineBridge {
     }
 
     /// What every Finder create checks first, and the ids it gets. `None`: the name is
-    /// one Finder writes for itself, which is ignored.
+    /// one that is never sent (`ignored_names.rs`).
     fn start_finder_create(&self, target: &FinderWriteTarget) -> Result<Option<FinderCreateStart>, EngineError> {
         // refuse a brand-new
         // enqueue once this engine has been asked to stop. Both the Windows
@@ -276,7 +276,10 @@ impl EngineBridge {
         let Some(start) = self.start_finder_create(&target)? else {
             return Ok(Some((FpWrite::plain(ignored_finder_item(&target.filename)), None)));
         };
-        let prepared = self.prepare_finder_create(&target, contents, start)?;
+        let mut prepared = self.prepare_finder_create(&target, contents, start)?;
+        if retire.is_none() {
+            wait_for_an_unfinished_file(&target.filename, &mut prepared.payload);
+        }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&prepared.rel_path);

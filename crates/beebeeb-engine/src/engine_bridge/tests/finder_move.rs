@@ -187,3 +187,88 @@ fn a_refused_move_goes_back_to_the_servers_place_through_a_later_rename() {
     assert_eq!(metadata["vacated_parent_id"], DOCS);
     drop(server.finish());
 }
+
+/// An item of the account renamed to a name a new item is ignored under: the name is the person's choice. An answer
+/// without an item would delete it on disk.
+#[test]
+fn a_rename_to_a_name_that_is_never_sent_for_a_new_item_is_taken() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([148u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    for name in ["notes.txt~", "notes.tmp", "~$notes.docx", ".DS_Store"] {
+        let write = move_file(&bridge, FILE, name, Some(DOCS));
+        assert!(
+            matches!(&write.outcome, FinderWriteOutcome::Queued { file_id: Some(id), ignored: false, .. } if id == FILE),
+            "{name}: {:?}",
+            write.outcome
+        );
+        assert_eq!(place(&bridge, FILE), at(&format!("Docs/{name}"), Some(DOCS)));
+    }
+    let folder = send(&bridge, THIRD, "Third.tmp", None, FinderWriteItemKind::Folder);
+    assert!(matches!(folder.outcome, FinderWriteOutcome::Queued { ignored: false, .. }));
+    assert_eq!(place(&bridge, THIRD), at("Third.tmp", None));
+    drop(server.finish());
+}
+
+/// An edit handed over with such a rename, and a later one under that name, are queued with their bytes.
+#[test]
+fn an_edit_under_a_name_that_is_never_sent_for_a_new_item_is_queued() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([149u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    let mut base = "1".to_string();
+    for (n, bytes) in [b"renamed and edited".as_slice(), b"edited again"].into_iter().enumerate() {
+        let write = fp_save_moved(&bridge, dir.path(), FILE, "~$notes.docx", DOCS, bytes, &base);
+        assert!(matches!(write.outcome, FinderWriteOutcome::Queued { ignored: false, .. }));
+        let queued = ops(&bridge, FILE);
+        assert_eq!(queued.len(), n + 1);
+        assert_eq!(std::fs::read(queued[n].payload_path.as_deref().unwrap()).unwrap(), bytes);
+        base = write.token.unwrap();
+    }
+    assert_eq!(place(&bridge, FILE), at("Docs/~$notes.docx", Some(DOCS)));
+    drop(server.finish());
+}
+
+/// A new item with such a name queues nothing; the extension answers it as excluded from sync.
+#[test]
+fn a_new_item_with_a_name_that_is_never_sent_queues_nothing() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([150u8; 32]);
+    let contents = dir.path().join("lock");
+    std::fs::write(&contents, b"lock").unwrap();
+    let write = bridge
+        .queue_file_provider_create(finder_file_target(None, "~$notes.docx", &contents, None))
+        .unwrap();
+    assert!(matches!(write.outcome, FinderWriteOutcome::Ignored { .. }));
+    assert!(bridge.db.list_due_operations(i64::MAX).unwrap().is_empty());
+    drop(server.finish());
+}
+
+/// A Mac: a download still being written is one waiting create, and the rename to its final name sends it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_download_still_being_written_is_sent_once_it_has_its_name() {
+    let (dir, _sync_root, server, bridge) = rule3_setup([151u8; 32]);
+    let contents = dir.path().join("piece");
+    std::fs::write(&contents, b"first").unwrap();
+    let write = bridge
+        .queue_file_provider_create(finder_file_target(None, "Film.zip.crdownload", &contents, None))
+        .unwrap();
+    let FinderWriteOutcome::Queued { file_id: Some(id), .. } = write.outcome else {
+        panic!("an ordinary file");
+    };
+    std::fs::write(&contents, b"first and second").unwrap();
+    bridge
+        .queue_file_provider_modify(finder_file_target(Some(&id), "Film.zip.crdownload", &contents, write.token))
+        .unwrap();
+    let queued = ops(&bridge, &id);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        std::fs::read(queued[0].payload_path.as_deref().unwrap()).unwrap(),
+        b"first and second"
+    );
+    assert!(bridge.db.list_due_operations(now_secs()).unwrap().is_empty());
+    move_file(&bridge, &id, "Film.zip", None);
+    assert_eq!(place(&bridge, &id), at("Film.zip", None));
+    let due = bridge.db.list_due_operations(now_secs()).unwrap();
+    assert_eq!(due.len(), 2, "the file, then its name");
+    assert_eq!(due[0].op_id, queued[0].op_id);
+    drop(server.finish());
+}

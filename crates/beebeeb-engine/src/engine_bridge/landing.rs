@@ -89,10 +89,10 @@ pub(super) struct PreparedFinderModify {
     pub(super) payload: serde_json::Value,
 }
 
-/// The reply to a write of a name Finder writes for itself.
+/// The answer to a new item with a name that is never sent (`ignored_names.rs`). Nothing is queued.
 pub(super) fn ignored_finder_item(filename: &str) -> FinderWriteOutcome {
     FinderWriteOutcome::Ignored {
-        message: format!("ignored temporary Finder item {filename}"),
+        message: format!("{filename} is not synced"),
     }
 }
 
@@ -137,36 +137,6 @@ pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::col
         }
         counter += 1;
     }
-}
-
-/// OS bookkeeping files (Windows `desktop.ini`/`Thumbs.db`, macOS `.DS_Store`, Office `~$` locks): never
-/// uploaded, never listed in Files. Rows already on the server are only hidden, not deleted.
-pub fn is_system_file_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    lower == "desktop.ini" || lower == "thumbs.db" || lower == ".ds_store" || trimmed.starts_with("~$")
-}
-
-pub fn is_ignored_finder_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || is_system_file_name(trimmed) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        trimmed,
-        ".DS_Store" | ".DocumentRevisions-V100" | ".Spotlight-V100" | ".TemporaryItems" | ".Trashes" | "TemporaryItems"
-    ) || trimmed.starts_with("._")
-        || trimmed.starts_with("~$")
-        // LibreOffice/OpenOffice lock file: `.~lock.<name>#`
-        || (trimmed.starts_with(".~lock.") && trimmed.ends_with('#'))
-        || trimmed.ends_with('~')
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".temp")
-        || lower.ends_with(".swp")
-        || lower.ends_with(".swo")
-        || lower.ends_with(".part")
-        || lower.ends_with(".crdownload")
 }
 
 pub fn version_conflict_feed_from_db(db: &StateDb) -> anyhow::Result<Vec<VersionConflictEntry>> {
@@ -1395,18 +1365,5 @@ mod windows_cf {
         assert_eq!(r.names(), ["same.txt"], "no copy is made");
         r.trash("aaaa0000-0000-4000-8000-00000000a283");
         assert!(r.names().is_empty(), "the row's own entry is removed");
-    }
-}
-
-#[cfg(test)]
-mod ignore_rule_tests {
-    use super::is_ignored_finder_name;
-
-    #[test]
-    fn libreoffice_lock_files_are_ignored() {
-        assert!(is_ignored_finder_name(".~lock.report.odt#"));
-        assert!(is_ignored_finder_name(".~lock.a b.docx#"));
-        assert!(!is_ignored_finder_name("report.odt"));
-        assert!(!is_ignored_finder_name(".~lock.notes"));
     }
 }

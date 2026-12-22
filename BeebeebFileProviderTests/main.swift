@@ -1823,9 +1823,9 @@ check("a queued create or modify never asks the system to re-fetch its own bytes
     try expect(queued.item?.itemIdentifier.rawValue == "1697-item", "the item the app returned must be handed to the system")
 
     let ignored = FileProviderExtension.queuedWriteCompletion(
-        WriteQueueResult(item: nil, ignored: true, message: "ignored temporary item")
+        WriteQueueResult(item: nil, ignored: true, message: "not synced"), creates: true
     )
-    try expect(!ignored.shouldFetchContent, "an ignored temporary item is never fetched")
+    try expect(!ignored.shouldFetchContent, "an ignored item is never fetched")
     try expect(ignored.item == nil, "an ignored item returns no item")
 }
 
@@ -1846,10 +1846,22 @@ check("a queued write without an item is an error, never a nil item") {
     try expect((error as NSError).code == NSFileProviderError.serverUnreachable.rawValue,
                "serverUnreachable: the system retries and keeps the file on disk (REPL.h:731-736)")
     try expect(error.isTransient, "transient, never definitive")
-    let ignored = FileProviderExtension.queuedWriteCompletion(
-        WriteQueueResult(item: nil, ignored: true, message: "ignored temporary item")
-    )
-    try expect(ignored.error == nil, "an ignored temporary item is not an error")
+    // The same for an ignored one: without an error the system deletes the file, or the folder
+    // with everything in it. A create stays on disk, not synced. A modify is an item of the
+    // account, and `excludedFromSync` would have the system ask for its deletion.
+    let answer = WriteQueueResult(item: nil, ignored: true, message: "not synced")
+    let create = FileProviderExtension.queuedWriteCompletion(answer, creates: true)
+    let excluded = create.error.map { $0 as NSError }
+    try expect(excluded?.domain == NSFileProviderErrorDomain
+               && excluded?.code == NSFileProviderError.excludedFromSync.rawValue,
+               "an ignored create is excluded from sync, got \(String(describing: excluded))")
+    let modify = FileProviderExtension.queuedWriteCompletion(answer)
+    let kept = modify.error.map { $0 as NSError }
+    try expect(modify.item == nil && kept?.domain == NSFileProviderErrorDomain
+               && kept?.code == NSFileProviderError.cannotSynchronize.rawValue,
+               "an ignored modify keeps the item and its change on disk, got \(String(describing: kept))")
+    let line = ExtensionLog.createAnsweredLine(ms: 1, outcome: .ignored, error: create.error)
+    try expect(line.outcome == "ignored", "logged as ignored, not as a failure: \(line)")
     let queued = FileProviderExtension.queuedWriteCompletion(
         WriteQueueResult(item: item1697(capabilities: BeebeebProviderItem.read), ignored: false, message: "queued")
     )

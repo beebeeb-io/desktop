@@ -45,21 +45,14 @@ fn relative_db_path_is_slash_joined_without_leading_slash() {
     assert_eq!(relative_db_path(&root, &std::path::PathBuf::from("/other/c.txt")), None);
 }
 
+/// The rules themselves are tested in `ignored_names.rs`; this is the list this system uses.
 #[test]
 fn test_temp_file_filter_covers_editor_and_system_names() {
-    for name in [
-        ".DS_Store",
-        "desktop.ini",
-        "Desktop.INI",
-        "Thumbs.db",
-        "._report.pdf",
-        "~$budget.xlsx",
-        "draft.txt~",
-        ".report.swp",
-        "upload.tmp",
-        "video.crdownload",
-    ] {
+    for name in [".DS_Store", "desktop.ini", "Thumbs.db", "._report.pdf", "~$budget.xlsx"] {
         assert!(is_ignored_finder_name(name), "{name} should be ignored");
+    }
+    for name in ["draft.txt~", ".report.swp", "upload.tmp", "video.crdownload"] {
+        assert_eq!(is_ignored_finder_name(name), !cfg!(target_os = "macos"), "{name}");
     }
     assert!(!is_ignored_finder_name("report.pdf"));
     assert!(!is_ignored_finder_name(".env.sample"));

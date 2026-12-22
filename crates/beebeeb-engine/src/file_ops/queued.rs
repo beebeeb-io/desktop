@@ -453,7 +453,7 @@ pub fn copy_in(
         let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        // A name the bridge ignores (`.DS_Store`, `~$x.docx`, `*.tmp`) is never queued, so never an error either.
+        // A name the bridge ignores (`.DS_Store`, `~$x.docx`) is never queued, so never an error either.
         if validate_name(&name).is_err() || is_ignored_finder_name(&name) {
             continue;
         }

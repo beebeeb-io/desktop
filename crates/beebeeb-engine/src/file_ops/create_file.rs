@@ -95,7 +95,7 @@ fn create_file_with(
     Ok(rel)
 }
 
-/// A name the watcher and the scan ignore (`.part`, [`crate::engine_bridge::is_ignored_finder_name`]), beside `path`
+/// A name the watcher and the scan ignore (this exact form, [`crate::engine_bridge::is_ignored_finder_name`]), beside `path`
 /// (the same folder, so the move to the final name stays on one volume). Never a name a person made.
 fn partial_path(path: &Path, attempt: u32) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

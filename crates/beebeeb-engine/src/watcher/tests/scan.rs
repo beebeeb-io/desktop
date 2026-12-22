@@ -67,6 +67,8 @@ fn scan_queues_direct_explorer_drop_as_uploading_row() {
     assert_uploading_row(&db, "direct-write.txt", 23);
 }
 
+/// Not on a Mac: no scan runs there, and such a name is an ordinary one.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn scan_queues_atomic_temp_rename_explorer_drop_as_uploading_row() {
     let temp = tempfile::tempdir().unwrap();

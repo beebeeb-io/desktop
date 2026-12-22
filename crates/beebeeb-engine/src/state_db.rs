@@ -692,6 +692,8 @@ mod held_overview;
 pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 // What the Uploads panel cancels: a NEW file never in Beebeeb (its change, its row), and the sizes it shows.
 mod unsent_cancel;
+// The saves of a file an app is still writing: sent once it rests.
+pub(crate) mod settling;
 mod superseded;
 pub use superseded::Superseded;
 use superseded::retire_superseded_conn;
