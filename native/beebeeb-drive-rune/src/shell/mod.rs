@@ -43,6 +43,7 @@ pub mod identity;
 pub mod instance;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos_menu;
+pub mod macos_quit;
 pub mod intents;
 pub(crate) mod files_picker;
 pub(crate) mod support_ask;
@@ -247,6 +248,12 @@ pub fn run() {
     let reads_api_base =
         crate::engine_host::open::reads_api_base_flag(instance::DEV_BUILD, self::identity::engine_identity());
     let launch = instance::parse_args(std::env::args().skip(1), instance::DEV_BUILD, reads_api_base);
+    // The Mac install service's word on the update before this start: Settings shows it.
+    #[cfg(target_os = "macos")]
+    crate::engine_host::settings::updates::updates_mac::started_after(
+        launch.updated_from.as_deref(),
+        launch.update_refused.as_deref(),
+    );
     // Made here only so a refusal below can show the start-refusal box; nothing is started with it yet.
     let platform = platform::current();
     // The server of this run, before anything else exists: a `--api-base` the app may not talk to ends the start
@@ -469,6 +476,8 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         {
             main_app = macos_menu::install(main_app, actions.tray_inputs().paused);
+            // What a quit the Mac asks for reads (`macos_quit`): true after every turn that can change it.
+            main_app = main_app.turn_scope(|_| {}, |s| crate::frames::viewers::unsaved_guard::publish(s));
         }
         flyout_app = flyout_app.keep_running();
         tray_tip_app = tray_tip_app.keep_running();
@@ -482,6 +491,8 @@ pub fn run() {
         }
     }
     let (main, flyout_handle, tray_tip_handle) = (main_app.handle(), flyout_app.handle(), tray_tip_app.handle());
+    // A change of the Theme setting draws all three windows again (`theme::set_choice`).
+    let themed = (main.clone(), flyout_handle.clone(), tray_tip_handle.clone());
     let tray_tip_main = main.clone();
     let tray_tip_app = tray_tip_app.init(move || tray_tip_window::with_main(tray_tip_main));
 
@@ -521,6 +532,13 @@ pub fn run() {
         });
     }
     let main_app = main_app.init(move || {
+        // On the windows' thread, and before the settings source reads the saved choice.
+        crate::theme::on_change(move || {
+            let (main, flyout, tray_tip) = &themed;
+            main.update(|_, _| {});
+            flyout.update(|_, _| {});
+            tray_tip.update(|_, _| {});
+        });
         let shell = Shell::new(shell_actions, shell_platform, wiring);
         match (source, init_engine) {
             (Some(source), _) => state::init_from(shell, source, None),
@@ -550,6 +568,11 @@ pub fn run() {
         // macOS: the app menu's pause item follows the engine's state (Resume Sync while paused).
         #[cfg(target_os = "macos")]
         macos_menu::follow_pause(main.clone(), menu_actions);
+        #[cfg(target_os = "macos")]
+        {
+            let handle = main.clone();
+            main.update(move |_, _| macos_quit::install(handle));
+        }
         main.update(|s, _| {
             s.shell.start_tray();
             s.shell.start_sync();

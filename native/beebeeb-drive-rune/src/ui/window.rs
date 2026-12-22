@@ -8,7 +8,7 @@ use rune::{Cx, El, col, row};
 use super::{caption, detail_pane, file_list, sidebar, status_bar, toolbar};
 
 pub fn files_window(s: &State, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
 
     let mut body = row().key("list-body").grow(1.0).min_h(0.0).w_full().child(
         col()

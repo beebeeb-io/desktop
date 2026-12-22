@@ -237,11 +237,14 @@ pub(super) fn follow_save(s: &mut State, tx: &mut rune::Tx) -> bool {
     if !s.account.signing_out.saving {
         return false;
     }
-    let state = s
-        .viewer
-        .ui
-        .as_ref()
-        .and_then(|ui| ui.office.edit.as_ref().map(|e| (e.saving, e.unsaved())));
+    // A text editor's save answers later too: followed the same way, or what it holds would go with the session.
+    let state = match s.viewer.ui.as_ref() {
+        Some(ui) if ui.editor.is_some() => Some(match crate::frames::viewers::unsaved_guard::save_state(s) {
+            None => (true, true),
+            Some(done) => (false, !done),
+        }),
+        ui => ui.and_then(|ui| ui.office.edit.as_ref().map(|e| (e.saving, e.unsaved()))),
+    };
     match state {
         Some((true, _)) => {
             tx.wake_after(std::time::Duration::from_millis(100));
@@ -317,9 +320,10 @@ fn sign_out_confirm(
         cancel = cancel.on_press(|s: &mut State| s.account.dialog = None);
     } else {
         act = act.on_press(move |s: &mut State| {
-            // "Sign out of all" ends this app's editors too: the same question as for this app's sign-out.
-            if all && crate::frames::viewers::unsaved_guard::holds(s) {
-                settle_sign_out(s, true, SignOutAnswer::Unsaved);
+            // Either sign-out ends this app's editors, and the engine only counts the office ones: the window asks
+            // first, so a text editor's words are not dropped either.
+            if crate::frames::viewers::unsaved_guard::holds(s) {
+                settle_sign_out(s, all, SignOutAnswer::Unsaved);
                 return;
             }
             let Some(source) = s.account.source.as_mut() else {

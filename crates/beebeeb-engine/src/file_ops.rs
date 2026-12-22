@@ -207,11 +207,41 @@ pub fn rename(db: &StateDb, sync_root: &Path, entry: &FileEntry, name: &str) -> 
     case_place::refuse_shared_place(db, sync_root, Some(entry))?;
     let new_rel = join_rel(&parent_rel, &name);
     // Renamed where its entry is; the folder it is in there may be one it has left elsewhere, with other names in it.
+    // Only the name is sent of it (`watcher::send_rename`), so the item stays in the folder the account has it in.
     let from = entry_path(db, sync_root, entry)?;
     let to = from.with_file_name(&name);
     refuse_onto_another(&from, &to)?;
     std::fs::rename(from, to).map_err(DriveError::io)?;
     Ok(new_rel)
+}
+
+/// Whether the entry of `entry` still has the name `name` on disk, while the account calls it otherwise (renamed
+/// elsewhere, not done here yet): a rename back to it changes nothing on disk, so it is queued ([`queued::rename`]).
+pub fn has_the_name_on_disk(db: &StateDb, entry: &FileEntry, name: &str) -> Result<bool, DriveError> {
+    if db.moved_place(&entry.file_id).map_err(DriveError::db)?.is_none() {
+        return Ok(false);
+    }
+    let on_disk = db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?;
+    let leaf = on_disk.trim_matches('/').rsplit('/').next().unwrap_or_default();
+    Ok(leaf.to_lowercase() == name.trim().to_lowercase())
+}
+
+/// [`has_the_name_on_disk`] for a move: whether its entry is still in the folder `target` (`None`: the top) on disk,
+/// while the account has it in another ([`queued::move_items`]).
+pub fn is_in_the_folder_on_disk(
+    db: &StateDb,
+    entry: &FileEntry,
+    target: Option<&FileEntry>,
+) -> Result<bool, DriveError> {
+    let target_id = target.map(|folder| folder.file_id.as_str());
+    if entry.parent_id.as_deref() == target_id
+        || db.moved_place(&entry.file_id).map_err(DriveError::db)?.is_none()
+    {
+        return Ok(false);
+    }
+    let on_disk = db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?;
+    let folder = on_disk.trim_matches('/').rsplit_once('/').map_or("", |(folder, _)| folder);
+    Ok(folder.to_lowercase() == folder_on_disk(db, target_id, &folder_rel(target))?.to_lowercase())
 }
 
 /// `NameTaken` when something else is at `to`: [`name_taken`] asked for the row's name and folder, and a rename replaces
@@ -265,7 +295,8 @@ pub fn move_items(
             return Err(DriveError::NameTaken);
         }
         case_place::refuse_shared_place(db, sync_root, Some(entry))?;
-        // The name on disk is kept, so only the move is this press's (a rename made elsewhere may still wait here).
+        // The name on disk is kept, so only the move is this press's: a rename made elsewhere may still wait here, and the
+        // account's name goes with the move (`watcher::send_rename`).
         let from = entry_path(db, sync_root, entry)?;
         let leaf = from.file_name().ok_or(DriveError::NotFound)?.to_string_lossy().into_owned();
         let to = child_path(db, sync_root, target_id, &target_rel, &leaf)?;

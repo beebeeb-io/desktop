@@ -3,6 +3,40 @@
 use super::*;
 
 impl EngineBridge {
+    /// 0.9.4: the items with an entry that was renamed or moved on this PC and is not sent yet
+    /// ([`Self::noted_renamed_here`]): their entry is at another place than their row's, and no new one is made for them.
+    pub(crate) fn renamed_here_ids(&self) -> HashSet<String> {
+        let renamed = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        renamed.values().cloned().collect()
+    }
+
+    /// [`Self::renamed_here_ids`] with what they hold back: the one rule for the walk's end, the next walk and the mover.
+    pub(crate) fn renames_waiting(&self) -> crate::follow_places::RenamesWaiting<'_> {
+        crate::follow_places::RenamesWaiting::new(&self.db, self.renamed_here_ids())
+    }
+
+    /// Whether an item with no entry ([`Self::note_without_entry`]) waits for a full walk. One that a rename holds back
+    /// does not: no walk settles it before that is sent, and the wait can be long.
+    pub(crate) fn wants_a_walk_for_an_entry(&self) -> bool {
+        let noted: Vec<String> = {
+            let noted = self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            noted.keys().cloned().collect()
+        };
+        if noted.is_empty() {
+            return false;
+        }
+        let waiting = self.renames_waiting();
+        noted.iter().any(|file_id| !waiting.holds(file_id))
+    }
+
+    /// 0.9.4: an upload of `file_id` landed and nothing is at its place: [`Self::note_without_entry`], keeping what an
+    /// event said before of where the entry went.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn note_missing_after_upload(&self, file_id: &str) {
+        let mut noted = self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        noted.entry(file_id.to_string()).or_insert(None);
+    }
+
     /// Task 1640 (review N1b): the row's version (`None` when unknown), the version a legacy
     /// download records. Accepted for legacy files only: it can say less than the bytes are
     /// (a later change then parks as stale), never more.
@@ -94,6 +128,8 @@ impl EngineBridge {
         }
         let rel = relative_db_path(sync_root, path)?;
 
+        // An entry the mover put here a moment ago: its line is ended before this looks.
+        drop(trash_landing());
         // The scan and a change event may both come for one folder: looked up and made by one of them.
         static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _making = MAKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -148,6 +184,15 @@ impl EngineBridge {
         };
         // The account's path for it, under its folder's row.
         let rel = self.row_path_of_new(parent_id.as_deref(), &name)?;
+        // The mover put a renamed folder here and was stopped before it ended the line: this is that folder, no new one.
+        match self.moved_folder_here(sync_root, &rel, parent_id.as_deref()) {
+            Ok(None) => {}
+            Ok(Some(folder_id)) => return Some(folder_id),
+            Err(e) => {
+                tracing::warn!(error = %e, "ensure_local_folder: DB lookup failed; skipping");
+                return None;
+            }
+        }
         let folder_id = uuid::Uuid::new_v4().to_string();
 
         // Delegate the row write + contract + CreateFolder enqueue to the one
@@ -175,6 +220,31 @@ impl EngineBridge {
                 None
             }
         }
+    }
+
+    /// The live folder with the row path `rel` (in `parent_id`) whose line says it is somewhere else, where nothing is.
+    fn moved_folder_here(
+        &self,
+        sync_root: &Path,
+        rel: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Option<String>, rusqlite::Error> {
+        if !self.db.any_moved_place()? {
+            return Ok(None);
+        }
+        for row in self.db.file_rows_at_path(rel)? {
+            if row.is_dir()
+                && row.status != FileStatus::Trashing
+                && (row.parent_id.is_none() || row.parent_id.as_deref() == parent_id)
+                && self.db.moved_place(&row.file_id)?.is_some()
+                && entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|place| {
+                    std::fs::symlink_metadata(place).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+            {
+                return Ok(Some(row.file_id));
+            }
+        }
+        Ok(None)
     }
 
     /// Apply a pin ("available offline") toggle to `file_id` and its subtree.
@@ -355,7 +425,7 @@ impl EngineBridge {
         {
             let evicted = self
                 .db
-                .evict_unpinned_cache_until_under(policy.max_unpinned_cache_bytes, now_secs())?;
+                .evict_unpinned_cache_until_under(policy.max_unpinned_cache_bytes)?;
             #[cfg(target_os = "linux")]
             self.remove_linux_freedesktop_thumbnails_for_file_ids(&evicted);
             Ok(CacheCleanupOutcome {

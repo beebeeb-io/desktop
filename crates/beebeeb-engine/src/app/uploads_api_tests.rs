@@ -224,6 +224,9 @@ fn cancel_takes_a_new_files_copy_to_the_bin_and_drops_its_change_only() {
         queued(db, "f-edit", false, 0, 50);
     });
     std::fs::write(dir.path().join("sync").join("Invented waits.txt"), b"waits").unwrap();
+    // On a volume without cloud files (a build machine's), Windows cannot say whose an ordinary file is.
+    #[cfg(target_os = "windows")]
+    crate::unknown_check::identity_for_tests::names(&dir.path().join("sync").join("Invented waits.txt"), "f-waits");
     let session = engine.session_turn();
     let asked = std::cell::RefCell::new(Vec::new());
     let recycle = |p: &Path| {

@@ -125,22 +125,9 @@ impl EngineBridge {
         target: FinderWriteTarget,
         contents: Option<&std::fs::File>,
     ) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_finder_modify_guarded(target, contents, crate::backup_protect::DriveGuard::Check)
-    }
-
-    /// [`Self::queue_finder_modify`] for a caller that applied the drive rule itself (the Windows
-    /// watcher, `DriveGuard::Decided`).
-    pub fn queue_finder_modify_decided(&self, target: FinderWriteTarget) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_finder_modify_guarded(target, None, crate::backup_protect::DriveGuard::Decided)
-    }
-
-    fn queue_finder_modify_guarded(
-        &self,
-        target: FinderWriteTarget,
-        contents: Option<&std::fs::File>,
-        guard: crate::backup_protect::DriveGuard,
-    ) -> anyhow::Result<FinderWriteOutcome> {
-        let Some((file_id, item_contract)) = self.start_finder_modify(&target, guard)? else {
+        let Some((file_id, item_contract)) =
+            self.start_finder_modify(&target, crate::backup_protect::DriveGuard::Check)?
+        else {
             return Ok(ignored_finder_item(&target.filename));
         };
 
@@ -253,29 +240,58 @@ impl EngineBridge {
         Ok((kind, payload))
     }
 
-    /// Task 2204 S0.1: a Windows rename or move of a tracked FILE, queued with its row moved to
+    /// 0.9.4, not on macOS: a move that leaves the name of its item (`row`, before the move) as it is. It is sent without
+    /// one: the item may have been renamed elsewhere, which this PC did not hear yet, and the old name would undo that
+    /// for everyone. An item that is shared, someone else's, or goes into or out of a shared folder is sent with its name,
+    /// as before.
+    fn changes_the_folder_only(
+        &self,
+        kind: &OperationKind,
+        target: &FinderWriteTarget,
+        row: Option<&FileEntry>,
+        item_contract: Option<&FileContractState>,
+    ) -> bool {
+        if !crate::state_db::RENAME_HOLDS_THE_NAME_ONLY || *kind != OperationKind::MoveFile || item_contract.is_some() {
+            return false;
+        }
+        row.is_some_and(|row| {
+            display_name_for_path(&row.path) == target.filename
+                && matches!(beebeeb_core::item_id::is_foreign_item_id(&row.file_id), Ok(false))
+                && self.shared_folder_root_of(row.parent_id.as_deref()).is_none()
+                && self.shared_folder_root_of(target.parent_id.as_deref()).is_none()
+        })
+    }
+
+    /// Task 2204 S0.1: a Windows rename or move of a tracked file or (0.9.4) folder, queued with its row moved to
     /// `new_path` in the same transaction (`StateDb::enqueue_local_rename`). The op is marked
     /// `local_rename`, which holds the row against stale landings and pulls until it is sent.
     /// The checked entry point (`DriveGuard::Check`); the Windows watcher calls
     /// [`Self::queue_local_rename_decided`].
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub fn queue_local_rename(&self, target: FinderWriteTarget, new_path: &str) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_local_rename_guarded(target, new_path, crate::backup_protect::DriveGuard::Check)
+        self.queue_local_rename_guarded(target, new_path, None, None, crate::backup_protect::DriveGuard::Check)
     }
 
     /// [`Self::queue_local_rename`] for the Windows watcher, which applied the drive rule itself.
+    /// `was_at`: where the entry was, for an item whose entry was not at its row's place; `entry_at`: where it is now,
+    /// when that is not `new_path`. Both as a line has it: the folder and the name in it, or no folder and the whole path.
     pub fn queue_local_rename_decided(
         &self,
         target: FinderWriteTarget,
         new_path: &str,
+        was_at: Option<&(Option<String>, String)>,
+        entry_at: Option<&(Option<String>, String)>,
     ) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_local_rename_guarded(target, new_path, crate::backup_protect::DriveGuard::Decided)
+        let decided = crate::backup_protect::DriveGuard::Decided;
+        self.queue_local_rename_guarded(target, new_path, was_at, entry_at, decided)
     }
 
     fn queue_local_rename_guarded(
         &self,
         target: FinderWriteTarget,
         new_path: &str,
+        was_at: Option<&(Option<String>, String)>,
+        entry_at: Option<&(Option<String>, String)>,
         guard: crate::backup_protect::DriveGuard,
     ) -> anyhow::Result<FinderWriteOutcome> {
         let Some((file_id, item_contract)) = self.start_finder_modify(&target, guard)? else {
@@ -284,9 +300,17 @@ impl EngineBridge {
         let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let row = self.db.get_file(&file_id)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
+        if self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref()) {
+            payload["name_changed"] = false.into();
+            payload["name_encrypted"] = serde_json::Value::Null;
+        }
         // S0.4: where the file was, so a safe save can fold back onto it.
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
         payload["vacated_parent_id"] = row.and_then(|row| row.parent_id).into();
+        // 0.9.4: and where its entry was, when that was not the row's place.
+        if let Some((folder, name)) = was_at {
+            payload["vacated_line"] = serde_json::json!({ "parent_id": folder, "name": name });
+        }
         let mut op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
@@ -304,7 +328,7 @@ impl EngineBridge {
         // owner-only copy (it may be foreign or already wrapped).
         match self
             .db
-            .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref())?
+            .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref(), entry_at)?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
             crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
@@ -336,6 +360,10 @@ impl EngineBridge {
         let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
         let row = self.db.get_file(&file_id)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
+        if self.changes_the_folder_only(&kind, &target, row.as_ref(), item_contract.as_ref()) {
+            payload["name_changed"] = false.into();
+            payload["name_encrypted"] = serde_json::Value::Null;
+        }
         // Where the item was, as `queue_local_rename_guarded` records it: a move of a subtree with foreign items is
         // judged against its old parent when the op is sent (`owner_keys/moves.rs`).
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();

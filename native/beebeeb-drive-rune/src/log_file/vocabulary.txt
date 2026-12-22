@@ -51,6 +51,7 @@ alac
 alias
 all
 allow
+allowed
 alone
 already
 already-tracked
@@ -621,6 +622,7 @@ launchagent
 layout
 ld-0105
 lease
+leaves
 left
 leftover
 legacy
@@ -634,6 +636,7 @@ lifetime
 limit
 limited
 limits
+line
 lines
 link
 linux
@@ -763,6 +766,7 @@ not_moved
 not_queued
 not_there
 not_wholly_on_disk
+noted
 nothing
 notices
 notification
@@ -1050,6 +1054,7 @@ removing
 ren
 rename
 renamed
+renames
 render_ms
 reopened
 repair

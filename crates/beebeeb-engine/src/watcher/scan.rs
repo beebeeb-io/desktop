@@ -50,6 +50,16 @@ impl DiskStamp {
         }
     }
 
+    /// What stays with one file or folder while it is renamed: the file id of a listing. `None`: not read.
+    #[cfg(not(unix))]
+    pub(super) fn entry_id(&self) -> Option<u64> {
+        self.identity.map(|(_, id)| id)
+    }
+    #[cfg(unix)]
+    pub(super) fn entry_id(&self) -> Option<u64> {
+        Some(self.inode_and_change.0)
+    }
+
     /// The file is as `seen` recorded it. On Windows a stamp without its identity is never unchanged.
     pub fn unchanged_since(&self, seen: &DiskStamp) -> bool {
         self.unchanged_on(seen, cfg!(target_os = "windows"))
@@ -285,12 +295,21 @@ pub struct ScanMemo {
     pub(super) retry: std::collections::HashSet<PathBuf>,
     /// dc-166: the last pass left work only a full walk finds (the per-pass upload cap, a folder not scaffolded yet).
     pub(super) owe_full: bool,
+    /// 0.9.4: a full walk began before the account's list was in: one more is owed once it is, not every tick until then.
+    pub(super) owe_listed: bool,
     /// dc-166: the enabled backup folders the last pass saw; a change (a folder enabled again) walks everything.
     pub(super) backup_keys: Option<std::collections::HashSet<String>>,
     /// 0.9.4: the folders of this run, for the ones made or deleted on this PC.
     pub(super) folders: local_folders::Folders,
     /// 0.9.4: the synced files the last full walk did not find.
     pub(super) missing: super::missing_files::MissingFiles,
+    /// 0.9.4: the folders whose placeholder was asked which folder it is: the listing's file id, and the row at the
+    /// place then. Kept for the whole run: no folder is opened again while both are the same.
+    pub(super) asked_folders: HashMap<PathBuf, (u64, String)>,
+    /// 0.9.4: more renames were found than one pass sends.
+    pub(super) renames_left: bool,
+    /// 0.9.4: full walks in a row that could not read every folder.
+    pub(super) unread_walks: u32,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -430,8 +449,14 @@ pub fn scan_tick(
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
     memo.owe_full |= memo.folders.note(feed.take_folders());
+    let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
-    let full = backstop || memo.owe_full || changes == Changes::Unknown || backup_keys_changed(bridge, memo);
+    // An item with no entry waits for one full walk (R17), which settles nothing before the account's list is in.
+    let full = backstop
+        || memo.owe_full
+        || ((memo.owe_listed || bridge.wants_a_walk_for_an_entry()) && list_is_in())
+        || changes == Changes::Unknown
+        || backup_keys_changed(bridge, memo);
     if full {
         memo.folders.begin_full_walk();
         run_scan(bridge, sync_root, memo, None);
@@ -442,7 +467,7 @@ pub fn scan_tick(
         _ => std::collections::BTreeSet::new(),
     };
     paths.extend(memo.retry.drain());
-    if paths.is_empty() {
+    if paths.is_empty() && !memo.renames_left {
         memo.classified = 0;
         memo.skipped = 0;
         memo.visited = 0;
@@ -544,7 +569,7 @@ fn list_top_level(sync_root: &std::path::Path, on_file: &mut dyn FnMut(&std::pat
 ///
 /// Errors (an unreadable directory, a racing delete) are logged at trace and
 /// skipped — a scan must never abort the whole walk for one bad entry; the next
-/// scan retries. Returns whether every folder was read. It type-checks and unit-tests on every platform (the scan task is
+/// scan retries. `false`: a directory that is there was not listed. It type-checks and unit-tests on every platform (the scan task is
 /// only spawned on Windows).
 pub(super) fn walk_dir(
     sync_root: &std::path::Path,
@@ -572,11 +597,11 @@ pub(super) fn walk_dir(
                 error = %e,
                 "enumeration scan: listing failed; skipping directory"
             );
-            return false;
+            return e.kind() == std::io::ErrorKind::NotFound;
         }
     };
-    let mut whole = true;
 
+    let mut saw_everything = true;
     for entry in entries {
         let path = dir.join(&entry.name);
 
@@ -596,14 +621,14 @@ pub(super) fn walk_dir(
                 // PRE-ORDER: ensure this directory's vault folder exists BEFORE we
                 // descend, so a nested child resolves its parent (task 0811).
                 on_dir(&path, &entry.stamp);
-                whole &= walk_dir(sync_root, &path, depth + 1, on_dir, on_file);
+                saw_everything &= walk_dir(sync_root, &path, depth + 1, on_dir, on_file);
             }
             ListedKind::File => on_file(&path, &entry.stamp),
             // Other entry kinds (sockets, devices) are ignored.
             ListedKind::Other => tracing::debug!("enumeration scan: skipped non-file entry"),
         }
     }
-    whole
+    saw_everything
 }
 
 /// RE-e (11-24: 12 POST /files/folder on prod right after the first load): whether the folder at `path`, as its
@@ -611,8 +636,8 @@ pub(super) fn walk_dir(
 /// placeholder. Only the engine mints one, from a server row; a folder made on this PC is a plain folder
 /// (`a_folder_made_on_this_pc_gets_no_cloud_files_identity`), and a link is listed as one and never reaches here.
 /// The listing's reparse-point bit says so without an open; a folder placeholder can list without it (the Windows
-/// test showed one), so a folder without it is asked through one attribute-only open. The caller asks only for a
-/// folder with no row at its path, so a synced tree is never opened for this.
+/// test showed one), so a folder without it is asked through one attribute-only open. The caller asks a
+/// folder with a row at its path once a run (`ScanMemo::folders`), so an idle synced tree is never opened for this.
 pub(super) fn is_placeholder_dir(path: &std::path::Path, stamp: &DiskStamp) -> bool {
     #[cfg(test)]
     if placeholder_dirs_for_tests::marked(path) {

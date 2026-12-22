@@ -109,8 +109,12 @@ impl Fixture {
         run_one_scan(&self.bridge, &self.root);
     }
 
+    /// Every queued op, in the order it was queued: also one that is not due while its new folder is still to be made.
     fn ops(&self) -> Vec<PendingOperation> {
-        self.db.list_due_operations(i64::MAX).unwrap()
+        let conn = rusqlite::Connection::open(self._temp.path().join("state.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT op_id FROM operation_queue ORDER BY rowid").unwrap();
+        let ids: Vec<String> = stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        ids.iter().map(|id| self.db.get_operation(id).unwrap().unwrap()).collect()
     }
 
     /// (kind, file id, parent id) of every queued op at `rel` (its target path).
@@ -462,13 +466,16 @@ async fn deleting_what_a_moved_item_left_behind_does_not_trash_it() {
     assert!(f.ops().is_empty(), "{:?}", f.ops());
 }
 
-/// A row whose path is behind (a child of a folder just renamed) is still the item its placeholder names.
+/// The rows in a folder just renamed moved with it: what is deleted in it is the item its placeholder names.
 #[tokio::test]
 async fn deleting_an_item_whose_row_is_behind_trashes_that_item() {
     let f = Fixture::new();
     f.folder(NEW_CHILD, "Before", None, FileStatus::Local);
     f.file(NEW, "Before/a.txt", Some(NEW_CHILD), FileStatus::Local, 6);
+    fs::create_dir_all(f.root.join("After")).unwrap();
+    names(&f.root.join("After"), NEW_CHILD);
     f.renamed(&f.root.join("Before"), &f.root.join("After"), Some(NEW_CHILD)).await;
+    assert_eq!(f.path_of(NEW), "After/a.txt");
     f.deleted(&f.root.join("After/a.txt"), Some(NEW)).await;
     let trashed: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
     assert_eq!(trashed.len(), 1);

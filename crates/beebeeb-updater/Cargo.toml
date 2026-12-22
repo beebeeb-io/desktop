@@ -22,6 +22,12 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # Only with `testkit`: the test doubles' signer (`testkit::TestKey`), for a crate that tests its host of the machine.
 minisign = { version = "0.7", optional = true }
 
+# The Mac's answers about a bundle (`mac_bundle`): its code signature and its Info.plist.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = "3.7"
+plist = "1"
+
 [dev-dependencies]
 # Signs test fixtures with a key generated inside each test: no key, test or real, is committed.
 minisign = "0.7"

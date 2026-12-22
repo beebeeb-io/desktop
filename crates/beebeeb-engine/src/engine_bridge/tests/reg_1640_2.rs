@@ -678,6 +678,8 @@ fn regression_1640_a_retry_never_removes_a_file_the_server_lists_again() {
             db.set_status("folder-docs", FileStatus::Local).unwrap();
             db.set_status("file-notes", FileStatus::Local).unwrap();
         } else {
+            // The entry left there is still the deleted file's: its placeholder names it.
+            crate::unknown_check::identity_for_tests::names(&docs.join("notes.txt"), "file-notes");
             db.delete_file_subtree("folder-docs").unwrap();
             db.upsert_file(&FileEntry {
                 file_id: "fe32d353-1497-59d2-a4df-b3cbef768941".into(),

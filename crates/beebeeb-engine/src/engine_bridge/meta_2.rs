@@ -371,7 +371,7 @@ pub(super) fn apply_shared_metadata_file_row(
         .map(|entry| entry.status.clone())
         .unwrap_or(FileStatus::CloudOnly);
 
-    let entry = FileEntry {
+    let mut entry = FileEntry {
         file_id: file_id.to_string(),
         path,
         status,
@@ -384,7 +384,8 @@ pub(super) fn apply_shared_metadata_file_row(
     };
     // Spec §7.2 (final review): the row and its contract in one transaction, so no listing
     // sees a new shared row in the person's own namespace.
-    db.upsert_file_with_contract(&entry, |contract| {
+    // The path written: what is in a folder renamed or moved here is listed under it.
+    entry.path = db.upsert_shared_file_row(&entry, |contract| {
         contract.namespace = Namespace::SharedWithMe;
         contract.parent_id = parent_id;
         contract.shared_root_id = Some(root.file_id.clone());
@@ -495,8 +496,9 @@ pub(super) fn apply_metadata_file_row(
     // path and parent are where the file is on disk; the server's are still the old ones.
     // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
     // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
-    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back. A
-    // Windows folder rename queues no such op (its row is re-keyed by the pull), so for it nothing is held.
+    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back.
+    // 0.9.4: a folder renamed on Windows is held the same way, and what is in it is written under its held path. A rename
+    // holds the name alone there: a move made elsewhere is followed, or trashing the old folder would take the item along.
     let held = match existing.as_ref() {
         // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
@@ -518,7 +520,12 @@ pub(super) fn apply_metadata_file_row(
     {
         tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
     }
-    let path = held.as_ref().map_or(path, |entry| entry.path.clone());
+    let holds_folder = held.is_some() && db.rename_holds_folder(file_id, f["parent_id"].as_str())?;
+    let path = match held.as_ref() {
+        Some(entry) if holds_folder => entry.path.clone(),
+        Some(entry) => crate::state_db::held_name_in(&entry.path, parent_rel_path),
+        None => path,
+    };
     // P1-2 (task 2445): never overwrite a non-empty stored path with an empty one.
     // A blocked record must not blank a name the previous sync already resolved.
     let path = if path.is_empty() {
@@ -554,14 +561,14 @@ pub(super) fn apply_metadata_file_row(
     };
     let is_file = item_kind == ItemKind::File;
     let server_parent_id = match held.as_ref() {
-        Some(entry) => entry.parent_id.clone(),
-        None => f["parent_id"].as_str().map(str::to_string),
+        Some(entry) if holds_folder => entry.parent_id.clone(),
+        _ => f["parent_id"].as_str().map(str::to_string),
     };
 
     // Fix-all 2, item 12: a row this PC held at the top level that the server now places in a folder was MOVED (a new row
     // is logged before its parent is written, and reads the same). The move is logged once more with the top named as
     // the parent it left, so Finder, which holds the top, is told it went even when that folder was never listed.
-    let moved_from_the_top = held.is_none()
+    let moved_from_the_top = !holds_folder
         && server_parent_id.is_some()
         && existing
             .as_ref()

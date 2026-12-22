@@ -29,6 +29,13 @@ impl Drop for ListRuns<'_> {
 /// Changes after an anchor, plus the anchor to resume from.
 type ChangePage = (Vec<FileChange>, Option<Vec<u8>>);
 
+/// The file beside the database at `db` that says the last run ended because the person quit.
+fn quit_note(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".quit");
+    name.into()
+}
+
 impl StateDb {
     // ── /sync delta-engine cursor + prune (task 0789) ──────────────────────────
     //
@@ -500,16 +507,24 @@ impl StateDb {
         Self::set_sync_state_i64(&conn, LIST_RUNS_KEY, 1)?;
         Ok(ListRuns(self))
     }
+    /// 0.9.3: the person quits. A list the quit cuts short did not fail, which the next start reads from this note.
+    /// A file, not a row: the quit may not wait for the write lock.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn note_quit(db: &std::path::Path) -> std::io::Result<()> {
+        std::fs::write(quit_note(db), [])
+    }
     /// 0.9.3, at the start of an engine run: when the last run's process died inside a full list, that list counts as a
     /// failed one, once. On a Mac its request is kept, so each start asked for it again at once. Returns the seconds the
     /// next list waits.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn note_list_never_ended(&self, now: i64) -> Result<Option<i64>> {
-        let left = {
+        let (left, quit) = {
             let conn = self.0.lock().expect("state_db mutex poisoned");
-            conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])? > 0
+            // Taken at every start, so an old note never excuses a later crash.
+            let quit = conn.path().is_some_and(|db| std::fs::remove_file(quit_note(db.as_ref())).is_ok());
+            (conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])? > 0, quit)
         };
-        if !left {
+        if !left || quit {
             return Ok(None);
         }
         self.note_snapshot_failed(now, None).map(Some)

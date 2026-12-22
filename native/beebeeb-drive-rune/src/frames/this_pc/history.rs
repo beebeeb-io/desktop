@@ -27,7 +27,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !s.this_pc.wired() {
         return crate::shell::placeholder::window(s, cx, crate::shell::registry::group_for(&s.shell.app));
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let ui = &s.this_pc;
 
     let toolbar = chrome::toolbar(

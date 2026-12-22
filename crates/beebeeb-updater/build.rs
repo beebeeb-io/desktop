@@ -22,4 +22,30 @@ fn main() {
         }
     };
     println!("cargo:rustc-env=BEEBEEB_UPDATER_BUILD_MARK=beebeeb-updater-not-before={mark};");
+    test_key();
+}
+
+/// `BEEBEEB_UPDATER_TEST_PUBKEY` (the form of `keys/updater-v2.pub`) replaces the trusted v2 key in this build, for
+/// the update's real check. A CI runner builds what ships, so the build stops there.
+fn test_key() {
+    println!("cargo:rustc-check-cfg=cfg(beebeeb_updater_test_key)");
+    for name in ["BEEBEEB_UPDATER_TEST_PUBKEY", "CI", "GITHUB_ACTIONS"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let Some(key) = std::env::var_os("BEEBEEB_UPDATER_TEST_PUBKEY") else {
+        return;
+    };
+    for runner in ["CI", "GITHUB_ACTIONS"] {
+        assert!(
+            std::env::var_os(runner).is_none_or(|value| value.is_empty()),
+            "BEEBEEB_UPDATER_TEST_PUBKEY is set on a CI runner ({runner}): no build made there may trust a test key"
+        );
+    }
+    let base64 = |byte: u8| byte.is_ascii_alphanumeric() || b"+/=\r\n".contains(&byte);
+    assert!(
+        key.to_str()
+            .is_some_and(|key| !key.is_empty() && key.bytes().all(base64)),
+        "BEEBEEB_UPDATER_TEST_PUBKEY is not a public key file's content"
+    );
+    println!("cargo:rustc-cfg=beebeeb_updater_test_key");
 }

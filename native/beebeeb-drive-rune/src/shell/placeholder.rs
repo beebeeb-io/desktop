@@ -58,13 +58,13 @@ fn notice(t: &Theme, group: FrameGroup, extra: Option<String>, narrow: bool) -> 
 
 /// The main window with the placeholder where `group`'s frame will be.
 pub fn window(s: &State, cx: &mut Cx<State>, group: FrameGroup) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     around(s, cx, notice(&t, group, None, false))
 }
 
 /// The window's real chrome (the caption, and the sidebar inside Drive) around `content`.
 pub fn around(s: &State, cx: &mut Cx<State>, content: El) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let hairline = 1.0 / cx.env().scale;
     let in_drive = matches!(s.shell.app.screen(), Screen::Drive(_));
     let in_settings = match s.shell.app.screen() {
@@ -98,7 +98,7 @@ pub fn around(s: &State, cx: &mut Cx<State>, content: El) -> El {
             .child(el().key("sidebar-separator").w(hairline).h_full().fill(t.separator));
         ui::caption::caption_bar(s.identity.main_window_title(), &t, cx)
     } else {
-        cx.caption_color(if cx.system_dark() {
+        cx.caption_color(if crate::theme::dark(cx) {
             rune::Color::WHITE
         } else {
             rune::Color::BLACK
@@ -118,14 +118,14 @@ pub fn around(s: &State, cx: &mut Cx<State>, content: El) -> El {
 /// A dialog's card until its lane registers one: the notice, and nothing behind it (the
 /// shell draws the frame behind and the scrim).
 pub fn dialog(cx: &mut Cx<State>, group: FrameGroup) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     notice(&t, group, None, false)
 }
 
 /// The flyout with the placeholder as its content. The one line of state it shows is the
 /// shell's own tray model, and it says where that comes from.
 pub fn flyout(s: &FlyoutState, cx: &mut Cx<FlyoutState>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let source = format!("Tray state ({}): {}", s.source, s.model.label);
     col()
         .key("flyout")

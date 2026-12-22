@@ -551,6 +551,16 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
     let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, file_id, &row.path) else {
         return;
     };
+    // Its entry was thrown away (at an old name, or with a folder) while the upload waited: once a full walk finds none
+    // either, it is only online and gets one again.
+    if row.status == crate::state_db::FileStatus::Local
+        && matches!(super::placeholders::platform_view(&place), crate::unknown_check::PlatformView::Missing)
+    {
+        if let Some(bridge) = super::bridge() {
+            bridge.note_missing_after_upload(file_id);
+        }
+        return;
+    }
     if place_holds_it {
         // What the engine placed is read back before it is taken for the version that landed.
         if matches!(

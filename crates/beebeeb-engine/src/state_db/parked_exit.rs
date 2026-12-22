@@ -83,6 +83,8 @@ pub enum ParkExit {
     KeepBoth,
     KeepOther,
     KeepThisPcs,
+    /// 0.9.4: a file of no item (or a left-behind copy of one) goes up as a new file.
+    UploadAsNew,
     RemoveFromList,
 }
 

@@ -117,6 +117,8 @@ fn finish(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result
         }
         // A crash after unlink must not require a proof that was already removed.
         db.mark_upload_finalization_stamped(&row.op_id)?;
+        // 0.9.4: renamed elsewhere while it was an ordinary file: it can be moved now that it says which item it is.
+        db.try_moved_place_now(&row.server_file_id)?;
     }
     crate::staged_payload::remove(db, Path::new(&row.payload_path))?;
     db.forget_upload_finalization(&row.op_id)?;
@@ -135,12 +137,21 @@ fn stamp(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result<
     if server_row.as_ref().is_some_and(|entry| entry.status == crate::state_db::FileStatus::Trashing) {
         return Ok(Outcome::Done);
     }
+    let on_this_pc = server_row.as_ref().is_some_and(|entry| entry.status == crate::state_db::FileStatus::Local);
     let server_path = server_row.map(|entry| entry.path);
     // 0.9.4: where the item's entry is, which is not its row's path while a rename made elsewhere is not done here yet.
     let place = server_path.as_deref().unwrap_or(&row.target_path);
     let there = db.disk_path_of(&row.server_file_id, place)?;
     let on_disk = crate::engine_bridge::local_file_path_under_sync_root(root, &there)?;
     let view = placeholders::platform_view(&on_disk);
+    // 0.9.4: its entry was deleted at a place the item left, or moved out of the sync folder, while this upload waited:
+    // the row reads as on this PC now, with nothing there. One full walk looks for it, then it is only online.
+    if on_this_pc
+        && matches!(view, crate::unknown_check::PlatformView::Missing)
+        && let Some(bridge) = super::bridge()
+    {
+        bridge.note_missing_after_upload(&row.server_file_id);
+    }
     // A row renamed or moved since the landing: its entry is stamped where it is, when it names this upload or has not
     // left the place it was sent from.
     let named = crate::engine_bridge::same_place(&there, &row.target_path)

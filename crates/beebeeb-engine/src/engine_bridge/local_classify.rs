@@ -23,7 +23,7 @@ pub struct RebuiltCheckPass {
 }
 
 /// Whose entry is at `path`, and whether Windows reports it in sync (`None`: not a placeholder), in one read.
-fn entry_state(path: &Path) -> (EntryIdentity, Option<bool>) {
+pub(super) fn entry_state(path: &Path) -> (EntryIdentity, Option<bool>) {
     #[cfg(all(target_os = "windows", not(test)))]
     {
         use crate::unknown_check::PlatformView;
@@ -116,8 +116,9 @@ impl EngineBridge {
     fn classify_entry(&self, sync_root: &Path, path: &Path, not_sent: &mut Option<NotSentHere>) -> LocalPathVerdict {
         // The file may have been deleted/renamed during a debounce window — if
         // it is no longer a regular file there is nothing to upload.
-        match std::fs::symlink_metadata(path) {
-            Ok(m) if m.is_file() => {}
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+        let len = match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => m.len(),
             Ok(m) => {
                 let file_type = m.file_type();
                 tracing::debug!(
@@ -134,7 +135,7 @@ impl EngineBridge {
                 );
                 return LocalPathVerdict::Skip;
             }
-        }
+        };
 
         // Filter 1 — engine-internal paths + OS junk.
         if path_is_engine_internal(sync_root, path) {
@@ -169,9 +170,15 @@ impl EngineBridge {
             return LocalPathVerdict::Skip;
         }
         // Task 2204 S0.4: a file at the path a Windows rename vacated waits until that rename is
-        // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path.
+        // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path,
+        // and where the entry was when that was another place.
         let vacated = self.db.is_vacated_by_pending_rename(&rel).and_then(|vacated| {
-            Ok(vacated || self.db.is_vacated_by_pending_rename(&self.db.row_path_at_disk(&rel)?)?)
+            if vacated {
+                return Ok(true);
+            }
+            let row_side = self.db.row_path_at_disk(&rel)?;
+            Ok((row_side != rel && self.db.is_vacated_by_pending_rename(&row_side)?)
+                || self.db.is_old_place_vacated_by_pending_rename(&rel)?)
         });
         if vacated.unwrap_or(true) {
             tracing::debug!("classify_local_path: the path a pending rename vacated; skipped this pass");
@@ -185,10 +192,12 @@ impl EngineBridge {
             }
         };
         // The one live row of a file that is not wholly on this PC: none of its bytes can be sent, so whose entry it is
-        // is not asked (an open per online-only file). Asked all the same until one whole walk knows every place.
+        // is not asked (an open per online-only file). Asked all the same until one whole walk knows every place, and
+        // when it is not as long as the row's file: two files may have changed places while the app was closed.
         #[cfg(target_os = "windows")]
         if let [row] = rows.as_slice()
             && row.status != FileStatus::Trashing
+            && i64::try_from(len) == Ok(row.size_bytes)
             && !crate::windows_cf::placeholders::fully_on_disk(path)
             && self.db.places_known().unwrap_or(false)
         {
@@ -208,7 +217,19 @@ impl EngineBridge {
             EntryIdentity::Nameless | EntryIdentity::NotPlaceholder => {}
         }
         match self.row_judging_bytes_at(sync_root, &rel, path, rows) {
-            Ok(RowAtPath::One(existing)) => return self.classify_tracked_edit(path, existing, os_in_sync),
+            Ok(RowAtPath::One(existing)) => {
+                // An ordinary file where an online-only item's line has its entry is that item's newest save, never
+                // settled as "nothing here". The tick's look at the disk makes the row `Local` (`decode_os_state`);
+                // asked again until then, and the file is sent or held as any edit after it.
+                if identity == EntryIdentity::NotPlaceholder
+                    && existing.status == FileStatus::CloudOnly
+                    && !existing.is_dir()
+                    && self.db.moved_place(&existing.file_id).map_or(true, |line| line.is_some())
+                {
+                    return LocalPathVerdict::Skip;
+                }
+                return self.classify_tracked_edit(path, existing, os_in_sync);
+            }
             Ok(RowAtPath::Ambiguous { file_ids, rows }) => {
                 // file ids and the row count, never the path.
                 tracing::warn!(
@@ -296,7 +317,7 @@ impl EngineBridge {
     }
 
     /// The path a new item called `name` in the folder `parent_id` (`None`: the top level) gets in the account.
-    pub(super) fn row_path_of_new(&self, parent_id: Option<&str>, name: &str) -> Option<String> {
+    pub(crate) fn row_path_of_new(&self, parent_id: Option<&str>, name: &str) -> Option<String> {
         let Some(parent_id) = parent_id else {
             return Some(name.to_string());
         };
@@ -337,6 +358,17 @@ impl EngineBridge {
             // A copy that was left behind: what the item's own entry holds is what counts. Its bytes are never sent as
             // the item's next version; changed ones are listed.
             EntryFound::LeftBehind(row) => {
+                // The item's own place has an ordinary file, its newest save: the bytes here are in the account only as
+                // an older version, so they are listed whatever they are (a rename made while the app was closed, with a
+                // new file under the old name).
+                let saved_over = whole
+                    && entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|own| {
+                        crate::unknown_check::entry_identity_at(&own) == EntryIdentity::NotPlaceholder && own.is_file()
+                    });
+                if saved_over {
+                    *not_sent = Some(NotSentHere::LeftBehind);
+                    return LocalPathVerdict::Settled;
+                }
                 if os_in_sync == Some(true) {
                     return LocalPathVerdict::Settled;
                 }
@@ -363,6 +395,20 @@ impl EngineBridge {
                 if let Some(row) = rows.iter().find(|row| row.file_id == named) {
                     return self.classify_tracked_edit(path, row.clone(), os_in_sync);
                 }
+                // An id nothing here knows: its place says which file it is.
+                let unknown = match identity {
+                    EntryIdentity::Names(id) => item_by_place(&self.db, id, rel),
+                    _ => Ok(ByPlace::No),
+                };
+                match unknown {
+                    Ok(ByPlace::Item(row)) => return self.classify_tracked_edit(path, row, os_in_sync),
+                    Ok(ByPlace::No) => {}
+                    Ok(ByPlace::Later) => return LocalPathVerdict::Skip,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "classify_local_path: whose entry a file is could not be read; skipping to be safe");
+                        return LocalPathVerdict::Skip;
+                    }
+                }
                 // Task 2191 (D12): recorded, so its bytes are never deleted unasked; the tick's retry looks at it.
                 if let Err(e) = self.db.note_untracked_orphan(rel) {
                     tracing::debug!(error = %e, "classify_local_path: could not record an untracked placeholder");
@@ -384,14 +430,55 @@ impl EngineBridge {
             .insert(path.to_path_buf(), file_id.to_string());
     }
 
-    /// 0.9.4: the entries walks found renamed or moved on this PC with no event since the last call: where each is now,
-    /// and its item, folders before what is in them. Whoever takes them sends them (R5d), after looking again: only
-    /// while [`entry_found`] still says so.
-    #[allow(dead_code)]
-    pub(crate) fn take_renamed_here(&self) -> Vec<(PathBuf, String)> {
-        std::mem::take(&mut *self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-            .into_iter()
+    /// 0.9.4: the entries found renamed or moved on this PC that are not sent yet: where each is now, and its item,
+    /// folders before what is in them. Whoever sends them (R5d) looks again first: only while [`entry_found`] still says
+    /// so. Each stays noted until [`Self::forget_renamed_here`], so the mover and the placeholder pass leave it alone.
+    pub(crate) fn noted_renamed_here(&self) -> Vec<(PathBuf, String)> {
+        self.renamed_here
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(path, file_id)| (path.clone(), file_id.clone()))
             .collect()
+    }
+
+    /// The rename of `file_id` to `path` is sent, or there is nothing to send.
+    pub(crate) fn forget_renamed_here(&self, path: &Path, file_id: &str) {
+        let mut noted = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if noted.get(path).is_some_and(|id| id == file_id) {
+            noted.remove(path);
+        }
+    }
+
+    /// 0.9.4 (R17): the live item `file_id` has no entry at its own place, and where it is instead is not certain.
+    /// `last_seen`: where the last event took it (a delete there is then its delete). Nothing is concluded before one
+    /// full walk went by.
+    pub(crate) fn note_without_entry(&self, file_id: &str, last_seen: Option<&str>) {
+        self.without_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(file_id.to_string(), last_seen.map(str::to_string));
+    }
+
+    /// The entry of `file_id` is known again.
+    pub(crate) fn has_entry_again(&self, file_id: &str) {
+        self.without_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(file_id);
+    }
+
+    pub(crate) fn take_without_entry(&self) -> HashMap<String, Option<String>> {
+        std::mem::take(&mut *self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Whether the last event about `file_id` took its entry to `rel` (on disk).
+    pub(crate) fn last_seen_at(&self, file_id: &str, rel: &str) -> bool {
+        self.without_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(file_id)
+            .is_some_and(|seen| seen.as_deref().is_some_and(|seen| same_place(seen, rel)))
     }
 
     /// Task 2190 (the lead's condition on E3; the Windows test machine's constraints from #167's scan memo): the ONE

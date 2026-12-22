@@ -104,7 +104,7 @@ fn dismiss(s: &mut TipState, _tx: &mut Tx) {
 
 pub fn view(_s: &TipState, cx: &mut Cx<TipState>) -> El {
     crate::ui::focus::install(cx);
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     col()
         .key("tray-tip")
         .role("group")

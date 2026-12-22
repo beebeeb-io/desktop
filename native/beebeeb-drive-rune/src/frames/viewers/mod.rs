@@ -141,6 +141,8 @@ pub const NOT_REOPENED: &str = "Couldn't open this file again. Go back to Files 
 /// What Show it says while a change of the open file is still on its way (a save, or the Available offline switch):
 /// nothing is opened meanwhile.
 pub const NOT_WHILE_SAVING: &str = "Newer version not opened yet: your last change is still on its way";
+/// Edit was pressed while a save is still on its way.
+pub const EDIT_WHILE_SAVING: &str = "Your last change is still on its way";
 
 /// What Show it says when the newer version did not open: the version on screen stays, and why.
 pub fn not_shown(why: OpenError) -> String {
@@ -185,6 +187,10 @@ impl Intent {
 /// The file being edited (DW-1523): the text as typed, and the text it started from.
 pub struct Editor {
     pub edit: rune::TextEdit,
+    /// The text as it was handed to the save on its way; what is typed after it stays unsaved.
+    sent: Option<zeroize::Zeroizing<String>>,
+    /// A save landed under newer typing, so the editor stayed (the leave question words itself by it).
+    pub(crate) typed_since: bool,
     base: String,
     /// Why the last save was refused behind an earlier change to the file on this PC (the engine's words), while it
     /// is the last answer: its banner offers Save a copy (task 2530, item 1). It goes with the edit.
@@ -194,9 +200,10 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// The text differs from the version it started from.
+    /// The text differs from the version it started from, or from what the save on its way holds (typed back to the
+    /// old text while that save runs is a change too).
     pub fn dirty(&self) -> bool {
-        self.edit.text != self.base
+        self.edit.text != self.base || self.sent.as_ref().is_some_and(|sent| self.edit.text != **sent)
     }
 
     /// The line the caret is on, from 0.
@@ -468,6 +475,12 @@ impl Ui {
         if self.editor.is_some() {
             return;
         }
+        // A save still out (its edit was discarded meanwhile) puts its own text on screen when it lands: an edit
+        // started now would be lost with it.
+        if self.source.saving() {
+            self.toast = Some(EDIT_WHILE_SAVING.to_string());
+            return;
+        }
         // An edit that cannot be saved is not offered: the press says so.
         if !self.source.can_save() {
             self.intent(Intent::Edit);
@@ -477,6 +490,8 @@ impl Ui {
         edit.set_caret(text.len());
         self.editor = Some(Editor {
             edit,
+            sent: None,
+            typed_since: false,
             base: text,
             refused: None,
             refusal_seen: false,
@@ -531,7 +546,19 @@ impl Ui {
             return;
         }
         let outcome = self.source.save(&self.file.id, &editor.edit.text, self.file.version);
+        self.note_sent(&outcome);
         self.outcome(outcome);
+    }
+
+    /// A save was handed to the engine: the text it holds is kept, to be compared with when it lands. A press the
+    /// engine did not take leaves the earlier one.
+    fn note_sent(&mut self, outcome: &source::SaveOutcome) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.typed_since = false;
+            if matches!(outcome, source::SaveOutcome::Working) {
+                editor.sent = Some(zeroize::Zeroizing::new(editor.edit.text.clone()));
+            }
+        }
     }
 
     /// DW-1525's Discard changes: the edit is dropped, the saved version stays (DW-1513).
@@ -580,6 +607,7 @@ impl Ui {
         self.note_refusal_seen();
         let Some(editor) = &self.editor else { return };
         let outcome = self.source.resolve(&self.file.id, &editor.edit.text, keep);
+        self.note_sent(&outcome);
         self.outcome(outcome);
     }
 
@@ -1160,7 +1188,7 @@ pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
         Some(ui) if here.as_deref() == Some(ui.file.id.as_str()) => {
             let page = view(s, ui, cx);
             // Share and Version history of the open file are Files' dialogs: they stand over the viewer.
-            let theme = tokens::theme(cx.system_dark());
+            let theme = tokens::theme(crate::theme::dark(cx));
             match crate::frames::files::window::dialog_over_viewer(s, &theme) {
                 Some(dialog) => rune::el().key("viewer-root").w_full().h_full().child(page).child(dialog),
                 None => page,
@@ -1182,7 +1210,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
         Body::Sheet(_) | Body::Deck(_) | Body::Doc(_) | Body::OfficeState(_) => return office_glue::window(s, cx, ui),
         _ => {}
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     if let Some(editor) = &ui.editor {
         let dirty = editor.dirty();
         let unsaved = format!("Changes not saved yet \u{00B7} version {}", ui.file.version);

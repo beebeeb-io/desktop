@@ -56,3 +56,7 @@ pub(super) const MAX_NEW_UPLOADS_PER_SCAN: usize = 256;
 /// dc-174: hourly; at 41.5k files the 10-minute walk alone averaged ~323 file ops/s. A journal gap or
 /// overflow ([`super::Changes::Unknown`]) and a resume from sleep walk at once, without waiting for it.
 pub(super) const FULL_RECHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// 0.9.4: how many times more the sync folder is walked at once because a folder in it could not be read; then the walk
+/// counts without that folder.
+pub(super) const UNREAD_WALKS_AGAIN: u32 = 2;

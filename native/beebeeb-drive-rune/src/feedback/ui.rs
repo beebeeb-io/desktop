@@ -21,7 +21,7 @@ pub const PRIVACY_LINE: &str = concat!("The app sends a note nowhere: notes are 
 /// The app, with the feedback chrome over it. During the capture frame there is no chrome at
 /// all: the picture and the tree are the app's alone.
 pub fn wrap(s: &State, cx: &mut Cx<State>, app: El) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let fb = &s.feedback;
     let mut root = el().key(ROOT_KEY).w_full().h_full().fill(t.bg).child(app);
     match fb.mode {

@@ -92,8 +92,8 @@ impl EngineStopped {
     }
 }
 
-/// The staged installer, verified, and held so that nothing can write, replace, rename or delete it while this
-/// value lives. Only the machine makes one, at `Event::Apply`, after the file passed its length and signature
+/// The staged installer, verified. On Windows it is also held so that nothing can write, replace, rename or delete it
+/// while this value lives; elsewhere the open handle keeps no one from writing. Only the machine makes one, at `Event::Apply`, after the file passed its length and signature
 /// through this very handle: there is no way to start an installer the machine has not just verified.
 pub struct VerifiedInstaller {
     path: PathBuf,
@@ -103,6 +103,15 @@ pub struct VerifiedInstaller {
 impl VerifiedInstaller {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The verified file itself, open and at its start: what a Mac hands its install service, which takes an open
+    /// file and never a path. It is the handle the signature was checked through, not a second look at the folder.
+    pub fn archive(&self) -> std::io::Result<fs::File> {
+        use std::io::Seek as _;
+        let mut file = self._held.try_clone()?;
+        file.rewind()?;
+        Ok(file)
     }
 
     /// Starts the installer the way Tauri's updater does for 0.8.x (`/P` passive: progress only; `/R` start the
@@ -142,8 +151,8 @@ pub trait Apply {
     }
 }
 
-/// What an install request on a Mac is refused with, before the updater is touched: the code a caller tells a refusal
-/// from a failure by, and the words.
+/// What a channel downgrade on a Mac is refused with: the code a caller tells a refusal from a failure by, and the
+/// words. (A Mac installs upgrades like Windows; the trust rules for that are [`crate::mac_bundle`].)
 pub const INSTALL_UNSUPPORTED_CODE: &str = "update_install_unsupported";
 pub const INSTALL_UNSUPPORTED: &str = "Beebeeb on a Mac downloads updates and cannot install them in place.";
 
@@ -174,7 +183,8 @@ pub enum Event {
     /// "Restart to update": start the staged installer.
     Apply,
     Dismiss,
-    /// A Mac's "Download update": opens the download page of the offered version. Only a Mac's trust takes it.
+    /// Opens the download page of the offered version: a Mac's way out after a refusal, and for a downgrade. Only a
+    /// Mac's trust takes it.
     OpenDownloadPage,
 }
 
@@ -247,8 +257,8 @@ pub enum Failure {
     /// The engine did not stop, so the installer was not started. The staged update is kept.
     EngineStillRunning,
     InstallerDidNotStart,
-    /// A Mac was asked to download or install in place: it only opens the download page
-    /// ([`INSTALL_UNSUPPORTED_CODE`]). Nothing was downloaded.
+    /// A Mac was asked for a channel downgrade: only the download page has it ([`INSTALL_UNSUPPORTED_CODE`]).
+    /// Nothing was downloaded.
     InstallUnsupported,
     /// A Mac's download page did not open.
     DownloadPageDidNotOpen,
@@ -269,6 +279,20 @@ pub enum Freshness {
     /// No check has passed every rule for this many whole days, counted from the last one that did, or from when
     /// this build was made if none ever did. The UI says so; "up to date" alone would be a guess.
     Unverified { days: u64 },
+}
+
+/// Whether the offer a state holds is an older version than the installed one.
+fn holds_downgrade(state: &State) -> bool {
+    matches!(
+        state,
+        State::Available { offer }
+        | State::Downloading { offer, .. }
+        | State::Verifying { offer }
+        | State::ReadyToRestart { offer, .. }
+        | State::Restarting { offer }
+        | State::Failed { resume: Some(offer), .. }
+            if offer.downgrade
+    )
 }
 
 /// The offer a state holds, if any.
@@ -364,26 +388,26 @@ impl<H: Http, C: Clock, S: Store, A: Apply> Updater<H, C, S, A> {
     pub fn step(&mut self, event: Event) -> &State {
         let state = std::mem::replace(&mut self.state, State::Idle);
         self.state = match (state, event) {
-            // A Mac never installs in place and never downloads: the request is refused first, with its code, before
-            // anything is fetched or started. The offer stays in `resume`, so the UI keeps showing it.
-            (state, Event::Download | Event::DownloadDowngrade(_) | Event::Apply) if self.is_mac() => State::Failed {
-                failure: Failure::InstallUnsupported,
-                resume: offer_of(state),
-            },
+            // A Mac has no channel downgrade: every way of asking for one is refused first, with its code, before
+            // anything is fetched or started. The offer stays in `resume`, so the UI keeps showing it and the download
+            // page opens it. Everything else runs on a Mac as on Windows.
+            (state, Event::Download | Event::DownloadDowngrade(_) | Event::Apply)
+                if self.is_mac() && holds_downgrade(&state) =>
+            {
+                State::Failed {
+                    failure: Failure::InstallUnsupported,
+                    resume: offer_of(state),
+                }
+            }
+            // The way out on a Mac, after a refusal or for a downgrade: the release's download page.
             (state @ (State::Available { .. } | State::Failed { resume: Some(_), .. }), Event::OpenDownloadPage)
                 if self.is_mac() =>
             {
                 match offer_of(state.clone()) {
-                    Some(offer) if !offer.downgrade => {
-                        if self.apply.open_download_page(&offer) {
-                            state
-                        } else {
-                            State::Failed {
-                                failure: Failure::DownloadPageDidNotOpen,
-                                resume: Some(offer),
-                            }
-                        }
-                    }
+                    Some(offer) if !self.apply.open_download_page(&offer) => State::Failed {
+                        failure: Failure::DownloadPageDidNotOpen,
+                        resume: Some(offer),
+                    },
                     _ => state,
                 }
             }
@@ -441,7 +465,7 @@ impl<H: Http, C: Clock, S: Store, A: Apply> Updater<H, C, S, A> {
         &self.state
     }
 
-    /// This trust is a Mac's: it downloads updates and cannot install them.
+    /// This trust is a Mac's: no channel downgrade, and the download page as the way out.
     fn is_mac(&self) -> bool {
         self.config
             .trust

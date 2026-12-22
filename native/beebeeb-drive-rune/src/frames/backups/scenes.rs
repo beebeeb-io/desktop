@@ -137,7 +137,7 @@ impl BackupsSource for Scenic {
         devices
     }
     fn not_backed_up(&self) -> Vec<NotBackedUp> {
-        if self.look.error || self.look.empty || self.look.running || self.look.devices_failed && false {
+        if self.look.error || self.look.empty || self.look.running {
             return Vec::new();
         }
         let mut all = self.inner.not_backed_up();
