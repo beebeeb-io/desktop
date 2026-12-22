@@ -8,6 +8,8 @@
 //! 2. reads the bytes to keep: those in the file's place now, or the staged copy when the file is gone, holds no bytes
 //!    on disk, or was put back to what it was before the edit;
 //! 3. stops there when the server's version IS those bytes (the answer to an upload was lost): nothing to keep twice;
+//!    When the server has the staged copy instead, the edit had arrived too and the person saved again since: that save
+//!    is an ordinary edit of the version now there;
 //! 4. writes them beside the file, flushed, under a name made from the operation, never over an entry;
 //! 5. ends the operation and records what the place holds as agreed at the OLD base, in one transaction.
 //!
@@ -15,7 +17,8 @@
 //! the copy goes up as any new file. A stop after 4 finds the same copy by its name and bytes and makes no second; a stop
 //! after 5 leaves that pass to do. On Windows one exclusive handle is held from the last read of the place to the end
 //! of 5, so no save falls between them; a file open in a program is for later. Whatever is unsure changes nothing
-//! and is tried again. A Mac's edits come from Finder with a write id and their own window: not here.
+//! and is tried again. The place is where the file's entry is on this PC, which can be another one than its row's while a
+//! rename made elsewhere waits (`entry_found.rs`); the copy is made beside it. A Mac's edits come from Finder with a write id and their own window: not here.
 
 use super::*;
 use super::hydrate::ServerContent;
@@ -32,7 +35,8 @@ const PASS_BUDGET: Duration = Duration::from_secs(20);
 /// The wait after a file open in a program or missing from its place, and the longest wait after anything else.
 const SHORT_WAIT: Duration = Duration::from_secs(60);
 const LONG_WAIT: Duration = Duration::from_secs(15 * 60);
-/// A version of the same size is downloaded to compare up to here; above it the edit is copied without asking.
+/// A version of the same size is downloaded to compare up to here; above it the edit is copied without asking, also one
+/// that had arrived: the download would hold up the whole tick.
 const COMPARE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 const IN_USE: &str = "in_use";
@@ -89,8 +93,19 @@ struct Keep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Look {
     place: Place,
-    /// `None`: the place was put back to the agreed content and there is no staged copy, so nothing is left to keep.
+    /// `None`: the place holds nothing, or the agreed content, and there is no staged copy: nothing is left to keep.
     keep: Option<Keep>,
+}
+
+/// Which bytes the server's version turned out to be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrived {
+    /// Neither: the file changed elsewhere.
+    No,
+    /// The bytes to keep.
+    Kept,
+    /// The staged copy, under a later save that is in the place now.
+    Staged,
 }
 
 /// The server's version, owned for the blocking step.
@@ -112,6 +127,11 @@ struct Held {
 impl EngineBridge {
     /// The pass (see the module doc). Returns how many edits it ended.
     pub(crate) async fn keep_both_edits(self: &Arc<Self>, sync_root: &Path) -> u32 {
+        // Until the first walk ended a file renamed elsewhere under an older version may still be at its old place, with
+        // nothing that says so: its newest bytes would be taken for gone.
+        if crate::state_db::first_walk_owed() {
+            return 0;
+        }
         let edits = match self.db.list_refused_edits(EDITS_READ_PER_PASS) {
             Ok(edits) => edits,
             Err(error) => {
@@ -176,17 +196,26 @@ impl EngineBridge {
         let look = tokio::task::spawn_blocking(move || look(&bridge.db, &root, &of, gone))
             .await
             .map_err(|_| "failed")??;
-        let arrived = match &look.keep {
-            Some(keep) => self.is_servers_content(edit, keep, &server).await?,
-            None => false,
-        };
+        let arrived = self.what_arrived(edit, &look, &server).await?;
         let (bridge, root, of) = (self.clone(), sync_root.to_path_buf(), edit.clone());
         let released = tokio::task::spawn_blocking(move || bridge.keep_and_retire(&root, &of, &look, &server, arrived))
             .await
             .map_err(|_| "failed")??;
         self.unlink_released(&released);
+        if arrived == Arrived::Staged {
+            // While the row read as failed the scan took the file for settled: nothing would name it again before the
+            // hourly walk.
+            let (bridge, root, of) = (self.clone(), sync_root.to_path_buf(), edit.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(place) = place_of(&bridge.db, &root, &of) {
+                    crate::watcher::dispatch_local_create(&bridge, &root, &place, "keep_both");
+                }
+            })
+            .await;
+            return Ok(());
+        }
         #[cfg(target_os = "windows")]
-        if let Ok(place) = local_file_path_under_sync_root(sync_root, &edit.path) {
+        if let Ok(place) = try_entry_place(&self.db, sync_root, &edit.file_id, &edit.path) {
             // A program that replaced the file left a plain one: it takes the row's identity again, which the stale-copy
             // pass asks for. What cannot be marked now is the stamp pass's.
             let (bridge, file_id) = (self.clone(), edit.file_id.clone());
@@ -231,15 +260,37 @@ impl EngineBridge {
         })
     }
 
-    /// Whether the server's version holds exactly the bytes to keep: the edit arrived and its answer was lost.
-    async fn is_servers_content(&self, edit: &RefusedEdit, keep: &Keep, server: &Refusing) -> Result<bool, &'static str> {
-        if i64::try_from(keep.len) != Ok(server.size_bytes) || keep.len > COMPARE_MAX_BYTES {
-            return Ok(false);
+    /// Which bytes of this PC the server's version holds: then the edit arrived and its answer was lost.
+    async fn what_arrived(&self, edit: &RefusedEdit, look: &Look, server: &Refusing) -> Result<Arrived, &'static str> {
+        let Some(keep) = &look.keep else {
+            return Ok(Arrived::No);
+        };
+        let kept = self.server_hash(edit, keep.len, server).await?;
+        if kept.as_deref() == Some(keep.hash.as_str()) {
+            return Ok(Arrived::Kept);
         }
-        match self.server_content_hash(&edit.file_id, keep.len).await {
+        if !matches!(look.place, Place::Edited(_)) {
+            return Ok(Arrived::No);
+        }
+        let of = edit.clone();
+        let staged = tokio::task::spawn_blocking(move || staged_bytes(&of)).await.map_err(|_| "failed")?;
+        // A staged copy that cannot be read says nothing: the newest bytes are kept beside the file.
+        let Ok(Some(staged)) = staged else {
+            return Ok(Arrived::No);
+        };
+        let of_staged = if staged.len == keep.len { kept } else { self.server_hash(edit, staged.len, server).await? };
+        Ok(if of_staged == Some(staged.hash) { Arrived::Staged } else { Arrived::No })
+    }
+
+    /// The hash of the server's version when it is `len` bytes long. `None`: it is not, or it is too large to compare.
+    async fn server_hash(&self, edit: &RefusedEdit, len: u64, server: &Refusing) -> Result<Option<String>, &'static str> {
+        if i64::try_from(len) != Ok(server.size_bytes) || len > COMPARE_MAX_BYTES {
+            return Ok(None);
+        }
+        match self.server_content_hash(&edit.file_id, len).await {
             Ok(ServerContent::Hash(version, _)) if version != server.version => Err("version"),
-            Ok(ServerContent::Hash(_, hash)) => Ok(hash == keep.hash),
-            Ok(ServerContent::OtherSize) => Ok(false),
+            Ok(ServerContent::Hash(_, hash)) => Ok(Some(hash)),
+            Ok(ServerContent::OtherSize) => Ok(None),
             Ok(ServerContent::NoVersion) => Err("version"),
             Err(_) => Err("server"),
         }
@@ -252,13 +303,22 @@ impl EngineBridge {
         edit: &RefusedEdit,
         look: &Look,
         server: &Refusing,
-        arrived: bool,
+        arrived: Arrived,
     ) -> Result<Vec<String>, &'static str> {
-        let place = place_of(sync_root, edit)?;
+        let place = place_of(&self.db, sync_root, edit)?;
+        // A copy that a stop left half written, whichever way this edit ends.
+        match std::fs::remove_file(temp_beside(edit, &place)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err("copy"),
+            _ => {}
+        }
         let mut held = match &look.place {
+            // The place keeps its bytes, which go up as an edit of the version that is there.
+            Place::Edited(_) if arrived == Arrived::Staged => None,
             Place::Edited(hash) | Place::Agreed(hash) => {
                 let mut held = open_place(edit, &place)?;
-                if hash_of(&mut held.file)? != *hash {
+                // The copy checks the bytes it writes itself, so an edit that is copied is not read twice here.
+                let copied = arrived == Arrived::No && look.keep.is_some() && matches!(look.place, Place::Edited(_));
+                if !copied && hash_of(&mut held.file)? != *hash {
                     return Err("changed");
                 }
                 Some(held)
@@ -271,7 +331,7 @@ impl EngineBridge {
             }
         };
         let mut beside = None;
-        if let Some(keep) = look.keep.as_ref().filter(|_| !arrived) {
+        if let Some(keep) = look.keep.as_ref().filter(|_| arrived == Arrived::No) {
             let mut staged;
             let source = match (&look.place, held.as_mut()) {
                 (Place::Edited(_), Some(held)) => &mut held.file,
@@ -281,11 +341,27 @@ impl EngineBridge {
                     &mut staged
                 }
             };
-            beside = Some((self.copy_beside(edit, &place, source, &keep.hash)?, keep.hash.as_str()));
+            let copy = self.copy_beside(sync_root, edit, &place, source, &keep.hash)?;
+            // The copy was there already, so the place was not read for it: a save since the look is in no copy.
+            if !copy.1
+                && let (Place::Edited(hash), Some(held)) = (&look.place, held.as_mut())
+                && hash_of(&mut held.file)? != *hash
+            {
+                return Err("changed");
+            }
+            beside = Some((copy, keep.hash.as_str()));
         }
+        let staged = if arrived == Arrived::Staged {
+            Some(staged_bytes(edit)?.ok_or("staged")?.hash)
+        } else {
+            None
+        };
         let holds = match &look.place {
-            Place::Edited(hash) if arrived => PlaceHolds::Current(hash),
-            Place::Edited(hash) => PlaceHolds::Copied(hash),
+            Place::Edited(hash) => match (&staged, arrived) {
+                (Some(staged), _) => PlaceHolds::Current(staged),
+                (None, Arrived::Kept) => PlaceHolds::Current(hash),
+                (None, _) => PlaceHolds::Copied(hash),
+            },
             Place::Agreed(_) => PlaceHolds::Agreed,
             Place::Nothing => PlaceHolds::Nothing,
         };
@@ -321,6 +397,7 @@ impl EngineBridge {
     /// no entry yet, keeps its name.
     fn copy_beside(
         &self,
+        sync_root: &Path,
         edit: &RefusedEdit,
         place: &Path,
         source: &mut std::fs::File,
@@ -331,11 +408,14 @@ impl EngineBridge {
         let device = device_in_name();
         let at = chrono::DateTime::from_timestamp(edit.created_at, 0).unwrap_or_default();
         let hhmm = at.with_timezone(&chrono::Local).format("%H.%M").to_string();
-        let rows = self
-            .db
-            .child_names_lowercase(edit.parent_id.as_deref())
-            .map_err(|_| "database")?;
-        let temp = dir.join(format!(".{}.tmp", edit.op_id));
+        // The folder the copy is made in, which is not the row's while the file waits to be moved there.
+        let folder = match folder_at(&self.db, sync_root, dir) {
+            ParentFolder::Root => None,
+            ParentFolder::Live(id) => Some(id),
+            ParentFolder::Unknown | ParentFolder::Trashed => edit.parent_id.clone(),
+        };
+        let rows = self.db.child_names_lowercase(folder.as_deref()).map_err(|_| "database")?;
+        let temp = temp_beside(edit, place)?;
         let mut written = false;
         let mut tried = HashSet::new();
         let result = loop {
@@ -347,7 +427,7 @@ impl EngineBridge {
             tried.insert(name.to_lowercase());
             match std::fs::symlink_metadata(&copy) {
                 Ok(meta) => {
-                    if meta.is_file() && self.entry_has(edit, &copy, hash) {
+                    if meta.is_file() && self.entry_has(sync_root, &copy, hash) {
                         break Ok((copy, false));
                     }
                     continue;
@@ -359,11 +439,6 @@ impl EngineBridge {
                 continue;
             }
             if !written {
-                // One a stop left half written.
-                match std::fs::remove_file(&temp) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => break Err("copy"),
-                    _ => {}
-                }
                 match super::landing::write_flushed(source, &temp) {
                     Ok(copied) => written = copied == hash,
                     Err(_) => break Err("copy"),
@@ -394,7 +469,7 @@ impl EngineBridge {
 
     /// Whether the file at `copy` has the content `hash`: read when it is on disk, else as its row has it (the copy went up
     /// and was freed meanwhile).
-    fn entry_has(&self, edit: &RefusedEdit, copy: &Path, hash: &str) -> bool {
+    fn entry_has(&self, sync_root: &Path, copy: &Path, hash: &str) -> bool {
         #[cfg(target_os = "windows")]
         let on_disk = crate::windows_cf::placeholders::fully_on_disk(copy);
         #[cfg(not(target_os = "windows"))]
@@ -402,10 +477,10 @@ impl EngineBridge {
         if on_disk {
             return sha256_file_hex(copy).is_ok_and(|now| now == hash);
         }
-        let Some(rel) = sibling_rel_path(edit, copy) else {
+        let Some(rel) = relative_db_path(sync_root, copy) else {
             return false;
         };
-        let Ok(Some(row)) = self.db.get_file_by_path(&rel) else {
+        let Ok(Some(row)) = self.db.get_file_by_disk_path(&rel) else {
             return false;
         };
         let agreed = self.db.get_file_contract_state(&row.file_id).ok().flatten();
@@ -431,12 +506,10 @@ impl EngineBridge {
     }
 }
 
-fn sibling_rel_path(edit: &RefusedEdit, copy: &Path) -> Option<String> {
-    let name = copy.file_name()?.to_str()?;
-    Some(match edit.path.rsplit_once('/') {
-        Some((folder, _)) => format!("{folder}/{name}"),
-        None => name.to_string(),
-    })
+/// Where a copy is written before it gets its name: one per file, which one pass does one edit of at a time, so the next
+/// try finds what a stop left. Its name is never sent.
+fn temp_beside(edit: &RefusedEdit, place: &Path) -> Result<PathBuf, &'static str> {
+    Ok(place.parent().ok_or("folder")?.join(format!(".{}.tmp", edit.file_id)))
 }
 
 /// This PC's name in the copy's; a name that no file may have, or none, is "this PC".
@@ -449,9 +522,9 @@ fn device_in_name() -> String {
         .unwrap_or_else(|| device_word!().to_string())
 }
 
-/// The edit's place, through none of its other names, in a folder that is there.
-fn place_of(sync_root: &Path, edit: &RefusedEdit) -> Result<PathBuf, &'static str> {
-    let place = local_file_path_under_sync_root(sync_root, &edit.path).map_err(|_| "place")?;
+/// The edit's place: where the file's entry is on this PC, through none of its other names, in a folder that is there.
+fn place_of(db: &StateDb, sync_root: &Path, edit: &RefusedEdit) -> Result<PathBuf, &'static str> {
+    let place = try_entry_place(db, sync_root, &edit.file_id, &edit.path).map_err(|_| "place")?;
     if !matches!(crate::name_alias::conflict_below(sync_root, &place), Ok(None)) {
         return Err("alias");
     }
@@ -527,24 +600,19 @@ fn hash_of(file: &mut std::fs::File) -> Result<String, &'static str> {
 /// Step 2. `gone`: the file was missing at a look a while ago too, so it is not a program in the middle of a save, nor a
 /// delete or move the watcher still has to queue.
 fn look(db: &StateDb, sync_root: &Path, edit: &RefusedEdit, gone: bool) -> Result<Look, &'static str> {
-    let place = place_of(sync_root, edit)?;
+    let place = place_of(db, sync_root, edit)?;
     if holds_nothing(&place)? {
         if std::fs::symlink_metadata(&place).is_err() && !gone {
             return Err(MISSING);
         }
         return Ok(Look {
             place: Place::Nothing,
-            keep: Some(staged_bytes(edit)?.ok_or("staged")?),
+            // `None`: no bytes of the edit are left anywhere, and the file is only online again.
+            keep: staged_bytes(edit)?,
         });
     }
     // A placeholder that names another file is not this one's place.
-    let own = match crate::unknown_check::entry_identity_at(&place) {
-        crate::unknown_check::EntryIdentity::NotPlaceholder => true,
-        crate::unknown_check::EntryIdentity::Names(id) => {
-            id == edit.file_id || db.resolve_alias(&id).map_err(|_| "database")?.as_deref() == Some(edit.file_id.as_str())
-        }
-        _ => false,
-    };
+    let own = is_items_own(db, &place, &edit.file_id);
     if !own {
         return Err("identity");
     }
