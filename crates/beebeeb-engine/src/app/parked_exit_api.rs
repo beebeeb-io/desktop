@@ -8,6 +8,8 @@
 //!   the sign-out keep's place), an event folder named for the time, the file's path under it, as the macOS keep lays
 //!   it out; it checks the copy is listed whole under the name meant, and only then lets the write go.
 //! - Remove from the list: `StateDb::remove_parked_without_bytes`, only while no bytes of the change are on this PC.
+//! - 0.9.4, for what this device holds and does not send (`held:…`, no queued change): Keep both on a held edit and
+//!   Upload as a new file (`engine_bridge/held_exits.rs`).
 //! - Try again is not here: it is the row's Try again (`StateDb::retry_unsent_change`, then `try_parked_again`).
 //!
 //! Every choice checks the write again inside the transaction that acts on it; one that moved is [`Settled::Moved`],
@@ -24,7 +26,7 @@ use zeroize::Zeroizing;
 use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
 use crate::app::{CredentialStores, Engine, LocalStateRefused};
-use crate::engine_bridge::{EngineBridge, ParkedChoice, ParkedResolution};
+use crate::engine_bridge::{EngineBridge, HeldSettled, ParkedChoice, ParkedResolution};
 use crate::state_db::RemoveParked;
 
 #[cfg(test)]
@@ -37,6 +39,8 @@ pub enum ParkedPick {
     KeepThisPcs,
     KeepOther,
     KeepBoth,
+    /// 0.9.4: a file that is not sent (`held:here:<number>`) goes up as a new file.
+    UploadAsNew,
     RemoveFromList,
 }
 
@@ -49,6 +53,8 @@ pub enum Settled {
     KeptOther { kept: PathBuf },
     /// Keep both: this PC's bytes are queued as a new file beside the original.
     KeptBoth,
+    /// Upload as a new file: its bytes are in a new file beside it, which is sent.
+    SentAsNew,
     /// Remove from the list: the change is gone from the list; the file on Beebeeb is as it was.
     Removed,
     /// The change moved since the row was read (sent, settled, another change queued, the file past the version
@@ -295,7 +301,18 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(SettleRefused::NotSignedIn);
         }
+        if op_id.starts_with("held:") {
+            let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
+            return state
+                .with_shared(|db| {
+                    let bridge = EngineBridge::new(self.identity, db, api);
+                    self.settle_held_with(&bridge, op_id, pick, shown_version, device)
+                })
+                .map_err(local)?;
+        }
         let choice = match pick {
+            // Only a file that is not sent has it.
+            ParkedPick::UploadAsNew => return Ok(Settled::Moved),
             ParkedPick::RemoveFromList => {
                 return match state.with(|db| db.remove_parked_without_bytes(op_id)).map_err(local)? {
                     Ok(RemoveParked::Removed) => Ok(Settled::Removed),
@@ -337,5 +354,47 @@ impl<C: CredentialStores> Engine<C> {
         };
         self.request_resnapshot();
         Ok(settled)
+    }
+
+    /// 0.9.4: `pick` for a row of what this device holds and does not send. The scan sends the new file; the engine is
+    /// woken for it, and offline it waits in the folder.
+    fn settle_held_with(
+        &self,
+        bridge: &EngineBridge,
+        problem: &str,
+        pick: ParkedPick,
+        shown_version: Option<i64>,
+        device: &str,
+    ) -> Result<Settled, SettleRefused> {
+        let root = self
+            .configured_sync_root()
+            .ok()
+            .flatten()
+            .ok_or(SettleRefused::NoLocalState)?;
+        let hhmm = chrono::Local::now().format("%H.%M").to_string();
+        let here = problem.strip_prefix("held:here:").map(str::parse::<u64>);
+        let (done, settled) = match (pick, here, shown_version) {
+            (ParkedPick::UploadAsNew, Some(Ok(seq)), _) => (
+                bridge.upload_not_sent_as_new(&root, seq, device, &hhmm),
+                Settled::SentAsNew,
+            ),
+            (ParkedPick::KeepBoth, None, Some(shown)) => {
+                let file_id = problem.strip_prefix("held:").unwrap_or(problem);
+                (
+                    bridge.keep_held_edit_beside(&root, file_id, shown, device, &hhmm),
+                    Settled::KeptBoth,
+                )
+            }
+            _ => return Ok(Settled::Moved),
+        };
+        match done {
+            Ok(HeldSettled::Copied) => {
+                self.retry_first_list();
+                Ok(settled)
+            }
+            Ok(HeldSettled::Moved) => Ok(Settled::Moved),
+            Ok(HeldSettled::NotCopied) => Err(SettleRefused::CopyFailed),
+            Err(_) => Err(SettleRefused::Failed),
+        }
     }
 }

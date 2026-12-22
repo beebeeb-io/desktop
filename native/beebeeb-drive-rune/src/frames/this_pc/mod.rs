@@ -106,7 +106,13 @@ pub struct Asking {
 }
 
 /// The order the two-versions question draws its answers in: Keep both, the default, first.
-const ANSWER_ORDER: [Exit; 4] = [Exit::KeepBoth, Exit::KeepOther, Exit::KeepThisPcs, Exit::RemoveFromList];
+const ANSWER_ORDER: [Exit; 5] = [
+    Exit::KeepBoth,
+    Exit::KeepOther,
+    Exit::KeepThisPcs,
+    Exit::UploadAsNew,
+    Exit::RemoveFromList,
+];
 
 pub struct Ui {
     source: Box<dyn ThisPcSource>,

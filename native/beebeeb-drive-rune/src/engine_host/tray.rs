@@ -325,6 +325,12 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     let backups = BackupsTree::read(db);
     let listed = |path: &str| !backups.is_hidden(path);
     let read = MAX_ROWS + HIDDEN_SLACK;
+    // 0.9.4: what Sync history lists as not synced beside the queue's own (`this_pc::read`): held edits, files that are
+    // not sent, items not renamed or moved here yet. The files not checked yet are left out: they say "Nothing to do".
+    let places = db.waiting_place_counts().unwrap_or_default().iter().map(|(_, n)| *n).sum::<u64>();
+    let not_synced = count(db.held_edit_count().unwrap_or(0))
+        .saturating_add(u32::try_from(places).unwrap_or(u32::MAX))
+        .saturating_add(beebeeb_engine::engine_bridge::files_not_sent(500).len() as u32);
 
     // On its way now: the newest files the database has as moving.
     let mut rows: Vec<Row> = Vec::new();
@@ -415,7 +421,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
         // reads every row, too slow for each refresh of the flyout.
         files: None,
         conflicts: counts.conflicts,
-        gave_up,
+        gave_up: gave_up.saturating_add(not_synced),
         undecided,
         unsent: hold.as_ref().map_or(0, |hold| count(hold.waiting)),
         held_for_quota: hold.as_ref().map_or(0, |hold| {

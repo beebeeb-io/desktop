@@ -134,6 +134,8 @@ pub(crate) use entry_found::{
 pub use entry_found::{entry_place, is_items_own, try_entry_place};
 mod not_sent_here;
 pub use not_sent_here::{FileNotSent, NotSentHere, files_not_sent};
+mod held_exits;
+pub use held_exits::HeldSettled;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
