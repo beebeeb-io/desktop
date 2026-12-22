@@ -13,7 +13,8 @@ use super::{Dialog, dismiss};
 use crate::State;
 use crate::frames::files::actions_data::LinkExpiry;
 use crate::frames::shared::parts::controls::{ButtonKind, ButtonSize, button_keyed, button_md};
-use crate::frames::shared::source::LinkEdit;
+use crate::frames::shared::SharedUi;
+use crate::frames::shared::source::{LinkEdit, Notice};
 use crate::theme::tokens::Theme;
 use beebeeb_engine::app::share_link_api::MIN_PASSPHRASE_LEN;
 use rune::{El, Tx, col, row};
@@ -144,8 +145,8 @@ fn save(s: &mut State) {
     if !long_enough(&typed) {
         return;
     }
-    ui.source.change_link(&share_id, LinkEdit::Password(Some(typed)));
-    ui.close_dialog();
+    let sent = ui.source.change_link(&share_id, LinkEdit::Password(Some(typed)));
+    done(ui, sent);
 }
 
 /// Take the password off the link.
@@ -154,8 +155,8 @@ fn remove(s: &mut State) {
         return;
     };
     let ui = &mut s.frames.shared;
-    ui.source.change_link(&share_id, LinkEdit::Password(None));
-    ui.close_dialog();
+    let sent = ui.source.change_link(&share_id, LinkEdit::Password(None));
+    done(ui, sent);
 }
 
 /// Send the new expiry for the open dialog's row, and close the card.
@@ -165,10 +166,17 @@ fn choose(s: &mut State, choice: LinkExpiry) {
     };
     let ui = &mut s.frames.shared;
     // A link row changes its link; a request row changes its request.
-    if ui.source.links().iter().any(|l| l.id == share_id) {
-        ui.source.change_link(&share_id, LinkEdit::Expiry(hours(choice)));
+    let sent = if ui.source.links().iter().any(|l| l.id == share_id) {
+        ui.source.change_link(&share_id, LinkEdit::Expiry(hours(choice)))
     } else {
-        ui.source.change_request_expiry(&share_id, hours(choice));
-    }
+        ui.source.change_request_expiry(&share_id, hours(choice))
+    };
+    done(ui, sent);
+}
+
+/// Close the card. A change that was not sent (its row went while the card was open, or its last change is still on
+/// its way) is said over the lists; one that was takes the words about an earlier change away.
+fn done(ui: &mut SharedUi, sent: bool) {
     ui.close_dialog();
+    ui.notice = (!sent).then_some(Notice::ChangeRefused);
 }
