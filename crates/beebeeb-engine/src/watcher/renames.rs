@@ -478,7 +478,8 @@ pub(super) fn note_named_without_entry(bridge: &EngineBridge, sync_root: &Path, 
 
 /// R17: a full walk went by since `noted` was noted. An item that still has no entry is only online from now on, and
 /// the placeholder pass makes it one. It is never trashed: what took the entry away is not known for certain. Only after
-/// a walk that counts as complete, with no found rename left to send ([`run_scan`]).
+/// a walk that counts as complete, and not while a rename found here and not sent yet can have taken the entry along
+/// ([`run_scan`]).
 pub(super) fn settle_without_entry(bridge: &EngineBridge, sync_root: &Path, noted: Vec<String>) {
     let db = bridge.db();
     let mut online_only = 0usize;

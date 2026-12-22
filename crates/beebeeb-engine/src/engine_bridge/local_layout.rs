@@ -5,10 +5,28 @@ use super::*;
 impl EngineBridge {
     /// 0.9.4: the items with an entry that was renamed or moved on this PC and is not sent yet
     /// ([`Self::take_renamed_here`]): their entry is at another place than their row's, and no new one is made for them.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn renamed_here_ids(&self) -> HashSet<String> {
         let renamed = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         renamed.values().cloned().collect()
+    }
+
+    /// [`Self::renamed_here_ids`] with what they hold back: the one rule for the walk's end, the next walk and the mover.
+    pub(crate) fn renames_waiting(&self) -> crate::follow_places::RenamesWaiting<'_> {
+        crate::follow_places::RenamesWaiting::new(&self.db, self.renamed_here_ids())
+    }
+
+    /// Whether an item with no entry ([`Self::note_without_entry`]) waits for a full walk. One that a rename holds back
+    /// does not: no walk settles it before that is sent, and the wait can be long.
+    pub(crate) fn wants_a_walk_for_an_entry(&self) -> bool {
+        let noted: Vec<String> = {
+            let noted = self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            noted.keys().cloned().collect()
+        };
+        if noted.is_empty() {
+            return false;
+        }
+        let waiting = self.renames_waiting();
+        noted.iter().any(|file_id| !waiting.holds(file_id))
     }
 
     /// 0.9.4: an upload of `file_id` landed and nothing is at its place: [`Self::note_without_entry`], keeping what an

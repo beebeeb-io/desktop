@@ -52,6 +52,49 @@ pub fn is_temporary_name(name: &str) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+/// The items whose entry was renamed or moved on this PC and is not sent yet (`EngineBridge::renames_waiting`). An item
+/// with nothing at its place is given up only when none of them can have taken its entry along.
+pub(crate) struct RenamesWaiting<'a> {
+    db: &'a StateDb,
+    ids: HashSet<String>,
+    /// The same items and every folder above one, asked for once. `None`: it could not be read.
+    with_above: std::cell::OnceCell<Option<HashSet<String>>>,
+}
+
+impl<'a> RenamesWaiting<'a> {
+    pub(crate) fn new(db: &'a StateDb, ids: HashSet<String>) -> Self {
+        Self { db, ids, with_above: std::cell::OnceCell::new() }
+    }
+
+    /// Whether `file_id` waits with one of them: it is one, a folder above it is, or it is a folder one is in. Asks nothing
+    /// when none waits.
+    pub(crate) fn holds(&self, file_id: &str) -> bool {
+        if self.ids.is_empty() {
+            return false;
+        }
+        with_folders_above(self.db, [file_id.to_string()]).map_or(true, |mine| !mine.is_disjoint(&self.ids))
+            || self
+                .with_above
+                .get_or_init(|| with_folders_above(self.db, self.ids.iter().cloned()).ok())
+                .as_ref()
+                .is_none_or(|above| above.contains(file_id))
+    }
+}
+
+/// `items` and every folder above them: the one the row is in, and the one the entry is in when a line says another.
+fn with_folders_above(db: &StateDb, items: impl IntoIterator<Item = String>) -> rusqlite::Result<HashSet<String>> {
+    let mut found = HashSet::new();
+    let mut todo: Vec<String> = items.into_iter().collect();
+    while let Some(id) = todo.pop() {
+        if !found.contains(&id) {
+            todo.extend(db.get_file(&id)?.and_then(|row| row.parent_id));
+            todo.extend(db.moved_place(&id)?.and_then(|line| line.parent_id));
+            found.insert(id);
+        }
+    }
+    Ok(found)
+}
+
 /// What is at a place in the sync folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seen {

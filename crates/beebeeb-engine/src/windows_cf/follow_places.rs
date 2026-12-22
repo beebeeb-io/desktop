@@ -25,7 +25,7 @@ pub fn follow_moved_places(sync_root: &Path) -> usize {
     let _no_placeholder_pass = super::placed_memo();
     let disk = SyncFolder {
         root: sync_root,
-        renamed_here: bridge.renamed_here_ids(),
+        renames_waiting: bridge.renames_waiting(),
         db: bridge.db(),
         backups: crate::backup_protect::BackupsTree::read(bridge.db()),
     };
@@ -56,7 +56,7 @@ pub fn follow_moved_places(sync_root: &Path) -> usize {
 struct SyncFolder<'a> {
     root: &'a Path,
     /// Items with an entry that was renamed here and cannot be sent yet: that entry is somewhere else, not gone.
-    renamed_here: std::collections::HashSet<String>,
+    renames_waiting: crate::follow_places::RenamesWaiting<'a>,
     db: &'a crate::state_db::StateDb,
     backups: crate::backup_protect::BackupsTree,
 }
@@ -131,8 +131,8 @@ impl Disk for SyncFolder<'_> {
     }
 
     fn let_go(&self, row: &crate::state_db::FileEntry) -> bool {
-        // The entry, or one that was in this folder, waits at another place for its rename to be sent.
-        if self.renamed_here.contains(&row.file_id) || (row.is_dir() && !self.renamed_here.is_empty()) {
+        // The entry, a folder it is in, or one that was in this folder waits at another place for its rename to be sent.
+        if self.renames_waiting.holds(&row.file_id) {
             return false;
         }
         if row.is_dir() {

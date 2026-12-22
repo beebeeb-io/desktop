@@ -441,12 +441,10 @@ pub fn scan_tick(
     let changes = feed.take();
     let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
-    // An item with no entry waits for one full walk (R17). Not while a rename that was found cannot be sent yet: that walk
-    // would settle nothing, and the wait can be long.
+    // An item with no entry waits for one full walk (R17), which settles nothing before the account's list is in.
     let full = backstop
         || memo.owe_full
-        || (memo.owe_listed && list_is_in())
-        || (bridge.any_without_entry() && !bridge.any_renamed_here())
+        || ((memo.owe_listed || bridge.wants_a_walk_for_an_entry()) && list_is_in())
         || changes == Changes::Unknown
         || backup_keys_changed(bridge, memo);
     if full {

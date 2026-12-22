@@ -408,12 +408,12 @@ pub(crate) fn run_scan(
     let complete = only.is_none() && walk_is_complete(bridge, sync_root, memo, listed, saw_everything && !unread.get());
     if !without_entry.is_empty() {
         // Files this pass did not get to are looked at by the full one that follows. With a rename that was found and
-        // cannot be sent yet, the entry of a noted item may be that one, or in that folder.
-        if !complete || bridge.any_renamed_here() {
-            without_entry.iter().for_each(|(id, seen)| bridge.note_without_entry(id, seen.as_deref()));
-        } else {
-            settle_without_entry(bridge, sync_root, without_entry.into_keys().collect());
-        }
+        // cannot be sent yet, the entry of a noted item may be that one, or in that folder; the other items need not wait.
+        let waiting = bridge.renames_waiting();
+        let (later, now): (Vec<_>, Vec<_>) =
+            without_entry.into_iter().partition(|(id, _)| !complete || waiting.holds(id));
+        later.iter().for_each(|(id, seen)| bridge.note_without_entry(id, seen.as_deref()));
+        settle_without_entry(bridge, sync_root, now.into_iter().map(|(id, _)| id).collect());
     }
     if complete && let Err(e) = bridge.db().full_walk_ended() {
         tracing::debug!(error = %e, "enumeration scan: its end could not be recorded");
