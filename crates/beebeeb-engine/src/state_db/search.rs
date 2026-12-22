@@ -5,7 +5,8 @@
 //!   normalizes it, its tokens and lower-case form when they cannot be read off that, the buckets it has items in). It
 //!   is what `files.path` already says, as protected as that: the row goes in the transaction that deletes the file's
 //!   row, and the whole table with the account's data (`ACCOUNT_TABLES`).
-//! - `search_dirty`: the ids whose `files` row changed since the index last read it, written by triggers, in order. An
+//! - `search_dirty`: the ids whose `files` row changed since the index last read it, written by triggers, in order (a
+//!   number is never given twice, so two refreshes at once drop no change unread). An
 //!   empty id asks for a walk over every row (the Backups root changed, so what is hidden may have).
 //! - `search_buckets`: what each bucket holds, as one number (`desktop_search::digest`). A change of a name in a bucket
 //!   deletes the bucket's row in the same transaction, so a row that is there is true. Row -1 is the format the names
@@ -47,7 +48,7 @@ pub(super) fn create_tables(conn: &Connection) -> Result<()> {
              buckets INTEGER NOT NULL,
              shared INTEGER NOT NULL
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS search_dirty (file_id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS search_dirty (seq INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS search_buckets (bucket INTEGER PRIMARY KEY, digest BLOB NOT NULL);
          CREATE TRIGGER IF NOT EXISTS files_search_after_insert AFTER INSERT ON files
          BEGIN
@@ -244,6 +245,12 @@ fn each_row(mut rows: rusqlite::Rows<'_>, mut each: impl FnMut(&SearchRow<'_>) -
 }
 
 impl StateDb {
+    /// Between two pages of a refresh: a thread that waits for the connection (a File Provider request) takes it before
+    /// the refresh does again.
+    pub(crate) fn let_waiting_readers_in(&self) {
+        self.0.let_one_in();
+    }
+
     /// The format every name was made with, once every row was read.
     pub(crate) fn search_format(&self) -> Result<Option<Vec<u8>>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -272,7 +279,7 @@ impl StateDb {
     /// The oldest `limit` changes the index has not read.
     pub(crate) fn search_changes(&self, limit: usize) -> Result<SearchChanges> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare_cached("SELECT rowid, file_id FROM search_dirty ORDER BY rowid LIMIT ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT seq, file_id FROM search_dirty ORDER BY seq LIMIT ?1")?;
         let mut rows = stmt.query(params![limit as i64])?;
         let mut changes = SearchChanges {
             ids: Vec::new(),
@@ -296,13 +303,13 @@ impl StateDb {
     /// The newest change there is: a walk that starts after this reads all of them.
     pub(crate) fn last_search_change(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM search_dirty", [], |row| row.get(0))
+        conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM search_dirty", [], |row| row.get(0))
     }
 
     /// WRITES: the changes up to `last` are done.
     pub(crate) fn search_changes_done(&self, last: i64) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute("DELETE FROM search_dirty WHERE rowid <= ?1", params![last])?;
+        conn.execute("DELETE FROM search_dirty WHERE seq <= ?1", params![last])?;
         Ok(())
     }
 
@@ -401,7 +408,7 @@ impl StateDb {
                 };
             }
             if let SearchPage::Changed { last, .. } = page {
-                tx.execute("DELETE FROM search_dirty WHERE rowid <= ?1", params![last])?;
+                tx.execute("DELETE FROM search_dirty WHERE seq <= ?1", params![last])?;
             }
         }
         tx.commit()?;

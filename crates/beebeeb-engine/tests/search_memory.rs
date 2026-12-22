@@ -122,7 +122,7 @@ fn name(i: usize) -> String {
     ];
     const EXT: [&str; 8] = ["pdf", "docx", "txt", "xlsx", "jpg", "ts", "json", "png"];
     match i % 10 {
-        0..=4 => format!("IMG_{:06}.{}", i, if i % 3 == 0 { "HEIC" } else { "jpg" }),
+        0..=4 => format!("IMG_{:06}.{}", i, if i.is_multiple_of(3) { "HEIC" } else { "jpg" }),
         5..=8 => format!("{} {} {i:06}.{}", WORDS[i / 10 % 16], WORDS[i / 7 % 16], EXT[i / 3 % 8]),
         _ => format!("{}.{}", WORDS[i / 10 % 16], EXT[i / 3 % 8]),
     }

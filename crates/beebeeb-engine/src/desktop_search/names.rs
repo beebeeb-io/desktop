@@ -128,6 +128,7 @@ pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
                     limit: PAGE,
                 };
                 let (names, next) = db.update_search_names(page, |source| make(&buckets, &backups, source))?;
+                db.let_waiting_readers_in();
                 changed += names;
                 after = next;
             }
@@ -142,6 +143,7 @@ pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
             changed += db
                 .update_search_names(page, |source| make(&buckets, &backups, source))?
                 .0;
+            db.let_waiting_readers_in();
         } else {
             break;
         }
@@ -354,8 +356,9 @@ fn offer(
 
 /// Quick search: the `limit` best files for `query`, read from the index in `state.db`. Holds those and nothing else.
 ///
-/// `exclude_shared` drops shared-with-me rows BEFORE the limit (task 1885 fix round 2, n1): see
-/// [`query_local_index`](super::query_local_index), whose answer this is over the same rows.
+/// `exclude_shared` drops shared-with-me rows BEFORE the limit (task 1885 fix round 2, n1): a Mac's quick search offers
+/// only what Finder has, and a filter applied after the limit would let twelve shared matches ranked above the person's
+/// own files turn into "No matching files.".
 pub fn search_local(
     db: &StateDb,
     query: &str,
@@ -366,6 +369,62 @@ pub fn search_local(
     if let Err(error) = refresh(db) {
         tracing::debug!(error = %error, "quick search: the index was not brought up to date");
     }
+    let results = best_matches(db, query, limit, exclude_shared, &|| false)?.unwrap_or_default();
+    Ok(DesktopSearchResponse {
+        query: query.to_string(),
+        index_state: DesktopSearchIndexState::Ready,
+        indexed_file_count: db.search_name_count()?,
+        results,
+    })
+}
+
+/// Bring the index up to date with `files` (WRITES): what a window does once, before it asks [`search_built`].
+pub fn refresh_search_index(db: &StateDb) -> anyhow::Result<()> {
+    refresh(db).map(drop)
+}
+
+/// Whether every file was read into the index, as this build makes it. A state with no index tables yet, or one that
+/// cannot be read, has none.
+pub fn search_index_built(db: &StateDb) -> bool {
+    db.search_format()
+        .is_ok_and(|format| format.as_deref() == Some(format_mark().as_slice()))
+}
+
+/// What [`search_built`] answers. No `Debug`: the results are decrypted names.
+pub enum Searched {
+    Found(Vec<DesktopSearchResult>),
+    /// Not every file has been read into the index: a partial list is not an answer.
+    NotBuilt,
+    /// `cancelled` said so: nothing is answered.
+    Cancelled,
+}
+
+/// [`search_local`]'s results from the index as it stands: nothing is written, so a read-only handle does. `cancelled`
+/// is asked while the rows are read.
+pub fn search_built(
+    db: &StateDb,
+    query: &str,
+    limit: usize,
+    exclude_shared: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<Searched> {
+    if !search_index_built(db) {
+        return Ok(Searched::NotBuilt);
+    }
+    Ok(match best_matches(db, query, limit, exclude_shared, cancelled)? {
+        Some(results) => Searched::Found(results),
+        None => Searched::Cancelled,
+    })
+}
+
+/// The `limit` best files for `query`, in the order shown; `None` when `cancelled` said so.
+fn best_matches(
+    db: &StateDb,
+    query: &str,
+    limit: usize,
+    exclude_shared: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<Option<Vec<DesktopSearchResult>>> {
     let mut best: BinaryHeap<Candidate> = BinaryHeap::new();
     if limit > 0
         && let Some(asked) = Asked::new(query.trim())
@@ -373,6 +432,9 @@ pub fn search_local(
         let words = asked.words();
         let (mut after, mut more) = (String::new(), true);
         while more {
+            if cancelled() {
+                return Ok(None);
+            }
             more = false;
             // The worst of the best so far: with enough names that start with the query, most rows cannot beat it and
             // SQLite leaves them out.
@@ -387,6 +449,9 @@ pub fn search_local(
             };
             let mut looked_at = 0;
             db.find_search_names(&wanted, |row, paths| {
+                if cancelled() {
+                    return Ok(false);
+                }
                 looked_at += 1;
                 if !(exclude_shared && row.shared_with_me)
                     && let Some(rank) = asked.rank(row)
@@ -406,6 +471,9 @@ pub fn search_local(
             })?;
         }
     }
+    if cancelled() {
+        return Ok(None);
+    }
     let mut results = Vec::with_capacity(best.len());
     for found in best.into_sorted_vec() {
         let Some(entry) = db.get_file(&found.file_id)? else {
@@ -421,10 +489,5 @@ pub fn search_local(
             file_id: entry.file_id,
         });
     }
-    Ok(DesktopSearchResponse {
-        query: query.to_string(),
-        index_state: DesktopSearchIndexState::Ready,
-        indexed_file_count: db.search_name_count()?,
-        results,
-    })
+    Ok(Some(results))
 }
