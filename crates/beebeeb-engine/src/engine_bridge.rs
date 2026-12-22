@@ -236,6 +236,8 @@ mod tests {
 
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
+    mod fixture_lanes;
+    mod send_lanes; // Several changes at once, and the rules that hold while they go.
     mod conflicts;
     mod finder_queue;
     mod heal_2446;
