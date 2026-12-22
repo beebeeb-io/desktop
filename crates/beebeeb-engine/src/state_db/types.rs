@@ -258,7 +258,8 @@ pub struct FileChange {
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
 /// 0.9.4: the `last_error` of a rename or move an older version could not send, of an item that was renamed or moved
-/// elsewhere since: it was not sent, and the account keeps the newer name or place.
+/// elsewhere since: it was not sent, and the account keeps the newer name or place. Also of one that is given up and no
+/// longer says where the item is on this PC.
 pub const STOPPED_RENAMED_ELSEWHERE: &str = "renamed_elsewhere";
 
 /// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is

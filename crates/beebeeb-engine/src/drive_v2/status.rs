@@ -196,7 +196,7 @@ fn leaf(path: &str) -> (String, String) {
 /// 0.9.4: the words of a rename or move that was not sent because the item has a newer name or place (its row has the
 /// name it was given here). Its Try again puts this PC's over that one for everybody, so "Try all again" leaves it out.
 pub const RENAMED_ELSEWHERE: &str = concat!(
-    "Not sent: this item may have been renamed or moved somewhere else since. Try again uses the name and place it was given on ",
+    "Not sent: this item may have been renamed or moved again since. Try again uses the name and place it was given on ",
     device_word!(),
     "."
 );

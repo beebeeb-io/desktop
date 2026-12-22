@@ -98,6 +98,28 @@ impl StateDb {
                        AND paused_reason IS NULL AND json_valid(metadata_json)",
                     params![op_id],
                 )?;
+                // One given up that no longer says where the item is here is listed as one that lost to a newer name:
+                // "Stopped after 5 tries" beside the item's present name does not say that Try again renames it.
+                if !still_said_conn(&tx, op_id)? {
+                    tx.execute(
+                        "UPDATE operation_queue SET last_error = ?2
+                         WHERE op_id = ?1 AND kind IN ('rename_file', 'move_file') AND attempts >= max_attempts
+                           AND paused_reason IS NULL AND EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id)",
+                        params![op_id, STOPPED_RENAMED_ELSEWHERE],
+                    )?;
+                    // Nor does it hold the item's name here against the account's any more, as one that is put back
+                    // (`revert_app_rename`); what it kept out comes with a full list.
+                    let held = tx.execute(
+                        "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.local_rename', json('false'))
+                         WHERE op_id = ?1 AND last_error = ?2 AND kind IN ('rename_file', 'move_file')
+                           AND CASE WHEN json_valid(metadata_json)
+                                    THEN json_extract(metadata_json, '$.local_rename') END = 1",
+                        params![op_id, STOPPED_RENAMED_ELSEWHERE],
+                    )?;
+                    if held > 0 {
+                        Self::request_resnapshot_conn(&tx)?;
+                    }
+                }
                 continue;
             }
             if *opens {
