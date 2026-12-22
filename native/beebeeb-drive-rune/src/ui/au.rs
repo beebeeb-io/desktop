@@ -142,7 +142,7 @@ pub const FACTS: [&str; 3] = [
     concat!(
         "Files are encrypted on ",
         beebeeb_engine::device_word!(),
-        " before they sync. Beebeeb can't open them."
+        " before they sync. We can't open them."
     ),
     "One Beebeeb account for Drive and Pass.",
     "Stored in Europe.",
