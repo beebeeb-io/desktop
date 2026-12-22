@@ -6,7 +6,9 @@
 //!
 //! A version from before this wrote the known folders' switches into `known_folder_backup` and the answers into
 //! `known_folder_source`, without an owner. Nothing reads those as on, for anybody. The sync start gives them to the
-//! account the local data is bound to, or drops them when that cannot be told (`app::account_switch`).
+//! account the local data is bound to, or puts them off when it is not certain that they are that account's
+//! (`app::account_switch`). A folder put off that way is remembered in `backup_owner_unsure`, so the Backups page says
+//! why it is off, until the account that reads it switches the folder itself.
 //!
 //! Must not: hand an unowned or another account's switch or answer to a reader; write anything for an account whose
 //! user id is not known.
@@ -91,8 +93,13 @@ impl DesktopConfig {
         if known_folder_by_key(key).is_none() {
             return false;
         }
+        // This account's own answer now: nothing is unsure for it any more.
+        let mut changed = match self.backup_owner_unsure.get_mut(key) {
+            Some(answered) => switch(answered, &tag, true),
+            None => false,
+        };
         let account = self.backup_accounts.entry(tag.clone()).or_default();
-        let mut changed = switch(&mut account.on, key, on);
+        changed |= switch(&mut account.on, key, on);
         if *account == AccountBackups::default() {
             self.backup_accounts.remove(&tag);
         }
@@ -122,8 +129,31 @@ impl DesktopConfig {
                 .any(|key| known_folder_by_key(key).is_some())
     }
 
+    /// Whether the known folder `key` was put off because nobody could tell whose switch it was, and `owner` has not
+    /// switched it since.
+    pub fn backup_owner_unsure_for(&self, owner: Option<&Identity>, key: &str) -> bool {
+        self.backup_owner_unsure
+            .get(key)
+            .is_some_and(|answered| !owner.and_then(owner_tag).is_some_and(|tag| answered.contains(&tag)))
+    }
+
+    /// The older version's switches of the known folders in `unsure` go off, remembered as such, and its answers about
+    /// those folders go. The keys that were on.
+    pub(crate) fn put_off_unowned_backups(&mut self, unsure: &[&str]) -> Vec<String> {
+        let mut put_off = Vec::new();
+        for key in unsure {
+            self.known_folder_source.remove(*key);
+            if switch(&mut self.known_folder_backup, key, false) {
+                self.backup_owner_unsure.entry(key.to_string()).or_default();
+                put_off.push(key.to_string());
+            }
+        }
+        put_off
+    }
+
     /// An older version's switches and answers leave the unowned lists: to `owner` (joined with what it has; its own
-    /// answer stays), or, with no owner, dropped. The `custom:<name>` switches stay where they are.
+    /// answer stays), or, with no owner, off for everybody and remembered as such. The `custom:<name>` switches stay
+    /// where they are.
     pub(crate) fn settle_unowned_backups(&mut self, owner: Option<&Identity>) {
         let keys: Vec<String> = self
             .known_folder_backup
@@ -134,8 +164,14 @@ impl DesktopConfig {
         self.known_folder_backup.retain(|key| !keys.contains(key));
         let answers = std::mem::take(&mut self.known_folder_source);
         let Some(tag) = owner.and_then(owner_tag) else {
+            for key in keys {
+                self.backup_owner_unsure.entry(key).or_default();
+            }
             return;
         };
+        if keys.is_empty() && answers.is_empty() {
+            return;
+        }
         let account = self.backup_accounts.entry(tag).or_default();
         for key in keys {
             switch(&mut account.on, &key, true);

@@ -465,6 +465,13 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   `releases.beebeeb.io` is served from (repository variable `DESKTOP_RELEASE_PUBLISH_TARGET`; default: the
   `beebeeb-io/releases` checkout). Installs on 0.8.24 or older never see a native release: they first update to
   0.8.25, the bridge (`docs/superpowers/plans/2026-11-11-bridge-0.8.25.md`).
+- **0.9.3, folder backups belong to one account.** The 0.9.3 `RELEASE_NOTES.md` says: "Folder backup now belongs to
+  one account. If more than one account has used Beebeeb on this PC, open Backups and check which folders are on. If a
+  folder you backed up is off after the update, switch it on again in Backups."
+- **Going back from 0.9.3 to 0.9.2** (a withdrawal, or the older installer by hand) turns off the backup of Desktop,
+  Documents, Pictures, Music, Videos and Downloads for every account on the PC, and it stays off after the next update:
+  the folders are switched on again in Backups. The 0.9.3 notes say so under the known limitations: "If you go back to
+  0.9.2, turn the backup of your folders on again in Backups, and once more after you update."
 - GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`).
 
 ## Style Notes
