@@ -28,6 +28,8 @@ impl StateDb {
     /// The kept files this PC does not hold, oldest row first, at most `limit`: kept by [`KEPT_SQL`] (its own pin or
     /// an inherited one), a file with bytes, `cloud_only` (and `error` when `failed_too`: a failed Windows fetch ends
     /// there), with nothing queued and no edit held (the stale rule's two clauses). Task 2523 S6: what a tick fetches.
+    /// Windows: a name it allows no file with is passed over before the limit: such a file is only in the cloud, and
+    /// enough of them held back every file behind them for good.
     pub fn kept_files_to_fetch(&self, limit: usize, failed_too: bool) -> Result<Vec<KeptRow>> {
         let statuses = if failed_too {
             "'cloud_only', 'error'"
@@ -40,16 +42,24 @@ impl StateDb {
                AND item_kind = 'file' AND size_bytes > 0 AND status IN ({statuses})
                AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)
                AND NOT EXISTS (SELECT 1 FROM held_edits h WHERE h.file_id = files.file_id)
-             ORDER BY rowid LIMIT ?1"
+             ORDER BY rowid"
         ))?;
-        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+        // Read one by one and stopped at the limit, so no more rows are looked at than it takes.
+        let rows = stmt.query_map([], |row| {
             Ok(KeptRow {
                 file_id: row.get(0)?,
                 path: row.get(1)?,
                 size_bytes: row.get(2)?,
             })
         })?;
-        rows.collect()
+        rows.filter(|row| {
+            !cfg!(target_os = "windows")
+                || row
+                    .as_ref()
+                    .map_or(true, |row| crate::drive_v2::case_place::windows_allows(&row.path))
+        })
+        .take(limit)
+        .collect()
     }
 
     /// Every kept row (files and folders, a kept folder's contents included), by path, with nothing else of the file

@@ -37,6 +37,7 @@ impl EngineBridge {
             request_keys: std::sync::Mutex::new(None),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
             newly_held: Default::default(),
+            refusal_brake: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
@@ -323,30 +324,7 @@ impl EngineBridge {
     fn auth_ops_open_under_this_key(&self) -> Result<bool, EngineError> {
         let master_key = self.api.master_key();
         for op in self.db.operations_paused_for_auth()? {
-            let Some(file_id) = op.file_id.as_deref() else {
-                continue;
-            };
-            let Some(metadata) = op
-                .metadata_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            else {
-                continue;
-            };
-            let shared = ["shared_root_id", "share_id"].iter().any(|field| {
-                metadata
-                    .get(*field)
-                    .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-            });
-            let sealed = metadata
-                .get("name_encrypted")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|sealed| sealed.starts_with('{'));
-            if let Some(sealed) = sealed
-                && !shared
-                && !name_opens(master_key, file_id, sealed)
-            {
+            if super::release_refused::queued_name_opens(master_key, &op) == Some(false) {
                 return Ok(false);
             }
         }
@@ -458,6 +436,10 @@ impl EngineBridge {
             if !backups && op.backup_source_key.is_some() {
                 continue;
             }
+            // 0.9.4: the account refused one upload after another: the others ask again in a moment.
+            if self.refusal_brake.holds(&op.kind) {
+                continue;
+            }
             // w36: another step is sending this op; that attempt records its outcome.
             let Some(_in_flight) = self.begin_op(&op.op_id) else {
                 continue;
@@ -555,6 +537,7 @@ impl EngineBridge {
                     if let Some(file_id) = &op.file_id {
                         outcome.invalidated_item_ids.push(file_id.clone());
                     }
+                    self.refusal_brake.landed(&op.kind);
                     if op.kind == OperationKind::CreateFolder {
                         due.folder_landed();
                     }
@@ -665,11 +648,22 @@ impl EngineBridge {
                     };
                     outcome.link_failed |= crate::link_health::classify_error(&error).is_some();
                     outcome.session_refused |= class == OperationFailureClass::Auth;
-                    outcome.account_refused |= finder_write && is_curable_refusal(&error);
+                    let waits = if completed || finder_write {
+                        None
+                    } else {
+                        super::retry_rule::waiting_cures(&op, class, &error)
+                    };
+                    if waits == Some(AttemptState::AccountRefused) {
+                        self.refusal_brake.refused(&op.kind);
+                    }
+                    outcome.account_refused |=
+                        waits == Some(AttemptState::AccountRefused) || (finder_write && is_curable_refusal(&error));
                     // m-11: a recorded completion is never paused (a busy database reads as
                     // `Locked`), because a paused op is not listed again.
                     let stage = if completed {
                         AttemptState::Completed
+                    } else if let Some(waits) = waits {
+                        waits
                     } else if !finder_write {
                         AttemptState::Upload
                     } else if finder_write_failure_is_transient(class, &error) {
@@ -682,6 +676,7 @@ impl EngineBridge {
                     // gone or put back: the old place comes back here, with the file under a folder's new name.
                     #[cfg(target_os = "macos")]
                     let refused_rename = !completed
+                        && waits.is_none()
                         && is_final_refusal(class, &error)
                         // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
                         && !(error_http_status(&error) == Some(404) && self.create_not_landed(&op));
@@ -740,11 +735,12 @@ impl EngineBridge {
                                     init_conflict_class(&error).unwrap_or(crate::api_client::InitConflictClass::Other);
                                 log_refused_upload(&op, attempts, class, false);
                             }
-                            let next_retry_at = now.saturating_add(retry_delay_seconds(attempts));
+                            let next_retry_at =
+                                now.saturating_add(super::retry_rule::wait_seconds(count, op.attempts, attempts));
                             let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
                                 "the server refused it (409): the folder is in the Trash".to_string()
                             } else {
-                                error.to_string()
+                                super::retry_rule::kept_reason(stage, class, &error, error.to_string())
                             };
                             if !self.db.record_attempt_claimed(
                                 &op.op_id,

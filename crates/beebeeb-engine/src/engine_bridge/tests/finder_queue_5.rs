@@ -408,9 +408,9 @@ async fn a_finder_write_refused_after_a_cancelled_trial_lands_once_subscribed() 
 }
 
 /// Any other 413, 403 or 409 keeps its rule: the code decides, not the status. And an upload
-/// without a write id keeps its rules for the curable codes too.
+/// without a write id waits for the curable codes too (0.9.4, `retry_rule`).
 #[tokio::test]
-async fn other_refusals_and_uploads_without_a_write_id_keep_their_rules() {
+async fn other_refusals_keep_their_rules_and_uploads_without_a_write_id_wait() {
     let (dir, sync_root, server, bridge) = rule3_setup([164u8; 32]);
     for (file_id, refusal) in [
         (
@@ -458,11 +458,18 @@ async fn other_refusals_and_uploads_without_a_write_id_keep_their_rules() {
     );
     drop(server.finish());
 
-    // Without a write id: a quota refusal uses up an attempt and a billing refusal pauses,
-    // as before.
-    for (file_id, refusal, paused) in [
-        ("c1000000-0000-4000-8000-000000000012", quota_exceeded(), false),
-        ("c1000000-0000-4000-8000-000000000013", billing_read_only(), true),
+    // Without a write id: a quota refusal and a billing refusal both wait, neither pauses.
+    for (file_id, refusal, kept) in [
+        (
+            "c1000000-0000-4000-8000-000000000012",
+            quota_exceeded(),
+            "quota_exceeded",
+        ),
+        (
+            "c1000000-0000-4000-8000-000000000013",
+            billing_read_only(),
+            "account_refused",
+        ),
     ] {
         let (dir, sync_root, server, bridge) = rule3_setup([165u8; 32]);
         seed_uploaded_row(&bridge, &server, file_id);
@@ -479,12 +486,11 @@ async fn other_refusals_and_uploads_without_a_write_id_keep_their_rules() {
             .unwrap();
         let outcome = bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
         let op = bridge.db.list_operations_for_file(file_id).unwrap().remove(0);
-        assert_eq!(
-            outcome.paused_op_ids.len(),
-            usize::from(paused),
+        assert!(
+            outcome.paused_op_ids.is_empty() && outcome.account_refused,
             "{file_id}: {outcome:?}"
         );
-        assert_eq!(op.attempts, i64::from(!paused), "{file_id}");
+        assert_eq!((op.attempts, op.last_error.as_deref()), (1, Some(kept)), "{file_id}");
         drop(server.finish());
     }
 }
