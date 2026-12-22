@@ -129,7 +129,7 @@ impl<C: CredentialStores> Engine<C> {
         let mut put_back: Vec<String> = Vec::new();
         for id in file_ids {
             let id = id.to_string();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let kept_id = id.clone();
             outcome = self.account_call_for(session, move |api| async move { api.restore_file_sent(&id).await });
             if outcome.is_err() {
@@ -144,6 +144,9 @@ impl<C: CredentialStores> Engine<C> {
                 self.mark_restored_locally(&kept_id);
                 put_back.push(kept_id);
             }
+            // 0.9.3 (Windows): the same, in the list and in Explorer.
+            #[cfg(target_os = "windows")]
+            self.mark_restored_locally(&kept_id);
         }
         if restored {
             self.trash_moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -206,10 +209,34 @@ impl<C: CredentialStores> Engine<C> {
 
     /// After the server accepted a trash: park the item (and a folder's subtree) `Trashing` in this account's
     /// local state, so the Files view (which reads it) drops it now instead of waiting for a re-snapshot, and the
-    /// snapshot's `Trashing` guard keeps it from coming back. Best effort: no local state, no row: nothing.
+    /// snapshot's `Trashing` guard keeps it from coming back. 0.9.3 (Windows): the item goes from the sync folder too,
+    /// here: the server's own word of this trash finds the rows marked already and removes nothing. Best effort: no
+    /// local state, no row: nothing.
     fn mark_trashed_locally(&self, id: &str) {
+        let root = self.sync_root();
         if let Ok(state) = self.local_state_for_changes() {
-            let _ = state.with(|db| db.mark_subtree_trashing(id));
+            let _ = state.with(|db| match &root {
+                Ok(root) => crate::engine_bridge::trash_in_place(db, root, id),
+                Err(_) => {
+                    let _ = db.mark_subtree_trashing(id);
+                }
+            });
+        }
+    }
+
+    /// 0.9.3 (Windows): after the server accepted a restore, the item is live in this account's local state at once, at
+    /// the place the server gave it; the placeholder pass brings it back in Explorer. Without it the row stayed in the
+    /// Trash here for good: the list a restore asks for leaves such rows alone. Best effort, as a trash.
+    #[cfg(target_os = "windows")]
+    fn mark_restored_locally(&self, id: &str) {
+        let root = self.sync_root();
+        if let Ok(state) = self.local_state_for_changes() {
+            let _ = state.with(|db| match &root {
+                Ok(root) => crate::engine_bridge::restore_in_place(db, root, id),
+                Err(_) => {
+                    let _ = db.untrash_restored(id);
+                }
+            });
         }
     }
 

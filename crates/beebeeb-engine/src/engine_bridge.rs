@@ -124,7 +124,9 @@ mod hydrate;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
-pub(crate) use trashed_place::{ParentFolder, trash_landing};
+pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
+#[cfg(target_os = "windows")]
+pub(crate) use trashed_place::restore_in_place;
 mod operations;
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.

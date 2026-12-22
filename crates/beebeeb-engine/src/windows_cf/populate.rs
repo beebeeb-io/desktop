@@ -336,6 +336,16 @@ impl Pass<'_> {
                 return None;
             }
         }
+        // 0.9.3: a live row in a folder that is in the Trash (its own row not settled yet) does not bring that folder
+        // back in Explorer. Asked only when the folder is not there, so a pass over a synced tree looks nothing up.
+        if parent_dir != self.sync_root
+            && self.listing(&parent_dir).is_none()
+            && let Some((folder, _)) = rel.rsplit_once('/')
+            && matches!(self.db.get_file_by_path(folder), Ok(Some(row)) if row.status == crate::state_db::FileStatus::Trashing)
+        {
+            self.stats.skipped += 1;
+            return None;
+        }
         // dc-164: while the first pull still writes rows, a row whose folder is not there yet waits for a later pass.
         if self.mode == Mode::Early && parent_dir != self.sync_root && self.listing(&parent_dir).is_none() {
             self.stats.deferred += 1;

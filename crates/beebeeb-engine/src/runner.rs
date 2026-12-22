@@ -383,6 +383,17 @@ async fn run(
         }
     };
 
+    // 0.9.3: what an older version left of trashed items, once, before anything on disk is judged by the rows.
+    #[cfg(target_os = "windows")]
+    match db.settle_trash_once() {
+        Ok(None) => {}
+        Ok(Some(marked)) => tracing::info!(marked, "engine start: rows of trashed items settled; the list is asked once"),
+        Err(e) => tracing::warn!(
+            reason = crate::engine_bridge::error_category(&e),
+            "engine start: rows of trashed items could not be settled"
+        ),
+    }
+
     // The token's buffer MOVES into the client (nothing is copied); the key is copied into it once. Both
     // wrappers are dropped right here, so the wiped originals do not live as long as this task.
     let binding_started = std::time::Instant::now();

@@ -158,6 +158,15 @@ impl StateDb {
     /// 0806), and the same caller contract: the caller removes on-disk
     /// placeholders and reports the returned ids for the working-set signal.
     pub fn untrash_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
+        self.untrash(file_id, false)
+    }
+    /// 0.9.3: [`Self::untrash_subtree`] for a restore the server just accepted: an item whose own folder is in the Trash
+    /// here comes back at the top level, where the server puts it, with everything in it. The rows returned say where
+    /// each item was, for the entries it may have left there.
+    pub fn untrash_restored(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
+        self.untrash(file_id, true)
+    }
+    fn untrash(&self, file_id: &str, out_of_a_trashed_folder: bool) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -197,14 +206,33 @@ impl StateDb {
                 }
             }
         }
+        let folder_is_trashed: bool = out_of_a_trashed_folder
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files f JOIN files p ON p.file_id = f.parent_id
+                               WHERE f.file_id = ?1 AND p.status = 'trashing')",
+                params![root.file_id],
+                |row| row.get(0),
+            )?;
+        if folder_is_trashed {
+            // The leading part of each path goes; the rows keep their own slash form, as a rename's do.
+            let old = root.path.trim_matches('/');
+            let leaf = old.rsplit('/').next().unwrap_or(old);
+            for row in flipped.iter().chain(std::iter::once(&root)) {
+                tx.execute(
+                    "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                             || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+                     WHERE file_id = ?1
+                       AND (TRIM(path, '/') = ?2 OR substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/')",
+                    params![row.file_id, old, leaf],
+                )?;
+            }
+            tx.execute("UPDATE files SET parent_id = NULL WHERE file_id = ?1", params![root.file_id])?;
+        }
         if flip(&tx, &root)? {
             flipped.push(root);
         }
         tx.commit()?;
         Ok(flipped)
-    }
-    pub fn untrash_restored(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
-        self.untrash_subtree(file_id)
     }
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");

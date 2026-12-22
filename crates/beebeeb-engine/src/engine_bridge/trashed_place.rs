@@ -14,6 +14,27 @@ pub(crate) fn trash_landing() -> MutexGuard<'static, ()> {
     TRASH_LANDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The app moved `file_id` to the Trash (the server has it): its rows are marked and, on Windows, what it left in the
+/// sync folder is removed as for a trash made elsewhere (a file with changes that were not sent is kept as a copy).
+pub(crate) fn trash_in_place(db: &StateDb, sync_root: &Path, file_id: &str) {
+    let _landing = trash_landing();
+    match db.mark_subtree_trashing(file_id) {
+        Ok(marked) => remove_pruned_placeholders(db, sync_root, &marked),
+        Err(e) => tracing::warn!(error = %e, "a trash made in the app could not be taken into the local state"),
+    }
+}
+
+/// The app put `file_id` back from the Trash (the server has it back): its rows are live again, and the placeholder
+/// pass makes their entries. An entry it had left behind goes first, so the item comes back once.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn restore_in_place(db: &StateDb, sync_root: &Path, file_id: &str) {
+    let _landing = trash_landing();
+    match db.untrash_restored(file_id) {
+        Ok(back) => remove_pruned_placeholders(db, sync_root, &back),
+        Err(e) => tracing::warn!(error = %e, "a restore made in the app could not be taken into the local state"),
+    }
+}
+
 /// The folder an entry of the sync folder is in, as the state DB knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParentFolder {
