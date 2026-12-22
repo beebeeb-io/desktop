@@ -1772,6 +1772,7 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
     let mut stamped: usize = 0;
     let mut errors: usize = 0;
     let mut checked: usize = 0;
+    let (walk_owed, renames) = (crate::state_db::first_walk_owed(), bridge.renames_waiting());
 
     for (file_id, path) in &candidates {
         if checked >= MAX_IN_SYNC_STAMPS_PER_PASS {
@@ -1798,7 +1799,13 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         if in_sync_seen().lock().unwrap_or_else(|p| p.into_inner()).get(file_id) == Some(&fingerprint) {
             continue;
         }
-        if placeholders::placeholder_in_sync(&local_path) == Some(true) {
+        let in_sync = placeholders::placeholder_in_sync(&local_path);
+        // `stamp_if_agreed` marks no ordinary file yet, and those must not use up the pass; nor one whose item has an entry
+        // at another name that is not sent.
+        if in_sync.is_none() && (walk_owed || renames.takes_along(file_id)) {
+            continue;
+        }
+        if in_sync == Some(true) {
             // Task 1640 (review N1): a file range fetches brought in, now whole and in sync, gets
             // its candidate as the agreed content. Until then it is not "seen": a fetch that
             // completes it may leave its size and time as they were.

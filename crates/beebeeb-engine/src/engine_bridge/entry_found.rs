@@ -246,9 +246,10 @@ pub(crate) fn entry_found(
     let line = db.moved_place(&id)?;
     if same_place(&home, &rel) {
         // Moved there, and the line was not dropped any more (a stop between the two). A name that differs by case
-        // alone is still the mover's.
+        // alone is still the mover's. A row that was changed since it was read here keeps a line.
         if let Some(line) = line.filter(|_| home.trim_matches('/') == rel) {
-            db.settle_moved_place(&line)?;
+            db.placeholder_came_along(&id)?;
+            db.moved_place_followed(&line, &row)?;
         }
         return Ok(EntryFound::InPlace(row));
     }
@@ -283,13 +284,15 @@ pub(crate) fn entry_found(
         }
         // An ordinary file at its place is its newest save (a program that saves through a new file). Not where nothing of
         // the item was ever on this PC, so no program had it to save: the person renamed it and put another file there
-        // (`state_db::over_placeholder`).
+        // (`state_db::over_placeholder`). Nor one with the very content the item had: that is a copy the person put back
+        // under the old name, and this entry is the item.
         let its_save = there == EntryIdentity::NotPlaceholder
             && !row.is_dir()
-            && db.base_under_plain_file(&id)?.is_none()
+            && !db.never_had_bytes(&id)?
             && std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_file())
             && db.get_file_by_disk_path(&relative_db_path(sync_root, &place).unwrap_or_default())?
-                .is_some_and(|at| at.file_id == id);
+                .is_some_and(|at| at.file_id == id)
+            && !matches!(sync_folder_content(db, &id, &place, None), Ok(SyncFolderContent::Agreed));
         if its_save || names_item(db, &there, &id)? {
             return Ok(EntryFound::LeftBehind(row));
         }

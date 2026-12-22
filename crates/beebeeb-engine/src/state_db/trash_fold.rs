@@ -4,7 +4,8 @@
 //! trashes of what is in it that nobody sent yet.
 //!
 //! While it waits the delete can be taken back ([`StateDb::undo_unsent_trash`]): Ctrl+Z, a restore from the Recycle Bin,
-//! or a program that saves by delete and write.
+//! or a program that saves by delete and write. Also when it was tried and failed (no connection): the server may have
+//! it all the same, so a restore is queued then. A new delete drops that restore.
 
 use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
@@ -15,7 +16,7 @@ const HELD_TRASH_SQL: &str =
     "kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL AND paused_reason IS NULL AND next_retry_at > ?1";
 
 /// The trash `op` was queued in this transaction. When it is a folder's, the trashes of what is in it leave the queue:
-/// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused. Found by `parent_id`,
+/// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the restores that wait. Found by `parent_id`,
 /// never by path (another folder can have the same path, backlog 1898). Kept, with all that is in it: an item whose
 /// move to another folder was not sent, because the server still has it where it was, outside this folder perhaps. And
 /// a trash whose item has another operation on its way: that one's landing asks for it. Windows only: elsewhere the
@@ -27,9 +28,13 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
     let Some(folder_id) = op.file_id.as_deref() else {
         return Ok(0);
     };
+    tx.execute(
+        "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'restore_file' AND claim_id IS NULL",
+        params![folder_id],
+    )?;
     let is_folder: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'folder' AND namespace = 'my_files')
-            AND EXISTS(SELECT 1 FROM operation_queue WHERE kind = 'trash_file' AND op_id != ?2)",
+            AND EXISTS(SELECT 1 FROM operation_queue WHERE kind IN ('trash_file', 'restore_file') AND op_id != ?2)",
         params![folder_id, op.op_id],
         |row| row.get(0),
     )?;
@@ -51,8 +56,8 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                   WHERE +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
              )
              DELETE FROM operation_queue
-              WHERE kind = 'trash_file' AND op_id != ?2 AND file_id != ?1
-                AND attempts = 0 AND claim_id IS NULL AND claimed_at IS NULL AND paused_reason IS NULL
+              WHERE (kind = 'restore_file' OR (kind = 'trash_file' AND attempts = 0)) AND op_id != ?2 AND file_id != ?1
+                AND claim_id IS NULL AND claimed_at IS NULL AND paused_reason IS NULL
                 AND file_id IN (SELECT file_id FROM inside)
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o
                                  WHERE o.file_id = operation_queue.file_id AND o.claim_id IS NOT NULL)"
@@ -148,8 +153,8 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
     with_places_conn(conn, rows)
 }
 
-/// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that nobody sent or tried yet, or the
-/// folder it was in is not live.
+/// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that waits (it is being sent, or was
+/// refused), or the folder it was in is not live.
 fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
     let before: Option<String> = conn
         .prepare_cached(
@@ -160,7 +165,7 @@ fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec
                 AND (COALESCE(f.parent_id, '') = ''
                      OR EXISTS (SELECT 1 FROM files p WHERE p.file_id = f.parent_id AND p.status != 'trashing'))
                 AND NOT EXISTS (SELECT 1 FROM operation_queue t WHERE t.file_id = ?1 AND t.kind = 'trash_file'
-                                   AND (t.attempts != 0 OR t.claim_id IS NOT NULL OR t.claimed_at IS NOT NULL
+                                   AND (t.claim_id IS NOT NULL OR t.claimed_at IS NOT NULL
                                         OR t.paused_reason IS NOT NULL))
               LIMIT 1",
         )?
@@ -170,10 +175,16 @@ fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec
 }
 
 /// `row` is live again. `here`: its bytes are wholly on this PC, so a later change of it is an edit (a row that is only
-/// online is never looked at for one). A file with an upload in the queue is that upload's again.
-fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool) -> Result<()> {
+/// online is never looked at for one). A file with an upload in the queue is that upload's again. `with_its_entry`: its
+/// entry came back too, so the version its placeholder was made from is known again (`over_placeholder`).
+fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool, with_its_entry: bool) -> Result<()> {
+    let number = if with_its_entry {
+        super::over_placeholder::number_back_sql()
+    } else {
+        "minted_version_number".to_string()
+    };
     let back = conn.execute(
-        "UPDATE files SET status = CASE
+        &format!("UPDATE files SET minted_version_number = {number}, status = CASE
              WHEN item_kind = 'folder'
                  THEN CASE WHEN current_version <= 0 AND remote_updated_at <= 0 THEN 'local' ELSE 'cloud_only' END
              WHEN (?2 OR (current_version <= 0 AND remote_updated_at <= 0))
@@ -182,7 +193,7 @@ fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool) -> Result<()> 
                                  AND o.write_id IS NULL AND o.origin != 'backup')
                  THEN 'uploading'
              WHEN ?2 THEN 'local' ELSE 'cloud_only' END
-         WHERE file_id = ?1 AND status = 'trashing'",
+         WHERE file_id = ?1 AND status = 'trashing'"),
         params![row.file_id, here],
     )?;
     if back == 1 {
@@ -291,19 +302,30 @@ impl StateDb {
 
     /// The person took the delete of `file_id` back before its trash was sent: the trash leaves the queue and the item
     /// is live again, a folder with what went with it. `here`: the files whose bytes are wholly on this PC. `false`:
-    /// nothing is written; the trash was tried or is being sent, was folded into a folder's, or its folder is not live.
+    /// nothing is written; the trash is being sent, was folded into a folder's, or its folder is not live. One that was
+    /// tried may have reached the server, its answer lost: a restore goes there then, which does nothing for an item that
+    /// is not in the Trash.
     pub fn undo_unsent_trash(&self, file_id: &str, here: &HashSet<String>) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
             return Ok(false);
         };
+        // The tried trash becomes the restore, due at once.
+        tx.execute(
+            "UPDATE operation_queue
+                SET kind = 'restore_file', attempts = 0, next_retry_at = CAST(strftime('%s', 'now') AS INTEGER),
+                    last_error = NULL, metadata_json = '{\"operation\":\"restore_file\"}',
+                    base_version = NULL, base_object_version_id = NULL
+              WHERE file_id = ?1 AND kind = 'trash_file' AND attempts != 0",
+            params![file_id],
+        )?;
         tx.execute(
             "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'",
             params![file_id],
         )?;
         for row in &rows {
-            take_back_conn(&tx, row, here.contains(&row.file_id))?;
+            take_back_conn(&tx, row, here.contains(&row.file_id), true)?;
         }
         tx.commit()?;
         Ok(true)
@@ -334,7 +356,7 @@ impl StateDb {
         }
         // Its entries went with the folder: only online. One that is still here is found by the look at the disk.
         for row in rows_of_trash_conn(&tx, file_id, "[]")? {
-            take_back_conn(&tx, &row, false)?;
+            take_back_conn(&tx, &row, false, false)?;
         }
         tx.commit()?;
         Ok(true)

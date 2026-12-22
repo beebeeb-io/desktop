@@ -907,6 +907,9 @@ async fn run(
                 }
                 if awaiting_first_list {
                     awaiting_first_list = first_list_owed(&db);
+                    if !awaiting_first_list {
+                        crate::state_db::first_walk_can_begin();
+                    }
                     // dm-41 (macOS): the first full listing is in: one change per cloud-only file, then one signal,
                     // so Finder lists the whole remote tree with the cloud badge.
                     #[cfg(target_os = "macos")]

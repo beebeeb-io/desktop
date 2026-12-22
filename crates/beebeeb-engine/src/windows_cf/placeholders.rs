@@ -1174,6 +1174,11 @@ pub fn stamp_if_agreed(db: &crate::state_db::StateDb, file_id: &str, path: &std:
     if state == Some(true) || !fully_on_disk(path) {
         return Ok(false);
     }
+    // 0.9.4: an ordinary file waits for the first walk of a run: its item may be under another name here, renamed while the
+    // app was closed, and this is then a copy put at the old name.
+    if state.is_none() && crate::state_db::first_walk_owed() {
+        return Ok(false);
+    }
     if db.sync_folder_upload_queued(file_id)? {
         return Ok(false);
     }

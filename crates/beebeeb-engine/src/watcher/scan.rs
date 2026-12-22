@@ -496,6 +496,7 @@ pub fn scan_tick(
 ) {
     use super::change_feed::Changes;
     memo.missing.look(bridge, sync_root);
+    memo.owe_full |= memo.missing.walk_is_due();
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
     memo.owe_full |= memo.folders.note(bridge, feed.take_folders());

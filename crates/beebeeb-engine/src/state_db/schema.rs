@@ -520,6 +520,12 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE {WAITS_FOR_THE_ACCOUNT_SQL};"
         ))?;
+        // 0.9.4: every file of a walk asks twice whether a waiting rename left its place (`RENAMES_IN_QUEUE`): the queue
+        // can hold tens of thousands of uploads, and this only the renames.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_renames
+                 ON operation_queue(file_id) WHERE kind IN ('rename_file', 'move_file');",
+        )?;
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
         // with the database locked, on 341,000 rows).
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;

@@ -52,12 +52,13 @@ impl StateDb {
                 size_bytes: row.get(2)?,
             })
         })?;
-        rows.filter(|row| {
-            !cfg!(target_os = "windows")
-                || row
-                    .as_ref()
-                    .map_or(true, |row| crate::stored_path::has_place_on_windows(&row.path))
-        })
+        // One renamed elsewhere to such a name still has its entry under the old one.
+        let has_place = |row: &KeptRow| {
+            crate::stored_path::has_place_on_windows(&row.path)
+                || super::moved_places::disk_path_conn(&conn, &row.file_id, &row.path)
+                    .is_ok_and(|on_disk| crate::stored_path::has_place_on_windows(&on_disk))
+        };
+        rows.filter(|row| !cfg!(target_os = "windows") || row.as_ref().map_or(true, has_place))
         .take(limit)
         .collect()
     }

@@ -10,7 +10,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
     FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo,
     SetFileInformationByHandle,
 };
@@ -66,12 +66,14 @@ impl SyncFolder<'_> {
         self.root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
     }
 
-    /// The entry at `path` itself (never what it points at, never a recall), sharing every access.
+    /// The entry at `path` itself (never what it points at, never a recall), sharing every access. Write-through: a rename
+    /// through it is on the disk when it returns, so the line that is removed after it never outlives it in a power cut
+    /// (the old name would then be read as the person's, and sent).
     fn open(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
         std::fs::OpenOptions::new()
             .access_mode(access)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_WRITE_THROUGH.0)
             .open(path)
     }
 

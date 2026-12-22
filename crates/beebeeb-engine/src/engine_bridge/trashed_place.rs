@@ -202,9 +202,13 @@ fn wholly_here(place: &Path) -> bool {
 const MAX_DEPTH: usize = 32;
 
 impl EngineBridge {
-    /// The folder `path` is in ([`folder_at`]): `Unknown` is asked again, never read as the top level.
+    /// The folder `path` is in ([`folder_at`]): `Unknown` is asked again, never read as the top level. So is one that may be
+    /// another folder than the item whose place it has.
     pub(crate) fn parent_folder_of(&self, sync_root: &Path, path: &Path) -> ParentFolder {
-        path.parent().map_or(ParentFolder::Unknown, |dir| folder_at(&self.db, sync_root, dir))
+        match path.parent().map_or(ParentFolder::Unknown, |dir| folder_at(&self.db, sync_root, dir)) {
+            ParentFolder::Live(_) if crate::watcher::in_a_folder_in_doubt(self, sync_root, path) => ParentFolder::Unknown,
+            folder => folder,
+        }
     }
 
     /// Whether the trash of the item at `rel` (on disk), or of a folder it is in, still waits to be sent.
@@ -310,8 +314,8 @@ impl EngineBridge {
         })
     }
 
-    /// 0.9.4: the placeholder at `path` (or a folder that was none yet, by its file id) is an item that was deleted here, and its trash was not sent yet: Ctrl+Z, or
-    /// a restore from the Recycle Bin. The delete is taken back, a folder's with what went with it. `true`: it is.
+    /// 0.9.4: the placeholder at `path` (or a folder that was none yet, by its file id) is an item that was deleted here,
+    /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a folder's with what went with it. `true`: it is.
     pub(crate) fn undo_delete_at(&self, sync_root: &Path, path: &Path) -> bool {
         let (named, plain) = match entry_identity_at(path) {
             EntryIdentity::Names(named) => (named, None),
@@ -365,6 +369,46 @@ impl EngineBridge {
                 tracing::warn!(error = %e, "upload driver: whether a delete was taken back could not be read");
                 false
             }
+        }
+    }
+
+    /// 0.9.4: the entry at `path` was put back into the sync folder from outside it (a restore from the Recycle Bin), and
+    /// its item is in the Trash with no delete of it left to take back: the account is asked to restore it. Its row
+    /// follows when the account says so. Only at its own place, and only for such an event: an entry of a trashed item that
+    /// a walk finds is a leftover.
+    pub(crate) fn restore_put_back(&self, sync_root: &Path, path: &Path) {
+        let EntryIdentity::Names(named) = entry_identity_at(path) else {
+            return;
+        };
+        let _landing = trash_landing();
+        let item = (|| -> Result<Option<String>, rusqlite::Error> {
+            let id = item_id_of(&self.db, &named)?;
+            let (Some(row), Some(rel)) = (self.db.get_file(&id)?, relative_db_path(sync_root, path)) else {
+                return Ok(None);
+            };
+            Ok((row.status == FileStatus::Trashing
+                && same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
+                && !self.db.has_pending_trash(&id)?)
+            .then_some(id))
+        })();
+        let queued = match item {
+            Ok(None) => return,
+            Ok(Some(id)) => self.enqueue_finder_operation(
+                OperationKind::RestoreFile,
+                Some(id),
+                None,
+                None,
+                serde_json::json!({ "operation": "restore_file" }),
+                None,
+                None,
+                None,
+                crate::state_db::QueuedRow::Unchanged,
+            ),
+            Err(e) => Err(e.into()),
+        };
+        match queued {
+            Ok(_) => tracing::info!("upload driver: a deleted item was put back; the account is asked to restore it"),
+            Err(e) => tracing::warn!(error = %e, "upload driver: a deleted item that was put back could not be restored"),
         }
     }
 

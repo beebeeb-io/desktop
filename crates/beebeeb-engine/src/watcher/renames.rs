@@ -17,6 +17,9 @@ pub(super) const MAX_RENAMES_PER_SCAN: usize = 2_000;
 /// How many folders above a place are followed.
 const MAX_ABOVE: usize = 64;
 
+/// The places the next pass asks again.
+type AskAgain = std::cell::RefCell<Vec<PathBuf>>;
+
 /// What became of an entry that is at another place than its item's row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rename {
@@ -307,7 +310,7 @@ pub(super) fn send_rename(
     if new_path == old_path && parent_id == row.parent_id {
         let ended = match &entry_at {
             Some((folder, name)) => db.set_moved_place(file_id, folder.as_deref(), name),
-            None => db.forget_moved_place(file_id),
+            None => db.placeholder_came_along(file_id).and_then(|()| db.forget_moved_place(file_id)),
         };
         if let Err(e) = ended {
             tracing::debug!(error = %e, "upload driver: the line of an entry at its place could not be ended");
@@ -385,8 +388,9 @@ pub(super) fn send_rename(
     }
 }
 
-/// The entry a walk found at `path`, asked again (R6): sent when it is still a rename made here.
-fn send_found(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> Rename {
+/// The entry a walk found at `path`, asked again (R6): sent when it is still a rename made here. `again`: a folder that is
+/// at its old place now was taken for it until then; it is asked again.
+fn send_found(bridge: &EngineBridge, sync_root: &Path, path: &Path, again: &AskAgain) -> Rename {
     // A delete taken back a moment ago, before its event is handled.
     if back_at_old_place(bridge, sync_root, path).is_err() {
         return Rename::Later;
@@ -394,7 +398,12 @@ fn send_found(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> Rename {
     let identity = entry_identity_at(path);
     match (entry_found(bridge.db(), sync_root, path, &identity), &identity) {
         (Ok(EntryFound::RenamedHere(row)), EntryIdentity::Names(named)) => {
-            send_rename(bridge, sync_root, path, &row.file_id, Some(named), None, ProtectionCheck::Check)
+            let was = entry_place(bridge.db(), sync_root, &row.file_id, &row.path);
+            let sent = send_rename(bridge, sync_root, path, &row.file_id, Some(named), None, ProtectionCheck::Check);
+            if sent == Rename::Sent {
+                again.borrow_mut().extend(was.filter(|was| was.is_dir()));
+            }
+            sent
         }
         (Ok(EntryFound::Later) | Err(_), _) => Rename::Later,
         _ => Rename::Known,
@@ -410,6 +419,7 @@ pub(super) fn folder_found(
     path: &Path,
     sent: &std::cell::Cell<usize>,
     unread: &std::cell::Cell<bool>,
+    again: &AskAgain,
 ) -> bool {
     let identity = entry_identity_at(path);
     if identity == EntryIdentity::Unreadable {
@@ -419,7 +429,7 @@ pub(super) fn folder_found(
     match entry_found(bridge.db(), sync_root, path, &identity) {
         Ok(EntryFound::RenamedHere(row)) => {
             if sent.get() < MAX_RENAMES_PER_SCAN {
-                match send_found(bridge, sync_root, path) {
+                match send_found(bridge, sync_root, path, again) {
                     Rename::Sent => {
                         sent.set(sent.get() + 1);
                         return true;
@@ -444,7 +454,7 @@ pub(super) fn folder_found(
 /// The end of a pass: what it found renamed on this PC is sent, folders before what is in them. `true`: more is left
 /// than one pass sends. What cannot be sent yet stays noted for the next pass that has something to do; a restart
 /// finds it again.
-pub(super) fn send_found_renames(bridge: &EngineBridge, sync_root: &Path, mut sent: usize) -> bool {
+pub(super) fn send_found_renames(bridge: &EngineBridge, sync_root: &Path, mut sent: usize, again: &AskAgain) -> bool {
     let mut left = false;
     let mut waiting = 0usize;
     let before = sent;
@@ -453,7 +463,7 @@ pub(super) fn send_found_renames(bridge: &EngineBridge, sync_root: &Path, mut se
             left = true;
             break;
         }
-        match send_found(bridge, sync_root, &path) {
+        match send_found(bridge, sync_root, &path, again) {
             Rename::Sent => sent += 1,
             Rename::Known | Rename::Stale => {}
             // Stays noted.
@@ -539,7 +549,7 @@ pub(super) fn left_the_folder(bridge: &EngineBridge, sync_root: &Path, row: &Fil
     note_gone_from_old_place(bridge, row);
     // The rows first: a stop in between leaves a line whose entry is found missing.
     let online_only = crate::backup_protect::mark_missing_cloud_only(db, sync_root, &row.path);
-    if let Err(e) = db.forget_moved_place(&row.file_id) {
+    if let Err(e) = db.placeholder_is_gone(&row.file_id).and_then(|()| db.forget_moved_place(&row.file_id)) {
         tracing::debug!(error = %e, "upload driver: the line of an entry that left could not be ended");
     }
     crate::state_db::note_places_freed();
@@ -584,8 +594,8 @@ fn back_at_old_place(bridge: &EngineBridge, sync_root: &Path, target: &Path) -> 
 }
 
 /// An entry was moved into the sync folder from outside (Ctrl+Z of a move out): what it is, a walk's rule says (R6),
-/// unless it is back where it was thrown away.
-pub(super) fn came_from_outside(bridge: &EngineBridge, sync_root: &Path, target: &Path) {
+/// unless it is back where it was thrown away. `by_the_person`: not by this process.
+pub(super) fn came_from_outside(bridge: &EngineBridge, sync_root: &Path, target: &Path, by_the_person: bool) {
     if let Err(e) = back_at_old_place(bridge, sync_root, target) {
         tracing::debug!(error = %e, "upload driver: whether an entry is back at its old place could not be read");
     }
@@ -600,4 +610,8 @@ pub(super) fn came_from_outside(bridge: &EngineBridge, sync_root: &Path, target:
         tracing::debug!(error = %e, "upload driver: a file that came back could not be marked");
     }
     handle_settled_path(bridge, sync_root, target);
+    // A delete that still waits is taken back; one the account has is asked back.
+    if by_the_person && !bridge.undo_delete_at(sync_root, target) {
+        bridge.restore_put_back(sync_root, target);
+    }
 }

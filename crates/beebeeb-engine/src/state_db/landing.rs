@@ -887,7 +887,11 @@ impl StateDb {
             move_row_with_entry_conn(&tx, file_id, &row.path, new_path, new_parent_id)?;
             match entry_at {
                 Some((folder, name)) => entry_is_at_conn(&tx, file_id, folder.as_deref(), name, op.next_retry_at)?,
-                None => super::moved_places::forget_place_conn(&tx, file_id)?,
+                // The entry is there already, with what is in it.
+                None => {
+                    super::moved_places::forget_place_conn(&tx, file_id)?;
+                    super::over_placeholder::came_along_conn(&tx, file_id)?;
+                }
             }
             if row.is_dir() {
                 tx.execute(
@@ -1158,7 +1162,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE {PENDING_LOCAL_RENAME_SQL}
+                "SELECT EXISTS(SELECT 1 FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
                    AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.vacated_path') END IN (?1, ?2))"
             ),
             params![path, alt],
@@ -1175,7 +1179,7 @@ impl StateDb {
             conn.prepare_cached(&format!(
                 "SELECT json_extract(metadata_json, '$.vacated_line.parent_id'),
                         json_extract(metadata_json, '$.vacated_line.name')
-                 FROM operation_queue WHERE {PENDING_LOCAL_RENAME_SQL}
+                 FROM {RENAMES_IN_QUEUE} WHERE {PENDING_LOCAL_RENAME_SQL}
                    AND CASE WHEN json_valid(metadata_json)
                             THEN json_extract(metadata_json, '$.vacated_line.name') = ?1
                               OR substr(?1, -(length(json_extract(metadata_json, '$.vacated_line.name')) + 1))

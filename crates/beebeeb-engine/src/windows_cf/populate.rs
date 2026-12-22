@@ -136,10 +136,17 @@ pub(super) fn populate_placeholders_in(
     let started = std::time::Instant::now();
     let mut stats = PopulateStats::default();
     // 0.9.4: an item renamed while the app was closed may have its entry anywhere in the sync folder, so a library
-    // synced before gets no new entry until the first walk ended (at most 15 minutes). Its end wakes the tick's pass.
-    if crate::state_db::first_walk_owed() {
-        return stats;
-    }
+    // synced before gets no new entry until the first walk ended (at most 15 minutes). Its end wakes the tick's pass. An
+    // item that came in since the start has none yet, and gets it at once: a file saved under its name would be held.
+    let only = match db.placeable_before_the_walk() {
+        Ok(Some(new)) if new.is_empty() => return stats,
+        Ok(only) => only,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read which items came in since the start; no placeholder is made this pass");
+            stats.name_check_errors = 1;
+            return stats;
+        }
+    };
     let mut entries = match db.list_by_status(crate::state_db::FileStatus::CloudOnly) {
         Ok(entries) => entries,
         Err(e) => {
@@ -147,6 +154,9 @@ pub(super) fn populate_placeholders_in(
             return stats;
         }
     };
+    if let Some(new) = &only {
+        entries.retain(|entry| new.contains(&entry.file_id));
+    }
     // After the rows: one renamed elsewhere in between has its line here, so its old path gets no second entry.
     let moved = match Moved::read(db) {
         Ok(moved) => moved,
@@ -187,6 +197,7 @@ pub(super) fn populate_placeholders_in(
             db,
             sync_root,
             mode,
+            walk_owed: only.is_some(),
             earlier: &memo.placed,
             // Rebuilt every pass, so a row that left the cloud-only set leaves the memo.
             placed: std::collections::HashMap::with_capacity(memo.placed.len()),
@@ -329,6 +340,8 @@ struct Pass<'a> {
     db: &'a crate::state_db::StateDb,
     sync_root: &'a std::path::Path,
     mode: Mode,
+    /// The first walk of this run is still owed, and these rows came in since it began.
+    walk_owed: bool,
     earlier: &'a std::collections::HashMap<String, (String, std::ffi::OsString)>,
     placed: std::collections::HashMap<String, (String, std::ffi::OsString)>,
     earlier_refused: &'a std::collections::HashMap<String, String>,
@@ -458,6 +471,13 @@ impl Pass<'_> {
             }
         };
 
+        // Only in a folder that names its item: a plain one may be a new folder at a renamed one's old place. The walk's end
+        // asks for the next pass.
+        if self.walk_owed && parent_dir != self.sync_root && !self.is_its_folder(&parent_dir, entry) {
+            self.stats.waiting += 1;
+            return None;
+        }
+
         // w36: placed at this path by an earlier pass and still in its folder's listing: nothing to do.
         let earlier = self.earlier;
         if let Some((_, listed)) = earlier.get(&entry.file_id).filter(|(at, _)| *at == place) {
@@ -585,6 +605,15 @@ impl Pass<'_> {
             return None;
         }
         Some(row)
+    }
+
+    /// Whether the placeholder folder at `dir` names the folder `entry` is in.
+    fn is_its_folder(&self, dir: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+        matches!(
+            placeholders::entry_identity(dir),
+            crate::unknown_check::EntryIdentity::Names(identity)
+                if crate::engine_bridge::item_id_of(self.db, &identity).is_ok_and(|id| Some(id) == entry.parent_id)
+        )
     }
 
     /// `entry` has a name Windows does not allow: remembered with its path, so it is left alone until that changes.

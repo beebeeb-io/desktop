@@ -580,11 +580,17 @@ pub fn verify_orphan(
         }
     }
     let identity = item_id_of(db, &identity)?;
-    if matches!(
-        entry_found(db, sync_root, &path, &EntryIdentity::Names(identity.clone()))?,
-        EntryFound::Later
-    ) {
-        return Ok(false);
+    match entry_found(db, sync_root, &path, &EntryIdentity::Names(identity.clone()))? {
+        EntryFound::Later => return Ok(false),
+        // The item's own entry, only not where its row is yet: a download that was cut off, as in [`guard_row`]. Marked, it
+        // would never open again.
+        EntryFound::InPlace(_) | EntryFound::Followed(_) | EntryFound::RenamedHere(_)
+            if on_disk == OnDisk::Partly && db.minted_version(&identity)?.is_some() =>
+        {
+            db.forget_unknown_orphan(rel_path)?;
+            return Ok(false);
+        }
+        _ => {}
     }
     let owner = db.get_file(&identity)?;
     // Review-157 F7: bytes at another path than the owner's are the owner's state's business only

@@ -51,8 +51,17 @@ const MAX_DEPTH: usize = 64;
 /// place than its row's, without a line, was renamed on this PC.
 const PLACES_KNOWN_KEY: &str = "places_known";
 
-/// Since when this run's first full walk of the sync folder is owed (a library synced by an earlier run only).
-static FIRST_WALK_OWED: Mutex<Option<Instant>> = Mutex::new(None);
+/// The first full walk of the sync folder this run owes (a library synced by an earlier run only).
+#[derive(Debug, Clone, Copy)]
+struct FirstWalk {
+    /// Since when it can end: the account's list is in. `None`: it is not, so no walk that counts has begun.
+    since: Option<Instant>,
+    /// The newest row (its rowid) of the runs before this one. A later one is of an item that came in since, which has no
+    /// entry anywhere. `None`: not known.
+    last_known: Option<i64>,
+}
+
+static FIRST_WALK_OWED: Mutex<Option<FirstWalk>> = Mutex::new(None);
 
 /// The walk may never end (a folder that keeps taking in new files, a disk that fails): new items are not kept out of
 /// the sync folder for longer than this. An entry the walk has not found by then gets a second one at its row's place;
@@ -658,9 +667,39 @@ impl StateDb {
     /// One that was never synced has nothing to find, so its first population waits for nothing. `rebuilt`: this
     /// database is new, but the sync folder is an earlier one's (`local_state::RebuiltCheck`), with all its entries.
     pub fn places_run_starts(&self, rebuilt: bool) {
-        let owed = FOLLOWS_PLACES && (rebuilt || matches!(self.get_sync_cursor(), Ok(Some(_)) | Err(_)));
-        *first_walk() = owed.then(Instant::now);
+        let cursor = self.get_sync_cursor();
+        let owed = FOLLOWS_PLACES && (rebuilt || matches!(cursor, Ok(Some(_)) | Err(_)));
+        let last_known = if rebuilt { None } else { self.last_row().ok() };
+        *first_walk() = owed.then(|| FirstWalk {
+            since: (!matches!(cursor, Ok(None))).then(Instant::now),
+            last_known,
+        });
         PLACES_FREED.store(false, Ordering::SeqCst);
+    }
+    fn last_row(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM files", [], |row| row.get(0))
+    }
+    /// The items that are only online and may get an entry though the first walk is still owed: the ones that came in since
+    /// this run began. `None`: it is not owed, so every one may.
+    pub fn placeable_before_the_walk(&self) -> Result<Option<HashSet<String>>> {
+        let Some(walk) = (*first_walk()).filter(FirstWalk::is_owed) else {
+            return Ok(None);
+        };
+        let Some(last_known) = walk.last_known else {
+            return Ok(Some(HashSet::new()));
+        };
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached("SELECT file_id FROM files WHERE rowid > ?1 AND +status = 'cloud_only'")?
+            .query_map(params![last_known], |row| row.get(0))?
+            .collect::<Result<_>>()
+            .map(Some)
+    }
+}
+
+impl FirstWalk {
+    fn is_owed(&self) -> bool {
+        self.since.is_none_or(|since| since.elapsed() < FIRST_WALK_WAIT)
     }
 }
 
@@ -669,14 +708,21 @@ pub fn note_places_freed() {
     PLACES_FREED.store(true, Ordering::SeqCst);
 }
 
-fn first_walk() -> std::sync::MutexGuard<'static, Option<Instant>> {
+fn first_walk() -> std::sync::MutexGuard<'static, Option<FirstWalk>> {
     FIRST_WALK_OWED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether this run's first full walk is still owed: until it ends, an item that is not at its place may be somewhere
-/// else in the sync folder, so no entry is made for it. At most [`FIRST_WALK_WAIT`].
+/// else in the sync folder, so no entry is made for it. At most [`FIRST_WALK_WAIT`] once the account's list is in.
 pub fn first_walk_owed() -> bool {
-    first_walk().is_some_and(|since| since.elapsed() < FIRST_WALK_WAIT)
+    first_walk().as_ref().is_some_and(FirstWalk::is_owed)
+}
+
+/// The account's list came in, in this run: a walk from now on says where every entry is, and its time starts.
+pub fn first_walk_can_begin() {
+    if let Some(walk) = first_walk().as_mut() {
+        walk.since.get_or_insert_with(Instant::now);
+    }
 }
 
 /// Whether, since the last call, the first walk ended (or its time was up), or rows became online only
@@ -685,7 +731,7 @@ pub fn first_walk_owed() -> bool {
 pub fn take_places_freed() -> bool {
     let time_is_up = {
         let mut owed = first_walk();
-        let up = owed.is_some_and(|since| since.elapsed() >= FIRST_WALK_WAIT);
+        let up = owed.as_ref().is_some_and(|walk| !walk.is_owed());
         if up {
             *owed = None;
         }

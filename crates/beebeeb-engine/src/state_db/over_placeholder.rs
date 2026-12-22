@@ -7,6 +7,21 @@ use super::*;
 /// taken back (`files.content_seq`).
 const CONTENT_SEQ_OF_A_MINT: i64 = 1;
 
+/// No byte of the server's was ever on this PC for the file `?1`: no agreed content, nothing fetched, and the row's
+/// content columns written by the mint alone (`?2`). A failed open leaves such a row `error`.
+const NEVER_HERE_SQL: &str = "file_id = ?1 AND item_kind = 'file'
+       AND (status IN ('cloud_only', 'local')
+            OR (status = 'error' AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)))
+       AND local_hash IS NULL AND local_base_version = 0 AND fetched_min_version = 0 AND content_seq <= ?2";
+
+/// The item `?1` and what is in it, but for an item in it whose own entry is somewhere else.
+const WITH_IT_SQL: &str = "WITH RECURSIVE moved(id) AS (
+         SELECT ?1
+         UNION
+         SELECT f.file_id FROM moved CROSS JOIN files AS f ON f.parent_id = moved.id
+          WHERE NOT EXISTS (SELECT 1 FROM moved_places AS m WHERE m.file_id = f.file_id))
+     SELECT id FROM moved";
+
 impl StateDb {
     /// The base an upload of such a file is sent with: the number of the version its placeholder was made from, so the
     /// server refuses it when the file moved on. Only where no byte of the server's was ever on this PC for `file_id`:
@@ -14,7 +29,7 @@ impl StateDb {
     /// unknown content from an older version, nor one that was downloaded and freed). That mark is the proof that an
     /// empty placeholder stood there: a file that lay there before the row did (a rebuilt database, a new install) has
     /// none. `None`: not known; the file is held. So is one whose row left the place its placeholder was made at
-    /// ([`follow_the_place`]).
+    /// ([`follow_the_place`]), but for a file where the item's line still has the placeholder: it was put over that.
     ///
     /// The first full list names no version ids, so they may both be missing. A placeholder an older version made has no
     /// number either. An id alone does not name the current number (a version saved through a public folder link arrives
@@ -23,17 +38,22 @@ impl StateDb {
     /// covered unseen.
     pub fn base_under_plain_file(&self, file_id: &str) -> Result<Option<i64>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let row: Option<(i64, bool, Option<i64>)> = conn
+        let mut row: Option<(i64, bool, Option<i64>)> = conn
             .query_row(
-                "SELECT current_version, minted_object_version_id IS current_object_version_id, minted_version_number
-                 FROM files
-                 WHERE file_id = ?1 AND item_kind = 'file' AND status IN ('cloud_only', 'local')
-                   AND local_hash IS NULL AND local_base_version = 0 AND fetched_min_version = 0
-                   AND content_seq <= ?2",
+                &format!(
+                    "SELECT current_version, minted_object_version_id IS current_object_version_id, minted_version_number
+                     FROM files WHERE {NEVER_HERE_SQL}"
+                ),
                 params![file_id, CONTENT_SEQ_OF_A_MINT],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        if let Some((_, _, minted)) = &mut row
+            && let Some(elsewhere) = minted.filter(|number| *number < 0)
+            && super::missing_files::placed_elsewhere_conn(&conn, file_id)?
+        {
+            *minted = (elsewhere != OLDER_ELSEWHERE).then_some(-elsewhere);
+        }
         Ok(row
             .map(|(current, same_id, minted)| match minted {
                 Some(minted) => minted,
@@ -43,22 +63,34 @@ impl StateDb {
             .filter(|base| *base > 0))
     }
 
-    /// The placeholder of `file_id` was moved to its row's place by this app, a folder's with what is in it: what stands
-    /// there is what was made from the recorded version, so the number counts again ([`follow_the_place`]). Not of an
-    /// item in the folder whose own entry is somewhere else.
-    pub fn placeholder_came_along(&self, file_id: &str) -> Result<usize> {
+    /// Whether nothing of the file `file_id` was ever on this PC but an empty placeholder: no program had it to save.
+    pub fn never_had_bytes(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM files WHERE {NEVER_HERE_SQL})"),
+            params![file_id, CONTENT_SEQ_OF_A_MINT],
+            |row| row.get(0),
+        )
+    }
+
+    /// The placeholder of `file_id` is at its row's place, a folder's with what is in it: what stands there is what was
+    /// made from the recorded version, so the number counts again ([`follow_the_place`]).
+    pub fn placeholder_came_along(&self, file_id: &str) -> Result<()> {
+        came_along_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
+    }
+
+    /// The placeholder of `file_id` is gone, a folder's with what was in it: no file is one that was put over it. Said
+    /// before its line goes.
+    pub fn placeholder_is_gone(&self, file_id: &str) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
-            "UPDATE files SET minted_version_number = -minted_version_number
-             WHERE minted_version_number < 0 AND file_id IN (
-                 WITH RECURSIVE moved(id) AS (
-                     SELECT ?1
-                     UNION
-                     SELECT f.file_id FROM moved CROSS JOIN files AS f ON f.parent_id = moved.id
-                      WHERE NOT EXISTS (SELECT 1 FROM moved_places AS m WHERE m.file_id = f.file_id))
-                 SELECT id FROM moved)",
+            &format!(
+                "UPDATE files SET minted_version_number = {NO_NUMBER}
+                 WHERE minted_version_number IS NOT {NO_NUMBER} AND file_id IN ({WITH_IT_SQL})"
+            ),
             params![file_id],
-        )
+        )?;
+        Ok(())
     }
 
     /// The placeholder of `made` was created now, from that row as the pass read it: its version's number is recorded.
@@ -82,9 +114,35 @@ impl StateDb {
 /// row's version: a plain file there is held. A placeholder made there writes the number again.
 const NO_NUMBER: i64 = 0;
 
+/// `minted_version_number` of a placeholder an older version made (it has no number: NULL) while it is not at its row's
+/// place.
+const OLDER_ELSEWHERE: i64 = -1_000_000_000_000_000;
+
+/// The number as it is again once the placeholder is known to be at the row's place, in SQL.
+pub(super) fn number_back_sql() -> String {
+    format!(
+        "CASE WHEN minted_version_number = {OLDER_ELSEWHERE} THEN NULL
+              WHEN minted_version_number < 0 THEN -minted_version_number ELSE minted_version_number END"
+    )
+}
+
+/// [`StateDb::placeholder_came_along`] in a caller's transaction.
+pub(super) fn came_along_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE files SET minted_version_number = {}
+             WHERE minted_version_number < 0 AND file_id IN ({WITH_IT_SQL})",
+            number_back_sql()
+        ),
+        params![file_id],
+    )?;
+    Ok(())
+}
+
 /// The number counts only where the placeholder is. A row that gets another place, or goes to the Trash, may find
-/// a file there that has nothing to do with the item, and that file must never go up over it. For another place it is
-/// kept below zero, until the placeholder is there too ([`StateDb::placeholder_came_along`]).
+/// a file there that has nothing to do with the item, and that file must never go up over it. It is kept below zero
+/// until the placeholder is known to be there too ([`StateDb::placeholder_came_along`], an undo of the delete). An item
+/// that comes out of the Trash in any other way gets a new placeholder, and its number.
 ///
 /// `first`: the column was added just now (once per database). An older version read every plain file at a row's place
 /// as `local` and held it; nothing says whether it was put over a placeholder or lay there before, so it stays held.
@@ -101,10 +159,12 @@ pub(super) fn follow_the_place(conn: &Connection, first: bool) -> Result<()> {
          AFTER UPDATE OF path, status ON files
          WHEN NEW.minted_version_number IS NOT {NO_NUMBER}
           AND (trim(NEW.path, '/') IS NOT trim(OLD.path, '/')
-               OR (NEW.status = 'trashing' AND OLD.status != 'trashing'))
+               OR (NEW.status = 'trashing' AND OLD.status != 'trashing')
+               OR (OLD.status = 'trashing' AND NEW.status != 'trashing' AND NEW.minted_version_number < 0))
          BEGIN
              UPDATE files SET minted_version_number =
-                 CASE WHEN NEW.status = 'trashing' THEN {NO_NUMBER} ELSE COALESCE(-abs(NEW.minted_version_number), {NO_NUMBER}) END
+                 CASE WHEN OLD.status = 'trashing' AND NEW.status != 'trashing' AND NEW.minted_version_number < 0
+                      THEN {NO_NUMBER} ELSE COALESCE(-abs(NEW.minted_version_number), {OLDER_ELSEWHERE}) END
              WHERE file_id = NEW.file_id;
          END;"
     ))

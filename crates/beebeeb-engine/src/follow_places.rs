@@ -69,15 +69,19 @@ impl<'a> RenamesWaiting<'a> {
     /// Whether `file_id` waits with one of them: it is one, a folder above it is, or it is a folder one is in. Asks nothing
     /// when none waits.
     pub(crate) fn holds(&self, file_id: &str) -> bool {
-        if self.ids.is_empty() {
-            return false;
-        }
-        with_folders_above(self.db, [file_id.to_string()]).map_or(true, |mine| !mine.is_disjoint(&self.ids))
-            || self
-                .with_above
-                .get_or_init(|| with_folders_above(self.db, self.ids.iter().cloned()).ok())
-                .as_ref()
-                .is_none_or(|above| above.contains(file_id))
+        self.takes_along(file_id)
+            || !self.ids.is_empty()
+                && self
+                    .with_above
+                    .get_or_init(|| with_folders_above(self.db, self.ids.iter().cloned()).ok())
+                    .as_ref()
+                    .is_none_or(|above| above.contains(file_id))
+    }
+
+    /// Whether the entry of `file_id` is somewhere else for one of them: it is one, or a folder above it is.
+    pub(crate) fn takes_along(&self, file_id: &str) -> bool {
+        !self.ids.is_empty()
+            && with_folders_above(self.db, [file_id.to_string()]).map_or(true, |mine| !mine.is_disjoint(&self.ids))
     }
 }
 
@@ -341,7 +345,7 @@ impl Pass<'_> {
                 if can_be_there {
                     match self.disk.seen(&to) {
                         Seen::Unreadable if !saved => return self.waits(&seen, Some(PlaceWait::InUse)),
-                        there if self.is_item(&there, &row, &to)? => return self.is_there(&seen, &row, Step::Ended),
+                        there if self.is_item(&there, &row, &to)? => return self.is_there(&seen, &row, Step::Ended, true),
                         // Moved, and saved through a new file before the line went: this file is the item's. Not for one
                         // that was only online: nothing of it was here to save, so the file is a new one, and the line
                         // stays until that has a row (a file at the place of an online-only item is not looked at).
@@ -349,7 +353,7 @@ impl Pass<'_> {
                             return if row.status == FileStatus::CloudOnly {
                                 self.waits(&seen, None)
                             } else {
-                                self.is_there(&seen, &row, Step::Ended)
+                                self.is_there(&seen, &row, Step::Ended, false)
                             };
                         }
                         _ => {}
@@ -376,7 +380,7 @@ impl Pass<'_> {
         }
         let same_place = CaseRule::Insensitive.same_name(&at, &to);
         if same_place && self.disk.spelled(&to) {
-            return self.is_there(&seen, &row, Step::Ended);
+            return self.is_there(&seen, &row, Step::Ended, true);
         }
         if !same_place {
             let own_place = format!("{}/", at.to_lowercase());
@@ -391,7 +395,7 @@ impl Pass<'_> {
                     // Its row's place has an entry of the item already, so the other one is a leftover. (Reached by its
                     // short name it is this same entry, which gets its new name.)
                     if self.disk.spelled(&to) {
-                        return self.is_there(&seen, &row, Step::Ended);
+                        return self.is_there(&seen, &row, Step::Ended, true);
                     }
                 }
                 there => return self.name_taken(&seen, &there, &to),
@@ -401,7 +405,7 @@ impl Pass<'_> {
             self.is_item(found, &row, &at).unwrap_or(false)
         });
         match renamed {
-            Renamed::Done => self.is_there(&seen, &row, Step::Moved),
+            Renamed::Done => self.is_there(&seen, &row, Step::Moved, true),
             Renamed::Gone | Renamed::NoFolder => self.waits(&seen, None),
             Renamed::Taken => self.waits(&seen, Some(PlaceWait::NameTaken)),
             Renamed::Refused => self.waits(&seen, Some(PlaceWait::NameRefused)),
@@ -536,15 +540,13 @@ impl Pass<'_> {
         self.waits(seen, Some(PlaceWait::NameTaken))
     }
 
-    /// The entry is at its row's place: its line ends, unless the row was changed meanwhile.
-    fn is_there(&self, seen: &MovedPlace, row: &FileEntry, step: Step) -> rusqlite::Result<Step> {
-        if !self.db.moved_place_followed(seen, row)? {
-            return Ok(Step::Again);
-        }
-        if matches!(step, Step::Moved) {
+    /// The entry is at its row's place: its line ends, unless the row was changed meanwhile. `its_own`: it names the item,
+    /// so its version's number counts again; said first, as a stop between the two leaves the line.
+    fn is_there(&self, seen: &MovedPlace, row: &FileEntry, step: Step, its_own: bool) -> rusqlite::Result<Step> {
+        if its_own {
             self.db.placeholder_came_along(&row.file_id)?;
         }
-        Ok(step)
+        Ok(if self.db.moved_place_followed(seen, row)? { step } else { Step::Again })
     }
 
     /// There is no entry to move: the item is only online, its line ends, and the placeholder pass makes an entry at the
@@ -560,6 +562,7 @@ impl Pass<'_> {
             // An edit was queued meanwhile, or the row is gone.
             return Ok(Step::Again);
         }
+        self.db.placeholder_is_gone(&row.file_id)?;
         self.db.settle_moved_place(seen)?;
         Ok(Step::Ended)
     }

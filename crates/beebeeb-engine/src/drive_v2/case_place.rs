@@ -269,13 +269,13 @@ impl<'a> PlaceCheck<'a> {
     /// Whether the entry at `entry`'s place is another row's, and why ([`place_is_another_rows`]). `Err`: a folder on
     /// the way or the local state could not be read.
     pub fn clash(&mut self, entry: &FileEntry) -> Result<Option<Clash>, DriveError> {
-        if cfg!(target_os = "windows") && !entry.path.is_empty() && !has_place_on_windows(&entry.path)
-        {
-            return Ok(Some(Clash::NotAllowed));
-        }
-        // 0.9.4: asked where the entry is on disk, which is not always the row's path (`state_db::moved_places`).
+        // 0.9.4: asked where the entry is on disk, which is not always the row's path (`state_db::moved_places`): an item
+        // renamed elsewhere to a name Windows refuses keeps its entry, and its bytes, under the old one.
         let moved = self.db.any_moved_place().map_err(DriveError::db)?;
         let on_disk = self.db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?;
+        if cfg!(target_os = "windows") && !entry.path.is_empty() && !has_place_on_windows(&on_disk) {
+            return Ok(Some(Clash::NotAllowed));
+        }
         let may_share = moved
             || self.doubled.as_ref().is_none_or(|doubled| {
                 doubled.contains(&(entry.path.trim_matches('/').to_string(), entry.is_dir()))

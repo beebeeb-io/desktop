@@ -38,6 +38,8 @@ const QUIET: Duration = Duration::from_secs(5);
 const QUIET_AT_MOST: Duration = Duration::from_secs(60);
 /// A delete that was looked at and could not be judged by then is forgotten; one nobody got to, after twice as long.
 const GIVE_UP: Duration = Duration::from_secs(5 * 60);
+/// How long a plain folder at the place of an item whose own folder is known waits for that one to be found.
+const LOOK_FOR_IT: Duration = Duration::from_secs(2 * 60);
 /// How long a folder the engine removed, or an item that moved here, is remembered.
 const REMEMBERED: Duration = Duration::from_secs(10 * 60);
 
@@ -136,6 +138,8 @@ struct PlainIds {
     deleted: HashMap<u64, String>,
     /// Deletes Windows reported that the scan has to judge first ([`withhold`]): where the folder was, and its item.
     withheld: Vec<(PathBuf, String)>,
+    /// Other folders seen at the place of an item whose own folder is known ([`in_a_folder_in_doubt`]), and since when.
+    in_its_place: HashMap<u64, Instant>,
 }
 
 impl PlainIds {
@@ -153,6 +157,23 @@ impl PlainFolders {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the plain folder `folder`, at the place of `item`, may be another one: the item's own folder is known in this
+    /// run and is not this one, so it was renamed or moved a moment ago. Not for longer than [`LOOK_FOR_IT`]: a folder that
+    /// left without a word is not waited for, and this one is the item from then on. `None`: nothing is known of the item.
+    fn is_another(&self, folder: u64, item: &str) -> Option<bool> {
+        let mut ids = self.ids();
+        let known = *ids.folder_of.get(item)?;
+        if known == folder {
+            return Some(false);
+        }
+        if ids.in_its_place.entry(folder).or_insert_with(Instant::now).elapsed() < LOOK_FOR_IT {
+            return Some(true);
+        }
+        ids.in_its_place.remove(&folder);
+        ids.forget(known);
+        Some(false)
+    }
+
     fn remember(&self, folder: u64, item: &str) {
         if !cfg!(target_os = "windows") {
             return;
@@ -163,6 +184,43 @@ impl PlainFolders {
         ids.item_of.insert(folder, item.to_string());
         ids.folder_of.insert(item.to_string(), folder);
     }
+}
+
+/// Whether a folder above `path` may be another one than the item that has its place by the rows: the item was renamed or
+/// moved, and a new folder has its old name. A plain folder has no name on it, so until the first walk of this run ended,
+/// or while a rename that was found is not sent, nothing in it is taken for something in that item, nor for a file that
+/// has the same place in it. Asked again by the pass after. (One made in this run is known by its file id.)
+pub(crate) fn in_a_folder_in_doubt(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> bool {
+    if !cfg!(any(target_os = "windows", test)) {
+        return false;
+    }
+    let walk_owed = crate::state_db::first_walk_owed();
+    if !walk_owed && !bridge.any_renamed_here() && bridge.plain_folders.ids().folder_of.is_empty() {
+        return false;
+    }
+    let db = bridge.db();
+    let renames = bridge.renames_waiting();
+    for dir in path.ancestors().skip(1).take_while(|dir| *dir != sync_root) {
+        let folder = match folder_at(dir) {
+            Some((folder, EntryIdentity::NotPlaceholder)) => folder,
+            // A folder with a name on it is certain, wherever it is. Only the rows of what is in it do not say so yet while
+            // its own rename waits for the walk.
+            Some((_, EntryIdentity::Names(named))) => {
+                return walk_owed && item_id_of(db, &named).map_or(true, |id| renames.takes_along(&id));
+            }
+            _ => continue,
+        };
+        let row = crate::engine_bridge::relative_db_path(sync_root, dir)
+            .and_then(|rel| db.get_file_by_disk_path(&rel).ok().flatten())
+            .filter(|row| row.is_dir() && row.status != FileStatus::Trashing);
+        if row.is_some_and(|row| {
+            renames.takes_along(&row.file_id)
+                || bridge.plain_folders.is_another(folder, &row.file_id).unwrap_or(walk_owed)
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The folder at `path` was made in the account as `item` ([`EngineBridge::ensure_local_folder`]): a later delete of it
@@ -685,7 +743,18 @@ impl Folders {
         if !given_up.is_empty() {
             let before = self.gone.len();
             // With what was in it: that comes back too, and would else be read as deleted from the folder that is back.
-            self.gone.retain(|_, gone| !gone.folder.path.ancestors().any(|above| given_up.contains(above)));
+            let (over, stays): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.gone)
+                .into_iter()
+                .partition(|(_, gone)| gone.folder.path.ancestors().any(|above| given_up.contains(above)));
+            self.gone = stays;
+            let back: usize = over
+                .values()
+                .filter(|gone| given_up.contains(&gone.folder.path))
+                .map(|gone| missing_files::folder_comes_back(bridge, sync_root, &gone.folder.item))
+                .sum();
+            if back > 0 {
+                crate::state_db::note_places_freed();
+            }
             tracing::info!(
                 folders = before - self.gone.len(),
                 "sync folder: deleted folders whose delete is not certain are not sent; they come back"

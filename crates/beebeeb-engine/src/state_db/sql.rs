@@ -260,6 +260,9 @@ pub(super) const PENDING_LOCAL_RENAME_SQL: &str = "kind IN ('rename_file', 'move
        AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END = 1
        AND claim_id IS NULL AND attempts < max_attempts AND paused_reason IS NULL";
 
+/// The queue, for a question about [`PENDING_LOCAL_RENAME_SQL`] with no file id: by the index of the renames alone.
+pub(super) const RENAMES_IN_QUEUE: &str = "operation_queue INDEXED BY idx_operation_queue_renames";
+
 /// The columns [`file_overview_row`] reads.
 pub(super) const FILE_OVERVIEW_COLUMNS: &str =
     "file_id, path, status, size_bytes, modified_at, content_hash, remote_updated_at,

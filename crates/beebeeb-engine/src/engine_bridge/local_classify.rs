@@ -215,6 +215,10 @@ impl EngineBridge {
             EntryIdentity::Names(_) => {
                 return self.classify_named_entry(sync_root, path, &rel, &rows, &identity, os_in_sync, not_sent);
             }
+            // Its folder may be a new one at the place of an item that was renamed: then no row at this path is this file's.
+            EntryIdentity::NotPlaceholder if crate::watcher::in_a_folder_in_doubt(self, sync_root, path) => {
+                return LocalPathVerdict::Skip;
+            }
             EntryIdentity::Nameless | EntryIdentity::NotPlaceholder => {}
         }
         match self.row_judging_bytes_at(sync_root, &rel, path, rows) {
@@ -448,12 +452,6 @@ impl EngineBridge {
             .iter()
             .map(|(path, file_id)| (path.clone(), file_id.clone()))
             .collect()
-    }
-
-    /// Whether an entry of `file_id` was found under another name or in another folder, and that is not sent yet.
-    fn is_noted_renamed_here(&self, file_id: &str) -> bool {
-        let noted = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        noted.values().any(|id| id == file_id)
     }
 
     /// The rename of `file_id` to `path` is sent, or there is nothing to send.
@@ -894,6 +892,15 @@ impl EngineBridge {
             partly_edited::hold_if_edited(self, path, &existing.file_id);
             return LocalPathVerdict::Skip;
         }
+        // 0.9.4: an ordinary file is not the item's while the item itself may be under another name here, or in a folder that
+        // is (renamed while the app was closed, and a new file or folder put at the old name): then this file is a new one,
+        // whatever is in it. Asked again at every pass: the walk finds that entry, and once its rename is sent this place
+        // has no row.
+        if os_in_sync.is_none()
+            && (crate::state_db::first_walk_owed() || self.renames_waiting().takes_along(&existing.file_id))
+        {
+            return LocalPathVerdict::Skip;
+        }
         let base = match sync_folder_content(&self.db, &existing.file_id, path, os_in_sync) {
             Ok(SyncFolderContent::Changed { base: Some(base) }) => {
                 self.release_unsent_edit(&existing.file_id);
@@ -909,29 +916,19 @@ impl EngineBridge {
             // Task 2190: not reported in sync (Windows), or not a placeholder (an atomic save left a
             // plain file; and every build without Cloud Files) may hold an edit.
             // W4: unless no byte of the server's was ever here: then it is a change on the version shown here.
-            Ok(SyncFolderContent::Unknown) if os_in_sync != Some(true) => {
-                // 0.9.4: not while the item itself may be under another name here (renamed while the app was closed, and
-                // a new file put at its old name): then this file is a new one. Asked again at every pass: the walk
-                // finds that entry, and once its rename is sent this place has no row.
-                if os_in_sync.is_none()
-                    && (crate::state_db::first_walk_owed() || self.is_noted_renamed_here(&existing.file_id))
-                {
-                    return LocalPathVerdict::Skip;
+            Ok(SyncFolderContent::Unknown) if os_in_sync != Some(true) => match self.base_of_plain_file(path, &existing) {
+                Some(base) => {
+                    self.release_unsent_edit(&existing.file_id);
+                    base
                 }
-                match self.base_of_plain_file(path, &existing) {
-                    Some(base) => {
-                        self.release_unsent_edit(&existing.file_id);
-                        base
+                None => {
+                    self.hold_unsent_edit(&existing.file_id, path, HELD_CONTENT_UNKNOWN);
+                    if self.waits_for_the_rebuilt_check(path, &existing) {
+                        return LocalPathVerdict::Skip;
                     }
-                    None => {
-                        self.hold_unsent_edit(&existing.file_id, path, HELD_CONTENT_UNKNOWN);
-                        if self.waits_for_the_rebuilt_check(path, &existing) {
-                            return LocalPathVerdict::Skip;
-                        }
-                        return LocalPathVerdict::Settled;
-                    }
+                    return LocalPathVerdict::Settled;
                 }
-            }
+            },
             // Task 2229: unknown content is held until its row records the agreed content, whatever
             // its bytes and its in-sync state; the scan remembers it like agreed bytes.
             Ok(SyncFolderContent::Agreed | SyncFolderContent::Unknown) => {

@@ -134,7 +134,7 @@ pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered
 mod local_folders;
 #[cfg(target_os = "windows")]
 pub(crate) use local_folders::{folder_gone_here, scan_runs};
-pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, plain_folder_is_back};
+pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, in_a_folder_in_doubt, plain_folder_is_back};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 
 mod renames;
@@ -231,6 +231,11 @@ pub(crate) fn run_scan(
     // 0.9.3: folders left as they are while a trash of their name waits: asked again next pass, no change names them.
     let ask_again = std::cell::RefCell::new(Vec::<PathBuf>::new());
 
+    // 0.9.4: what waited is asked again below; the renames that waited go first, so that it is at its item's place by then.
+    if only.is_some() && bridge.any_renamed_here() {
+        send_found_renames(bridge, sync_root, 0, &ask_again);
+    }
+
     // S14: no file is queued either while the account's first list is owed; the full pass after it sends them.
     let list_owed = first_list_owed(bridge);
 
@@ -267,7 +272,7 @@ pub(crate) fn run_scan(
                 row
             } else {
                 let placeholder = is_placeholder_dir(dir_path, stamp);
-                let settled = !placeholder || folder_found(bridge, sync_root, dir_path, &renames_sent, &unread);
+                let settled = !placeholder || folder_found(bridge, sync_root, dir_path, &renames_sent, &unread, &ask_again);
                 let row = if placeholder {
                     rel.as_deref().and_then(|rel| bridge.db().get_file_by_disk_path(rel).ok().flatten())
                 } else {
@@ -321,7 +326,9 @@ pub(crate) fn run_scan(
                 }
                 return;
             }
-            bridge.ensure_local_folder(sync_root, dir_path);
+            if bridge.ensure_local_folder(sync_root, dir_path).is_none() && in_a_folder_in_doubt(bridge, sync_root, dir_path) {
+                ask_again.borrow_mut().push(dir_path.to_path_buf());
+            }
         };
     let mut on_file = |file_path: &std::path::Path, disk: &DiskStamp| {
         visited.set(visited.get() + 1);
@@ -426,7 +433,7 @@ pub(crate) fn run_scan(
     };
     memo.visited = visited.get();
     memo.asked_folders = folders.into_inner();
-    memo.renames_left = send_found_renames(bridge, sync_root, renames_sent.get());
+    memo.renames_left = send_found_renames(bridge, sync_root, renames_sent.get(), &ask_again);
     memo.retry.extend(ask_again.into_inner());
     // Renames left for a next pass: this walk is not over, or the placeholder pass would make their old entries again.
     memo.owe_full |= owe_full.get() || (only.is_none() && memo.renames_left);
@@ -466,6 +473,8 @@ pub(crate) fn run_scan(
     if complete && let Err(e) = bridge.db().full_walk_ended() {
         tracing::debug!(error = %e, "enumeration scan: its end could not be recorded");
     }
+    // A rename in a folder that was in doubt until this walk ended can be sent now, and no change names it again.
+    memo.renames_left |= complete && bridge.any_renamed_here();
 }
 
 /// 0.9.4: whether a full walk that ended says where every entry is: it left nothing for a next one, so what it did not
@@ -1080,6 +1089,7 @@ fn came_from_an_old_place(
         crate::backup_protect::mark_missing_cloud_only(db, sync_root, &row.path);
     }
     db.set_status_if(&row.file_id, FileStatus::Local, FileStatus::CloudOnly)?;
+    db.placeholder_is_gone(&row.file_id)?;
     db.forget_moved_place(&row.file_id)?;
     crate::state_db::note_places_freed();
     tracing::info!("upload driver: an entry was deleted at a place its item left; the item is not in the Trash");
@@ -1141,7 +1151,7 @@ pub async fn handle_rename_with(
 
     let Some(source_rel) = crate::engine_bridge::relative_db_path(sync_root, source) else {
         if crate::engine_bridge::relative_db_path(sync_root, target).is_some() {
-            came_from_outside(bridge, sync_root, target);
+            came_from_outside(bridge, sync_root, target, check == ProtectionCheck::Check);
         }
         return;
     };

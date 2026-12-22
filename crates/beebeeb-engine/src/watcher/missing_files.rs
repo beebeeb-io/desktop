@@ -1,5 +1,6 @@
-//! 0.9.4 (Windows): a synced file deleted while the app was closed. No callback told of the delete, so the app cannot
-//! know whether the person meant it, and it never guesses: the file comes back in the folder, online only.
+//! 0.9.4 (Windows): a synced file, or a folder made here, deleted while the app was closed. No callback told of the
+//! delete, so the app cannot know whether the person meant it, and it never guesses: it comes back in the folder, online
+//! only.
 //!
 //! - A full walk that saw the whole folder says which files are not where their rows are ([`Walk`]). It remembers a
 //!   number per entry and opens nothing.
@@ -10,6 +11,9 @@
 //!   closed got a row of its own at its new place.
 //! - Then its row is online only (`StateDb::missing_files_back_online`, which refuses a row with anything not sent),
 //!   and one placeholder pass makes the entries. When the app ends between the two, the next start's pass makes them.
+//!
+//! A folder comes back with what was in it ([`folder_comes_back`]). One the account made is only online by its row, so the
+//! placeholder pass makes it again at once; the files that were in it are found missing by one more walk ([`WALK_AGAIN`]).
 //!
 //! Whatever is not certain is left for the next full walk (an hour, or the next start).
 
@@ -26,6 +30,8 @@ const BETWEEN_LOOKS: Duration = Duration::from_secs(60);
 const PER_TICK: usize = 2_000;
 /// Files taken from one walk; the rest wait for the next one.
 const PER_WALK: usize = 20_000;
+/// Files here by their rows, in a folder that was not there: one more full walk after this, when the folder is back.
+const WALK_AGAIN: Duration = Duration::from_secs(3 * 60);
 /// Rows read per hold of the database lock.
 const PAGE: usize = 5_000;
 
@@ -103,6 +109,10 @@ pub(super) struct MissingFiles {
     once: VecDeque<(LocalFile, Instant)>,
     /// Made online only since the last placeholder pass was asked for.
     back: usize,
+    /// One more full walk is due then ([`WALK_AGAIN`]).
+    walk_again: Option<Instant>,
+    /// It was asked for: once a run, as a folder can stay away for long (its new name is one Windows refuses).
+    walks_again: bool,
 }
 
 impl MissingFiles {
@@ -125,9 +135,24 @@ impl MissingFiles {
         })
     }
 
+    /// Whether the one more full walk is due; `true` once.
+    pub(super) fn walk_is_due(&mut self) -> bool {
+        let due = self.walk_again.is_some_and(|at| Instant::now() >= at);
+        if due {
+            self.walk_again = None;
+        }
+        due
+    }
+
     /// `walk` ended and read every folder.
     pub(super) fn walk_ended(&mut self, bridge: &EngineBridge, walk: &Walk) {
-        let found = match missing_from(bridge, walk) {
+        let mut folder_gone = false;
+        let found = missing_from(bridge, walk, &mut folder_gone);
+        if folder_gone && !self.walks_again {
+            self.walks_again = true;
+            self.walk_again = Some(Instant::now() + WALK_AGAIN);
+        }
+        let found = match found {
             Ok(found) => found,
             Err(e) => {
                 tracing::debug!(error = %e, "enumeration scan: the rows could not be compared with the folder");
@@ -152,7 +177,9 @@ impl MissingFiles {
         self.root = walk.root;
         self.found = found
             .into_iter()
-            .filter(|file| !elsewhere.contains(&file.file_id) && !sizes.contains(&(file.size_bytes as u64)))
+            .filter(|file| {
+                !elsewhere.contains(&file.file_id) && (file.is_dir || !sizes.contains(&(file.size_bytes as u64)))
+            })
             .collect();
         if !self.found.is_empty() {
             tracing::info!(
@@ -206,6 +233,8 @@ impl MissingFiles {
                 }
             }
         }
+        let gone_folders: Vec<LocalFile> = gone.extract_if(.., |file| file.is_dir).collect();
+        self.back += gone_folders.iter().map(|folder| folder_comes_back(bridge, sync_root, &folder.file_id)).sum::<usize>();
         if !gone.is_empty() {
             match with_a_copy_here(bridge, sync_root, &gone) {
                 Ok(copied) => gone.retain(|file| file.local_hash.as_ref().is_none_or(|hash| !copied.contains(hash))),
@@ -230,8 +259,42 @@ impl MissingFiles {
     }
 }
 
-/// The files whose rows say they are on this PC and that `walk` did not see, in folders it did see.
-fn missing_from(bridge: &EngineBridge, walk: &Walk) -> Result<Vec<LocalFile>, rusqlite::Error> {
+/// The live folder `item` is not at its place any more, and that was no delete of the person that can be sent: it is only
+/// online again with everything in it, so the placeholder pass makes it. While something that was in it waits at another
+/// place for its rename to be sent, only the folder itself; the next full walk finds the rest. Returns how many rows.
+pub(super) fn folder_comes_back(bridge: &EngineBridge, sync_root: &Path, item: &str) -> usize {
+    let db = bridge.db();
+    let row = match item_id_of(db, item).and_then(|id| db.get_file(&id)) {
+        Ok(Some(row)) if row.is_dir() && row.status != crate::state_db::FileStatus::Trashing => row,
+        _ => return 0,
+    };
+    // Renamed or moved, here or elsewhere, and not done: it is not gone.
+    let renames = bridge.renames_waiting();
+    if renames.takes_along(&row.file_id)
+        || !db.disk_path_of(&row.file_id, &row.path).is_ok_and(|at| same_place(&at, &row.path))
+        || !matches!(db.has_queued_create_for(&row.file_id, None), Ok(false))
+    {
+        return 0;
+    }
+    let gone = EngineBridge::placeholder_path_under(sync_root, &row.path)
+        .is_some_and(|place| std::fs::symlink_metadata(place).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+    if !gone || !sync_root.is_dir() {
+        return 0;
+    }
+    if !renames.holds(&row.file_id) {
+        return crate::backup_protect::mark_missing_cloud_only(db, sync_root, &row.path);
+    }
+    use crate::state_db::FileStatus;
+    usize::from(db.set_status_if(&row.file_id, FileStatus::Local, FileStatus::CloudOnly).unwrap_or(false))
+}
+
+/// The files and folders whose rows say they are on this PC and that `walk` did not see, in folders it did see.
+/// `folder_gone`: some file is in a folder it did not see.
+fn missing_from(
+    bridge: &EngineBridge,
+    walk: &Walk,
+    folder_gone: &mut bool,
+) -> Result<Vec<LocalFile>, rusqlite::Error> {
     let mut missing = Vec::new();
     let mut after = i64::MIN;
     loop {
@@ -241,6 +304,7 @@ fn missing_from(bridge: &EngineBridge, walk: &Walk) -> Result<Vec<LocalFile>, ru
         for file in page {
             let rel = file.path.trim_matches('/');
             let folder_seen = rel.rsplit_once('/').is_none_or(|(folder, _)| walk.saw(folder));
+            *folder_gone |= !folder_seen;
             if folder_seen && !walk.saw(rel) {
                 missing.push(file);
                 if missing.len() >= PER_WALK {
@@ -319,6 +383,11 @@ impl Folders {
         let Some(folder) = path.parent() else {
             return Look::NotMissing;
         };
+        if file.is_dir {
+            // Its delete may still be judged, and then it goes to the Trash.
+            let certain = !local_folders::folder_gone_here(&path) && list_dir(folder).is_ok();
+            return if certain { Look::Missing } else { Look::NotMissing };
+        }
         if !self.named.contains_key(folder) {
             let files: Option<Vec<PathBuf>> = list_dir(folder).ok().map(|listed| {
                 listed

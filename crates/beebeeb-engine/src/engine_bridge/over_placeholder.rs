@@ -56,7 +56,7 @@ impl EngineBridge {
                 .flatten()
                 .is_some_and(|contract| contract.local_hash.is_some() && contract.local_base_version > 0);
         agreed
-            || (matches!(row.status, FileStatus::Local | FileStatus::CloudOnly)
+            || (matches!(row.status, FileStatus::Local | FileStatus::CloudOnly | FileStatus::Error)
                 && self.base_of_plain_file(path, row).is_some())
     }
 }
