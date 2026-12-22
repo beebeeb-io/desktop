@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::viewer_edit_landing::{Fate, Refused, look, look_with_head};
+use super::viewer_edit_landing::{Fate, look, look_with_head};
 use super::*;
 use crate::account::SessionTransition;
 use crate::account_binding::Identity;
@@ -104,7 +104,7 @@ fn a_queued_save_is_still_waiting() {
 }
 
 /// v5 bug 8: the server answered 409 on the upload's init (another client saved first). The save is a conflict, and it
-/// leaves nothing in the queue, so Keep mine can queue a new save.
+/// stays parked with its copy until Keep mine replaces it.
 #[test]
 fn a_save_the_server_refused_as_stale_is_a_conflict_never_saved() {
     let (engine, _d, _r, db, queued) = queued_save();
@@ -113,11 +113,13 @@ fn a_save_the_server_refused_as_stale_is_a_conflict_never_saved() {
     assert_eq!(look(&db, DOC, &queued, 4).unwrap(), Fate::ParkedStale);
     set_version(&db, 5);
     assert_eq!(look(&db, DOC, &queued, 4).unwrap(), Fate::Conflict { theirs: 5 });
-    assert!(db.list_operations_for_file(DOC).unwrap().is_empty(), "the refused save is out of the queue");
-    assert!(db.held_write(DOC).unwrap().is_none(), "and no write is held for it");
-    // Keep mine: saved from the version the file is at now, queued behind nothing.
+    assert_eq!(db.list_operations_for_file(DOC).unwrap().len(), 1, "the refused save stays until the answer");
+    assert!(db.held_write(DOC).unwrap().is_some(), "with its write");
+    // Keep mine: saved from the version the file is at now, in place of the refused save.
     let session = engine.acct.session_generation();
     assert_eq!(engine.save_text_for(session, DOC, "an invented edit", 5, queued.epoch), Ok(SaveEnd::Queued { base: 5 }));
+    let left = db.list_operations_for_file(DOC).unwrap();
+    assert!(left.len() == 1 && left[0].op_id != queued.op_id, "the answer replaced the refused save");
 }
 
 #[test]
@@ -141,25 +143,27 @@ fn an_op_that_left_the_queue_without_landing_is_not_saved() {
 
 /// w27: the other client saved ~7 s before Ctrl+S, so this PC's pull has not seen the newer version (the file is still
 /// at 4 here) while the server refused the upload as stale. The server's own answer (head 5) is a conflict AT ONCE, the
-/// refused save is out of the queue, and Keep mine saves from 5 behind nothing, without waiting for the pull.
+/// refused save stays parked, and Keep mine saves from 5 in its place, without waiting for the pull.
 #[test]
 fn a_stale_refusal_is_a_conflict_at_once_when_the_server_names_the_head() {
     let (engine, _d, _r, db, queued) = queued_save();
     park_stale(&db, &queued.op_id);
     // Without the server's answer: still not decided (the pull has not seen version 5).
-    assert_eq!(look_with_head(&db, DOC, &queued, 4, None, Refused::Retire).unwrap(), Fate::ParkedStale);
+    assert_eq!(look_with_head(&db, DOC, &queued, 4, None).unwrap(), Fate::ParkedStale);
     // With it: the question, now.
-    assert_eq!(look_with_head(&db, DOC, &queued, 4, Some((5, 3)), Refused::Retire).unwrap(), Fate::Conflict { theirs: 5 });
-    assert!(db.list_operations_for_file(DOC).unwrap().is_empty(), "the refused save is out of the queue");
-    assert!(db.held_write(DOC).unwrap().is_none(), "and no write is held for it");
+    assert_eq!(look_with_head(&db, DOC, &queued, 4, Some((5, 3))).unwrap(), Fate::Conflict { theirs: 5 });
+    assert_eq!(db.list_operations_for_file(DOC).unwrap().len(), 1, "the refused save stays until the answer");
+    assert!(db.held_write(DOC).unwrap().is_some(), "with its write");
     assert_eq!(db.get_file_contract_state(DOC).unwrap().unwrap().current_version, 5, "this PC now knows the head");
     // A head that is not past the base decides nothing.
     let (_e2, _d2, _r2, db2, queued2) = queued_save();
     park_stale(&db2, &queued2.op_id);
-    assert_eq!(look_with_head(&db2, DOC, &queued2, 4, Some((4, 3)), Refused::Retire).unwrap(), Fate::ParkedStale);
-    // Keep mine: from the head, queued behind nothing.
+    assert_eq!(look_with_head(&db2, DOC, &queued2, 4, Some((4, 3))).unwrap(), Fate::ParkedStale);
+    // Keep mine: from the head, in place of the refused save.
     let session = engine.acct.session_generation();
     assert_eq!(engine.save_text_for(session, DOC, "an invented edit", 5, queued.epoch), Ok(SaveEnd::Queued { base: 5 }));
+    let left = db.list_operations_for_file(DOC).unwrap();
+    assert!(left.len() == 1 && left[0].op_id != queued.op_id, "the answer replaced the refused save");
 }
 
 /// The background watch: the same refusal is a conflict, and the save stays parked where it was.
@@ -167,7 +171,7 @@ fn a_stale_refusal_is_a_conflict_at_once_when_the_server_names_the_head() {
 fn the_background_watch_keeps_a_refused_save_parked() {
     let (_e, _d, _r, db, queued) = queued_save();
     park_stale(&db, &queued.op_id);
-    let asked = look_with_head(&db, DOC, &queued, 4, Some((5, 3)), Refused::Keep).unwrap();
+    let asked = look_with_head(&db, DOC, &queued, 4, Some((5, 3))).unwrap();
     assert_eq!(asked, Fate::Conflict { theirs: 5 });
     assert_eq!(db.list_operations_for_file(DOC).unwrap().len(), 1, "the refused save stays");
     assert!(db.held_write(DOC).unwrap().is_some(), "with its write");
