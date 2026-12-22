@@ -7,6 +7,8 @@
 - **Deleting a folder in File Explorer (Windows):** the files in it go to the Trash, but the empty folder can come back. Delete folders in the app for now.
 - **Folders managed by OneDrive (Windows):** Desktop, Documents and Pictures that OneDrive has moved are not backed up yet.
 - **Many small files:** they upload one at a time, and changes from your other devices wait until a long upload is done.
+- **Dragging between Beebeeb folders in Finder (Mac):** this makes a copy instead of moving the item. Move it in the app for now. The next version fixes this.
+- **Files with an unfinished name (Mac):** a file whose name ends in `.tmp`, `.part`, `.crdownload` or `~` stays on your Mac and is not sent until it gets another name.
 - **Finder's Trash (Mac):** Put Back, or dragging an item out of the Trash, does nothing for files in Beebeeb. Restore them in the app or on the web.
 - **Going back:** if you go back to 0.9.2, turn the backup of your folders on again in Backups, and once more after you update.
 - **Linux:** the Linux app cannot sign in yet.
@@ -17,6 +19,8 @@
 - **Files show while they upload.** When you copy a folder into the sync folder, its files appear in the app while they upload.
 - **Updates from inside the app (Mac).** From this version on, Beebeeb downloads, checks and installs a new version itself when you press Restart to update. Coming from 0.9.2, you still install this one by hand from the .dmg.
 - **Dark, Light or System everywhere.** Your choice under Appearance now applies to every window, not only Settings.
+- **Unsaved text is kept.** What you type in the text editor and have not saved is kept encrypted on your computer. If the app or the computer stops, Beebeeb offers it when you open the file again.
+- **Cmd+Backspace moves to the Trash (Mac).** In Beebeeb's own lists, as in Finder.
 - **Print your master key (Mac).** Sign-up has a Print button that opens your Mac's print window with a one-page sheet.
 
 ### Bug Fixes / Hardening
@@ -27,6 +31,9 @@
 - **Restore:** something you restore in the app comes back on this PC too.
 - **Unsaved changes:** quitting, signing out and updating ask first when a document has changes that aren't saved. On the Mac that includes Cmd+Q, the Dock, and logging out or restarting the Mac.
 - **Typing while a save is running:** what you type after pressing Save stays in the editor. Before, it could be dropped when the save finished.
+- **Dropping a change you don't want:** Beebeeb removes only the save it asked you about. An earlier save that is still waiting stays.
+- **Quitting while Beebeeb is locked:** your unsaved changes are kept, and offered when you open the file again.
+- **Files Beebeeb does not send (Mac):** a file such as `notes.tmp` that you put in the Beebeeb folder stays on your Mac. Before, macOS removed it.
 - **Version history:** a long list scrolls, so every Restore button can be reached, and the list shows as soon as it is loaded.
 - **A file's date:** Free up space and the storage limit no longer change it.
 - **Background work:** one file with a name Windows does not allow made the app go through all your files every 30 seconds. It no longer does. The app also no longer reads your whole file list every 20 seconds.
@@ -61,6 +68,7 @@ new:
 fixed:
 - A new file with the name of one in the Trash is a new file
 - A document someone else saved first is kept until you choose
+- Text you have not saved survives a crash
 - Backup switches belong to the account that turned them on
 note: Alpha channel only.
 -->
