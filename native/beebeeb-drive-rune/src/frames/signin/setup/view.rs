@@ -289,11 +289,9 @@ fn lock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
 // ---------------------------------------------------------------------------
 
 fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
-    let rows: Vec<El> = ui
-        .folders
-        .iter()
-        .enumerate()
-        .map(|(i, folder)| {
+    let mut rows: Vec<El> = Vec::new();
+    for (i, folder) in ui.folders.iter().enumerate() {
+        rows.push(
             setup::item(
                 k,
                 Some(&icons::FOLDER),
@@ -307,10 +305,45 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 None,
                 i > 0,
                 t,
-            )
-        })
-        .collect();
-    let any = ui.folders.iter().any(|f| f.on);
+            ),
+        );
+        // The frame has no such question: a row under the folder it is about, while that folder is on.
+        if let Some(moved) = folder.moved.as_ref().filter(|_| folder.on) {
+            let name = format!("Which {} folder?", folder.name);
+            let (words, now) = if moved.by_onedrive {
+                ("OneDrive has moved it, with your files", "In OneDrive")
+            } else {
+                ("It has moved, with your files", "Where it is now")
+            };
+            let chosen = match moved.choice {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => usize::MAX,
+            };
+            rows.push(setup::item(
+                k,
+                None,
+                &name,
+                Some(words),
+                |key| {
+                    vec![setup::segmented(
+                        &format!("{key}-seg"),
+                        &name,
+                        &[now, "Default place"],
+                        chosen,
+                        SegSize::Sm,
+                        None,
+                        t,
+                        |j, tab| tab.on_press_tx(act(move |ui: &mut Ui| ui.answer_moved(i, j == 0))),
+                    )]
+                },
+                None,
+                true,
+                t,
+            ));
+        }
+    }
+    let ready = ui.folders.iter().any(|f| f.on) && !ui.folders.iter().any(|f| f.waits_for_an_answer());
     setup::column()
         .child(au::heading(
             "Back up your folders",
@@ -333,7 +366,7 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 .child(primary(
                     k,
                     "Turn on backup",
-                    if any {
+                    if ready {
                         ButtonState::Enabled
                     } else {
                         ButtonState::Disabled

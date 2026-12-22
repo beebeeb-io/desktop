@@ -83,6 +83,7 @@ fn row(key: &str, name: &str) -> BackupFolderRow {
         items: Some(46),
         last_pass_at_ms: Some(1_700_000_000_000),
         scan: None,
+        moved: None,
         stop_words: None,
     }
 }

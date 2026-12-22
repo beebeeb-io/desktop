@@ -555,8 +555,13 @@ impl Ui {
             }
             Step::Backup => {
                 let on: Vec<String> = self.folders.iter().filter(|f| f.on).map(|f| f.name.clone()).collect();
-                if on.is_empty() {
+                // A moved folder is never switched on before the person said which one to back up.
+                if on.is_empty() || self.folders.iter().any(Folder::waits_for_an_answer) {
                     return;
+                }
+                let answers = self.folders.iter().filter(|folder| folder.on);
+                for (name, now) in answers.filter_map(|f| Some((&f.name, f.moved.as_ref()?.choice?))) {
+                    self.source.answer_moved(name, now);
                 }
                 self.source.start_backup(&on);
                 self.results.backup = on;
@@ -691,6 +696,13 @@ impl Ui {
     pub fn toggle_folder(&mut self, index: usize) {
         if let Some(folder) = self.folders.get_mut(index) {
             folder.on = !folder.on;
+        }
+    }
+
+    /// Which of its two places a moved folder is backed up from.
+    pub fn answer_moved(&mut self, index: usize, where_it_is_now: bool) {
+        if let Some(moved) = self.folders.get_mut(index).and_then(|folder| folder.moved.as_mut()) {
+            moved.choice = Some(where_it_is_now);
         }
     }
 

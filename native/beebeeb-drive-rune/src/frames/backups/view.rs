@@ -8,7 +8,9 @@
 
 use rune::{col, el, row, Cx, El};
 
-use super::source::{Backed, BackupsSource, Device, DeviceKind, FileKind, Folder, NotBackedUp, Part, Status};
+use super::source::{
+    Backed, BackupsSource, Device, DeviceKind, FileKind, Folder, MovedFolder, NotBackedUp, Part, Status,
+};
 use super::{mail_view, BackupsUi, Dialog, Page};
 use crate::frames::settings;
 use crate::shell::{placeholder, registry};
@@ -43,7 +45,7 @@ fn offline() -> bool {
 }
 
 /// `1820` as "1,820".
-pub(super) fn thousands(n: impl Into<u64>) -> String {
+pub(crate) fn thousands(n: impl Into<u64>) -> String {
     let digits = n.into().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -316,6 +318,59 @@ fn folder_row(folder: &Folder, t: &Theme) -> El {
     }
 }
 
+/// Which of its two places a moved folder is backed up from: one row for each, and what is so until then.
+fn moved_question(folder: &MovedFolder, t: &Theme) -> El {
+    let slug = shell::slug(&folder.id);
+    let choice = |now: bool, title: String, words: String| {
+        let end = if folder.asked {
+            End::Value("Saving\u{2026}".into())
+        } else {
+            End::Button {
+                label: "Back up this one".into(),
+                asks: false,
+            }
+        };
+        let which = if now { "now" } else { "default" };
+        let row = grid_row(
+            &format!("row-backups-moved-{slug}-{which}"),
+            Row::new(&ic::FOLDER, title, end).description(words),
+            t,
+        );
+        if folder.asked {
+            return row;
+        }
+        let id = folder.id.clone();
+        row.on_press(move |s: &mut State| s.backups.choose_moved(&id, now))
+    };
+    let (moved, note) = if folder.by_onedrive {
+        (
+            format!("{} in OneDrive", folder.name),
+            format!(
+                "OneDrive has moved your {} folder. It isn't backed up until you choose. Beebeeb only reads it: files that are only online in OneDrive stay there and aren't backed up.",
+                folder.name
+            ),
+        )
+    } else {
+        (
+            format!("{} where it is now", folder.name),
+            format!(
+                "Your {} folder has moved. It isn't backed up until you choose. Beebeeb only reads it.",
+                folder.name
+            ),
+        )
+    };
+    group(
+        &format!("group-backups-moved-{slug}"),
+        Some(&format!("Which {} folder do you want to back up?", folder.name)),
+        vec![
+            choice(true, moved, format!("Where your files are \u{00B7} {}", folder.now)),
+            choice(false, format!("{} in its default place", folder.name), folder.default.clone()),
+        ],
+        Some(&note),
+        t,
+    )
+}
+
 fn device_row(device: &Device, t: &Theme) -> El {
     let when = match (&device.last_backup, device.signed_in) {
         (_, Some(false)) => "Not signed in".to_string(),
@@ -418,7 +473,7 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
     }
 
     let failures = if source.wired(Part::NotBackedUp) && !failed_read {
-        source.not_backed_up().iter().filter(|f| !f.excluded).count()
+        source.not_backed_up_count()
     } else {
         0
     };
@@ -426,20 +481,29 @@ fn section(source: &dyn BackupsSource, said: Option<(&str, &str)>, t: &Theme) ->
         let title = if failures == 1 {
             "Couldn't back up 1 item".to_string()
         } else {
-            format!("Couldn't back up {} items", thousands(failures as u32))
+            format!("Couldn't back up {} items", thousands(failures))
         };
         body.push(group(
             "group-backups-failed",
             None,
             vec![grid_row(
                 "row-backups-failed",
-                Row::new(&ic::WARN_CIRCLE, title, End::Arrow(None)).description("Everything else is backed up"),
+                Row::new(&ic::WARN_CIRCLE, title, End::Arrow(None)).description(if source.all_else_backed_up() {
+                    "Everything else is backed up"
+                } else {
+                    "See which, and why"
+                }),
                 t,
             )
             .on_press(|s: &mut State| s.backups.show(Page::Failures))],
             None,
             t,
         ));
+    }
+
+    // The frames have no such question (0.8 asked it): the page's own rows, above the folders.
+    if !failed_read {
+        body.extend(source.moved_folders().iter().map(|folder| moved_question(folder, t)));
     }
 
     if !failed_read {
@@ -741,9 +805,20 @@ fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Header<'static>, Vec
     let failed: Vec<&NotBackedUp> = all.iter().filter(|f| !f.excluded).collect();
     let excluded: Vec<&NotBackedUp> = all.iter().filter(|f| f.excluded).collect();
     let header = Header::new("Couldn't back up")
-        .description("Beebeeb stopped trying these after several tries. Everything else is backed up.")
+        .description(source.not_backed_up_words())
         .back(UP);
     let mut body: Vec<El> = Vec::new();
+    if all.is_empty() {
+        body.push(notice(
+            "notice-backups-trying",
+            Notice {
+                tone: NoticeTone::Grey,
+                text: "Nothing is listed now. What still can't be backed up comes back here.".into(),
+                action: None,
+            },
+            t,
+        ));
+    }
     if !failed.is_empty() {
         let rows: Vec<El> = failed
             .iter()
@@ -766,7 +841,10 @@ fn failures_page(source: &dyn BackupsSource, t: &Theme) -> (Header<'static>, Vec
                 .on_press(move |s: &mut State| s.backups.retry(&id))
             })
             .collect();
-        body.push(group("group-backups-failures", None, rows, None, t));
+        // The first ones by folder; the rest is counted, and Try all again is for all of them.
+        let more = source.not_backed_up_count().saturating_sub(failed.len() as u64);
+        let more = (more > 0).then(|| format!("And {} more.", thousands(more)));
+        body.push(group("group-backups-failures", None, rows, more.as_deref(), t));
         body.push(buttons_under(
             "backups-try-all-row",
             page_button("backups-try-all", "Try all again", false, t).on_press(|s: &mut State| s.backups.retry_all()),

@@ -28,6 +28,7 @@ mod tests;
 #[allow(clippy::single_range_in_vec_init)] // a one-range slice is the API of `sub_rich`
 mod view;
 pub mod scenes;
+pub(crate) use view::thousands;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -236,6 +237,13 @@ impl BackupsUi {
     pub fn read_again(&mut self) {
         if let Some(source) = self.source.as_mut() {
             source.read_again();
+        }
+    }
+
+    /// Which folder to back up, for a folder that was moved.
+    pub fn choose_moved(&mut self, id: &str, where_it_is_now: bool) {
+        if let Some(source) = &mut self.source {
+            source.choose_moved(id, where_it_is_now);
         }
     }
 
@@ -733,6 +741,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         source.opened();
     }
     ui.was_open = open;
+    if open {
+        source.shown();
+    }
     let pumped = source.pump();
     let mut changed = pumped.changed;
     if let Some(words) = pumped.refusal {
@@ -755,6 +766,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(POLL_EVERY);
     } else if pumped.busy {
         tx.wake_after(POLL_EVERY * 4);
+    } else if open {
+        // What waits goes down by itself, and a pass starts by itself.
+        tx.wake_after(POLL_EVERY * 10);
     }
     changed
 }
