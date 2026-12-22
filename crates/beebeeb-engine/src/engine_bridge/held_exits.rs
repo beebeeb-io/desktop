@@ -90,7 +90,7 @@ impl EngineBridge {
             return Ok(HeldSettled::Moved);
         }
         let before = ContentFingerprint::of(&place).map_err(|e| anyhow::anyhow!(e))?;
-        let Some((_, hash)) = self.copy_beside(sync_root, &place, device, hhmm) else {
+        let Some((_, hash)) = self.copy_held_beside(sync_root, &place, device, hhmm) else {
             return Ok(HeldSettled::NotCopied);
         };
         // Changed while it was copied (never on Windows, where the open file holds it): the edit there now stays held.
@@ -131,7 +131,7 @@ impl EngineBridge {
             return Ok(HeldSettled::Moved);
         };
         let item = item_id_of(&self.db, &named)?;
-        let Some((copy, hash)) = self.copy_beside(sync_root, &place, device, hhmm) else {
+        let Some((copy, hash)) = self.copy_held_beside(sync_root, &place, device, hhmm) else {
             return Ok(HeldSettled::NotCopied);
         };
         // It is not listed or sent again; its removal waits for a tick and is tried until it is free.
@@ -153,7 +153,7 @@ impl EngineBridge {
 
     /// Copy `place` under a free name in its folder (or the nearest one above it that takes a new file), named as every
     /// other copy that is kept beside an original. The copy and the SHA-256 of its bytes; `None`: there is none.
-    fn copy_beside(&self, sync_root: &Path, place: &Path, device: &str, hhmm: &str) -> Option<(PathBuf, String)> {
+    fn copy_held_beside(&self, sync_root: &Path, place: &Path, device: &str, hhmm: &str) -> Option<(PathBuf, String)> {
         let dir = kept_copy_dir(&self.db, sync_root, place, &removed_folder_paths(&self.db, sync_root));
         let parent = match folder_at(&self.db, sync_root, &dir) {
             ParentFolder::Root => None,
