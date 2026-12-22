@@ -266,8 +266,15 @@ pub(super) fn after_failed_snapshot(
             return Ok(cursor);
         }
     }
+    // The request was taken before the list was asked for. Offline it is made again and the tick goes on, to end as one
+    // whose pull of the changes did not come back.
     #[cfg(not(target_os = "macos"))]
-    let _ = (bridge, cursor);
+    if crate::link_health::classify_error(&error)
+        .is_some_and(|failure| failure.kind == crate::link_health::LinkFailureKind::Offline)
+    {
+        bridge.db().request_resnapshot()?;
+        return Ok(cursor);
+    }
     Err(error.into())
 }
 

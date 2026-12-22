@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CredentialStores, Engine, LostFolderWord};
+use super::{CredentialStores, Engine, LocalState, LostFolderWord};
 use crate::account::SessionGeneration;
 use crate::config::DesktopConfig;
 use crate::identity::EngineIdentity;
@@ -244,6 +244,18 @@ impl<C: CredentialStores> Engine<C> {
             let slot = self.acct.engine.lock().await;
             if slot.as_ref().is_some_and(|runner| runner.is_running()) {
                 return Err(LostFolderRefused::Running);
+            }
+            // S13: an older version's folder backups get their owner from this list while it still says whose it is;
+            // the next start's fresh list cannot tell. Best effort: what is not settled here goes off there. The list is
+            // closed again before it is moved.
+            if crate::state_paths::state_db_path_from_state_dir(&self.config.state_dir).exists()
+                && let Ok(session) = self.session_identity()
+            {
+                let settled = LocalState::for_engine_start(&self.config.state_dir, &root)
+                    .is_ok_and(|data| self.settle_older_backup_settings(&data, &session).is_ok());
+                if !settled {
+                    tracing::warn!("lost folder: an older version's backup switches were not settled");
+                }
             }
             self.forget_kept_read_handles();
             self.forget_lost_folder_word();

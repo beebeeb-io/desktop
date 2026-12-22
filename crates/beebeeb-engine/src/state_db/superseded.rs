@@ -98,7 +98,6 @@ impl StateDb {
 
     /// The files whose refused save (parked on a stale base) has no choices yet, because this PC has not seen the
     /// version that refused it. At most 20, any of them: one the server never answers for does not hold up the rest.
-    #[cfg(not(target_os = "macos"))]
     pub fn refused_saves_without_newer_version(&self) -> Result<Vec<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(

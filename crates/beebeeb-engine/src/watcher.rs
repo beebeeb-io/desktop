@@ -643,6 +643,10 @@ pub(crate) async fn handle_delete_with(
         tracing::info!("upload driver: a file took the place of a synced one; not a delete");
         return;
     }
+    if original_of_a_save(bridge, path, &entry) {
+        tracing::info!("upload driver: a safe save kept the file (its rename is not sent)");
+        return;
+    }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
     match bridge.queue_finder_delete_decided(&entry.file_id) {
         Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
@@ -666,6 +670,39 @@ pub(crate) async fn handle_delete_with(
             tracing::warn!(error = %e, "upload driver: failed to queue server delete");
         }
     }
+}
+
+/// 0.9.3: the same save in a folder renamed here and not pulled yet. The rows still have the folder's old path, so the
+/// rename moved no row and nothing folds back: whether `entry`, deleted at `path`, is an original that a program renamed
+/// away, with a file that is new here under the name it had. The original is kept then, and that rename is not sent.
+fn original_of_a_save(bridge: &EngineBridge, path: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+    use crate::unknown_check::EntryIdentity;
+    let db = bridge.db();
+    let (Some(dir), Some(gone), Ok(renames)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+        db.queued_plain_renames(&entry.file_id),
+    ) else {
+        return false;
+    };
+    let Some(((op_id, _), earlier)) = renames.split_last().filter(|((_, name), _)| name == gone) else {
+        return false;
+    };
+    let before = match earlier.last() {
+        Some((_, name)) => name.as_str(),
+        None => entry.path.trim_matches('/').rsplit('/').next().unwrap_or_default(),
+    };
+    let new_bytes = dir.join(before);
+    if entry.is_dir() || !new_bytes.is_file() {
+        return false;
+    }
+    let is_new = match crate::unknown_check::entry_identity_at(&new_bytes) {
+        EntryIdentity::NotPlaceholder => true,
+        // Queued as a new file already. Another item of the account there is a swap of two names: a delete.
+        EntryIdentity::Names(id) => matches!(db.get_file(&id), Ok(Some(row)) if row.remote_updated_at <= 0),
+        EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
+    };
+    is_new && db.drop_unsent_rename(op_id).is_ok()
 }
 
 /// 0.9.3: the row a delete or a rename of the entry that was at `rel` is about. `identity` is the file id the entry's
@@ -701,7 +738,19 @@ fn event_row(
         return Ok(rows.pop().filter(|_| rows.is_empty()));
     };
     let id = item_id_of(db, identity)?;
-    let Some(row) = db.get_file(&id)?.filter(live) else {
+    let named = db.get_file(&id)?;
+    // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
+    // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
+    // id has that id; neither gets here. Nor does the original of a kept copy: its item is gone.
+    if named.is_none() && id == identity && !db.is_kept_original(rel)? {
+        let mut files = live_at_rel()?;
+        if let Some(file) = files.pop().filter(|_| files.is_empty())
+            && !file.is_dir()
+        {
+            return Ok(Some(file));
+        }
+    }
+    let Some(row) = named.filter(live) else {
         // A folder can keep a trashed folder's identity while a live one has its place (populate.rs finds the name
         // taken; a failed revert). Once something of the live folder was put in it on this PC, or the app renames it,
         // it is the live one. Never for a file: its bytes are the trashed item's.

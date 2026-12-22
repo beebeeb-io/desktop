@@ -288,18 +288,17 @@ pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) ->
         let Some(place) = EngineBridge::placeholder_path_under(sync_root, &path) else {
             continue;
         };
-        // Read before the status changes: a fetch into the new placeholder moves it on, and is then not wiped.
+        // Read before the look at the disk: a fetch recorded since is not wiped.
         let Some(seq) = db.content_seq(&file_id).map_err(DriveError::db)? else {
             continue;
         };
         let missing =
             std::fs::symlink_metadata(&place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if missing
-            && db
-                .set_status_if(&file_id, FileStatus::Local, FileStatus::CloudOnly)
-                .map_err(DriveError::db)?
-        {
+        if missing {
+            // While the row is still `Local`: the change to online only moves the agreed content into the fetch record.
             db.wipe_fetched_content_if_unchanged(&file_id, seq)
+                .map_err(DriveError::db)?;
+            db.set_status_if(&file_id, FileStatus::Local, FileStatus::CloudOnly)
                 .map_err(DriveError::db)?;
         }
     }

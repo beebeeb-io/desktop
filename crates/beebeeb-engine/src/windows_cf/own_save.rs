@@ -559,12 +559,21 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
         ) {
             return;
         }
-        if let Err(e) = super::placeholders::stamp_if_agreed(db, file_id, &place) {
-            tracing::warn!(
+        match super::placeholders::stamp_if_agreed(db, file_id, &place) {
+            Ok(true) => {}
+            // Not marked: it may hold a save made while this upload waited or was sent. No change names the file again,
+            // so it is judged now, as after a close.
+            Ok(false) if super::placeholders::placeholder_in_sync(&place) != Some(true) => {
+                if let Some(events) = super::notify_sender() {
+                    let _ = events.send(crate::watcher::NotifyEvent::CloseCompletion(place));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
                 file_id = %file_id,
                 reason = crate::engine_bridge::error_category(e.as_ref()),
                 "own save: after its landing the copy in the sync folder was not marked in sync; a later pass marks it"
-            );
+            ),
         }
         return;
     }

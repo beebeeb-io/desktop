@@ -616,7 +616,6 @@ async fn run(
     let mut last_alias_sweep = std::time::Instant::now();
     // When the refused saves without choices were last looked at: at the first tick that reached the server, then every
     // ten minutes.
-    #[cfg(not(target_os = "macos"))]
     let mut last_refused_look: Option<std::time::Instant> = None;
     // Spec 2026-10-10 §6.2: when the send phase's wake last ran the queue step.
     let mut last_phase_run: Option<std::time::Instant> = None;
@@ -997,7 +996,6 @@ async fn run(
                             crate::engine_bridge::queue_kept_step(&bridge, &sync_root, &kept_refetch).await;
                         }
                         drop(pull_and_passes);
-                        #[cfg(not(target_os = "macos"))]
                         if tick.reached_server
                             && last_refused_look
                                 .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600))
