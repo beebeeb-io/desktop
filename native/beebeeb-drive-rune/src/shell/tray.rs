@@ -53,6 +53,33 @@ pub struct TrayInputs {
     pub changes: Option<u64>,
 }
 
+/// What the windows read again when the engine's word goes from one [`TrayInputs`] to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadAgain {
+    Nothing,
+    /// Files are on their way: the folder shown, so they are listed as they go. `changes` moves every few seconds
+    /// then, and the other lists ask Beebeeb (Trash, Shared) or read the whole library (Photos).
+    Folder,
+    /// A finished check: the engine turned Idle, or a check that moved no file changed something (what another device
+    /// changed comes in that way).
+    Everything,
+}
+
+impl TrayInputs {
+    pub fn read_again(&self, next: &TrayInputs) -> ReadAgain {
+        let changed = next.changes.is_some() && next.changes != self.changes;
+        if next.engine == EngineState::Idle && self.engine != EngineState::Idle {
+            ReadAgain::Everything
+        } else if !changed {
+            ReadAgain::Nothing
+        } else if next.engine == EngineState::Syncing {
+            ReadAgain::Folder
+        } else {
+            ReadAgain::Everything
+        }
+    }
+}
+
 /// The six icons of DW-1230.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrayIconState {
@@ -382,6 +409,25 @@ mod tests {
         // Files still to move count as syncing even before the engine says so.
         let model = tray_model(&with(|i| i.files_remaining = Some(3)));
         assert_eq!(model.icon, TrayIconState::Syncing);
+    }
+
+    /// While files are on their way only the folder shown is read again; the end of the work reads everything once.
+    #[test]
+    fn files_on_their_way_read_the_folder_shown_and_the_end_reads_everything() {
+        let at = |engine, changes| TrayInputs {
+            engine,
+            changes,
+            ..signed_in()
+        };
+        let idle = at(EngineState::Idle, Some(1));
+        let syncing = at(EngineState::Syncing, Some(2));
+        assert_eq!(idle.read_again(&syncing), ReadAgain::Folder);
+        assert_eq!(syncing.read_again(&at(EngineState::Syncing, Some(3))), ReadAgain::Folder);
+        assert_eq!(syncing.read_again(&syncing.clone()), ReadAgain::Nothing);
+        assert_eq!(syncing.read_again(&at(EngineState::Idle, Some(2))), ReadAgain::Everything);
+        assert_eq!(syncing.read_again(&at(EngineState::Checking, Some(3))), ReadAgain::Everything);
+        assert_eq!(idle.read_again(&at(EngineState::Idle, Some(2))), ReadAgain::Everything);
+        assert_eq!(idle.read_again(&at(EngineState::NotRunning, None)), ReadAgain::Nothing);
     }
 
     /// DW-1201: "locked, […] signed out after 90 days, […] paused, storage full, offline,
