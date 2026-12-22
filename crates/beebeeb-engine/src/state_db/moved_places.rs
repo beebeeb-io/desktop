@@ -526,10 +526,14 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(conn.execute("UPDATE moved_places SET retry_at = 0 WHERE file_id = ?1", params![file_id])? > 0)
     }
-    /// Entries were moved: the ones that wait for something of our own are looked at again at the next tick.
+    /// Entries were moved: the ones that wait for something of our own are looked at again at the next tick. Not a line
+    /// never tried: it waits for its op, so a program that is saving can delete the entry first (`entry_is_at_conn`).
     pub fn wake_quiet_places(&self) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute("UPDATE moved_places SET retry_at = 0 WHERE wait IS NULL AND retry_at != 0", [])
+        conn.execute(
+            "UPDATE moved_places SET retry_at = 0 WHERE wait IS NULL AND attempts != 0 AND retry_at != 0",
+            [],
+        )
     }
     /// The entry of `file_id` is gone, or its row is where it is: no line.
     pub fn forget_moved_place(&self, file_id: &str) -> Result<()> {
