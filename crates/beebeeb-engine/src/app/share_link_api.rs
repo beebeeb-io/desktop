@@ -188,6 +188,22 @@ impl<C: CredentialStores> Engine<C> {
         file_id: &str,
         choices: Option<&LinkChoices>,
     ) -> Result<MadeLink, ShareLinkError> {
+        self.share_link(session, file_id, choices, true)
+    }
+
+    /// The live link the file `file_id` already has, for a row that shows it. Never makes one: when no link to it
+    /// opens any more (it ended, was stopped or is used up) the answer is [`ShareLinkError::NotFound`].
+    pub fn share_link_again_for(&self, session: SessionGeneration, file_id: &str) -> Result<MadeLink, ShareLinkError> {
+        self.share_link(session, file_id, None, false)
+    }
+
+    fn share_link(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        choices: Option<&LinkChoices>,
+        make: bool,
+    ) -> Result<MadeLink, ShareLinkError> {
         let id = canonical(file_id)?;
         let app_url = web_origin(&self.config.api_base).ok_or(ShareLinkError::Refused)?;
         // A password that was asked for and is only spaces: core would drop it and make a link that asks for
@@ -246,6 +262,7 @@ impl<C: CredentialStores> Engine<C> {
         }
         let link = match link {
             Some(link) => link,
+            None if !make => return Err(ShareLinkError::NotFound),
             None => {
                 let options = LinkOptions {
                     expires_in_hours: choices.and_then(|c| c.expires_in_hours),

@@ -356,6 +356,10 @@ pub trait SharedSource {
     fn can_leave(&self, _id: &str) -> bool {
         true
     }
+    /// Whether a link row's Copy link is offered: `false` where there is no link to copy again.
+    fn can_copy_link(&self, _id: &str) -> bool {
+        true
+    }
     /// Whether a link row's Change expiry and Password are offered.
     fn can_change_link(&self, _id: &str) -> bool {
         true

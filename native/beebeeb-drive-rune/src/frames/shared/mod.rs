@@ -466,7 +466,7 @@ impl SharedUi {
             return ("", &[], 0.0);
         };
         match self.tab {
-            // What Beebeeb cannot do yet is not offered (`can_leave`, `can_change_link`, `can_change_request_expiry`).
+            // What Beebeeb cannot do yet is not offered (`can_leave`, `can_copy_link`, `can_change_link`, `can_change_request_expiry`).
             Tab::WithMe if !self.selected_id().is_some_and(|id| self.source.can_leave(&id)) => {
                 ("Shared with you", MENU_WITH_ME.split_at(MENU_WITH_ME.len() - 1).0, 220.0)
             }
@@ -478,9 +478,9 @@ impl SharedUi {
                 let link = snap.links.get(i - snap.people.len());
                 let change = link.is_some_and(|l| self.source.can_change_link(&l.id));
                 let menu = if change { MENU_LINK } else { MENU_LINK_AS_MADE };
-                // Copy link, the first, is for a link to a file: this app does not make a folder's again.
-                let folder = link.is_some_and(|l| l.kind == parts::table::Kind::Folder);
-                ("Link", if folder { &menu[1..] } else { menu }, 210.0)
+                // Copy link, the first, is for a link to one file that still opens: this app does not make a folder's again.
+                let copy = link.is_some_and(|l| l.kind != parts::table::Kind::Folder && self.source.can_copy_link(&l.id));
+                ("Link", if copy { menu } else { &menu[1..] }, 210.0)
             }
             Tab::Requests => match self.snapshot().requests.get(i).map(|r| r.state) {
                 Some(RequestState::Open) if !self.source.can_change_request_expiry() => {

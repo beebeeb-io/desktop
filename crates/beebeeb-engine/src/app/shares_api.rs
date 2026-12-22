@@ -128,6 +128,8 @@ pub struct OwnedLink {
     /// Made for the folder itself: [`ShareChange::RevokeFolderLinks`] ends it, and nothing here copies or changes it.
     /// An item with links of both kinds has a row for each.
     pub folder_link: bool,
+    /// One link over several files (the web app's): `item_id` and `name` are its first file's. A row of its own.
+    pub bundle: bool,
     /// When the last of the links that still open ends; `None`: one of them never does. Every link past its expiry:
     /// the last of those dates.
     pub expires_at: Option<String>,
@@ -683,7 +685,7 @@ fn link_name(share: &Value, item: &str, master_key: &[u8; 32]) -> String {
     }
 }
 
-/// The account's live links, one per item (and kind of link). An item also shared with people has the name read there, any other the
+/// The account's live links, one per item (and kind of link), and each link over several files by itself. An item also shared with people has the name read there, any other the
 /// name sealed on its link row (a folder link's own row in `folder_links` has none: its row in `mine` does), and only a name that does not open reads [`SHARED_ITEM`].
 fn owned_links(mine: &Value, folder_links: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<OwnedLink> {
     let mut out: Vec<OwnedLink> = Vec::new();
@@ -701,8 +703,11 @@ fn owned_links(mine: &Value, folder_links: &Value, by_me: &[SentShare], master_k
             expires_at: text(share, "expires_at").map(str::to_string),
             has_password: flag(share, if folder_link { "passphrase_protected" } else { "has_passphrase" }),
         };
+        let bundle = !folder_link && text(share, "share_type") == Some("bundle");
         // One row per item (and kind of link); its other live links are changed and revoked with it, or they would still open it.
-        let same = |link: &&mut OwnedLink| link.item_id == item && link.folder_link == folder_link;
+        let same = |link: &&mut OwnedLink| {
+            link.item_id == item && link.folder_link == folder_link && !bundle && !link.bundle
+        };
         if let Some(link) = out.iter_mut().find(same) {
             link.links.push(one);
             continue;
@@ -722,6 +727,7 @@ fn owned_links(mine: &Value, folder_links: &Value, by_me: &[SentShare], master_k
             ),
             is_folder: folder_link || by_me.iter().any(|s| s.item_id == item && s.is_folder),
             folder_link,
+            bundle,
             expires_at: None,
             has_password: false,
         });

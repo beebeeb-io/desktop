@@ -2,8 +2,8 @@
 //! and Password on a link, Change expiry on a request. Part of [`EngineSharedSource`] (`shared.rs`), which hands the
 //! three `SharedSource` calls here.
 //!
-//! - Copy link: for a row of the current session's lists only. A link row: [`Engine::share_link_for`] with no choices,
-//!   for the ITEM behind the row (`Held::link_items`); a request row: [`Engine::file_request_copy_for`]. Both run on a
+//! - Copy link: for a row of the current session's lists only. A link row: [`Engine::share_link_again_for`]
+//!   for the ITEM behind the row (`Held::link_items`), which never makes a link; a row of `Held::no_copy` has none; a request row: [`Engine::file_request_copy_for`]. Both run on a
 //!   worker. The link waits in `made` (a [`LinkText`]: never drawn, never logged, wiped on drop) until the window
 //!   takes it with [`EngineSharedSource::shared_links_take_link`] and puts it on the clipboard through a `Tx`; a link
 //!   of a session that is gone is dropped there. The answer rides the adapter's change channel (`Answer::Changed`),
@@ -53,7 +53,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         let session = held.session;
         let item = held.link_items.get(id).cloned();
         let request = held.requests.iter().any(|r| r.id == id);
-        if (item.is_none() && !request) || held.folder_links.contains(id) {
+        if (item.is_none() && !request) || held.no_copy.contains(id) {
             return false;
         }
         if self.changing.contains(id) {
@@ -64,7 +64,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         let started = std::thread::Builder::new().name("shared-copy-link".into()).spawn(move || {
             let copied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let link = match &item {
-                    Some(item) => engine.share_link_for(session, item, None).map_err(|_| ()),
+                    Some(item) => engine.share_link_again_for(session, item).map_err(|_| ()),
                     None => engine.file_request_copy_for(session, &sent_for).map_err(|_| ()),
                 };
                 link.map(|link| LinkText::new(link.expose()))

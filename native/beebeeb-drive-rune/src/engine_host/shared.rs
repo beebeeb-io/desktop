@@ -5,7 +5,7 @@
 //! - `invitations`: incoming invites waiting for an answer. `with_me`: incoming invites the owner approved.
 //! - `people_shares` / `members`: the invites the account sent, by item; a person's id is the invite's id, the
 //!   owner's row is the session's own email. A person is named by their email address (Beebeeb has no other name).
-//! - `links`: the account's live links, one per item. `requests`: its file requests.
+//! - `links`: the account's live links, one per item (a link over several files by itself). `requests`: its file requests.
 //! - `Member::compared` is the engine's trust read after each read of the lists (`shared_safety.rs`, which also holds
 //!   People's safety number, the two marks and "Share anyway").
 //!
@@ -147,6 +147,8 @@ pub(crate) struct Held {
     pub(crate) link_shares: HashMap<String, Vec<(String, Option<i64>)>>,
     /// The link rows made for a folder itself: ended through their own route, never changed or copied here.
     pub(crate) folder_links: HashSet<String>,
+    /// The link rows with nothing to copy: made for a folder, over several files, or past their end when read.
+    pub(crate) no_copy: HashSet<String>,
     /// A link row's id to the item it is a link to (OwnedLink.item_id).
     pub(crate) link_items: HashMap<String, String>,
     pub(crate) requests: Vec<Request>,
@@ -603,6 +605,9 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
     fn can_leave(&self, id: &str) -> bool {
         self.routes().leave == Some(true) || self.current().is_some_and(|held| held.claimed.contains(id))
     }
+    fn can_copy_link(&self, id: &str) -> bool {
+        self.current().is_some_and(|held| !held.no_copy.contains(id))
+    }
     fn can_change_link(&self, id: &str) -> bool {
         self.routes().link_change == Some(true) && self.current().is_some_and(|held| !held.folder_links.contains(id))
     }
@@ -872,6 +877,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
     let mut link_shares = HashMap::new();
     let mut link_items = HashMap::new();
     let mut folder_links = HashSet::new();
+    let mut no_copy = HashSet::new();
     let links = overview
         .links
         .into_iter()
@@ -884,6 +890,9 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
             }
             let expiry = link.expires_at.as_deref().and_then(seconds_of);
             let expired = expiry.is_some_and(|at| at <= now.timestamp());
+            if link.folder_link || link.bundle || expired {
+                no_copy.insert(link.share_id.clone());
+            }
             let mut line = match expiry {
                 None => "No expiry".to_string(),
                 Some(at) if expired => format!("Expired {}", day(at)),
@@ -944,6 +953,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
         links,
         link_shares,
         folder_links,
+        no_copy,
         link_items,
         requests,
         invites,
