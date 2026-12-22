@@ -289,60 +289,63 @@ fn lock(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
 // ---------------------------------------------------------------------------
 
 fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
-    let mut rows: Vec<El> = Vec::new();
-    for (i, folder) in ui.folders.iter().enumerate() {
-        rows.push(
+    // The frame has no question about a moved folder. It is asked in the folder's own row, while that folder is on:
+    // the window has no room for more rows.
+    let asks = |folder: &super::source::Folder| folder.on && folder.moved.is_some();
+    let rows: Vec<El> = ui
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(i, folder)| {
+            let moved = folder.moved.as_ref().filter(|_| folder.on);
+            let summary = match moved {
+                Some(_) => "Which one?",
+                None => folder.summary.as_str(),
+            };
             setup::item(
                 k,
                 Some(&icons::FOLDER),
                 &folder.name,
-                Some(&folder.summary),
+                Some(summary),
                 |key| {
-                    vec![switch(key, &folder.name, folder.on, t, move |ui: &mut Ui| {
+                    let mut end = Vec::new();
+                    if let Some(moved) = moved {
+                        end.push(setup::segmented(
+                            &format!("{key}-seg"),
+                            &format!("Which {} folder to back up", folder.name),
+                            &[if moved.by_onedrive { "In OneDrive" } else { "Moved" }, "Default"],
+                            match moved.choice {
+                                Some(true) => 0,
+                                Some(false) => 1,
+                                None => usize::MAX,
+                            },
+                            SegSize::Sm,
+                            None,
+                            t,
+                            |j, tab| tab.on_press_tx(act(move |ui: &mut Ui| ui.answer_moved(i, j == 0))),
+                        ));
+                    }
+                    end.push(switch(key, &folder.name, folder.on, t, move |ui: &mut Ui| {
                         ui.toggle_folder(i)
-                    })]
+                    }));
+                    end
                 },
                 None,
                 i > 0,
                 t,
-            ),
-        );
-        // The frame has no such question: a row under the folder it is about, while that folder is on.
-        if let Some(moved) = folder.moved.as_ref().filter(|_| folder.on) {
-            let name = format!("Which {} folder?", folder.name);
-            let (words, now) = if moved.by_onedrive {
-                ("OneDrive has moved it, with your files", "In OneDrive")
-            } else {
-                ("It has moved, with your files", "Where it is now")
-            };
-            let chosen = match moved.choice {
-                Some(true) => 0,
-                Some(false) => 1,
-                None => usize::MAX,
-            };
-            rows.push(setup::item(
-                k,
-                None,
-                &name,
-                Some(words),
-                |key| {
-                    vec![setup::segmented(
-                        &format!("{key}-seg"),
-                        &name,
-                        &[now, "Default place"],
-                        chosen,
-                        SegSize::Sm,
-                        None,
-                        t,
-                        |j, tab| tab.on_press_tx(act(move |ui: &mut Ui| ui.answer_moved(i, j == 0))),
-                    )]
-                },
-                None,
-                true,
-                t,
-            ));
+            )
+        })
+        .collect();
+    let foot = if ui.folders.iter().any(asks) {
+        let onedrive = ui.folders.iter().filter(|f| asks(f)).all(|f| f.moved.as_ref().is_some_and(|m| m.by_onedrive));
+        if onedrive {
+            "OneDrive has moved some of these. Choose which to back up: the one in OneDrive, where your files are, or the default one."
+        } else {
+            "Some of these have moved. Choose which to back up: the one where your files are now, or the default one."
         }
-    }
+    } else {
+        "Change these any time in Settings \u{203a} Backups, and add other folders there."
+    };
     let ready = ui.folders.iter().any(|f| f.on) && !ui.folders.iter().any(|f| f.waits_for_an_answer());
     setup::column()
         .child(au::heading(
@@ -358,7 +361,7 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         .child(setup::list(
             k,
             rows,
-            Some("Change these any time in Settings \u{203a} Backups, and add other folders there."),
+            Some(foot),
             t,
         ))
         .child(

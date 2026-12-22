@@ -773,6 +773,7 @@ fn restore(identity: &'static EngineIdentity, handle: Option<&OwnedState<'_>>, r
 pub fn source_chosen(identity: &'static EngineIdentity, db: &StateDb, key: &str) -> Result<(), BackupsError> {
     db.settle_backup_source_question(key).map_err(|_| BackupsError::State)?;
     // Another folder is read from now on: no pass of it is through yet.
+    crate::backup::skips::forget_scan(key);
     db.forget_backup_outcome(key).map_err(|_| BackupsError::State)?;
     crate::backup_protect::refresh_own_backups(identity, db);
     Ok(())
