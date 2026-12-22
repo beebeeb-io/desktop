@@ -136,10 +136,10 @@ fn code_row(key: &str, f: &Form, t: &Theme) -> El {
 
 /// Turn on two-factor (DW-A69): the QR code, the key, the first code.
 fn setup(f: &Form, t: &Theme) -> El {
-    let header = Header::new("Turn on two-factor")
+    let header = Header::new("Turn on two-factor authentication")
         .description("Scan the QR code with your authenticator app, then enter the 6-digit code.")
         .back(Back {
-            label: "two-factor",
+            label: "two-factor authentication",
             go: |s| super::go(s, "DW-A71"),
         });
     let Some(setup) = &f.setup else {
@@ -350,7 +350,7 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
         Header::new("Save your backup codes")
             .description("They won't be shown again. Each one works once if you lose your authenticator.")
             .back(Back {
-                label: "two-factor",
+                label: "two-factor authentication",
                 go: |s| super::ask(s, Dialog::LeaveCodes),
             }),
         body,
@@ -492,7 +492,7 @@ fn status(source: &dyn AccountSource, f: &Form, dialog: Option<&Dialog>, t: &The
                 "turn-off",
                 Row::new(
                     &ic::SHIELD,
-                    "Turn off two-factor",
+                    "Turn off two-factor authentication",
                     End::Button {
                         label: "Turn off".into(),
                         asks: true,
@@ -537,7 +537,7 @@ pub(super) fn code_dialog(code_for: CodeFor, f: &Form, t: &Theme) -> El {
     });
     let (title, sub, lead) = match code_for {
         CodeFor::TurnOffTwoFactor => (
-            "Turn off two-factor?",
+            "Turn off two-factor authentication?",
             Some(
                 "A new sign-in will then need only your password, which is less safe. Your backup codes stop working too. Enter a code from your authenticator to confirm.",
             ),
