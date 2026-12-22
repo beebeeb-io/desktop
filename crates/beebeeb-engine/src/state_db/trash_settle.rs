@@ -49,8 +49,7 @@ impl StateDb {
                     AND namespace = 'my_files' AND status NOT IN ('trashing', 'uploading') AND remote_updated_at > 0
                     AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)",
             )?;
-            let ids = stmt.query_map([], |row| row.get(0))?.collect::<Result<_>>()?;
-            ids
+            stmt.query_map([], |row| row.get(0))?.collect::<Result<_>>()?
         };
         for id in &live {
             tx.execute("UPDATE files SET status = 'trashing' WHERE file_id = ?1", params![id])?;
