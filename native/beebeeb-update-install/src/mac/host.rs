@@ -4,11 +4,11 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDate, NSError, NSRunLoop, NSString, NSURL};
 
 use super::note;
 use crate::finish::{Host, QUIT_BOUND, Started};
@@ -16,7 +16,14 @@ use crate::sys;
 
 /// How long the system may take to say whether the app started. 11 s was measured on a busy Mac.
 const START_BOUND: Duration = Duration::from_secs(90);
-/// A new version that ends within this time after its start did not start.
+/// How long the app may then take until it says itself that it has launched. The system counts a process as started while
+/// it still holds it back, under its dialog that the app is damaged.
+const LAUNCH_BOUND: Duration = Duration::from_secs(90);
+/// How often that is looked at.
+const LOOK: Duration = Duration::from_millis(250);
+/// How long a process may take to go once it is killed.
+const KILL_BOUND: Duration = Duration::from_secs(10);
+/// A new version that ends within this time after its launch did not start.
 const STAYS_UP: Duration = Duration::from_secs(5);
 
 /// Watches one process for its end, from the moment it is made: the number cannot come to mean another process.
@@ -63,7 +70,7 @@ impl Exit {
         let Some(queue) = &self.0 else { return true };
         let bound = libc::timespec {
             tv_sec: bound.as_secs() as libc::time_t,
-            tv_nsec: 0,
+            tv_nsec: libc::c_long::from(bound.subsec_nanos()),
         };
         // SAFETY: `kevent` is plain data; one event is written to a place that is valid during the call. No signal
         // handler is installed in the finisher, so the wait is not interrupted.
@@ -120,15 +127,7 @@ impl Host for MacHost {
         });
         NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(&url, &how, Some(&handler));
         match answer.recv_timeout(START_BOUND) {
-            Ok(Ok(pid)) => {
-                if Exit::watch(pid).is_ok_and(|exit| exit.within(STAYS_UP)) {
-                    note("started, and ended at once");
-                    Started::No
-                } else {
-                    note("started");
-                    Started::Yes
-                }
-            }
+            Ok(Ok(pid)) => launched(pid),
             Ok(Err(code)) => {
                 note(&format!("not started: code {code}"));
                 Started::No
@@ -139,4 +138,43 @@ impl Host for MacHost {
             }
         }
     }
+}
+
+/// Whether the app that now runs as `pid` comes up and stays up. One that does not come up is ended, so that nothing runs
+/// from the copy that is moved away again.
+fn launched(pid: i32) -> Started {
+    let Ok(exit) = Exit::watch(pid) else {
+        note("started, but could not be watched");
+        return Started::Unknown;
+    };
+    let until = Instant::now() + LAUNCH_BOUND;
+    loop {
+        if exit.within(LOOK) {
+            note("started, and ended at once");
+            return Started::No;
+        }
+        // What the system tells about a running app changes only while the main thread's run loop runs.
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+        if NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .is_some_and(|app| app.isFinishedLaunching())
+        {
+            break;
+        }
+        if Instant::now() > until {
+            // SAFETY: takes numbers. The process was watched from its start and has not ended, so `pid` is still it.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            note("started, but never came up");
+            return if exit.within(KILL_BOUND) {
+                Started::No
+            } else {
+                Started::Unknown
+            };
+        }
+    }
+    if exit.within(STAYS_UP) {
+        note("launched, and ended at once");
+        return Started::No;
+    }
+    note("started");
+    Started::Yes
 }
