@@ -451,6 +451,9 @@ impl Ui {
             .into_iter()
             .find(|step| *step > self.step)
             .unwrap_or(Step::Done);
+        if self.step == Step::Backup {
+            self.source.backups_shown();
+        }
         self.focus = Some(TITLE_KEY);
     }
 
@@ -556,7 +559,10 @@ impl Ui {
             Step::Backup => {
                 let on: Vec<String> = self.folders.iter().filter(|f| f.on).map(|f| f.name.clone()).collect();
                 // A moved folder is never switched on before the person said which one to back up.
-                if on.is_empty() || self.folders.iter().any(Folder::waits_for_an_answer) {
+                if on.is_empty()
+                    || self.loading(Step::Backup)
+                    || self.folders.iter().any(Folder::waits_for_an_answer)
+                {
                     return;
                 }
                 let answers = self.folders.iter().filter(|folder| folder.on);

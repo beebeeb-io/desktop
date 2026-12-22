@@ -299,7 +299,11 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
         .map(|(i, folder)| {
             let moved = folder.moved.as_ref().filter(|_| folder.on);
             let summary = match moved {
-                Some(_) => "Which one?",
+                Some(moved) => match moved.choice {
+                    Some(true) => moved.now.as_str(),
+                    Some(false) => moved.default.as_str(),
+                    None => "Which one?",
+                },
                 None => folder.summary.as_str(),
             };
             setup::item(
@@ -313,7 +317,7 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                         end.push(setup::segmented(
                             &format!("{key}-seg"),
                             &format!("Which {} folder to back up", folder.name),
-                            &[if moved.by_onedrive { "In OneDrive" } else { "Moved" }, "Default"],
+                            &[if moved.by_onedrive { "In OneDrive" } else { "Moved" }, "Old place"],
                             match moved.choice {
                                 Some(true) => 0,
                                 Some(false) => 1,
@@ -339,9 +343,9 @@ fn backup(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let foot = if ui.folders.iter().any(asks) {
         let onedrive = ui.folders.iter().filter(|f| asks(f)).all(|f| f.moved.as_ref().is_some_and(|m| m.by_onedrive));
         if onedrive {
-            "OneDrive has moved some of these. Choose which to back up: the one in OneDrive, where your files are, or the default one."
+            "OneDrive has moved some of these. Back up the one in OneDrive, where your files are now, or the old place, often empty."
         } else {
-            "Some of these have moved. Choose which to back up: the one where your files are now, or the default one."
+            "Some of these have moved. Back up the one where your files are now, or the old place, often empty."
         }
     } else {
         "Change these any time in Settings \u{203a} Backups, and add other folders there."

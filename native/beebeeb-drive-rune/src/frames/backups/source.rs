@@ -121,7 +121,7 @@ pub struct Device {
     pub deletable: bool,
 }
 
-/// A folder that was moved on this computer (OneDrive does that), and nobody said yet which one to back up.
+/// A folder that was moved on this computer (OneDrive does that), and which one is backed up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedFolder {
     pub id: String,
@@ -133,7 +133,10 @@ pub struct MovedFolder {
     pub now: String,
     /// Where Windows keeps it by default.
     pub default: String,
-    /// The answer is on its way: it is not asked again.
+    /// The answer: `true` the one where it is now, `false` the one in its default place. `None`: not given yet, and it is
+    /// not backed up until then.
+    pub answer: Option<bool>,
+    /// An answer is on its way: it is not asked again.
     pub asked: bool,
 }
 
@@ -157,6 +160,8 @@ pub enum FileKind {
     Document,
     Sheet,
     Image,
+    /// A whole folder that could not be backed up.
+    Folder,
 }
 
 /// One part of the section a source may or may not answer for (an engine-backed source binds part of it).
@@ -242,6 +247,10 @@ pub trait BackupsSource {
     fn devices_note(&self) -> Option<&'static str> {
         None
     }
+    /// Beebeeb cannot be reached, so nothing is backed up until the connection is back.
+    fn offline(&self) -> bool {
+        false
+    }
     /// The "Other devices" list could not be read: the section draws the failed state with Try again
     /// ([`BackupsSource::read_again`]) in the list's place, or Try again under an older list.
     fn devices_failed(&self) -> bool {
@@ -268,7 +277,7 @@ pub trait BackupsSource {
     fn not_backed_up_words(&self) -> &'static str {
         "Beebeeb stopped trying these after several tries. Everything else is backed up."
     }
-    /// The folders that were moved, with no answer yet which one to back up. They are not backed up until then.
+    /// The folders that were moved and are switched on. One with no answer yet is not backed up until then.
     fn moved_folders(&self) -> Vec<MovedFolder> {
         Vec::new()
     }

@@ -142,6 +142,11 @@ impl Shell {
         self.tray_inputs.engine != EngineState::NotRunning
     }
 
+    /// The main window is on screen, not closed to the notification area. Without a window (tests, tooling): yes.
+    pub fn main_is_visible(&self) -> bool {
+        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible)
+    }
+
     pub fn new(actions: Arc<dyn ShellActions>, platform: Arc<dyn Platform>, wiring: Wiring) -> Shell {
         let app = AppMachine::for_session(actions.session());
         let window_kind = surfaces::kind_for(&app.screen());

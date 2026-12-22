@@ -121,6 +121,8 @@ pub struct GlobalStatus {
     pub sync_problems: u32,
     /// Backup items that failed.
     pub backup_problems: u32,
+    /// Folders that were moved and are not backed up until the person says which one to back up.
+    pub backup_unanswered: u32,
     /// `Some`: there is no connection, and this is how old the list is.
     pub offline: Option<ListedAt>,
     pub loading: Option<Loading>,

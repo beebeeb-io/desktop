@@ -249,6 +249,9 @@ impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
             self.engine.first_listing(),
             chrono::Local::now(),
         );
+        if view.gate == EngineGate::Ready && view.start == Start::Running && !view.session_ended {
+            status.backup_unanswered = beebeeb_engine::backup::unanswered_folders();
+        }
         // macOS: Beebeeb turned off in Finder, from the reconciler's own published view (read without waiting). The
         // window shows Files only while the gate is Ready; the prompt follows it, and the engine's rings of the
         // reconciler's publishes make the window read this again (`shell::redraw`).

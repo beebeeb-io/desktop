@@ -69,7 +69,7 @@ fn a_failed_folder_read_is_a_failure_with_try_again_never_not_in_this_version() 
         name: "Documents".into(),
         on: true,
         items: Some(3),
-        moved_by_onedrive: None,
+        moved: None,
     }];
     source.retry_backups();
     assert!(
@@ -95,7 +95,7 @@ fn the_backup_step_offers_the_folders_the_read_found() {
         name: "Documents".into(),
         on: true,
         items: Some(3),
-        moved_by_onedrive: None,
+        moved: None,
     }];
     let (mut source, held) = backup_read_held(&engine);
     drop(held);

@@ -128,6 +128,8 @@ pub struct BackupsUi {
     stop_refusal: Option<&'static str>,
     /// The chosen folder a move to Trash was sent for and not answered yet: its answer goes to that folder's dialog.
     stop_sent: Option<String>,
+    /// The moved folder whose answer the person wants to change: its question is open again.
+    asking_again: Option<String>,
 }
 
 impl BackupsUi {
@@ -153,6 +155,7 @@ impl BackupsUi {
             stop_asks_password: false,
             stop_refusal: None,
             stop_sent: None,
+            asking_again: None,
         }
     }
 
@@ -174,6 +177,7 @@ impl BackupsUi {
     /// The window left the section: nothing stays open, the code is wiped.
     pub fn reset(&mut self) {
         self.page = Page::Section;
+        self.asking_again = None;
         self.close_dialog();
     }
 
@@ -242,9 +246,19 @@ impl BackupsUi {
 
     /// Which folder to back up, for a folder that was moved.
     pub fn choose_moved(&mut self, id: &str, where_it_is_now: bool) {
+        self.asking_again = None;
         if let Some(source) = &mut self.source {
             source.choose_moved(id, where_it_is_now);
         }
+    }
+
+    /// Open the question about a moved folder again (`Some`), or leave its answer as it is.
+    pub fn ask_moved_again(&mut self, id: Option<&str>) {
+        self.asking_again = id.map(str::to_string);
+    }
+
+    pub(crate) fn asks_again(&self, id: &str) -> bool {
+        self.asking_again.as_deref() == Some(id)
     }
 
     /// "Back this up anyway" on one skipped folder.
@@ -724,7 +738,8 @@ impl BackupsUi {
 /// waits (`engine_host::backups`).
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::ui::settings_shell::report_depth(s);
-    let open = routed(s);
+    // Nobody looks at a window that is closed to the notification area: nothing is read again for it.
+    let open = routed(s) && s.shell.main_is_visible();
     let ui = &mut s.backups;
     if ui.focus_password && ui.dialog.as_ref().is_some_and(|d| matches!(d, Dialog::DeleteDevice(_))) {
         ui.focus_password = false;

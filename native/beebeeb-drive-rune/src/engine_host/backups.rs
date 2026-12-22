@@ -138,6 +138,14 @@ pub trait BackupsEngine: DevicesEngine + Send + Sync + 'static {
     fn pass_running(&self) -> bool;
     /// A "Back up now" is waiting for the runner's next tick. Never waits.
     fn pass_requested(&self) -> bool;
+    /// Why no pass runs now although sync does, and what ends that. Never waits.
+    fn paused(&self) -> Option<&'static str> {
+        None
+    }
+    /// Beebeeb cannot be reached now. Never waits.
+    fn offline(&self) -> bool {
+        false
+    }
     /// Ask the runner for a pass now (`scheduler::request_pass_now`). Never waits. Does nothing while sync is not
     /// running: no runner would ever clear the ask.
     fn request_pass(&self);
@@ -220,6 +228,19 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
     }
     fn sync_running(&self) -> bool {
         self.view().start == beebeeb_engine::sync_view::Start::Running
+    }
+    fn paused(&self) -> Option<&'static str> {
+        use beebeeb_engine::power::PausedFor;
+        if self.view().paused {
+            return Some("They go on when you resume sync.");
+        }
+        Some(match beebeeb_engine::power::current()? {
+            PausedFor::BatterySaver => "They go on when battery saver is off.",
+            PausedFor::Metered => "They go on when the network isn't metered.",
+        })
+    }
+    fn offline(&self) -> bool {
+        self.view().offline
     }
     fn nested_words(&self, key: &str) -> Option<String> {
         self.switch_on_refused(key).map(|refused| refused.words())
@@ -307,6 +328,8 @@ pub struct EngineBackupsSource<E: BackupsEngine> {
     held: Option<BackupsOverview>,
     /// What waits and what could not be backed up, for the same account. `None`: not read yet.
     uploads: Option<BackupsUploads>,
+    /// The last read of them failed: what is held may be old, so it never says "Backed up".
+    uploads_failed: bool,
     uploads_at: Option<Instant>,
     /// A read of them alone is out.
     uploads_reading: bool,
@@ -347,6 +370,7 @@ impl<E: BackupsEngine> EngineBackupsSource<E> {
             pending: Arc::default(),
             held: None,
             uploads: None,
+            uploads_failed: false,
             uploads_at: None,
             uploads_reading: false,
             choosing: Default::default(),
@@ -425,19 +449,20 @@ impl<E: BackupsEngine> EngineBackupsSource<E> {
         sent
     }
 
-    /// Take in what waits and what could not be backed up; whether it changed. After a read that failed
-    /// nothing is known of it: the card then never says "Backed up".
+    /// Take in what waits and what could not be backed up; whether it changed. After a read that failed the last known
+    /// stays, and the card never says "Backed up".
     fn took_uploads(&mut self, read: Result<BackupsUploads, BackupsError>) -> bool {
         self.uploads_at = Some(Instant::now());
+        let failed_before = std::mem::replace(&mut self.uploads_failed, read.is_err());
         match read {
             Ok(uploads) => {
-                let changed = self.uploads.as_ref() != Some(&uploads);
+                let changed = failed_before || self.uploads.as_ref() != Some(&uploads);
                 self.uploads = Some(uploads);
                 changed
             }
             Err(error) => {
                 log(format!("backups: what waits was not read ({})", error.kind()));
-                self.uploads.take().is_some()
+                !failed_before
             }
         }
     }
@@ -491,15 +516,20 @@ impl<E: BackupsEngine> EngineBackupsSource<E> {
             .not_backed_up
             .iter()
             .filter_map(|item| {
-                let mut place: Vec<&str> = vec![on.get(item.folder.as_str())?];
-                place.extend(item.path.split('/'));
+                let folder = on.get(item.folder.as_str())?.to_string();
+                let mut place: Vec<&str> = item.path.split('/').collect();
                 let name = place.pop()?.to_string();
+                // Where in the folder comes last: a row that is too narrow cuts it, never the reason.
+                let why = match place.is_empty() {
+                    true => item.why.to_string(),
+                    false => format!("{} \u{00B7} in {}", item.why, place.join(" \u{203a} ")),
+                };
                 Some(NotBackedUp {
                     id: format!("{ITEM}{}\n{}", item.folder, item.path),
-                    kind: kind_of(&name),
+                    kind: if item.is_folder { FileKind::Folder } else { kind_of(&name) },
                     name,
-                    folder: place.join(" \u{203a} "),
-                    why: item.why.to_string(),
+                    folder,
+                    why,
                     excluded: false,
                 })
             })
@@ -543,6 +573,28 @@ fn follows(ask: &Ask) -> (Option<String>, Option<String>, bool) {
 /// "3 files", "1 file".
 fn files_words(n: u64) -> String {
     format!("{} {}", thousands(n), if n == 1 { "file" } else { "files" })
+}
+
+/// "3 items", "1 item": a folder that could not be backed up counts as one.
+fn items_words(n: u64) -> String {
+    format!("{} {}", thousands(n), if n == 1 { "item" } else { "items" })
+}
+
+/// "12 files and 1 folder" that are only online, and how many that is. `None`: nothing is.
+fn online_only(files: u64, folders: u64) -> Option<(String, u64)> {
+    let folders_words = format!("{} {}", thousands(folders), if folders == 1 { "folder" } else { "folders" });
+    let words = match (files, folders) {
+        (0, 0) => return None,
+        (_, 0) => files_words(files),
+        (0, _) => folders_words,
+        _ => format!("{} and {folders_words}", files_words(files)),
+    };
+    Some((words, files + folders))
+}
+
+/// "only online in OneDrive"; another cloud's folder is not called OneDrive's.
+fn only_online(in_onedrive: bool) -> &'static str {
+    if in_onedrive { "only online in OneDrive" } else { "only online" }
 }
 
 /// Which picture a file's row carries, from its name.
@@ -610,6 +662,13 @@ fn run<E: BackupsEngine>(engine: &E, answers: &mpsc::Sender<Answer>, job: Job) {
         Some((Ok(()), _)) => engine.request_pass(),
         Some((Err(error), words)) => {
             log(format!("backups: an answer was not kept ({})", error.kind()));
+            // An answer that would back a folder up twice names the other folder, as a switch does.
+            let words = match (&ask, error) {
+                (Ask::Choose(_, key, _), BackupsError::Nested) => {
+                    engine.nested_words(key).filter(|_| still_for(engine, &account)).map_or(words, kept)
+                }
+                _ => words,
+            };
             let _ = answers.send(Answer::Refused { generation, words });
         }
         None => {}
@@ -717,6 +776,7 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
             self.seen = now;
             self.held = None;
             self.uploads = None;
+            self.uploads_failed = false;
             self.uploads_at = None;
             self.uploads_reading = false;
             self.choosing.clear();
@@ -738,7 +798,7 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                 self.ask_read();
             }
         }
-        pumped.busy |= running || self.engine.pass_requested();
+        pumped.busy |= running || (self.engine.pass_requested() && self.engine.paused().is_none());
         while let Ok(answer) = self.inbox.try_recv() {
             match answer {
                 Answer::Read {
@@ -840,8 +900,18 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
 
     fn read_again(&mut self) {
         self.refused = None;
+        if self.offline() {
+            self.engine.request_pass();
+        }
         self.ask_read();
         self.devices.opened();
+    }
+
+    fn offline(&self) -> bool {
+        self.engine.offline()
+            && self.engine.sync_running()
+            && self.engine.paused().is_none()
+            && self.rows().any(|row| self.effective_on(row))
     }
 
     fn devices_note(&self) -> Option<&'static str> {
@@ -888,7 +958,8 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
         if self.held().is_none() {
             return plain("Backups", concat!("Reading ", beebeeb_engine::device_word!(), "'s backup."), false);
         }
-        if self.engine.pass_running() || self.engine.pass_requested() {
+        let paused = self.engine.paused();
+        if self.engine.pass_running() || (self.engine.pass_requested() && paused.is_none()) {
             return plain("Backing up", "Beebeeb is checking your folders for changes.", false);
         }
         let on: Vec<&&BackupFolderRow> = rows.iter().filter(|row| self.effective_on(row)).collect();
@@ -915,40 +986,56 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
             return plain("Backups", concat!("Reading ", beebeeb_engine::device_word!(), "'s backup."), false);
         }
         // A moved folder is not backed up before the person says which one: it never starts on its own.
-        let asked: Vec<&str> = on
-            .iter()
-            .filter(|row| row.state == FolderState::Waiting)
-            .map(|row| row.name.as_str())
-            .collect();
+        // Each line fits beside the button.
+        let asked: Vec<&str> = on.iter().filter(|row| row.asks_which()).map(|row| row.name.as_str()).collect();
         if !asked.is_empty() {
+            let sub = match asked.as_slice() {
+                [one] => format!("{one} has moved and isn't backed up until you choose below."),
+                more => format!("{} folders have moved and aren't backed up until you choose below.", more.len()),
+            };
             return plain(
                 "Choose which folder to back up",
-                &format!("Moved: {}. Not backed up until you choose below.", asked.join(", ")),
-                asked.len() < on.len(),
+                &sub,
+                asked.len() < on.len() && paused.is_none(),
             );
         }
         let (waiting, failed) = self.left();
-        let online_only: u64 = on.iter().map(|row| self.uploads_of(&row.key).online_only).sum();
-        let first = on.iter().any(|row| row.last_pass_at_ms.is_none());
-        if on.iter().any(|row| self.uploads_of(&row.key).not_looked_at) {
-            return plain(
-                "Couldn't check your folders",
-                "Beebeeb tries again by itself. What changed since the last backup may not be backed up yet.",
-                true,
-            );
+        let waits = format!(
+            "{} {} to be backed up",
+            files_words(waiting),
+            if waiting == 1 { "waits" } else { "wait" }
+        );
+        // Nothing is read or sent until the pause ends, whatever was asked for.
+        if let Some(until) = paused {
+            let sub = if waiting > 0 { format!("{until} {waits}.") } else { until.to_string() };
+            return plain("Backups are paused", &sub, false);
+        }
+        let online: Vec<(FolderUploads, bool)> =
+            on.iter().map(|row| (self.uploads_of(&row.key), row.in_onedrive)).collect();
+        let never: Vec<_> = on.iter().filter(|row| row.last_pass_at_ms.is_none()).collect();
+        if online.iter().any(|(left, _)| left.not_looked_at) {
+            let sub = if waiting > 0 {
+                format!("{waits}. Beebeeb tries again by itself.")
+            } else {
+                "Beebeeb tries again by itself. New changes may not be backed up yet.".to_string()
+            };
+            return plain("Couldn't check your folders", &sub, true);
         }
         if waiting > 0 {
-            let mut sub = format!(
-                "{} {} to be backed up",
-                files_words(waiting),
-                if waiting == 1 { "waits" } else { "wait" }
-            );
+            let mut sub = waits;
             if failed > 0 {
                 sub.push_str(&format!(" \u{00B7} {} couldn't be", thousands(failed)));
             }
             return plain("Not everything is backed up yet", &sub, true);
         }
-        if first {
+        if !never.is_empty() && never.iter().all(|row| row.passed_before) {
+            return plain(
+                "Your folders are not checked yet",
+                "Beebeeb looks through them soon. Back up now starts it sooner.",
+                true,
+            );
+        }
+        if !never.is_empty() {
             return plain(
                 "Waiting for the first backup",
                 "It starts on its own. Back up now starts it sooner.",
@@ -965,16 +1052,26 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
         if failed > 0 {
             return plain(
                 "Not everything is backed up",
-                &format!("{} couldn't be backed up. See why below.", files_words(failed)),
+                &format!("{} couldn't be backed up. See why below.", items_words(failed)),
                 true,
             );
         }
-        if online_only > 0 {
+        let missing = || online.iter().filter(|(left, _)| left.online_files + left.online_folders > 0);
+        let (files, folders) = missing().fold((0, 0), |(files, folders), (left, _)| {
+            (files + left.online_files, folders + left.online_folders)
+        });
+        if let Some((what, n)) = online_only(files, folders) {
+            let (are, were) = if n == 1 { ("is", "wasn't") } else { ("are", "weren't") };
+            let place = only_online(missing().all(|(_, in_onedrive)| *in_onedrive));
             return plain(
                 "Not everything is backed up",
-                &beebeeb_engine::backup::kfm::not_local_note(online_only),
+                &format!("{what} {are} {place} and {were} backed up."),
                 true,
             );
+        }
+        // What waits could not be read again: nothing is claimed.
+        if self.uploads_failed {
+            return plain("Backups", concat!("Couldn't read ", beebeeb_engine::device_word!(), "'s backup just now."), true);
         }
         // The oldest of the folders' last passes: every folder that is on was passed at least this recently.
         let oldest = on.iter().filter_map(|row| row.last_pass_at_ms).min();
@@ -1021,7 +1118,15 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                 if folder.on {
                     let left = self.uploads_of(&row.key);
                     let mut parts: Vec<String> = Vec::new();
-                    if row.state == FolderState::Waiting {
+                    let from = row.moved.as_ref().and_then(|moved| {
+                        Some(match (moved.answer?, moved.by_onedrive) {
+                            (KnownFolderSource::OneDrive, true) => "from OneDrive",
+                            (KnownFolderSource::OneDrive, false) => "from where it is now",
+                            (KnownFolderSource::Default, _) => "from its old place",
+                        })
+                    });
+                    parts.extend(from.map(str::to_string));
+                    if row.asks_which() {
                         parts.push("not backed up until you choose".into());
                     } else if left.waiting > 0 {
                         parts.push(format!("{} waiting to back up", thousands(left.waiting)));
@@ -1029,11 +1134,15 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                     if left.failed > 0 {
                         parts.push(format!("{} couldn't be backed up", thousands(left.failed)));
                     }
-                    if left.online_only > 0 {
-                        parts.push(format!("{} only online in OneDrive", thousands(left.online_only)));
+                    if let Some((what, _)) = online_only(left.online_files, left.online_folders) {
+                        parts.push(format!("{what} {}", only_online(row.in_onedrive)));
                     }
-                    if row.state != FolderState::Waiting && left.waiting == 0 {
-                        parts.extend(folder.last_backup.take());
+                    if !row.asks_which() && left.waiting == 0 {
+                        parts.push(match folder.last_backup.take() {
+                            Some(last) => last,
+                            None if row.passed_before => "not checked yet".into(),
+                            None => "waiting to back up".into(),
+                        });
                     }
                     if !parts.is_empty() {
                         folder.last_backup = Some(parts.join(" \u{00B7} "));
@@ -1076,21 +1185,25 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
     /// "Everything else is backed up" only when that is so.
     fn all_else_backed_up(&self) -> bool {
         self.uploads.is_some()
+            && !self.uploads_failed
             && self.left().0 == 0
             && !self.engine.pass_running()
             && !self.engine.pass_requested()
             && self.rows().filter(|row| self.effective_on(row)).all(|row| {
                 let left = self.uploads_of(&row.key);
-                row.state == FolderState::On && row.last_pass_at_ms.is_some() && left.online_only == 0 && !left.not_looked_at
+                row.state == FolderState::On
+                    && row.last_pass_at_ms.is_some()
+                    && left.online_files + left.online_folders == 0
+                    && !left.not_looked_at
             })
     }
 
     /// The engine tries most of these again at every pass, so it never says it stopped trying.
     fn not_backed_up_words(&self) -> &'static str {
         if self.all_else_backed_up() {
-            "These aren't in your backup, each with why. Everything else is backed up."
+            "The latest version of these isn't in your backup. Everything else is backed up."
         } else {
-            "These aren't in your backup, each with why."
+            "The latest version of these isn't in your backup."
         }
     }
 
@@ -1105,6 +1218,7 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                     by_onedrive: moved.by_onedrive,
                     now: moved.now.clone(),
                     default: moved.default.clone(),
+                    answer: moved.answer.map(|answer| answer == KnownFolderSource::OneDrive),
                     asked: self.choosing.contains(&row.key),
                 })
             })

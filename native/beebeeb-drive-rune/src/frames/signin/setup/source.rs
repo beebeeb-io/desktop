@@ -145,7 +145,7 @@ pub struct Folder {
     pub summary: String,
     /// On by default (Desktop, Documents, Pictures).
     pub on: bool,
-    /// It was moved (OneDrive does that), and nobody said yet which of the two to back up.
+    /// It was moved (OneDrive does that), and which of the two to back up.
     pub moved: Option<Moved>,
 }
 
@@ -154,6 +154,9 @@ pub struct Folder {
 pub struct Moved {
     /// OneDrive moved it; else the person or a policy did.
     pub by_onedrive: bool,
+    /// Where it is now, and where it was before.
+    pub now: String,
+    pub default: String,
     /// `true`: the folder where it is now, with its files. `false`: the one in its default place. `None`: not answered.
     pub choice: Option<bool>,
 }
@@ -309,6 +312,8 @@ pub trait SetupSource {
     }
     /// Try again after a failed read of step 3's folders.
     fn retry_backups(&mut self) {}
+    /// Step 3 is shown now: its folders are read again (OneDrive can have moved one since setup opened).
+    fn backups_shown(&mut self) {}
     /// Try again after a failed read of step 4's preview setting.
     fn retry_previews(&mut self) {}
     /// Whether the first run still has to ask for the sync folder, and what it suggests.

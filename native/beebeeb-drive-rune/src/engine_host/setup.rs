@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::setup_api::{LostFolderRefused, SetupRefused};
 use beebeeb_engine::app::{CredentialStores, Engine, SyncStart, SyncStartRefused};
+use beebeeb_engine::app::backups_api::MovedQuestion;
 use beebeeb_engine::config::{DesktopConfig, KnownFolderSource};
 use beebeeb_engine::signin::gate::GateState;
 use beebeeb_engine::sync_folder_rule::SyncFolderRefused;
@@ -352,6 +353,11 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     fn choose_backup_source(&self, _session: SessionGeneration, _key: &str, _choice: KnownFolderSource) -> bool {
         false
     }
+    /// The known folder `key` was moved and nobody said which one to back up, so it is not backed up though it is on.
+    /// BLOCKS.
+    fn backup_waits_for_an_answer(&self, _key: &str) -> bool {
+        false
+    }
     /// Whether this engine reads step 3's folders at all (the real one does; a fake that does not asks nothing).
     fn reads_backup_choices(&self) -> bool {
         false
@@ -450,8 +456,8 @@ pub struct BackupChoice {
     pub name: String,
     pub on: bool,
     pub items: Option<u64>,
-    /// It was moved and which folder to back up is not said yet: whether OneDrive moved it.
-    pub moved_by_onedrive: Option<bool>,
+    /// It was moved: its two places, and which one the person said to back up, if they did.
+    pub moved: Option<MovedQuestion>,
 }
 
 /// The folders step 3 starts switched on (the board: Desktop, Documents, Pictures).
@@ -516,7 +522,7 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
                         name: row.name.to_string(),
                         on: row.on || BACKUP_DEFAULT_ON.contains(&row.key.as_str()),
                         items: row.items,
-                        moved_by_onedrive: row.moved.map(|moved| moved.by_onedrive),
+                        moved: row.moved,
                     })
                     .collect()
             })
@@ -527,6 +533,9 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     }
     fn choose_backup_source(&self, session: SessionGeneration, key: &str, choice: KnownFolderSource) -> bool {
         self.choose_backup_source_for(session, key, choice).is_ok()
+    }
+    fn backup_waits_for_an_answer(&self, key: &str) -> bool {
+        Engine::backup_waits_for_an_answer(self, key)
     }
     fn reads_backup_choices(&self) -> bool {
         true
@@ -909,6 +918,10 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
         self.read_backups();
     }
 
+    fn backups_shown(&mut self) {
+        self.read_backups();
+    }
+
     /// The first-run window has no way to a setting yet (the main window's settings open after it): the rows of
     /// "You're set up" are values.
     fn opens_settings(&self) -> bool {
@@ -1159,9 +1172,11 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                     crate::source::count_items(i64::try_from(n).unwrap_or(i64::MAX))
                 }),
                 on: choice.on,
-                moved: choice.moved_by_onedrive.map(|by_onedrive| Moved {
-                    by_onedrive,
-                    choice: None,
+                moved: choice.moved.as_ref().map(|moved| Moved {
+                    by_onedrive: moved.by_onedrive,
+                    now: moved.now.clone(),
+                    default: moved.default.clone(),
+                    choice: moved.answer.map(|answer| answer == KnownFolderSource::OneDrive),
                 }),
             })
             .collect()
@@ -1190,7 +1205,12 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
             .backups
             .iter()
             .filter(|choice| folders.contains(&choice.name))
-            .map(|choice| (choice.key.clone(), self.moved_answers.get(&choice.key).copied()))
+            .map(|choice| {
+                // An answer that stands already is not given again: that would start its backup over.
+                let stands = choice.moved.as_ref().and_then(|moved| moved.answer);
+                let answer = self.moved_answers.get(&choice.key).copied().filter(|answer| Some(*answer) != stands);
+                (choice.key.clone(), answer)
+            })
             .collect();
         let not_done = Outcome {
             switch: Switch::Backup,
@@ -1204,6 +1224,8 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
                 let start = |(key, answer): &(String, Option<KnownFolderSource>)| {
                     answer.is_none_or(|choice| engine.choose_backup_source(session, key, choice))
                         && engine.switch_backup_on(key)
+                        // OneDrive moved it a moment ago: it is on and not backed up, so it is not said to be.
+                        && !engine.backup_waits_for_an_answer(key)
                 };
                 // Every folder is tried: one that fails does not keep the others off.
                 let started = keys.iter().filter(|folder| start(folder)).count();
