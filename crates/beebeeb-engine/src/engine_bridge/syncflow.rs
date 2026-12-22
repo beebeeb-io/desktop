@@ -988,6 +988,13 @@ async fn sync_tick_pull(
                     // (`ask_owed_trash_list`); the ticks until then pull and send as always. The try stands only when
                     // the server answers this session now: a dead network looks like a slow list (both time out), and
                     // a server that is down refuses everything.
+                    if bridge.is_stopping() {
+                        // The stop (a quit, a lock) cut the list short: no failed try and no back-off.
+                        if settling_try {
+                            bridge.db().trash_list_try_failed(unix_now_secs(), false)?;
+                        }
+                        return Err(e);
+                    }
                     if settling_try && offline {
                         bridge.db().trash_list_was_offline()?;
                     } else if settling_try {
