@@ -168,9 +168,11 @@ pub fn card(pending: &Pending, cx: &mut Cx<State>) -> El {
         body.push(kit::label(format!("discard-switch-name-{index}"), name, type_::BODY, t.text).wrap());
     }
     body.push(kit::label("discard-switch-kept", &words.kept, type_::BODY, t.text_secondary).wrap());
-    let cancel = settings_dialog::button(0, words.cancel, Weight::Quiet, &t)
-        .default_button()
-        .on_press(|_s: &mut State| CONFIRMATION.cancel());
+    let cancel = banner::pressable(
+        settings_dialog::button(0, words.cancel, Weight::Quiet, &t),
+        |_: &mut State, _: &mut Tx| CONFIRMATION.cancel(),
+    )
+    .default_button();
     // Enter is Cancel's, except on this button itself, focused.
     let confirm = settings_dialog::button_danger(1, words.confirm, &t);
     let confirm = banner::pressable(confirm, |s: &mut State, _: &mut Tx| {

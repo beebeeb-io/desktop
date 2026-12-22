@@ -105,11 +105,10 @@ fn on_this_pc(item: &DriveItem) -> &'static str {
 
 fn done(index: usize, t: &Theme) -> El {
     row().center_y().justify_end().child(
-        button::outline_button(&format!("btn-{index}"), "Done", None, t)
+        banner::pressable(button::outline_button(&format!("btn-{index}"), "Done", None, t), State::close_dialog)
             .default_button()
             // The keyboard arrives here, never on Restore or Version history.
-            .autofocus()
-            .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_dialog(tx)),
+            .autofocus(),
     )
 }
 

@@ -939,7 +939,7 @@ fn window_with(s: &State, cx: &mut Cx<State>, ui: &Ui, view: &SheetView, shown: 
     );
     // What is open over the workbook (About, the command search, the question before leaving) is drawn here as over a
     // document: without it About opened a card nobody could see, which then held the keys.
-    if let Some(over) = viewers::office_over::over(ui, &t) {
+    if let Some(over) = viewers::office_over::over(ui, cx, &t) {
         under = under.child(over);
     }
     if let Some(words) = &ui.toast {

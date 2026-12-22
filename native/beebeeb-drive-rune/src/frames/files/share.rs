@@ -431,10 +431,12 @@ pub fn view(s: &State, share: &Share, t: &Theme) -> El {
 
     let foot = col()
         .child(
-            button::button(button::keys("btn-0"), "Copy link", Some(&icons::LINK), button::Variant::Primary, button::Size::Md, button::ButtonState::Enabled, t)
-                .w_full()
-                .default_button()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_copy_link(tx)),
+            banner::pressable(
+                button::button(button::keys("btn-0"), "Copy link", Some(&icons::LINK), button::Variant::Primary, button::Size::Md, button::ButtonState::Enabled, t)
+                    .w_full(),
+                State::share_copy_link,
+            )
+            .default_button(),
         )
         .child(
             // Enter on a focused button presses THAT button, never the default one (the Files

@@ -15,7 +15,7 @@ use std::fmt;
 
 use beebeeb_office_protocol::office::EditOp;
 
-use rune::{Align, Color, El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{Align, Color, Cx, El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text_input};
 
 use crate::frames::office::edit::palette::{self, Run};
 use crate::frames::office::edit::save::{self, Seen, Sent};
@@ -971,8 +971,13 @@ fn licence(back: &str, t: &Theme) -> El {
 }
 
 /// What is open over the document, if anything.
-pub fn over(ui: &Ui, t: &Theme) -> Option<El> {
+pub fn over(ui: &Ui, cx: &mut Cx<State>, t: &Theme) -> Option<El> {
     let back = doc_key(&ui.file.name);
+    if matches!(ui.office.over, Some(Over::Conflict(_))) {
+        // This question opens by itself, while the person types: the keyboard is on no button, so the next Enter or
+        // Space of the document answers nothing (the text editor's question has web focus for the same reason).
+        cx.web_focus();
+    }
     Some(match ui.office.over.as_ref()? {
         Over::Conflict(other) => conflict(ui.file.version, other, t),
         Over::Palette(p) => palette(ui, p, back, t),
@@ -1019,19 +1024,24 @@ pub fn no_editor(t: &Theme) -> El {
                 .gap(scale::space::S8)
                 .mt(8.0)
                 .child(
-                    button(keys("empty-add"), "Try again", None, Variant::Secondary, Size::Md, ButtonState::Enabled, t).on_press(|s: &mut State| {
-                        if let Some(ui) = super::ui(s) {
-                            ui.retry();
-                        }
-                    }),
+                    banner::pressable(
+                        button(keys("empty-add"), "Try again", None, Variant::Secondary, Size::Md, ButtonState::Enabled, t),
+                        |s: &mut State, _: &mut Tx| {
+                            if let Some(ui) = super::ui(s) {
+                                ui.retry();
+                            }
+                        },
+                    ),
                 )
                 .child(
-                    button(keys("empty-btn-1"), "Open in another app\u{2026}", None, Variant::Ghost, Size::Md, ButtonState::Enabled, t)
-                    .on_press(|s: &mut State| {
-                        if let Some(ui) = super::ui(s) {
-                            ui.intent(Intent::OpenInAnotherApp);
-                        }
-                    }),
+                    banner::pressable(
+                        button(keys("empty-btn-1"), "Open in another app\u{2026}", None, Variant::Ghost, Size::Md, ButtonState::Enabled, t),
+                        |s: &mut State, _: &mut Tx| {
+                            if let Some(ui) = super::ui(s) {
+                                ui.intent(Intent::OpenInAnotherApp);
+                            }
+                        },
+                    ),
                 ),
         );
     col()
@@ -1210,9 +1220,11 @@ fn insert_foot(ok: &'static str, on_ok: fn(&mut State), t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            crate::ui::settings_dialog::button(0, ok, Weight::Primary, t)
-                .default_button()
-                .on_press(on_ok),
+            banner::pressable(
+                crate::ui::settings_dialog::button(0, ok, Weight::Primary, t),
+                move |s: &mut State, _: &mut Tx| on_ok(s),
+            )
+            .default_button(),
         )
         // Enter on the focused Cancel is Cancel's, never Insert's (the document's window has no web focus).
         .child(banner::pressable(
