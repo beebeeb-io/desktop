@@ -1165,41 +1165,13 @@ pub(super) fn db_placeholder_path(
         }
     };
 
-    match safe_join_under_root(&sync_root, &entry.path) {
+    match crate::stored_path::path_under(&sync_root, &entry.path) {
         Some(p) => Some(p),
         None => {
             tracing::warn!(file_id = %file_id, "size-resolve fallback: rejecting unsafe/empty relative path");
             None
         }
     }
-}
-
-/// Join a server-relative, '/'-separated `rel_path` onto `sync_root`, returning
-/// the on-disk path ONLY if it is provably contained under the root. Pure +
-/// unit-testable (no CF / DB state). Mirrors `populate_placeholders`'
-/// `trim_matches('/')` → `replace('/', MAIN_SEPARATOR)` mapping, but rejects:
-///   - an empty rel path (would resolve to the root itself),
-///   - any segment that is empty, `.`, or `..` (traversal),
-///
-/// then re-checks lexical containment as belt-and-suspenders. Returns `None` on
-/// any rejection so the caller falls through to Tier-2 (visible error).
-fn safe_join_under_root(sync_root: &std::path::Path, rel_path: &str) -> Option<std::path::PathBuf> {
-    let rel = rel_path.trim_matches('/');
-    if rel.is_empty() {
-        return None;
-    }
-    if rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
-        return None;
-    }
-    let native_rel = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
-    let candidate = sync_root.join(&native_rel);
-    // The joined path must still be under the sync root. We compare lexically
-    // (we avoid canonicalize() — it would resolve the placeholder's reparse
-    // point; the per-segment check above already blocks traversal).
-    if !candidate.starts_with(sync_root) {
-        return None;
-    }
-    Some(candidate)
 }
 
 // ── Upload triggers — Cloud Files NOTIFY callbacks ───────────────

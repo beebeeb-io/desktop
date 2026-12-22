@@ -2195,7 +2195,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             // disk, and the rename of its row is queued as on a Mac.
             let on_disk = self.local(|db, sync_root| {
                 let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
-                if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::windows_allows(&entry.path) {
+                if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::has_place_on_windows(&entry.path) {
                     return Ok(false);
                 }
                 file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;

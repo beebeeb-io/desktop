@@ -345,11 +345,13 @@ pub fn system_role_changed(db: &StateDb, file_id: &str) {
         let flagged = db
             .backups_roots()
             .is_ok_and(|roots| roots.iter().any(|(id, _)| id == file_id));
-        let (root, files) = tree_on_disk(db, &sync_root, &row.path);
+        let rows = tree_rows(db, &row.path);
         let spawned = std::thread::Builder::new()
             .name("backups-read-only".into())
             .spawn(move || {
-                apply_read_only(&root, &files, flagged);
+                if let Some((root, files)) = tree_on_disk(&sync_root, &row.path, &rows) {
+                    apply_read_only(&root, &files, flagged);
+                }
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "backup protection: the read-only state could not be applied; the next start does");
@@ -364,27 +366,40 @@ pub fn system_role_changed(db: &StateDb, file_id: &str) {
 /// when `flagged`, both taken away when not (the role was cleared). Returns how many files changed.
 #[cfg(target_os = "windows")]
 pub fn apply_tree_read_only(db: &StateDb, sync_root: &Path, root_rel: &str, flagged: bool) -> usize {
-    let (root, files) = tree_on_disk(db, sync_root, root_rel);
+    let Some((root, files)) = tree_on_disk(sync_root, root_rel, &tree_rows(db, root_rel)) else {
+        return 0;
+    };
     apply_read_only(&root, &files, flagged)
 }
 
-/// The root folder of the tree at `root_rel` on disk, and where each row under it is on disk.
+/// The state DB paths at or under `root_rel`.
 #[cfg(target_os = "windows")]
-fn tree_on_disk(db: &StateDb, sync_root: &Path, root_rel: &str) -> (PathBuf, Vec<PathBuf>) {
-    let root_rel = root_rel.trim_matches('/');
-    let on_disk =
-        |rel: &str| crate::engine_bridge::local_file_path_under_sync_root(sync_root, rel.trim_matches('/')).ok();
-    let root = on_disk(root_rel).unwrap_or_else(|| sync_root.join(root_rel));
-    let rows = db.paths_at_or_under(root_rel).unwrap_or_else(|error| {
+fn tree_rows(db: &StateDb, root_rel: &str) -> Vec<String> {
+    db.paths_at_or_under(root_rel.trim_matches('/')).unwrap_or_else(|error| {
         tracing::warn!(%error, "backup protection: the Backups tree's rows could not be read");
         Vec::new()
-    });
+    })
+}
+
+/// The root folder of the tree at `root_rel` on disk, and where each of its `rows` ([`tree_rows`]) is on disk. `None` when the root has
+/// no place of its own there. A row whose folder reaches another place (a link) is left out: nothing outside the tree
+/// changes.
+#[cfg(target_os = "windows")]
+fn tree_on_disk(sync_root: &Path, root_rel: &str, rows: &[String]) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let root_rel = root_rel.trim_matches('/');
+    let root = crate::name_alias::reclaim_place(sync_root, root_rel)?;
+    // Each folder is looked up once.
+    let mut dirs = crate::name_alias::CheckedDirs::new(sync_root);
+    let mut on_disk = |rel: &str| {
+        let path = crate::stored_path::path_under(sync_root, rel)?;
+        matches!(dirs.check(path.parent()?), Ok(None)).then_some(path)
+    };
     let files = rows
         .iter()
         .filter(|rel| rel.trim_matches('/') != root_rel)
         .filter_map(|rel| on_disk(rel))
         .collect();
-    (root, files)
+    Some((root, files))
 }
 
 /// [`apply_tree_read_only`] on paths already read. A folder, or a row with nothing on disk yet (the

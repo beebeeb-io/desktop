@@ -3,12 +3,11 @@
 #[cfg(not(target_os = "macos"))]
 use super::*;
 
-/// Off macOS a failed re-snapshot ends the tick with an error (`after_failed_snapshot` lets the tick go on only on
-/// macOS), and the runner runs its queue step only after a tick that returned `Ok`. A heal that asked for its snapshot
-/// on every tick therefore stopped every upload, download and delete on this PC while the snapshot kept failing; it now
-/// waits between two requests (`StateDb::envelope_heal_list_due`). The rule this pins: a pending heal must not keep the
-/// tick from reaching the ops pull. Within five ticks whose snapshot fails, at least one returns `Ok` and has
-/// pulled the ops from the kept cursor; the heal stays pending (it is marked done only after a good snapshot).
+/// A snapshot that keeps failing for a reason waiting does not cure (an endpoint that times out on a large tree) must
+/// not stop every upload, download and delete while a blocked or nameless row exists: the runner runs its queue step
+/// only after a tick that returned `Ok`. So a pending heal does not keep the tick from the ops pull. Within five ticks
+/// whose snapshot fails, at least one returns `Ok` and has pulled the ops from the kept cursor; the heal stays pending
+/// (it is marked done only after a good snapshot).
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn a_heal_whose_snapshot_keeps_failing_does_not_keep_the_tick_from_the_ops_pull() {

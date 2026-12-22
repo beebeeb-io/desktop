@@ -62,10 +62,20 @@ fn id_of(outcome: FinderWriteOutcome) -> Result<String, DriveError> {
     }
 }
 
+/// Refuse work inside a folder that has no path (its name could not be read): what is made there would be stored as an
+/// item of the top level.
+fn refuse_unplaced(folder: Option<&FileEntry>) -> Result<(), DriveError> {
+    match folder {
+        Some(folder) if folder.path.trim_matches('/').is_empty() => Err(DriveError::NotFound),
+        _ => Ok(()),
+    }
+}
+
 /// A name that is free in `parent` (case-insensitive, from the state), after every check a create has.
 fn checked_new_child(db: &StateDb, parent: Option<&FileEntry>, name: &str) -> Result<(String, String), DriveError> {
     let name = validate_name(name)?;
     refuse_if_shared_read_only(db, parent)?;
+    refuse_unplaced(parent)?;
     let rel = join_rel(&folder_rel(parent), &name);
     if backup_protect::protected_destination(db, &rel).is_some() {
         return Err(DriveError::ReadOnly);
@@ -238,7 +248,7 @@ pub fn refuse_anothers_place(
 /// Whether an entry that is not known to be `entry`'s is on disk at `rel`, or, in a folder that is there, at the place
 /// of one of the items in it.
 fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &str) -> Result<bool, DriveError> {
-    if !case_place::windows_allows(rel) {
+    if !case_place::has_place_on_windows(rel) {
         // Its own name, or a folder's above it: nothing can be there.
         return Ok(false);
     }
@@ -282,7 +292,7 @@ pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) ->
         return Ok(());
     }
     for (file_id, path) in db.local_rows_at_or_under(&entry.path).map_err(DriveError::db)? {
-        if !case_place::windows_allows(&path) {
+        if !case_place::has_place_on_windows(&path) {
             continue;
         }
         let Some(place) = EngineBridge::placeholder_path_under(sync_root, &path) else {
@@ -316,6 +326,7 @@ pub fn move_items(
     let target_rel = folder_rel(target);
     let target_id = target.map(|t| t.file_id.as_str());
     refuse_if_shared_read_only(db, target)?;
+    refuse_unplaced(target)?;
     let mut plan = Vec::new();
     let mut batch_names = std::collections::HashSet::new();
     for entry in entries {

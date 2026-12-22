@@ -340,33 +340,52 @@ pub(super) fn rel_under(sync_root: &Path, path: &Path) -> String {
 /// resolved full path into its children), so an op-driven create/move lands at
 /// the SAME path a fresh snapshot would produce.
 ///
-///   * `parent_id == None`            → "" (root child),
+///   * `parent_id == None`            → the top level,
 ///   * parent row present locally     → the parent's stored full `path` (its
 ///     leading slash trimmed so it composes cleanly as a prefix),
+///   * a parent this PC cannot place (a folder whose name cannot be read, or a
+///     folder under one) → [`ParentPath::NotPlaced`], and nothing is asked: the
+///     snapshot does not place it either,
 ///   * `parent_id == Some` but the parent row is NOT in the local mirror yet
-///     (the create/move arrived before its parent's create op landed) → "" for
-///     THIS tick AND a re-snapshot is requested, so the authoritative snapshot
-///     re-places the row under its correct prefix on the next tick rather than
-///     leaving it permanently mis-placed at the sync root.
-pub(super) fn parent_rel_path_by_id(bridge: &EngineBridge, parent_id: Option<&str>) -> String {
+///     (the create/move arrived before its parent's create op landed) →
+///     [`ParentPath::Unknown`] AND a re-snapshot is requested, so the
+///     authoritative snapshot places the row under its prefix on the next tick.
+pub(super) fn parent_rel_path_by_id(bridge: &EngineBridge, parent_id: Option<&str>) -> Result<ParentPath, EngineError> {
     let Some(pid) = parent_id.filter(|p| !p.is_empty()) else {
-        return String::new(); // root child — no prefix
+        return Ok(ParentPath::At(String::new())); // root child — no prefix
     };
-    match bridge.db().get_file(pid).ok().flatten() {
-        Some(parent) => parent.path.trim_start_matches('/').to_string(),
+    match bridge.db().get_file(pid)? {
+        Some(parent) if parent.path.trim_matches('/').is_empty() => Ok(ParentPath::NotPlaced),
+        Some(parent) => Ok(ParentPath::At(parent.path.trim_start_matches('/').to_string())),
+        None if bridge.is_not_placed(pid) => Ok(ParentPath::NotPlaced),
         None => {
-            // Parent not locally known — can't compute the prefix from the op
-            // alone. Schedule a re-snapshot so the next tick reconciles nesting
-            // authoritatively; a best-effort log keeps this observable.
-            if let Err(e) = bridge.db().request_resnapshot() {
-                tracing::warn!(error = %e, "sync_tick: could not request re-snapshot for unknown parent");
-            }
+            bridge.db().request_resnapshot()?;
             tracing::info!(
                 parent_id = %pid,
                 "sync_tick: op references a parent not in the local mirror; scheduling re-snapshot"
             );
-            String::new()
+            Ok(ParentPath::Unknown)
         }
+    }
+}
+
+/// Task 2413: where an op's row goes. A row is never put at the top level because its parent's path is not known.
+pub(super) enum ParentPath {
+    /// Under this path ("" is the top level).
+    At(String),
+    /// Under a folder this PC does not place: the row is not placed either.
+    NotPlaced,
+    /// Under a folder this PC does not hold yet: the re-snapshot that was asked for places it.
+    Unknown,
+}
+
+/// The parent path a held row keeps: the folders of its stored path, or, when it has none (its name could not be read
+/// before), its parent's.
+pub(super) fn kept_parent_path(bridge: &EngineBridge, held: &FileEntry) -> Result<ParentPath, EngineError> {
+    if held.path.is_empty() {
+        parent_rel_path_by_id(bridge, held.parent_id.as_deref())
+    } else {
+        Ok(ParentPath::At(existing_parent_rel_path(bridge, &held.file_id)))
     }
 }
 

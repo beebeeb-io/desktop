@@ -94,7 +94,7 @@ impl<C: CredentialStores> Engine<C> {
             let entry = file_ops::resolve(bridge.db(), id)?;
             if let Some(sync_root) = &sync_root {
                 // Renamed elsewhere since the caller looked: its entry may be on disk now.
-                if case_place::windows_allows(&entry.path) {
+                if case_place::has_place_on_windows(&entry.path) {
                     return Err(DriveError::Conflict);
                 }
                 queued::refuse_anothers_place(bridge.db(), sync_root, &entry, name)?;

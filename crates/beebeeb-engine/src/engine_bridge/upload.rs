@@ -1267,8 +1267,8 @@ impl EngineBridge {
             _ => None,
         };
         let target_path = renamed_path.as_deref().unwrap_or(queued_path);
-        let on_disk = local_file_path_under_sync_root(sync_root, target_path)?;
-        if !on_disk.is_file() {
+        // Task 2413: the server has the file already, so a path with no place here is no error (it would send it again).
+        if !local_file_path_under_sync_root(sync_root, target_path).is_ok_and(|on_disk| on_disk.is_file()) {
             return Ok(None);
         }
         Ok(Some(crate::state_db::UploadFinalization {

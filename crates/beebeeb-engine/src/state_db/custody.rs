@@ -322,13 +322,96 @@ impl StateDb {
             .optional()?
             .is_some())
     }
-    /// Task 2445: mark the envelope-heal migration as done.
+    /// Task 2445: mark the envelope-heal migration as done; the mark of its last try goes.
     pub fn mark_envelope_heal_done(&self) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES ('envelope_heal_2445', '1') ON CONFLICT(key) DO NOTHING",
             [],
         )?;
+        conn.execute(
+            "DELETE FROM sync_state
+              WHERE key IN ('name_heal_2446_retry', 'envelope_heal_2445_asks', 'envelope_heal_2445_next_at')",
+            [],
+        )?;
         Ok(())
+    }
+    /// Task 2446: the last try of the name repair that did not succeed, `None` when none was made. A value this build
+    /// cannot read counts as none.
+    pub fn name_heal_retry(&self) -> Result<Option<NameHealRetry>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::name_heal_retry_conn(&conn)
+    }
+    fn name_heal_retry_conn(conn: &Connection) -> Result<Option<NameHealRetry>> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = 'name_heal_2446_retry'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(retry) = stored.as_deref().and_then(NameHealRetry::parse) {
+            return Ok(Some(retry));
+        }
+        // 0.9.3 kept the same two under keys of its own.
+        let asks = Self::sync_state_i64(conn, "envelope_heal_2445_asks")?.unwrap_or(0);
+        let next_at = Self::sync_state_i64(conn, "envelope_heal_2445_next_at")?.unwrap_or(0);
+        Ok((asks > 0).then(|| NameHealRetry {
+            failures: u32::try_from(asks).unwrap_or(u32::MAX),
+            next_at,
+        }))
+    }
+    /// Task 2446: a snapshot of the name repair begins at `now`. Counted, with the time the next one may be asked for,
+    /// in the state database, so a restart keeps the wait. [`Self::mark_envelope_heal_done`] clears it.
+    pub fn note_name_heal_begun(&self, now: i64) -> Result<NameHealRetry> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let failures = Self::name_heal_retry_conn(&conn)?
+            .map_or(0, |retry| retry.failures)
+            .saturating_add(1);
+        let retry = NameHealRetry {
+            failures,
+            next_at: now.saturating_add(NameHealRetry::delay_secs(failures)),
+        };
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES ('name_heal_2446_retry', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("{}:{}", retry.failures, retry.next_at)],
+        )?;
+        Ok(retry)
+    }
+}
+
+/// Task 2446: the wait between two snapshots of the name repair that did not succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameHealRetry {
+    /// How many in a row began and did not succeed.
+    pub failures: u32,
+    /// The second from which the next one may be asked for.
+    pub next_at: i64,
+}
+
+impl NameHealRetry {
+    const FIRST_DELAY_SECS: i64 = 60;
+    const MAX_DELAY_SECS: i64 = 60 * 60;
+
+    /// One minute after the first, twice as long after each further one, at most an hour.
+    fn delay_secs(failures: u32) -> i64 {
+        let doublings = failures.saturating_sub(1).min(16);
+        (Self::FIRST_DELAY_SECS << doublings).min(Self::MAX_DELAY_SECS)
+    }
+
+    /// Whether the next one may be asked for at `now`. A mark further ahead than the longest wait was written by a
+    /// clock that has since been set back: it is not believed.
+    pub fn is_due(&self, now: i64) -> bool {
+        now >= self.next_at || self.next_at > now.saturating_add(Self::MAX_DELAY_SECS)
+    }
+
+    fn parse(stored: &str) -> Option<Self> {
+        // 0.8.25 wrote a third field (rows left) after these two.
+        let mut fields = stored.split(':');
+        Some(Self {
+            failures: fields.next()?.parse().ok()?,
+            next_at: fields.next()?.parse().ok()?,
+        })
     }
 }

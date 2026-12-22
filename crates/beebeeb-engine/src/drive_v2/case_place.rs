@@ -189,10 +189,16 @@ fn places_held(db: &StateDb, rule: CaseRule) -> Result<HashMap<String, Vec<Strin
 }
 
 /// Whether every name on `rel` (server path, `/`-separated) holds only characters Windows allows in a file name. The
-/// characters alone: a name it refuses for another reason is learned from its own answer when a placeholder is made.
+/// characters alone; [`has_place_on_windows`] asks every rule.
 pub fn windows_allows(rel: &str) -> bool {
     !rel.chars()
         .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '\u{0}'..='\u{1f}'))
+}
+
+/// Whether an item at `rel` (server path) can have an entry on this Windows (`stored_path::has_place_on_windows`): the
+/// characters, a trailing dot or space, a device name, the length.
+pub fn has_place_on_windows(rel: &str) -> bool {
+    crate::stored_path::has_place_on_windows(rel)
 }
 
 /// Why a row has no entry of its own at its place on disk: it is another row's, or there can be none.
@@ -204,7 +210,7 @@ pub enum Clash {
     /// Another row has its name but for letter case, and the entry on disk carries a spelling that is not this row's
     /// (a volume that compares names without case).
     Case,
-    /// This system allows no entry with that name (Windows, [`windows_allows`]): the item is only in the cloud.
+    /// This system allows no entry with that name (Windows, [`has_place_on_windows`]): the item is only in the cloud.
     NotAllowed,
 }
 
@@ -256,7 +262,8 @@ impl<'a> PlaceCheck<'a> {
     /// Whether the entry at `entry`'s place is another row's, and why ([`place_is_another_rows`]). `Err`: a folder on
     /// the way or the local state could not be read.
     pub fn clash(&mut self, entry: &FileEntry) -> Result<Option<Clash>, DriveError> {
-        if cfg!(target_os = "windows") && !windows_allows(&entry.path) {
+        if cfg!(target_os = "windows") && !entry.path.is_empty() && !has_place_on_windows(&entry.path)
+        {
             return Ok(Some(Clash::NotAllowed));
         }
         let may_share = self
@@ -365,9 +372,11 @@ pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem
 }
 
 /// Refuse a press on the place of `entry` (`None`: the account's folder itself, always its own) when it is another
-/// row's ([`place_is_another_rows`]), with why ([`DriveError::SharedPlace`]).
+/// row's ([`place_is_another_rows`]), with why ([`DriveError::SharedPlace`]), or when it has none (its name could not be
+/// read): its empty path would be the account's folder itself.
 pub fn refuse_shared_place(db: &StateDb, sync_root: &Path, entry: Option<&FileEntry>) -> Result<(), DriveError> {
     match entry {
+        Some(entry) if entry.path.trim_matches('/').is_empty() => Err(DriveError::NotFound),
         Some(entry) => match PlaceCheck::new(db, sync_root, CaseRule::host()).clash(entry)? {
             Some(clash) => Err(DriveError::SharedPlace(clash)),
             None => Ok(()),
@@ -441,8 +450,8 @@ pub fn removable_by_identity(
             if path.is_empty() || !another_server_item_at(db, path, &row.file_id).unwrap_or(true) {
                 return true;
             }
-            let place = sync_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let own = identity_at(&place).as_deref() == Some(row.file_id.as_str());
+            let own = crate::stored_path::path_under(sync_root, path)
+                .is_some_and(|place| identity_at(&place).as_deref() == Some(row.file_id.as_str()));
             if !own {
                 tracing::warn!(
                     file_id = %row.file_id,

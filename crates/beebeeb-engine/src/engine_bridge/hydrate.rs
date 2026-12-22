@@ -278,8 +278,10 @@ impl EngineBridge {
                 // Write the decrypted bytes to disk (this is the intentional
                 // disk-writing path — sync root / conflict resolution / FUSE).
                 // Make the destination directory if needed.
+                // Task 2413: asked again, as a folder on the way may have become a link during the download.
                 if let Some(parent) = dest_path.parent()
-                    && let Err(e) = std::fs::create_dir_all(parent)
+                    && let Err(e) = crate::name_alias::refuse_conflict_under_roots(dest_path, allowed_roots)
+                        .and_then(|()| std::fs::create_dir_all(parent))
                 {
                     buf.zeroize();
                     // this used to `?` straight out of the

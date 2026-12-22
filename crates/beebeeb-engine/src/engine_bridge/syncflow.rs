@@ -204,6 +204,10 @@ pub(super) fn upload_parent_change<'a>(
 pub fn local_file_path_under_sync_root(sync_root: &Path, rel_path: &str) -> Result<PathBuf, EngineError> {
     crate::reject_unsafe_rel_path(rel_path)
         .map_err(|e| anyhow::anyhow!("local path must stay under the sync root: {e}"))?;
+    // Task 2413: a name Windows holds no entry for is never opened, made or removed by its path.
+    if cfg!(target_os = "windows") && !crate::stored_path::has_place_on_windows(rel_path) {
+        return Err(anyhow::anyhow!("the item's name has no place on this PC").into());
+    }
     Ok(sync_root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)))
 }
 
@@ -233,8 +237,8 @@ pub(super) const FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS: u32 = 3;
 /// known needs no snapshot, and one still waiting for its base keeps waiting at the claim. Before,
 /// a snapshot that kept failing for a reason waiting does not cure (a local database error, an
 /// endpoint that times out on a large tree) stopped every upload on the Mac. A successful
-/// snapshot resets the count. Elsewhere the request was taken before the snapshot, so a failure
-/// ends only this tick.
+/// snapshot resets the count. Elsewhere the request survives too, and a failure ends only this tick:
+/// the ones until the next try go on without the list.
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -245,21 +249,51 @@ fn unix_now_secs() -> i64 {
 /// How long the small question after a failed list may take: does the server answer this session at all.
 const SERVER_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Task 2446: whether this tick takes the snapshot that reads names again. Done at once when no row needs it. Once one
+/// was begun and did not succeed it stays owed whatever the rows say (its first step lifts the blocks it is for), and
+/// it is due when its wait is over: until then nothing is read here but the mark.
+fn name_heal_is_due(db: &StateDb, now_secs: i64) -> Result<bool, EngineError> {
+    if let Some(retry) = db.name_heal_retry()? {
+        return Ok(retry.is_due(now_secs));
+    }
+    if db.has_blocked_or_nameless_rows()? {
+        tracing::info!("sync_tick: rows without a name; one snapshot reads them again");
+        return Ok(true);
+    }
+    db.mark_envelope_heal_done()?;
+    Ok(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_offline(error: &anyhow::Error) -> bool {
+    crate::link_health::classify_error(error)
+        .is_some_and(|failure| failure.kind == crate::link_health::LinkFailureKind::Offline)
+}
+
+/// dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause the client already
+/// waited out (Retry-After) is on top of that. The request stays, and the ops and the queue run in between.
+/// 0.9.3: not when this PC was offline (a Mac waits then too): the list did not fail, and it is asked for again as soon
+/// as there is a line.
+fn hold_the_next_snapshot(db: &StateDb, error: &anyhow::Error) -> Result<(), EngineError> {
+    #[cfg(not(target_os = "macos"))]
+    if is_offline(error) {
+        return Ok(());
+    }
+    let retry_after = crate::first_list_retry::retry_after_of(error);
+    let wait = db.note_snapshot_failed(unix_now_secs(), retry_after)?;
+    tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
+    Ok(())
+}
+
 pub(super) fn after_failed_snapshot(
     bridge: &EngineBridge,
     cursor: i64,
     error: anyhow::Error,
 ) -> Result<i64, EngineError> {
+    hold_the_next_snapshot(bridge.db(), &error)?;
     #[cfg(target_os = "macos")]
     {
         let failures = bridge.failed_snapshots.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        // dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause
-        // the client already waited out (Retry-After) is on top of that.
-        let retry_after = error
-            .downcast_ref::<crate::api_client::DesktopApiError>()
-            .and_then(|e| e.snapshot_retry_after());
-        let wait = bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
-        tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
         if failures >= FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS {
             tracing::warn!(
                 failures,
@@ -269,13 +303,9 @@ pub(super) fn after_failed_snapshot(
             return Ok(cursor);
         }
     }
-    // The request was taken before the list was asked for. Offline it is made again and the tick goes on, to end as one
-    // whose pull of the changes did not come back.
+    // Offline the tick goes on, to end as one whose pull of the changes did not come back.
     #[cfg(not(target_os = "macos"))]
-    if crate::link_health::classify_error(&error)
-        .is_some_and(|failure| failure.kind == crate::link_health::LinkFailureKind::Offline)
-    {
-        bridge.db().request_resnapshot()?;
+    if is_offline(&error) {
         return Ok(cursor);
     }
     Err(error.into())
@@ -796,60 +826,45 @@ async fn sync_tick_pull(
     // P2-A: do NOT clear blocked_fingerprint (that would lift legitimate blocks
     // from malformed envelopes and lost adoption races). prepare_owned_rows
     // already resets blocked_fingerprint on every pass.
-    // P1-B: mark done only AFTER the snapshot succeeds (see below); requesting
-    // here and marking after bootstrap prevents a lost heal on network failure.
-    #[cfg(not(target_os = "macos"))]
-    let mut heal_asked = false;
-    let needs_envelope_heal = if bridge.db().envelope_heal_done()? {
-        false
-    } else if bridge.db().has_blocked_or_nameless_rows()? {
-        // 0.9.3: with a growing wait between two requests (on a Mac a failed list has its own back-off).
-        #[cfg(target_os = "macos")]
-        let due = true;
-        #[cfg(not(target_os = "macos"))]
-        let due = bridge.db().envelope_heal_list_due(now_secs)?;
-        if due {
-            tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
-            bridge.db().request_resnapshot()?;
-            #[cfg(not(target_os = "macos"))]
-            {
-                heal_asked = true;
-            }
-        }
-        true
-    } else {
-        // (b) Healthy DB: mark done so the json_extract scan does not run every tick.
-        bridge.db().mark_envelope_heal_done()?;
-        false
-    };
+    // P1-B: mark done only AFTER a snapshot succeeded (see below).
+    // Task 2446: the repair asks through no stored request, and a snapshot only it asked for never ends the tick when
+    // it fails: the ops pull and the queue go on, and the repair is asked for again after a wait that doubles
+    // (`NameHealRetry`, in the state database).
+    let heal_owed = !bridge.db().envelope_heal_done()?;
 
     // 0.9.3: the list that settles trashed rows, asked for again when its wait is over (`state_db/trash_settle.rs`).
     bridge.db().ask_owed_trash_list(now_secs)?;
 
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
-    // tick regardless of the cursor. On macOS the request is read here and cleared
+    // tick regardless of the cursor. The request is read here and cleared
     // only after the bootstrap succeeded (spec §6.3.2, I-2(b)): a failed snapshot
     // keeps it, and a request made while the snapshot ran survives the clear.
-    // Elsewhere the flag is taken here, once.
+    // Task 2413: on every system, as an op that could not be placed is brought by nothing else.
     crate::resnapshot_stage::begin_tick(bridge.db());
     let resnap_started = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
     let resnapshot_request = {
         // §6.3.2 / dm-110: an upload waiting for its base asks for a snapshot at most once per 10 minutes;
         // in between it waits for its ops (the ops pull below runs every tick).
+        #[cfg(target_os = "macos")]
         if bridge.db().has_base_pending_uploads()? && bridge.db().base_pending_snapshot_due(unix_now_secs())? {
             bridge.db().request_resnapshot()?;
         }
         bridge.db().peek_resnapshot_request()?
     };
     // dm-110: a failed snapshot's back-off holds every snapshot, whoever asked, until it runs out.
-    #[cfg(target_os = "macos")]
-    let snapshot_held = bridge.db().snapshot_backoff_until()? > unix_now_secs();
-    #[cfg(target_os = "macos")]
-    let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
-    #[cfg(not(target_os = "macos"))]
-    let needs_resnapshot = bridge.db().take_needs_resnapshot()?;
+    // (Not the first list on Windows and Linux: `first_list_retry`.)
+    let snapshot_held = bridge.db().snapshot_is_held(unix_now_secs())?;
+    // 0.9.3: the owed trash list has its own, longer wait. Inside it a request that is only its own is not served, and
+    // the name repair waits for that list, which reads the names too.
+    let trash_list_waits = bridge.db().trash_list_waits(now_secs)?;
+    let needs_resnapshot = resnapshot_request.is_some()
+        && !snapshot_held
+        && !(trash_list_waits && bridge.db().only_the_trash_list_is_asked()?);
+    // Asked last: without a mark it reads every key record.
+    let heal_due = heal_owed && !snapshot_held && !trash_list_waits && name_heal_is_due(bridge.db(), now_secs)?;
+    let only_the_heal = heal_due && !needs_resnapshot;
+    let needs_resnapshot = needs_resnapshot || heal_due;
     // mac-265: the stderr lines say held, running, listing, applying and failing apart. A first listing that no
     // request asked for writes none.
     #[cfg(target_os = "macos")]
@@ -895,15 +910,13 @@ async fn sync_tick_pull(
                 }
             };
             #[cfg(target_os = "macos")]
-            {
-                bridge.failed_snapshots.store(0, Ordering::SeqCst);
-                if let Some(seen) = resnapshot_request {
-                    bridge.db().clear_resnapshot_request(seen)?;
-                }
+            bridge.failed_snapshots.store(0, Ordering::SeqCst);
+            if let Some(seen) = resnapshot_request {
+                bridge.db().clear_resnapshot_request(seen)?;
             }
             crate::resnapshot_stage::finished(needs_resnapshot, resnap_started);
-            // P1-B: mark the heal done only after a successful bootstrap.
-            if needs_envelope_heal {
+            // P1-B: every row was read again, whoever asked for it.
+            if heal_owed {
                 bridge.db().mark_envelope_heal_done()?;
             }
             applied_item_ids.extend(applied);
@@ -918,25 +931,33 @@ async fn sync_tick_pull(
         Some(c) if needs_resnapshot => {
             // mac-250: name who asked (a call site, kept with the request across restarts) and which cursor it
             // overrides, so a snapshot at every launch can be traced to its cause.
-            let asked_by = bridge.db().resnapshot_reason().ok().flatten();
+            let asked_by = if only_the_heal {
+                Some("the name repair".to_string())
+            } else {
+                bridge.db().resnapshot_reason().ok().flatten()
+            };
             tracing::info!(
                 cursor = c,
                 asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
                 "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
             );
             let settling_try = bridge.db().count_trash_list_try(unix_now_secs())?;
+            // Counted before it runs: a pass cut short (a quit, a crash) stays owed and waits like a failed one.
+            let heal = if heal_due {
+                Some(bridge.db().note_name_heal_begun(now_secs)?)
+            } else {
+                None
+            };
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
-                    {
-                        bridge.failed_snapshots.store(0, Ordering::SeqCst);
-                        if let Some(seen) = resnapshot_request {
-                            bridge.db().clear_resnapshot_request(seen)?;
-                        }
+                    bridge.failed_snapshots.store(0, Ordering::SeqCst);
+                    if let Some(seen) = resnapshot_request {
+                        bridge.db().clear_resnapshot_request(seen)?;
                     }
                     crate::resnapshot_stage::finished(true, resnap_started);
-                    // P1-B: mark the heal done only after a successful bootstrap.
-                    if needs_envelope_heal {
+                    // P1-B: every row was read again, whoever asked for it.
+                    if heal_owed {
                         bridge.db().mark_envelope_heal_done()?;
                     }
                     applied_item_ids.extend(applied);
@@ -950,6 +971,14 @@ async fn sync_tick_pull(
                 }
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
+                    if let Some(heal) = heal {
+                        tracing::warn!(
+                            failures = heal.failures,
+                            wait_secs = heal.next_at.saturating_sub(now_secs),
+                            reason = error_category(&e),
+                            "sync_tick: the snapshot that reads names again failed; asked again after the wait"
+                        );
+                    }
                     let e: anyhow::Error = e.into();
                     // 0.9.3: the list that settles an older version's trashed rows is asked again after a wait
                     // (`ask_owed_trash_list`); the ticks until then pull and send as always. The try stands only when
@@ -959,11 +988,15 @@ async fn sync_tick_pull(
                         let check = tokio::time::timeout(SERVER_ANSWERS_WITHIN, bridge.api().session_check()).await;
                         bridge.db().trash_list_try_failed(unix_now_secs(), matches!(check, Ok(Ok(()))))?;
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    if heal_asked {
-                        bridge.db().envelope_heal_list_failed(unix_now_secs())?;
+                    if only_the_heal {
+                        // Another account's session still ends the tick here, as at every other step.
+                        bridge.owner_key_scope().check()?;
+                        // dm-110: a failed snapshot backs the next one off, whoever asked for it.
+                        hold_the_next_snapshot(bridge.db(), &e)?;
+                        c
+                    } else {
+                        after_failed_snapshot(bridge, c, e)?
                     }
-                    after_failed_snapshot(bridge, c, e)?
                 }
             }
         }
@@ -1341,9 +1374,8 @@ pub(super) async fn bootstrap_from_snapshot(
     // prune freshness cutoff that never prunes a row a concurrent local
     // completion stamps while this snapshot is in flight (see `prune_absent`).
     let started = std::time::Instant::now();
-    // 0.9.3: on a Mac the request is kept until a list came whole, so a process that dies inside one is found by the
-    // next engine run (`note_list_never_ended`). The mark goes at every way out of here.
-    #[cfg(target_os = "macos")]
+    // 0.9.3: the request is kept until a list came whole, so a process that dies inside one is found by the next
+    // engine run (`note_list_never_ended`). The mark goes at every way out of here.
     let _runs = bridge.db().list_runs()?;
     crate::resnapshot_stage::listing_asked();
     let snapshot = bridge.api().sync_snapshot().await?;
@@ -1359,39 +1391,23 @@ pub(super) async fn bootstrap_from_snapshot(
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
     // RE3-e: a request made while this list was on its way (64-71 s for 42k rows on a slow line: the first
     // reconcile pass's name retry, an accepted share) is served by it: its decrypt pass runs now, with the keys
-    // in memory now, and a server change after the list's `seq_id` comes through the ops path. It is given back
-    // when the decrypt or the apply fails. macOS keeps its own counted request (spec §6.3.2).
-    #[cfg(not(target_os = "macos"))]
-    let asked_meanwhile = bridge.db().take_needs_resnapshot()?;
-    #[cfg(not(target_os = "macos"))]
-    if asked_meanwhile {
-        tracing::info!("a re-snapshot asked for while the list was on its way is served by this list");
-    }
-    // dm-52: macOS gets the same rule with its counted request: the value seen now (after the fetch, before the
+    // in memory now, and a server change after the list's `seq_id` comes through the ops path.
+    // dm-52: the request is counted: the value seen now (after the fetch, before the
     // ingest) is served by this list and cleared once it is applied; a request made during the apply raises the
     // counter past it and survives, as does everything when the ingest fails.
-    #[cfg(target_os = "macos")]
     let served_meanwhile = bridge.db().peek_resnapshot_request()?;
-    #[cfg(target_os = "macos")]
     if served_meanwhile.is_some() {
         tracing::info!("a re-snapshot asked for while the list was on its way is served by this list");
     }
     let ingested = ingest_snapshot(bridge, sync_root, snapshot, now_secs, conflicts, &mut progress).await;
     if crate::resnapshot_stage::take_cut() {
-        // mac-257: a staged cut. Not marked done: the request stays (elsewhere the take-once flag is given
-        // back), the stop flag is set as a quit sets it, and the tick waits for the quit.
-        #[cfg(not(target_os = "macos"))]
-        bridge.db().request_resnapshot()?;
+        // mac-257: a staged cut. Not marked done: the request stays, the stop flag is set as a quit sets it, and
+        // the tick waits for the quit.
         bridge.stopping.store(true, Ordering::SeqCst);
         std::future::pending::<()>().await;
     }
-    #[cfg(target_os = "macos")]
     if let (Some(seen), Ok(_)) = (served_meanwhile, &ingested) {
         bridge.db().clear_resnapshot_request(seen)?;
-    }
-    #[cfg(not(target_os = "macos"))]
-    if asked_meanwhile && ingested.is_err() {
-        bridge.db().request_resnapshot()?;
     }
     if ingested.is_ok() {
         bridge.db().note_snapshot_ok(unix_now_secs())?;
@@ -1533,6 +1549,8 @@ fn apply_snapshot_rows(
     // P2-2 (task 2445, restored from main): nodes not placed in the mirror.
     // Their children are skipped instead of being placed at the root.
     let mut unplaced: HashSet<String> = HashSet::new();
+    // Task 2413: of those, the ones left out for their folder. An op on one asks for no snapshot: it is left out again.
+    let mut under_unplaced: HashSet<String> = HashSet::new();
 
     // dc-163: the rows commit PULL_BATCH_ROWS at a time (they committed one by one: 2.1 M write calls
     // at 41,510 rows); dc-170: or every BATCH_MAX_TIME (250 ms), whichever comes first. Each batch holds whole rows only; a failure or a crash mid-pull leaves the
@@ -1564,6 +1582,7 @@ fn apply_snapshot_rows(
                 "sync_tick: snapshot node under a folder not placed; not placed either"
             );
             unplaced.insert(file_id.to_string());
+            under_unplaced.insert(file_id.to_string());
             continue;
         }
         // Parent's resolved path ("" at the vault root, or when the parent
@@ -1653,6 +1672,7 @@ fn apply_snapshot_rows(
     }
 
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    bridge.set_not_placed(under_unplaced);
     #[cfg(target_os = "windows")]
     if bridge.db().trash_list_owed()? {
         remove_older_leftovers(bridge.db(), sync_root, &seen)?;
@@ -1863,7 +1883,9 @@ pub(super) fn order_snapshot_nodes(nodes: &[serde_json::Value]) -> Vec<&serde_js
 /// placeholder seeder (`populate_placeholders`) derives the on-disk location
 /// purely from the row's stored `path`, NOT from `parent_id`, and there is no
 /// periodic snapshot to fix a mis-prefixed row later. When a parent isn't locally
-/// known yet, the op requests a re-snapshot so nesting converges next tick.
+/// known yet, the op places nothing and requests a re-snapshot, which places it. An op
+/// other than a create on a row this PC does not hold does the same (task 2413): the op
+/// names no parent (a rename) or no name (a move), so the row would land at the top level.
 pub(super) fn apply_sync_op(
     bridge: &EngineBridge,
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] sync_root: &Path,
@@ -1893,6 +1915,8 @@ pub(super) fn apply_sync_op(
         }
     }
 
+    // The row as it is held before the op (the arms that place one).
+    let held = bridge.db().get_file(id)?;
     match op.op_type.as_str() {
         // the two server-side deletion
         // kinds now mean different things locally.
@@ -2016,10 +2040,15 @@ pub(super) fn apply_sync_op(
             // `resolve_relative_path` re-derives the plaintext leaf. We keep the
             // existing row's parent path by reading its current path's parent.
             let new_name = payload["new_name_encrypted"].as_str();
-            let row = synthesize_op_row(bridge, id, op, new_name);
-            let parent_rel = existing_parent_rel_path(bridge, id);
-            if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
-                applied.push(id.to_string());
+            let parent = match &held {
+                Some(held) => kept_parent_path(bridge, held)?,
+                None => op_on_a_row_not_held(bridge, id)?,
+            };
+            if let ParentPath::At(parent_rel) = parent {
+                let row = synthesize_op_row(bridge, id, op, new_name);
+                if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
+                    applied.push(id.to_string());
+                }
             }
         }
         "file_move" | "folder_move" => {
@@ -2036,12 +2065,27 @@ pub(super) fn apply_sync_op(
             // Spec §7.2 (final review): with no `new_parent_id` key the op names no
             // new parent, so the row keeps its path's folders as it keeps its parent
             // (`synthesize_op_row`); a key decides both, `null` meaning the top level.
-            let parent_rel = if payload.get("new_parent_id").is_some() {
-                parent_rel_path_by_id(bridge, payload["new_parent_id"].as_str())
-            } else {
-                existing_parent_rel_path(bridge, id)
+            // Task 2413: under a folder that is not placed or not held yet, a held row stays where it is.
+            let names_a_parent = payload.get("new_parent_id").is_some();
+            let parent = match &held {
+                Some(_) if names_a_parent => parent_rel_path_by_id(bridge, payload["new_parent_id"].as_str())?,
+                Some(held) => kept_parent_path(bridge, held)?,
+                None => {
+                    // A row that was left out for its folder may have its place now.
+                    if names_a_parent
+                        && !matches!(
+                            parent_rel_path_by_id(bridge, payload["new_parent_id"].as_str())?,
+                            ParentPath::NotPlaced
+                        )
+                    {
+                        bridge.db().request_resnapshot()?;
+                    }
+                    op_on_a_row_not_held(bridge, id)?
+                }
             };
-            if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
+            if let ParentPath::At(parent_rel) = parent
+                && process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some()
+            {
                 applied.push(id.to_string());
             }
         }
@@ -2059,7 +2103,7 @@ pub(super) fn apply_sync_op(
             #[cfg(target_os = "macos")]
             let versionless = content && payload["version_number"].as_i64().is_none();
             #[cfg(target_os = "macos")]
-            let touches_existing_row = content && bridge.db().get_file(id)?.is_some();
+            let touches_existing_row = content && held.is_some();
             let row = synthesize_op_row(bridge, id, op, payload["name_encrypted"].as_str());
             // For a CREATE there is no existing local row, so the parent path must
             // come from the op's `parent_id` resolved against the local mirror —
@@ -2069,13 +2113,19 @@ pub(super) fn apply_sync_op(
             // path prefix MUST be correct here; there is no periodic snapshot to
             // fix it later. For an UPDATE the row already exists, so keep its
             // current parent prefix (`existing_parent_rel_path`).
-            let parent_rel = if op.op_type == "file_update" {
-                existing_parent_rel_path(bridge, id)
-            } else {
-                parent_rel_path_by_id(bridge, payload["parent_id"].as_str())
+            let parent = match &held {
+                _ if op.op_type != "file_update" => parent_rel_path_by_id(bridge, payload["parent_id"].as_str())?,
+                Some(held) => kept_parent_path(bridge, held)?,
+                None => op_on_a_row_not_held(bridge, id)?,
             };
-            if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
-                applied.push(id.to_string());
+            match parent {
+                ParentPath::At(parent_rel) => {
+                    if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
+                        applied.push(id.to_string());
+                    }
+                }
+                ParentPath::NotPlaced if held.is_none() => bridge.note_not_placed(id),
+                ParentPath::NotPlaced | ParentPath::Unknown => {}
             }
             // dc-168: after the row's version is written, so the flag is stored at the version it speaks of. A
             // thumbnail-flag op (`{id, has_thumbnail}`) changes no row field and is stored all the same.
@@ -2120,11 +2170,47 @@ pub(super) fn apply_sync_op(
         op.op_type.as_str(),
         "folder_rename" | "folder_move" | "file_rename" | "file_move"
     ) && applied.iter().any(|changed| changed == id)
-        && bridge.db().get_file(id)?.is_some_and(|row| row.is_dir())
+        && let Some(row) = bridge.db().get_file(id)?.filter(FileEntry::is_dir)
     {
-        rebase_folder_descendants(bridge, id, now_secs, &mut applied)?;
+        // Task 2413: the folder has a place for the first time. What is under it was left out until now; the snapshot
+        // brings it.
+        if !row.path.is_empty() {
+            if held.is_some_and(|held| held.path.is_empty()) {
+                bridge.db().request_resnapshot()?;
+            }
+            rebase_folder_descendants(bridge, id, now_secs, &mut applied)?;
+        }
     }
     Ok(applied)
+}
+
+impl EngineBridge {
+    fn not_placed(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.not_placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `id` was left out because its folder has no place here.
+    pub(super) fn is_not_placed(&self, id: &str) -> bool {
+        self.not_placed().contains(id)
+    }
+
+    fn note_not_placed(&self, id: &str) {
+        self.not_placed().insert(id.to_string());
+    }
+
+    fn set_not_placed(&self, ids: HashSet<String>) {
+        *self.not_placed() = ids;
+    }
+}
+
+/// Task 2413: an op, other than a create, on a row this PC does not hold places nothing. A re-snapshot is requested,
+/// unless the row was left out for its folder: the snapshot would leave it out again.
+fn op_on_a_row_not_held(bridge: &EngineBridge, id: &str) -> Result<ParentPath, EngineError> {
+    if bridge.is_not_placed(id) {
+        return Ok(ParentPath::NotPlaced);
+    }
+    bridge.db().request_resnapshot()?;
+    Ok(ParentPath::Unknown)
 }
 
 /// dc-168: a server row's or op's `has_thumbnail` into `files.has_thumbnail`, at the row's current version. A row or

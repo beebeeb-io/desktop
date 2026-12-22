@@ -24,14 +24,13 @@ const TRIES: &str = "trashed_rows_list_tries";
 const ASKS: &str = "trashed_rows_list_asks";
 /// The second before which the owed list is not asked for again.
 const NEXT_AT: &str = "trashed_rows_list_next_at";
-/// The same two for the list of the envelope heal (task 2445).
-#[cfg(not(target_os = "macos"))]
-const HEAL_ASKS: &str = "envelope_heal_2445_asks";
-#[cfg(not(target_os = "macos"))]
-const HEAL_NEXT_AT: &str = "envelope_heal_2445_next_at";
 /// The wait after each try; the last one from there on. After [`MAX_TRIES`] the owed list is given up.
 const WAITS_SECS: [i64; 4] = [60, 300, 900, 1800];
 const MAX_TRIES: i64 = WAITS_SECS.len() as i64 + 1;
+
+/// The pending request (?1) is one request, and the reason kept with it (?2) names this file.
+const ONLY_ASKED_HERE: &str = "key = ?1 AND value = '1'
+     AND EXISTS (SELECT 1 FROM sync_state WHERE key = ?2 AND value LIKE '%trash_settle.rs:%')";
 
 /// The wait after the `asks`-th request.
 fn wait_after(asks: i64) -> i64 {
@@ -105,7 +104,7 @@ impl StateDb {
 
     /// At each tick: asks for the owed list again once its wait is over, or gives it up after [`MAX_TRIES`]. Giving up
     /// changes no row and no file: an item restored under an older version stays in the Trash here, and an empty folder
-    /// with a trashed name counts as a new one again. A request that is still there (a Mac keeps one until a list came
+    /// with a trashed name counts as a new one again. A request that is still there (it is kept until a list came
     /// whole) is not made twice.
     pub fn ask_owed_trash_list(&self, now: i64) -> Result<()> {
         if !self.trash_list_owed()? {
@@ -117,12 +116,10 @@ impl StateDb {
         if tries >= MAX_TRIES {
             set_conn(&tx, GIVEN_UP)?;
             tx.execute("DELETE FROM settling_trash", [])?;
-            // On a Mac the request goes too when nothing else asked: it is kept until a list came whole, so an app that
-            // dies of the list would ask for it at every start.
-            #[cfg(target_os = "macos")]
+            // The request goes too when nothing else asked: it is kept until a list came whole, so an app that dies of
+            // the list would ask for it at every start.
             tx.execute(
-                "DELETE FROM sync_state WHERE key = ?1 AND value = '1'
-                    AND EXISTS (SELECT 1 FROM sync_state WHERE key = ?2 AND value LIKE '%trash_settle.rs:%')",
+                &format!("DELETE FROM sync_state WHERE {ONLY_ASKED_HERE}"),
                 params![Self::NEEDS_RESNAPSHOT_KEY, Self::RESNAPSHOT_REASON_KEY],
             )?;
             tx.commit()?;
@@ -137,7 +134,7 @@ impl StateDb {
 
     /// A list is about to be asked for. `true`: it counts as a try of the owed one. Not inside the wait: a list someone
     /// else asked for then uses up no try, but settles the rows when it comes whole. On a Mac every list counts: there
-    /// the request outlives a process that dies of it, and failures have their own back-off.
+    /// failures have only their own back-off.
     pub fn count_trash_list_try(&self, now: i64) -> Result<bool> {
         if !self.trash_list_owed()? {
             return Ok(false);
@@ -170,31 +167,24 @@ impl StateDb {
         tx.commit()
     }
 
-    /// Whether the envelope heal (task 2445) asks for its list now; its next wait is written first, so a process that
-    /// dies of the list waits too. Never while the owed list waits: that one serves the heal as well.
-    #[cfg(not(target_os = "macos"))]
-    pub fn envelope_heal_list_due(&self, now: i64) -> Result<bool> {
-        if self.trash_list_owed()? {
+    /// Whether the owed list is inside its wait. Never on a Mac: failures have only their own back-off there.
+    pub fn trash_list_waits(&self, now: i64) -> Result<bool> {
+        if cfg!(target_os = "macos") || !self.trash_list_owed()? {
             return Ok(false);
         }
-        let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if waits_conn(&tx, HEAL_NEXT_AT, now)? {
-            return Ok(false);
-        }
-        let asks = Self::sync_state_i64(&tx, HEAL_ASKS)?.unwrap_or(0).saturating_add(1);
-        Self::set_sync_state_i64(&tx, HEAL_ASKS, asks)?;
-        Self::set_sync_state_i64(&tx, HEAL_NEXT_AT, now.saturating_add(wait_after(asks)))?;
-        tx.commit()?;
-        Ok(true)
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        waits_conn(&conn, NEXT_AT, now)
     }
 
-    /// The list the heal just asked for failed: its wait starts now, not when the list was asked for.
-    #[cfg(not(target_os = "macos"))]
-    pub fn envelope_heal_list_failed(&self, now: i64) -> Result<()> {
+    /// Whether the pending request for a list is one, made here. It is kept until a list came whole, so without this
+    /// it would ask again inside the wait, uncounted, also at every start of an app that dies of the list.
+    pub fn only_the_trash_list_is_asked(&self) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let asks = Self::sync_state_i64(&conn, HEAL_ASKS)?.unwrap_or(0);
-        Self::set_sync_state_i64(&conn, HEAL_NEXT_AT, now.saturating_add(wait_after(asks)))
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM sync_state WHERE {ONLY_ASKED_HERE})"),
+            params![Self::NEEDS_RESNAPSHOT_KEY, Self::RESNAPSHOT_REASON_KEY],
+            |row| row.get(0),
+        )
     }
 
     /// The second [`Self::settle_trash_once`] made its marks. `None`: it made none.
