@@ -130,6 +130,8 @@ mod trashed_place;
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
 #[cfg(target_os = "windows")]
 pub(crate) use trashed_place::restore_in_place;
+#[cfg(target_os = "windows")]
+use trashed_place::{put_back_unsent, remove_older_leftovers};
 mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
