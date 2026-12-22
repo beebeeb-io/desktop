@@ -134,7 +134,7 @@ pub fn cannot_recover(k: &mut Keys, t: &Theme) -> El {
         ViewState::Failed {
             key: "cannot-recover",
             title: "Beebeeb is zero-knowledge by design",
-            why: "We never see your password, and we never hold your keys in a form we can use. Without your master key or a signed-in device, we have no way to restore access to your data.",
+            why: "We never see your password, and we never hold your keys in a form we can use. Without your master key, a signed-in device or a passkey that unlocks your data, we have no way to restore access to your data.",
             retry: Some(try_again("cannot-recover", t).on_press_tx(act(|ui| ui.cannot_recover(false)))),
         },
         t,
@@ -300,7 +300,7 @@ pub fn no_phrase(k: &mut Keys, t: &Theme) -> El {
         .child(au::heading(
             "We can't restore your keys",
             Some(
-                "We never hold your keys in a form we can use. Without your master key or another signed-in device, nothing here can be opened. This is what we can do.",
+                "We never hold your keys in a form we can use. Without your master key, another signed-in device or a passkey that unlocks your data, nothing here can be opened. This is what we can do.",
             ),
             false,
             t,

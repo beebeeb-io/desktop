@@ -1647,7 +1647,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 SyncStatus::Running(says)
             },
             open_at_login: self.open_at_login.filter(|_| mine).unwrap_or(false),
-            downloaded: on_pc.map(|p| size_words(p.downloaded)).unwrap_or_default(),
+            // In the limit's unit, as the Storage page and "Free up space" say it: never above the limit under it.
+            downloaded: on_pc.map(|p| binary_words(p.downloaded)).unwrap_or_default(),
             limit_gb: on_pc.map_or(0, |p| limit_gb(p.limit_bytes)),
             offline: on_pc
                 .map(|p| {

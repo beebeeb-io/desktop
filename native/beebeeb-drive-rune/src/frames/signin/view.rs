@@ -540,13 +540,9 @@ fn clock(seconds: u32) -> String {
 fn device(ui: &Ui, expired: bool, k: &mut Keys, t: &Theme) -> El {
     let mut c = au::column().child(back(t)).child(au::heading(
         "Sign in with another device",
-        Some(
-            if cfg!(target_os = "macos") {
-                "On a phone or computer where you're signed in to any Beebeeb app, open Settings, then Sign in a new device. Scan this code with its camera, then type the code below."
-            } else {
-                "On a phone or PC where you're signed in to any Beebeeb app, open Settings, then Sign in a new device. Scan this code with its camera, then type the code below."
-            },
-        ),
+        // The code is answered by Drive's own page (Settings, Security) and by the web page the QR code opens. Pass's
+        // "Sign in a new device" takes another kind of code.
+        Some("On a computer where you're signed in to Drive, open Settings, then Security, then Sign in a new device, and type the code below. Or scan this with your phone and type the code in its browser."),
         false,
         t,
     ));

@@ -227,21 +227,7 @@ fn left_words(p: SyncProgress) -> String {
     } else {
         format!("{} files", p.files)
     };
-    let b = p.bytes_left as f64;
-    let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
-        .into_iter()
-        .find(|(size, _)| b >= *size)
-        .map_or((b, "bytes"), |(size, unit)| (b / size, unit));
-    let size = if unit == "bytes" {
-        format!("{} bytes", value as u64)
-    } else {
-        let r = (value * 10.0).round() / 10.0;
-        if r.fract() == 0.0 || r >= 1000.0 {
-            format!("{} {unit}", r.round() as u64)
-        } else {
-            format!("{r:.1} {unit}")
-        }
-    };
+    let size = crate::frames::global::source::size_words(p.bytes_left);
     format!("{files} \u{b7} {size} left")
 }
 
