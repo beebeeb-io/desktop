@@ -1168,6 +1168,11 @@ fn source_error(refused: LocalStateRefused) -> SourceError {
 }
 
 impl<C: CredentialStores> DriveSource for EngineDriveSource<C> {
+    /// This PC's copy of the list holds nothing about sharing (`source_engine::item`).
+    fn knows_shares(&self) -> bool {
+        false
+    }
+
     /// The whole folder, name ascending, with its crumbs from the root. Before the first sync there is no local
     /// state: that, a folder that is gone and a database that cannot be read are errors, never an empty folder.
     fn list(&self, folder_id: Option<&str>) -> Result<Listing, SourceError> {
