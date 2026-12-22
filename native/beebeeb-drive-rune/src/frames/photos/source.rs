@@ -359,6 +359,12 @@ pub trait PhotosSource {
     fn original(&self, _id: PhotoId) -> Option<Pixels> {
         None
     }
+    /// Whether a press on Play of the video `id` can start it here (a player, playback on this PC, the video): the
+    /// stage draws the play button only then, and says it cannot otherwise. A format the player cannot decode is
+    /// the player's to say, after the press.
+    fn can_play_video(&self, _id: PhotoId) -> bool {
+        false
+    }
     /// Plays the video `id` in the shell's player and hands the player to the stage (DW-0611). `None` (the
     /// default): a photo, no player, or no playback on this PC; the stage keeps its poster and "Open in another
     /// app".
