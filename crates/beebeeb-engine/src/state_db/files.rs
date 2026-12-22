@@ -661,6 +661,8 @@ impl StateDb {
              FROM files WHERE status = ?1",
         )?;
         let rows = stmt.query_map(params![status.as_str()], |row| {
+            #[cfg(test)]
+            note_file_rows_read(1);
             Ok(FileEntry {
                 file_id: row.get(0)?,
                 path: row.get(1)?,
@@ -691,6 +693,8 @@ impl StateDb {
              FROM files ORDER BY path ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            #[cfg(test)]
+            note_file_rows_read(1);
             Ok(FileEntry {
                 file_id: row.get(0)?,
                 path: row.get(1)?,
@@ -1036,6 +1040,87 @@ impl StateDb {
             })
         })?;
         rows.collect()
+    }
+}
+
+/// This connection's note of its own changes to the columns the heartbeat's numbers come from: a TEMP counter and TEMP
+/// triggers, gone with the connection and never written to the database file.
+const FILES_MARK_SQL: &str = "
+    CREATE TEMP TABLE IF NOT EXISTS files_mark (n INTEGER NOT NULL);
+    INSERT INTO temp.files_mark SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp.files_mark);
+    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_insert AFTER INSERT ON main.files
+        BEGIN UPDATE files_mark SET n = n + 1; END;
+    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_delete AFTER DELETE ON main.files
+        BEGIN UPDATE files_mark SET n = n + 1; END;
+    CREATE TEMP TRIGGER IF NOT EXISTS files_mark_update AFTER UPDATE OF status, size_bytes, item_kind ON main.files
+        BEGIN UPDATE files_mark SET n = n + 1; END;";
+
+impl super::StateDb {
+    /// The heartbeat's numbers, folders left out: `[synced, total, in flight, bytes synced, bytes total]`, summed in
+    /// SQL (no row leaves SQLite). `None`: nothing that moves them changed since the call that wrote `seen`. This
+    /// connection's changes bump the TEMP counter; another connection's commit moves `data_version`.
+    pub(crate) fn file_totals_since(&self, seen: &mut Option<(i64, i64)>) -> super::Result<Option<[i64; 5]>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // Inside an open write batch a rollback would take the counter back: answer, but remember nothing.
+        let mark = if conn.is_autocommit() {
+            conn.execute_batch(FILES_MARK_SQL)?;
+            let others = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            let own = conn.query_row("SELECT n FROM temp.files_mark", [], |row| row.get(0))?;
+            Some((others, own))
+        } else {
+            None
+        };
+        if mark.is_some() && mark == *seen {
+            return Ok(None);
+        }
+        let [mut synced, mut total, mut in_flight, mut bytes_synced, mut bytes_total] = [0i64; 5];
+        // TOTAL, not SUM: absurd sizes saturate at the integer's maximum instead of failing the query.
+        let mut stmt = conn.prepare_cached(
+            "SELECT status, COUNT(*), CAST(TOTAL(MAX(size_bytes, 0)) AS INTEGER)
+             FROM files WHERE item_kind <> 'folder' GROUP BY status",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let status: String = row.get(0)?;
+            let (count, bytes): (i64, i64) = (row.get(1)?, row.get(2)?);
+            #[cfg(test)]
+            note_file_rows_read(count as usize);
+            total += count;
+            bytes_total = bytes_total.saturating_add(bytes);
+            match super::FileStatus::from_str(&status) {
+                super::FileStatus::Local => {
+                    synced += count;
+                    bytes_synced = bytes_synced.saturating_add(bytes);
+                }
+                super::FileStatus::Downloading | super::FileStatus::Uploading => in_flight += count,
+                _ => {}
+            }
+        }
+        *seen = mark;
+        Ok(Some([synced, total, in_flight, bytes_synced, bytes_total]))
+    }
+}
+
+/// Test builds: how many file rows this thread's whole-table reads have covered (the heartbeat's guard).
+#[cfg(test)]
+pub(super) mod file_reads {
+    std::thread_local!(static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    pub(super) fn note(rows: usize) {
+        ROWS.with(|n| n.set(n.get() + rows));
+    }
+
+    pub(super) fn get() -> usize {
+        ROWS.with(std::cell::Cell::get)
+    }
+}
+#[cfg(test)]
+use file_reads::note as note_file_rows_read;
+
+#[cfg(test)]
+impl super::StateDb {
+    pub(crate) fn file_rows_read_for_test() -> usize {
+        file_reads::get()
     }
 }
 

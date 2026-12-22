@@ -399,34 +399,33 @@ pub(super) struct SyncSnapshot {
     pub(super) bytes_total: i64,
 }
 
-/// Snapshot the state DB. Best-effort: any per-status query failure degrades
-/// that bucket to zero rather than failing the whole heartbeat — a heartbeat
-/// with partial counts is far better than no heartbeat. Folders (`is_dir`) are
-/// excluded from counts and byte sums; they carry no transferable payload.
-pub(super) fn snapshot_sync_state(db: &StateDb) -> SyncSnapshot {
-    let mut snap = SyncSnapshot::default();
-    // Every tracked file, for the totals.
-    if let Ok(all) = db.list_files() {
-        for entry in &all {
-            if entry.is_dir() {
-                continue;
-            }
-            snap.files_total += 1;
-            snap.bytes_total = snap.bytes_total.saturating_add(entry.size_bytes.max(0));
-            if entry.status == FileStatus::Local {
-                snap.files_synced += 1;
-                snap.bytes_synced = snap.bytes_synced.saturating_add(entry.size_bytes.max(0));
-            }
+/// The last beat's numbers and the change mark they were summed at, so an unchanged files table is not read again.
+#[derive(Default)]
+pub(super) struct SnapshotCache {
+    mark: Option<(i64, i64)>,
+    snap: SyncSnapshot,
+}
+
+/// Snapshot the state DB. Best-effort: a failed query degrades the counts to zero rather than failing the whole
+/// heartbeat. Folders are excluded from counts and byte sums; they carry no transferable payload.
+pub(super) fn snapshot_sync_state(db: &StateDb, cache: &mut SnapshotCache) -> SyncSnapshot {
+    match db.file_totals_since(&mut cache.mark) {
+        Ok(Some([files_synced, files_total, files_in_flight, bytes_synced, bytes_total])) => {
+            cache.snap = SyncSnapshot {
+                files_synced,
+                files_total,
+                files_in_flight,
+                bytes_synced,
+                bytes_total,
+            };
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::debug!(error = %e, "heartbeat file totals failed");
+            *cache = SnapshotCache::default();
         }
     }
-    // In-flight = currently downloading + uploading.
-    let in_flight = |status: FileStatus| -> i64 {
-        db.list_by_status(status)
-            .map(|v| v.iter().filter(|e| !e.is_dir()).count() as i64)
-            .unwrap_or(0)
-    };
-    snap.files_in_flight = in_flight(FileStatus::Downloading) + in_flight(FileStatus::Uploading);
-    snap
+    cache.snap
 }
 
 /// Build the heartbeat body for one beat from the engine state + a DB snapshot.
@@ -598,6 +597,7 @@ pub(super) fn spawn_heartbeat_producer(
         // Track the WALL-CLOCK time of the last beat so the speed denominator is
         // the real elapsed interval, not the configured one.
         let mut last_beat_secs = now_secs();
+        let mut snapshot_cache = SnapshotCache::default();
 
         loop {
             tokio::select! {
@@ -606,7 +606,7 @@ pub(super) fn spawn_heartbeat_producer(
                 _ = ticker.tick() => {
                     // Snapshot the engine's live telemetry + the DB.
                     let telem = telemetry.lock().map(|g| g.clone()).unwrap_or_default();
-                    let snap = snapshot_sync_state(&db);
+                    let snap = snapshot_sync_state(&db, &mut snapshot_cache);
 
                     // Actual wall-clock seconds since the previous beat (floored
                     // at 1) — the real speed denominator, not the nominal interval.
@@ -753,5 +753,129 @@ mod fed_tests {
         health.note_watch_answer(Some(&answered(401)));
         assert!(health.is_expired(), "one refusal holds the session as ended");
         assert!(!health.fed_within(PERIOD));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    const ROWS: usize = 300_000;
+
+    fn seeded(rows: usize) -> (tempfile::TempDir, StateDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        other_connection(&dir)
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO files (file_id, path, status, size_bytes, item_kind, content_hash, local_hash)
+                 SELECT printf('id-%08d', i), printf('folder %d/some file name %08d.jpeg', i / 500, i),
+                        CASE i % 10 WHEN 0 THEN 'local' ELSE 'cloud_only' END, i, 'file',
+                        hex(zeroblob(32)), hex(zeroblob(32))
+                 FROM n",
+                [rows as i64],
+            )
+            .unwrap();
+        (dir, db)
+    }
+
+    fn other_connection(dir: &tempfile::TempDir) -> rusqlite::Connection {
+        rusqlite::Connection::open(dir.path().join("state.db")).unwrap()
+    }
+
+    /// The heartbeat's numbers as the row-by-row code before the SQL sums computed them.
+    fn by_rows(db: &StateDb) -> SyncSnapshot {
+        let mut snap = SyncSnapshot::default();
+        for entry in db.list_files().unwrap().iter().filter(|e| !e.is_dir()) {
+            snap.files_total += 1;
+            snap.bytes_total = snap.bytes_total.saturating_add(entry.size_bytes.max(0));
+            if entry.status == FileStatus::Local {
+                snap.files_synced += 1;
+                snap.bytes_synced = snap.bytes_synced.saturating_add(entry.size_bytes.max(0));
+            }
+            if matches!(entry.status, FileStatus::Downloading | FileStatus::Uploading) {
+                snap.files_in_flight += 1;
+            }
+        }
+        snap
+    }
+
+    #[test]
+    fn unchanged_beats_read_no_file_rows_and_a_changed_one_is_quick() {
+        let (_dir, db) = seeded(ROWS);
+        let mut cache = SnapshotCache::default();
+        let first = snapshot_sync_state(&db, &mut cache);
+        assert_eq!((first.files_total, first.files_synced), (ROWS as i64, ROWS as i64 / 10));
+
+        let before = StateDb::file_rows_read_for_test();
+        assert_eq!(snapshot_sync_state(&db, &mut cache), first);
+        // The beat's own write to the database is no change of the files.
+        db.insert_bandwidth_sample(1, 0, 0, 20).unwrap();
+        assert_eq!(snapshot_sync_state(&db, &mut cache), first);
+        assert_eq!(
+            StateDb::file_rows_read_for_test() - before,
+            0,
+            "file rows read by unchanged beats"
+        );
+
+        db.set_status("id-00000001", FileStatus::Uploading).unwrap();
+        let started = std::time::Instant::now();
+        let changed = snapshot_sync_state(&db, &mut cache);
+        let took = started.elapsed();
+        assert_eq!(changed.files_in_flight, 1);
+        // SQLite is optimized in every profile (`[profile.dev.package.libsqlite3-sys]`), and the sums are SQL.
+        assert!(took < Duration::from_millis(200), "a beat after a change took {took:?}");
+        println!("a beat after a change over {ROWS} rows: {took:?}");
+    }
+
+    #[test]
+    fn the_sums_equal_the_row_by_row_numbers_and_every_change_is_seen() {
+        let (dir, db) = seeded(0);
+        let other = other_connection(&dir);
+        let statuses = [
+            "cloud_only",
+            "downloading",
+            "local",
+            "uploading",
+            "conflict",
+            "error",
+            "trashing",
+            "a status from a newer build",
+        ];
+        let mut i = 0i64;
+        for status in statuses {
+            for kind in ["file", "folder", "a kind from a newer build"] {
+                for size in [-5i64, 0, 7, 1 << 40] {
+                    i += 1;
+                    other
+                        .execute(
+                            "INSERT INTO files (file_id, path, status, size_bytes, item_kind) VALUES (?1, ?1, ?2, ?3, ?4)",
+                            rusqlite::params![format!("m{i}"), status, size + i, kind],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        let mut cache = SnapshotCache::default();
+        let mut check = |what: &str| {
+            let snap = snapshot_sync_state(&db, &mut cache);
+            assert_eq!(snap, by_rows(&db), "{what}");
+            snap
+        };
+        let start = check("the mixed set");
+        assert!(start.files_in_flight > 0 && start.bytes_synced > 0);
+
+        db.set_status("m1", FileStatus::Local).unwrap();
+        assert_ne!(check("this connection's status change"), start);
+        db.set_size_bytes("m1", 12_345).unwrap();
+        check("this connection's size change");
+        db.delete_file("m1").unwrap();
+        check("this connection's removal");
+        other.execute("DELETE FROM files WHERE file_id = 'm2'", []).unwrap();
+        check("another connection's removal");
+        other
+            .execute("UPDATE files SET size_bytes = ?1 WHERE status = 'local'", [i64::MAX])
+            .unwrap();
+        assert_eq!(check("sizes past the integer's range").bytes_synced, i64::MAX);
     }
 }
