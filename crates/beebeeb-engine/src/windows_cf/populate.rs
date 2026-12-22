@@ -529,6 +529,29 @@ impl Pass<'_> {
             }
         }
 
+        // 0.9.4: the rows were read as the pass began. One deleted, renamed or moved here since is not made again: its
+        // placeholder would read as a delete that was taken back, or as a copy left behind. Before its folder is made, which
+        // would come back with it. Asked only for a name the folder does not list.
+        if self.mode == Mode::Full
+            && !self
+                .listing(&parent_dir)
+                .as_ref()
+                .is_some_and(|names| names.contains(std::ffi::OsStr::new(&name)))
+        {
+            match self.db.get_file(&entry.file_id) {
+                Ok(Some(now)) if now.status != crate::state_db::FileStatus::Trashing && now.path == entry.path => {}
+                Ok(_) => {
+                    self.stats.skipped += 1;
+                    return None;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, file_id = %entry.file_id, "placeholder skipped: its row could not be read");
+                    self.stats.name_check_errors += 1;
+                    return None;
+                }
+            }
+        }
+
         // Ensure the immediate parent directory exists on disk. For a nested
         // row, depth-ordering means the parent FOLDER row was already minted as
         // a CF directory placeholder above, so this is a no-op for it; this call
@@ -560,22 +583,6 @@ impl Pass<'_> {
         if let Some(listed) = self.already_there(&row) {
             self.settle(&row, Ok(false), listed);
             return None;
-        }
-        // 0.9.4: the rows were read as the pass began. One deleted here since is not made again: its placeholder would read
-        // as a delete that was taken back.
-        if self.mode == Mode::Full {
-            match self.db.get_file(&entry.file_id) {
-                Ok(Some(now)) if now.status != crate::state_db::FileStatus::Trashing => {}
-                Ok(_) => {
-                    self.stats.skipped += 1;
-                    return None;
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, file_id = %entry.file_id, "placeholder skipped: its row could not be read");
-                    self.stats.name_check_errors += 1;
-                    return None;
-                }
-            }
         }
         Some(row)
     }

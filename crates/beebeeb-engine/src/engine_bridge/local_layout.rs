@@ -10,6 +10,10 @@ impl EngineBridge {
         renamed.values().cloned().collect()
     }
 
+    pub(crate) fn any_renamed_here(&self) -> bool {
+        !self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+    }
+
     /// [`Self::renamed_here_ids`] with what they hold back: the one rule for the walk's end, the next walk and the mover.
     pub(crate) fn renames_waiting(&self) -> crate::follow_places::RenamesWaiting<'_> {
         crate::follow_places::RenamesWaiting::new(&self.db, self.renamed_here_ids())

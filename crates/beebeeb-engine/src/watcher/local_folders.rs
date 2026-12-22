@@ -134,6 +134,8 @@ struct PlainIds {
     folder_of: HashMap<String, u64>,
     /// The ones that were deleted in this run: put back, such a folder has its file id again.
     deleted: HashMap<u64, String>,
+    /// Deletes Windows reported that the scan has to judge first ([`withhold`]): where the folder was, and its item.
+    withheld: Vec<(PathBuf, String)>,
 }
 
 impl PlainIds {
@@ -356,15 +358,17 @@ fn may_be_trashed(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> bool 
 /// ([`handle_rename_with`]). Every other event stays as it is. `None`: nothing to do.
 ///
 /// Nor to do now: a folder's delete while something in it was moved out here and the account does not know yet. Trashed
-/// now, that would go with it. The journal's word of the same delete is judged once the move is queued; without a journal
-/// the folder comes back.
+/// now, that would go with it. It is kept instead ([`withhold`]), and the scan judges it as a delete the journal named.
 pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEvent) -> Option<NotifyEvent> {
     match event {
         NotifyEvent::Delete {
-            file_id: Some(ref file_id),
+            path,
+            file_id: Some(file_id),
             by_this_process: false,
-            ..
-        } if may_hold_a_moved_one(bridge, file_id) => None,
+        } if may_hold_a_moved_one(bridge, &file_id) => {
+            withhold(bridge, path, file_id);
+            None
+        }
         NotifyEvent::FolderGone(gone) => {
             (judge(bridge, sync_root, &gone) == Look::Deleted).then_some(NotifyEvent::Delete {
                 path: gone.path,
@@ -380,11 +384,12 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
         } if in_recycle_bin(&target)
             && may_be_trashed(bridge, sync_root, &source) =>
         {
-            if may_hold_a_moved_one(bridge, &file_id) {
-                return None;
-            }
             // Put back since, or something new is at its name: then it is no delete.
             let gone = std::fs::symlink_metadata(&source).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if gone && may_hold_a_moved_one(bridge, &file_id) {
+                withhold(bridge, source, file_id);
+                return None;
+            }
             gone.then_some(NotifyEvent::Delete {
                 path: source,
                 file_id: Some(file_id),
@@ -397,11 +402,11 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
 
 /// Whether the folder `identity` names has something in it, by the rows, that may be at another place here: a plain folder,
 /// whose moves nobody reports, or an item whose rename or move is noted and not sent. `false` for a file: its own delete
-/// takes nothing along.
+/// takes nothing along. A plain folder of an earlier run is known only once this run's first walk has asked it.
 fn may_hold_a_moved_one(bridge: &EngineBridge, identity: &str) -> bool {
     let db = bridge.db();
     let any_plain = !bridge.plain_folders.ids().folder_of.is_empty();
-    if !any_plain && bridge.renamed_here_ids().is_empty() {
+    if !any_plain && !bridge.any_renamed_here() {
         return false;
     }
     let row = match item_id_of(db, identity).and_then(|id| db.get_file(&id)) {
@@ -418,6 +423,15 @@ fn may_hold_a_moved_one(bridge: &EngineBridge, identity: &str) -> bool {
             let ids = bridge.plain_folders.ids();
             inside.iter().any(|id| ids.folder_of.contains_key(id))
         })
+}
+
+/// Windows reported the delete of the folder that was at `path`, and [`may_hold_a_moved_one`]: the next [`Folders::note`]
+/// takes it over. Until then nothing is made there.
+fn withhold(bridge: &EngineBridge, path: PathBuf, item: String) {
+    bridge.plain_folders.ids().withheld.push((path.clone(), item));
+    let mut held = GONE_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    held.get_or_insert_default().insert(path);
+    ANY_GONE_HERE.store(true, Ordering::Relaxed);
 }
 
 // ── What the scan knows of the folders ─────────────────────────────────────────
@@ -513,18 +527,59 @@ impl Folders {
     /// Take over what the feed says of folders. `true`: some of it is missing, and only a full walk can say again where
     /// each folder is.
     pub(super) fn note(&mut self, bridge: &EngineBridge, folders: FolderChanges) -> bool {
-        if folders.lost {
+        let lost = folders.lost;
+        if lost {
             self.forget_all();
-            return true;
+        } else if !folders.changes.is_empty() {
+            self.note_changes(bridge, folders);
         }
-        if folders.changes.is_empty() {
-            return false;
+        self.take_withheld(bridge);
+        self.hold(bridge);
+        lost
+    }
+
+    /// The deletes of [`withhold`] are judged as the journal's are. Its own word of the same folder, before or after, adds
+    /// nothing.
+    fn take_withheld(&mut self, bridge: &EngineBridge) {
+        // Not known yet which folder the sync folder is: at the next one.
+        let Some(root_id) = self.root_id else { return };
+        let withheld = std::mem::take(&mut bridge.plain_folders.ids().withheld);
+        if withheld.is_empty() {
+            return;
         }
         let now = Instant::now();
+        let paths: HashSet<&Path> = withheld.iter().map(|(path, _)| path.as_path()).collect();
+        self.known.retain(|_, known| !paths.contains(known.path.as_path()));
+        let named: HashSet<String> = self.gone.values().map(|gone| gone.folder.item.clone()).collect();
+        // No folder has such a file id.
+        let mut key = u64::MAX;
+        for (path, item) in withheld.into_iter().filter(|(_, item)| !named.contains(item)) {
+            while self.gone.contains_key(&key) {
+                key -= 1;
+            }
+            self.last_gone = Some(now);
+            self.gone.insert(
+                key,
+                Gone {
+                    folder: GoneFolder { path, item, root_id },
+                    since: now,
+                    looked: None,
+                    sent: None,
+                    holds: true,
+                },
+            );
+        }
+    }
+
+    fn note_changes(&mut self, bridge: &EngineBridge, folders: FolderChanges) {
+        let now = Instant::now();
+        // The items of the plain ones that are gone, also where no place of one is known (it was renamed just before).
+        let mut plain_gone: HashMap<u64, String> = HashMap::new();
         {
             let mut plain = bridge.plain_folders.ids();
             for (id, _) in folders.changes.iter().filter(|(_, change)| *change == FolderChange::Gone) {
                 if let Some(item) = plain.item_of.get(id).cloned() {
+                    plain_gone.insert(*id, item.clone());
                     plain.deleted.insert(*id, item);
                 }
                 plain.forget(*id);
@@ -533,6 +588,11 @@ impl Folders {
         // What is in a moved folder is not where it was either; the walk of its new place meets it again.
         let mut moved: HashSet<PathBuf> = HashSet::new();
         for (id, change) in folders.changes {
+            if change == FolderChange::Gone
+                && let Some(item) = plain_gone.get(&id)
+            {
+                self.moved.remove(item);
+            }
             let Some(known) = self.known.remove(&id) else { continue };
             self.plain.remove(&known.path);
             let in_moved = known.path.ancestors().skip(1).any(|above| moved.contains(above));
@@ -577,14 +637,14 @@ impl Folders {
             self.plain.retain(|path, _| stays(path));
             self.gone.retain(|_, gone| stays(&gone.folder.path));
         }
-        self.hold();
-        false
     }
 
     /// The placeholder pass waits for every delete not judged yet.
-    fn hold(&self) {
-        let held = self.gone.values().filter(|gone| gone.holds).map(|gone| gone.folder.path.clone());
-        hold_back(held.collect());
+    fn hold(&self, bridge: &EngineBridge) {
+        let mut held: HashSet<PathBuf> =
+            self.gone.values().filter(|gone| gone.holds).map(|gone| gone.folder.path.clone()).collect();
+        held.extend(bridge.plain_folders.ids().withheld.iter().map(|(path, _)| path.clone()));
+        hold_back(held);
     }
 
     /// The end of a tick, after its pass (`full`: it met every folder). Nothing for an engine that is stopping: what is
@@ -630,7 +690,7 @@ impl Folders {
                 folders = before - self.gone.len(),
                 "sync folder: deleted folders whose delete is not certain are not sent; they come back"
             );
-            self.hold();
+            self.hold(bridge);
         }
     }
 
@@ -644,7 +704,13 @@ impl Folders {
             let Some((id, identity)) = folder_at(&path) else { continue };
             let (item, plain) = match identity {
                 EntryIdentity::Names(item) => {
-                    bridge.plain_folders.ids().forget(id);
+                    let mut ids = bridge.plain_folders.ids();
+                    ids.forget(id);
+                    // Its item has a placeholder: the plain folder it was before is no more.
+                    if let Some(before) = ids.folder_of.get(&item).copied() {
+                        ids.forget(before);
+                    }
+                    drop(ids);
                     (Some(item), false)
                 }
                 EntryIdentity::NotPlaceholder => {
@@ -785,7 +851,7 @@ impl Folders {
         let quiet = self.last_gone.is_none_or(|at| at.elapsed() >= QUIET)
             || self.gone.values().any(|gone| gone.since.elapsed() >= QUIET_AT_MOST);
         if !quiet {
-            return self.hold();
+            return self.hold(bridge);
         }
         let waiting: HashSet<&Path> = self.gone.values().map(|gone| gone.folder.path.as_path()).collect();
         // What is in a gone folder goes with it.
@@ -841,7 +907,7 @@ impl Folders {
                 }
             }
         }
-        self.hold();
+        self.hold(bridge);
         if !send.is_empty() {
             tracing::info!(folders = send.len(), "sync folder: folders deleted on this PC, by the change journal");
             tell(send);
