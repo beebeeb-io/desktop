@@ -237,6 +237,22 @@ fn a_sign_out_with_unsaved_edits_is_refused_and_only_a_discard_signs_out() {
     assert!(!engine.has_session());
 }
 
+/// Something typed while the sign-out stops sync refuses it as well: asked again right before the session ends.
+#[test]
+fn an_edit_made_while_the_sign_out_runs_refuses_it() {
+    use super::super::account_actions_api::ActionError;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let engine = engine_with_a_session("an-invented-slot-typed-meanwhile");
+    let session = engine.acct.session_generation();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let a = asked.clone();
+    // Nothing at the first question, one editor at the second.
+    engine.set_office_unsaved_probe(Arc::new(move || a.fetch_add(1, Ordering::SeqCst).min(1)));
+    assert_eq!(engine.sign_out_for(session), Err(ActionError::UnsavedEdits));
+    assert!(engine.has_session(), "still signed in");
+    assert_eq!(engine.sign_out_discarding_unsaved_for(session), Ok(()));
+}
+
 /// Nothing unsaved (every editor saved, or none open): the sign-out goes through as before.
 #[test]
 fn a_sign_out_with_nothing_unsaved_goes_through() {

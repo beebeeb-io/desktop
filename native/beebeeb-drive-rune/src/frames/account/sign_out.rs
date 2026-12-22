@@ -186,6 +186,29 @@ pub(super) fn settle_sign_out(s: &mut State, all: bool, answer: SignOutAnswer) {
     }
 }
 
+/// [`settle_sign_out`] for an answer that came later. Unsaved edits were typed while it was out, and it had stopped
+/// sync: that starts again. The question is up over Settings; anywhere else the document says it, and what was typed
+/// stays there.
+pub(super) fn settle_late(s: &mut State, all: bool, answer: SignOutAnswer) {
+    let unsaved = matches!(answer, SignOutAnswer::Unsaved);
+    settle_sign_out(s, all, answer);
+    if !unsaved {
+        return;
+    }
+    s.shell.start_sync();
+    if matches!(s.shell.app.screen(), crate::shell::app::Screen::Settings(_)) {
+        // The confirm may have been closed while it waited.
+        s.account.dialog = Some(if all { Dialog::SignOutAllApps } else { Dialog::SignOutApp });
+        return;
+    }
+    s.account.signing_out = SigningOut::default();
+    s.account.dialog = None;
+    let words = format!("Not signed out: {} has unsaved changes.", s.account.unsaved_name);
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        ui.toast = Some(words);
+    }
+}
+
 /// The sign-out met an open editor with changes no save has landed: the shared question (`unsaved_guard`) with
 /// Save (saves, then signs out), Discard and sign out (the only way they are dropped) and Cancel (Enter).
 fn unsaved_confirm(title: &str, name: &str, saving: bool, t: &Theme) -> El {
@@ -320,8 +343,7 @@ fn sign_out_confirm(
         cancel = cancel.on_press(|s: &mut State| s.account.dialog = None);
     } else {
         act = act.on_press(move |s: &mut State| {
-            // Either sign-out ends this app's editors, and the engine only counts the office ones: the window asks
-            // first, so a text editor's words are not dropped either.
+            // Either sign-out ends this app's editors: the window asks first, the engine again before it ends them.
             if crate::frames::viewers::unsaved_guard::holds(s) {
                 settle_sign_out(s, all, SignOutAnswer::Unsaved);
                 return;
