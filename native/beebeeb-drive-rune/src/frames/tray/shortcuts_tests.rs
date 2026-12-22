@@ -84,13 +84,15 @@ fn the_three_contents_hold_the_boards_lists_and_counts() {
     assert_eq!(capitals(APP), ["BEEBEEB", "FILE", "EDIT"]);
     assert_eq!(capitals(WINDOW), ["VIEW", "GO", "WINDOW", "HELP"]);
     assert_eq!(capitals(EDITOR), ["EDIT", "VIEW", "FORMAT", "INSERT"]);
-    assert_eq!(APP.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [8, 22, 7]);
+    // The File list's close key is a Mac's only.
+    let file = if cfg!(target_os = "macos") { 22 } else { 21 };
+    assert_eq!(APP.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [8, file, 3]);
     assert_eq!(
         WINDOW.iter().map(|l| l.commands.len()).collect::<Vec<_>>(),
-        [8, 10, 4, 6]
+        [6, 10, 4, 4]
     );
-    assert_eq!(EDITOR.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [5, 6, 16, 6]);
-    assert_eq!((count(APP), count(WINDOW), count(EDITOR)), (37, 28, 33));
+    assert_eq!(EDITOR.iter().map(|l| l.commands.len()).collect::<Vec<_>>(), [5, 5, 16, 6]);
+    assert_eq!((count(APP), count(WINDOW), count(EDITOR)), (11 + file, 24, 32));
     // No command without its key or its home, and no Ctrl+Alt key (AltGr types characters).
     for (name, home) in [APP, WINDOW, EDITOR]
         .iter()
