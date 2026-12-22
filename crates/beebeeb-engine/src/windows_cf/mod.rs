@@ -1358,6 +1358,8 @@ pub fn seed_placeholders(bridge: Arc<EngineBridge>, sync_root: &std::path::Path)
     // The callback can fire as soon as a placeholder exists, so the bridge must
     // be reachable before we create any placeholder below.
     set_bridge(bridge.clone());
+    // 0.9.4: before anything is placed: a library synced before waits for the first walk of the sync folder.
+    bridge.db().places_run_starts();
     crate::backup_protect::reconcile_backups_tree_soon(bridge.db_arc(), sync_root); // LD-0113 review #4
     let created = populate_placeholders(bridge.db(), sync_root, &mut placed_memo()).created;
     // Zero-knowledge: a count, never the sync root's path.
@@ -1402,6 +1404,7 @@ pub fn refresh_placeholders(sync_root: &std::path::Path) -> populate::PopulateSt
         created = s.created,
         already_existed = s.already_existed,
         create_errors = s.create_errors,
+        waiting = s.waiting,
         name_conflicts = s.name_conflicts,
         name_check_errors = s.name_check_errors,
         db_ms = s.db_ms,
@@ -1837,6 +1840,9 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
 
 // A placeholder's identity read by its place (the prune of two server items with one name).
 pub mod identity_at;
+// 0.9.4: an entry goes where its row went.
+mod follow_places;
+pub use follow_places::follow_moved_places;
 // The placeholder pass (task 2240, LD-0113), in its own file under the size ratchet.
 mod populate;
 use populate::populate_placeholders;
