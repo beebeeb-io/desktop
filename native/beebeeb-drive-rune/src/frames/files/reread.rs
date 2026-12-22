@@ -151,8 +151,10 @@ impl State {
         };
         let merged = Listing { folder, path, items };
         if self.list_error.is_none() && self.listing == merged {
-            // The same rows in the same places: the selection, the rows in view and the cache stand as they are. Only an
-            // item still waiting to be shown (`reveal`) can be found now.
+            // The same rows in the same places: the selection and the rows in view stand as they are. The cache does not: a
+            // change made in the window (a move, a rename) is in the rows shown and not in it. Only an item still waiting
+            // to be shown (`reveal`) can be found now.
+            self.remember_listing();
             let waited = self.actions.reveal.is_some();
             let scroll = self.apply_reveal();
             return (waited && self.actions.reveal.is_none(), scroll);
