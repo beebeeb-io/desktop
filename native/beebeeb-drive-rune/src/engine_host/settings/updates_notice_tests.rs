@@ -4,7 +4,6 @@
 use super::*;
 use crate::State;
 use crate::shell::host::Shell;
-use crate::shell::tray::tray_model;
 use crate::shell::update_notice::{Stage, UpdateNotice};
 
 fn offering(key: &TestKey, installed: &str, offered: &str, engine: &Arc<Engine<MemoryCredentials>>) -> Rig {
@@ -84,7 +83,7 @@ fn signed_out_the_offer_reaches_the_b_and_the_sign_in_window_and_its_button_pres
         rt.state.shell.tray_model().tooltip
     );
     let button = update_button(&rt).expect("the sign-in window has the button");
-    assert!(button.rect.y + button.rect.h <= 638.0, "inside the window: {:?}", button.rect);
+    assert!(button.rect[1] + button.rect[3] <= 638.0, "inside the window: {:?}", button.rect);
     assert!(did.lock().unwrap().is_empty(), "a check installs nothing");
     rt.update(|s, _| crate::shell::host::install_update(s));
     wait(&mut rt, |_| did.lock().unwrap().contains(&"launch"));
