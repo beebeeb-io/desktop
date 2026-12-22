@@ -4,7 +4,7 @@ use super::*;
 
 /// 0.9.4: a rename that waits holds the item's name against the server's rows and no folder, so a move made elsewhere
 /// is followed under the held name. Not on macOS, where a rename or move of the window holds both until it is gone.
-pub(super) const RENAME_HOLDS_THE_NAME_ONLY: bool = cfg!(any(
+pub(crate) const RENAME_HOLDS_THE_NAME_ONLY: bool = cfg!(any(
     target_os = "windows",
     all(not(target_os = "macos"), any(test, feature = "test-support"))
 ));
@@ -238,6 +238,20 @@ impl StateDb {
         set_file_contract_state_conn(&tx, &contract)?;
         tx.commit()?;
         Ok(entry.path)
+    }
+    /// The write of a row shared with this person. 0.9.4, not on macOS: a rename or move made here holds against what the
+    /// owner's list still says, as [`Self::upsert_server_file_row`] does for an own row; before it was sent the entry on
+    /// disk went back. Returns the path written.
+    pub(crate) fn upsert_shared_file_row(
+        &self,
+        entry: &FileEntry,
+        update: impl FnOnce(&mut FileContractState),
+    ) -> Result<String> {
+        if RENAME_HOLDS_THE_NAME_ONLY {
+            return self.upsert_server_file_row(entry, update);
+        }
+        self.upsert_file_with_contract(entry, update)?;
+        Ok(entry.path.clone())
     }
     /// Whether the create of `file_id` is still queued, as the kinds a sync folder queues it with.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

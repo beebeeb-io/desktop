@@ -513,10 +513,14 @@ fn ingestion_writers_use_the_single_transaction_api() {
         ("fn apply_metadata_file_row(", 1),
     ] {
         // Task 2204 S0.3: the pull's writer is `upsert_server_file_row`, the same one-transaction
-        // write with the Windows-rename hold decided inside it.
+        // write with the Windows-rename hold decided inside it. 0.9.4: a shared row's is `upsert_shared_file_row`, which
+        // is that one, or `upsert_file_with_contract` on a Mac.
         let body = body(&production, writer);
         assert_eq!(
-            body.matches("upsert_file_with_contract(").count() + body.matches("upsert_server_file_row(").count(),
+            ["upsert_server_file_row(", "upsert_shared_file_row("]
+                .iter()
+                .map(|write| body.matches(write).count())
+                .sum::<usize>(),
             calls,
             "{writer} writes each row and its contract in one call"
         );

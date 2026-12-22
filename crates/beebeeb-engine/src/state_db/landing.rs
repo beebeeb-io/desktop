@@ -1031,6 +1031,21 @@ impl StateDb {
                AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
             params![file_id, current_trim, vacated_trim],
         )?;
+        // And so do the places waiting renames in the folder left in the account, as `enqueue_local_rename` gave them the
+        // new name. Not where entries are on disk: the folder's still has that name until the mover was there.
+        if super::files::RENAME_HOLDS_THE_NAME_ONLY {
+            tx.execute(
+                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
+                     ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
+                 WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+                   AND EXISTS (SELECT 1 FROM files WHERE file_id = ?4 AND item_kind = 'folder')
+                   AND CASE WHEN json_valid(metadata_json)
+                            THEN json_extract(metadata_json, '$.local_rename') = 1
+                                 AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
+                                     = ?1 || '/' END",
+                params![current_trim, vacated_trim, op.op_id, file_id],
+            )?;
+        }
         let kind = if current_parent.as_deref() == vacated_parent {
             FpChangeKind::Modified
         } else {
