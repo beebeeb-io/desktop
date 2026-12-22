@@ -172,7 +172,9 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Release script tests
-        run: bun test scripts/tests/nativeChannelManifest.test.ts scripts/tests/releaseChannelChecks.test.ts scripts/tests/updaterSignatureKey.test.ts
+        run: |
+          bun test scripts/tests/nativeChannelManifest.test.ts scripts/tests/releaseChannelChecks.test.ts scripts/tests/updaterSignatureKey.test.ts scripts/tests/releaseNativeWindowsWorkflow.test.ts scripts/tests/releaseNativeMacosWorkflow.test.ts
+          node --test scripts/native-channel-manifest.test.mjs
 
       # The count line is asserted: a run that executed no test is a failure, not a pass.
       - name: Updater tests
@@ -353,6 +355,18 @@ jobs:
           "NSIS_DIR=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "NSIS_PLUGIN_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      # The installer scripts' own tests, on made-up files and folders: which libraries an exe needs, the list of
+      # installed files, and that an uninstall keeps the copies of a person's own files.
+      - name: Installer script self-tests
+        shell: powershell
+        run: |
+          & powershell -NoProfile -File packaging\windows\pe-imports.tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "pe-imports.tests.ps1 failed (exit $LASTEXITCODE)" }
+          & powershell -NoProfile -File packaging\windows\verify-install.tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "verify-install.tests.ps1 failed (exit $LASTEXITCODE)" }
+          & powershell -NoProfile -File packaging\windows\keep-copies.tests.ps1 -NsisDir $env:NSIS_DIR
+          if ($LASTEXITCODE -ne 0) { throw "keep-copies.tests.ps1 failed (exit $LASTEXITCODE)" }
+
       - name: Azure login for Artifact Signing (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -496,10 +510,13 @@ jobs:
       - release
     runs-on: ubuntu-latest
     environment: desktop-release
-    # One publish at a time, in the order they were started: two runs that finish out of order would leave the
-    # older manifest on the host, and clients that saw the newer one would refuse it as stale.
+    # One publish per channel at a time, in the order they were started: two runs that finish out of order would leave
+    # the older manifest on the host, and clients that saw the newer one would refuse it as stale.
+    # release-native-macos.yml uses the same group, so a macOS and a Windows publish never read-modify-write the same
+    # manifest together. GitHub keeps one pending run per group and CANCELS the oldest pending one when a third is
+    # dispatched: if a run shows as cancelled, redispatch it.
     concurrency:
-      group: desktop-native-publish-manifest
+      group: desktop-manifest-${{ inputs.channel }}
       cancel-in-progress: false
     timeout-minutes: 15
     permissions:
@@ -605,10 +622,15 @@ jobs:
             *) echo "::error::bad channel '$CHANNEL'"; exit 1 ;;
           esac
           mkdir -p "stage/desktop/v2" "stage/desktop/artifacts/$VER"
-          # Only a withdrawal or promotion (publish_existing) may publish a version below the channel's.
+          # The manifest that is published now: its Mac entry of this same version stays (--existing), and a version
+          # below the channel's is refused, except in a withdrawal or promotion (publish_existing, --allow-lower).
+          existing=()
+          if [[ -s "releases-repo/desktop/v2/$file" ]]; then
+            existing=(--existing "releases-repo/desktop/v2/$file")
+          fi
           node desktop-src/scripts/native-channel-manifest.mjs --version "$VER" --channel "$CHANNEL" --allow-lower "$ALLOW_LOWER" \
             --installer "work/$installer" --sig "work/$installer.sig" --notes work/notes.md \
-            --pubkey desktop-src/crates/beebeeb-updater/keys/updater-v2.pub --out "stage/desktop/v2/$file"
+            --pubkey desktop-src/crates/beebeeb-updater/keys/updater-v2.pub "${existing[@]}" --out "stage/desktop/v2/$file"
           cp "work/$installer" "stage/desktop/artifacts/$VER/$installer"
           echo "MANIFEST_FILE=$file" >> "$GITHUB_ENV"
 
@@ -671,7 +693,15 @@ jobs:
             echo "desktop/v2/$MANIFEST_FILE already up to date"
           else
             git commit -m "desktop: publish native $CHANNEL manifest $TAG"
-            git push
+            # Another channel's publish may have pushed first (the group above is per channel): put this commit on top
+            # of it and push again. It touches other files; a conflict stops the run, and nothing was published.
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then exit 0; fi
+              echo "push attempt $attempt was refused"
+              git pull --rebase origin main
+            done
+            echo "::error::Could not push the manifest after 5 attempts."
+            exit 1
           fi
 
   # Decided 2026-11-11: GitHub's "Latest" shows a native release only once it is stable. A release is created with

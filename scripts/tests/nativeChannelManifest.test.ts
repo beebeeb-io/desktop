@@ -178,6 +178,35 @@ describe('the native line is signed by the v2 key only', () => {
     expect(verify({ pubkey: V2_PUB })).toBe(1)
   })
 
+  // The Windows workflow passes both flags on every publish: the Mac entry stays, and only a withdrawal goes lower.
+  test('--existing and --allow-lower together', () => {
+    const out = path.join(tmp, 'out.json')
+    const publish = (existing: object, allowLower: 'true' | 'false') => {
+      fs.rmSync(out, { force: true })
+      const args = {
+        version: '0.9.0', channel: 'beta', 'allow-lower': allowLower,
+        installer: write(NAME, INSTALLER), sig: write(`${NAME}.sig`, honest.signature), notes: write('notes.md', '0.9.0 notes'),
+        pubkey: write('both.pub', key.pubkey), existing: write('existing.json', JSON.stringify(existing)), out,
+      }
+      return run([script('native-channel-manifest.mjs'), ...Object.entries(args).flatMap(([k, v]) => [`--${k}`, v])]).exitCode
+    }
+    const written = () => JSON.parse(fs.readFileSync(out, 'utf8'))
+    const mac = { url: 'm', signature: 's', size: 1 }
+    const same = { product: 'desktop', channel: 'beta', version: '0.9.0', platforms: { 'darwin-aarch64': mac } }
+    for (const allow of ['true', 'false'] as const) {
+      expect(publish(same, allow)).toBe(0)
+      expect(written().platforms['darwin-aarch64']).toEqual(mac)
+      expect(Object.keys(written().platforms).length).toBe(3)
+    }
+    const higher = { ...same, version: '0.9.1' }
+    expect(publish(higher, 'false')).toBe(1)
+    expect(fs.existsSync(out)).toBe(false)
+    expect(publish(higher, 'true')).toBe(0)
+    expect(written().version).toBe('0.9.0')
+    // An entry of another version names another file: not carried over.
+    expect(Object.keys(written().platforms).sort()).toEqual(['windows-x86_64', 'windows-x86_64-nsis'])
+  })
+
   test('the key guard, pointed at the v2 key, refuses a signature the 0.8.x key made', () => {
     const published = JSON.parse(fs.readFileSync(path.join(import.meta.dir, '..', '..', 'crates', 'beebeeb-updater', 'tests', 'fixtures', 'desktop-latest-0.8.22.json'), 'utf8'))
     const oldSig = write('old.sig', published.platforms['windows-x86_64-nsis'].signature)

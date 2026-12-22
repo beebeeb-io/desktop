@@ -465,6 +465,12 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 - Promoting a build to another channel and **withdrawing** one are both `publish_existing=true`: a withdrawal
   publishes a newer signed manifest that points at the version to go back to. Never delete a manifest to withdraw
   a build: the host can serve it again.
+- **The Mac entry.** A Windows publish keeps the channel's `darwin-aarch64` entry when it is of the same version. A
+  publish of **another** version, a withdrawal too, cannot: the updater refuses an entry whose file is of another
+  version. Macs on that channel then have no build until `release-native-macos.yml` is run for the version that is now
+  published. Run it straight after, and also for a withdrawal.
+- Windows and macOS publishes of one channel wait for each other. GitHub keeps one waiting run and cancels an older
+  waiting one: start the next only once the previous one runs, and start a cancelled one again.
 - A native release is published to the **v2** manifests only: `desktop/v2/{stable,beta,alpha}.json`, each with a
   detached signature `….json.sig` (the native updater refuses an unsigned manifest), and the installer under
   `desktop/artifacts/<version>/`. `scripts/publish-release-files.sh` puts the staged files where
