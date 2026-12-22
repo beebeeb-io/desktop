@@ -377,6 +377,32 @@ pub(super) const DECIDABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND 
             OR EXISTS (SELECT 1 FROM operation_queue AS moving
                        WHERE moving.file_id = above.id AND moving.kind IN ('trash_file', 'move_file', 'rename_file')))";
 
+/// Audit M5: a trash (`this`) of a folder waits for every earlier queued move (`earlier`) of an item out of that folder,
+/// or out of one below it: the server's trash takes what it still has in there. Also a paused move, and one that is
+/// being sent now (it stays queued until it landed). Never one that will not be sent any more: out of attempts, refused
+/// for good (`permission`), or sealed under a key that was replaced. Nothing makes a move wait for a trash.
+///
+/// The folder a move starts from is the one it recorded (`vacated_parent_id`; null: the top level). A plain Finder move
+/// recorded none and leaves its row there until the echo, so it is the row's. From there up by primary key, with
+/// [`DECIDABLE_PARKED_SQL`]'s depth cap.
+pub(super) const MOVE_OUT_BEFORE_TRASH_SQL: &str = "earlier.attempts < earlier.max_attempts
+    AND COALESCE(earlier.paused_reason, '') NOT IN ('permission', 'key_replaced')
+    AND earlier.kind IN ('move_file', 'upload_version', 'upload_file')
+    AND (earlier.kind = 'move_file'
+         OR CASE WHEN json_valid(earlier.metadata_json)
+                 THEN json_extract(earlier.metadata_json, '$.parent_changed') END = 1)
+    AND EXISTS (
+        WITH RECURSIVE above(id, depth) AS (
+            SELECT CASE WHEN CASE WHEN json_valid(earlier.metadata_json)
+                                  THEN json_type(earlier.metadata_json, '$.vacated_parent_id') END IS NOT NULL
+                        THEN json_extract(earlier.metadata_json, '$.vacated_parent_id')
+                        WHEN earlier.kind = 'move_file'
+                        THEN (SELECT parent_id FROM files WHERE file_id = earlier.file_id) END, 1
+            UNION ALL
+            SELECT folder.parent_id, above.depth + 1 FROM files AS folder JOIN above ON folder.file_id = above.id
+             WHERE above.depth < 512)
+        SELECT 1 FROM above WHERE above.id = this.file_id)";
+
 /// Task 2190: [`StateDb::list_held_edits`]'s read, kept in one place for its query-plan test.
 pub(super) const LIST_HELD_EDITS_SQL: &str = "SELECT held.file_id, file.path, held.reason, held.detected_at
      FROM held_edits AS held INDEXED BY idx_held_edits_detected

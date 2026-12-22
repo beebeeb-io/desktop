@@ -63,6 +63,41 @@ fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite
         .collect()
 }
 
+/// Mark the row `file_id` `Trashing`, with its change-log row. `false`: it is already, or there is no such row. A no-op
+/// mints no change row (same contract as `set_status`).
+pub(super) fn mark_trashing_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    let marked = conn.execute(
+        "UPDATE files SET status = 'trashing' WHERE file_id = ?1 AND status != 'trashing'",
+        params![file_id],
+    )? == 1;
+    if marked {
+        record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+    }
+    Ok(marked)
+}
+
+/// [`StateDb::mark_subtree_trashing`] inside the caller's transaction.
+pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Result<Vec<PrunedRow>> {
+    // The row itself, plus (for a folder) everything in it (`subtree_conn`).
+    // Deepest-first ordering keeps the returned rows in the
+    // children-before-parent order the placeholder remover expects.
+    let Some(root) = pruned_row_conn(conn, file_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut marked: Vec<PrunedRow> = Vec::new();
+    if root.is_dir {
+        for d in subtree_conn(conn, &root, true)? {
+            if mark_trashing_conn(conn, &d.file_id)? {
+                marked.push(d);
+            }
+        }
+    }
+    if mark_trashing_conn(conn, &root.file_id)? {
+        marked.push(root);
+    }
+    Ok(marked)
+}
+
 impl StateDb {
     /// The runner deletes rows only inside a transaction (`delete_file_conn`, the landing);
     /// tests set up states with this.
@@ -98,48 +133,7 @@ impl StateDb {
     pub fn mark_subtree_trashing(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        // The row itself, plus (for a folder) everything in it (`subtree_conn`).
-        // Deepest-first ordering keeps the returned rows in the
-        // children-before-parent order the placeholder remover expects.
-        let Some(root) = pruned_row_conn(&tx, file_id)? else {
-            tx.rollback()?;
-            return Ok(Vec::new());
-        };
-
-        let mut marked: Vec<PrunedRow> = Vec::new();
-        let mark = |tx: &rusqlite::Connection, row: &PrunedRow| -> Result<bool> {
-            // Flip only when it changes anything: a no-op flip must not mint
-            // a duplicate change row (same contract as `set_status`).
-            let status: String = tx
-                .query_row(
-                    "SELECT status FROM files WHERE file_id = ?1",
-                    params![row.file_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
-            if status == FileStatus::Trashing.as_str() {
-                return Ok(false);
-            }
-            tx.execute(
-                "UPDATE files SET status = ?1 WHERE file_id = ?2",
-                params![FileStatus::Trashing.as_str(), row.file_id],
-            )?;
-            record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
-            Ok(true)
-        };
-
-        if root.is_dir {
-            for d in subtree_conn(&tx, &root, true)? {
-                if mark(&tx, &d)? {
-                    marked.push(d);
-                }
-            }
-        }
-        if mark(&tx, &root)? {
-            marked.push(root);
-        }
+        let marked = mark_subtree_trashing_conn(&tx, file_id)?;
         tx.commit()?;
         Ok(marked)
     }

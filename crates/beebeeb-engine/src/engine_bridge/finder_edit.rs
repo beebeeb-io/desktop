@@ -150,7 +150,7 @@ impl EngineBridge {
                 staged_path,
                 size_bytes,
                 modified_at,
-                payload,
+                mut payload,
             } = self.prepare_finder_modify(&target, contents_path, contents, &file_id, item_contract.as_ref(), None, false)?;
             // Decided from the row BEFORE this write changes it.
             let current_row = self.db.get_file(&file_id)?;
@@ -159,18 +159,24 @@ impl EngineBridge {
                 target.base_version_identifier.as_deref(),
                 current_row.as_ref().zip(current_contract.as_ref()),
             );
-            // The system keeps the bytes it handed over and is not asked to
-            // fetch them back, so the item in the reply must describe them:
-            // the row takes the staged copy's size and modification time. The
-            // content version is untouched until the upload lands.
-            self.db.record_local_write(&file_id, size_bytes, modified_at)?;
+            // Audit S12: what the edit does to the file's name and folder. The sync folder's own edit (it carries the
+            // path on disk) does nothing to them, whatever that path says: a rename is an op of its own. A caller that
+            // names the file says so by a name or a parent that is not the row's.
+            let row = current_row.as_ref().filter(|_| target.rel_path.is_none());
+            let moved = row.is_some_and(|row| row.parent_id != target.parent_id);
+            payload["name_changed"] =
+                row.is_some_and(|row| display_name_for_path(&row.path) != target.filename).into();
+            payload["parent_changed"] = moved.into();
+            if let Some(vacated) = row.filter(|_| moved).and_then(|row| row.parent_id.as_deref()) {
+                payload["vacated_parent_id"] = vacated.into();
+            }
             // A landing writes an op's target path to the row: a sync-folder edit (task 1640)
             // names the file's full relative path, so a nested file stays in its folder.
             let target_path = target.rel_path.unwrap_or(target.filename);
             let outcome = self
                 .enqueue_finder_operation(
                     OperationKind::UploadVersion,
-                    Some(file_id),
+                    Some(file_id.clone()),
                     target.parent_id,
                     Some(target_path),
                     payload,
@@ -179,7 +185,15 @@ impl EngineBridge {
                     item_contract
                         .as_ref()
                         .and_then(|contract| contract.current_object_version_id.clone()),
-                    None,
+                    // The system keeps the bytes it handed over and is not asked to
+                    // fetch them back, so the item in the reply must describe them:
+                    // the row takes the staged copy's size and modification time. The
+                    // content version is untouched until the upload lands.
+                    crate::state_db::QueuedRow::Written {
+                        file_id: &file_id,
+                        size_bytes,
+                        modified_at,
+                    },
                 )
                 .map_err(land_error_to_anyhow)?;
             staged.retain();
@@ -197,7 +211,7 @@ impl EngineBridge {
                 item_contract
                     .as_ref()
                     .and_then(|contract| contract.current_object_version_id.clone()),
-                None,
+                crate::state_db::QueuedRow::Unchanged,
             )
             .map_err(land_error_to_anyhow)
         }
@@ -695,7 +709,8 @@ impl EngineBridge {
         )
     }
 
-    /// [`Self::queue_finder_delete`] for the Windows watcher, which applied the drive rule itself.
+    /// [`Self::queue_finder_delete`] for the Windows watcher, which applied the drive rule itself. It queues the trash
+    /// and marks the row, with everything in it, in one transaction: the watcher marks nothing itself.
     pub(crate) fn queue_finder_delete_decided(&self, file_id: &str) -> anyhow::Result<FinderWriteOutcome> {
         self.queue_finder_delete_guarded(file_id, None, crate::backup_protect::DriveGuard::Decided)
     }
@@ -762,31 +777,28 @@ impl EngineBridge {
             "base_version_identifier": base_version_identifier,
         });
         apply_shared_context(&mut payload, item_contract.as_ref());
-        let outcome = self
-            .enqueue_finder_operation(
-                OperationKind::TrashFile,
-                Some(file_id.to_string()),
-                None,
-                None,
-                payload,
-                None,
-                parse_base_version_number(base_version_identifier.as_deref()),
-                item_contract
-                    .as_ref()
-                    .and_then(|contract| contract.current_object_version_id.clone()),
-                None,
-            )
-            .map_err(land_error_to_anyhow)?;
-        // park the row `Trashing` AFTER a successful enqueue, so
+        // The row is `Trashing` in the transaction that queues the trash (audit L4), so
         // the change feed immediately presents the item under the trash
-        // container (trash step 2) while the server trash converges. A
+        // container (trash step 2) while the server trash converges, and a
         // failed enqueue leaves the row untouched (nothing hidden without a
-        // queued op). Idempotent for the watcher path, which parks first.
-        if let Some(entry) = self.db.get_file(file_id)?
-            && entry.status != crate::state_db::FileStatus::Trashing
-        {
-            self.db.set_status(file_id, crate::state_db::FileStatus::Trashing)?;
-        }
-        Ok(outcome)
+        // queued op).
+        let row = match guard {
+            crate::backup_protect::DriveGuard::Check => crate::state_db::QueuedRow::Trashed { file_id },
+            crate::backup_protect::DriveGuard::Decided => crate::state_db::QueuedRow::TrashedWithContents { file_id },
+        };
+        self.enqueue_finder_operation(
+            OperationKind::TrashFile,
+            Some(file_id.to_string()),
+            None,
+            None,
+            payload,
+            None,
+            parse_base_version_number(base_version_identifier.as_deref()),
+            item_contract
+                .as_ref()
+                .and_then(|contract| contract.current_object_version_id.clone()),
+            row,
+        )
+        .map_err(land_error_to_anyhow)
     }
 }

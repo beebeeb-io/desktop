@@ -115,7 +115,10 @@ pub(super) fn get_file_conn<C: std::ops::Deref<Target = Connection>>(
     }
 }
 
-/// [`StateDb::record_local_write`] on an open connection or transaction.
+/// A local content write is queued: the row is `Uploading` and describes
+/// the bytes the write holds (`size_bytes`, `modified_at`). Path, content
+/// hash and the remote stamp are left alone, so the content version does
+/// not move until the upload lands. A missing row is left missing.
 pub(super) fn record_local_write_conn<C: std::ops::Deref<Target = Connection>>(
     conn: &C,
     file_id: &str,
@@ -334,6 +337,89 @@ pub(super) fn queued_save_move_conn<C: std::ops::Deref<Target = Connection>>(
         }
     }
     Ok((false, None))
+}
+
+/// Audit S12: whether a queued File Provider save of `file_id`, parked or not, renamed the file: a save after it sends
+/// that name too. One accepted by an older version did not record it and counts as a rename, as it was sent then; a
+/// create gives the file its name itself.
+pub(super) fn queued_save_rename_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue
+           WHERE file_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+             AND CASE WHEN json_valid(metadata_json)
+                 THEN json_extract(metadata_json, '$.operation') IS NOT 'create_file'
+                      AND COALESCE(json_extract(metadata_json, '$.name_changed'), 1) = 1
+                 ELSE 1 END)",
+        params![file_id],
+        |row| row.get(0),
+    )
+}
+
+/// Audit S12: whether this device has a rename (first) or a move (second) of `file_id` that the server does not have
+/// yet. A `local_rename` op holds both until it is gone, parked included, as in `upsert_server_file_row`; so does a
+/// Finder rename or move that can still be sent, and a create, whose item the server has no word on. A save holds what
+/// it says it changed; one accepted by an older version did not say, and holds.
+pub(super) fn own_place_unsent_conn(conn: &Connection, file_id: &str) -> Result<(bool, bool)> {
+    conn.query_row(
+        "WITH ops AS (
+             SELECT kind, write_id, attempts < max_attempts AND COALESCE(paused_reason, '') != 'permission' AS live,
+                    CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS meta
+             FROM operation_queue WHERE file_id = ?1),
+         held AS (
+             SELECT CASE WHEN kind IN ('rename_file', 'move_file')
+                         THEN live OR COALESCE(json_extract(meta, '$.local_rename'), 0) = 1
+                         WHEN kind IN ('upload_version', 'upload_file')
+                         THEN COALESCE(json_extract(meta, '$.operation'), '') = 'create_file'
+                         ELSE kind = 'create_folder' END AS both,
+                    kind IN ('upload_version', 'upload_file') AS upload, write_id IS NOT NULL AS accepted, meta
+             FROM ops)
+         SELECT COALESCE(MAX(both OR (upload AND COALESCE(json_extract(meta, '$.name_changed'), accepted))), 0),
+                COALESCE(MAX(both OR (upload AND COALESCE(json_extract(meta, '$.parent_changed'), accepted))), 0)
+         FROM held",
+        params![file_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+/// The row of `file_id` goes where its entry went on this PC: to `new_path` in `new_parent_id`, a folder with
+/// everything below it. Queued fetches write there, and no line says the entry is somewhere else
+/// ([`moved_places`](super::moved_places)). `old_path` is where the row was.
+pub(super) fn move_row_with_entry_conn(
+    conn: &Connection,
+    file_id: &str,
+    old_path: &str,
+    new_path: &str,
+    new_parent_id: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
+        params![file_id, new_path, new_parent_id],
+    )?;
+    // A folder's descendants keep their folder: only the leading part of their path changes. Both stored forms
+    // ("/Docs/a.txt" and "Docs/a.txt") exist (`idx_files_trimmed_path`), so the match is on the trimmed path and
+    // each row is rebuilt in its own form.
+    let (old_trim, new_trim) = (old_path.trim_matches('/'), new_path.trim_matches('/'));
+    conn.execute(
+        "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                 || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+         WHERE EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND item_kind = 'folder')
+           AND file_id IN (WITH RECURSIVE d(id) AS (
+                  SELECT file_id FROM files WHERE parent_id = ?1
+                  UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
+              SELECT id FROM d)
+           AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
+        params![file_id, old_trim, new_trim],
+    )?;
+    // A queued hydrate writes where the file is now, never over a new file at the old name. By the op's own row (its
+    // primary key), never by a search for what is in the folder.
+    conn.execute(
+        "UPDATE operation_queue SET target_path = (SELECT path FROM files WHERE file_id = operation_queue.file_id)
+         WHERE kind = 'hydrate_file' AND target_path IS NOT NULL
+           AND EXISTS (SELECT 1 FROM files AS f WHERE f.file_id = operation_queue.file_id
+                         AND (f.file_id = ?1 OR substr(TRIM(f.path, '/'), 1, length(?2) + 1) = ?2 || '/'))",
+        params![file_id, new_trim],
+    )?;
+    super::moved_places::forget_place_conn(conn, file_id)
 }
 
 /// The name and parent a File Provider save was made under, applied in its accept (spec §7.2).
