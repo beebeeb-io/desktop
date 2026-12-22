@@ -108,6 +108,10 @@ pub enum Press {
     /// A step of the press failed and nothing was installed: "Try again" runs the press again (the words in the
     /// caption's place say what failed).
     Retry,
+    /// A Mac refused the update for a reason another press cannot cure (the words say which): "Open download page"
+    /// opens the site's page in the browser. Check now starts afresh.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    DownloadPage,
     /// The press is being worked on (downloading, checking the signature, handing off), or no press can install now
     /// (a stop of sync that was not confirmed: the words say to restart Beebeeb): the button waits.
     Wait,
@@ -118,6 +122,7 @@ impl Press {
     pub fn label(self) -> &'static str {
         match self {
             Self::Retry => "Try again",
+            Self::DownloadPage => "Open download page",
             Self::Restart | Self::Wait => "Restart to update",
         }
     }
