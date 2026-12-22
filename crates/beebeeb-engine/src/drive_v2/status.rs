@@ -257,6 +257,9 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
         Some("payload_missing") => {
             concat!(device_word_cap!(), " no longer has the bytes of this change, so it can’t be sent. The file on Beebeeb is as it was.")
         }
+        Some("payload_damaged") => {
+            concat!("Not sent: the copy of this change on ", device_word!(), " is damaged. The file on Beebeeb is as it was.")
+        }
         Some("base_unknown") => {
             concat!("Not sent: Beebeeb doesn’t know which version this change started from. Your copy stays on ", device_word!(), ". Nothing was lost.")
         }

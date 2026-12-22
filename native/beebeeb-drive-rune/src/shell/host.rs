@@ -1152,14 +1152,22 @@ fn open_sync_refusal(s: &mut State) -> bool {
         return false;
     }
     let gate = s.shell.app.gate();
+    // M11: what was kept from a lost folder is no refusal of a start: it waits for the window.
+    let kept = matches!(refusal.kind, crate::frames::global::sync_off::Refused::LostFolderKept { .. });
     if gate != super::app::GateState::Ready && gate != super::app::GateState::FirstRun {
-        s.shell.refusal_seen = Some(refusal.attempt);
+        if !kept {
+            s.shell.refusal_seen = Some(refusal.attempt);
+        }
         return false;
     }
     if s.shell.app.dialog().is_some() {
         return false;
     }
-    s.shell.refusal_seen = Some(refusal.attempt);
+    if kept {
+        s.shell.actions.lost_folder_told();
+    } else {
+        s.shell.refusal_seen = Some(refusal.attempt);
+    }
     s.shell.sync_off = Some(refusal);
     #[cfg(test)]
     {
@@ -1176,6 +1184,9 @@ pub fn reopen_sync_refusal(s: &mut State) {
     };
     if s.shell.app.dialog().is_some() {
         return;
+    }
+    if matches!(refusal.kind, crate::frames::global::sync_off::Refused::LostFolderKept { .. }) {
+        s.shell.actions.lost_folder_told();
     }
     s.shell.sync_off = Some(refusal);
     dispatch(s, Event::OpenDialog(Dialog::SyncOff));

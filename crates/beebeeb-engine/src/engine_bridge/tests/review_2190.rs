@@ -1065,6 +1065,8 @@ async fn task_2190_held_a_held_edit_stays_settled_in_the_scan_memo() {
         .unwrap();
     std::fs::write(&local, b"saved on this PC").unwrap();
     let mut memo = crate::watcher::ScanMemo::default();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan_with(&bridge, &sync_root, &mut memo);
     assert_eq!(memo.classified, 1, "the first pass classifies the edit");
     assert_eq!(bridge.db.list_held_edits().unwrap().len(), 1, "and holds it");

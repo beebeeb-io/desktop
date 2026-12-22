@@ -646,11 +646,17 @@ pub use share_marks::{MarkKind, is_unreadable_mark, normalized_email};
 mod stale_copies;
 pub use stale_copies::StaleCopy;
 mod place_writes;
+// M13: a staged copy's hash. W4: the version a plain file over an online-only one is based on.
+mod staged_hash;
+mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use stale_ranges::StaleRanges;
+// Which version the bytes in a Windows placeholder are of, for the whole-file fetch.
+mod fill;
+pub use fill::{FilledVersion, STALE_RANGES};
 mod account_switch;
 mod signout;
 mod sync;
@@ -674,6 +680,9 @@ mod backup_scan_stats;
 // LD-142: "Back this up anyway" overrides, kept across restarts.
 mod backup_skip_overrides;
 pub use backup_scan_stats::BackupScanRow;
+// M12: the change time and digest a backup record holds.
+mod backup_change_time;
+pub use backup_change_time::{BACKUP_FOUND_CHANGED_MS, BackupChangeNote, BackupChangeRow, BackupContentSeen};
 mod test_hooks;
 // Task 2409: the changes "Not sent" counts, one row each.
 mod unsent;

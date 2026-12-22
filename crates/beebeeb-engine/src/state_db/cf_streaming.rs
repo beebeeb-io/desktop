@@ -50,7 +50,8 @@ impl StateDb {
     /// and the mint, `NULL` is recorded: no identity, so nothing is ever trusted over that placeholder.
     /// (An equal-size newer version is recorded as it is: the placeholder holds no bytes at its mint,
     /// so its first fetch serves that version whole.) A listing with no version also records `NULL`.
-    /// `Ok(true)`: a row was updated.
+    /// `Ok(true)`: a row was updated. The version's number is not written: a placeholder that was there already still
+    /// shows the size and time of the version it was made from ([`Self::record_minted_number`]).
     pub fn record_minted_version(&self, file_id: &str, minted_size: i64) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(conn.execute(
@@ -360,7 +361,9 @@ mod tests {
             let db = StateDb::open(&path).unwrap();
             db.0.lock()
                 .unwrap()
-                .execute_batch("ALTER TABLE files DROP COLUMN minted_object_version_id;")
+                .execute_batch(
+                    "DROP INDEX idx_files_marked_stale; ALTER TABLE files DROP COLUMN minted_object_version_id;",
+                )
                 .unwrap();
         }
         let db = StateDb::open(&path).unwrap();

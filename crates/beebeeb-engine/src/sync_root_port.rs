@@ -45,6 +45,11 @@ pub trait SyncRootPort: Send + Sync {
     fn left_by_a_person(&self, _folder: &Path, _path: &str) -> bool {
         false
     }
+    /// S14: whether the item at `path` is an ordinary file or folder, no placeholder and no link: one the scan would
+    /// send to the account as new. An OS whose sync folder is not scanned says `false`: nothing is asked.
+    fn made_here(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// The OS's answers, for the identity the handle was opened with.
@@ -117,6 +122,17 @@ impl SyncRootPort for OsSyncRoots {
             Ok(item) if item.is_file() => {
                 crate::windows_cf::placeholders::placeholder_in_sync(&at) != Some(true)
                     && !crate::windows_cf::signout::placeholder_holds_nothing(&at)
+            }
+            _ => false,
+        }
+    }
+    /// Read with attribute access only (nothing is fetched). An item that cannot be read counts as made here.
+    #[cfg(target_os = "windows")]
+    fn made_here(&self, path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(item) if item.is_file() || item.is_dir() => {
+                !crate::windows_cf::placeholders::is_cloud_placeholder(path)
+                    && crate::windows_cf::placeholders::placeholder_in_sync(path).is_none()
             }
             _ => false,
         }

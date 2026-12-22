@@ -290,7 +290,11 @@ impl EngineBridge {
             }
         };
         if candidates.is_empty() {
-            if now.saturating_sub(pulled_at) < crate::local_state::REBUILT_CHECK_SETTLE_SECS {
+            // The marks of the first list's rows still wait for their turn (some thousands a tick), and what is done
+            // for them follows this marker (`unknown_check::guard_rows`).
+            if now.saturating_sub(pulled_at) < crate::local_state::REBUILT_CHECK_SETTLE_SECS
+                || self.db.marks_wait_since(pulled_at).unwrap_or(true)
+            {
                 return pass;
             }
             match crate::local_state::RebuiltCheck::finish(&state_dir) {
@@ -347,6 +351,13 @@ impl EngineBridge {
             "rebuilt file list: files on this PC checked against your account"
         );
         pass
+    }
+
+    /// Whether a rebuilt `state.db` still owes [`Self::check_after_rebuild`]. A marker that cannot be read: no.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn rebuilt_check_owed(&self) -> bool {
+        crate::state_paths::beebeeb_state_dir_for(self.identity)
+            .is_ok_and(|dir| matches!(crate::local_state::RebuiltCheck::read(&dir), Ok(Some(_))))
     }
 
     /// RC2-4: the files a rebuild's check still owes, `(file_id, absolute path, size on disk)`, oldest row
@@ -575,17 +586,20 @@ impl EngineBridge {
         file_name: String,
         rel: String,
     ) -> LocalPathVerdict {
-        if existing.is_dir() || existing.status != FileStatus::Local {
+        if existing.is_dir()
+            || (existing.status != FileStatus::Local && !self.is_plain_over_online_only(path, &existing))
+        {
             tracing::debug!(
                 file_id = %existing.file_id,
                 "classify_local_path: rejected already-tracked server file"
             );
-            return LocalPathVerdict::Settled;
+            return partly_edited::judge_unsettled(self, path, &existing);
         }
         // Windows: reading a placeholder that is not wholly on disk would fetch the rest of it.
         #[cfg(target_os = "windows")]
         let os_in_sync = {
             if !crate::windows_cf::placeholders::fully_on_disk(path) {
+                partly_edited::hold_if_edited(self, path, &existing.file_id);
                 return LocalPathVerdict::Skip;
             }
             crate::windows_cf::placeholders::placeholder_in_sync(path)
@@ -606,9 +620,21 @@ impl EngineBridge {
             // disk (out of sync, so never stamped or freed) but not sent (task 2191).
             // Task 2190: not reported in sync (Windows), or not a placeholder (an atomic save left a
             // plain file; and every build without Cloud Files) may hold an edit.
+            // W4: unless no byte of the server's was ever here: then it is a change on the version shown here.
             Ok(SyncFolderContent::Unknown) if os_in_sync != Some(true) => {
-                self.hold_unsent_edit(&existing.file_id, path, HELD_CONTENT_UNKNOWN);
-                return LocalPathVerdict::Settled;
+                match self.base_of_plain_file(path, &existing) {
+                    Some(base) => {
+                        self.release_unsent_edit(&existing.file_id);
+                        base
+                    }
+                    None => {
+                        self.hold_unsent_edit(&existing.file_id, path, HELD_CONTENT_UNKNOWN);
+                        if self.waits_for_the_rebuilt_check(path, &existing) {
+                            return LocalPathVerdict::Skip;
+                        }
+                        return LocalPathVerdict::Settled;
+                    }
+                }
             }
             // Task 2229: unknown content is held until its row records the agreed content, whatever
             // its bytes and its in-sync state; the scan remembers it like agreed bytes.

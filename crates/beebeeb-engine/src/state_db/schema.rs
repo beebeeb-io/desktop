@@ -429,6 +429,12 @@ impl StateDb {
             BEGIN
                 DELETE FROM held_edits WHERE file_id = OLD.file_id;
             END;
+            CREATE TRIGGER IF NOT EXISTS files_held_edit_goes_with_trash
+            AFTER UPDATE OF status ON files
+            WHEN NEW.status = 'trashing' AND OLD.status != 'trashing'
+            BEGIN
+                DELETE FROM held_edits WHERE file_id = NEW.file_id;
+            END;
             CREATE TABLE IF NOT EXISTS unknown_orphans (
                 path TEXT PRIMARY KEY,
                 file_id TEXT NOT NULL,
@@ -606,6 +612,15 @@ impl StateDb {
         // LD-0105 / task 2180: the version a Windows placeholder was minted from (`cf_streaming.rs`).
         // NULL on every row from before it: no identity, so bytes on disk for it are never trusted.
         ensure_column(conn, "files", "minted_object_version_id", "TEXT")?;
+        // The placeholders marked to be emptied, asked for on every tick (`list_marked_stale_ranges`): only those rows.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
+                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';",
+        )?;
+        // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
+        let first = !has_column(conn, "files", "minted_version_number")?;
+        ensure_column(conn, "files", "minted_version_number", "INTEGER")?;
+        super::over_placeholder::follow_the_place(conn, first)?;
         // LD-0105 S6: placeholders a failed fetch wrote into, until the empty step has dehydrated them.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cf_poison (
@@ -637,8 +652,11 @@ impl StateDb {
         super::place_writes::create_tables(conn)?;
         super::folder_digests::create_table(conn)?;
         super::backup_digest_cache::create_table(conn)?;
+        super::backup_change_time::add_columns(conn)?;
         super::backup_scan_stats::create_table(conn)?;
         super::backup_skip_overrides::create_table(conn)?;
+        // M13: the hash a staged copy was given while it was made. NULL on a copy an older version staged.
+        ensure_column(conn, "staged_payloads", "sha256", "TEXT")?;
         // Upgrade inventory: old one-shot Keep Mine rows may have no queue
         // owner. Preserve their plaintext reference before any resume purge.
         conn.execute(

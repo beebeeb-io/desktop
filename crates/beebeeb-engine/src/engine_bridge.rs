@@ -114,7 +114,7 @@ mod upload;
 mod upload_v2;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
-mod backup_upload;
+pub(crate) mod backup_upload;
 // LD-0113: the Backups root, the merge's moves and the device manifest.
 mod backup_root;
 mod chunk_frames;
@@ -127,6 +127,8 @@ mod hydrate;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
+mod over_placeholder; // W4: a plain file put over an online-only one.
+mod staged_damage; // M13: an upload whose staged copy is damaged.
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
 #[cfg(target_os = "windows")]
 pub(crate) use trashed_place::restore_in_place;
@@ -153,6 +155,11 @@ mod stale_copies;
 pub use stale_copies::{REFRESH_ORDER, RefreshStep, STALE_COPIES_PER_PASS, STALE_COPIES_READ_PER_PASS, StaleCopyPass};
 // LD-0105 W2: a Windows range session's preparation and its "whole" record.
 mod range_fetch;
+// A file that is only partly on this PC (Windows): the version of its bytes, and a change made in it.
+mod partly_edited;
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use partly_edited::hold;
+pub use partly_edited::{BeforeFill, BytesOnDisk, FillRefused, ServedVersion, bytes_on_disk, gaps};
 pub use backup_tree::{BackupChild, BackupFolderState, BackupSnapshot, tighter_clock};
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use range_fetch::{PrepEnd, RangePrep};

@@ -247,6 +247,46 @@ pub(super) fn list_dir(dir: &std::path::Path) -> std::io::Result<Vec<Listed>> {
     }
 }
 
+/// M12: one entry of a backed-up folder, from its listing alone.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub(crate) struct BackupListed {
+    pub(crate) is_file: bool,
+    pub(crate) is_dir: bool,
+    /// Its bytes (a folder's: its entries) are on this PC. `false` for another cloud provider's online-only item.
+    pub(crate) local: bool,
+    pub(crate) size: u64,
+    pub(crate) modified: Option<std::time::SystemTime>,
+    /// 0 on a file system that keeps none.
+    pub(crate) change_time: i64,
+}
+
+/// M12: the entries of `dir` by name, each with its change time, reading the folder only ([`list_dir`]).
+#[cfg(target_os = "windows")]
+pub(crate) fn list_for_backup(dir: &std::path::Path) -> std::io::Result<Vec<(String, BackupListed)>> {
+    /// FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN and _RECALL_ON_DATA_ACCESS: core's rule for "not local".
+    const NOT_LOCAL: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
+    let listed = list_dir(dir)?.into_iter().map(|entry| {
+        let stamp = entry.stamp;
+        let item = BackupListed {
+            is_file: entry.kind == ListedKind::File,
+            is_dir: entry.kind == ListedKind::Dir,
+            local: stamp.attributes & NOT_LOCAL == 0,
+            size: stamp.len,
+            modified: stamp.modified,
+            change_time: stamp.identity.map_or(0, |(change_time, _)| change_time),
+        };
+        (entry.name.to_string_lossy().into_owned(), item)
+    });
+    Ok(listed.collect())
+}
+
+/// M12: the change time of one file, read from the file itself (a listing can be behind).
+#[cfg(target_os = "windows")]
+pub(crate) fn change_time_of(file: &std::path::Path) -> Option<i64> {
+    identity_at(file).map(|(change_time, _)| change_time)
+}
+
 /// A Windows file time (100 ns since 1601) as the `SystemTime` `std` makes of it.
 #[cfg(target_os = "windows")]
 fn filetime(ticks: i64) -> Option<std::time::SystemTime> {

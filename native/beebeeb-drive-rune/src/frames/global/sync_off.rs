@@ -8,6 +8,10 @@
 //! answers: "Keep them aside" (the engine moves each into a dated folder beside the sync folder, then starts) and
 //! 111's "Discard and switch". Nothing leaves the folder before one of them is pressed.
 //!
+//! S14: files a new install finds in its sync folder are asked about the same way: "Keep them aside", or another
+//! folder. M11: once a lost sync folder is let go of, the same card says how many changes that were never sent were
+//! kept, and where; and when they could not be kept, that nothing was changed.
+//!
 //! The shell opens it once per refused attempt (`shell::host::poll`) and draws it over whatever the window shows
 //! (`registry::DIALOGS`); this file is its words and its card, drawn with the one dialog card (`ui::dialog`). The
 //! board has no frame for it: a UI test and a look at the headless render stand in for a frame gate.
@@ -23,7 +27,8 @@ use crate::theme::tokens::{self, type_};
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::{dialog, kit};
 
-/// Why the start was refused, as the engine said it (`SyncStartRefused`, one for one).
+/// Why the start was refused, as the engine said it (`SyncStartRefused`, one for one), and the two words on a lost
+/// sync folder's changes (`LostFolderWord`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     FolderOfAnotherProvider,
@@ -37,6 +42,19 @@ pub enum Refused {
     UnsentFileOfAnotherAccount,
     /// dc-RC-b: the previous account left files of its own in the sync folder (no synced copies).
     LeftoverFilesOfAnotherAccount,
+    /// S14: a new install found files in the sync folder.
+    FilesFoundInFolder,
+    /// M11: the folder is gone and its unsent changes could not be copied, so it was not let go of.
+    LostFolderNotKept,
+    /// M11, no refusal: the lost folder was let go of. The files that were kept (`SyncOff::folder` names the folder
+    /// they are in), the changes there was nothing to keep of, the documents that stay sealed, and whether they are
+    /// not known to be the signed-in account's own.
+    LostFolderKept {
+        files: usize,
+        others: usize,
+        sealed: usize,
+        of_another_account: bool,
+    },
     IdentityUnknown,
     StopUnconfirmed,
     /// A stopped proof still holds its client: the refusal ends by itself, so it is a retry.
@@ -47,7 +65,7 @@ pub enum Refused {
 
 impl Refused {
     /// Every kind, for the tests (a code where one is carried).
-    pub const ALL: [Refused; 12] = [
+    pub const ALL: [Refused; 15] = [
         Refused::FolderOfAnotherProvider,
         Refused::FolderUnreadable,
         Refused::FolderMissing,
@@ -57,6 +75,14 @@ impl Refused {
         Refused::OtherAccountsData,
         Refused::UnsentFileOfAnotherAccount,
         Refused::LeftoverFilesOfAnotherAccount,
+        Refused::FilesFoundInFolder,
+        Refused::LostFolderNotKept,
+        Refused::LostFolderKept {
+            files: 3,
+            others: 2,
+            sealed: 1,
+            of_another_account: false,
+        },
         Refused::IdentityUnknown,
         Refused::StopUnconfirmed,
         Refused::StopFinishing,
@@ -90,6 +116,8 @@ pub enum Action {
     ChooseAnotherFolder,
     /// dc-RC-b: the previous account's files move into a dated folder beside the sync folder, then one start.
     KeepAside,
+    /// M11: open the folder the lost folder's unsent files are in.
+    ShowKept,
     Close,
 }
 
@@ -100,6 +128,8 @@ impl Action {
             Action::Quit => "Quit",
             Action::DiscardAndSwitch => "Discard and switch",
             Action::KeepAside => "Keep them aside",
+            Action::ShowKept if cfg!(target_os = "macos") => "Show in Finder",
+            Action::ShowKept => "Show in File Explorer",
             Action::MakeNewFolder => "Make a new folder",
             Action::ChooseAnotherFolder => "Choose another",
             Action::Close => "Close",
@@ -124,6 +154,8 @@ const RESTART: &[Action] = &[Action::Quit, Action::Close];
 const NO_FIX: &[Action] = &[Action::Close];
 const UNSENT: &[Action] = &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close];
 const LEFTOVER: &[Action] = &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close];
+const FOUND: &[Action] = &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close];
+const KEPT: &[Action] = &[Action::ShowKept, Action::Close];
 const LOST: &[Action] = &[
     Action::MakeNewFolder,
     Action::ChooseAnotherFolder,
@@ -211,6 +243,38 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
                 .to_string(),
             LEFTOVER,
         ),
+        Refused::FilesFoundInFolder => (
+            "The sync folder already has files in it".to_string(),
+            format!(
+                "There are already files in {folder}, and {product} can\u{2019}t tell whose they are, so it \
+                 didn\u{2019}t start. Nothing was uploaded or deleted."
+            ),
+            "Keep them aside: they move to a new folder in \u{201c}Beebeeb - not uploaded\u{201d}, next to the sync \
+             folder, and sync starts. If you want them in your account, move them back once sync is up to date. If \
+             files stay behind, another program may have them open: close it and try again. Or choose another folder."
+                .to_string(),
+            FOUND,
+        ),
+        Refused::LostFolderNotKept => (
+            "Changes that were never sent couldn\u{2019}t be kept".to_string(),
+            format!(
+                "The folder {folder} is gone, and {product} couldn\u{2019}t copy the changes in it that were never \
+                 sent. Nothing was changed on this PC or in your account."
+            ),
+            "Make sure this PC has free disk space, then make a new folder or choose another again. If you moved or \
+             renamed the folder, put it back, then try again."
+                .to_string(),
+            LOST,
+        ),
+        Refused::LostFolderKept {
+            files,
+            others,
+            sealed,
+            of_another_account: false,
+        } => lost_folder_kept(files, others, sealed, &folder),
+        Refused::LostFolderKept { files, others, sealed, .. } => {
+            another_accounts_lost_folder_kept(files, others, sealed, &folder)
+        }
         Refused::IdentityUnknown => (
             "Sync can\u{2019}t confirm your account".to_string(),
             format!(
@@ -260,6 +324,93 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         fix,
         actions,
     }
+}
+
+/// One sentence for a count, never a zero.
+fn some(n: usize, one: &str, more: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(one.to_string()),
+        n => Some(more.replace("{n}", &n.to_string())),
+    }
+}
+
+/// M11: what became of a lost sync folder's changes: what was kept and where, and what could not be, never a zero.
+fn lost_folder_kept(
+    files: usize,
+    others: usize,
+    sealed: usize,
+    folder: &str,
+) -> (String, String, String, &'static [Action]) {
+    let happened = [
+        some(
+            files,
+            &format!("1 file with changes that were never sent is now in a new folder in {folder}."),
+            &format!("{{n}} files with changes that were never sent are now in a new folder in {folder}."),
+        ),
+        some(
+            sealed,
+            "1 document that was never sent is still encrypted and couldn\u{2019}t be opened. It stays on this PC.",
+            "{n} documents that were never sent are still encrypted and couldn\u{2019}t be opened. They stay on this PC.",
+        ),
+        some(
+            others,
+            "1 other change, such as an edit, a rename or a delete, wasn\u{2019}t sent.",
+            "{n} other changes, such as an edit, a rename or a delete, weren\u{2019}t sent.",
+        ),
+    ];
+    let mut fix = Vec::new();
+    if files > 0 {
+        fix.push("If you want the files in your account, move them into the new sync folder once sync is up to \
+             date."
+                .to_string());
+    }
+    if sealed > 0 {
+        fix.push(format!("For the encrypted documents, contact {SUPPORT}."));
+    }
+    if others > 0 {
+        fix.push("Make the other changes again if you still need them.".to_string());
+    }
+    (
+        "Changes that were never sent".to_string(),
+        happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
+        fix.join(" "),
+        if files > 0 { KEPT } else { NO_FIX },
+    )
+}
+
+/// [`lost_folder_kept`] when the changes are not known to be the signed-in account's own: what there was and where it
+/// is, and no advice to put it in this account.
+fn another_accounts_lost_folder_kept(
+    files: usize,
+    others: usize,
+    sealed: usize,
+    folder: &str,
+) -> (String, String, String, &'static [Action]) {
+    let happened = [
+        Some("The account that was signed in before had changes that were never sent.".to_string()),
+        some(
+            files,
+            &format!("1 file is now in a new folder in {folder}."),
+            &format!("{{n}} files are now in a new folder in {folder}."),
+        ),
+        some(
+            sealed,
+            "1 document is still encrypted and couldn\u{2019}t be opened. It stays on this PC.",
+            "{n} documents are still encrypted and couldn\u{2019}t be opened. They stay on this PC.",
+        ),
+        some(
+            others,
+            "1 other change, such as an edit, a rename or a delete, wasn\u{2019}t sent.",
+            "{n} other changes, such as an edit, a rename or a delete, weren\u{2019}t sent.",
+        ),
+    ];
+    (
+        "Another account\u{2019}s changes were never sent".to_string(),
+        happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
+        "Nothing was changed in your account.".to_string(),
+        if files > 0 { KEPT } else { NO_FIX },
+    )
 }
 
 /// The registry's line (`shell::registry::DIALOGS`). Comment mode stays off: the modal names the sync folder.
@@ -337,7 +488,20 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
                 }
                 crate::shell::host::dispatch(s, Event::Escape);
             }),
+            Action::ShowKept => button.on_press(|s: &mut State| {
+                if let Err(error) = s.shell.actions.clone().show_kept_folder() {
+                    tracing::warn!(?error, "the folder of the kept files was not opened");
+                }
+                crate::shell::host::dispatch(s, Event::Escape);
+            }),
             Action::ChooseAnotherFolder => button.on_press(|s: &mut State| {
+                // The first run's folder step is up and no start worked yet: its own picker asks.
+                if let Some(setup) = s.setup.as_mut().filter(|setup| setup.can_choose_again()) {
+                    setup.step = crate::frames::signin::setup::Step::Explorer;
+                    setup.choose_folder();
+                    crate::shell::host::dispatch(s, Event::Escape);
+                    return;
+                }
                 if let Err(error) = s.shell.actions.clone().choose_another_sync_folder() {
                     tracing::warn!(?error, "another sync folder was not asked");
                 }

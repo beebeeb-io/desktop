@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CredentialStores, Engine, LocalState};
+use super::{CredentialStores, Engine, LocalState, LostFolderWord};
 use crate::account::SessionGeneration;
 use crate::config::DesktopConfig;
 use crate::identity::EngineIdentity;
@@ -203,6 +203,8 @@ pub enum LostFolderRefused {
     Running,
     /// The settings, or the local data, could not be read or written.
     Failed,
+    /// M11: changes that were never sent could not be copied to a safe place, so the folder's record stays.
+    NotKept,
 }
 
 impl LostFolderRefused {
@@ -212,6 +214,7 @@ impl LostFolderRefused {
             Self::NotLost => "not_lost",
             Self::Running => "running",
             Self::Failed => "failed",
+            Self::NotKept => "not_kept",
         }
     }
 }
@@ -222,7 +225,8 @@ impl<C: CredentialStores> Engine<C> {
     /// asks for a folder again (a new one at the old path, or another). The local list (`state.db`, with its `-wal`
     /// and `-shm`) is MOVED aside, never deleted, and the check of the files on disk against Beebeeb's is owed
     /// (as after a rebuilt list), so the new folder fills from the server and the empty folder is never read as
-    /// "the person deleted everything". Nothing is sent to Beebeeb, nothing is deleted there or here. WRITES the
+    /// "the person deleted everything". First the changes in it that were never sent are kept in a visible folder
+    /// (M11, `lost_folder_keep`; [`Engine::lost_folder_word`] says how many and where). Nothing is sent to Beebeeb, nothing is deleted there or here. WRITES the
     /// settings (`sync_root` empty; with `reopen_setup`, the first run due again). BLOCKS (the disk, the start's turn): a worker's.
     pub fn release_lost_sync_folder(&self, reopen_setup: bool) -> Result<(), LostFolderRefused> {
         let root = match self.settings_sync_root() {
@@ -254,12 +258,40 @@ impl<C: CredentialStores> Engine<C> {
                 }
             }
             self.forget_kept_read_handles();
-            move_state_db_aside(&self.config.state_dir).map_err(|error| {
+            self.forget_lost_folder_word();
+            let mut sealed_to = lost_folder_aside_path(&self.config.state_dir)
+                .map_err(|_| LostFolderRefused::Failed)?
+                .into_os_string();
+            sealed_to.push(".unsent");
+            let keeping = self
+                .keep_a_lost_folders_changes(&root, Path::new(&sealed_to))
+                .map_err(|why| {
+                    tracing::warn!(why, "lost folder: its changes were not kept; nothing was changed");
+                    self.set_lost_folder_word(Some(LostFolderWord::NotKept));
+                    LostFolderRefused::NotKept
+                })?;
+            if let Err(error) = move_state_db_aside(&self.config.state_dir) {
                 tracing::warn!(error, "the local list of the lost folder was not moved aside");
-                LostFolderRefused::Failed
-            })?;
+                keeping.undo();
+                return Err(LostFolderRefused::Failed);
+            }
+            self.drop_kept_staged_copies(&keeping);
+            let kept = keeping.kept;
+            tracing::info!(
+                files = kept.files,
+                others = kept.others,
+                sealed = kept.sealed,
+                "lost folder: its unsent changes were kept"
+            );
+            let kept_in = kept.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned());
+            if kept.files + kept.others + kept.sealed > 0 {
+                self.set_lost_folder_word(Some(LostFolderWord::Kept(kept)));
+            }
             DesktopConfig::update_for(self.identity, |config| {
                 config.sync_root = None;
+                if kept_in.is_some() {
+                    config.kept_unsent_folder = kept_in;
+                }
                 if reopen_setup {
                     config.native_setup_done = Some(false);
                 }
@@ -277,13 +309,7 @@ fn move_state_db_aside(state_dir: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
-    let aside = (0..1000)
-        .map(|n| match n {
-            0 => state_dir.join("state.db.lost-folder"),
-            n => state_dir.join(format!("state.db.lost-folder-{n}")),
-        })
-        .find(|candidate| !candidate.exists())
-        .ok_or("no free name")?;
+    let aside = lost_folder_aside_path(state_dir)?;
     std::fs::rename(&path, &aside).map_err(|e| format!("move state.db aside: {e}"))?;
     for suffix in ["-wal", "-shm"] {
         let (mut from, mut to) = (path.clone().into_os_string(), aside.clone().into_os_string());
@@ -295,6 +321,17 @@ fn move_state_db_aside(state_dir: &Path) -> Result<(), String> {
         tracing::warn!(%error, "lost folder: the check of the files on disk could not be asked for");
     }
     Ok(())
+}
+
+/// The free name the next lost folder's `state.db` is moved to.
+fn lost_folder_aside_path(state_dir: &Path) -> Result<PathBuf, String> {
+    (0..1000)
+        .map(|n| match n {
+            0 => state_dir.join("state.db.lost-folder"),
+            n => state_dir.join(format!("state.db.lost-folder-{n}")),
+        })
+        .find(|candidate| !candidate.exists())
+        .ok_or_else(|| "no free name".to_string())
 }
 
 /// The places a sync folder must stay out of, as paths (the rule reads their final form). A test passes its own.

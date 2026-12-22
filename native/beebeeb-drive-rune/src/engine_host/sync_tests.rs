@@ -15,7 +15,7 @@ use super::*;
 use crate::shell::tray::{EngineState, tray_model};
 use crate::ui::status_line as words;
 
-const KINDS: [SyncStartRefused; 12] = [
+const KINDS: [SyncStartRefused; 13] = [
     SyncStartRefused::FolderOfAnotherProvider,
     SyncStartRefused::FolderUnreadable,
     SyncStartRefused::FolderMissing,
@@ -23,6 +23,7 @@ const KINDS: [SyncStartRefused; 12] = [
     SyncStartRefused::OtherAccountsData,
     SyncStartRefused::UnsentFileOfAnotherAccount,
     SyncStartRefused::LeftoverFilesOfAnotherAccount,
+    SyncStartRefused::FilesFoundInFolder,
     SyncStartRefused::IdentityUnknown,
     SyncStartRefused::StopUnconfirmed,
     SyncStartRefused::StopFinishing,

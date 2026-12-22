@@ -304,6 +304,10 @@ pub fn promote_fetched_content(
     let Some((version, Some(candidate))) = db.fetched_content(file_id)? else {
         return Ok(false);
     };
+    // A stream that was cut off: no content has its hash, so the file is not read to find that out at every pass.
+    if candidate == hydrate::STREAMING_HASH {
+        return Ok(false);
+    }
     if hash_under_handle()? != candidate {
         return Ok(false);
     }

@@ -762,6 +762,22 @@ async fn run(
                         tracing::warn!(error = %e, "poison sweep panicked; continuing");
                     }
                 }
+                // A file whose bytes a fetch found to be of another version opens only once it is emptied: on every tick
+                // too (opening works while paused). Freeing work, so it waits for the start-up guard's pass.
+                #[cfg(target_os = "windows")]
+                let mut stale_refetch = Vec::new();
+                #[cfg(target_os = "windows")]
+                if crate::unknown_check::STARTUP_GUARD.allows_freeing() {
+                    let marked_root = sync_root.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::windows_cf::stale_ranges::sweep_marked_now(&marked_root)
+                    })
+                    .await
+                    {
+                        Ok(kept) => stale_refetch = kept,
+                        Err(e) => tracing::warn!(error = %e, "stale ranges: the pass panicked; next tick retries"),
+                    }
+                }
 
                 // Skip all sync work while the user has paused sync.
                 // The loop keeps running so it can receive the cancel
@@ -954,8 +970,6 @@ async fn run(
                         // behind its version, and the system fetches Finder's copy again.
                         #[cfg(not(target_os = "windows"))]
                         let stale_copies_allowed = true;
-                        #[cfg(target_os = "windows")]
-                        let mut stale_refetch = Vec::new();
                         if tick.reached_server && stale_copies_allowed {
                             let (pass_bridge, pass_root) = (bridge.clone(), sync_root.clone());
                             match tokio::task::spawn_blocking(move || pass_bridge.refresh_stale_copies(&pass_root))
@@ -963,7 +977,7 @@ async fn run(
                             {
                                 // A kept file it emptied joins the kept files' step below (one fetch at a time).
                                 #[cfg(target_os = "windows")]
-                                Ok(Ok(pass)) => stale_refetch = pass.refetch,
+                                Ok(Ok(pass)) => stale_refetch.extend(pass.refetch),
                                 #[cfg(not(target_os = "windows"))]
                                 Ok(Ok(_)) => {}
                                 Ok(Err(error)) => {

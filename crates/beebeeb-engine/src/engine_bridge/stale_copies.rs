@@ -197,7 +197,15 @@ impl EngineBridge {
                 continue;
             };
             match crate::windows_cf::stale_ranges::wipe(&self.db, &stale, &place) {
-                Wiped::Emptied => pass.emptied.push(stale.file_id),
+                Wiped::Emptied { kept } => {
+                    if kept {
+                        pass.refetch.push(KeptPlace {
+                            file_id: stale.file_id.clone(),
+                            place,
+                        });
+                    }
+                    pass.emptied.push(stale.file_id);
+                }
                 // A placeholder that holds nothing needs no wipe (populate gives it the current identity).
                 Wiped::Later("empty") => {}
                 Wiped::Later(_) => pass.later += 1,

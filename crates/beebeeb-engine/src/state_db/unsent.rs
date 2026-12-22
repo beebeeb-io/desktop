@@ -75,6 +75,7 @@ fn park_word(class: &str) -> &'static str {
         ParkReason::StaleBase,
         ParkReason::BaseUnknown,
         ParkReason::PayloadMissing,
+        ParkReason::PayloadDamaged,
         ParkReason::PredecessorParked,
         ParkReason::PredecessorLost,
         ParkReason::RekeyFailed,

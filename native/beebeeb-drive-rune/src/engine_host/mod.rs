@@ -594,6 +594,8 @@ pub struct LiveEngine<C: CredentialStores> {
     status: Mutex<EngineStatusView>,
     /// One start at a time, and the name of the folder it asked for ([`sync::StartWorker`]).
     starts: sync::StartWorker,
+    /// M11: the folder a lost sync folder's unsent files are in, once the card about it opened.
+    kept_folder: Mutex<Option<std::path::PathBuf>>,
     /// Whether this PC still has its first run to do. Not due until the app's start reads it
     /// ([`LiveEngine::wire_first_run`]): a handle nobody wired never shows one.
     first_run: Arc<setup::FirstRun>,
@@ -618,6 +620,7 @@ impl<C: CredentialStores> LiveEngine<C> {
             messages: Mutex::new(messages),
             status: Mutex::new(EngineStatusView::default()),
             starts: sync::StartWorker::default(),
+            kept_folder: Mutex::default(),
             first_run: Arc::default(),
             launcher: launcher::Launcher::default(),
             sign_in_watch: Mutex::default(),
@@ -890,7 +893,12 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     }
 
     fn sync_refusal(&self) -> Option<crate::frames::global::sync_off::SyncOff> {
-        sync::sync_refusal(&self.engine.view(), self.starts.folder_name())
+        let refusal = sync::sync_refusal(&self.engine.view(), self.starts.folder_name());
+        // M11: said once the worker that let go of the lost folder is done (it may open the first run's folder step).
+        if self.starts.busy() {
+            return refusal;
+        }
+        sync::with_lost_folder_word(refusal, self.engine.lost_folder_word())
     }
 
     /// dc-111: what "Discard and switch" would lose, in the folder the refused start asked for (the settings' folder,
@@ -934,15 +942,43 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
     /// start follows, on the start worker (the engine copies files). A refused move changed nothing in the sync
     /// folder; a plain start then follows, so the refusal modal opens again with the truth.
     fn keep_aside_and_switch(&self) -> Result<(), actions::ActionError> {
-        use setup::SetupEngine as _;
-        let folder = self.engine.settings_folder().ok().flatten().unwrap_or_else(|| self.engine.suggested_folder());
+        let folder = setup::refused_folder(&*self.engine, &self.first_run);
         let (engine, name, first_run) = (self.engine.clone(), self.starts.folder(), self.first_run.clone());
         self.starts
-            .ask(move || match engine.keep_aside_and_switch(folder) {
-                Ok(done) => tracing::info!(kept = done.kept, "keep aside: done"),
+            .ask(move || match engine.keep_aside_and_switch(folder.clone()) {
+                Ok(done) => {
+                    tracing::info!(kept = done.kept, "keep aside: done");
+                    // S14: in a first run this was the start that worked.
+                    if done.start == Ok(beebeeb_engine::app::SyncStart::Started) {
+                        setup::note_started_in(&*engine, &first_run, folder);
+                    }
+                }
                 Err(why) => {
                     tracing::warn!(?why, "keep aside: nothing was moved");
                     sync::start_sync_now(&engine, &name, &first_run);
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| actions::ActionError::Failed("could not start a thread".into()))
+    }
+
+    /// M11: the card about a lost folder's changes opened: the engine's word is told, its folder kept for the button.
+    fn lost_folder_told(&self) {
+        if let Some(beebeeb_engine::app::LostFolderWord::Kept(kept)) = self.engine.lost_folder_word() {
+            *self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner) = kept.folder;
+            self.engine.forget_lost_folder_word();
+        }
+    }
+
+    /// M11: on a thread of its own (Explorer's start can wait).
+    fn show_kept_folder(&self) -> Result<(), actions::ActionError> {
+        let folder = self.kept_folder.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let folder = folder.ok_or(actions::ActionError::NotAvailable("no kept folder"))?;
+        std::thread::Builder::new()
+            .name("kept-folder".into())
+            .spawn(move || {
+                if open_path(&folder, &|| true).is_err() {
+                    tracing::warn!("the folder of the kept files was not opened");
                 }
             })
             .map(|_| ())

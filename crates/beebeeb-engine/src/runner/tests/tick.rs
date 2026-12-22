@@ -349,6 +349,8 @@ fn status_is_syncing_from_the_scan_that_queued_copied_files_until_the_last_is_se
     for n in 0..18 {
         std::fs::write(sync_root.join(format!("copied-{n}.txt")), format!("file {n}")).unwrap();
     }
+    // The account's first list is in: before it the scan sends no file (S14).
+    db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     assert_eq!(
         db.list_due_operations(i64::MAX).unwrap().len(),

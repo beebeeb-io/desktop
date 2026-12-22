@@ -226,6 +226,15 @@ impl StateDb {
         let rows = stmt.query_map([], |r| r.get(0))?;
         rows.collect()
     }
+    /// A mark pending since `at` or earlier: not tried since (a try that fails renews `updated_at`).
+    pub fn marks_wait_since(&self, at: i64) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unknown_checks WHERE mark_pending = 1 AND updated_at <= ?1)",
+            params![at],
+            |r| r.get(0),
+        )
+    }
     /// Task 2191: [`Self::mark_no_fetched_content`] for many rows, in one transaction (the
     /// start-up guard's empty placeholders). Returns how many were marked.
     pub fn mark_no_fetched_content_many(&self, file_ids: &[String]) -> Result<usize> {

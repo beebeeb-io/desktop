@@ -287,6 +287,7 @@ cx
 daemon
 daemon_uid
 daily
+damaged
 data
 database
 dated
@@ -352,6 +353,7 @@ down
 download
 downloaded
 downloading
+downloads
 draft
 drained
 drift
@@ -569,6 +571,7 @@ init
 initialized
 inside
 inspect
+install
 instance
 instead
 intent
@@ -674,7 +677,6 @@ mailbackup
 manifest
 mark
 mark_failed
-mark_not_in_sync
 marked
 marking
 marks
@@ -752,7 +754,6 @@ non-regular
 non-utf8
 none
 not
-not-in-sync
 not_a_placeholder
 not_found
 not_here
@@ -827,6 +828,7 @@ orphaned
 os
 os_error
 other
+others
 ours
 out
 outcome
@@ -1127,6 +1129,7 @@ scanning
 scheduling
 scope
 screen
+sealed
 sealed-key
 search
 search-index

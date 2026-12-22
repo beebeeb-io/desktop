@@ -12,7 +12,7 @@
 //! Logs carry ids, counts and categories, never a name or a path.
 
 use super::*;
-use crate::state_db::{BackupEnqueue, BackupUploadOp, BackupUploadResume, NewBackupUpload};
+use crate::state_db::{BackupContentSeen, BackupEnqueue, BackupUploadOp, BackupUploadResume, NewBackupUpload};
 
 /// Why a backup op was dropped without a record. The next pass plans the file again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl BackupDrop {
 }
 
 /// The source's fingerprint, from its metadata only and without following a link, or why it is not read now.
-fn source_fingerprint(path: &Path) -> Result<beebeeb_backup::Fingerprint, BackupDrop> {
+pub(crate) fn source_fingerprint(path: &Path) -> Result<beebeeb_backup::Fingerprint, BackupDrop> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(BackupDrop::SourceGone),
@@ -171,6 +171,8 @@ impl EngineBridge {
                 .await;
         }
         // Spec §4.3: the fingerprint before the first chunk, taken now (the pass's is only what it saw).
+        // M12: its change time first, so a write from here on shows in the next check.
+        let change_time = crate::backup::content_seen::change_time(&op.source_path);
         let before = match source_fingerprint(&op.source_path) {
             Ok(fingerprint) => fingerprint,
             Err(reason) => return self.drop_backup(claimed, previous.as_ref(), reason).await,
@@ -303,11 +305,20 @@ impl EngineBridge {
         };
 
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes());
-        let (progress, completion_name) = match stored_completion_name {
-            // Every chunk is on the server: nothing is read or sent again.
-            Some(name) => (None, name),
+        let (progress, completion_name, seen) = match stored_completion_name {
+            // Every chunk is on the server: nothing is read or sent again. A file not changed since it was queued is the
+            // one that was sent. Any other gets a change time no file has (0), so the next check sends it once more.
+            Some(name) => {
+                /// 100 ns ticks between 1601 and 1970.
+                const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+                let change_time = change_time.map(|ticks| {
+                    let secs = (ticks - UNIX_EPOCH_TICKS) / 10_000_000;
+                    if secs < claimed.op.created_at { ticks } else { 0 }
+                });
+                (None, name, BackupContentSeen { change_time, digest: None })
+            }
             None => match self.send_backup_chunks(&op, &session, file_key, record, source).await {
-                Ok((progress, name)) => (Some(progress), name),
+                Ok((progress, name, digest)) => (Some(progress), name, BackupContentSeen { change_time, digest }),
                 Err(error) => {
                     let error = land_error_to_anyhow(error);
                     // A session the server no longer accepts is abandoned; the retry opens a fresh one.
@@ -378,6 +389,7 @@ impl EngineBridge {
             &op.account_owner,
             &op.category,
             &record,
+            &seen,
         )? {
             log_queue_state_moved(op_id, "backup_record");
             return Err(QueueStateMoved.into());
@@ -423,7 +435,8 @@ impl EngineBridge {
     /// The chunk PUTs of a fresh session, read from the source in place, and the sealed name `complete` publishes
     /// for them (the item's name with this upload's version commitment, sealed once frame 0 is). Every
     /// acknowledgement is persisted before the next await. A session an earlier attempt left is never continued
-    /// here: core's `resume_policy` continues only v1 onto v1, and this writer writes v2.
+    /// here: core's `resume_policy` continues only v1 onto v1, and this writer writes v2. Also the digest of the bytes
+    /// read (M12; Windows only).
     async fn send_backup_chunks(
         &self,
         op: &BackupUploadOp,
@@ -431,7 +444,7 @@ impl EngineBridge {
         file_key: beebeeb_core::kdf::FileKey,
         record: crate::content_record::ContentRecord,
         file: std::fs::File,
-    ) -> Result<(crate::transfer_progress::TransferGuard, String), EngineError> {
+    ) -> Result<(crate::transfer_progress::TransferGuard, String, Option<[u8; 32]>), EngineError> {
         let chunk_size = u64::try_from(session.chunk_size_bytes).unwrap_or(0);
         let chunk_count = u64::try_from(session.chunk_count).unwrap_or(0);
         let first_chunk = u64::try_from(session.acked_chunks).unwrap_or(0);
@@ -439,6 +452,7 @@ impl EngineBridge {
             return Err(anyhow::anyhow!("a backup upload never continues a persisted session").into());
         }
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes());
+        let (file, read) = crate::backup::content_seen::DigestingReader::new(file);
         let mut writer = beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
             file_key,
             &session.server_file_id,
@@ -524,7 +538,7 @@ impl EngineBridge {
         writer.finish()?;
         let completion_name =
             completion_name.ok_or_else(|| anyhow::anyhow!("a backup upload sealed no chunk and so no name"))?;
-        Ok((progress, completion_name))
+        Ok((progress, completion_name, read.of_exactly(total)))
     }
 
     /// Drop the claimed op with no record, abandoning its server session first (core's never-break rule: an

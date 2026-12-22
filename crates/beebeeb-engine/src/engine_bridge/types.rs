@@ -426,6 +426,8 @@ pub struct FetchedVersion {
 pub struct FetchedBytes {
     pub bytes: Zeroizing<Vec<u8>>,
     pub version: Option<FetchedVersion>,
+    /// The version the bytes are of, as the download's metadata named it.
+    pub served: ServedVersion,
     pub ticket: FetchTicket,
 }
 

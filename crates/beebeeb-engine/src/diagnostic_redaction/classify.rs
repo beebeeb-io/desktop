@@ -48,7 +48,7 @@ pub fn classify_error_code(error: &str) -> DiagnosticErrorCode {
         DiagnosticErrorCode::StaleVersion
     } else if has("staged upload payload is missing") || has("staged upload ended") {
         DiagnosticErrorCode::PayloadMissing
-    } else if has("staged upload payload could not be read") {
+    } else if has("staged upload payload could not be read") || has("staged upload payload is damaged") {
         // The copy exists but cannot be read (permission, I/O, not a regular file).
         DiagnosticErrorCode::PayloadUnreadable
     } else if has("must stay under")

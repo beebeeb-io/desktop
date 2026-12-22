@@ -88,11 +88,12 @@ impl StateDb {
     /// Task 2190 (the lead's condition on E3): the scan holds `file_id`'s edit and does not send it.
     /// Idempotent: while the reason and the content `fingerprint` are unchanged, nothing is written
     /// (`false`), so a scan pass that finds the same held edit again writes no page. The first
-    /// detection's time is kept.
+    /// detection's time is kept. Nothing is held for an item in the Trash.
     pub fn hold_unsent_edit(&self, file_id: &str, reason: &str, fingerprint: &str, now: i64) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let written = conn.execute(
-            "INSERT INTO held_edits (file_id, reason, fingerprint, detected_at) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO held_edits (file_id, reason, fingerprint, detected_at) SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND status = 'trashing')
              ON CONFLICT(file_id) DO UPDATE SET reason = excluded.reason, fingerprint = excluded.fingerprint
              WHERE held_edits.reason IS NOT excluded.reason OR held_edits.fingerprint IS NOT excluded.fingerprint",
             params![file_id, reason, fingerprint, now],

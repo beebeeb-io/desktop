@@ -524,6 +524,11 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     fn keep_aside_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+        // S14: files found by a new install are no other account's; they have a way aside of their own.
+        if let Some((kept_in, kept)) = self.keep_found_files_aside(&sync_root, port)? {
+            let start = self.start_on(sync_root, port);
+            return Ok(DiscardDone { kept_in, kept, start });
+        }
         let kept = self.runtime.block_on(async {
             let _step = self.transition.lock().await;
             let slot = self.acct.engine.lock().await;
@@ -604,7 +609,7 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The 1887 kept folder ("Changes not sent"). A test keeps under its own state folder.
-    fn kept_root(&self) -> Option<PathBuf> {
+    pub(super) fn kept_root(&self) -> Option<PathBuf> {
         #[cfg(test)]
         return Some(self.config.state_dir.join(crate::sign_out::kept_names::KEPT_FOLDER_NAME));
         #[cfg(not(test))]
@@ -672,7 +677,7 @@ fn refusal_kind(why: &DiscardRefused) -> &'static str {
 
 /// Only where the OS can remove another account's synced items (`SyncRootPort::remove_synced_items`) can a switch
 /// finish: elsewhere taking the files out would change nothing about the refusal.
-fn discard_offered_on_this_os() -> bool {
+pub(super) fn discard_offered_on_this_os() -> bool {
     cfg!(any(target_os = "windows", test, feature = "test-support"))
 }
 
@@ -885,7 +890,7 @@ fn copy_aside(sync_root: &Path, name: &str, left: &Left) -> Result<(PathBuf, Vec
 
 /// `source` copied into a file made new in `directory` (`create_new`; `name (2)` when `file` is taken), flushed,
 /// with the source's modified time when the OS takes it. A copy that fails leaves no file.
-fn copy_new(source: &Path, directory: &Path, file: &str) -> std::io::Result<PathBuf> {
+pub(super) fn copy_new(source: &Path, directory: &Path, file: &str) -> std::io::Result<PathBuf> {
     use crate::sign_out::kept_names::with_suffix;
     let mut n = 1;
     loop {
@@ -918,7 +923,7 @@ fn item_at(sync_root: &Path, path: &str) -> PathBuf {
 }
 
 /// Whether two files hold the same bytes, read in pieces.
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(super) fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
