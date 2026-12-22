@@ -218,7 +218,7 @@ mod native {
         fn sel_registerName(name: *const c_char) -> Sel;
         fn objc_msgSend();
         fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
-        fn class_addMethod(class: Id, name: Sel, imp: *const c_void, types: *const c_char) -> u8;
+        fn class_addMethod(class: Id, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
         fn objc_registerClassPair(class: Id);
     }
     #[link(name = "AppKit", kind = "framework")]

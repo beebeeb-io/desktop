@@ -51,7 +51,7 @@ pub fn serve(check: impl Check + 'static) -> ! {
     };
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().as_deref() == Some(OsStr::new(FINISH)) && arguments.next().is_none() {
-        std::process::exit(finisher(&app));
+        std::process::exit(finisher(&app, &check));
     }
     let _ = SERVICE.set(Service {
         app,
@@ -142,6 +142,7 @@ fn install(message: &Dictionary, gone: &AtomicBool) -> Result<Child, MacRefusal>
             folder: folder.into(),
             unpacked: unpacked.into(),
             from: installed.version,
+            to: request.version,
         };
         let mut finisher = start_finisher(&plan, stage.lock()).map_err(|_| MacRefusal::SwapFailed)?;
         if gone.load(Ordering::SeqCst) {
@@ -207,7 +208,7 @@ fn start_finisher(plan: &Plan, lock: &std::fs::File) -> io::Result<Child> {
 }
 
 /// The finisher's `main`: only for the service of the same app that started it.
-fn finisher(app: &std::path::Path) -> i32 {
+fn finisher(app: &std::path::Path, check: &dyn Check) -> i32 {
     if !started_by_this_executable() {
         return 2;
     }
@@ -224,7 +225,7 @@ fn finisher(app: &std::path::Path) -> i32 {
     {
         return 2;
     }
-    let outcome = finish(app, &plan, &MacHost { exit });
+    let outcome = finish(app, &plan, &MacHost { exit, check });
     note(&format!("finished: {outcome:?}"));
     0
 }

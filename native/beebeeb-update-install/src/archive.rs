@@ -72,6 +72,8 @@ pub(crate) fn unpack(archive: impl Read, into: &Path) -> Result<PathBuf, Unpack>
     }
     let app = into.join(app.ok_or(Refused("empty"))?);
     for (place, target) in links {
+        // Path order puts a link before what is named under it: such a name would be made wherever the link points.
+        real_folders(into, &place)?;
         folder(place.parent().unwrap_or(into))?;
         symlink(target, &place).map_err(taken)?;
     }
@@ -116,7 +118,21 @@ fn link_target(target: &[u8], depth: usize) -> Result<&str, Unpack> {
     Ok(text)
 }
 
-/// Makes a folder and those above it. Nothing here can be a link: links are made last.
+/// Refuses a `place` below `into` when a name above it is there already as something other than a folder.
+fn real_folders(into: &Path, place: &Path) -> Result<(), Unpack> {
+    for above in place.ancestors().skip(1).take_while(|above| *above != into) {
+        match fs::symlink_metadata(above) {
+            Ok(about) if about.is_dir() => {}
+            Ok(_) => return Err(Refused("a name under a link")),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(Unpack::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Makes a folder and those above it. No name in it is a link: files come before links, and a link's folders are looked
+/// at first.
 fn folder(place: &Path) -> Result<(), Unpack> {
     DirBuilder::new()
         .recursive(true)

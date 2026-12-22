@@ -48,6 +48,8 @@ pub(crate) struct Presence {
     refused_at_launch: AtomicBool,
     /// A Mac: asked before anything is stopped whether an update can be installed now (`updates_mac::refusal_now`).
     gate: OnceLock<Gate>,
+    /// Both systems: whether a document holds unsaved edits.
+    unsaved: OnceLock<fn() -> bool>,
     /// Why the last press, or the update before this start, did not install: the row says it, with "Try again".
     said: Mutex<Option<&'static str>>,
 }
@@ -72,6 +74,7 @@ impl Presence {
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
             gate: OnceLock::new(),
+            unsaved: OnceLock::new(),
             said: Mutex::new(None),
         })
     }
@@ -84,6 +87,7 @@ impl Presence {
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
             gate: OnceLock::new(),
+            unsaved: OnceLock::new(),
             said: Mutex::new(None),
         })
     }
@@ -111,6 +115,7 @@ impl Presence {
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
             gate: OnceLock::new(),
+            unsaved: OnceLock::new(),
             said: Mutex::new(None),
         })
     }
@@ -158,17 +163,34 @@ impl Presence {
         let _ = self.gate.set(Box::new(gate));
     }
 
+    /// Sets the question about unsaved edits (once, before the first press).
+    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn guard_unsaved(&self, unsaved: fn() -> bool) {
+        let _ = self.unsaved.set(unsaved);
+    }
+
+    /// No document holds unsaved edits; otherwise that is said. Asked alone right before the installer, when sync
+    /// is already stopped and the rest of the gate has nothing true to answer.
+    pub(crate) fn nothing_unsaved(&self) -> bool {
+        if !self.unsaved.get().is_some_and(|unsaved| unsaved()) {
+            return true;
+        }
+        log("settings: a document has unsaved changes; the update waits");
+        self.say(UNSAVED);
+        false
+    }
+
     /// Nothing keeps an update from being installed now; otherwise the reason is said.
     pub(crate) fn clear_to_go(&self) -> bool {
         let Some(words) = self.gate.get().and_then(|gate| gate()) else {
-            return true;
+            return self.nothing_unsaved();
         };
         log("settings: the update waits; nothing was stopped");
         self.say(words);
         false
     }
 
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn say(&self, words: &'static str) {
         *self.said.lock().unwrap_or_else(|p| p.into_inner()) = Some(words);
     }

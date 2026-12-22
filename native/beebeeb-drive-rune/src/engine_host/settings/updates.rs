@@ -123,6 +123,10 @@ pub const VERIFYING: &str = "Checking the download's signature…";
 /// starts. Never "Restarting" before the installer started.
 pub const HANDING_OFF: &str = "Signature checked. Stopping sync, then starting the installer…";
 pub const RESTARTING: &str = "Restarting to update…";
+/// Nothing is installed over a document with unsaved edits.
+pub const UNSAVED: &str = "A document has unsaved changes. Save or close it, then press Try again.";
+/// The quit for an update was held back by the unsaved-changes question. The installer waits only so long.
+pub const HELD_BACK: &str = "The update waits for your unsaved changes. If it does not install, save them, restart Beebeeb and choose Restart to update.";
 /// [`HANDING_OFF`] on a Mac, where no installer starts: the install service takes the file.
 pub const HANDING_OFF_MAC: &str = "Signature checked. Stopping sync, then installing…";
 /// The press's hand-off did not run: Beebeeb was locked, or the session changed (a sign-out, another sign-in) since
@@ -330,6 +334,8 @@ pub(crate) struct UpdatesPart {
     presence: Arc<Presence>,
     /// `Restarting` was seen and the quit asked for: once.
     quit_asked: bool,
+    /// That quit was held back ([`UpdatesPart::held_back`]).
+    held_back: bool,
     /// This part serves a Mac.
     mac: bool,
     /// This start is the one after an installed update (`--updated-from`): the row says so.
@@ -368,10 +374,13 @@ fn busy(state: &State) -> bool {
 }
 
 /// Fixed words for the updater's log (no path, no URL, no server words: only a status number).
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) const LOG_NO_UPDATER_TEST: &str = "updater: no updater: test build";
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) const LOG_NO_UPDATER_NOT_RELEASE: &str = "updater: no updater: not a release build";
 
 /// The line for a build that has no updater (a test build, or a build that is not a release).
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) fn no_updater_words() -> &'static str {
     if cfg!(test) { LOG_NO_UPDATER_TEST } else { LOG_NO_UPDATER_NOT_RELEASE }
 }
@@ -456,6 +465,12 @@ pub(crate) fn end_words(event: &Event, state: &State) -> Option<String> {
     }
 }
 
+/// An open document holds edits no save has landed: an editor's own word, or the window's.
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
+fn unsaved_now() -> bool {
+    crate::engine_host::office_host::unsaved_count() > 0 || crate::frames::viewers::unsaved_guard::window_holds()
+}
+
 #[path = "updates_worker.rs"]
 mod worker;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -509,6 +524,7 @@ impl UpdatesPart {
                 }
                 ReleaseSetup::Ready { config, record } => {
                     let presence = Presence::of_engine(engine.clone());
+                    presence.guard_unsaved(unsaved_now);
                     let (held, asks) = (engine.clone(), presence.clone());
                     let make = release::updater(config, record, move |sync_back| {
                         EngineApply::new(held, identity, sync_back, asks)
@@ -552,9 +568,13 @@ impl UpdatesPart {
                         updates_mac::refusal_now(
                             &asked,
                             updates_mac::place_refusal,
-                            crate::engine_host::office_host::unsaved_count,
+                            || {
+                                crate::engine_host::office_host::unsaved_count()
+                                    + usize::from(crate::frames::viewers::unsaved_guard::window_holds())
+                            },
                         )
                     });
+                    presence.guard_unsaved(unsaved_now);
                     let (held, asks) = (engine.clone(), presence.clone());
                     let make = release::updater(config, record, move |sync_back| {
                         let hand_over = updates_mac::hand_over(asks.clone(), updates_mac::service_install());
@@ -658,6 +678,7 @@ impl UpdatesPart {
             sync_back: SyncBack::default(),
             presence: Presence::closed(),
             quit_asked: false,
+            held_back: false,
             mac: false,
             updated: false,
         }
@@ -817,6 +838,11 @@ impl UpdatesPart {
             log("settings: could not start a thread to save the release channel");
             self.toast_next = Some(CHANNEL_NOT_SAVED);
         }
+    }
+
+    /// The window did not quit for the started installer: the rows say the update waits.
+    pub(crate) fn held_back(&mut self) {
+        self.held_back = true;
     }
 
     /// Take what the worker and the channel's writer answered; and, from the hand-off, the quit (the installer
@@ -1023,6 +1049,9 @@ impl UpdatesPart {
             Mode::NoWorker => return UpdateCheck::Checked(NO_UPDATER.into()),
             Mode::Live(_) => {}
         }
+        if self.held_back {
+            return UpdateCheck::Checked(HELD_BACK.into());
+        }
         // The press's order says its step, never "Checking…" for the whole of it.
         if self.updating().is_some() {
             return UpdateCheck::Working(self.step_words());
@@ -1158,6 +1187,7 @@ fn built_channel() -> Option<ReleaseChannel> {
     parse_built(option_env!("BEEBEEB_RELEASE_CHANNEL"))
 }
 
+#[cfg(any(windows, test))]
 fn parse_built(word: Option<&str>) -> Option<ReleaseChannel> {
     match word?.trim() {
         "stable" => Some(ReleaseChannel::Stable),

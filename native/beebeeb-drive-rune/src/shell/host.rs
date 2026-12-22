@@ -1450,10 +1450,13 @@ pub fn on_control(s: &mut State, request: Request, tx: &mut Tx) {
             #[cfg(not(windows))]
             let _ = (verb, item);
         }
-        // The normal quit path: `on_quit` stops the engine, then the app exits.
+        // The normal quit path: `on_quit` stops the engine, then the app exits. An installer run by hand can ask
+        // while the window holds something unsaved: that asks first.
         Request::QuitForUpdate => {
             s.shell.hide_flyout();
-            quit_now(tx);
+            if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+                quit_now(tx);
+            }
         }
     }
 }

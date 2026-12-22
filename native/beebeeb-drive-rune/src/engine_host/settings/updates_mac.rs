@@ -30,7 +30,7 @@ pub const DISK_IMAGE: &str = "Beebeeb runs from the disk image. Drag it to Appli
 pub const UPLOADING: &str = "Files are still uploading. Press Try again when they are done.";
 pub const UPLOADS_PAUSED: &str = "Files wait to upload while sync is paused. Resume sync, then press Try again.";
 pub const FINDER_SAVE: &str = "A save from Finder has not uploaded yet. Press Try again once it has.";
-pub const UNSAVED: &str = "A document has unsaved changes. Save or close it, then press Try again.";
+pub use super::UNSAVED;
 pub const UNCHECKED: &str = "Beebeeb could not check for unsent files, so it did not update. Press Try again.";
 pub const NOT_TRUSTED: &str = "The update did not pass Beebeeb’s check. Download it from beebeeb.io/download.";
 pub const NOT_NEWER: &str = "That version is not newer than this one. Nothing was installed.";

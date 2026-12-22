@@ -851,6 +851,19 @@ fn test_cache_eviction_preserves_pinned_and_uploading_files() {
     assert_eq!(db.get_file("uploading").unwrap().unwrap().status, FileStatus::Uploading);
 }
 
+/// 2026-12-22, Windows: after Free up space 32 files read "changed Today, 12:14", three days after their last change.
+#[test]
+fn freeing_a_files_space_keeps_its_date() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_contract_row(&db, "film", "/Film.mov", None, FileStatus::Local, 800);
+    let before = db.get_file("film").unwrap().unwrap();
+    assert_eq!(db.mark_cloud_only_after_dehydrate(&["film".to_string()]).unwrap(), 1);
+    let after = db.get_file("film").unwrap().unwrap();
+    assert_eq!(after.status, FileStatus::CloudOnly);
+    assert_eq!(after.modified_at, before.modified_at);
+}
+
 #[test]
 fn test_disposable_cache_cleanup_candidates_skip_pinned_and_uploading_files() {
     let dir = tempdir().unwrap();

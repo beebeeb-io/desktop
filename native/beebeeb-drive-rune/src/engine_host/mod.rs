@@ -1989,7 +1989,7 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
                 }
             })?;
             self.uploads.ask();
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
