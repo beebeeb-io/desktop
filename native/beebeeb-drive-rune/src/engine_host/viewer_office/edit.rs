@@ -282,7 +282,50 @@ fn forget_unsent(shown: &mut Option<super::glue::Shown>, file_id: &str) {
     }
 }
 
+/// The workers that take saves the person dropped out of the queue.
+static DROPPING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// How long a quit or a sign-out waits for them, in all.
+const DROP_WAIT: Duration = Duration::from_secs(3);
+
+/// Wait, bounded, until the saves the person dropped are out of the queue: before the process or the session ends. One
+/// that is not done by then stays listed in Sync history.
+pub(crate) fn wait_for_dropped_saves() {
+    let workers = std::mem::take(&mut *DROPPING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let deadline = Instant::now() + DROP_WAIT;
+    while workers.iter().any(|worker| !worker.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl<E: ViewerEngine> EngineViewerSource<E> {
+    /// The refused saves of the opening `epoch` of `file_id` leave the queue, on a worker (the state database may be
+    /// busy). A drop that fails leaves them listed in Sync history.
+    fn drop_refused(&self, file_id: &str, epoch: u64) {
+        let (engine, session, id) = (self.engine.clone(), self.engine.session_turn(), file_id.to_string());
+        let started = std::thread::Builder::new().name("viewer-discard".into()).spawn(move || {
+            if engine.discard_saves(session, &id, epoch).is_err() {
+                tracing::warn!("viewer save: an earlier save could not be retired; it stays listed");
+            }
+            engine.wake();
+        });
+        match started {
+            Ok(worker) => {
+                let mut workers = DROPPING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                workers.retain(|worker| !worker.is_finished());
+                workers.push(worker);
+            }
+            Err(_) => tracing::warn!("viewer save: an earlier save could not be retired; it stays listed"),
+        }
+    }
+
+    /// [`Self::drop_refused`] for the opening of `file_id` that is open now.
+    pub(in crate::engine_host::viewer) fn drop_refused_of_open(&self, file_id: &str) {
+        if let Some(opening) = self.open.as_ref().filter(|opening| opening.file_id == file_id) {
+            self.drop_refused(file_id, opening.epoch);
+        }
+    }
+
     pub(in crate::engine_host::viewer) fn office_can_edit(&self, file_id: &str) -> bool {
         self.office_view(file_id).is_some_and(OfficeView::can_edit)
     }
@@ -370,8 +413,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     Ok(file) => {
                         // Only once the file is open again. A drop that fails leaves the save listed in Sync history.
                         if let Some(epoch) = dropped {
-                            let session = self.engine.session_turn();
-                            let _ = self.engine.discard_saves(session, file_id, epoch);
+                            self.drop_refused(file_id, epoch);
                         }
                         self.office_discard_unsaved(file_id, "reopen");
                         SaveOutcome::Opened(file)

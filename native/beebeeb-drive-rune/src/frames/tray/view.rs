@@ -100,7 +100,10 @@ fn status_icon(status: &Status) -> &'static Icon {
         Status::Checking | Status::UpToDate { .. } => &icons::CHECK,
         Status::Syncing { .. } => &icons::SYNC,
         Status::Paused { .. } | Status::WaitingMetered => &icons::PAUSE,
-        Status::NeedsDecision { .. } | Status::Stopped { .. } | Status::KeysUnreadable => &icons::ALERT,
+        Status::NeedsDecision { .. }
+        | Status::NeedsChoice { .. }
+        | Status::Stopped { .. }
+        | Status::KeysUnreadable => &icons::ALERT,
         Status::Offline => &icons::CLOUD_OFF,
         Status::StorageAlmostFull { .. } | Status::StorageFull { .. } => &icons::STORAGE,
         Status::UpdateAvailable { .. } | Status::UpdateRequired => &icons::DOWNLOAD,

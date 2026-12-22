@@ -577,14 +577,15 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Keep theirs: the person drops the edit of the opening `opening`, so the saves it queued that the server refused
     /// (the file moved on) leave the queue, with their staged copies. Nothing else of the queue is touched
-    /// (`state_db/superseded.rs`).
+    /// (`state_db/superseded.rs`). A worker's: it may wait for the engine's writes. `Err`: nothing was dropped.
     pub fn viewer_discard_saves(
         &self,
         session: SessionGeneration,
         file_id: &str,
         opening: u64,
     ) -> Result<(), EditRefused> {
-        let state = self.local_state().map_err(|_| EditRefused::Unavailable)?;
+        // It writes, and waits for the engine's own writes as a save does.
+        let state = self.local_state_for_save().map_err(|_| EditRefused::Unavailable)?;
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
@@ -906,7 +907,8 @@ impl<C: CredentialStores> Engine<C> {
     /// refusal as stale the server's head is taken in, so the open viewer is asked, and the save stays parked with its
     /// staged copy until an answer replaces it (This PC's Sync history offers the choices meanwhile); a save
     /// that cannot land leaves no claim on the file. If the engine stops first, the op stays queued and the upload
-    /// resumes at the next start (the watch is not needed for that).
+    /// resumes at the next start. The watch is not needed for that, nor for a refusal it does not see: the queue step
+    /// asks for the version that refused the save (`EngineBridge::learn_refusing_version`), so the choices are there.
     #[allow(clippy::too_many_arguments)]
     fn watch_landing(
         &self,

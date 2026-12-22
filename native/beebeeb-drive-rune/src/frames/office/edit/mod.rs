@@ -51,6 +51,9 @@ pub struct EditUi {
     pub queued: Option<u32>,
     /// `queued` is uploading now (online), not waiting for Beebeeb to be reached (mac-259).
     pub uploading: bool,
+    /// The person saw that a save of this document was refused (DW-1554), and no later save is stored: dropping the
+    /// edit drops that save too.
+    pub refusal_seen: bool,
     /// An editor surface has the keyboard.
     pub has_keyboard: bool,
     /// The input method's text not yet committed.
@@ -88,6 +91,7 @@ impl EditUi {
             saving: false,
             queued: None,
             uploading: false,
+            refusal_seen: false,
             has_keyboard: false,
             preedit: None,
             clip: None,

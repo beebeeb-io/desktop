@@ -1514,6 +1514,8 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
     flush_office_drafts();
+    // An edit the person just dropped is not offered again at the next start.
+    crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
     s.shell.actions.stop_for_quit();
     s.shell.stopped_for_quit = true;
     if let Some(tray) = &s.shell.tray {
