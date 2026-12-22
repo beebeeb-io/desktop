@@ -123,6 +123,8 @@ pub const VERIFYING: &str = "Checking the download's signature…";
 /// starts. Never "Restarting" before the installer started.
 pub const HANDING_OFF: &str = "Signature checked. Stopping sync, then starting the installer…";
 pub const RESTARTING: &str = "Restarting to update…";
+/// The quit for an update was held back by the unsaved-changes question. The installer waits only so long.
+pub const HELD_BACK: &str = "The update waits for your unsaved changes. If it does not install, save them, restart Beebeeb and choose Restart to update.";
 /// [`HANDING_OFF`] on a Mac, where no installer starts: the install service takes the file.
 pub const HANDING_OFF_MAC: &str = "Signature checked. Stopping sync, then installing…";
 /// The press's hand-off did not run: Beebeeb was locked, or the session changed (a sign-out, another sign-in) since
@@ -330,6 +332,8 @@ pub(crate) struct UpdatesPart {
     presence: Arc<Presence>,
     /// `Restarting` was seen and the quit asked for: once.
     quit_asked: bool,
+    /// That quit was held back ([`UpdatesPart::held_back`]).
+    held_back: bool,
     /// This part serves a Mac.
     mac: bool,
     /// This start is the one after an installed update (`--updated-from`): the row says so.
@@ -552,7 +556,10 @@ impl UpdatesPart {
                         updates_mac::refusal_now(
                             &asked,
                             updates_mac::place_refusal,
-                            crate::engine_host::office_host::unsaved_count,
+                            || {
+                                crate::engine_host::office_host::unsaved_count()
+                                    + usize::from(crate::frames::viewers::unsaved_guard::window_holds())
+                            },
                         )
                     });
                     let (held, asks) = (engine.clone(), presence.clone());
@@ -658,6 +665,7 @@ impl UpdatesPart {
             sync_back: SyncBack::default(),
             presence: Presence::closed(),
             quit_asked: false,
+            held_back: false,
             mac: false,
             updated: false,
         }
@@ -817,6 +825,11 @@ impl UpdatesPart {
             log("settings: could not start a thread to save the release channel");
             self.toast_next = Some(CHANNEL_NOT_SAVED);
         }
+    }
+
+    /// The window did not quit for the started installer: the rows say the update waits.
+    pub(crate) fn held_back(&mut self) {
+        self.held_back = true;
     }
 
     /// Take what the worker and the channel's writer answered; and, from the hand-off, the quit (the installer
@@ -1022,6 +1035,9 @@ impl UpdatesPart {
         match &self.mode {
             Mode::NoWorker => return UpdateCheck::Checked(NO_UPDATER.into()),
             Mode::Live(_) => {}
+        }
+        if self.held_back {
+            return UpdateCheck::Checked(HELD_BACK.into());
         }
         // The press's order says its step, never "Checking…" for the whole of it.
         if self.updating().is_some() {

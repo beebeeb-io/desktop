@@ -5,6 +5,8 @@
 //! The sign-out of this app is asked by the engine (it refuses with `UnsavedEdits`) and drawn by Security's
 //! confirm; both use [`question`] and [`save_open_editor`], so the words, the buttons and the Save are one.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rune::{Cx, El, Tx};
 
 use crate::State;
@@ -65,6 +67,18 @@ pub(crate) fn holds(s: &State) -> bool {
                 .as_ref()
                 .is_some_and(|e| !e.stopped && e.unsaved())
     })
+}
+
+/// What [`holds`] last said on the window's thread, for the update's gate on its worker.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn publish(s: &State) {
+    HELD.store(holds(s), Ordering::Relaxed);
+}
+
+#[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))] // the gate is the Mac app's
+pub(crate) fn window_holds() -> bool {
+    HELD.load(Ordering::Relaxed)
 }
 
 /// The open document's name for the question.

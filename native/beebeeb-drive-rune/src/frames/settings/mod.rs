@@ -769,6 +769,7 @@ pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 /// the loop is woken again in `POLL_EVERY`, never otherwise. Never calls the engine, never waits.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::ui::settings_shell::report_depth(s);
+    crate::frames::viewers::unsaved_guard::publish(s);
     let pumped = s.settings.source.pump();
     // A refusal of Drive's panes (Keep, Free up space, Pause) is the same toast.
     // A toast about the account's notifications belongs to their two panes: one that lands after the person
@@ -803,7 +804,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         s.shell.start_sync();
     }
     if pumped.restart {
-        tx.quit();
+        // Unsaved changes ask first. Sync starts again meanwhile: the installer may give up before the answer.
+        if crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+            s.shell.start_sync();
+            s.settings.source.update_held_back();
+        } else {
+            tx.quit();
+        }
     }
     pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart
 }
