@@ -58,6 +58,8 @@ pub mod mark_of_web;
 pub mod stale_copy;
 // Drive-complete win-04: the copy in the sync folder follows a save made in the app.
 pub mod own_save;
+// What a placeholder holds decides whether a whole-file fetch may write into it, and where.
+pub mod fill_guard;
 // dc-103c: a placeholder holding ranges of a version the server moved past, emptied so the next open fetches the new one.
 pub mod stale_ranges;
 // Win-27: the one-time repair at start of the copies 0.9.x left with a zero tail.
@@ -571,7 +573,7 @@ pub(crate) fn register_sync_root_with(
 /// writes that shell metadata — the `…\Explorer\SyncRootManager\<id>` shell
 /// entry, the `CLSID\{…}` namespace tree, and the nav-pane mount — in one WinRT
 /// call. The per-file in-sync / pin state is already stamped by
-/// `create_placeholder` (MARK_IN_SYNC) and `mark_in_sync`/`mark_not_in_sync`, so
+/// `create_placeholder` (MARK_IN_SYNC) and `mark_in_sync`, so
 /// once the provider is shell-registered the overlays, Status column, sidebar
 /// entry, and menu all render from existing state — no per-file rework.
 ///

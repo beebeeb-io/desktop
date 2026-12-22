@@ -294,6 +294,7 @@ pub async fn sync_tick_outcome(bridge: &EngineBridge, sync_root: &Path) -> anyho
     #[cfg(target_os = "windows")]
     {
         settle_ended_downloads(bridge, sync_root);
+        partly_edited::settle_whole_after_failure(bridge, sync_root);
         if outcome.reached_server {
             start_unknown_check(sync_root);
         }

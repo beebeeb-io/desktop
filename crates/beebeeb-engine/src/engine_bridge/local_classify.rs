@@ -580,12 +580,13 @@ impl EngineBridge {
                 file_id = %existing.file_id,
                 "classify_local_path: rejected already-tracked server file"
             );
-            return LocalPathVerdict::Settled;
+            return partly_edited::judge_unsettled(self, path, &existing);
         }
         // Windows: reading a placeholder that is not wholly on disk would fetch the rest of it.
         #[cfg(target_os = "windows")]
         let os_in_sync = {
             if !crate::windows_cf::placeholders::fully_on_disk(path) {
+                partly_edited::hold_if_edited(self, path, &existing.file_id);
                 return LocalPathVerdict::Skip;
             }
             crate::windows_cf::placeholders::placeholder_in_sync(path)

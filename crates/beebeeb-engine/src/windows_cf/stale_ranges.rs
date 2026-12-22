@@ -7,7 +7,8 @@
 //! 1. `content_seq` read with no fetch of the file in flight in this process (`content_seq_for_wipe`), before the
 //!    handle, and again once it is open: a fetch that started in between moved it on, and the copy waits.
 //! 2. The placeholder holds some bytes but not all (nothing: populate refreshes its identity; all: see `wipe`),
-//!    carries this row's file id and is not pinned (a kept file is being fetched whole; left as it is).
+//!    carries this row's file id. A kept file is unpinned for the dehydrate (Windows refuses a pinned one), pinned
+//!    again after it, and fetched again by the pass: a fetch never fills it over the older bytes.
 //! 3. `CfDehydratePlaceholder` WITHOUT marking it in sync first: a placeholder that is not in sync holds a write
 //!    (a change) and the dehydrate refuses it (`0x80070179`), so a change is never emptied.
 //! 4. Nothing on disk, checked through the handle; the current size and time, marked in sync.
@@ -19,14 +20,15 @@ use std::path::Path;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::*;
 
-use super::poison::{identity_of_handle, standard_info};
+use super::poison::{identity_of_handle, keep_lost_pin, set_pin, set_pin_by_path, standard_info};
 use crate::state_db::{StaleRanges, StateDb};
 
 /// What the wipe did with one placeholder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wiped {
-    /// Emptied at the current version's size; the row names the current version. The next open fetches it.
-    Emptied,
+    /// Emptied at the current version's size; the row names the current version. The next open fetches it. `kept`: it
+    /// is pinned, so the pass fetches it again.
+    Emptied { kept: bool },
     /// Not now; the word says why. The next tick tries again.
     Later(&'static str),
 }
@@ -52,28 +54,49 @@ pub fn wipe(db: &StateDb, stale: &StaleRanges, path: &Path) -> Wiped {
     }
     let handle = HANDLE(file.as_raw_handle());
     // SAFETY: `handle` is `file`'s, open for the whole call.
-    let outcome = unsafe { wipe_under(db, stale, handle, seq_before) };
+    let (outcome, pin_lost) = unsafe { wipe_under(db, stale, handle, seq_before) };
     drop(file);
+    // A pin the handle could not put back: by path, else recorded for the sweep to retry (`cf_pin_restore`).
+    keep_lost_pin(db, &stale.file_id, pin_lost.filter(|pin| !set_pin_by_path(path, *pin)));
     outcome
 }
 
-/// Steps 1 (again) to 5 under `handle`.
+/// Steps 1 (again) to 5 under `handle`, and the pin that could not be put back through it.
 ///
 /// SAFETY: `handle` must be open (exclusively) for the whole call.
-unsafe fn wipe_under(db: &StateDb, stale: &StaleRanges, handle: HANDLE, seq_before: i64) -> Wiped {
+unsafe fn wipe_under(
+    db: &StateDb,
+    stale: &StaleRanges,
+    handle: HANDLE,
+    seq_before: i64,
+) -> (Wiped, Option<CF_PIN_STATE>) {
     if crate::engine_bridge::content_seq_for_wipe(db, &stale.file_id) != Some(seq_before) {
-        return Wiped::Later("fetch_since");
+        return (Wiped::Later("fetch_since"), None);
     }
     if identity_of_handle(handle).as_deref() != Some(stale.file_id.as_bytes()) {
-        return Wiped::Later("identity");
+        return (Wiped::Later("identity"), None);
     }
-    match standard_info(handle) {
-        None => return Wiped::Later("info"),
+    let kept = match standard_info(handle) {
+        None => return (Wiped::Later("info"), None),
         // Nothing on disk: populate gives it the current identity (no wipe needed).
-        Some((_, 0)) => return Wiped::Later("empty"),
-        Some((pin, _)) if pin == CF_PIN_STATE_PINNED => return Wiped::Later("pinned"),
-        Some(_) => {}
+        Some((_, 0)) => return (Wiped::Later("empty"), None),
+        Some((pin, _)) => pin == CF_PIN_STATE_PINNED,
+    };
+    // SAFETY: `handle` is open for the call.
+    if kept && !unsafe { set_pin(handle, CF_PIN_STATE_UNSPECIFIED) } {
+        return (Wiped::Later("pinned"), None);
     }
+    // SAFETY: `handle` is open.
+    let emptied = unsafe { empty_under(db, stale, handle, seq_before, kept) };
+    // SAFETY: `handle` is open.
+    let pin_lost = (kept && !unsafe { set_pin(handle, CF_PIN_STATE_PINNED) }).then_some(CF_PIN_STATE_PINNED);
+    (emptied, pin_lost)
+}
+
+/// Steps 3 to 5, on a placeholder that is not pinned.
+///
+/// SAFETY: as [`wipe_under`].
+unsafe fn empty_under(db: &StateDb, stale: &StaleRanges, handle: HANDLE, seq_before: i64, kept: bool) -> Wiped {
     // SAFETY: `handle` is open; offset 0, length -1 is the whole file. Not in sync (a write): refused, kept.
     if unsafe { CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }.is_err() {
         return Wiped::Later("dehydrate");
@@ -89,7 +112,7 @@ unsafe fn wipe_under(db: &StateDb, stale: &StaleRanges, handle: HANDLE, seq_befo
         tracing::warn!(file_id = %stale.file_id, error = %e, "stale ranges: emptied, but the new size was not set");
     }
     match db.record_stale_ranges_wiped(stale, seq_before) {
-        Ok(true) => Wiped::Emptied,
+        Ok(true) => Wiped::Emptied { kept },
         // The placeholder is empty whatever the row says: with nothing on disk the next session serves the current
         // version (`range_prep`), and populate records its identity.
         Ok(false) => {

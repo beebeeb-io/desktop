@@ -530,12 +530,27 @@ impl EngineBridge {
         file_id: &str,
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
     ) -> anyhow::Result<FetchedBytes> {
+        self.hydrate_file_to_memory_after(file_id, meter, None).await
+    }
+
+    /// [`Self::hydrate_file_to_memory_metered`], asking `before` once the version is known and before it is
+    /// downloaded (again when the version changed and the download starts over): the Windows fetch checks there that
+    /// the bytes already on disk are of that version (`windows_cf::fill_guard`).
+    pub async fn hydrate_file_to_memory_after(
+        &self,
+        file_id: &str,
+        meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        before: Option<BeforeFill<'_>>,
+    ) -> anyhow::Result<FetchedBytes> {
         // Self-review #1: counted from before anything is recorded until the caller's transfer ended.
         let ticket = self.begin_fetch(file_id);
         let legacy_version = self.legacy_download_version(file_id)?;
         self.db.set_status(file_id, FileStatus::Downloading)?;
-        match self.do_hydrate_versioned(file_id, None, meter).await {
-            Ok((buf, downloaded_version)) => {
+        match self
+            .do_hydrate_versioned(file_id, None, meter, legacy_version, before)
+            .await
+        {
+            Ok((buf, served)) => {
                 // Task 1640 (review N1, F1): every fetch, of a range or of the whole file, is
                 // recorded BEFORE its bytes are transferred: the version it serves and the hash of
                 // all of that version's bytes join the file's candidate (`record_fetched_version`),
@@ -547,8 +562,8 @@ impl EngineBridge {
                 // bytes. A download that names no version leaves the content not known. A failure
                 // to record fails the fetch, as every other failure here does.
                 let hash = sha256_hex(&buf);
-                let fetched = downloaded_version
-                    .or(legacy_version)
+                let fetched = served
+                    .number
                     .map(|version| FetchedVersion { version, hash });
                 let recorded = match &fetched {
                     Some(fetched) => self.db.record_fetched_version(file_id, fetched.version, &fetched.hash),
@@ -566,6 +581,7 @@ impl EngineBridge {
                 Ok(FetchedBytes {
                     bytes: buf,
                     version: fetched,
+                    served,
                     ticket,
                 })
             }
@@ -598,12 +614,30 @@ impl EngineBridge {
     /// Task 1640: a fetch is recorded before its first byte is transferred. Its hash is not known then,
     /// so the version joins the candidate with [`STREAMING_HASH`], which no content ever hashes to: a
     /// stream cut off midway leaves a candidate never promoted, at a version never too high.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(test)]
     pub async fn stream_whole_file<S>(
         &self,
         file_id: &str,
         file_size: u64,
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        sink: S,
+    ) -> anyhow::Result<Option<Result<FetchedBytes, u64>>>
+    where
+        S: FnMut(u64, &[u8]) -> anyhow::Result<()>,
+    {
+        self.stream_whole_file_after(file_id, file_size, meter, None, sink)
+            .await
+    }
+
+    /// The streamed fetch ([`STREAMING_HASH`] and the size rule above), asking `before` once the version is known
+    /// and before anything is recorded or handed over ([`Self::hydrate_file_to_memory_after`]).
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub async fn stream_whole_file_after<S>(
+        &self,
+        file_id: &str,
+        file_size: u64,
+        meter: Option<&crate::transfer_progress::ReceiveMeter>,
+        before: Option<BeforeFill<'_>>,
         mut sink: S,
     ) -> anyhow::Result<Option<Result<FetchedBytes, u64>>>
     where
@@ -650,8 +684,11 @@ impl EngineBridge {
         }
 
         let ticket = self.begin_fetch(file_id);
-        let legacy_version = self.legacy_download_version(file_id)?;
-        let version = meta["download_version"]["version_number"].as_i64().or(legacy_version);
+        let served = ServedVersion::from_metadata(&meta, pin.as_ref(), self.legacy_download_version(file_id)?);
+        if let Some(before) = before {
+            before(&served)?;
+        }
+        let version = served.number;
         self.db.set_status(file_id, FileStatus::Downloading)?;
         let recorded = match version {
             Some(version) => self.db.record_fetched_version(file_id, version, STREAMING_HASH),
@@ -714,6 +751,7 @@ impl EngineBridge {
                 Ok(Some(Ok(FetchedBytes {
                     bytes: Zeroizing::new(Vec::new()),
                     version: version.map(|version| FetchedVersion { version, hash }),
+                    served,
                     ticket,
                 })))
             }
@@ -753,6 +791,10 @@ impl EngineBridge {
         if alone {
             self.db.record_local_baseline(file_id, fetched.version, &fetched.hash)?;
         } else {
+            // A streamed download's candidate has no hash yet: it gets the real one, so the stamp pass can compare
+            // the bytes on disk with it once (`promote_fetched_content`), and the file does not stay unknown.
+            self.db
+                .name_streamed_candidate(file_id, fetched.version, STREAMING_HASH, &fetched.hash)?;
             tracing::debug!(file_id = %file_id, "whole fetch overlapped by another fetch of the file; its candidate stays");
         }
         drop(fetches);
@@ -997,20 +1039,23 @@ impl EngineBridge {
         file_id: &str,
         progress: Option<&HydrateProgressFn>,
     ) -> Result<Zeroizing<Vec<u8>>, EngineError> {
-        self.do_hydrate_versioned(file_id, progress, None)
+        self.do_hydrate_versioned(file_id, progress, None, None, None)
             .await
             .map(|(plaintext, _)| plaintext)
     }
 
     /// [`Self::do_hydrate`], also saying which server version the bytes are: the download
     /// metadata's `download_version.version_number` (task 1640), `None` for a legacy file whose
-    /// metadata names no version.
+    /// metadata names no version (`legacy_version` stands in for it). `before` is asked in each attempt, before its
+    /// download.
     async fn do_hydrate_versioned(
         &self,
         file_id: &str,
         progress: Option<&HydrateProgressFn>,
         meter: Option<&crate::transfer_progress::ReceiveMeter>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Option<i64>), EngineError> {
+        legacy_version: Option<i64>,
+        before: Option<BeforeFill<'_>>,
+    ) -> Result<(Zeroizing<Vec<u8>>, ServedVersion), EngineError> {
         let _file_uuid: uuid::Uuid = file_id
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid file_id (not a UUID): {e}"))?;
@@ -1021,10 +1066,14 @@ impl EngineBridge {
         // layout since we last saw it.
         let meta = self.api.get_file(file_id).await?;
         self.with_one_restart(file_id, meta, |meta| async move {
-            let version = meta["download_version"]["version_number"].as_i64();
+            let pin = crate::download_pin::PinnedVersion::from_metadata(&meta)?;
+            let served = ServedVersion::from_metadata(&meta, pin.as_ref(), legacy_version);
+            if let Some(before) = before {
+                before(&served)?;
+            }
             self.hydrate_whole_file_metered(file_id, &meta, progress, meter)
                 .await
-                .map(|(plaintext, _)| (plaintext, version))
+                .map(|(plaintext, _)| (plaintext, served))
         })
         .await
     }
@@ -1308,6 +1357,20 @@ impl EngineBridge {
         required_offset: u64,
         required_length: u64,
     ) -> anyhow::Result<Option<HydratedRange>> {
+        self.hydrate_file_range_of(file_id, required_offset, required_length, None)
+            .await
+    }
+
+    /// [`Self::hydrate_file_range`], only of the version `of`: a reader that joined a streamed download gets the
+    /// bytes its other ranges are of, or an error (the file changed on the server meanwhile).
+    #[cfg(any(target_os = "windows", any(test, feature = "test-support")))]
+    pub async fn hydrate_file_range_of(
+        &self,
+        file_id: &str,
+        required_offset: u64,
+        required_length: u64,
+        of: Option<&ServedVersion>,
+    ) -> anyhow::Result<Option<HydratedRange>> {
         let _file_uuid: uuid::Uuid = file_id
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid file_id (not a UUID): {e}"))?;
@@ -1317,7 +1380,7 @@ impl EngineBridge {
         let meta = self.api.get_file(file_id).await?;
         let read = self
             .with_one_restart(file_id, meta, |meta| async move {
-                self.range_attempt(file_id, required_offset, required_length, &meta)
+                self.range_attempt(file_id, required_offset, required_length, &meta, of)
                     .await
             })
             .await;
@@ -1343,8 +1406,14 @@ impl EngineBridge {
         required_offset: u64,
         required_length: u64,
         meta: &serde_json::Value,
+        of: Option<&ServedVersion>,
     ) -> Result<Option<HydratedRange>, EngineError> {
         let pin = crate::download_pin::PinnedVersion::from_metadata(meta)?;
+        if let Some(of) = of
+            && *of != ServedVersion::from_metadata(meta, pin.as_ref(), self.legacy_download_version(file_id)?)
+        {
+            return Err(anyhow::Error::new(FillRefused("version")).into());
+        }
         let (chunk_count, size_bytes, chunk_size_bytes) = match &pin {
             Some(pin) => (
                 u64::from(pin.chunk_count),
@@ -1480,7 +1549,7 @@ pub(super) enum ServerContent {
 
 /// Drive-complete 169 (task 1640): the candidate hash a streamed fetch records before its first byte,
 /// when the real hash is not known yet. Not hex, so no content ever hashes to it: never promoted.
-const STREAMING_HASH: &str = "streaming:not-hashed-yet";
+pub(super) const STREAMING_HASH: &str = "streaming:not-hashed-yet";
 
 /// Drive-complete 169: the streamed whole-file refetch holds a chunk at a time, never the file.
 #[cfg(test)]

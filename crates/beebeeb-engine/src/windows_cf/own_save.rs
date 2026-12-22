@@ -751,10 +751,15 @@ pub(super) enum Served {
 /// request. `false`: no record; the callback goes on to the server as always.
 ///
 /// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
-pub(super) unsafe fn serve(bridge: &CallbackLease<EngineBridge>, file_id: &str, fetch: Fetch) -> bool {
+pub(super) unsafe fn serve(
+    bridge: &CallbackLease<EngineBridge>,
+    file_id: &str,
+    fetch: Fetch,
+    guard: &super::fill_guard::Guard<'_>,
+) -> bool {
     let cancelled = || bridge.is_revoked() || bridge.is_stopping();
     // SAFETY: the caller's contract.
-    match unsafe { serve_record(bridge.db(), file_id, fetch, cancelled) } {
+    match unsafe { serve_record(bridge.db(), file_id, fetch, cancelled, Some(guard)) } {
         Served::NoRecord => false,
         Served::Failed | Served::Sent { whole: false, .. } => true,
         Served::Sent { whole: true, place } => {
@@ -766,7 +771,8 @@ pub(super) unsafe fn serve(bridge: &CallbackLease<EngineBridge>, file_id: &str, 
     }
 }
 
-/// [`serve`] without the bridge: the record, the staged copy checked against it, the transfer.
+/// [`serve`] without the bridge: the record, the staged copy checked against it, the transfer. `guard` keeps every
+/// byte that is on disk already (`fill_guard`: a program can write to a part that was served while the rest comes).
 ///
 /// SAFETY: the keys come from a live `CF_CALLBACK_INFO`.
 pub(super) unsafe fn serve_record(
@@ -774,8 +780,9 @@ pub(super) unsafe fn serve_record(
     file_id: &str,
     fetch: Fetch,
     cancelled: impl Fn() -> bool + Copy,
+    guard: Option<&super::fill_guard::Guard<'_>>,
 ) -> Served {
-    use super::callbacks::{fail_transfer, rest_ranges, transfer_range};
+    use super::callbacks::fail_transfer;
     let Fetch {
         connection_key,
         transfer_key,
@@ -809,32 +816,27 @@ pub(super) unsafe fn serve_record(
             return Served::Failed;
         }
     };
-    // SAFETY: the caller's contract; `bytes` outlives every call.
-    let required = unsafe {
-        transfer_range(
-            connection_key,
-            transfer_key,
-            request_key,
-            &bytes,
-            cancelled,
-            required_offset,
-            required_length,
-        )
+    let fill = super::fill_guard::Fill {
+        guard,
+        connection_key,
+        transfer_key,
+        request_key,
+        required: (required_offset, required_length),
+        cancelled: &cancelled,
+        left_out: std::cell::Cell::new(false),
     };
-    if let Err(e) = required {
+    // SAFETY: the caller's contract; `bytes` outlives every call.
+    if let Err(e) = unsafe { fill.send_required(&bytes) } {
         tracing::warn!(file_id = %file_id, error = %e, "own save: the transfer of its staged copy failed");
         fail();
         return Served::Failed;
     }
     // The reader is unblocked; the rest of the file goes in too (LD-0110), so the place holds the whole save.
-    let whole = rest_ranges(required_offset, required_length, bytes.len() as i64)
-        .into_iter()
-        .flatten()
-        .all(|(offset, length)| {
-            // SAFETY: the caller's contract; `bytes` outlives every call.
-            unsafe { transfer_range(connection_key, transfer_key, request_key, &bytes, cancelled, offset, length) }
-                .is_ok()
-        });
+    // SAFETY: the caller's contract; `bytes` outlives every call.
+    let whole = unsafe { fill.send_rest(&bytes) }.is_ok();
+    if fill.left_out.get() {
+        fail();
+    }
     tracing::info!(file_id = %file_id, whole, "own save: the copy in the sync folder was served from this PC");
     Served::Sent { whole, place }
 }

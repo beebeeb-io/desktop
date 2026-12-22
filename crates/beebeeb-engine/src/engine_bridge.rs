@@ -153,6 +153,11 @@ mod stale_copies;
 pub use stale_copies::{REFRESH_ORDER, RefreshStep, STALE_COPIES_PER_PASS, STALE_COPIES_READ_PER_PASS, StaleCopyPass};
 // LD-0105 W2: a Windows range session's preparation and its "whole" record.
 mod range_fetch;
+// A file that is only partly on this PC (Windows): the version of its bytes, and a change made in it.
+mod partly_edited;
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use partly_edited::hold;
+pub use partly_edited::{BeforeFill, BytesOnDisk, FillRefused, ServedVersion, bytes_on_disk, gaps};
 pub use backup_tree::{BackupChild, BackupFolderState, BackupSnapshot, tighter_clock};
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use range_fetch::{PrepEnd, RangePrep};

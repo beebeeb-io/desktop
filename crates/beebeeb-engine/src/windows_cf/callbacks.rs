@@ -46,7 +46,6 @@
 
 #![cfg(target_os = "windows")]
 
-use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::{NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 use windows::Win32::Storage::CloudFilters::*;
@@ -257,6 +256,28 @@ pub unsafe extern "system" fn fetch_data_callback(
         return;
     }
 
+    // What the placeholder holds decides whether anything may be written into it: a change on disk is never fetched
+    // over, and bytes of another version are never joined (`fill_guard`). Fails closed.
+    // SAFETY (the failure): the keys come from this live callback.
+    let refuse = |why: crate::engine_bridge::FillRefused| {
+        tracing::info!(file_id = %file_id, reason = why.0, "fetch refused; the bytes on disk are kept");
+        unsafe {
+            fail_transfer(
+                connection_key,
+                transfer_key,
+                request_key,
+                required_offset,
+                required_length,
+            )
+        };
+    };
+    let Some(guard) = super::fill_guard::Guard::open(info, &bridge, &file_id) else {
+        return refuse(crate::engine_bridge::FillRefused("unreadable"));
+    };
+    if let Err(why) = guard.before(share::running(&file_id)) {
+        return refuse(why);
+    }
+
     // Drive-complete win-04: a placeholder that carries a save of this PC's own (`place_writes`) is served that
     // save's staged copy, from this PC: never the server's bytes (it does not hold the save yet), and with no
     // request, so the save is in its place while offline too.
@@ -269,7 +290,7 @@ pub unsafe extern "system" fn fetch_data_callback(
         required_length,
         file_size,
     };
-    if unsafe { super::own_save::serve(&bridge, &file_id, own) } {
+    if unsafe { super::own_save::serve(&bridge, &file_id, own, &guard) } {
         return;
     }
 
@@ -358,17 +379,27 @@ pub unsafe extern "system" fn fetch_data_callback(
     let row = bridge.whole_fetch_row(&file_id, u64::try_from(file_size).unwrap_or(0));
     let cancelled = || bridge.is_revoked() || bridge.is_stopping();
     let streams = u64::try_from(file_size).is_ok_and(|size| size > share::REUSE_MAX_BYTES as u64);
+    let fill = super::fill_guard::Fill {
+        guard: Some(&guard),
+        connection_key,
+        transfer_key,
+        request_key,
+        required: (required_offset, required_length),
+        cancelled: &cancelled,
+        left_out: std::cell::Cell::new(false),
+    };
+    // Asked once the version is known and before any of it is transferred: bytes on disk are of that version, or none.
+    let before_fill = |served: &crate::engine_bridge::ServedVersion| Ok(guard.check(served, false)?);
     let buf = handle.block_on(async {
         let fetch = async {
             match &role {
                 share::Role::Lead(lead) if streams => {
                     let sink = |offset: u64, piece: &[u8]| {
                         // SAFETY: the keys come from this live callback; `piece` outlives the calls.
-                        unsafe { transfer_piece(connection_key, transfer_key, request_key, piece, offset as i64, &cancelled) }
-                            .map_err(|e| anyhow::anyhow!("CfExecute(TRANSFER_DATA) of a streamed piece failed: {e}"))
+                        unsafe { fill.send(piece, offset as i64) }
                     };
                     match bridge
-                        .stream_whole_file(&file_id, file_size as u64, Some(&*meter), sink)
+                        .stream_whole_file_after(&file_id, file_size as u64, Some(&*meter), Some(&before_fill), sink)
                         .await
                     {
                         Ok(Some(Ok(fetched))) => lead.finish_streamed(fetched).map(Got::Whole),
@@ -377,23 +408,32 @@ pub unsafe extern "system" fn fetch_data_callback(
                         }
                         // No chunk layout to stream by: the buffered download.
                         Ok(None) => lead
-                            .finish(bridge.hydrate_file_to_memory_metered(&file_id, Some(&*meter)).await)
+                            .finish(
+                                bridge
+                                    .hydrate_file_to_memory_after(&file_id, Some(&*meter), Some(&before_fill))
+                                    .await,
+                            )
                             .map(Got::Whole),
                         Err(e) => lead.publish(Err(e)).map(Got::Whole),
                     }
                 }
                 share::Role::Lead(lead) => {
-                    let result = bridge.hydrate_file_to_memory_metered(&file_id, Some(&*meter)).await;
+                    let result = bridge.hydrate_file_to_memory_after(&file_id, Some(&*meter), Some(&before_fill)).await;
                     lead.finish(result).map(Got::Whole)
                 }
                 share::Role::Join(shared) => {
                     let done = shared.wait().await?;
+                    guard.check(&done.served, true)?;
                     if !done.streamed {
                         return Ok(Got::Whole(done));
                     }
                     let offset = u64::try_from(required_offset).unwrap_or(0);
                     let length = u64::try_from(required_length).unwrap_or(0);
-                    match bridge.hydrate_file_range(&file_id, offset, length).await? {
+                    // The same version as the lead's stream, or an error: its other ranges are that version's.
+                    match bridge
+                        .hydrate_file_range_of(&file_id, offset, length, Some(&done.served))
+                        .await?
+                    {
                         Some(range) => Ok(Got::Range {
                             start: range.range_start_bytes,
                             data: range.data,
@@ -424,17 +464,7 @@ pub unsafe extern "system" fn fetch_data_callback(
                 None
             } else {
                 // SAFETY: the keys come from this live callback; `data` outlives the calls.
-                unsafe {
-                    transfer_piece(
-                        connection_key,
-                        transfer_key,
-                        request_key,
-                        &data,
-                        start as i64,
-                        &cancelled,
-                    )
-                }
-                .ok()
+                unsafe { fill.send(&data, start as i64) }.ok()
             };
             drop(data);
             // The range read set the row Downloading; the lead's stream already put the whole file there.
@@ -445,7 +475,8 @@ pub unsafe extern "system" fn fetch_data_callback(
             );
             if sent.is_some() {
                 row.finished();
-            } else {
+            }
+            if sent.is_none() || fill.left_out.get() {
                 unsafe {
                     fail_transfer(
                         connection_key,
@@ -530,9 +561,7 @@ pub unsafe extern "system" fn fetch_data_callback(
     //
     //   Tier-2 (visible error): if the out-of-band correction itself can't be
     //   applied (no placeholder path, or the resize stays refused through every
-    //   retry), we still must not be silent: flip the row to Error and mark the
-    //   placeholder NOT in-sync so Explorer shows a non-synced/error overlay
-    //   rather than a green check on a file that won't open. The failed
+    //   retry), we still must not be silent: flip the row to Error. The failed
     //   transfer (below) already surfaces an error on this open.
     let buf: &[u8] = &downloaded.bytes;
     // A streamed download had its size checked before its first byte, and is in the placeholder already.
@@ -571,21 +600,11 @@ pub unsafe extern "system" fn fetch_data_callback(
     }
 
     // Splice the required range back into the placeholder. `buf` is kept alive
-    // here so the data is valid for every CfExecute call inside transfer_range.
+    // here so the data is valid for every CfExecute call inside `fill`.
     let transfer_ok = if streamed {
         Ok(())
     } else {
-        unsafe {
-            transfer_range(
-                connection_key,
-                transfer_key,
-                request_key,
-                buf,
-                cancelled,
-                required_offset,
-                required_length,
-            )
-        }
+        unsafe { fill.send_required(buf) }
     };
 
     match transfer_ok {
@@ -596,28 +615,32 @@ pub unsafe extern "system" fn fetch_data_callback(
             // placeholder too, after the required range (the reader is unblocked first). The
             // reader's next reads then find their bytes on disk instead of each firing a fetch
             // that downloads the file again. Best-effort: a refused extra range only means the
-            // file is not known to be whole, so it is not marked in sync.
-            let rest_ok = streamed || rest_ranges(required_offset, required_length, buf.len() as i64)
-                .into_iter()
-                .flatten()
-                .all(|(offset, length)| {
-                    match unsafe {
-                        transfer_range(connection_key, transfer_key, request_key, buf, cancelled, offset, length)
-                    } {
-                        Ok(()) => true,
-                        Err(e) => {
-                            tracing::debug!(file_id = %file_id, error = %e, offset, length, "transfer of the rest of the file refused");
-                            false
-                        }
+            // file is not known to be whole, so its content is not recorded as agreed.
+            // SAFETY: the keys come from this live callback; `buf` outlives the calls.
+            let rest_ok = streamed
+                || match unsafe { fill.send_rest(buf) } {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::debug!(file_id = %file_id, error = %e, "transfer of the rest of the file refused");
+                        false
                     }
-                });
-            // Best-effort: mark the placeholder IN_SYNC so Explorer flips
-            // the overlay from "downloading" to the synced check — but
-            // ONLY when this fetch delivered the whole file. With
-            // CF_HYDRATION_POLICY_PARTIAL a request may cover just a
-            // range; marking the file fully in-sync after a partial
-            // transfer would be a lie and could suppress later fetches.
-            // A failure here doesn't undo the transfer, so we only log.
+                };
+            if fill.left_out.get() {
+                // A part the reader waits for came by another way: this request ends, its next read finds it.
+                unsafe {
+                    fail_transfer(
+                        connection_key,
+                        transfer_key,
+                        request_key,
+                        required_offset,
+                        required_length,
+                    )
+                };
+            }
+            // NOT marked in sync here: a program can have written to the file while it came. An untouched
+            // placeholder is in sync already (a transfer does not clear the mark); one that was marked not in sync
+            // gets its mark from the tick's stamp pass, which compares the bytes with the agreed content under an
+            // exclusive handle (`stamp_local_files_in_sync`, `placeholders::stamp_if_agreed`).
             let whole_file = rest_ok && (streamed || buf.len() as i64 == file_size);
             if whole_file {
                 // Task 1640 (review F1): every byte on disk is this fetch's version now, so they
@@ -630,9 +653,6 @@ pub unsafe extern "system" fn fetch_data_callback(
                     && let Err(e) = bridge.record_whole_fetch(&file_id, fetched, &ticket)
                 {
                     tracing::warn!(file_id = %file_id, error = %e, "could not record the fetched file as agreed");
-                }
-                if let Some(path) = normalized_path(info) {
-                    unsafe { mark_in_sync(&path) };
                 }
                 if let Some(path) = db_placeholder_path(&bridge, &file_id)
                     && let Err(e) = super::mark_of_web::mark_if_foreign_share(bridge.db(), &file_id, &path)
@@ -697,45 +717,6 @@ impl std::fmt::Display for StreamSizeMismatch {
 
 impl std::error::Error for StreamSizeMismatch {}
 
-/// Drive-complete 169: transfer `piece`, the file's bytes from `offset` on, in [`TRANSFER_CHUNK`]
-/// steps. `offset` is a chunk boundary (a multiple of the page, [`crate::engine_bridge::EngineBridge::stream_whole_file`]),
-/// so every step but the file's last is page-aligned.
-///
-/// SAFETY: the keys come from a live `CF_CALLBACK_INFO`; `piece` outlives every `CfExecute`.
-unsafe fn transfer_piece(
-    connection_key: CF_CONNECTION_KEY,
-    transfer_key: i64,
-    request_key: i64,
-    piece: &[u8],
-    offset: i64,
-    cancelled: &dyn Fn() -> bool,
-) -> windows::core::Result<()> {
-    let mut done = 0usize;
-    while done < piece.len() {
-        if cancelled() {
-            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
-                0x800704C7u32 as i32,
-            )));
-        }
-        let len = (piece.len() - done).min(TRANSFER_CHUNK as usize);
-        // SAFETY: `done + len <= piece.len()`.
-        let ptr = unsafe { piece.as_ptr().add(done) } as *const core::ffi::c_void;
-        unsafe {
-            transfer_one(
-                connection_key,
-                transfer_key,
-                request_key,
-                ptr,
-                offset + done as i64,
-                len as i64,
-                STATUS_SUCCESS,
-            )
-        }?;
-        done += len;
-    }
-    Ok(())
-}
-
 /// LD-0110: one whole-file download per file, shared by the fetches that need it while it runs and
 /// for [`REUSE_SECS`] after. Without it, a reader of a cloud-only file (robocopy, a ZIP reader) whose
 /// every read fires its own fetch downloaded the whole version again for each read.
@@ -744,7 +725,7 @@ mod share {
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
-    use crate::engine_bridge::{FetchTicket, FetchedBytes, FetchedVersion};
+    use crate::engine_bridge::{FetchTicket, FetchedBytes, FetchedVersion, ServedVersion};
     use crate::transfer_progress::ReceiveMeter;
 
     /// How long a finished download is served again to a new fetch of the same file.
@@ -757,6 +738,8 @@ mod share {
     pub(super) struct Downloaded {
         pub(super) bytes: zeroize::Zeroizing<Vec<u8>>,
         pub(super) version: Option<FetchedVersion>,
+        /// The version its bytes are of, for a fetch that joins it.
+        pub(super) served: ServedVersion,
         ticket: Mutex<Option<FetchTicket>>,
         /// Drive-complete 169: streamed into the placeholder as it came (`bytes` is empty); a fetch
         /// that joins it reads its own range.
@@ -858,6 +841,7 @@ mod share {
                 Arc::new(Downloaded {
                     bytes: fetched.bytes,
                     version: fetched.version,
+                    served: fetched.served,
                     ticket: Mutex::new(Some(fetched.ticket)),
                     streamed: false,
                 })
@@ -869,6 +853,7 @@ mod share {
             self.publish(Ok(Arc::new(Downloaded {
                 bytes: fetched.bytes,
                 version: fetched.version,
+                served: fetched.served,
                 ticket: Mutex::new(Some(fetched.ticket)),
                 streamed: true,
             })))
@@ -930,6 +915,12 @@ mod share {
         })
     }
 
+    /// Whether a new fetch of the file would join a download (running, or just ended well).
+    pub(super) fn running(file_id: &str) -> bool {
+        let now = Instant::now();
+        downloads().get(file_id).is_some_and(|shared| shared.reusable(now))
+    }
+
     #[cfg(test)]
     pub(super) fn forget_all() {
         downloads().clear();
@@ -940,6 +931,7 @@ mod share {
         Arc::new(Downloaded {
             bytes: zeroize::Zeroizing::new(bytes),
             version: None,
+            served: ServedVersion::default(),
             ticket: Mutex::new(None),
             streamed: false,
         })
@@ -974,8 +966,8 @@ fn add_pending_resize(file_id: &str, true_size: i64) -> bool {
 }
 
 /// Try the pending correction of `file_id` again every [`RESIZE_RETRY_EVERY`] until it applies
-/// (the reader closed the file), the engine stops, or [`RESIZE_RETRIES`] tries failed (then the file
-/// is marked Error and not in sync: a placeholder that will not take its size is a real error).
+/// (the reader closed the file), the engine stops, or [`RESIZE_RETRIES`] tries failed (then the row
+/// is marked Error: a placeholder that will not take its size is a real error).
 fn retry_pending_resize(file_id: String, os_path: std::path::PathBuf) {
     let Some(handle) = super::runtime() else {
         pending_resizes().remove(&file_id);
@@ -1004,11 +996,10 @@ fn retry_pending_resize(file_id: String, os_path: std::path::PathBuf) {
         }
         pending_resizes().remove(&file_id);
         if let Some(bridge) = super::bridge() {
-            tracing::warn!(file_id = %file_id, "placeholder resize still refused after retries; marking Error + not-in-sync");
+            tracing::warn!(file_id = %file_id, "placeholder resize still refused after retries; marking Error");
             let _ = bridge.db().set_status(&file_id, crate::state_db::FileStatus::Error);
-            let mut wide: Vec<u16> = os_path.as_os_str().encode_wide().collect();
-            wide.push(0);
-            unsafe { mark_not_in_sync(&wide) };
+            // The placeholder is not marked not in sync: that mark reads as a change made on this PC, and a download
+            // of the file that is cut off could then never go on (`fill_guard`). The row's error is what is shown.
         }
     });
 }
@@ -1041,9 +1032,7 @@ fn retry_pending_resize(file_id: String, os_path: std::path::PathBuf) {
 /// the sync root before we touch it.
 ///
 /// If the path cannot be resolved by EITHER route, or the resize genuinely
-/// fails, we DO NOT leave the file silently broken: flip the row to `Error` and
-/// (if we have a wide path) mark the placeholder NOT in-sync so Explorer
-/// surfaces a non-synced/error overlay (Tier-2). The earlier `fail_transfer`
+/// fails, we DO NOT leave the file silently broken: flip the row to `Error` (Tier-2). The earlier `fail_transfer`
 /// already surfaced an error on the open that triggered this.
 ///
 /// Best-effort throughout: every DB / CF failure is logged (without sensitive
@@ -1132,7 +1121,7 @@ fn resolve_size_with_path(
             // stays pending and is tried again each second until the reader lets go; meanwhile a
             // fetch of the file fails at once without a download. The row is back to CloudOnly
             // (the fetch delivered nothing). Only a correction that stays refused through every
-            // retry becomes Tier-2 (Error + not in sync), in `retry_pending_resize`.
+            // retry becomes Tier-2 (Error), in `retry_pending_resize`.
             tracing::info!(file_id = %file_id, error = %e, "placeholder resize refused for now; retrying until the file is let go");
             let _ = bridge.db().set_status(file_id, crate::state_db::FileStatus::CloudOnly);
             if add_pending_resize(file_id, true_size) {
@@ -1554,7 +1543,7 @@ pub(super) unsafe fn ack_pre_operation(info: &CF_CALLBACK_INFO, op: CF_OPERATION
 /// but yields a `PathBuf` (for the upload driver) instead of a NUL-terminated
 /// wide string (for `CfOpenFileWithOplock`). Returns `None` if the relative path
 /// is missing/empty.
-fn notify_full_path(info: &CF_CALLBACK_INFO) -> Option<std::path::PathBuf> {
+pub(super) fn notify_full_path(info: &CF_CALLBACK_INFO) -> Option<std::path::PathBuf> {
     volume_relative_to_full(info, info.NormalizedPath.0)
 }
 
@@ -1816,34 +1805,6 @@ pub(super) unsafe fn mark_in_sync(path: &[u16]) {
 
     if let Err(e) = unsafe { CfSetInSyncState(handle, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None) } {
         tracing::debug!(error = %e, "CfSetInSyncState failed (overlay not updated)");
-    }
-
-    unsafe { CfCloseHandle(handle) };
-}
-
-/// Mark the file at `path` NOT in-sync so Explorer shows a non-synced (pending/
-/// error) cloud overlay rather than the green synced check. This is the
-/// Tier-2 visible-error signal (task 0783): when a hydration cannot be resolved
-/// (the placeholder resize failed), the file must not silently masquerade as
-/// synced. Paired with flipping the state_db row to `Error`, this keeps the
-/// Explorer overlay honest. Best-effort: opens a CF handle, calls
-/// `CfSetInSyncState(NOT_IN_SYNC)`, logs and swallows any error.
-///
-/// SAFETY: `path` is a NUL-terminated wide string; the opened CF handle is
-/// closed via `CfCloseHandle` before return.
-unsafe fn mark_not_in_sync(path: &[u16]) {
-    use windows::core::PCWSTR;
-
-    let handle = match unsafe { CfOpenFileWithOplock(PCWSTR(path.as_ptr()), CF_OPEN_FILE_FLAG_NONE) } {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::debug!(error = %e, "mark_not_in_sync: CfOpenFileWithOplock failed (overlay not updated)");
-            return;
-        }
-    };
-
-    if let Err(e) = unsafe { CfSetInSyncState(handle, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None) } {
-        tracing::debug!(error = %e, "CfSetInSyncState(NOT_IN_SYNC) failed (overlay not updated)");
     }
 
     unsafe { CfCloseHandle(handle) };

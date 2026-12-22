@@ -651,6 +651,9 @@ pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use stale_ranges::StaleRanges;
+// Which version the bytes in a Windows placeholder are of, for the whole-file fetch.
+mod fill;
+pub use fill::{FilledVersion, STALE_RANGES};
 mod account_switch;
 mod signout;
 mod sync;

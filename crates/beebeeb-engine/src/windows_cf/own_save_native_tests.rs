@@ -87,7 +87,7 @@ unsafe extern "system" fn own_save_fetch(info: *const CF_CALLBACK_INFO, params: 
         return;
     }
     // SAFETY: the keys of this live request.
-    match unsafe { own_save::serve_record(&db, &file_id, fetch, || false) } {
+    match unsafe { own_save::serve_record(&db, &file_id, fetch, || false, None) } {
         Served::NoRecord => {
             let held = OWN_SAVE_SERVER
                 .lock()

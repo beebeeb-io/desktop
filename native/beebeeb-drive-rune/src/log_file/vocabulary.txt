@@ -351,6 +351,7 @@ down
 download
 downloaded
 downloading
+downloads
 draft
 drained
 drift
@@ -673,7 +674,6 @@ mailbackup
 manifest
 mark
 mark_failed
-mark_not_in_sync
 marked
 marking
 marks
@@ -751,7 +751,6 @@ non-regular
 non-utf8
 none
 not
-not-in-sync
 not_a_placeholder
 not_found
 not_here
