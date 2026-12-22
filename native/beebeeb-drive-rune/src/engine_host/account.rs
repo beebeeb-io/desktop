@@ -1043,6 +1043,10 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         }
     }
 
+    fn frozen(&self) -> bool {
+        self.current(&self.overview).is_some_and(|overview| overview.frozen)
+    }
+
     fn plan(&self) -> Option<Plan> {
         self.current(&self.overview)?
             .plan

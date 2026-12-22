@@ -43,6 +43,8 @@ pub(super) struct Overview {
     pub(super) plan: Option<(Plan, Option<PlanDetails>)>,
     /// Two-factor, as the profile marks it. `None`: Beebeeb did not say.
     pub(super) two_factor: Option<bool>,
+    /// The profile carries `frozen_at`: Beebeeb froze this account.
+    pub(super) frozen: bool,
     pub(super) name_from: Part,
     pub(super) plan_from: Part,
 }
@@ -199,6 +201,7 @@ pub(super) fn overview_of(basics: AccountBasics, now: DateTime<Utc>) -> Overview
     let from = |read: bool| if read { Part::Read } else { Part::Missing };
     let (name_from, plan_from) = (from(basics.display_name.is_ok()), from(basics.subscription.is_ok()));
     let two_factor = basics.profile.totp_enabled;
+    let frozen = basics.profile.frozen_at.is_some();
     let email = basics.profile.email;
     let name = basics.display_name.ok().flatten();
     // The email standing in for the name gives the initials of its part before the `@`: never a letter of
@@ -215,7 +218,31 @@ pub(super) fn overview_of(basics: AccountBasics, now: DateTime<Utc>) -> Overview
         },
         plan: basics.subscription.ok().and_then(|plan| plan_of(&plan, now)),
         two_factor,
+        frozen,
         name_from,
         plan_from,
+    }
+}
+
+#[cfg(test)]
+mod frozen_tests {
+    use super::*;
+    use beebeeb_engine::app::settings_api::AccountCallError;
+
+    fn basics(frozen_at: &str) -> AccountBasics {
+        let body = format!(
+            r#"{{"user_id":"u","email":"anna@example.com","email_verified":true,"created_at":"2026-01-01T00:00:00Z","frozen_at":{frozen_at}}}"#
+        );
+        AccountBasics {
+            profile: serde_json::from_str(&body).expect("a profile"),
+            display_name: Ok(None),
+            subscription: Err(AccountCallError::Offline),
+        }
+    }
+
+    #[test]
+    fn a_profile_with_a_freeze_day_is_a_frozen_account() {
+        assert!(overview_of(basics(r#""2026-12-01T00:00:00Z""#), Utc::now()).frozen);
+        assert!(!overview_of(basics("null"), Utc::now()).frozen);
     }
 }
