@@ -614,7 +614,8 @@ pub(crate) async fn handle_delete_with(
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
     match bridge.queue_finder_delete_decided(&entry.file_id) {
         Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
-            // CRITICAL (task 0802): mark the row `Trashing` so the Windows
+            // CRITICAL (task 0802): the row is marked `Trashing`, in the
+            // transaction that queued the op, so the Windows
             // placeholder seeder (`populate_placeholders`, which only mints
             // for `CloudOnly`) does NOT re-create the on-disk placeholder
             // the user just deleted before the queued TrashFile op
@@ -624,9 +625,6 @@ pub(crate) async fn handle_delete_with(
             // 0.9.3: with everything in it, as the server's trash takes it: a
             // child left live here would answer for a file of a new folder of
             // this name.
-            if let Err(e) = bridge.db().mark_subtree_trashing(&entry.file_id) {
-                tracing::warn!(error = %e, "upload driver: could not mark row trashing after local delete");
-            }
             tracing::info!(op_id = %op_id, "upload driver: queued server delete for locally-removed file");
         }
         Ok(FinderWriteOutcome::Ignored { .. }) => {}

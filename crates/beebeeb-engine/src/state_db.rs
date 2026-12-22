@@ -701,7 +701,7 @@ use types::*;
 pub use types::{
     AcceptOutcome, BackupEnqueue, BackupLayout, BackupPassMark, BackupPassRecord, BackupStop, BackupStopWrite,
     BackupUploadOp, BackupUploadResume, ClaimOutcome, ClaimedOp, EngineStartRepair, FP_LOG_TOP, FileChange,
-    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, FinderFolderRow,
+    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, QueuedRow,
     FinderWrite, FpChangeKind, ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput,
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,

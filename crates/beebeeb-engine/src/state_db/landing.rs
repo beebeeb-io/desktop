@@ -261,6 +261,8 @@ impl StateDb {
         let parent_id = accept.parent_id.map(str::to_string);
         // A modify's record, for the upload's metadata step, of whether it moved the file.
         let mut parent_changed: Option<bool> = None;
+        // The same for the file's name (audit S12): `false` publishes the name the server has by then.
+        let mut name_changed = false;
         // P1-2: the parent such a move vacated. The row is already at the destination
         // by the time the upload runs, so the A19 guard cannot read it back from the DB.
         let mut vacated_parent: Option<String> = None;
@@ -327,6 +329,10 @@ impl StateDb {
                 // P2-3: a save that follows a queued save which moved the file
                 // sends that move too; the source it recorded travels with it.
                 let (queued_moved, queued_vacated) = queued_save_move_conn(&tx, accept.file_id)?;
+                name_changed = accept
+                    .target_path
+                    .is_some_and(|target| path_leaf(target) != path_leaf(&entry.path))
+                    || queued_save_rename_conn(&tx, accept.file_id)?;
                 if !moved && queued_moved {
                     vacated_parent = queued_vacated;
                 }
@@ -364,6 +370,7 @@ impl StateDb {
                 let mut metadata: serde_json::Value = serde_json::from_str(accept.metadata_json)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
                 metadata["parent_changed"] = serde_json::json!(changed);
+                metadata["name_changed"] = serde_json::json!(name_changed);
                 if let Some(vacated) = &vacated_parent {
                     metadata["vacated_parent_id"] = serde_json::json!(vacated);
                 }
@@ -536,7 +543,27 @@ impl StateDb {
         // The row and contract. The row's status, size and mtime are settled below, after
         // the chain step, because that step can park a later write (spec §9.1–§9.2).
         let existing_row = get_file_conn(&tx, local.as_str())?;
-        let keep_place = renamed_since && existing_row.is_some();
+        // Audit S12: the row says where the file is now, also after a rename or move made elsewhere that the pull took
+        // in; the op says where it was when it was queued. Only a rename or move of the op's own is written from the
+        // op. An accept wrote its save's name and folder to the row already, and says so (`name_changed`); a Finder
+        // create, and a save accepted by an older version, write theirs as before.
+        let op_metadata: Option<serde_json::Value> = tx
+            .query_row(
+                "SELECT metadata_json FROM operation_queue WHERE op_id = ?1",
+                params![input.op_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let recorded = |field: &str| op_metadata.as_ref().and_then(|metadata| metadata[field].as_bool());
+        let op_brings_its_place = if input.write_id.is_some() {
+            recorded("name_changed").is_none()
+        } else {
+            recorded("name_changed") == Some(true) || recorded("parent_changed") == Some(true)
+        };
+        let keep_place =
+            (renamed_since || !op_brings_its_place) && existing_row.as_ref().is_some_and(|row| !row.path.is_empty());
         let mut entry = existing_row.unwrap_or_else(|| FileEntry {
             file_id: server.as_str().to_string(),
             path: input.target_path.unwrap_or(server.as_str()).to_string(),
@@ -549,7 +576,11 @@ impl StateDb {
             item_kind: ItemKind::File,
         });
         entry.file_id = server.as_str().to_string();
-        let kept_path = keep_place.then(|| entry.path.clone());
+        // Where the file is on disk (its folder may still wait to be moved): what is left to do there acts on that.
+        let kept_path = match keep_place && input.write_id.is_none() {
+            true => Some(super::moved_places::disk_path_conn(&tx, local.as_str(), &entry.path)?),
+            false => None,
+        };
         if let Some(target_path) = input.target_path.filter(|_| !later_save && !keep_place) {
             // §7.2 (final review): a Finder landing, the id swap included, writes the full
             // relative path under its parent, never the op's name alone. Other landings write
@@ -574,7 +605,9 @@ impl StateDb {
             None if input.write_id.is_some() => contract.content_type.take(),
             landed_type => landed_type,
         };
-        if !later_save && !keep_place {
+        // A kept row in a folder that never learned which one takes the op's.
+        let learns_its_folder = keep_place && contract.parent_id.is_none() && entry.path.trim_matches('/').contains('/');
+        if (!later_save && !keep_place) || learns_its_folder {
             contract.parent_id = input.parent_id.map(str::to_string);
         }
         contract.current_version = input.produced_version;
@@ -793,7 +826,7 @@ impl StateDb {
         }
         // Windows: the journal takes over the op's local finalization in the same commit, so a
         // failure here rolls the whole landing back and the op is retried.
-        // Task 2204 S0.2 (review-128 F4): a renamed file is finalized where it is now.
+        // Task 2204 S0.2 (review-128 F4): a renamed file, or one whose folder was moved, is finalized where it is now.
         if let Some(finalization) = input.finalization {
             match kept_path {
                 Some(path) => insert_upload_finalization_conn(
@@ -809,8 +842,8 @@ impl StateDb {
         tx.commit()?;
         Ok(Some(outcome))
     }
-    /// Task 2204 S0.1: a Windows rename or move of a FILE, queued with its row moved to
-    /// `new_path` (and `new_parent_id`) in the same transaction, so no path-keyed decision sees
+    /// Task 2204 S0.1: a Windows rename or move of a file, or (0.9.4) of a folder with everything below it, queued
+    /// with its row moved to `new_path` (and `new_parent_id`) in the same transaction, so no path-keyed decision sees
     /// the old path for it again. `op` carries `metadata.local_rename`, which holds the row
     /// against stale landings and pulls until it is sent.
     pub fn enqueue_local_rename(
@@ -826,16 +859,10 @@ impl StateDb {
             return Ok(FinderEnqueue::AcceptsClosed);
         }
         insert_operation_conn(&tx, op)?;
-        tx.execute(
-            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1 AND item_kind = 'file'",
-            params![file_id, new_path, new_parent_id],
-        )?;
-        // A queued hydrate writes where the file is now, never over a new file at the old name.
-        tx.execute(
-            "UPDATE operation_queue SET target_path = ?2
-             WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL",
-            params![file_id, new_path],
-        )?;
+        // Read here, not by the caller: what is in a folder follows from where its row is now.
+        if let Some(row) = get_file_conn(&tx, file_id)? {
+            move_row_with_entry_conn(&tx, file_id, &row.path, new_path, new_parent_id)?;
+        }
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
@@ -864,24 +891,7 @@ impl StateDb {
             .optional()?
             .flatten();
         insert_operation_conn(&tx, op)?;
-        tx.execute(
-            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
-            params![file_id, new_path, new_parent_id],
-        )?;
-        // A folder's descendants keep their folder: only the leading part of their path changes. Both stored forms
-        // ("/Docs/a.txt" and "Docs/a.txt") exist (`idx_files_trimmed_path`), so the match is on the trimmed path and
-        // each row is rebuilt in its own form.
-        let (old_trim, new_trim) = (old_path.trim_matches('/'), new_path.trim_matches('/'));
-        tx.execute(
-            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
-                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
-             WHERE file_id IN (WITH RECURSIVE d(id) AS (
-                      SELECT file_id FROM files WHERE parent_id = ?1
-                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
-                  SELECT id FROM d)
-               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
-            params![file_id, old_trim, new_trim],
-        )?;
+        move_row_with_entry_conn(&tx, file_id, old_path, new_path, new_parent_id)?;
         let kind = if old_parent.as_deref() == new_parent_id {
             FpChangeKind::Modified
         } else {
@@ -1093,6 +1103,8 @@ impl StateDb {
              WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL",
             params![file_id, vacated],
         )?;
+        // The new bytes are at `vacated`, where the row is again.
+        super::moved_places::forget_place_conn(&tx, file_id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1100,26 +1112,39 @@ impl StateDb {
     /// row, a delete, and the watcher's and non-macOS writes) is queued in one `BEGIN IMMEDIATE` transaction that reads
     /// the sign-out's fence first, as `accept_finder_write` does for a save. A closed fence writes nothing.
     /// Engine-internal enqueues (`enqueue_operation`: pins, hydrates, restores) never read it.
-    pub fn enqueue_finder_change(
-        &self,
-        op: &PendingOperation,
-        folder: Option<FinderFolderRow<'_>>,
-    ) -> Result<FinderEnqueue> {
+    ///
+    /// Audit L4: what the change does to its item's row (`row`) is in that transaction too, its change-log rows
+    /// included, so a crash leaves both or neither: never a row that waits for an op nobody queued.
+    pub fn enqueue_finder_change(&self, op: &PendingOperation, row: QueuedRow<'_>) -> Result<FinderEnqueue> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if finder_accepts_closed_conn(&tx)? {
             return Ok(FinderEnqueue::AcceptsClosed);
         }
-        if let Some(folder) = folder {
-            // `upsert_file_with_contract`'s two steps, in this transaction.
-            upsert_file_conn(&tx, folder.entry)?;
-            let mut contract = get_file_contract_state_conn(&tx, &folder.entry.file_id)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            contract.item_kind = ItemKind::Folder;
-            contract.parent_id = folder.parent_id.map(str::to_string);
-            set_file_contract_state_conn(&tx, &contract)?;
-        }
         insert_operation_conn(&tx, op)?;
+        match row {
+            QueuedRow::Unchanged => {}
+            QueuedRow::New { entry, parent_id } => {
+                // `upsert_file_with_contract`'s two steps, in this transaction.
+                upsert_file_conn(&tx, entry)?;
+                let mut contract =
+                    get_file_contract_state_conn(&tx, &entry.file_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                contract.item_kind = entry.item_kind.clone();
+                contract.parent_id = parent_id.map(str::to_string);
+                set_file_contract_state_conn(&tx, &contract)?;
+            }
+            QueuedRow::Written {
+                file_id,
+                size_bytes,
+                modified_at,
+            } => record_local_write_conn(&tx, file_id, size_bytes, modified_at)?,
+            QueuedRow::Trashed { file_id } => {
+                super::removals::mark_trashing_conn(&tx, file_id)?;
+            }
+            QueuedRow::TrashedWithContents { file_id } => {
+                super::removals::mark_subtree_trashing_conn(&tx, file_id)?;
+            }
+        }
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }

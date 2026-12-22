@@ -86,10 +86,10 @@ impl EngineBridge {
                     // The row, its contract (`Folder`, under its parent) and the op in one transaction, so a
                     // nested child dispatched later still resolves this folder as its parent, and a refused
                     // create leaves no row.
-                    Some(crate::state_db::FinderFolderRow {
+                    crate::state_db::QueuedRow::New {
                         entry: &entry,
                         parent_id: target.parent_id.as_deref(),
-                    }),
+                    },
                 )
                 .map_err(land_error_to_anyhow)
             }
@@ -103,18 +103,11 @@ impl EngineBridge {
                     payload,
                     ..
                 } = self.prepare_finder_create(&target, contents, start)?;
-                // Spec §7.2 (final review): the row and its parent in one transaction, as the
-                // landing will write them, so no listing sees a new nested file without its
-                // parent while it is queued.
-                self.db.upsert_file_with_contract(&row, |contract| {
-                    contract.item_kind = ItemKind::File;
-                    contract.parent_id = target.parent_id.clone();
-                })?;
                 let outcome = self
                     .enqueue_finder_operation(
                         OperationKind::UploadVersion,
                         Some(file_id),
-                        target.parent_id,
+                        target.parent_id.clone(),
                         // target_path = the FULL relative key, so
                         // defer_local_upload_finalization joins sync_root + this
                         // and finds the nested file on disk to re-stamp it in-sync.
@@ -123,7 +116,13 @@ impl EngineBridge {
                         Some(staged_path),
                         None,
                         None,
-                        None,
+                        // Spec §7.2 (final review): the row and its parent in one transaction, as the
+                        // landing will write them, so no listing sees a new nested file without its
+                        // parent while it is queued; and with the op (audit L4).
+                        crate::state_db::QueuedRow::New {
+                            entry: &row,
+                            parent_id: target.parent_id.as_deref(),
+                        },
                     )
                     .map_err(land_error_to_anyhow)?;
                 staged.retain();

@@ -183,9 +183,9 @@ pub fn init_conflict_class(error: &anyhow::Error) -> Option<crate::api_client::I
 
 /// Spec §7.2 (final review): the parent an upload's metadata step sends. A File Provider save
 /// records in its accept whether it moved the file, or follows a queued save that did
-/// (`parent_changed`): then its parent, the top level as `null`; otherwise none. An upload with
-/// no record (a create, the watcher's, Windows', an earlier build's) sends its parent when it
-/// has one, as before.
+/// (`parent_changed`): then its parent, the top level as `null`; otherwise none. A sync-folder edit says it did not
+/// (`do_upload_version` reads one of an earlier build so). An upload with no record (a create, a Finder save of an
+/// earlier build) sends its parent when it has one, as before.
 pub(super) fn upload_parent_change<'a>(
     op: &'a PendingOperation,
     metadata: &serde_json::Value,
@@ -2028,9 +2028,11 @@ pub(super) fn apply_sync_op(
             // mis-place a nested create at the sync root. `populate_placeholders`
             // derives the on-disk location purely from the row's `path`, so the
             // path prefix MUST be correct here; there is no periodic snapshot to
-            // fix it later. For an UPDATE the row already exists, so keep its
-            // current parent prefix (`existing_parent_rel_path`).
-            let parent_rel = if op.op_type == "file_update" {
+            // fix it later. For an UPDATE the row already exists: one that names no
+            // folder keeps its current parent prefix (`existing_parent_rel_path`).
+            // Audit S12: an update that says which folder the file is in (`null`: the top level) decides that, as a move
+            // does (`synthesize_op_row`).
+            let parent_rel = if op.op_type == "file_update" && !update_names_its_folder(bridge, id, payload) {
                 existing_parent_rel_path(bridge, id)
             } else {
                 parent_rel_path_by_id(bridge, payload["parent_id"].as_str())
@@ -2151,6 +2153,32 @@ pub(super) fn rebase_folder_descendants(
     Ok(())
 }
 
+/// Whether a `file_update` says which folder its file is in: it carries `parent_id`, `null` for the top level. Not one
+/// that names a folder this device does not know (a list is asked for instead of guessing), and not for an item of
+/// someone else's, whose place here is under what they shared.
+fn update_names_its_folder(bridge: &EngineBridge, id: &str, payload: &serde_json::Value) -> bool {
+    let Some(parent) = payload.get("parent_id") else {
+        return false;
+    };
+    let shared = bridge
+        .db()
+        .get_file_contract_state(id)
+        .is_ok_and(|contract| contract.is_some_and(|contract| contract.namespace == Namespace::SharedWithMe));
+    if shared {
+        return false;
+    }
+    match parent.as_str().filter(|parent| !parent.is_empty()) {
+        None => true,
+        Some(parent) => {
+            let known = matches!(bridge.db().get_file(parent), Ok(Some(_)));
+            if !known && let Err(e) = bridge.db().request_resnapshot() {
+                tracing::warn!(error = %e, "sync_tick: could not request re-snapshot for unknown parent");
+            }
+            known
+        }
+    }
+}
+
 /// Build a `/files`-shaped `serde_json::Value` from a sync op + the existing
 /// local row, so `process_metadata_row` ingests it identically to a snapshot
 /// node. Carries the op's `id` plus any of `name_encrypted` / `parent_id` /
@@ -2198,9 +2226,15 @@ pub(super) fn synthesize_op_row(
     }
     // parent_id: a move sets new_parent_id; create/update set parent_id; else keep
     // the existing parent. Spec §7.2 (final review): a move's `new_parent_id` of `null` is
-    // the top level, never "keep the parent".
+    // the top level, never "keep the parent"; the same for an update's `parent_id`.
     let parent_id = if op.op_type.ends_with("_move") && payload.get("new_parent_id").is_some() {
         payload["new_parent_id"].as_str().map(str::to_string)
+    } else if op.op_type == "file_update" {
+        if update_names_its_folder(bridge, id, payload) {
+            payload["parent_id"].as_str().map(str::to_string)
+        } else {
+            existing.as_ref().and_then(|e| e.parent_id.clone())
+        }
     } else {
         payload["new_parent_id"]
             .as_str()

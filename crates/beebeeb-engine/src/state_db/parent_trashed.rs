@@ -88,6 +88,8 @@ impl StateDb {
             )? == 1
         {
             record_file_change_conn(&tx, file_id, FpChangeKind::Reparented, op.parent_id.clone())?;
+            // The live folder has the trashed one's name and place: the entry did not move.
+            super::moved_places::forget_place_conn(&tx, file_id)?;
         }
         rearm_conn(&tx, &op.op_id, now)?;
         tx.commit()?;
@@ -167,6 +169,8 @@ impl StateDb {
             return Ok(false);
         }
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+        // Its entry went with the trashed folder: a new one is made at the row's place.
+        super::moved_places::forget_place_conn(&tx, file_id)?;
         // Edits made after the move go where the file is; stopped ones are due again (their folder is live).
         tx.execute(
             "UPDATE operation_queue SET parent_id = ?3, updated_at = ?4 WHERE file_id = ?1 AND parent_id = ?2",

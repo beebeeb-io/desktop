@@ -64,7 +64,7 @@ impl EngineBridge {
         payload_path: Option<String>,
         base_version: Option<i64>,
         base_object_version_id: Option<String>,
-        folder: Option<crate::state_db::FinderFolderRow<'_>>,
+        row: crate::state_db::QueuedRow<'_>,
     ) -> Result<FinderWriteOutcome, EngineError> {
         // L15/A14b: a CREATE of this device's own item in a shared folder stays
         // owner-only. A version/rename/move of an existing item must not claim
@@ -84,8 +84,8 @@ impl EngineBridge {
         )?;
         let op_id = op.op_id.clone();
         // Spec 2026-10-10 §5.2 step 6: the sign-out's fence is read in the transaction that queues the op, and a
-        // folder's row is written in it too.
-        match self.db.enqueue_finder_change(&op, folder)? {
+        // what the change does to its row is written in it too.
+        match self.db.enqueue_finder_change(&op, row)? {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed).into()),
             crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
                 op_id,

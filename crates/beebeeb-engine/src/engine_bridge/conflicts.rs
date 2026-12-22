@@ -86,6 +86,8 @@ impl EngineBridge {
             "content_type": content_type,
             "size_bytes": staged_size,
             "uploaded_by": "authenticated_desktop_user",
+            "name_changed": false,
+            "parent_changed": false,
         });
         apply_shared_context(&mut metadata, shared_contract.as_ref());
 
