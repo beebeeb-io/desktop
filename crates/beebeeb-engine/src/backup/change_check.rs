@@ -11,8 +11,8 @@
 //! - a record with no change time (the first check after the update, a rebuilt record): it is recorded and nothing is
 //!   read. A change made before that which kept the date stays unnoticed until the file changes again.
 //! - a record with a change time and no digest (uploaded before the update): the file is uploaded once more, which
-//!   records its digest. More than [`SWEEP`] of them in one check is a program that touched every file (permissions, the
-//!   archive bit): their change times are recorded and nothing is uploaded.
+//!   records its digest. More than [`SWEEP`] of them in one check is a program that touched every file (permissions,
+//!   the archive bit): their change times are recorded and nothing is uploaded.
 //! - a file system that keeps no change time (FAT, exFAT, some network drives): as before.
 //!
 //! It runs on a thread of its own at background priority, never in a pass, and stops within one read at a pause, a
@@ -507,10 +507,11 @@ impl Run {
 
 impl Picked {
     fn add(&mut self, category: &str, moved: Moved) {
+        let here = (category, moved.row.key.as_str());
         let after = self
             .cursor
             .as_ref()
-            .is_none_or(|(at_category, at_key)| (category, moved.row.key.as_str()) > (at_category.as_str(), at_key.as_str()));
+            .is_none_or(|(at_category, at_key)| here > (at_category.as_str(), at_key.as_str()));
         let list = if after { &mut self.after } else { &mut self.before };
         match list.len() < MAX_FILES {
             true => list.push(moved),
