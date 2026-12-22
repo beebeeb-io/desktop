@@ -15,8 +15,6 @@ const KEY: &str = "trashed_rows_settled";
 const OWED: &str = "list_owed";
 const GIVEN_UP: &str = "given_up";
 
-/// The second the marks were made. What an older version left on disk was there before it.
-const SETTLED_AT: &str = "trashed_rows_settled_at";
 /// How often the owed list was asked for, counted before each request, so a process that dies of the list counts too. A
 /// try the server had no part in is taken back.
 const TRIES: &str = "trashed_rows_list_tries";
@@ -87,9 +85,10 @@ impl StateDb {
             record_file_change_conn(&tx, id, FpChangeKind::Modified, None)?;
         }
         set_conn(&tx, OWED)?;
+        // Only what is in the Trash now can be an older version's ([`Self::is_settling`]).
         tx.execute(
-            "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, strftime('%s', 'now'))",
-            params![SETTLED_AT],
+            "INSERT OR IGNORE INTO settling_trash (file_id) SELECT file_id FROM files WHERE status = 'trashing'",
+            [],
         )?;
         Self::request_resnapshot_conn(&tx)?;
         tx.commit()?;
@@ -109,6 +108,7 @@ impl StateDb {
         let tries = Self::sync_state_i64(&tx, TRIES)?.unwrap_or(0);
         if tries >= MAX_TRIES {
             set_conn(&tx, GIVEN_UP)?;
+            tx.execute("DELETE FROM settling_trash", [])?;
             // On a Mac the request goes too when nothing else asked: it is kept until a list came whole, so an app that
             // dies of the list would ask for it at every start.
             #[cfg(target_os = "macos")]
@@ -181,14 +181,23 @@ impl StateDb {
         Ok(true)
     }
 
-    /// The second [`Self::settle_trash_once`] made its marks. `None`: it made none.
-    pub fn trash_settled_at(&self) -> Result<Option<i64>> {
+    /// Whether `file_id` was in the Trash when [`Self::settle_trash_once`] ran and the list that settles it is still
+    /// owed. Only such an item is live again when that list has it (any other list, and this one for an item trashed
+    /// since, may be behind the trash: task 0802), and only its folder on disk can be an older version's leftover.
+    pub fn is_settling(&self, file_id: &str) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        Self::sync_state_i64(&conn, SETTLED_AT)
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM settling_trash WHERE file_id = ?1)")?
+            .query_row(params![file_id], |row| row.get(0))
     }
 
-    /// Whether the list being applied is the one [`Self::settle_trash_once`] asked for: an item in the Trash here that
-    /// it lists is live. Any other list may be behind a trash just made (task 0802).
+    /// `file_id` is live again: a later trash of it is a new one.
+    pub fn forget_settling(&self, file_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![file_id])?;
+        Ok(())
+    }
+
+    /// Whether the list [`Self::settle_trash_once`] asked for did not come whole yet.
     pub fn trash_list_owed(&self) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
@@ -198,9 +207,11 @@ impl StateDb {
         )
     }
 
-    /// A whole list was applied.
+    /// A whole list was applied. The ids go first: a process that ends between the two asks for the list again, and
+    /// nothing counts as an older version's any more.
     pub fn trash_list_applied(&self) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM settling_trash", [])?;
         conn.execute(
             "UPDATE sync_state SET value = 'done' WHERE key = ?1 AND value = ?2",
             params![KEY, OWED],

@@ -378,6 +378,9 @@ impl StateDb {
                 path TEXT PRIMARY KEY,
                 removed_at INTEGER NOT NULL
             );
+            -- 0.9.3: the items that were in the Trash when an older version's rows were settled
+            -- (`trash_settle.rs`), until the list that settles them came whole or was given up.
+            CREATE TABLE IF NOT EXISTS settling_trash (file_id TEXT PRIMARY KEY);
             -- Task 2191: a file of unknown content (spec section 4). In S1 only `mark_pending` is
             -- used: a not-in-sync mark that is still to be made (it failed, or the row joined the
             -- guarded set during the session). The other columns are the check's (S2).
