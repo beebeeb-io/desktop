@@ -91,12 +91,15 @@ tested in `tests/releaseChannelChecks.test.ts`):
 - **Channel.** When `channel` is `alpha` or `beta`, notes that promise automatic delivery to existing installs
   fail. desktop-v0.8.3, a security fix, shipped with the unconditional stable wording while it was only ever
   published to `alpha.json`.
-- **macOS (task 2176), on every channel.** On macOS the in-app update cannot install, because the App Sandbox denies
-  replacing the bundle. desktop-v0.8.13 to v0.8.20 (8 releases) still said "Existing desktop installs receive this
+- **macOS (task 2176), on every channel.** A Mac on 0.9.2 or earlier cannot install an update itself (the App Sandbox
+  denies the app replacing its own bundle). Native builds after 0.9.2 install through a bundled service
+  (`native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md` §3), so the first update a Mac installs by itself is
+  the one after 0.9.3. The notes' line and its check stay as they are while releases reach Macs that cannot; changing them
+  is a change to `scripts/release-channel-checks.mjs`. desktop-v0.8.13 to v0.8.20 (8 releases) still said "Existing desktop installs receive this
   release through the in-app updater automatically", which was false for every Mac. So:
   - The `### Install / Update` section must exist and must contain the macOS line above **word for word**
     (`MAC_INSTALL_LINE` in the script; hard wraps are fine). The line is true on every channel and for every
-    installed build. Builds up to 0.8.20 offer "Restart to update", which fails under the sandbox. Later builds
+    installed build up to 0.9.2. Builds up to 0.8.20 offer "Restart to update", which fails under the sandbox. Later builds
     offer a download on stable and the release page on alpha/beta (`src/macUpdateOffer.ts`).
   - Any other sentence in that section about updating, the updater or automatic delivery must name Windows and
     must not name macOS. A Linux-scoped sentence fails on purpose, until in-app delivery on Linux is verified.
