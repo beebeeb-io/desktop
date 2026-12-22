@@ -636,7 +636,7 @@ fn code_page(a: &Approve, inert: bool, t: &Theme) -> El {
     }
     grid::page(
         grid::Header::new("Sign in a new device")
-            .description("Type the code the other device is showing. Only approve a request you started yourself.")
+            .description("Type the code the new device is showing. Only approve a device of your own.")
             .back(grid::Back {
                 label: "Security",
                 go: |s: &mut State| {

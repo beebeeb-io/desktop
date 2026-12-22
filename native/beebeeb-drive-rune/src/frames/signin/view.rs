@@ -542,9 +542,9 @@ fn device(ui: &Ui, expired: bool, k: &mut Keys, t: &Theme) -> El {
         "Sign in with another device",
         Some(
             if cfg!(target_os = "macos") {
-                "On a phone or computer where you're signed in to any Beebeeb app, open Account, then Sign in a new device. Scan this code with its camera, then type the code below."
+                "On a phone or computer where you're signed in to any Beebeeb app, open Settings, then Sign in a new device. Scan this code with its camera, then type the code below."
             } else {
-                "On a phone or PC where you're signed in to any Beebeeb app, open Account, then Sign in a new device. Scan this code with its camera, then type the code below."
+                "On a phone or PC where you're signed in to any Beebeeb app, open Settings, then Sign in a new device. Scan this code with its camera, then type the code below."
             },
         ),
         false,

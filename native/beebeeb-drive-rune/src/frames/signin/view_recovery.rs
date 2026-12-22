@@ -166,7 +166,7 @@ pub fn cannot_recover(k: &mut Keys, t: &Theme) -> El {
         );
     let warning = kit::label(
         k.next("note"),
-        "Include the account email. Do not send us your master key: it is useless to us and dangerous to send.",
+        "Include the account email. Do not send us your master key: it is dangerous to send.",
         type_::CAPTION,
         t.text_tertiary,
     )
@@ -300,7 +300,7 @@ pub fn no_phrase(k: &mut Keys, t: &Theme) -> El {
         .child(au::heading(
             "We can't restore your keys",
             Some(
-                "We never hold your keys in a form we can use, so without your master key nothing here can be opened. This is what we can do.",
+                "We never hold your keys in a form we can use. Without your master key or another signed-in device, nothing here can be opened. This is what we can do.",
             ),
             false,
             t,
