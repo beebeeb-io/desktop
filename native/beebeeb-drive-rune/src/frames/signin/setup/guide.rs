@@ -250,6 +250,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus(to, true);
         }
         Key::Enter if !m.shift => match tx.focused() {
+            // A held Enter presses once: it does not run through the tips.
+            Some(NEXT_KEY | SKIP_KEY) if tx.key_repeat() => {}
             Some(NEXT_KEY) => go_on(s, tx),
             Some(SKIP_KEY) => skip(s),
             // Focus is on something of the window's (the person clicked there): its Enter.
