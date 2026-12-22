@@ -984,3 +984,27 @@ fn the_delete_row_opens_the_page_for_where_the_deletion_stands() {
         assert_eq!(rt.state.account.pane, pane, "{deletion:?}");
     }
 }
+
+// ---- A frozen account ----
+
+/// 0.8.25 named a frozen account; the native app read the profile's `frozen_at` and showed nothing, so what
+/// Beebeeb refused had no reason. The Account page names it, on the shared notice line.
+#[test]
+fn a_frozen_account_is_named_on_the_account_page() {
+    let page = |source: BoardAccount| {
+        let mut state = init();
+        assert!(super::scene("DW-A51", &mut state));
+        state.account.source = Some(Box::new(source));
+        window(state)
+    };
+    let frozen = page(BoardAccount::new().frozen_account());
+    let text = every_text(&frozen);
+    assert!(find(&frozen, "notice-account-frozen").is_some(), "{text}");
+    assert!(
+        text.contains(
+            "This account is frozen, so uploads, sharing and permanent deletes are refused. Contact support@beebeeb.io."
+        ),
+        "{text}"
+    );
+    assert!(find(&page(BoardAccount::new()), "notice-account-frozen").is_none());
+}
