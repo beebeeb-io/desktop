@@ -196,11 +196,12 @@ fn opened(source: &mut EngineSharedSource<MemoryCredentials>) -> Vec<Notice> {
     settle(source)
 }
 
-/// The share routes asked so far.
+/// The share routes asked so far, without the questions what the server can do (they name no item).
 fn asked(fake: &FakeApi) -> Vec<String> {
     fake.routes()
         .into_iter()
         .filter(|route| route.contains("/shares/") || route.contains("/file-requests"))
+        .filter(|route| !route.contains(beebeeb_engine::app::shares_api::NO_ITEM))
         .collect()
 }
 

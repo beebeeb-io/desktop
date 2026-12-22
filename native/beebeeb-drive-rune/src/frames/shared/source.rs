@@ -349,6 +349,18 @@ pub trait SharedSource {
     fn leave(&mut self, _id: &str) -> bool {
         false
     }
+    /// Whether Leave is offered for a row of "Shared with me": `false` where Beebeeb cannot do it yet.
+    fn can_leave(&self, _id: &str) -> bool {
+        true
+    }
+    /// Whether a link's Change expiry and Password are offered.
+    fn can_change_link(&self) -> bool {
+        true
+    }
+    /// Whether an open request's Change expiry is offered.
+    fn can_change_request_expiry(&self) -> bool {
+        true
+    }
     /// The account's top-level folders a new request can send its files to: (id, name). Default: none, so the
     /// menu offers All files only.
     fn folders(&self) -> Vec<(String, String)> {

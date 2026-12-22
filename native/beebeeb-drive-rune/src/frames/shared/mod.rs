@@ -148,6 +148,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     // The selected ITEM, before the lists change under it: a read lands between polls, and an index would then name
     // another item (its menu would act on it).
     let chosen = ui.selected_id();
+    let offered = ui.menu.is_some().then(|| ui.menu_entries().1.len());
     let pumped = ui.source.pump();
     if let Some(notice) = pumped.notice {
         ui.notice = Some(notice);
@@ -174,7 +175,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if pumped.changed {
         // The selection follows its item; an item that went takes the selection (and its menu) with it.
         ui.selected = chosen.and_then(|id| ui.item_ids().iter().position(|have| *have == id));
-        if ui.selected.is_none() {
+        // So does a menu whose items changed under it: a press would land on another item than the one it showed.
+        if ui.selected.is_none() || offered.is_some_and(|n| ui.menu_entries().1.len() != n) {
             ui.menu = None;
         }
     }
@@ -463,11 +465,19 @@ impl SharedUi {
             return ("", &[], 0.0);
         };
         match self.tab {
+            // What Beebeeb cannot do yet is not offered (`can_leave`, `can_change_link`, `can_change_request_expiry`).
+            Tab::WithMe if !self.selected_id().is_some_and(|id| self.source.can_leave(&id)) => {
+                ("Shared with you", MENU_WITH_ME.split_at(MENU_WITH_ME.len() - 1).0, 220.0)
+            }
             Tab::WithMe => ("Shared with you", MENU_WITH_ME, 220.0),
             // A share with people offers People and Stop sharing instead of the link items.
             Tab::ByMe if i < self.snapshot().people.len() => ("Shared with people", MENU_PEOPLE, 210.0),
+            Tab::ByMe if !self.source.can_change_link() => ("Link", MENU_LINK_AS_MADE, 210.0),
             Tab::ByMe => ("Link", MENU_LINK, 210.0),
             Tab::Requests => match self.snapshot().requests.get(i).map(|r| r.state) {
+                Some(RequestState::Open) if !self.source.can_change_request_expiry() => {
+                    ("File request", MENU_REQUEST_AS_MADE, 200.0)
+                }
                 Some(RequestState::Open) => ("File request", MENU_REQUEST, 200.0),
                 // A closed or expired request only offers View files and Remove.
                 _ => ("File request", MENU_REQUEST_OVER, 200.0),
@@ -533,6 +543,7 @@ impl SharedUi {
 
 const SHOW_IN_FM: &str = concat!("Show in ", beebeeb_engine::file_manager!());
 
+/// Leave is the last: it is left out where Beebeeb cannot do it yet.
 const MENU_WITH_ME: &[Entry] = &[
     Entry::new("Open").keys("Enter"),
     Entry::new("Preview").keys("Space"),
@@ -549,11 +560,24 @@ const MENU_LINK: &[Entry] = &[
     Entry::new("People").rule(),
     Entry::new("Stop sharing").danger(),
 ];
+/// [`MENU_LINK`] without Change expiry and Password.
+const MENU_LINK_AS_MADE: &[Entry] = &[
+    Entry::new("Copy link"),
+    Entry::new("Open").keys("Enter"),
+    Entry::new("People").rule(),
+    Entry::new("Stop sharing").danger(),
+];
 const MENU_PEOPLE: &[Entry] = &[Entry::new("People"), Entry::new("Stop sharing").danger()];
 const MENU_REQUEST: &[Entry] = &[
     Entry::new("Copy link"),
     Entry::new("View files"),
     Entry::new("Change expiry").more(),
+    Entry::new("Close request").danger().rule(),
+];
+/// [`MENU_REQUEST`] without Change expiry.
+const MENU_REQUEST_AS_MADE: &[Entry] = &[
+    Entry::new("Copy link"),
+    Entry::new("View files"),
     Entry::new("Close request").danger().rule(),
 ];
 const MENU_REQUEST_OVER: &[Entry] = &[Entry::new("View files"), Entry::new("Remove").danger().rule()];

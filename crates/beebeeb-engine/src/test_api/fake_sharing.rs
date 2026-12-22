@@ -184,6 +184,8 @@ impl FakeAccount {
             }
             ("DELETE", ["shares", id]) => self.revoke_link(id),
             ("PATCH", ["shares", id]) => self.patch_link(id, &request.json()),
+            // The route is there and takes only POST (`Engine::share_routes_for` asks this way).
+            ("GET", ["shares", "invites", _, "leave"]) => Reply::error(405, "method_not_allowed"),
             ("POST", ["shares", "invites", id, "leave"]) => {
                 let mut incoming = state.incoming.lock().expect("invites");
                 match incoming

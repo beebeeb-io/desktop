@@ -475,12 +475,15 @@ fn a_request_expiry_and_leaving_are_sent_as_the_server_takes_them() {
 }
 
 #[test]
-fn leaving_an_invite_that_is_already_gone_is_done_and_a_closed_request_keeps_its_expiry() {
+fn leaving_an_invite_beebeeb_does_not_know_is_not_done_and_a_closed_request_keeps_its_expiry() {
     let fake = fake("leave-gone", false);
     let engine = engine(&fake, true);
     let session = engine.session_turn();
     fake.status.store(404, Ordering::SeqCst);
-    assert_eq!(engine.share_change(session, &ShareChange::Leave { invite_id: INV_MINE.into() }), Ok(()));
+    assert_eq!(
+        engine.share_change(session, &ShareChange::Leave { invite_id: INV_MINE.into() }),
+        Err(ShareChangeError::NotFound)
+    );
     assert_eq!(
         engine.share_change(session, &ShareChange::RequestExpiry { request_id: INV_A.into(), expires_in_secs: Some(5) }),
         Err(ShareChangeError::NotFound)

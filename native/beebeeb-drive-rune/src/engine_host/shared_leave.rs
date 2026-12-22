@@ -2,7 +2,7 @@
 //! [`EngineSharedSource`] (`shared.rs`), which hands `leave` and `target_of` here.
 //!
 //! - Leave: only for a row of the current session's "Shared with me" list that came with an invite; it sends
-//!   `ShareChange::Leave` for that invite through the adapter's change channel, so its rules hold unchanged (one per id
+//!   `ShareChange::Leave` for that invite (`ShareChange::Decline` while its owner has not approved it yet) through the adapter's change channel, so its rules hold unchanged (one per id
 //!   at a time, an answer of another session is dropped, nothing leaves the list before Beebeeb answered and the lists
 //!   were read again). The view asks first (`ConfirmLeave`).
 //! - Target: what a row stands for in Files: a shared item (a folder or a file), a link's item, or the folder a file
@@ -15,13 +15,18 @@ use crate::frames::shared::parts::table::Kind as RowKind;
 
 impl<C: CredentialStores> EngineSharedSource<C> {
     pub(super) fn shared_leave(&mut self, id: &str) -> bool {
-        let Some((session, invite)) = self
-            .current()
-            .and_then(|held| held.invites.get(id).map(|invite| (held.session, invite.clone())))
-        else {
+        let Some((session, invite_id, claimed)) = self.current().and_then(|held| {
+            let invite = held.invites.get(id)?.clone();
+            Some((held.session, invite, held.claimed.contains(id)))
+        }) else {
             return false;
         };
-        self.change(session, id, ShareChange::Leave { invite_id: invite })
+        let change = if claimed {
+            ShareChange::Decline { invite_id }
+        } else {
+            ShareChange::Leave { invite_id }
+        };
+        self.change(session, id, change)
     }
 
     pub(super) fn shared_target_of(&self, id: &str) -> Option<RowTarget> {

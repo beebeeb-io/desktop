@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use beebeeb_core::auth_flow::{HttpRequest, Method};
+use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method};
 use beebeeb_core::kdf::MasterKey;
 use beebeeb_core::share_flow::{self, access, request::FILE_REQUESTS_PATH};
 use futures_util::StreamExt as _;
@@ -49,6 +49,11 @@ const MINE: &str = "/api/v1/shares/mine";
 const FOLDER_NAMES_WAIT: Duration = Duration::from_secs(10);
 /// How many of those folders are read at once.
 const FOLDER_NAMES_AT_ONCE: usize = 4;
+
+/// How long the lists wait for what the server can do; a question not answered in time is asked again by the next read.
+const ROUTES_WAIT: Duration = Duration::from_secs(5);
+/// No row's id: what [`Engine::share_routes_for`] names, so its questions can change nothing.
+pub const NO_ITEM: &str = "00000000-0000-0000-0000-000000000000";
 
 /// The name of an incoming item whose key is here and does not open its name.
 pub const ENCRYPTED_ITEM: &str = "Encrypted item";
@@ -84,6 +89,9 @@ pub struct IncomingShare {
     pub size_bytes: i64,
     /// `true`: an invitation waiting for this account's answer. `false`: shared with the account.
     pub waiting: bool,
+    /// Accepted, and the owner has not approved it yet: nothing opens, and leaving it is
+    /// [`ShareChange::Decline`] (the server's leave takes an approved one only).
+    pub claimed: bool,
     /// When it was approved (an invitation: when it was sent), as the server wrote it.
     pub shared_at: String,
 }
@@ -154,8 +162,28 @@ pub enum ShareChange {
     /// Change when an OPEN file request of the account's stops taking uploads (`PATCH /file-requests/{id}`);
     /// `None` is never. A closed request is `Refused` (409).
     RequestExpiry { request_id: String, expires_in_secs: Option<u64> },
-    /// Leave a share that was approved for the account (`POST /shares/invites/{id}/leave`); already left is done.
+    /// Leave a share that was approved for the account (`POST /shares/invites/{id}/leave`). A 404 is
+    /// [`ShareChangeError::NotFound`], never done: a server without the route answers it too.
     Leave { invite_id: String },
+}
+
+/// Which changes this server can make: a server without the route refuses the change every time, so a host does not
+/// offer it. `None`: not known (Beebeeb was not reached, or did not say); a host offers it only on `Some(true)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareRoutes {
+    /// A live link's expiry and password (`PATCH /shares/{id}`).
+    pub link_change: Option<bool>,
+    /// An open file request's expiry (`PATCH /file-requests/{id}`).
+    pub request_expiry: Option<bool>,
+    /// Leaving a share (`POST /shares/invites/{id}/leave`).
+    pub leave: Option<bool>,
+}
+
+impl ShareRoutes {
+    /// Every question is answered: nothing is left to ask in this session.
+    pub fn complete(self) -> bool {
+        self.link_change.is_some() && self.request_expiry.is_some() && self.leave.is_some()
+    }
 }
 
 /// Why a change was not made. Fixed words only.
@@ -324,6 +352,49 @@ impl<C: CredentialStores> Engine<C> {
         names
     }
 
+    /// Asks the server which of [`ShareRoutes`] it has, for the session `session`: only the ones `known` does not
+    /// answer, side by side. Changes nothing: each question names [`NO_ITEM`] with nothing to change, and leaving is
+    /// asked with a `GET`, which that route never takes. A host keeps the answer for the session.
+    pub fn share_routes_for(&self, session: SessionGeneration, known: ShareRoutes) -> ShareRoutes {
+        let Some((token, key, _, now)) = self.share_session() else {
+            return known;
+        };
+        if known.complete() || now != session || !self.session_is_still(session, &key) {
+            return known;
+        }
+        let Ok(client) = auth_transport::client_for(&self.config.api_base) else {
+            return known;
+        };
+        let base = self.config.api_base.trim_end_matches('/');
+        let ask = async |answered: Option<bool>, req: HttpRequest, read: fn(&HttpResponse) -> Option<bool>| {
+            if answered.is_some() {
+                return answered;
+            }
+            let resp = auth_transport::send_to_within(base, &client, Some(&token), req, Some(ROUTES_WAIT))
+                .await
+                .ok()?;
+            read(&resp)
+        };
+        let no_change = |path: String| {
+            let mut req = HttpRequest::session_post(path, json!({}));
+            req.method = Method::Patch;
+            req
+        };
+        let leave = request(Method::Get, format!("/api/v1/shares/invites/{NO_ITEM}/leave"));
+        let (link_change, request_expiry, leave) = self.runtime.block_on(async {
+            tokio::join!(
+                ask(known.link_change, no_change(format!("/api/v1/shares/{NO_ITEM}")), takes_the_change),
+                ask(known.request_expiry, no_change(format!("{FILE_REQUESTS_PATH}/{NO_ITEM}")), takes_the_change),
+                ask(known.leave, leave, takes_another_method),
+            )
+        });
+        ShareRoutes {
+            link_change,
+            request_expiry,
+            leave,
+        }
+    }
+
     /// WRITES on the server: one change, for the account of `session`. Refused before anything is sent when
     /// `session` is not the session in memory any more, or an id is not a canonical id.
     pub fn share_change(&self, session: SessionGeneration, change: &ShareChange) -> Result<(), ShareChangeError> {
@@ -363,6 +434,26 @@ impl<C: CredentialStores> Engine<C> {
     }
 }
 
+/// A `PATCH` that names no item: a server without the route says 405, or the bare 404 of a path it does not know. One
+/// that has it answers in JSON (its own "not found", or a refusal of this account).
+fn takes_the_change(resp: &HttpResponse) -> Option<bool> {
+    match resp.status {
+        405 => Some(false),
+        404 if !resp.body.is_object() => Some(false),
+        200..=299 | 400 | 402 | 403 | 404 | 409 | 422 if resp.body.is_object() => Some(true),
+        _ => None,
+    }
+}
+
+/// A `GET` on a route that takes only `POST`: 405 where the route is, 404 where it is not.
+fn takes_another_method(resp: &HttpResponse) -> Option<bool> {
+    match resp.status {
+        405 => Some(true),
+        404 => Some(false),
+        _ => None,
+    }
+}
+
 /// The request of a change, through core where core builds it, and whether a 404 means it is already so. An id that
 /// is not a canonical lower-case UUID is refused here (never normalized: core v0.2.8 items 10 and 13).
 fn change_requests(change: &ShareChange) -> Result<(Vec<HttpRequest>, bool), ShareChangeError> {
@@ -387,7 +478,7 @@ fn change_requests(change: &ShareChange) -> Result<(Vec<HttpRequest>, bool), Sha
         }
         ShareChange::Leave { invite_id } => {
             let path = format!("/api/v1/shares/invites/{}/leave", canonical(invite_id)?);
-            Ok((vec![request(Method::Post, path)], true))
+            Ok((vec![request(Method::Post, path)], false))
         }
         ShareChange::CancelInvites { invite_ids } => {
             let reqs = invite_ids
@@ -479,10 +570,11 @@ fn list<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
 /// An incoming invite as a row: `invited` waits for an answer, `approved` is shared with the account. A `claimed`
 /// one (accepted, the owner has not approved yet) is listed too, named by its placeholder until the sealed key arrives.
 fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
-    let waiting = match text(invite, "status")? {
-        "invited" => true,
+    let (waiting, claimed) = match text(invite, "status")? {
+        "invited" => (true, false),
+        "approved" => (false, false),
         // Accepted, not approved yet: no key is sealed for this account, so it reads as still opening.
-        "approved" | "claimed" => false,
+        "claimed" => (false, true),
         _ => return None,
     };
     let is_folder = flag(invite, "is_folder") || flag(invite, "is_folder_share");
@@ -494,6 +586,7 @@ fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
         from_email: text(invite, "sender_email").unwrap_or_default().to_string(),
         size_bytes: invite.get("size_bytes").and_then(Value::as_i64).unwrap_or(0),
         waiting,
+        claimed,
         shared_at: text(invite, "approved_at")
             .or_else(|| text(invite, "created_at"))
             .unwrap_or_default()
