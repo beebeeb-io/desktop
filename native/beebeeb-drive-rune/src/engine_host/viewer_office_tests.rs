@@ -390,8 +390,8 @@ struct EngineState {
     openings: u64,
     /// The openings that went on from an earlier one: (earlier, the new one).
     carried: Vec<(u64, u64)>,
-    /// The openings whose refused saves were dropped (Keep theirs).
-    discarded: Vec<u64>,
+    /// The refused saves that were dropped (Keep theirs): the opening, and which ones.
+    discarded: Vec<(u64, Vec<String>)>,
     /// The opening each Keep both copy was asked under.
     copied_under: Vec<u64>,
 }
@@ -476,8 +476,14 @@ impl ViewerEngine for TestEngine {
         self.s().carried.push((earlier, opening));
     }
 
-    fn discard_saves(&self, _session: SessionGeneration, _file_id: &str, opening: u64) -> Result<(), EditRefused> {
-        self.s().discarded.push(opening);
+    fn discard_saves(
+        &self,
+        _session: SessionGeneration,
+        _file_id: &str,
+        opening: u64,
+        refused: &[String],
+    ) -> Result<(), EditRefused> {
+        self.s().discarded.push((opening, refused.to_vec()));
         Ok(())
     }
 
@@ -608,12 +614,12 @@ impl ViewerEngine for TestEngine {
         _opening: u64,
     ) -> Result<SaveEnd, EditRefused> {
         let mut s = self.s();
-        if let Some(says) = s.save_says {
+        if let Some(says) = s.save_says.clone() {
             return says;
         }
         let now = s.versions.get(file_id).copied().unwrap_or(3);
         if base < now {
-            return Ok(SaveEnd::Conflict { theirs: now });
+            return Ok(SaveEnd::Conflict { theirs: now, refused: None });
         }
         s.stored.push((file_id.to_string(), bytes.to_vec(), base));
         s.versions.insert(file_id.to_string(), now + 1);
@@ -1134,7 +1140,13 @@ fn the_conflict_answers_name_the_opening_whose_save_they_replace() {
     assert_eq!(e.engine.s().copied_under, vec![first]);
     assert!(e.engine.s().discarded.is_empty(), "the copy replaced it, nothing was dropped");
 
+    // Asked before anything was stored: dropping the edit drops no save.
+    e.source.discard_refused("f1");
+    wait_for_dropped_saves();
+    assert!(e.engine.s().discarded.is_empty());
+
     // A file that cannot be opened again keeps the edit, and its save.
+    e.source.note_refused("f1", "op-refused");
     let files = std::mem::take(&mut e.engine.s().files);
     assert!(matches!(
         e.source.resolve_document("f1", Keep::Theirs),
@@ -1147,7 +1159,7 @@ fn the_conflict_answers_name_the_opening_whose_save_they_replace() {
         SaveOutcome::Opened(_)
     ));
     wait_for_dropped_saves();
-    assert_eq!(e.engine.s().discarded, vec![first]);
+    assert_eq!(e.engine.s().discarded, vec![(first, vec!["op-refused".to_string()])]);
     assert!(e.engine.s().openings > first);
     assert!(e.engine.s().carried.is_empty(), "a file opened again takes nothing over");
 }

@@ -354,6 +354,10 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 l.saving = false;
                 l.refused = !typed;
             }
+            // The question says that save is not in: Discard answers for it too.
+            if !typed && let Some(ui) = s.viewer.ui.as_mut() {
+                ui.note_refusal_seen();
+            }
             true
         }
     }

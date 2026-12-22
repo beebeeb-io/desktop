@@ -124,7 +124,7 @@ fn a_save_is_bound_to_the_version_it_began_from_and_comes_back_as_the_next_one()
 #[test]
 fn a_newer_version_is_a_conflict_whose_other_side_is_not_named() {
     let fake = Fake::new();
-    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 5 });
+    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 5, refused: None });
     let (mut source, file, _) = opened(&fake, NOTE);
     assert_eq!(source.save(NOTE, "mine", file.version), SaveOutcome::Working);
     let Settled::Conflict(other) = settled(&mut source, NOTE) else {
@@ -337,7 +337,7 @@ fn another_devices_version_past_the_own_landed_one_is_announced_at_the_first_rea
 #[test]
 fn a_conflict_does_not_hide_the_newer_version_from_the_next_read() {
     let fake = Fake::new();
-    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 5 });
+    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 5, refused: None });
     let (mut source, file, _) = opened(&fake, NOTE);
     source.save(NOTE, "mine", file.version);
     assert!(matches!(settled(&mut source, NOTE), Settled::Conflict(_)));
@@ -525,7 +525,7 @@ fn a_new_opening_does_not_take_an_earlier_saves_landing_as_its_own() {
         matches!(newer_answer(&mut source, NOTE), Some(Settled::Newer(_))),
         "the earlier save's landing is a newer version for this opening"
     );
-    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 4 });
+    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 4, refused: None });
     assert_eq!(source.save(NOTE, "edit of 3", again.version), SaveOutcome::Working);
     assert!(matches!(settled(&mut source, NOTE), Settled::Conflict(_)));
     assert_eq!(
@@ -667,7 +667,7 @@ fn a_save_of_an_earlier_opening_that_ends_after_the_file_opened_again_is_not_the
         matches!(newer_answer(&mut second, NOTE), Some(Settled::Newer(_))),
         "the earlier opening's save is a newer version for this one"
     );
-    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 4 });
+    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 4, refused: None });
     assert_eq!(second.save(NOTE, "an edit of 3\n", again.version), SaveOutcome::Working);
     assert!(matches!(settled(&mut second, NOTE), Settled::Conflict(_)));
     let s = fake.s();
@@ -752,7 +752,7 @@ fn a_save_answer_drained_with_another_answer_is_taken_on_the_next_pump() {
 #[test]
 fn an_earlier_openings_conflict_is_said_without_naming_a_device() {
     let fake = Fake::new();
-    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 4 });
+    fake.s().save_answer = Ok(SaveEnd::Conflict { theirs: 4, refused: None });
     let (mut source, file, _) = opened(&fake, NOTE);
     let door = fake.door.lock().unwrap();
     fake.s().change_waits = true;

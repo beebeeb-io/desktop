@@ -710,7 +710,7 @@ fn a_save_after_the_own_landed_one_goes_out_from_it_and_a_new_opening_answers_co
     let again = engine.viewer_opening(session, NOTE);
     let third = engine.save_text_for(session, NOTE, "an edit of 4\n", 4, again);
     assert!(
-        matches!(third, Ok(SaveEnd::Conflict { theirs: 5 })),
+        matches!(third, Ok(SaveEnd::Conflict { theirs: 5, refused: None })),
         "the person decides: {:?}",
         third.map(|_| ())
     );

@@ -235,7 +235,7 @@ fn a_refused_upload_asks_the_viewer_and_a_save_from_the_old_base_is_a_conflict()
             "the newer version was not announced"
         );
         let (again, _) = save_in(&s, session, opening, &docx(b'd'), 1);
-        assert_eq!(again.ok(), Some(SaveEnd::Conflict { theirs: 2 }));
+        assert_eq!(again.ok(), Some(SaveEnd::Conflict { theirs: 2, refused: None }));
         s.engine.stop();
     });
 }
