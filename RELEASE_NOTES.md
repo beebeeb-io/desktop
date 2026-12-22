@@ -1,67 +1,65 @@
-# Beebeeb Desktop 0.9.0 - Windows: the new native app
+# Beebeeb Desktop 0.9.3 - your files stay where they belong
 
-0.9.0 is a new Beebeeb for Windows, rebuilt from the ground up as a native app. It starts faster, uses less memory and no longer needs a web view. This release is for Windows and Linux; macOS follows in a later version.
+0.9.3 is the third alpha of the native Beebeeb Drive app. Most of it is about not losing track of your files: items with the name of something in the Trash, documents that someone else saved first, and backups on a computer with more than one account. On Windows the app also stops working in the background when there is nothing to do. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
-- **Linux:** the Linux app cannot sign in yet, because it has no support for a system password store.
-- **Office files:** you can open and view Word, Excel and PowerPoint files. Editing them follows in a later version.
+- **Renamed on another device (Windows):** a file you downloaded here keeps its old name on this PC when it is renamed or moved on another device, and changes you make to it here are not sent. Rename it here too, or change it on the other device. The next version fixes this.
+- **Deleting a folder in File Explorer (Windows):** the files in it go to the Trash, but the empty folder can come back. Delete folders in the app for now.
+- **Folders managed by OneDrive (Windows):** Desktop, Documents and Pictures that OneDrive has moved are not backed up yet.
+- **Many small files:** they upload one at a time, and changes from your other devices wait until a long upload is done.
+- **Finder's Trash (Mac):** Put Back, or dragging an item out of the Trash, does nothing for files in Beebeeb. Restore them in the app or on the web.
+- **Going back:** if you go back to 0.9.2, turn the backup of your folders on again in Backups, and once more after you update.
+- **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
 
-- **A new native app.** Files, Photos, Shared, Trash and Search are built into one fast window.
-- **Photos, PDFs, Office files, video and audio open inside Beebeeb.** Video and audio play in the app.
-- **Sharing.** Create a link, set when it expires, add a password, or ask others to send you files.
-- **Backups.** Back up your Documents, Desktop and Pictures folders.
-- **Settings.** Choose your theme, storage location, notifications and speed limit, and lock Beebeeb again after a set time.
-- **Sign-in.** Sign in with a password, a passkey or Windows Hello. If you quit while Windows Hello is asking, the prompt closes.
+- **Names Windows does not allow (Windows).** A file with a name like `notes "final".txt` cannot exist in a Windows folder. Beebeeb now says so, and you can rename it in the app to use it on this PC.
+- **Files show while they upload.** When you copy a folder into the sync folder, its files appear in the app while they upload.
+- **Updates from inside the app (Mac).** From this version on, Beebeeb downloads, checks and installs a new version itself when you press Restart to update. Coming from 0.9.2, you still install this one by hand from the .dmg.
+- **Dark, Light or System everywhere.** Your choice under Appearance now applies to every window, not only Settings.
+- **Print your master key (Mac).** Sign-up has a Print button that opens your Mac's print window with a one-page sheet.
 
 ### Bug Fixes / Hardening
 
-- **Sign-out:** signing out clears what the app kept for your account on this PC.
-- **Window size:** the window stays inside your screen the first time you open it.
-- **Shared view:** the footer shows your own account and storage use.
-- **First load:** your file list appears faster when you open the app.
-- **Video:** video streams and plays in the app without a full download first.
-- **Video:** video plays in the app while it downloads, with a buffering indicator.
-- **Backup:** backup no longer lists your whole tree every 10 minutes.
-- **First load:** the app downloads your file list once at start.
-- **Loading:** a loading state shows while your files load, instead of "Nothing here yet".
-- **Paused sync:** when sync is paused, the app shows Resume.
-- **Sign-in:** a sign-in problem found on real accounts is fixed.
-- **Dates:** file dates show correctly.
-- **System files:** system files are hidden from your lists.
-- **Search, Trash and folders:** fixes to search, to Trash and to folders.
+- **Names of items in the Trash:** a new file or folder with the name of one in the Trash is a new item. Before, it could stay on this computer without being sent, and deleting or renaming it could change the old one.
+- **Documents someone else saved first:** your version is kept until you choose what happens with it, also after a restart.
+- **Backups with more than one account:** the switch for Desktop, Documents and Pictures belongs to the account that turned it on. If Beebeeb cannot tell which account that was, the backup is off and its row says why: turn it on again.
+- **Restore:** something you restore in the app comes back on this PC too.
+- **Unsaved changes:** quitting, signing out and updating ask first when a document has changes that aren't saved. On the Mac that includes Cmd+Q, the Dock, and logging out or restarting the Mac.
+- **Typing while a save is running:** what you type after pressing Save stays in the editor. Before, it could be dropped when the save finished.
+- **Version history:** a long list scrolls, so every Restore button can be reached, and the list shows as soon as it is loaded.
+- **A file's date:** Free up space and the storage limit no longer change it.
+- **Background work:** one file with a name Windows does not allow made the app go through all your files every 30 seconds. It no longer does. The app also no longer reads your whole file list every 20 seconds.
+- **Large libraries:** a file moved to the Trash on another device no longer makes the app read all your other files.
 
 ### Verification
 
-- Real hardware smoke test: not run on this release yet.
-- Not verified: Linux on real hardware; macOS is not in this release.
+- Test suite: TO FILL (one run just before the release).
+- Real hardware smoke test: TO FILL (one run of the finished build on a Windows 11 test machine).
+- Not verified: Linux on real hardware. TO FILL: the Mac run, only when it was done.
 
 ### Install / Update
 
 This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
 
-macOS: not in this release; it follows in a later version.
+On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
 <!-- changelog
-title: Desktop 0.9.0: the new native app for Windows
-date: 2026-11-21
+title: Desktop 0.9.3: your files stay where they belong
+date: 2026-12-23
 tags: desktop
-release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.0
-summary: Beebeeb for Windows is now a native app that starts faster and opens your files inside Beebeeb.
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.3
+summary: The third alpha of the native app: safer around the Trash, documents saved by two people and computers with more than one account.
 new:
-- A new native app with Files, Photos, Shared, Trash and Search in one window
-- Photos, PDFs, Word, Excel and PowerPoint files open inside Beebeeb, and video and audio play there
-- Create share links with an expiry date and a password
-- Back up your Documents, Desktop and Pictures folders
-- Sign in with a password, a passkey or Windows Hello
-improved:
-- The window stays inside your screen the first time you open it
+- Files whose names Windows does not allow say so, and can be renamed in the app
+- Files show in the app while they upload
+- Your Dark, Light or System choice applies to every window
+- The Mac app installs its own updates from this version on
 fixed:
-- The Shared view now shows your own account and storage use
-- Signing out clears what the app kept for your account on this PC
-security:
-note: Windows only for now: macOS follows in a later version.
+- A new file with the name of one in the Trash is a new file
+- A document someone else saved first is kept until you choose
+- Backup switches belong to the account that turned them on
+note: Alpha channel only.
 -->

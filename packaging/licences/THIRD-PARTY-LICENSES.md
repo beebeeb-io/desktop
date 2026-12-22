@@ -1,6 +1,6 @@
 # BEEBEEB DESKTOP: THIRD-PARTY LICENCES AND SOURCE OFFER
 
-Beebeeb 0.9.2 (Initlabs B.V.). This file lists the software and data that is part of the Beebeeb desktop
+Beebeeb 0.9.3 (Initlabs B.V.). This file lists the software and data that is part of the Beebeeb desktop
 app (beebeeb-desktop.exe) and its two helper programs (beebeeb-office-render.exe, beebeeb-media-helper.exe),
 on a Mac also its install service (beebeeb-update-install), with each one's licence. It is installed beside the app and opened from Settings > About > Open-source licences.
 
@@ -14,7 +14,7 @@ cargo-lock-sha256 media-helper: 2cd4e62da19694f8b7364dd711709e189d710696be3a57bc
 
 cargo-lock-sha256 update-install: 53739c653284a489b60140b59737e655cd6bc20211e338420a9104aed47e84f7
 
-release-version: 0.9.2
+release-version: 0.9.3
 
 ## 1. BEEBEEB ITSELF: GNU AFFERO GENERAL PUBLIC LICENSE 3.0 OR LATER, AND WHERE TO GET THE SOURCE
 
@@ -22,7 +22,7 @@ The Beebeeb desktop app and its helpers are free software under the GNU Affero G
 version 3 or (at your option) any later version. The complete corresponding source code of the version you
 have installed is available to everyone, free of charge:
 
-- Beebeeb desktop 0.9.2: [https://github.com/beebeeb-io/desktop](https://github.com/beebeeb-io/desktop), release tag desktop-v0.9.2 ([release](https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.2))
+- Beebeeb desktop 0.9.3: [https://github.com/beebeeb-io/desktop](https://github.com/beebeeb-io/desktop), release tag desktop-v0.9.3 ([release](https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.3))
 - Part of the build, pinned: https://github.com/beebeeb-io/core at commit 5e9945c768b511536b88d630eac92d61983150d1 ([source](https://github.com/beebeeb-io/core/tree/5e9945c768b511536b88d630eac92d61983150d1); crates: beebeeb-api, beebeeb-backup, beebeeb-client, beebeeb-core, beebeeb-sync, beebeeb-transfer, beebeeb-types)
 - Part of the build, pinned: https://github.com/beebeeb-io/desktop-office at commit c6ae60bef3a11931b024d110fb00ad0b0c35bc36 ([source](https://github.com/beebeeb-io/desktop-office/tree/c6ae60bef3a11931b024d110fb00ad0b0c35bc36); crates: beebeeb-office, deckcraft-anim, deckcraft-av1, deckcraft-bitstream, deckcraft-color, deckcraft-engine, deckcraft-fonts, deckcraft-format, deckcraft-geom, deckcraft-h264, deckcraft-hevc, deckcraft-media, deckcraft-metafile, deckcraft-model, deckcraft-pdf, deckcraft-pptx, deckcraft-render, deckcraft-text, deckcraft-vp9, filmcraft-aac, filmcraft-ac3, filmcraft-av1, filmcraft-avi, filmcraft-bitstream, filmcraft-codecs, filmcraft-color, filmcraft-dnx, filmcraft-frame, filmcraft-h264, filmcraft-isobmff, filmcraft-matroska, filmcraft-media, filmcraft-mpa, filmcraft-mpeg2v, filmcraft-mpegts, filmcraft-ogg, filmcraft-opus, filmcraft-prores, filmcraft-time, filmcraft-vp8, filmcraft-vp9, gridcraft-calc, gridcraft-chart, gridcraft-core, gridcraft-engine, gridcraft-formula, gridcraft-functions, gridcraft-math, gridcraft-model, gridcraft-numfmt, gridcraft-pdf, gridcraft-xlsx, wordcraft-doc, wordcraft-docbin, wordcraft-docx, wordcraft-engine, wordcraft-fonts, wordcraft-formats, wordcraft-geom, wordcraft-layout, wordcraft-metafile, wordcraft-pdf, wordcraft-render)
 - Other git dependency (its own licence is in section 5): https://github.com/anomalyco/rune at commit c92e462e9b0acfe6aab191a062bd33b1fcd25823 (rune, rune-highlights, rune-kit, rune-motion, rune-staging, rune-taffy)
