@@ -1,0 +1,167 @@
+//! 0.9.3: the queued changes whose folder is in the Trash, read from the queue (never from `files`: an account can hold
+//! hundreds of thousands of rows), and the writes that give them a live folder again (`engine_bridge/parent_trashed.rs`).
+
+use super::*;
+
+/// The changes that are sent into a folder. Only those of the sync folder: a File Provider write and a backup have their
+/// own rules.
+const SENT_INTO_A_FOLDER_SQL: &str = "kind IN ('create_folder', 'upload_version', 'upload_file', 'move_file')
+     AND write_id IS NULL AND origin != 'backup' AND claim_id IS NULL AND parent_id IS NOT NULL AND parent_id != ''";
+
+/// Make a change due now, as Try again does (`retry_unsent_change`): never one that is held, parked, being sent, or
+/// that the checks before a send refuse. `true`: it is due.
+fn rearm_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
+    if presend_block_conn(conn, op_id)?.is_some() {
+        return Ok(false);
+    }
+    Ok(conn.execute(
+        "UPDATE operation_queue SET attempts = 0, next_retry_at = ?2, last_error = NULL, updated_at = ?2
+         WHERE op_id = ?1 AND paused_reason IS NULL AND last_error_class IS NULL AND claim_id IS NULL",
+        params![op_id, now],
+    )? == 1)
+}
+
+impl StateDb {
+    /// Whether the folder `op` is sent into is in the Trash.
+    pub fn folder_of_op_is_trashed(&self, op: &PendingOperation) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND status = 'trashing')",
+            params![op.parent_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// Every change sent into a folder that is in the Trash, with that folder's path, or into one that has no row any
+    /// more (`None`).
+    pub fn ops_under_trashed(&self) -> Result<Vec<(PendingOperation, Option<String>)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {PENDING_OPERATION_COLUMNS},
+                    (SELECT f.path FROM files f WHERE f.file_id = operation_queue.parent_id)
+             FROM operation_queue
+             WHERE {SENT_INTO_A_FOLDER_SQL}
+               AND NOT EXISTS (SELECT 1 FROM files f
+                               WHERE f.file_id = operation_queue.parent_id AND f.status != 'trashing')
+             {DUE_ORDER_SQL}"
+        ))?;
+        stmt.query_map([], |row| Ok((pending_operation_from_row(row)?, row.get(16)?)))?
+            .collect()
+    }
+
+    /// `op` goes into `folder_id` instead of the folder it named, with its item's row when that is still in the old one;
+    /// and it is due now, unless it is held. `false`: the op changed meanwhile, nothing is written.
+    pub fn rehome_op(&self, op: &PendingOperation, folder_id: &str, now: i64) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let moved = tx.execute(
+            "UPDATE operation_queue SET parent_id = ?3, updated_at = ?4
+             WHERE op_id = ?1 AND parent_id = ?2 AND claim_id IS NULL",
+            params![op.op_id, op.parent_id, folder_id, now],
+        )?;
+        if moved != 1 {
+            return Ok(false);
+        }
+        if let Some(file_id) = op.file_id.as_deref()
+            && tx.execute(
+                "UPDATE files SET parent_id = ?3 WHERE file_id = ?1 AND parent_id = ?2",
+                params![file_id, op.parent_id, folder_id],
+            )? == 1
+        {
+            record_file_change_conn(&tx, file_id, FpChangeKind::Reparented, op.parent_id.clone())?;
+        }
+        rearm_conn(&tx, &op.op_id, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The changes that stopped because their folder was in the Trash, and whose folder is live again: due now. How it
+    /// was restored does not matter. A new file's row that came out of the Trash with the folder is an upload again.
+    pub fn rearm_ops_of_restored_folders(&self, now: i64) -> Result<usize> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stopped: Vec<(String, Option<String>, bool)> = tx
+            .prepare_cached(&format!(
+                "SELECT op_id, file_id,
+                        COALESCE(CASE WHEN json_valid(metadata_json)
+                                      THEN json_extract(metadata_json, '$.operation') = 'create_file' END, 0)
+                 FROM operation_queue
+                 WHERE {SENT_INTO_A_FOLDER_SQL} AND last_error = ?1 AND attempts >= max_attempts
+                   AND EXISTS (SELECT 1 FROM files f
+                               WHERE f.file_id = operation_queue.parent_id AND f.status != 'trashing')
+                   AND NOT EXISTS (SELECT 1 FROM files f
+                                   WHERE f.file_id = operation_queue.file_id AND f.status = 'trashing')"
+            ))?
+            .query_map(params![STOPPED_PARENT_TRASHED], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_>>()?;
+        let mut rearmed = 0;
+        for (op_id, file_id, create_file) in stopped {
+            if !rearm_conn(&tx, &op_id, now)? {
+                continue;
+            }
+            rearmed += 1;
+            if let (true, Some(file_id)) = (create_file, file_id.as_deref())
+                && tx.execute(
+                    "UPDATE files SET status = 'uploading'
+                     WHERE file_id = ?1 AND status = 'cloud_only' AND current_version <= 0 AND remote_updated_at <= 0",
+                    params![file_id],
+                )? == 1
+            {
+                record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
+            }
+        }
+        tx.commit()?;
+        Ok(rearmed)
+    }
+
+    /// `op` moved a file into a folder that went to the Trash before the server had the move, and the file's row went
+    /// with it: on the server the file is still where it was. The row goes back there (its placeholder is made again)
+    /// and the move is dropped. `false`: not such a move, or the file's own trash waits, or its old folder is not live;
+    /// nothing is written.
+    pub fn take_back_unsent_move(&self, op: &PendingOperation, now: i64) -> Result<bool> {
+        let metadata = op
+            .metadata_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .unwrap_or_default();
+        let (Some(file_id), Some(path), true) = (
+            op.file_id.as_deref(),
+            metadata["vacated_path"].as_str(),
+            op.kind == OperationKind::MoveFile && metadata["local_rename"] == serde_json::Value::Bool(true),
+        ) else {
+            return Ok(false);
+        };
+        let folder = metadata["vacated_parent_id"].as_str();
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let taken_back = tx.execute(
+            "UPDATE files SET path = ?3, parent_id = ?4, status = 'cloud_only'
+             WHERE file_id = ?1 AND parent_id = ?2 AND status = 'trashing' AND item_kind != 'folder'
+               AND (?4 IS NULL OR EXISTS (SELECT 1 FROM files f WHERE f.file_id = ?4 AND f.status != 'trashing'))
+               AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = ?1 AND q.kind = 'trash_file')
+               AND EXISTS (SELECT 1 FROM operation_queue q WHERE q.op_id = ?5 AND q.claim_id IS NULL)",
+            params![file_id, op.parent_id, path, folder, op.op_id],
+        )?;
+        if taken_back != 1 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
+        // Edits made after the move go where the file is; stopped ones are due again (their folder is live).
+        tx.execute(
+            "UPDATE operation_queue SET parent_id = ?3, updated_at = ?4 WHERE file_id = ?1 AND parent_id = ?2",
+            params![file_id, op.parent_id, folder, now],
+        )?;
+        let stopped: Vec<String> = tx
+            .prepare_cached("SELECT op_id FROM operation_queue WHERE file_id = ?1 AND last_error = ?2")?
+            .query_map(params![file_id, STOPPED_PARENT_TRASHED], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for op_id in stopped {
+            rearm_conn(&tx, &op_id, now)?;
+        }
+        record_file_change_conn(&tx, file_id, FpChangeKind::Reparented, op.parent_id.clone())?;
+        tx.commit()?;
+        Ok(true)
+    }
+}

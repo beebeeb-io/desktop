@@ -269,8 +269,9 @@ impl std::error::Error for ProtectedFolderRefused {
 }
 
 /// `resp` when it is a 2xx; a 409 whose body names `protected_folder` is a
-/// [`ProtectedFolderRefused`]; any other status is `error_for_status`'s error, as before.
-pub(super) async fn protected_folder_response(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; any other status is
+/// `error_for_status`'s error, as before.
+pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     let Some(status_error) = resp.error_for_status_ref().err() else {
         return Ok(resp);
     };
@@ -285,6 +286,9 @@ pub(super) async fn protected_folder_response(resp: reqwest::Response) -> anyhow
             .unwrap_or_default()
             .to_string();
         return Err(ProtectedFolderRefused { message, status_error }.into());
+    }
+    if body.get("error").and_then(|value| value.as_str()) == Some("parent_trashed") {
+        return Err(ParentTrashed { status_error }.into());
     }
     Err(status_error.into())
 }

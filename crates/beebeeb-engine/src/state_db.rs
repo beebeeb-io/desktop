@@ -735,6 +735,7 @@ mod ids;
 use ids::*;
 pub use ids::{LocalFileId, ServerFileId, VersionId};
 
+mod parent_trashed;
 mod reconcile;
 pub use reconcile::RECONCILE_UNITS_PER_TX;
 use reconcile::*;

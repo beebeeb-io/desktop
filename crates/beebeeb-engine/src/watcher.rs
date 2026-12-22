@@ -382,7 +382,7 @@ fn in_disabled_backup(
 
 /// 0.9.3: whether a folder may be made at `path` for something new in it, outside a scan pass (which has read the
 /// enabled backup folders already).
-fn may_make_folder(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) -> bool {
+pub(crate) fn may_make_folder(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) -> bool {
     let enabled = crate::config::DesktopConfig::load_for(bridge.identity)
         .ok()
         .map(|cfg| cfg.known_folder_backup.iter().cloned().collect());

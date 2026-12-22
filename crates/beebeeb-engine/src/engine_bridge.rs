@@ -125,6 +125,7 @@ mod local_classify;
 mod local_layout;
 mod trashed_place;
 mod parent_trashed;
+use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 pub(crate) use trashed_place::{ParentFolder, trash_landing};
 mod operations;

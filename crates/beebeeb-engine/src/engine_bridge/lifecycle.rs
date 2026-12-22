@@ -554,6 +554,24 @@ impl EngineBridge {
                     tracing::warn!(op_id = %op.op_id, "backup: the server refused a backup write as protected; dropped");
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // 0.9.3: its folder is in the Trash, so it was not sent: no attempt is of use until that changes. It
+                // stops as given up; `repair_ops_under_trashed` makes it due again.
+                Err(error) if engine_cause::<FolderInTrash>(&error).is_some() => {
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.max_attempts,
+                        now,
+                        Some(&error.to_string()),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    self.abandon_upload_after_give_up(&op).await;
+                    tracing::info!(op_id = %op.op_id, "a queued change stopped: its folder is in the Trash");
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
                     if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
                         log_queue_state_moved(&op.op_id, "protected");
@@ -653,12 +671,17 @@ impl EngineBridge {
                                 log_refused_upload(&op, attempts, class, false);
                             }
                             let next_retry_at = now.saturating_add(retry_delay_seconds(attempts));
+                            let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
+                                "the server refused it (409): the folder is in the Trash".to_string()
+                            } else {
+                                error.to_string()
+                            };
                             if !self.db.record_attempt_claimed(
                                 &op.op_id,
                                 &claimed.claim_id,
                                 attempts,
                                 next_retry_at,
-                                Some(&error.to_string()),
+                                Some(&why),
                             )? {
                                 log_queue_state_moved(&op.op_id, "attempt");
                                 continue;
@@ -790,6 +813,9 @@ impl EngineBridge {
         // LD-0113: a backup op runs the backup uploader only (`backup_upload.rs`).
         if claimed.origin == crate::state_db::OpOrigin::Backup {
             return self.upload_backup(claimed, post_complete_errors).await;
+        }
+        if claimed.write.is_none() && self.stops_under_trashed(op)? {
+            return Err(anyhow::Error::new(FolderInTrash).into());
         }
         match op.kind {
             OperationKind::PinTree => Ok(OpDone::Remove { release: None }),

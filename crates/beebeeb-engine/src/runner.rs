@@ -898,6 +898,14 @@ async fn run(
                         // gate keeps a ghost's children waiting), as before this pass existed. Only at a tick whose
                         // pull came back: `Ok` alone is also a swallowed `/sync/ops` failure (offline, a
                         // 5xx, a 401), which proves no token and leaves the rows the pass plans against stale.
+                        // 0.9.3: after the pull (it says which folders are in the Trash), and before the pass and the
+                        // queue step: a change whose folder is in the Trash gets the live folder of its name.
+                        #[cfg(target_os = "windows")]
+                        if tick.reached_server
+                            && let Err(error) = bridge.repair_ops_under_trashed(&sync_root, now_secs()).await
+                        {
+                            tracing::warn!(%error, "queued changes whose folder is in the Trash: not set right; next tick retries");
+                        }
                         let reconcile_started = std::time::Instant::now();
                         if tick.reached_server
                             && let Err(error) = bridge

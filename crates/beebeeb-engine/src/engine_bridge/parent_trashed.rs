@@ -29,8 +29,131 @@ pub struct StrandedOps {
     pub moved_back: usize,
 }
 
+/// Whether `op` makes a new item, as against a change of one the server has.
+fn makes_an_item(op: &PendingOperation) -> bool {
+    op.kind == OperationKind::CreateFolder
+        || operation_metadata(op).is_ok_and(|metadata| is_create_file_operation(&metadata))
+}
+
+/// A change in a folder shared with this account: never sent into a folder of its own instead.
+fn is_shared(op: &PendingOperation) -> bool {
+    operation_metadata(op).is_ok_and(|metadata| {
+        ["shared_root_id", "share_id"]
+            .iter()
+            .any(|field| metadata[*field].as_str().is_some_and(|id| !id.is_empty()))
+    })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl EngineBridge {
-    pub async fn repair_ops_under_trashed(&self, _sync_root: &Path, _now: i64) -> Result<StrandedOps, EngineError> {
-        Ok(StrandedOps::default())
+    /// Whether `op` must not be sent now: the folder it goes into is in the Trash here.
+    pub(super) fn stops_under_trashed(&self, op: &PendingOperation) -> Result<bool, EngineError> {
+        Ok(STOPS_UNDER_A_TRASHED_FOLDER
+            && matches!(
+                op.kind,
+                OperationKind::CreateFolder
+                    | OperationKind::UploadVersion
+                    | OperationKind::UploadFile
+                    | OperationKind::MoveFile
+            )
+            && self.db.folder_of_op_is_trashed(op)?)
+    }
+
+    /// The queued changes whose folder is in the Trash, set right where that is possible; run after a pull and before
+    /// the queue sends anything. What is on disk decides: a change whose item is still there, in a folder of the
+    /// trashed one's name, goes into the live folder of that name, which is made when there is none. One whose item is
+    /// gone from disk went with the trashed folder and stays stopped. A folder that was restored makes the changes
+    /// that stopped for it due again.
+    pub async fn repair_ops_under_trashed(&self, sync_root: &Path, now: i64) -> Result<StrandedOps, EngineError> {
+        let mut done = StrandedOps {
+            rearmed: self.db.rearm_ops_of_restored_folders(now)?,
+            ..StrandedOps::default()
+        };
+        let mut stranded = self.db.ops_under_trashed()?;
+        // A folder before what is in it, and a file's move before its later edits: both look at what the first one set.
+        stranded.sort_by_key(|(op, folder)| {
+            let depth = folder.as_deref().map_or(0, |path| path.trim_matches('/').matches('/').count());
+            (depth, op.kind != OperationKind::MoveFile)
+        });
+        for (op, trashed_folder) in stranded {
+            let Some(row) = op.file_id.as_deref().map(|id| self.db.get_file(id)).transpose()?.flatten() else {
+                continue;
+            };
+            if is_shared(&op) {
+                continue;
+            }
+            if row.status == FileStatus::Trashing {
+                if self.db.take_back_unsent_move(&op, now)? {
+                    done.moved_back += 1;
+                }
+                continue;
+            }
+            let Some(folder_id) = self.live_folder_for(sync_root, &op, trashed_folder.as_deref(), &row)? else {
+                continue;
+            };
+            // A session opened for the old folder is never completed there.
+            self.abandon_upload_after_give_up(&op).await;
+            if self.db.rehome_op(&op, &folder_id, now)? {
+                done.rehomed += 1;
+            }
+        }
+        if done.moved_back > 0 {
+            // The server's list says where those files are, or that they are in the Trash after all.
+            self.db.request_resnapshot()?;
+        }
+        if done != StrandedOps::default() {
+            tracing::info!(
+                rehomed = done.rehomed,
+                rearmed = done.rearmed,
+                moved_back = done.moved_back,
+                "queued changes whose folder is in the Trash were set right"
+            );
+        }
+        Ok(done)
+    }
+
+    /// The live folder `op` belongs in, made when only the trashed one has its name; `None`: there is none.
+    fn live_folder_for(
+        &self,
+        sync_root: &Path,
+        op: &PendingOperation,
+        trashed_folder: Option<&str>,
+        row: &FileEntry,
+    ) -> Result<Option<String>, EngineError> {
+        if op.kind != OperationKind::MoveFile && !makes_an_item(op) {
+            // An edit goes where its file is: the move before it was set right already, or the file was never in the
+            // trashed folder. A file that is in it on the server has nothing to be sent to.
+            let Some(parent) = row.parent_id.as_deref().filter(|parent| op.parent_id.as_deref() != Some(*parent)) else {
+                return Ok(None);
+            };
+            let live = self.db.get_file(parent)?.is_some_and(|row| row.status != FileStatus::Trashing);
+            return Ok(live.then(|| parent.to_string()));
+        }
+        let target = op.target_path.as_deref().unwrap_or_default().trim_matches('/');
+        let rel = match trashed_folder {
+            // A move names its item by the new name alone.
+            Some(folder) => format!(
+                "{}/{}",
+                folder.trim_matches('/'),
+                target.rsplit('/').next().unwrap_or_default()
+            ),
+            // The folder has no row any more: a create says where it goes, a move does not.
+            None if makes_an_item(op) => target.to_string(),
+            None => return Ok(None),
+        };
+        let Some(place) = Self::placeholder_path_under(sync_root, &rel) else {
+            return Ok(None);
+        };
+        if !std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_dir() == row.is_dir()) {
+            return Ok(None);
+        }
+        let may_make = |dir: &Path| crate::watcher::may_make_folder(self, sync_root, dir);
+        if !self.make_folders_above(sync_root, &place, &may_make) {
+            return Ok(None);
+        }
+        Ok(match self.parent_folder_of(sync_root, &place) {
+            ParentFolder::Live(folder_id) => Some(folder_id),
+            ParentFolder::Root | ParentFolder::Unknown | ParentFolder::Trashed => None,
+        })
     }
 }
