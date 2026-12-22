@@ -15,6 +15,8 @@ const KEY: &str = "trashed_rows_settled";
 const OWED: &str = "list_owed";
 const GIVEN_UP: &str = "given_up";
 
+/// The second the marks were made. What an older version left on disk was there before it.
+const SETTLED_AT: &str = "trashed_rows_settled_at";
 /// How often the owed list was asked for, counted before each request, so a process that dies of the list counts too. A
 /// try the server had no part in is taken back.
 const TRIES: &str = "trashed_rows_list_tries";
@@ -91,6 +93,10 @@ impl StateDb {
         tx.execute(
             "INSERT OR IGNORE INTO settling_trash (file_id) SELECT file_id FROM files WHERE status = 'trashing'",
             [],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, strftime('%s', 'now'))",
+            params![SETTLED_AT],
         )?;
         Self::request_resnapshot_conn(&tx)?;
         tx.commit()?;
@@ -189,6 +195,12 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let asks = Self::sync_state_i64(&conn, HEAL_ASKS)?.unwrap_or(0);
         Self::set_sync_state_i64(&conn, HEAL_NEXT_AT, now.saturating_add(wait_after(asks)))
+    }
+
+    /// The second [`Self::settle_trash_once`] made its marks. `None`: it made none.
+    pub fn trash_settled_at(&self) -> Result<Option<i64>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::sync_state_i64(&conn, SETTLED_AT)
     }
 
     /// Whether `file_id` was in the Trash when [`Self::settle_trash_once`] ran and the list that settles it is still
