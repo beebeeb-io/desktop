@@ -204,8 +204,8 @@ pub struct DesktopConfig {
 
     /// The owner tag of the account whose known-folder switches and answers the FILE also holds in the two fields 0.8.25
     /// reads (`known_folder_backup`, `known_folder_source`), so going back to that version keeps the backups on
-    /// (`config/backup_accounts.rs`, "Going back"). 0.8.25 drops this key when it saves: a file without it was written
-    /// by an older version.
+    /// (`config/backup_accounts.rs`, "Going back"). 0.9.3 and older drop this key when they save: a file without it was
+    /// written by an older version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_current: Option<String>,
 

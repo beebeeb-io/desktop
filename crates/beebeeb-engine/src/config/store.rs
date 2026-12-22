@@ -103,7 +103,7 @@ impl DesktopConfig {
         // A second, untyped read of the same text: only to see which keys the file really holds.
         if let Ok(raw) = toml::from_str::<toml::Table>(&s) {
             cfg.carry_old_notification_choices(&raw);
-            cfg.take_back_carried_backups(raw.contains_key("backup_current"), raw.contains_key("native_setup_done"));
+            cfg.take_back_carried_backups(&raw);
         }
         Ok(cfg)
     }

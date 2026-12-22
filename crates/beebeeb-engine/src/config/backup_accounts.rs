@@ -15,6 +15,8 @@
 //! lists too, and one entry of `known_folder_backup` ([`CARRY`]), which 0.8.25 keeps without reading it, holds what it
 //! would drop. A read takes both out again, so nothing else sees them. After a save by 0.8.25 (no `backup_current`), what
 //! that version left on stays on for its account, what it switched off is off, and the rest comes back from the carry.
+//! 0.9.1 to 0.9.3 do not write `backup_current` either, and keep more: 0.9.3 the switches per account, all three the
+//! chosen folders. What the version that wrote the file last keeps is newer than the carry, and stays as the file has it.
 //!
 //! Must not: hand an unowned or another account's switch or answer to a reader; write anything for an account whose
 //! user id is not known.
@@ -94,9 +96,15 @@ impl DesktopConfig {
         file
     }
 
-    /// The other way, right after a read. `ours`: this version wrote the file last (it has `backup_current`).
-    /// `native`: this version has opened on this PC and nothing older has saved since (it has `native_setup_done`).
-    pub(super) fn take_back_carried_backups(&mut self, ours: bool, native: bool) {
+    /// The other way, right after a read; `raw` is the file as it is.
+    pub(super) fn take_back_carried_backups(&mut self, raw: &toml::Table) {
+        let held = |key: &str| raw.contains_key(key);
+        // This version wrote the file last.
+        let ours = held("backup_current");
+        // 0.9.0 or later did: 0.8.25 drops this key when it saves.
+        let native = held("native_setup_done");
+        // One that keeps the switches per account did (0.9.3).
+        let per_account = held("backup_accounts") || held("backup_owner_unsure");
         let carried = self
             .known_folder_backup
             .iter()
@@ -111,6 +119,18 @@ impl DesktopConfig {
             return;
         };
         let keys = &mut self.known_folder_backup;
+        if per_account && !ours {
+            // What stands in the unowned lists for 0.8.25 and the account has itself is that copy; the account's own
+            // switch and answer hold. Anything else there has no owner yet, as ever.
+            if let Some(account) = self.backup_accounts.get(&carried.current) {
+                for key in &account.on {
+                    switch(keys, key, false);
+                }
+                self.known_folder_source.retain(|key, _| !account.source.contains_key(key));
+            }
+            self.backup_current = Some(carried.current).filter(|tag| !tag.is_empty());
+            return;
+        }
         if let Some(account) = carried.accounts.get_mut(&carried.current) {
             // Off now: 0.8.25 switched it off. What it switched on beside them has no owner yet, as ever.
             account.on.retain(|key| switch(keys, key, false));
@@ -126,7 +146,9 @@ impl DesktopConfig {
         carried.accounts.retain(|_, account| *account != AccountBackups::default());
         self.backup_accounts = carried.accounts;
         self.backup_owner_unsure = carried.unsure;
-        self.backup_chosen_folders = carried.chosen;
+        if !native && !held("backup_chosen_folders") {
+            self.backup_chosen_folders = carried.chosen;
+        }
         self.backup_current = Some(carried.current).filter(|tag| !tag.is_empty());
     }
 
