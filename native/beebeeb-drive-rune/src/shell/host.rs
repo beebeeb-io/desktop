@@ -1362,6 +1362,8 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if registry::dialog_group_for(&s.shell.app).is_none() && crate::ui::focus::cycle(ev, tx) {
         return true;
     }
+    let delete = trash_key(ev, cfg!(target_os = "macos")).filter(|_| list_in_front(s));
+    let ev = delete.as_ref().unwrap_or(ev);
     // A dialog in front takes the keys; the frame behind it gets none.
     let keys = match registry::dialog_group_for(&s.shell.app) {
         Some(dialog) => registry::dialog_frame(dialog).and_then(|frame| frame.on_key),
@@ -1371,6 +1373,29 @@ fn shell_keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some(keys) => keys(s, ev, tx),
         None => false,
     }
+}
+
+/// ⌘⌫, the Mac's Move to Trash, as the plain Delete the lists know. `None`: another key, or not a Mac. A text field never
+/// gets here with it (Rune's editor takes it, also when the field is empty), and a list's own handler leaves it to the
+/// shell (`frames::files::keys::goes_back`).
+fn trash_key(ev: &KeyEvent, mac: bool) -> Option<KeyEvent> {
+    let m = ev.mods;
+    let cmd_alone = m.cmd && !m.ctrl && !m.alt && !m.shift;
+    (mac && cmd_alone && ev.key == Key::Backspace).then(|| KeyEvent {
+        key: Key::Delete,
+        mods: rune::Mods::default(),
+    })
+}
+
+/// A list that takes Delete is what the window shows, with no dialog, name being typed, or open menu in front of it.
+/// An open file, Settings and the dialogs keep ⌘⌫ as it was pressed.
+fn list_in_front(s: &State) -> bool {
+    use registry::FrameGroup;
+    let list = matches!(
+        registry::group_for(&s.shell.app),
+        FrameGroup::Section(Section::Files | Section::Shared | Section::Photos | Section::Backups | Section::Trash)
+    );
+    list && s.shell.app.dialog().is_none() && !files_modal(s) && !crate::frames::account::switcher::is_open()
 }
 
 /// Something modal of the Files window is in front: its dialog, a name typed in a row, an open menu, a message.
