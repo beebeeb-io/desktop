@@ -121,6 +121,7 @@ mod chunk_frames;
 mod chunk_lanes; // Up to four chunk PUTs of one upload at once, committed in order.
 mod finder_create;
 mod finder_edit;
+mod finder_move;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
 pub(crate) use finder_edit::is_sealed_office;
 mod hydrate;
@@ -248,6 +249,7 @@ mod tests {
     mod app_rename_pull; // Fix-all 2, item 17: an app rename holds against the server's older rows.
     mod basics;
     mod conflicts;
+    mod finder_move;
     mod finder_queue;
     mod heal_2446;
     mod hydration;

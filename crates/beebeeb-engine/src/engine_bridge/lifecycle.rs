@@ -684,7 +684,8 @@ impl EngineBridge {
                     let refused_rename = !completed
                         && is_final_refusal(class, &error)
                         // mac-276: a 404 before the item's create has landed is "not yet": retried, never put back.
-                        && !(error_http_status(&error) == Some(404) && self.create_not_landed(&op));
+                        // A folder the server does not have yet is a 400.
+                        && !(matches!(error_http_status(&error), Some(400 | 404)) && self.create_not_landed(&op));
                     match failed_attempt_rule(class, stage) {
                         FailedAttemptRule::Pause(reason) => {
                             if !self.db.record_pause_claimed(

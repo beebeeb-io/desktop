@@ -626,11 +626,17 @@ pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
 pub mod fp_listing;
+// Items an earlier version listed without the right to be moved, told to Finder again.
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+mod fp_movable;
 // What this PC keeps, one query each (the native This PC and Sync pane).
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
 mod guide_mark;
 mod landing;
+// A rename or move made here that the server does not have yet: what waits for it, and its undo.
+mod local_moves;
+use local_moves::{moves_out_of_folder_wait_conn, save_move_waits_conn};
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;

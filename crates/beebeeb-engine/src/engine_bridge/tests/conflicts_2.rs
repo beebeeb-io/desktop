@@ -74,6 +74,7 @@ async fn the_alias_resolves_rename_move_item_thumbnail_and_hydrate() {
     // rename
     bridge.queue_file_provider_modify(rename(None, "renamed.txt")).unwrap();
     // move
+    seed_folder_row(&bridge, "3f2a9c1e-0000-4000-8000-0000000000f0", "Docs");
     bridge
         .queue_file_provider_modify(rename(Some("3f2a9c1e-0000-4000-8000-0000000000f0"), "renamed.txt"))
         .unwrap();

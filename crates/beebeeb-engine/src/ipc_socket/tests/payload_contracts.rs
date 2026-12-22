@@ -46,7 +46,7 @@ fn live_contract() -> crate::state_db::FileContractState {
 }
 
 #[test]
-fn test_1697_local_item_payload_grants_reparent_and_trash() {
+fn test_1697_local_item_payload_grants_reparent_and_no_trash() {
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     let entry = live_file_entry(FileStatus::Local);
@@ -61,10 +61,127 @@ fn test_1697_local_item_payload_grants_reparent_and_trash() {
     );
     assert_eq!(
         payload.capabilities & CAP_TRASH,
-        CAP_TRASH,
-        "a live item must advertise trashing, got {:#b}",
+        0,
+        "no trash bit: putting back from Finder's Trash is not built yet, got {:#b}",
         payload.capabilities
     );
+}
+
+/// An item with the permission bits a server list gives it, which is every real one: a drag moves it, whether it is on
+/// this Mac or online only, and folders too. The metadata version of each says so, the content version does not change.
+#[test]
+fn an_item_the_person_may_write_may_be_moved_and_no_other() {
+    use crate::state_db::{Namespace, PERMISSION_OWNER, PERMISSION_READ, PERMISSION_WRITE};
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let own = PERMISSION_READ | PERMISSION_WRITE | PERMISSION_OWNER;
+    let payload = |status: FileStatus, kind: ItemKind, bits, namespace: Namespace| {
+        let entry = FileEntry {
+            item_kind: kind.clone(),
+            ..live_file_entry(status)
+        };
+        db.upsert_file(&entry).unwrap();
+        db.set_file_contract_state(&crate::state_db::FileContractState {
+            permission_bits: bits,
+            item_kind: kind,
+            namespace,
+            ..live_contract()
+        })
+        .unwrap();
+        file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE)
+    };
+    let may_move = |payload: &FileProviderItemPayload| {
+        let may = payload.capabilities & CAP_REPARENT != 0;
+        let version = payload.metadata_version.as_deref().unwrap();
+        assert_eq!(version.ends_with(":movable"), may, "{version}");
+        assert_eq!(payload.capabilities & CAP_TRASH, 0);
+        may
+    };
+    for status in [FileStatus::Local, FileStatus::Uploading, FileStatus::CloudOnly] {
+        for kind in [ItemKind::File, ItemKind::Folder] {
+            assert!(
+                may_move(&payload(status.clone(), kind, own, Namespace::MyFiles)),
+                "{status:?}"
+            );
+        }
+    }
+    for status in [
+        FileStatus::Trashing,
+        FileStatus::Conflict,
+        FileStatus::Error,
+        FileStatus::Downloading,
+    ] {
+        assert!(
+            !may_move(&payload(status.clone(), ItemKind::File, own, Namespace::MyFiles)),
+            "{status:?}"
+        );
+    }
+    assert!(!may_move(&payload(
+        FileStatus::CloudOnly,
+        ItemKind::File,
+        PERMISSION_READ,
+        Namespace::MyFiles
+    )));
+    assert!(!may_move(&payload(
+        FileStatus::CloudOnly,
+        ItemKind::File,
+        own,
+        Namespace::SharedWithMe
+    )));
+
+    let readable = payload(FileStatus::CloudOnly, ItemKind::File, own, Namespace::MyFiles);
+    db.set_name_unreadable("1697-item", true).unwrap();
+    let entry = db.get_file("1697-item").unwrap().unwrap();
+    let unreadable = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+    assert!(!may_move(&unreadable), "its newest name could not be read");
+    assert_eq!(
+        unreadable.content_version, readable.content_version,
+        "nothing is downloaded again"
+    );
+    let listed = list_file_provider_items(&db, FP_ROOT_APPLE);
+    assert_eq!(
+        listed[0].capabilities, unreadable.capabilities,
+        "a listing says the same"
+    );
+    assert_eq!(listed[0].metadata_version, unreadable.metadata_version);
+}
+
+/// What the person did not change is taken from the row: another device's rename or move is not undone by a tag.
+#[test]
+fn a_modify_keeps_the_place_the_person_did_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    db.upsert_file(&live_file_entry(FileStatus::Local)).unwrap();
+    db.set_file_contract_state(&crate::state_db::FileContractState {
+        parent_id: Some("docs".into()),
+        ..live_contract()
+    })
+    .unwrap();
+    let kept = |name_changed, parent_changed| {
+        let mut target = crate::engine_bridge::FinderWriteTarget {
+            file_id: Some("1697-item".into()),
+            parent_id: Some("old-folder".into()),
+            filename: "old.txt".into(),
+            rel_path: None,
+            kind: crate::engine_bridge::FinderWriteItemKind::File,
+            contents_path: None,
+            content_type: None,
+            base_version_identifier: None,
+        };
+        keep_unchanged_place(&db, &mut target, name_changed, parent_changed);
+        (target.filename, target.parent_id.unwrap())
+    };
+    assert_eq!(
+        kept(None, None),
+        ("old.txt".into(), "old-folder".into()),
+        "an older extension"
+    );
+    assert_eq!(kept(Some(false), Some(false)), ("report.txt".into(), "docs".into()));
+    assert_eq!(
+        kept(Some(false), Some(true)),
+        ("report.txt".into(), "old-folder".into())
+    );
+    assert_eq!(kept(Some(true), Some(false)), ("old.txt".into(), "docs".into()));
 }
 
 #[test]
@@ -561,10 +678,28 @@ fn dm58_root_lists_empty_folders_and_rows_whose_contract_has_no_parent() {
         db.set_file_contract_state(&contract).unwrap();
     };
     add("empty-folder", "/testfolder", ItemKind::Folder, None, None);
-    add("stale-files-parent", "/Scaniverse 2026", ItemKind::Folder, Some("gone-folder"), None);
-    add("orphan", "/alright", ItemKind::Folder, Some("gone-folder"), Some("gone-folder"));
+    add(
+        "stale-files-parent",
+        "/Scaniverse 2026",
+        ItemKind::Folder,
+        Some("gone-folder"),
+        None,
+    );
+    add(
+        "orphan",
+        "/alright",
+        ItemKind::Folder,
+        Some("gone-folder"),
+        Some("gone-folder"),
+    );
     add("parent", "/real", ItemKind::Folder, None, None);
-    add("child", "/real/inner.txt", ItemKind::File, Some("parent"), Some("parent"));
+    add(
+        "child",
+        "/real/inner.txt",
+        ItemKind::File,
+        Some("parent"),
+        Some("parent"),
+    );
 
     let mut root: Vec<String> = list_file_provider_items(&db, FP_ROOT_APPLE)
         .into_iter()
@@ -572,6 +707,9 @@ fn dm58_root_lists_empty_folders_and_rows_whose_contract_has_no_parent() {
         .collect();
     root.sort();
     assert_eq!(root, vec!["empty-folder", "parent", "stale-files-parent"]);
-    let inner: Vec<String> = list_file_provider_items(&db, "parent").into_iter().map(|i| i.identifier).collect();
+    let inner: Vec<String> = list_file_provider_items(&db, "parent")
+        .into_iter()
+        .map(|i| i.identifier)
+        .collect();
     assert_eq!(inner, vec!["child"]);
 }

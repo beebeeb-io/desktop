@@ -319,7 +319,24 @@ impl EngineBridge {
         else {
             return Ok(ignored_finder_item(&target.filename));
         };
+        self.enqueue_placed(target, file_id, item_contract, old_path, new_path, true)
+    }
+
+    /// The op and the row's new place, for a change [`Self::queue_app_rename`] or `queue_finder_place` has checked.
+    /// `sends_name`: a move that keeps the name does not send it, so a rename made elsewhere meanwhile stays.
+    pub(super) fn enqueue_placed(
+        &self,
+        target: FinderWriteTarget,
+        file_id: String,
+        item_contract: Option<FileContractState>,
+        old_path: &str,
+        new_path: &str,
+        sends_name: bool,
+    ) -> anyhow::Result<FinderWriteOutcome> {
         let (kind, mut payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
+        if !sends_name && let Some(fields) = payload.as_object_mut() {
+            fields.remove("name_encrypted");
+        }
         let row = self.db.get_file(&file_id)?;
         payload["local_rename"] = serde_json::Value::Bool(true);
         // Where the item was, as `queue_local_rename_guarded` records it: a move of a subtree with foreign items is
@@ -382,7 +399,7 @@ impl EngineBridge {
     /// same parent (the row's or its contract's: live rows may leave `parent_id` empty) is a content
     /// edit; so is the same name with a parent this device does not know, which shows no change. A
     /// move is a different parent PATH.
-    fn refuse_protected_drive_change(
+    pub(super) fn refuse_protected_drive_change(
         &self,
         file_id: &str,
         target: &FinderWriteTarget,
@@ -577,11 +594,7 @@ impl EngineBridge {
             present_as = presented;
         }
         let Some(contents_path) = target.contents_path.clone() else {
-            return self.queue_finder_modify_from(target, contents).map(|outcome| FpWrite {
-                outcome,
-                token: None,
-                present_as,
-            });
+            return self.queue_finder_place(target, present_as);
         };
         let Some((file_id, item_contract)) =
             self.start_finder_modify(&target, crate::backup_protect::DriveGuard::Check)?

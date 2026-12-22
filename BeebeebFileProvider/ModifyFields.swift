@@ -14,9 +14,9 @@ extension FileProviderExtension {
     /// parent in the save's accept, so with the app this extension ships in, this is empty.
     /// An app from another build (one still running across an update) may not, and its old
     /// name would undo the rename on disk; pending, the system sends the field again instead.
-    /// A modify without contents reports nothing pending, as before: its reply describes the
-    /// item as it was until the server's change arrives, and a pending field would be sent
-    /// again until then.
+    /// A modify without contents reports nothing pending: the app gives the item its new place
+    /// before it answers, or names the place the item really has when it cannot be moved there
+    /// (a folder that is gone, or inside the item), and the system then puts it back there.
     static func modifyStillPendingFields(
         changedFields: NSFileProviderItemFields,
         hasContents: Bool,

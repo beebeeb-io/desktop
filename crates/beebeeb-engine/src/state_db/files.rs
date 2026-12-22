@@ -804,6 +804,11 @@ impl StateDb {
             params![file_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let name_unreadable: bool = tx.query_row(
+            "SELECT COALESCE(name_unreadable, 0) <> 0 FROM files WHERE file_id = ?1",
+            params![file_id],
+            |row| row.get(0),
+        )?;
         tx.commit()?;
         Ok(Some(ItemPresentation {
             contract,
@@ -811,6 +816,7 @@ impl StateDb {
             held_write_queued,
             unparked_finder_upload,
             parked_finder_upload,
+            name_unreadable,
             #[cfg(any(test, feature = "test-support"))]
             version_filled: _version_filled,
         }))

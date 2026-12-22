@@ -59,6 +59,8 @@ pub(super) struct ModifyRequest {
     pub(super) content_type: Option<String>,
     pub(super) base_version_identifier: Option<String>,
     pub(super) request_id: Option<RequestId>,
+    pub(super) name_changed: Option<bool>,
+    pub(super) parent_changed: Option<bool>,
 }
 
 #[cfg(test)]
@@ -102,6 +104,8 @@ mod tests {
             content_type: Some("text/plain".into()),
             base_version_identifier: Some("v1".into()),
             request_id: None,
+            name_changed: None,
+            parent_changed: None,
         };
         assert_eq!(request.file_id.as_str(), "file-42");
         assert!(request.parent_id.is_none());
