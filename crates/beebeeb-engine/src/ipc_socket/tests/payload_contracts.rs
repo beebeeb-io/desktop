@@ -268,10 +268,11 @@ fn an_eviction_changes_the_status_and_neither_the_date_nor_the_content_version()
     let entry = live_file_entry(FileStatus::Local);
     db.upsert_file(&entry).unwrap();
     db.set_file_contract_state(&live_contract()).unwrap();
-    db.mark_cached(&entry.file_id, "/cache/report", entry.size_bytes, 30).unwrap();
+    db.mark_cached(&entry.file_id, "/cache/report", entry.size_bytes, 30)
+        .unwrap();
     let before = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
 
-    let evicted = db.evict_unpinned_cache_until_under(0, 1_800_000_000).unwrap();
+    let evicted = db.evict_unpinned_cache_until_under(0).unwrap();
     assert_eq!(evicted, vec![entry.file_id.clone()]);
     let row = db.get_file(&entry.file_id).unwrap().unwrap();
     let after = file_entry_payload_for_db(&db, &row, FP_ROOT_APPLE);

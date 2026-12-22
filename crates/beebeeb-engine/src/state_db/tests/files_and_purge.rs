@@ -843,7 +843,7 @@ fn test_cache_eviction_preserves_pinned_and_uploading_files() {
 
     // Win-16: the figure counts the local files only (700 + 600), as the list the limit picks from: the uploading
     // file's 900 bytes are never counted against a limit that cannot free them. Freeing "old" is enough.
-    let evicted = db.evict_unpinned_cache_until_under(1_000, 50).unwrap();
+    let evicted = db.evict_unpinned_cache_until_under(1_000).unwrap();
     assert_eq!(evicted, vec!["old".to_string()]);
     assert_eq!(db.get_file("old").unwrap().unwrap().status, FileStatus::CloudOnly);
     assert_eq!(db.get_file("new").unwrap().unwrap().status, FileStatus::Local);
@@ -904,7 +904,7 @@ fn test_cache_eviction_keeps_the_file_date() {
     db.upsert_file(&row).unwrap();
     db.mark_cached("old", "/cache/old", 700, 30).unwrap();
 
-    let evicted = db.evict_unpinned_cache_until_under(0, 1_800_000_000).unwrap();
+    let evicted = db.evict_unpinned_cache_until_under(0).unwrap();
     assert_eq!(evicted, vec!["old".to_string()]);
     let row = db.get_file("old").unwrap().unwrap();
     assert_eq!(row.status, FileStatus::CloudOnly);
