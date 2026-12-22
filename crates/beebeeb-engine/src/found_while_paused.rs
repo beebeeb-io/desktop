@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 /// The folder next to the Beebeeb folder that kept items move into (plain hyphen, lead ruling (a) 1). Its name, by the
 /// lead's ruling on self-review F9 (2026-10-29), is true whether or not OneDrive or Dropbox syncs the folder it is made in.
-pub const KEPT_FOLDER_NAME: &str = "Beebeeb - not uploaded";
+pub const KEPT_FOLDER_NAME: &str = crate::sign_out::kept_names::BESIDE_FOLDER_NAME;
 
 /// What "Keep on this PC only" did, for Settings › Sync (`src/windows/foundWhilePaused.ts`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

@@ -38,7 +38,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
     sentences.dedup();
     assert_eq!(
         (titles.len(), sentences.len()),
-        (12, 12),
+        (15, 15),
         "one title and one sentence per kind"
     );
     for (kind, words) in Refused::ALL.iter().zip(&all) {
@@ -59,7 +59,9 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
             Refused::StopUnconfirmed => &[Action::Quit, Action::Close],
             Refused::UnsentFileOfAnotherAccount => &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount => &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close],
-            Refused::FolderMissing => &[
+            Refused::FilesFoundInFolder => &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close],
+            Refused::LostFolderKept { .. } => &[Action::ShowKept, Action::Close],
+            Refused::FolderMissing | Refused::LostFolderNotKept => &[
                 Action::MakeNewFolder,
                 Action::ChooseAnotherFolder,
                 Action::TryAgain,

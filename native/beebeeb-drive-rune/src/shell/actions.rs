@@ -127,6 +127,12 @@ pub trait EngineActions: Send + Sync {
     fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("choose another sync folder"))
     }
+    /// M11: the card about a lost folder's unsent changes opened: it is not shown again.
+    fn lost_folder_told(&self) {}
+    /// M11: open the folder those files were kept in. `Ok` means "asked".
+    fn show_kept_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("show the kept files"))
+    }
     /// The away lock's look at `seen`, as a job for a worker ([`AwayJob`]). `None`: this engine has no automatic
     /// lock (the fixture), and the shell asks nothing more.
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
@@ -196,6 +202,12 @@ pub trait ShellActions: Send + Sync {
     /// See [`EngineActions::choose_another_sync_folder`].
     fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("choose another sync folder"))
+    }
+    /// See [`EngineActions::lost_folder_told`].
+    fn lost_folder_told(&self) {}
+    /// See [`EngineActions::show_kept_folder`].
+    fn show_kept_folder(&self) -> Result<(), ActionError> {
+        Err(ActionError::NotBuilt("show the kept files"))
     }
     /// See [`EngineActions::away_job`].
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
@@ -291,6 +303,12 @@ impl ShellActions for HostActions {
     }
     fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
         self.engine.choose_another_sync_folder()
+    }
+    fn lost_folder_told(&self) {
+        self.engine.lost_folder_told();
+    }
+    fn show_kept_folder(&self) -> Result<(), ActionError> {
+        self.engine.show_kept_folder()
     }
     fn away_job(&self, seen: Away) -> Option<AwayJob> {
         self.engine.away_job(seen)

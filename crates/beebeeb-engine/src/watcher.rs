@@ -204,6 +204,9 @@ pub(crate) fn run_scan(
     // 0.9.3: folders left as they are while a trash of their name waits: asked again next pass, no change names them.
     let ask_again = std::cell::RefCell::new(Vec::<PathBuf>::new());
 
+    // S14: no file is queued either while the account's first list is owed; the full pass after it sends them.
+    let list_owed = first_list_owed(bridge);
+
     let mut on_dir =
         // on_dir (PRE-ORDER, parents before children): scaffold a server vault
         // folder for every directory that has no row yet, so a nested file
@@ -261,6 +264,10 @@ pub(crate) fn run_scan(
         // the key returns to the set and the next scan picks it back up.)
         if backup_disabled(file_path) {
             tracing::debug!("enumeration scan: skipped disabled backup file");
+            return;
+        }
+        if list_owed {
+            owe_full.set(true);
             return;
         }
 
@@ -398,7 +405,16 @@ pub(crate) fn may_make_folder(bridge: &EngineBridge, sync_root: &std::path::Path
 fn handle_settled_path(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     crate::windows_cf::upload_finalization::retry(bridge.db(), sync_root);
+    // S14: while the first list is owed the scan owes a full pass, which sends this file once the list is in.
+    if first_list_owed(bridge) {
+        return;
+    }
     let _ = dispatch_local_create(bridge, sync_root, path, "notify");
+}
+
+/// Whether the account's first file list has not landed yet: what is already on the server is not known.
+fn first_list_owed(bridge: &EngineBridge) -> bool {
+    matches!(bridge.db().get_sync_cursor(), Ok(None))
 }
 
 /// [`dispatch_local_create_verdict`]: `true` iff an upload was queued.

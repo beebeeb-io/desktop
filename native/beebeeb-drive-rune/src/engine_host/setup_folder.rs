@@ -113,16 +113,7 @@ pub fn start_now<E: SetupEngine>(engine: &E, name: &Mutex<Option<String>>, first
     match engine.start(folder.clone()) {
         Ok(SyncStart::Started) => {
             log("sync started");
-            first_run.note_started(&stamp);
-            if !named {
-                match engine.keep_folder(&folder) {
-                    Ok(_) => first_run.saved(),
-                    Err(_) => {
-                        first_run.note_unsaved(&stamp, folder);
-                        log("the sync folder could not be written to the settings");
-                    }
-                }
-            }
+            note_the_start(engine, first_run, &stamp, folder, named);
         }
         // A later start request writes a folder that was not saved.
         Ok(SyncStart::AlreadyRunning) => {
@@ -135,6 +126,40 @@ pub fn start_now<E: SetupEngine>(engine: &E, name: &Mutex<Option<String>>, first
         Ok(SyncStart::NoSession) => log("sync was not started: no session"),
         Err(refused) => log(format!("sync was not started: {}", refused.kind())),
     }
+}
+
+/// A start worked in `folder`: noted, and written to the settings when they do not name it (`named`).
+fn note_the_start<E: SetupEngine>(
+    engine: &E,
+    first_run: &FirstRun,
+    stamp: &super::Stamp,
+    folder: PathBuf,
+    named: bool,
+) {
+    first_run.note_started(stamp);
+    if !named {
+        match engine.keep_folder(&folder) {
+            Ok(_) => first_run.saved(),
+            Err(_) => {
+                first_run.note_unsaved(stamp, folder);
+                log("the sync folder could not be written to the settings");
+            }
+        }
+    }
+}
+
+/// S14: the start "Keep them aside" made worked: as [`start_now`] notes its own.
+pub fn note_started_in<E: SetupEngine>(engine: &E, first_run: &FirstRun, folder: PathBuf) {
+    let named = !matches!(engine.settings_folder(), Ok(None));
+    note_the_start(engine, first_run, &engine.stamp(), folder, named);
+}
+
+/// The folder the refused start asked for, picked as [`start_now`] picks it. BLOCKS (the settings are read).
+pub fn refused_folder<E: SetupEngine>(engine: &E, first_run: &FirstRun) -> PathBuf {
+    let named = engine.settings_folder().ok().flatten();
+    named
+        .or_else(|| first_run.chosen_for(&engine.stamp()))
+        .unwrap_or_else(|| engine.suggested_folder())
 }
 
 /// win-35 "Make a new folder", on the start worker: the folder the settings name is gone, so it is let go of (the
@@ -164,10 +189,14 @@ pub fn make_new_after_loss<E: SetupEngine>(engine: &E, name: &Mutex<Option<Strin
 }
 
 /// win-35 "Choose another folder", on a worker: the lost folder is let go of and the first run's folder step is
-/// due again, with its picker and its rule. Refused: nothing changes and a plain start follows.
+/// due again, with its picker and its rule. S14: a folder that is there, in which a new install found files, is let go
+/// of the same way. Refused: nothing changes and a plain start follows.
 pub fn choose_another_after_loss<E: SetupEngine>(engine: &E, name: &Mutex<Option<String>>, first_run: &FirstRun) {
     let released = match first_run.choosing(&engine.stamp()) {
-        Some(_turn) => engine.release_lost_folder(true),
+        Some(_turn) => match engine.release_lost_folder(true) {
+            Err(LostFolderRefused::NotLost) if engine.let_go_of_found_files() == Ok(true) => Ok(()),
+            released => released,
+        },
         None => Err(LostFolderRefused::Running),
     };
     match released {

@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use beebeeb_engine::app::{CredentialStores, Engine, SyncStartRefused};
+use beebeeb_engine::app::{CredentialStores, Engine, LostFolderWord, SyncStartRefused};
 use beebeeb_engine::engine_status::{EngineStatusView, State as Reported};
 use beebeeb_engine::signin::gate::GateState as EngineGate;
 use beebeeb_engine::sync_view::{Explorer, Start, SyncView};
@@ -56,6 +56,11 @@ impl StartWorker {
                 start();
             })
             .map(|_| true)
+    }
+
+    /// Whether a `start-sync` worker runs now.
+    pub fn busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     /// The folder's name for the start worker to keep.
@@ -164,6 +169,39 @@ pub fn sync_refusal(view: &SyncView, folder: Option<String>) -> Option<SyncOff> 
     })
 }
 
+/// The attempt number of the card that says what was kept from a lost folder: no start's.
+const KEPT_NOTICE: u64 = u64::MAX;
+
+/// M11: what `word` adds to the modal: the card that says what was kept (whatever the view says: the start that
+/// follows has its own turn), or, while the folder is still gone, that its changes could not be kept.
+pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWord>) -> Option<SyncOff> {
+    match word {
+        Some(LostFolderWord::Kept(kept)) => Some(SyncOff {
+            attempt: KEPT_NOTICE,
+            kind: Refused::LostFolderKept {
+                files: kept.files,
+                others: kept.others,
+                sealed: kept.sealed,
+            },
+            // The dated folder is in a folder whose name a person can look for.
+            folder: kept
+                .folder
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+        }),
+        Some(LostFolderWord::NotKept) => refusal.map(|off| match off.kind {
+            Refused::FolderMissing => SyncOff {
+                kind: Refused::LostFolderNotKept,
+                ..off
+            },
+            _ => off,
+        }),
+        None => refusal,
+    }
+}
+
 /// The engine's refusal in the modal's terms, one for one.
 pub fn refused_of(kind: SyncStartRefused) -> Refused {
     match kind {
@@ -174,6 +212,7 @@ pub fn refused_of(kind: SyncStartRefused) -> Refused {
         SyncStartRefused::OtherAccountsData => Refused::OtherAccountsData,
         SyncStartRefused::UnsentFileOfAnotherAccount => Refused::UnsentFileOfAnotherAccount,
         SyncStartRefused::LeftoverFilesOfAnotherAccount => Refused::LeftoverFilesOfAnotherAccount,
+        SyncStartRefused::FilesFoundInFolder => Refused::FilesFoundInFolder,
         SyncStartRefused::IdentityUnknown => Refused::IdentityUnknown,
         SyncStartRefused::StopUnconfirmed => Refused::StopUnconfirmed,
         SyncStartRefused::StopFinishing => Refused::StopFinishing,
