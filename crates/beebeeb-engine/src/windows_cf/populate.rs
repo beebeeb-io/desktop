@@ -493,10 +493,12 @@ impl Pass<'_> {
         }
         // 0.9.3: a live row in a folder that is in the Trash (its own row not settled yet) does not bring that folder
         // back in Explorer. Asked only when the folder is not there, so a pass over a synced tree looks nothing up.
+        // 0.9.4: nor one above it (a live folder in a trashed one: a move out of it that the server refused).
         if parent_dir != self.sync_root
             && self.listing(&parent_dir).is_none()
-            && let Some((folder, _)) = rel.rsplit_once('/')
-            && matches!(self.db.get_file_by_path(folder), Ok(Some(row)) if row.status == crate::state_db::FileStatus::Trashing)
+            && rel.rmatch_indices('/').any(|(at, _)| {
+                matches!(self.db.get_file_by_path(&rel[..at]), Ok(Some(row)) if row.status == crate::state_db::FileStatus::Trashing)
+            })
         {
             self.stats.skipped += 1;
             return None;

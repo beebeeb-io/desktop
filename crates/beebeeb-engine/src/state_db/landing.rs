@@ -1321,6 +1321,7 @@ impl StateDb {
             return Ok(FinderEnqueue::AcceptsClosed);
         }
         insert_operation_conn(&tx, op)?;
+        let mut trashed_before = Vec::new();
         match row {
             QueuedRow::Unchanged => {}
             QueuedRow::New { entry, parent_id } => {
@@ -1341,10 +1342,12 @@ impl StateDb {
                 super::removals::mark_trashing_conn(&tx, file_id)?;
             }
             QueuedRow::TrashedWithContents { file_id } => {
+                trashed_before = super::trash_fold::trashed_inside_conn(&tx, file_id)?;
                 super::removals::mark_subtree_trashing_conn(&tx, file_id)?;
             }
         }
         super::trash_fold::drop_trashes_inside_conn(&tx, op)?;
+        super::trash_fold::note_trashed_before_conn(&tx, op, trashed_before)?;
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }

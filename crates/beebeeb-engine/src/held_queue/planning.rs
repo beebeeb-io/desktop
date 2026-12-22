@@ -128,10 +128,15 @@ pub fn plan(
             }
             continue;
         }
-        let held = if ops
+        let others: Vec<&Op> = ops
             .iter()
-            .any(|op| op.file_id.as_deref() == Some(id) && op.op_id != create.op_id)
-        {
+            .filter(|op| op.file_id.as_deref() == Some(id) && op.op_id != create.op_id)
+            .collect();
+        // 0.9.4: deleted here before its create was sent: the create goes out and the trash follows it. Never folded
+        // into a twin: the trash would then take that folder, another device's. The server allows two of one name.
+        let only_trashed = !others.is_empty() && others.iter().all(|op| op.kind == "trash_file");
+        let twins = if only_trashed { Vec::new() } else { twins };
+        let held = if !others.is_empty() && !only_trashed {
             Some(&mut counts.held_acts_on_ghost)
         } else if by_path.of_op(create).is_some_and(|p| Some(p) != row_parent) {
             Some(&mut counts.held_parents_disagree)

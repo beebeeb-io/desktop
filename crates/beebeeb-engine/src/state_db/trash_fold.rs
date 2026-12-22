@@ -2,8 +2,13 @@
 //! folder. The server takes a folder and what is in it as one item only when nothing in it was trashed before, so a
 //! trash made in the sync folder waits a moment (`watcher/trash_hold.rs`), and a folder's trash takes the place of the
 //! trashes of what is in it that nobody sent yet.
+//!
+//! While it waits the delete can be taken back ([`StateDb::undo_unsent_trash`]): Ctrl+Z, a restore from the Recycle Bin,
+//! or a program that saves by delete and write.
 
+use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
+use std::collections::HashSet;
 
 /// The trashes that wait for the deletes to end: never tried, with a time to come. A trash that failed has an attempt.
 const HELD_TRASH_SQL: &str =
@@ -35,14 +40,15 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND (m.kind = 'move_file'
                      OR CASE WHEN json_valid(m.metadata_json)
                          THEN json_extract(m.metadata_json, '$.parent_changed') END = 1))";
+    // `CROSS JOIN` and `+` fix the plan: by `parent_id`, never all rows of the account once per item in the folder.
     tx.execute(
         &format!(
             "WITH RECURSIVE inside(file_id) AS (
                  SELECT f.file_id FROM files f
-                  WHERE f.parent_id = ?1 AND f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                  WHERE f.parent_id = ?1 AND +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
                  UNION
-                 SELECT f.file_id FROM inside JOIN files f ON f.parent_id = inside.file_id
-                  WHERE f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+                  WHERE +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
              )
              DELETE FROM operation_queue
               WHERE kind = 'trash_file' AND op_id != ?2 AND file_id != ?1
@@ -74,7 +80,259 @@ pub(super) fn trash_waits_for_its_create_conn(tx: &Connection, op: &PendingOpera
     )
 }
 
+/// What was in the Trash already in the folder `folder_id`, before its own delete marks the rest: each item (nothing of
+/// what is in it) and whether a trash of it was in the queue.
+pub(super) fn trashed_inside_conn(tx: &Connection, folder_id: &str) -> Result<Vec<(String, bool)>> {
+    tx.prepare_cached(
+        "WITH RECURSIVE inside(file_id, trashed) AS (
+             SELECT ?1, 0
+             UNION
+             SELECT f.file_id, f.status = 'trashing' FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+              WHERE inside.trashed = 0
+         )
+         SELECT file_id, EXISTS(SELECT 1 FROM operation_queue o
+                                 WHERE o.file_id = inside.file_id AND o.kind = 'trash_file')
+           FROM inside WHERE trashed = 1",
+    )?
+    .query_map(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// `before` ([`trashed_inside_conn`]) are items of their own in the Trash, but for those whose trash the folder's just
+/// took over: an undo of the folder's delete leaves them there, so the folder's trash `op` says which they are.
+pub(super) fn note_trashed_before_conn(
+    tx: &Connection,
+    op: &PendingOperation,
+    before: Vec<(String, bool)>,
+) -> Result<()> {
+    let mut own = Vec::new();
+    for (file_id, queued) in before {
+        if !queued || has_trash_conn(tx, &file_id)? {
+            own.push(file_id);
+        }
+    }
+    if !own.is_empty() {
+        tx.execute(
+            "UPDATE operation_queue SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.trashed_before', json(?2))
+              WHERE op_id = ?1",
+            params![op.op_id, serde_json::Value::from(own).to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+fn has_trash_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file')")?
+        .query_row(params![file_id], |row| row.get(0))
+}
+
+/// The rows in the Trash with `file_id`, itself last: not an item with a trash of its own, one of `before` (a JSON list
+/// of ids), or what is in either.
+fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<Vec<PrunedRow>> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "WITH RECURSIVE inside(file_id, depth) AS (
+                 SELECT ?1, 0
+                 UNION
+                 SELECT f.file_id, inside.depth + 1 FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+                  WHERE inside.depth < 512 AND +f.status = 'trashing' AND +f.namespace = 'my_files'
+                    AND NOT EXISTS (SELECT 1 FROM operation_queue o
+                                     WHERE o.file_id = f.file_id AND o.kind = 'trash_file')
+                    AND f.file_id NOT IN (SELECT value FROM json_each(?2))
+             ), once(id, depth) AS (SELECT file_id, MAX(depth) FROM inside GROUP BY file_id)
+             SELECT {PRUNED_ROW_COLUMNS} FROM once CROSS JOIN files ON files.file_id = once.id
+              WHERE files.status = 'trashing' ORDER BY once.depth DESC"
+        ))?
+        .query_map(params![file_id, before], pruned_row)?
+        .collect::<Result<Vec<_>>>()?;
+    with_places_conn(conn, rows)
+}
+
+/// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that nobody sent or tried yet, or the
+/// folder it was in is not live.
+fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
+    let before: Option<String> = conn
+        .prepare_cached(
+            "SELECT COALESCE(CASE WHEN json_valid(o.metadata_json)
+                                  THEN json_extract(o.metadata_json, '$.trashed_before') END, '[]')
+               FROM operation_queue o JOIN files f ON f.file_id = o.file_id
+              WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND f.status = 'trashing' AND f.namespace = 'my_files'
+                AND (COALESCE(f.parent_id, '') = ''
+                     OR EXISTS (SELECT 1 FROM files p WHERE p.file_id = f.parent_id AND p.status != 'trashing'))
+                AND NOT EXISTS (SELECT 1 FROM operation_queue t WHERE t.file_id = ?1 AND t.kind = 'trash_file'
+                                   AND (t.attempts != 0 OR t.claim_id IS NOT NULL OR t.claimed_at IS NOT NULL
+                                        OR t.paused_reason IS NOT NULL))
+              LIMIT 1",
+        )?
+        .query_row(params![file_id], |row| row.get(0))
+        .optional()?;
+    before.map(|before| rows_of_trash_conn(conn, file_id, &before)).transpose()
+}
+
+/// `row` is live again. `here`: its bytes are wholly on this PC, so a later change of it is an edit (a row that is only
+/// online is never looked at for one). A file with an upload in the queue is that upload's again.
+fn take_back_conn(conn: &Connection, row: &PrunedRow, here: bool) -> Result<()> {
+    let back = conn.execute(
+        "UPDATE files SET status = CASE
+             WHEN item_kind = 'folder'
+                 THEN CASE WHEN current_version <= 0 AND remote_updated_at <= 0 THEN 'local' ELSE 'cloud_only' END
+             WHEN (?2 OR (current_version <= 0 AND remote_updated_at <= 0))
+                  AND EXISTS (SELECT 1 FROM operation_queue o
+                               WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
+                                 AND o.write_id IS NULL AND o.origin != 'backup')
+                 THEN 'uploading'
+             WHEN ?2 THEN 'local' ELSE 'cloud_only' END
+         WHERE file_id = ?1 AND status = 'trashing'",
+        params![row.file_id, here],
+    )?;
+    if back == 1 {
+        // As `flip_out_of_trash_conn`: moved to the Trash again it is a new trash.
+        conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
+        record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+    }
+    Ok(())
+}
+
+/// The create, in the queue as `q`, was refused: by the account, for lack of permission or space, or it is out of tries.
+const REFUSED_CREATE_SQL: &str = "(COALESCE(q.paused_reason, '') IN ('permission', 'quota') OR q.attempts >= q.max_attempts
+      OR COALESCE(q.last_error, '') IN ('quota_exceeded', 'account_refused'))";
+
+/// The trash `op` waits for the create of an item the server never had, and that create is not on its way: both go, with
+/// the item's row and its staged copy, and nothing is sent. `false`: not so, nothing is written; the trash waits.
+///
+/// - Asked as the trash is claimed, so after the time in which an undo still finds the row.
+/// - A file: its create has no upload session, or was refused; never once its completion is recorded.
+/// - A folder: only one whose create was refused, or waits for a folder that is not made yet (so it was never sent). One
+///   whose answer was lost may be on the server and is waited for. And only when all that is in it is new and in the
+///   Trash too, with nothing else queued into it: a file moved out keeps the folder its create names.
+pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Result<bool> {
+    let Some(item) = op.file_id.as_deref().filter(|_| op.kind == OperationKind::TrashFile && !cfg!(target_os = "macos"))
+    else {
+        return Ok(false);
+    };
+    // The item first: for one the server has, what is in it is not read.
+    let new_here: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM files f WHERE f.file_id = ?1 AND f.status = 'trashing' AND f.namespace = 'my_files'
+                    AND f.current_version <= 0 AND f.remote_updated_at <= 0
+                    AND (f.item_kind != 'folder' OR EXISTS (
+                        SELECT 1 FROM operation_queue q WHERE q.file_id = f.file_id AND q.kind = 'create_folder'
+                           AND ({REFUSED_CREATE_SQL}
+                                OR EXISTS (SELECT 1 FROM operation_queue p
+                                            WHERE p.file_id = q.parent_id AND p.kind = 'create_folder')))))"
+        ),
+        params![item],
+        |row| row.get(0),
+    )?;
+    if !new_here {
+        return Ok(false);
+    }
+    const INSIDE: &str = "WITH RECURSIVE inside(file_id) AS (
+             SELECT ?1
+             UNION
+             SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+         )";
+    let kept: bool = tx.query_row(
+        &format!(
+            "{INSIDE}
+             SELECT EXISTS(SELECT 1 FROM inside CROSS JOIN files f ON f.file_id = inside.file_id
+                            WHERE NOT (f.status = 'trashing' AND f.namespace = 'my_files'
+                                       AND f.current_version <= 0 AND f.remote_updated_at <= 0))
+                 OR EXISTS(SELECT 1 FROM inside CROSS JOIN operation_queue q ON q.file_id = inside.file_id
+                            WHERE q.claim_id IS NOT NULL OR q.write_id IS NOT NULL OR q.origin = 'backup'
+                               OR q.kind NOT IN ('create_folder', 'upload_version', 'upload_file', 'rename_file',
+                                                 'move_file', 'trash_file')
+                               OR EXISTS (SELECT 1 FROM upload_resume r WHERE r.op_id = q.op_id
+                                             AND (r.completed_version IS NOT NULL OR NOT {REFUSED_CREATE_SQL})))
+                 OR EXISTS(SELECT 1 FROM inside CROSS JOIN operation_queue q ON q.parent_id = inside.file_id
+                            WHERE q.file_id IS NULL OR q.file_id NOT IN (SELECT file_id FROM inside))"
+        ),
+        params![item],
+        |row| row.get(0),
+    )?;
+    if kept {
+        return Ok(false);
+    }
+    let items: Vec<String> = tx
+        .prepare(&format!("{INSIDE} SELECT file_id FROM inside"))?
+        .query_map(params![item], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    for item in &items {
+        tx.execute(
+            "INSERT INTO staged_payloads(path, completed)
+             SELECT payload_path, 1 FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL
+             ON CONFLICT(path) DO UPDATE SET completed = 1",
+            params![item],
+        )?;
+        tx.execute(
+            "DELETE FROM upload_resume WHERE op_id IN (SELECT op_id FROM operation_queue WHERE file_id = ?1)",
+            params![item],
+        )?;
+        tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![item])?;
+        delete_file_conn(&tx, item)?;
+    }
+    tracing::info!(items = items.len(), "a delete of items that were never sent: removed from the queue, nothing is sent");
+    Ok(true)
+}
+
 impl StateDb {
+    /// The rows [`Self::undo_unsent_trash`] would bring back; `None`: it would do nothing.
+    pub fn rows_of_unsent_trash(&self, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
+        rows_to_take_back_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
+    }
+
+    /// The person took the delete of `file_id` back before its trash was sent: the trash leaves the queue and the item
+    /// is live again, a folder with what went with it. `here`: the files whose bytes are wholly on this PC. `false`:
+    /// nothing is written; the trash was tried or is being sent, was folded into a folder's, or its folder is not live.
+    pub fn undo_unsent_trash(&self, file_id: &str, here: &HashSet<String>) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
+            return Ok(false);
+        };
+        tx.execute(
+            "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'",
+            params![file_id],
+        )?;
+        for row in &rows {
+            take_back_conn(&tx, row, here.contains(&row.file_id))?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The server lists `file_id`, which went to the Trash here with its folder, in the folder `parent` (`None`: the top
+    /// level): it was moved out elsewhere before the trash reached the server, which left it alone. It is live again,
+    /// with what is in it. `false`: nothing is written; it has a trash or a move of its own that was not sent, `parent`
+    /// is not live here, or that is the folder it was in.
+    pub fn moved_out_of_the_trash(&self, file_id: &str, parent: Option<&str>) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let moved_out: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files f
+                            WHERE f.file_id = ?1 AND f.status = 'trashing' AND f.namespace = 'my_files'
+                              AND COALESCE(f.parent_id, '') != COALESCE(?2, ''))
+                AND (?2 IS NULL OR EXISTS (SELECT 1 FROM files p WHERE p.file_id = ?2 AND p.item_kind = 'folder'
+                                              AND p.status != 'trashing'))
+                AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = ?1
+                                   AND (o.kind IN ('trash_file', 'move_file')
+                                        OR CASE WHEN json_valid(o.metadata_json)
+                                            THEN json_extract(o.metadata_json, '$.parent_changed') END = 1))",
+            params![file_id, parent],
+            |row| row.get(0),
+        )?;
+        if !moved_out {
+            return Ok(false);
+        }
+        // Its entries went with the folder: only online. One that is still here is found by the look at the disk.
+        for row in rows_of_trash_conn(&tx, file_id, "[]")? {
+            take_back_conn(&tx, &row, false)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]). Returns how many.
     pub fn release_held_trashes(&self, now: i64) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
