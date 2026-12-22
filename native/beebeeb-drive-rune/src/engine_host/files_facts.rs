@@ -13,7 +13,7 @@
 //! When it reads: never from a draw. `counts` and `storage_split` only hand out what is held and note that it is
 //! wanted; [`Facts::pump`] (the window's poll, through `FilesSource::changes`) starts the read, on a worker: the
 //! first time it is wanted in a session, after a change this source made was answered, and when the engine's sync
-//! word changes (something synced). A read that fails keeps nothing and is tried again at the next of those.
+//! word changes (something synced), but not while files are on their way: the end of that is a change of word too. A read that fails keeps nothing and is tried again at the next of those.
 //!
 //! Whose: what is held carries the session AND the account it was read under. A look under another drops it, the
 //! sorts with it; an answer that lands under another is dropped.
@@ -167,7 +167,9 @@ impl<C: CredentialStores> Facts<C> {
             self.old = true;
         }
         self.word = word;
-        if here && self.old && !self.reading && self.wanted.replace(false) {
+        // Every row of the account is read for these: while files are on their way what is held stays drawn.
+        let midway = !changed && self.held.is_some() && word == Some(crate::ui::status_line::SYNCING);
+        if here && self.old && !midway && !self.reading && self.wanted.replace(false) {
             self.read(now);
         }
         drawn

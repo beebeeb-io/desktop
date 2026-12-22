@@ -275,6 +275,8 @@ pub trait PhotosSource {
     fn opened(&mut self) {}
     /// What this PC knows of the account changed (a sync check finished): read the library again.
     fn refresh(&mut self) {}
+    /// The same, said just before [`Self::opened`]: what is held is not fresh, however short ago it was read.
+    fn outdated(&mut self) {}
     /// The gate or the account changed: nothing of the earlier one is kept.
     fn forget(&mut self) {}
     /// Take in what arrived since the last call (the window's poll).

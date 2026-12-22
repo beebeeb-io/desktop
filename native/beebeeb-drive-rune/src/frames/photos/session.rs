@@ -65,7 +65,8 @@ pub struct Later {
     trashing: Vec<PhotoId>,
     /// How many answers of a selection's Keep are still to come: their failures are ONE message with a count.
     several: usize,
-    /// A sync check finished and the library is to be read again: waits while a menu or a dialog is open.
+    /// A sync check finished and the library is to be read again: waits while a menu or a dialog is open, and while
+    /// Photos is not on screen.
     reread_due: bool,
 }
 
@@ -627,12 +628,14 @@ pub fn after_a_check(s: &mut State) {
     reread_if_free(s);
 }
 
-/// The read a finished check asked for, when nothing is open over the library: no menu, no dialog (`after_a_check`,
-/// and every poll: a read that waited runs on the first poll after it closed).
+/// The read a finished check asked for, when the library is on screen and nothing is open over it: no menu, no dialog
+/// (`after_a_check`, and every poll: a read that waited runs on the first poll after it closed). It reads every row of
+/// the account, so with another section or no window on screen it waits: for the window to show, or for Photos to open.
 fn reread_if_free(s: &mut State) {
     let ready = s.shell.app.gate() == GateState::Ready;
+    let shown = s.sidebar_section == crate::ui::sidebar::SidebarSection::Photos && s.shell.main_is_shown();
     let ui = &mut s.photos;
-    if ui.later.reread_due && ready && ui.menu.is_none() && ui.dialog.is_none() {
+    if ui.later.reread_due && ready && shown && ui.later.was_open && ui.menu.is_none() && ui.dialog.is_none() {
         ui.later.reread_due = false;
         ui.source.refresh();
     }
@@ -704,6 +707,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         ui.later.seen = Some(gate);
     }
     if open && !ui.later.was_open {
+        if std::mem::take(&mut ui.later.reread_due) {
+            ui.source.outdated();
+        }
         ui.source.opened();
         changed = true;
     }
