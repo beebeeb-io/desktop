@@ -710,11 +710,7 @@ impl crate::engine_bridge::EngineBridge {
         let scope = self.owner_key_scope();
         scope.check()?;
         let dirty = self.db().dirty_shared_index_roots()?;
-        let pending = self
-            .db()
-            .list_owned_key_records()?
-            .iter()
-            .any(|r| r.pending_owner_wrap.is_some() && r.blocked_fingerprint.is_none());
+        let pending = self.db().has_pending_owner_wrap()?;
         if (pending || !dirty.is_empty()) && self.db().claim_owned_key_maintenance(now)? {
             let _ = self.retry_owner_adoptions().await;
             scope.check()?;
@@ -1033,7 +1029,7 @@ impl crate::engine_bridge::EngineBridge {
         let scope = self.owner_key_scope();
         let master = MasterKey::from_bytes(*self.api().master_key());
         let mut confirmed = 0;
-        for mut record in self.db().list_owned_key_records()? {
+        for mut record in self.db().list_pending_owner_wraps()? {
             scope.check()?;
             // A1b: an owner id never adopts. A persisted pre-L12 envelope is
             // cleared and never POSTed.

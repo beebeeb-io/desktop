@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// The records with a wrap that was not posted yet: the condition of `idx_owned_keys_pending_wrap`, word for word in
+/// every query that is to use it. `json_valid` first: `json_extract` fails on a damaged record, and an index that fails
+/// to build would keep state.db from opening.
+pub(super) const PENDING_WRAP_SQL: &str =
+    "CASE WHEN json_valid(record) THEN json_extract(record, '$.pending_owner_wrap') END IS NOT NULL";
+
 impl StateDb {
     /// One bounded maintenance pass per 30 seconds; account purge clears this clock.
     pub fn claim_owned_key_maintenance(&self, now: i64) -> Result<bool> {
@@ -207,9 +213,30 @@ impl StateDb {
         )?;
         Ok(())
     }
-    pub fn list_owned_key_records(&self) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
+    /// Whether a wrap waits to be posted and is not blocked: asked every tick, so of the index alone. A damaged record is
+    /// not one of them. It does not end the tick (reading them all did, on every tick, so nothing synced any more), and
+    /// it is not hidden: it still fails where that record is read ([`Self::get_owned_key_record`]).
+    pub fn has_pending_owner_wrap(&self) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare("SELECT record FROM owned_key_records")?;
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM owned_key_records WHERE {PENDING_WRAP_SQL}
+                  AND CASE WHEN json_valid(record) THEN json_extract(record, '$.blocked_fingerprint') END IS NULL)"
+            ),
+            [],
+            |row| row.get(0),
+        )
+    }
+    /// The records with a wrap that was not posted yet, the blocked ones too.
+    pub fn list_pending_owner_wraps(&self) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
+        self.owned_key_records_where(PENDING_WRAP_SQL)
+    }
+    pub fn list_owned_key_records(&self) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
+        self.owned_key_records_where("1")
+    }
+    fn owned_key_records_where(&self, condition: &str) -> Result<Vec<crate::owner_keys::OwnedKeyRecord>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!("SELECT record FROM owned_key_records WHERE {condition}"))?;
         let records = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>>>()?;

@@ -508,6 +508,12 @@ impl StateDb {
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
         // with the database locked, on 341,000 rows).
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;
+        // On every system: each tick asks whether a wrap waits (`has_pending_owner_wrap`), and read and parsed a record
+        // per item of the account for it. Normally empty.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_owned_keys_pending_wrap ON owned_key_records(file_id) WHERE {};",
+            super::custody::PENDING_WRAP_SQL
+        ))?;
         // Tasks 1888, 2226 (spec D7): `queue_hold_summary`'s `waiting_for_folder` group reads these two alone, so the
         // tray's poll stays inside task 2243's budget. The first holds only the folder creates; the second finds the
         // changes in a folder, and with `idx_files_parent_id` serves the reconcile pass's remaps (`REMAP_FILES_SQL`,
