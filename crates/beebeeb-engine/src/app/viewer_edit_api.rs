@@ -1080,7 +1080,13 @@ impl<C: CredentialStores> Engine<C> {
                     credentials.0.clone(),
                     *credentials.1,
                 ));
-                EngineBridge::new(self.identity, db.clone(), api)
+                // The runner's own pass requests: while a release waits for its pass, this sends nothing either.
+                EngineBridge::new(self.identity, db.clone(), api).with_resume(crate::runner::ResumeTicket {
+                    asked: self.acct.auth_resume_asked.clone(),
+                    done: self.acct.auth_resume_done.clone(),
+                    pass_wanted: self.acct.reconcile_pass_wanted.clone(),
+                    pass_served: self.acct.reconcile_pass_served.clone(),
+                })
             })
             .ok()?;
         Some((bridge, root))
