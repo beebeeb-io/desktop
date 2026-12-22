@@ -1007,7 +1007,7 @@ fn use_row(name: &str) -> (UseKind, &'static str) {
     }
 }
 
-/// Bytes in a size as `size_words` writes it ("234.4 MB", "940 bytes"); 0 when it is not one.
+/// Bytes in a size as `size_words` writes it ("234.4 MB", "940 B"); 0 when it is not one.
 fn words_bytes(words: &str) -> f64 {
     let mut parts = words.split_whitespace();
     let (Some(n), Some(unit)) = (parts.next(), parts.next()) else {
@@ -1018,7 +1018,7 @@ fn words_bytes(words: &str) -> f64 {
         "GB" => 1e9,
         "MB" => 1e6,
         "KB" => 1e3,
-        "bytes" => 1.0,
+        "B" => 1.0,
         _ => return 0.0,
     };
     n.replace(',', "").parse::<f64>().unwrap_or(0.0) * scale

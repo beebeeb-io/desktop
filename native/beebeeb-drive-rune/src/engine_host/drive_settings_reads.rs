@@ -312,22 +312,9 @@ pub(crate) fn cut_middle(path: &str) -> String {
     format!("{start}\u{2026}{end}")
 }
 
-/// "240 GB", "3.1 GB", "940 MB": decimal units, one decimal where it says something.
+/// "240 GB", "3.1 GB", "940 MB": the storage figure every page writes ([`crate::frames::global::source::size_words`]).
 pub(crate) fn size_words(bytes: i64) -> String {
-    let bytes = bytes.max(0) as f64;
-    let (value, unit) = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
-        .into_iter()
-        .find(|(size, _)| bytes >= *size)
-        .map_or((bytes, "bytes"), |(size, unit)| (bytes / size, unit));
-    if unit == "bytes" {
-        return format!("{} bytes", value as u64);
-    }
-    let rounded = (value * 10.0).round() / 10.0;
-    if rounded.fract() == 0.0 || rounded >= 1000.0 {
-        format!("{} {unit}", rounded.round() as u64)
-    } else {
-        format!("{rounded:.1} {unit}")
-    }
+    crate::frames::global::source::size_words(u64::try_from(bytes).unwrap_or(0))
 }
 
 /// The storage-limit rows' used figure: the limit counts in GiB (written "GB"), so used counts in the same unit.

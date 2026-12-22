@@ -840,7 +840,7 @@ fn sizes_counts_and_paths_read_as_the_board_writes_them() {
     assert_eq!(size_words(221_600_000_000), "221.6 GB");
     assert_eq!(size_words(940_000_000), "940 MB");
     assert_eq!(size_words(1_000 * GB), "1 TB");
-    assert_eq!(size_words(512), "512 bytes");
+    assert_eq!(size_words(512), "512 B");
     assert_eq!(count_words(3_140, "file", "files"), "3,140 files");
     assert_eq!(count_words(1, "item", "items"), "1 item");
     let long = "Backups/Invented-Laptop/Desktop/Screen recording 14 Oct.mov";
