@@ -771,7 +771,7 @@ impl EngineBridge {
         // A replacement writes under the pin and above the counter of the record the server holds
         // (read at this session's init); a create has only the local one.
         let (record, served_name) = match served {
-            Some((record, name)) => (record, name),
+            Some((record, name)) => (record, Some(name)),
             None => (local_record, None),
         };
         // The name is sealed under the item's own key; the writer takes the other copy.
@@ -849,12 +849,12 @@ impl EngineBridge {
                 .unwrap_or(0);
 
             // Audit S12: an edit that did not rename the file publishes the name the server has now, not the one of
-            // queue time. Read at this session's init, else here; a rename after init makes `complete` refuse, and the
-            // next attempt reads it again.
+            // queue time. Read at this session's init (not again when no name was readable then), else here; a rename
+            // after init makes `complete` refuse, and the next attempt reads it again.
             let current_name = if session.is_create || metadata["name_changed"].as_bool() != Some(false) {
                 None
-            } else if served_name.is_some() {
-                served_name
+            } else if let Some(read_at_init) = served_name {
+                read_at_init
             } else {
                 self.row_material(&self.api, &server_file_id, true).await?.2
             };
