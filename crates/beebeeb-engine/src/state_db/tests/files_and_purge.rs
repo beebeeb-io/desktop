@@ -893,6 +893,24 @@ fn test_disposable_cache_cleanup_candidates_skip_pinned_and_uploading_files() {
     );
 }
 
+/// A file the storage limit makes online-only keeps its own date: Files, date sort and Photos read it.
+#[test]
+fn test_cache_eviction_keeps_the_file_date() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_contract_row(&db, "old", "/Old.txt", None, FileStatus::Local, 700);
+    let mut row = db.get_file("old").unwrap().unwrap();
+    row.modified_at = 1_700_000_100;
+    db.upsert_file(&row).unwrap();
+    db.mark_cached("old", "/cache/old", 700, 30).unwrap();
+
+    let evicted = db.evict_unpinned_cache_until_under(0, 1_800_000_000).unwrap();
+    assert_eq!(evicted, vec!["old".to_string()]);
+    let row = db.get_file("old").unwrap().unwrap();
+    assert_eq!(row.status, FileStatus::CloudOnly);
+    assert_eq!(row.modified_at, 1_700_000_100);
+}
+
 /// Task 1538 finding 1 + 2: sign-out must purge EVERY queued operation
 /// (regardless of retry/paused state) and EVERY cached plaintext path
 /// (regardless of pin state), unlike `purge_backup_source_ops` (scoped to
