@@ -713,13 +713,16 @@ fn details_pane(hit: &Hit, d: &Details, t: &Theme) -> El {
                     ("share", "Share\u{2026}", &icons::SHARE),
                     t,
                 ))
-                .child(twice(
-                    "btn-version-history",
-                    action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
-                        .on_press(push(Intent::About("DW-0413", id))),
-                    ("versions", "Version history", &icons::VERSION_HISTORY),
-                    t,
-                )),
+                // A folder has no versions (its menu dims the item).
+                .children((hit.kind != Kind::Folder).then(|| {
+                    twice(
+                        "btn-version-history",
+                        action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
+                            .on_press(push(Intent::About("DW-0413", id))),
+                        ("versions", "Version history", &icons::VERSION_HISTORY),
+                        t,
+                    )
+                })),
         )
 }
 

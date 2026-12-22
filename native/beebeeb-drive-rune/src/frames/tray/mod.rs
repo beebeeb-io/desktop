@@ -17,7 +17,7 @@
 //! in the frame gate's scenes and in a run without an engine the board's fixture.
 
 mod commands;
-mod icons;
+pub(crate) mod icons;
 pub mod live;
 #[cfg(test)]
 mod live_tests;

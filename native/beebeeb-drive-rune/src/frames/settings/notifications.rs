@@ -224,7 +224,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 text: format!(
                     "Notifications are off. Turned off for Beebeeb in {}. {} shows none until they're on.",
                     super::source::settings_app(),
-                    beebeeb_engine::device_word_cap()
+                    beebeeb_engine::device_word_cap!()
                 ),
                 action: Some(open),
             },

@@ -338,7 +338,7 @@ impl State {
     /// The banner's button: "Opens where it is solved". The shell's route machine takes the
     /// places it has (Settings' Storage and Backups, Sync history); every one is kept as an intent.
     pub fn banner_action(&mut self) -> bool {
-        use crate::shell::app::{Event, Route, Section, SettingsPane};
+        use crate::shell::app::{Event, SettingsPane};
         // w31: Try again on a file list that could not be loaded: the engine gets it now.
         if matches!(self.global.banner(), Some((BannerKind::ListFailed, _))) {
             self.global.source.retry_list();
