@@ -175,7 +175,7 @@ impl EngineBridge {
                     if reason == DAMAGED
                         && let Err(error) = self.db.refused_edit_is_damaged(&edit.op_id)
                     {
-                        tracing::warn!(op_id = %edit.op_id, %error, "keep both: a damaged edit could not be marked; next look retries");
+                        tracing::warn!(op_id = %edit.op_id, %error, "keep both: a damaged edit could not be marked; next tick retries");
                     }
                     wait_after(&edit.op_id, reason);
                     later += 1;

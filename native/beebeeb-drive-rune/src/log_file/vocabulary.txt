@@ -624,7 +624,7 @@ launchagent
 layout
 ld-0105
 lease
-leaves
+leaves_its_share
 left
 leftover
 legacy
@@ -801,6 +801,7 @@ once
 one
 onedrive
 online
+online_only
 only
 op
 op-log
@@ -1003,6 +1004,7 @@ reactivation
 read
 read-only
 read_ms
+read_only
 readable
 reader
 reading
