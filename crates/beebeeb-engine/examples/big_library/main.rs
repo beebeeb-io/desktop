@@ -2,6 +2,10 @@
 //! (the runner's own loop: its 30 s tick, the heartbeat, the watcher, on Windows the Cloud Files folder) against a
 //! fake server on loopback that has no changes, lets it idle, and prints what each tick used.
 //!
+//! It starts the runner itself (`EngineRunner`), not through `app::Engine`: the sign-in's key derivation takes 256 MB
+//! once, which would hide the engine's own peak, and `Engine::open` pays the sign-outs an installed test app still owes
+//! the server (they are in Windows' credential store) to whatever server it was given, here the fake.
+//!
 //! ```sh
 //! cargo run --release --locked --config profile.release.debug-assertions=true --example big_library \
 //!     --features test-support -- --items 341000 --settle 8 --ticks 10
@@ -16,19 +20,20 @@
 
 mod library;
 mod meter;
+#[cfg(windows)]
+mod own_registry;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account_binding::Identity;
-use beebeeb_engine::app::{Engine, EngineConfig, SyncStart};
-use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::host::{ChannelHost, EngineEvent, HostMessage};
 use beebeeb_engine::identity::TEST;
-use beebeeb_engine::signin::memory_store::MemoryCredentials;
+use beebeeb_engine::runner::{AbortOutcome, AuthHealth, EngineRunner, ResumeTicket};
 use beebeeb_engine::state_db::StateDb;
 use beebeeb_engine::state_paths;
 use beebeeb_engine::test_api::fake_account::{FakeAccount, TEST_PHRASE, account_handler};
@@ -57,11 +62,10 @@ struct Args {
     dir: Option<PathBuf>,
     refused: bool,
     generate_only: bool,
-    even_beside_a_test_app: bool,
 }
 
 const USAGE: &str = "usage: big_library [--items N] [--settle N] [--ticks N] [--dir NEW_FOLDER] [--no-refused-names] \
-                     [--generate-only] [--even-beside-a-test-app]";
+                     [--generate-only]";
 
 fn args() -> Result<Args, Failure> {
     let mut args = Args {
@@ -71,7 +75,6 @@ fn args() -> Result<Args, Failure> {
         dir: None,
         refused: true,
         generate_only: false,
-        even_beside_a_test_app: false,
     };
     let mut given = std::env::args().skip(1);
     while let Some(arg) = given.next() {
@@ -83,7 +86,6 @@ fn args() -> Result<Args, Failure> {
             "--dir" => args.dir = Some(std::path::absolute(value()?)?),
             "--no-refused-names" => args.refused = false,
             "--generate-only" => args.generate_only = true,
-            "--even-beside-a-test-app" => args.even_beside_a_test_app = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -154,19 +156,6 @@ impl Drop for Scratch {
     }
 }
 
-/// Windows: the TEST identity's classes are one per user account, so this run would take them from an installed test
-/// app and remove them at its end. Refused while they name a program that is not a build's own (`target`).
-#[cfg(windows)]
-fn refuse_beside_a_test_app() -> Result<(), Failure> {
-    const KEY: &str = r"HKCU\Software\Classes\CLSID\{ecbe203e-9c20-4ba7-babf-bfc6dad89f0e}\LocalServer32";
-    let asked = std::process::Command::new("reg").args(["query", KEY, "/ve"]).output()?;
-    let said = String::from_utf8_lossy(&asked.stdout).to_lowercase();
-    if asked.status.success() && !said.contains(r"\target\") {
-        return Err("an installed test build of the app uses this user account; not run (--even-beside-a-test-app)".into());
-    }
-    Ok(())
-}
-
 /// When a tick began (its first request came in) and what the process had used by then.
 type TickStarts = Arc<Mutex<Vec<(Instant, Reading)>>>;
 type Routes = Arc<Mutex<BTreeMap<String, usize>>>;
@@ -208,12 +197,6 @@ fn run(args: &Args) -> Result<(), Failure> {
     if let Some(why) = TEST.refusal_on(std::env::consts::OS) {
         return Err(why.into());
     }
-    #[cfg(windows)]
-    if !args.even_beside_a_test_app {
-        refuse_beside_a_test_app()?;
-    }
-    #[cfg(not(windows))]
-    let _ = args.even_beside_a_test_app;
     let me = std::env::current_exe()?;
     // Next to the program: on the build machines that is the target folder, on a disk with room.
     let dir = match &args.dir {
@@ -224,6 +207,9 @@ fn run(args: &Args) -> Result<(), Failure> {
         return Err("--dir names a folder that is there already; it would be removed at the end".into());
     }
     std::fs::create_dir_all(&dir)?;
+    // Dropped after `scratch`, so the engine's classes are written and removed in this run's own key.
+    #[cfg(windows)]
+    let _own_registry = own_registry::OwnRegistry::new()?;
     let scratch = Scratch(dir.clone());
 
     // Another process makes the library, so its memory is not in this one's peak.
@@ -250,36 +236,36 @@ fn run(args: &Args) -> Result<(), Failure> {
     let account = Arc::new(account);
     // The account's user id is new in every process, so the owner is written here and not by the generator.
     StateDb::open(state_db(&dir))?.set_owner(&Identity::new(Some(&account.user_id), Some(&account.email)))?;
+    let token = account.session_token.clone();
     let (starts, routes) = (TickStarts::default(), Routes::default());
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let fake = FakeApi::start_on(listener, no_changes(account, starts.clone(), routes.clone()))?;
 
     state_paths::init_from_app_local_data_dir(&TEST, &dir.join("local"))?;
     let (host, messages) = ChannelHost::new(|| {});
-    let config = EngineConfig {
-        account_id: DesktopConfig::ensure_account_id_for(&TEST)?,
-        state_dir: state_paths::beebeeb_state_dir_for(&TEST)?,
-        api_base: fake.base.clone(),
-    };
-    let engine = Engine::open(&TEST, config, host, MemoryCredentials::default()).map_err(|e| format!("open: {e}"))?;
-    engine.restore();
-    engine
-        .sign_in_password(EMAIL, Zeroizing::new(PASSWORD.into()))
-        .map_err(|e| format!("sign in: {e:?}"))?;
-    engine
-        .unlock_with_phrase(Zeroizing::new(TEST_PHRASE.into()))
-        .map_err(|e| format!("unlock: {e:?}"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    meter::forget_peak();
     let base = meter::read();
-    println!("START signed in, engine off: private_mb={} handles={}", mb(base.private_bytes), base.handles);
+    println!("START engine off: private_mb={} handles={}", mb(base.private_bytes), base.handles);
     let started = Instant::now();
-    match engine.start_sync(sync_root(&dir)) {
-        Ok(SyncStart::Started) => {}
-        other => return Err(format!("the engine did not start: {other:?}").into()),
-    }
+    let runner = {
+        let _on = runtime.enter();
+        EngineRunner::spawn(
+            &TEST,
+            host,
+            fake.base.clone(),
+            sync_root(&dir),
+            Zeroizing::new(token),
+            Zeroizing::new([7; 32]),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AuthHealth::default()),
+            ResumeTicket::default(),
+        )
+    };
 
-    let measured = watch(args, &starts, &messages, started);
-    engine.stop();
-    drop(engine);
+    let measured = watch(args, &starts, &messages, &runner, started);
+    let stopped = runtime.block_on(runner.abort());
+    drop(runtime);
     let measured = measured?;
 
     let after = library::counts(&state_db(&dir))?;
@@ -293,6 +279,9 @@ fn run(args: &Args) -> Result<(), Failure> {
     if before != after || !work.is_empty() {
         return Err(format!("NOT IDLE: rows before {before:?}, after {after:?}, requests {work:?}").into());
     }
+    if !matches!(stopped, AbortOutcome::Stopped) {
+        return Err(format!("the engine did not end cleanly: {stopped:?}").into());
+    }
     println!("IDLE no row changed, nothing was sent or fetched");
     Ok(())
 }
@@ -300,88 +289,104 @@ fn run(args: &Args) -> Result<(), Failure> {
 /// One tick and the 30 s that belong to it: everything the process used until the next tick began.
 struct Tick {
     /// From the tick's first request to "the check is done" (the status the window shows).
-    check_ms: u64,
+    /// `None`: no check ended before the next tick.
+    check_ms: Option<u64>,
     /// From the tick's first request until the process went quiet: with the search index, which comes after the check.
     work_ms: u64,
     used: Reading,
+    /// The highest private memory since the engine started.
+    peak_bytes: u64,
 }
 
 fn mb(bytes: u64) -> u64 {
     bytes / 1_048_576
 }
 
+/// When, after `from`, the process went quiet: the last busy look before [`QUIET_LOOKS`] quiet ones. `None`: never.
+fn quiet_after(from: Instant, looks: &[(Instant, bool)]) -> Option<Instant> {
+    let (mut busy_at, mut quiet) = (from, 0);
+    for (at, busy) in looks.iter().filter(|(at, _)| *at > from) {
+        (busy_at, quiet) = if *busy { (*at, 0) } else { (busy_at, quiet + 1) };
+        if quiet == QUIET_LOOKS {
+            return Some(busy_at);
+        }
+    }
+    None
+}
+
 fn watch(
     args: &Args,
     starts: &TickStarts,
     messages: &std::sync::mpsc::Receiver<HostMessage>,
+    runner: &EngineRunner,
     started: Instant,
 ) -> Result<Vec<Tick>, Failure> {
     let mut ticks = Vec::new();
     let mut last_check = None;
-    let (mut from, mut index) = (None::<(Instant, Reading)>, 0usize);
-    let (mut checked, mut done, mut quiet) = (None::<Instant>, None::<Instant>, 0u32);
-    let (mut busy_at, mut cpu) = (Instant::now(), meter::cpu_ms());
-    let mut next_look = Instant::now() + LOOK;
+    let mut from = None::<(Instant, Reading)>;
+    let mut index = 0usize;
+    // Since the current tick began: when a check was done, and whether the process was busy at each look.
+    let (mut checks, mut looks) = (Vec::<Instant>::new(), Vec::<(Instant, bool)>::new());
+    let (mut looked, mut cpu, mut peak) = (Instant::now(), meter::cpu_ms(), 0u64);
     loop {
-        match messages.recv_timeout(next_look.saturating_duration_since(Instant::now())) {
+        match messages.recv_timeout((looked + LOOK).saturating_duration_since(Instant::now())) {
             Ok(HostMessage::Event(EngineEvent::Status(status))) => {
-                if status.status.last_tick_ok_at.is_some() && status.status.last_tick_ok_at != last_check {
-                    last_check = status.status.last_tick_ok_at;
-                    checked.get_or_insert(Instant::now());
+                let ok_at = status.status.last_tick_ok_at;
+                if ok_at.is_some() && ok_at != last_check {
+                    last_check = ok_at;
+                    checks.push(Instant::now());
                 }
-                continue;
             }
-            Ok(_) => continue,
+            Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("the engine ended by itself".into()),
         }
         let now = Instant::now();
+        if now - looked < LOOK {
+            continue;
+        }
         let used = meter::cpu_ms();
         // Busy: at least half a core since the last look (Windows counts CPU in steps of about 16 ms).
-        if used - cpu >= (now - (next_look - LOOK)).as_millis() as u64 / 2 {
-            (busy_at, quiet) = (now, 0);
-        } else {
-            quiet += 1;
-        }
-        (cpu, next_look) = (used, now + LOOK);
-        if let (Some(checked), None) = (checked, done)
-            && quiet >= QUIET_LOOKS
-        {
-            done = Some(busy_at.max(checked));
-        }
+        looks.push((now, (used - cpu) * 2 >= (now - looked).as_millis() as u64));
+        (looked, cpu) = (now, used);
+        peak = peak.max(meter::peak_now());
 
-        let next = starts.lock().expect("tick starts").get(index).copied();
-        let Some(next) = next else {
-            let since = from.map_or(started, |(at, _)| at);
-            if since.elapsed() > NO_TICK {
+        let Some(next) = starts.lock().expect("tick starts").get(index).copied() else {
+            if !runner.is_running() {
+                return Err("the engine ended by itself".into());
+            }
+            if from.map_or(started, |(at, _)| at).elapsed() > NO_TICK {
                 return Err("no tick came: is the engine paused or stuck?".into());
             }
             continue;
         };
         if let Some((at, had)) = from {
-            let ms = |end: Option<Instant>| end.map_or(0, |end| end.saturating_duration_since(at).as_millis() as u64);
+            let check = checks.iter().copied().find(|check| *check >= at && *check < next.0);
+            // Never quiet before the next tick: it worked all the time in between.
+            let quiet = quiet_after(check.unwrap_or(at), &looks).unwrap_or(next.0);
+            let ms = |end: Instant| (end - at).as_millis() as u64;
             let tick = Tick {
-                check_ms: ms(checked),
-                // Never quiet before the next tick: it worked all the time in between.
-                work_ms: ms(done.or(Some(next.0))),
+                check_ms: check.map(ms),
+                work_ms: ms(quiet),
                 used: Reading {
                     read_calls: next.1.read_calls - had.read_calls,
                     read_bytes: next.1.read_bytes - had.read_bytes,
                     cpu_ms: next.1.cpu_ms - had.cpu_ms,
                     ..next.1
                 },
+                peak_bytes: peak,
             };
             println!(
-                "tick={index}{} every_s={:.1} check_ms={} work_ms={} cpu_ms={} read_calls={} read_mb={} private_mb={} peak_mb={} handles={}",
+                "tick={index}{} every_s={:.1} check_ms={} work_ms={} cpu_ms={} read_calls={} read_mb={:.1} private_mb={} peak_mb={} handles={}",
                 if index <= args.settle { " settling" } else { "" },
                 (next.0 - at).as_secs_f64(),
-                tick.check_ms,
+                tick.check_ms.map_or("none".into(), |ms| ms.to_string()),
                 tick.work_ms,
                 tick.used.cpu_ms,
                 tick.used.read_calls,
-                mb(tick.used.read_bytes),
+                tick.used.read_bytes as f64 / 1_048_576.0,
                 mb(tick.used.private_bytes),
-                mb(tick.used.peak_bytes),
+                mb(tick.peak_bytes),
                 tick.used.handles,
             );
             if index > args.settle {
@@ -393,7 +398,9 @@ fn watch(
         if ticks.len() == args.ticks {
             return Ok(ticks);
         }
-        (from, checked, done, quiet) = (Some(next), None, None, 0);
+        checks.retain(|check| *check >= next.0);
+        looks.retain(|(at, _)| *at >= next.0);
+        from = Some(next);
         index += 1;
     }
 }
@@ -413,14 +420,14 @@ fn summary(args: &Args, ticks: &[Tick]) {
         std::env::consts::OS,
         args.items,
         ticks.len(),
-        middle(ticks, |t| t.check_ms),
+        middle(ticks, |t| t.check_ms.unwrap_or(u64::MAX)),
         middle(ticks, |t| t.work_ms),
         middle(ticks, |t| t.used.cpu_ms),
         cpu as f64 / 1000.0,
         middle(ticks, |t| t.used.read_calls),
         mb(middle(ticks, |t| t.used.read_bytes)),
         mb(last.private_bytes),
-        mb(last.peak_bytes),
+        mb(ticks[ticks.len() - 1].peak_bytes),
         last.handles,
         last.handles as i64 - first.handles as i64,
         mb(last.private_bytes) as i64 - mb(first.private_bytes) as i64,
