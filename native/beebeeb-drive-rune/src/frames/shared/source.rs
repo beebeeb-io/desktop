@@ -145,6 +145,7 @@ pub struct LinkShare {
     /// "Expires in 12 days", "Expired 3 Oct"
     pub line: String,
     pub expired: bool,
+    pub has_password: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,6 +534,7 @@ impl BoardShared {
             kind,
             line: line.into(),
             expired,
+            has_password: line.ends_with("with password"),
         };
         let request = |id: &str, title: &str, line: &str, state| Request {
             id: id.into(),

@@ -29,8 +29,10 @@ use beebeeb_core::item_id::{ItemClass, item_class};
 use beebeeb_core::kdf::{FileKey, MasterKey};
 use beebeeb_core::auth_flow::Method;
 use beebeeb_core::share_flow::link::{
-    CreateLink, LinkOptions, LinkStep, MAX_EXPIRES_IN_HOURS, MIN_PASSPHRASE_LEN, open_link_file_key, rebuild_link,
+    CreateLink, LinkOptions, LinkStep, MAX_EXPIRES_IN_HOURS, open_link_file_key, rebuild_link,
 };
+/// The shortest password a link takes, in characters after trim (core's).
+pub use beebeeb_core::share_flow::link::MIN_PASSPHRASE_LEN;
 use beebeeb_core::share_flow::{self, ShareFlowError};
 use serde_json::Value;
 use zeroize::Zeroizing;

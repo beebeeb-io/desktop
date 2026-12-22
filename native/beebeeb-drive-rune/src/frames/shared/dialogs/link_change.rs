@@ -2,7 +2,7 @@
 //!
 //! Expiry: Day, Week, Month or Never, as Files' Share dialog words them; one press sends the change and closes the
 //! card (an answer Beebeeb refused is said over the lists, by the source's notice). Password: a secure field (set or
-//! change; Remove password takes it off). The field is wiped when the card closes, however it closes, and the window
+//! change; Remove password, for a link that has one, takes it off; Save waits for the shortest password core takes). The field is wiped when the card closes, however it closes, and the window
 //! is kept out of screen captures while it shows ([`shows_secret`], checked in `shell::host`).
 //!
 //! Must not: draw, log or keep a typed password beyond the press that sends it.
@@ -14,6 +14,7 @@ use crate::frames::files::actions_data::LinkExpiry;
 use crate::frames::shared::parts::controls::{ButtonKind, ButtonSize, button_keyed, button_md};
 use crate::frames::shared::source::LinkEdit;
 use crate::theme::tokens::Theme;
+use beebeeb_engine::app::share_link_api::MIN_PASSPHRASE_LEN;
 use rune::{El, Tx, col, row};
 use zeroize::Zeroizing;
 
@@ -97,33 +98,38 @@ fn password_card(s: &State, has_password: bool, t: &Theme) -> El {
     );
     let note = crate::ui::kit::label(
         "link-password-note",
-        "Anyone with the link needs it to open the file.",
+        format!("Anyone with the link needs it to open the file. At least {MIN_PASSPHRASE_LEN} characters."),
         kit::NOTE,
         t.text_secondary,
     )
     .w_full();
-    let ready = !edit.text.trim().is_empty();
+    let ready = long_enough(&edit.text);
     let save_btn = if ready {
         button_keyed("btn-save-password".into(), "Save", ButtonKind::Amber, ButtonSize::Medium, None, t)
             .on_press_tx(|s: &mut State, _tx: &mut Tx| save(s))
     } else {
         button_keyed("btn-save-password".into(), "Save", ButtonKind::Outline, ButtonSize::Medium, None, t)
     };
-    let remove = button_keyed(
-        "btn-remove-password".into(),
-        "Remove password",
-        ButtonKind::GhostDanger,
-        ButtonSize::Medium,
-        None,
-        t,
-    )
-    .on_press_tx(|s: &mut State, _tx: &mut Tx| remove(s));
-    let foot = row().center_y().justify_end().children(vec![
-        remove,
-        save_btn,
-        button_md("Cancel", ButtonKind::Outline, None, t).on_press_tx(dismiss),
-    ]);
+    let mut buttons = vec![save_btn, button_md("Cancel", ButtonKind::Outline, None, t).on_press_tx(dismiss)];
+    if has_password {
+        let remove = button_keyed(
+            "btn-remove-password".into(),
+            "Remove password",
+            ButtonKind::GhostDanger,
+            ButtonSize::Medium,
+            None,
+            t,
+        )
+        .on_press_tx(|s: &mut State, _tx: &mut Tx| remove(s));
+        buttons.insert(0, remove);
+    }
+    let foot = row().center_y().justify_end().children(buttons);
     kit::card("link-change", WIDTH, Some(kit::title(title, t)), vec![note, field], foot, t)
+}
+
+/// Whether a link takes this password.
+fn long_enough(typed: &str) -> bool {
+    typed.trim().chars().count() >= MIN_PASSPHRASE_LEN
 }
 
 /// Send what is typed as the link's password; the field is wiped at once and the card closes.
@@ -133,7 +139,7 @@ fn save(s: &mut State) {
     };
     let ui = &mut s.frames.shared;
     let typed = Zeroizing::new(ui.fields.link_password.text.clone());
-    if typed.trim().is_empty() {
+    if !long_enough(&typed) {
         return;
     }
     ui.source.change_link(&share_id, LinkEdit::Password(Some(typed)));

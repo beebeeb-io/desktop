@@ -866,6 +866,7 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
                 name: link.name,
                 line,
                 expired,
+                has_password: link.has_password,
             }
         })
         .collect();
