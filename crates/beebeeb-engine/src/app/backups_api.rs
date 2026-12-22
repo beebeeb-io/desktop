@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{CredentialStores, Engine, LocalStateRefused};
-use crate::app::bindings::backup_folders::{owner_tag, switch_on_refusal};
+use crate::app::bindings::backup_folders::{owner_tag, record_the_askers_id, switch_on_refusal};
 use crate::backup::kfm::{self, KnownFolderPaths, SourceResolution};
 use crate::backup::sources::ChosenFolder;
 use crate::config::{DesktopConfig, KnownFolderSource};
@@ -65,7 +65,8 @@ pub struct BackupFolderRow {
     pub items: Option<u64>,
     /// When its last pass ran (server clock, milliseconds); `None` before its first.
     pub last_pass_at_ms: Option<i64>,
-    /// Why the backup turned itself off, in core's words (`backup_stop_words`); `Some` only while it is stopped.
+    /// Why the backup is off when the person did not switch it off: core's words (`backup_stop_words`) while it is
+    /// stopped, or [`OWNER_UNSURE`] while it is `Off` for that reason. `None` otherwise.
     pub stop_words: Option<String>,
     /// Files, bytes and skipped folders from its last completed scan (LD-130); `None` before the first pass since
     /// the app started.
@@ -81,6 +82,9 @@ impl BackupFolderRow {
         )
     }
 }
+
+/// Why a known folder an older version backed up is off: more than one account may have turned it on (S13).
+pub const OWNER_UNSURE: &str = "Beebeeb can't tell which account turned it on";
 
 /// What the Backups section reads about this computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -332,6 +336,11 @@ impl<C: CredentialStores> Engine<C> {
             kfm::known_folder_paths,
             count,
         );
+        for row in &mut overview.folders {
+            if row.state == FolderState::Off && config.backup_owner_unsure_for(asker.as_ref(), &row.key) {
+                row.stop_words = Some(OWNER_UNSURE.to_string());
+            }
+        }
         overview
             .folders
             .extend(chosen_rows(&chosen, &on, &state, count));
@@ -363,6 +372,9 @@ impl<C: CredentialStores> Engine<C> {
         // A known folder's switch is this account's: without its user id nothing is read as its or written (S13).
         if known_folder_by_key(key).is_some() && asker.as_ref().and_then(owner_tag).is_none() {
             return Err(BackupsError::Refused(LocalStateRefused::IdentityUnknown));
+        }
+        if let (Some(handle), Some(asker)) = (&handle, &asker) {
+            record_the_askers_id(handle, asker)?;
         }
         switch_in_order(
             on,
