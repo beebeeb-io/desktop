@@ -120,7 +120,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let open = is_open(s) && !files_busy(s) && gate_open;
     let typed = s.search.text.trim().to_string();
     let ui = &mut s.frames.find;
-    let mut changed = false;
+    let mut changed = actions::end_notice(ui);
     if ui.seen.as_ref() != Some(&gate) {
         if ui.seen.is_some() {
             ui.source.forget();

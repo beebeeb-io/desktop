@@ -139,6 +139,11 @@ pub fn notice(s: &State) -> Option<&str> {
         .map(|(words, _)| words.as_str())
 }
 
+/// The notice's time is over: it goes. `true`: it was there.
+pub(super) fn end_notice(ui: &mut super::SearchUi) -> bool {
+    ui.notice.take_if(|(_, at)| at.elapsed() >= NOTICE_FOR).is_some()
+}
+
 fn share(s: &mut State, tx: &mut Tx, id: &str) -> bool {
     let Some(item) = item_of(s, id) else { return false };
     s.frames.find.menu = None;
