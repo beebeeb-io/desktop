@@ -764,7 +764,11 @@ pub fn sync(s: &mut State) {
 /// The update's button: with something unsaved in the window it asks first (the one unsaved-changes question), and
 /// the answer presses on.
 pub(crate) fn press_update_asking(s: &mut State, press: source::Press) {
-    use crate::frames::viewers::unsaved_guard::{Then, ask};
+    use crate::frames::viewers::unsaved_guard::{Then, ask, holds};
+    // Nothing typed is offered for dropping for an update that would be refused anyway.
+    if press != source::Press::Wait && holds(s) && s.settings.source.update_refused_before_asking() {
+        return;
+    }
     if press != source::Press::Wait && ask(s, Then::Update) {
         return;
     }

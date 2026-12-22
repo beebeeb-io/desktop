@@ -91,14 +91,17 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 pub const NOT_A_RELEASE: &str = "This build is not a release, so it takes no updates.";
 pub const NO_UPDATER: &str = "The updater did not start. Restart Beebeeb to check for updates.";
 pub const NOT_CHECKED: &str = "Not checked yet.";
-pub const CHANNEL_NOT_SAVED: &str = "Couldn't save the release channel on this PC.";
+pub const CHANNEL_NOT_SAVED: &str = concat!("Couldn't save the release channel on ", beebeeb_engine::device_word!(), ".");
 pub const NOT_VERIFIED: &str = "The update information could not be verified, so nothing was downloaded.";
 pub const UNREADABLE: &str = "The update information could not be read, so nothing was downloaded.";
 pub const OUT_OF_DATE: &str = "The release server sent out-of-date update information, so nothing was downloaded.";
-pub const FUTURE: &str =
-    "The update information is dated ahead of this PC's clock, so nothing was downloaded. Check the date and time.";
+pub const FUTURE: &str = concat!(
+    "The update information is dated ahead of ",
+    beebeeb_engine::device_word!(),
+    "'s clock, so nothing was downloaded. Check the date and time."
+);
 pub const OTHER_HOST: &str = "The update is not on Beebeeb's release server, so nothing was downloaded.";
-pub const NO_BUILD: &str = "This channel has no build for this PC.";
+pub const NO_BUILD: &str = concat!("This channel has no build for ", beebeeb_engine::device_word!(), ".");
 pub const BELOW_FLOOR: &str = "This channel offers a version this app cannot go back to, so nothing was downloaded.";
 pub const NOTHING_PUBLISHED: &str = "The release server has no update information for this channel.";
 pub const NOT_SIGNED_FILE: &str =
@@ -108,7 +111,7 @@ pub const STOPPED_DOWNLOAD: &str = "The download stopped before it was complete.
 /// resume, so these words are a download's alone).
 pub const NOT_SENT: &str = "The release server did not send the update. Nothing was installed. Try again in a moment.";
 pub const OFFER_CHANGED: &str = "The version on offer changed. Nothing was installed.";
-pub const NO_DISK: &str = "The update could not be saved on this PC. Nothing was installed.";
+pub const NO_DISK: &str = concat!("The update could not be saved on ", beebeeb_engine::device_word!(), ". Nothing was installed.");
 /// The hand-off's stop was not confirmed. On Windows this is also a stop whose task ended while File Explorer's
 /// connection did not let go (the engine says `Unconfirmed` for both): so these words never say that sync runs, nor
 /// that it stopped, only what is known. A new start of sync needs a restart of Beebeeb in both cases.
@@ -575,6 +578,10 @@ impl UpdatesPart {
                         )
                     });
                     presence.guard_unsaved(unsaved_now);
+                    let early = engine.clone();
+                    presence.guard_before_asking(move || {
+                        updates_mac::refusal_now(&early, updates_mac::place_refusal, || 0)
+                    });
                     let (held, asks) = (engine.clone(), presence.clone());
                     let make = release::updater(config, record, move |sync_back| {
                         let hand_over = updates_mac::hand_over(asks.clone(), updates_mac::service_install());
@@ -791,6 +798,12 @@ impl UpdatesPart {
         if self.send(Work::Update(version)) {
             self.pressed = Some((self.sent, version));
         }
+    }
+
+    /// Asked before the unsaved-changes question: `true` when the update cannot be installed whatever the person
+    /// answers, and the row says why.
+    pub(crate) fn refused_before_asking(&self) -> bool {
+        self.presence.refused_before_asking()
     }
 
     /// The last press failed and the machine dropped its offer (the file was not the signed one): its version, while

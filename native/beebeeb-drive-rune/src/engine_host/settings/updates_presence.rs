@@ -48,6 +48,8 @@ pub(crate) struct Presence {
     refused_at_launch: AtomicBool,
     /// A Mac: asked before anything is stopped whether an update can be installed now (`updates_mac::refusal_now`).
     gate: OnceLock<Gate>,
+    /// A Mac: the gate's refusals that do not depend on an open editor.
+    before_asking: OnceLock<Gate>,
     /// Both systems: whether a document holds unsaved edits.
     unsaved: OnceLock<fn() -> bool>,
     /// Why the last press, or the update before this start, did not install: the row says it, with "Try again".
@@ -74,6 +76,7 @@ impl Presence {
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
             gate: OnceLock::new(),
+            before_asking: OnceLock::new(),
             unsaved: OnceLock::new(),
             said: Mutex::new(None),
         })
@@ -87,6 +90,7 @@ impl Presence {
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
             gate: OnceLock::new(),
+            before_asking: OnceLock::new(),
             unsaved: OnceLock::new(),
             said: Mutex::new(None),
         })
@@ -115,6 +119,7 @@ impl Presence {
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
             gate: OnceLock::new(),
+            before_asking: OnceLock::new(),
             unsaved: OnceLock::new(),
             said: Mutex::new(None),
         })
@@ -179,6 +184,31 @@ impl Presence {
         log("settings: a document has unsaved changes; the update waits");
         self.say(UNSAVED);
         false
+    }
+
+    #[cfg_attr(not(all(target_os = "macos", not(test))), allow(dead_code))]
+    pub(crate) fn guard_before_asking(&self, gate: impl Fn() -> Option<&'static str> + Send + Sync + 'static) {
+        let _ = self.before_asking.set(Box::new(gate));
+    }
+
+    /// Before a person is asked to drop what they typed: `true` when the update cannot be installed anyway, and that
+    /// is said. The window's thread calls this, so it waits a moment only; no answer in time asks as before.
+    pub(crate) fn refused_before_asking(self: &Arc<Self>) -> bool {
+        if self.before_asking.get().is_none() {
+            return false;
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let me = Arc::clone(self);
+        let started = std::thread::Builder::new().name("update-precheck".into()).spawn(move || {
+            let _ = tell.send(me.before_asking.get().and_then(|gate| gate()));
+        });
+        match started.ok().and_then(|_| told.recv_timeout(std::time::Duration::from_millis(300)).ok()) {
+            Some(Some(words)) => {
+                self.say(words);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Nothing keeps an update from being installed now; otherwise the reason is said.

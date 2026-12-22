@@ -680,6 +680,9 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
             updates.restart_to_update();
         }
     }
+    fn update_refused_before_asking(&mut self) -> bool {
+        self.updates.as_ref().is_some_and(|updates| updates.refused_before_asking())
+    }
     fn update_held_back(&mut self) {
         if let Some(updates) = self.updates.as_mut() {
             updates.held_back();

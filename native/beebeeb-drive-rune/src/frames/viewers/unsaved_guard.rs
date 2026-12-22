@@ -13,6 +13,7 @@ use rune::{Cx, El, Tx};
 use crate::State;
 use crate::theme::tokens::{self, Theme};
 use crate::ui::account_set::{self as set, Look, Size};
+use crate::ui::skin;
 
 /// What goes on once the question is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,9 +154,14 @@ pub(crate) fn question(
         save_b = save_b.on_press_tx(on_save);
         discard_b = discard_b.on_press_tx(on_discard);
     }
-    let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];
-    set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, Some(0), t)
-        .modal_tx(false, move |s: &mut State, tx: &mut Tx| on_cancel(s, tx))
+    // Enter presses Save in both orders.
+    let card = if skin::current() == skin::Skin::Mac {
+        set::sheet_enter(title, 440.0, title, words, vec![cancel_b, discard_b, save_b], Some(2), t)
+    } else {
+        let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];
+        set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, Some(0), t)
+    };
+    card.modal_tx(false, move |s: &mut State, tx: &mut Tx| on_cancel(s, tx))
 }
 
 /// What the question says.
@@ -308,12 +314,14 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         &t,
     )
     .focus_return(back_key(s));
+    // A Mac's sheet hangs under the 32 pt title bar.
+    let top = if skin::current() == skin::Skin::Mac { 32.0 } else { 0.0 };
     rune::el()
         .key("window-with-unsaved")
         .w_full()
         .h_full()
         .child(behind)
-        .child(rune::el().key("dialog-unsaved").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(card))
+        .child(rune::el().key("dialog-unsaved").pin(Some(0.0), Some(top), Some(0.0), Some(0.0)).child(card))
 }
 
 /// The poll: the question goes with its editor; while Save waits, the ending follows the save.
