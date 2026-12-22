@@ -88,8 +88,28 @@ impl StateDb {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let released = retire_superseded_conn(&tx, superseded)?;
+        if !released.is_empty() {
+            // The row still has the dropped save's size and time, and the pull passed over the version that refused it.
+            Self::request_resnapshot_conn(&tx)?;
+        }
         tx.commit()?;
         Ok(released)
+    }
+
+    /// The files whose refused save (parked on a stale base) has no choices yet, because this PC has not seen the
+    /// version that refused it. At most 20, any of them: one the server never answers for does not hold up the rest.
+    #[cfg(not(target_os = "macos"))]
+    pub fn refused_saves_without_newer_version(&self) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT op.file_id FROM operation_queue AS op JOIN files AS file ON file.file_id = op.file_id
+             WHERE op.kind = 'upload_version' AND op.write_id IS NOT NULL AND op.claim_id IS NULL
+               AND op.last_error_class = 'stale_base' AND op.attempts >= op.max_attempts
+               AND file.current_version <= op.base_version AND file.status != 'trashing'
+             ORDER BY RANDOM() LIMIT 20",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
     }
 
     /// A later save of the same window landed: its version holds the earlier ones, so those still parked on a stale

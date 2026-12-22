@@ -107,6 +107,8 @@ impl Ui {
                     // The upload that was on its way came back as this conflict: no longer "uploading".
                     edit.queued = None;
                     edit.uploading = false;
+                    // That save became no version: what is on screen is unsaved, whatever it was compared with.
+                    edit.saved_content = u64::MAX;
                 }
                 self.office.over = Some(Over::Conflict(other));
             }

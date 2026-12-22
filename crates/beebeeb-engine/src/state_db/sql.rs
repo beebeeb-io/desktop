@@ -411,11 +411,21 @@ pub(super) fn decidable_parked_at_conn(conn: &Connection, op_id: &str, shown: i6
 /// presents `local` again, a change is recorded, and the staged copy is RELEASED in the journal
 /// (`completed = 1`, as `finish_claimed` does), so a crash before the unlink leaves no unfinished row:
 /// the engine-start sweep unlinks it (S6). Returns the copy for the caller to unlink after the commit.
+/// A file past the op's base that still names the object the op was made from names an old one: it is cleared (no
+/// snapshot carries the new one). After a landing the row names the landed object, which stays.
 pub(super) fn retire_parked_conn<C: std::ops::Deref<Target = Connection>>(tx: &C, op_id: &str) -> Result<Option<String>> {
     let (file_id, write_id, payload): (String, String, Option<String>) = tx.query_row(
         "SELECT file_id, write_id, payload_path FROM operation_queue WHERE op_id = ?1",
         params![op_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    tx.execute(
+        "UPDATE files SET current_object_version_id = NULL
+         WHERE file_id = ?1 AND current_object_version_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM operation_queue AS op
+                       WHERE op.op_id = ?2 AND op.base_version < files.current_version
+                         AND op.base_object_version_id = files.current_object_version_id)",
+        params![file_id, op_id],
     )?;
     tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
     tx.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![op_id])?;

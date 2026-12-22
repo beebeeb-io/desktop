@@ -411,6 +411,11 @@ impl StateDb {
             Some(retire) => Some(retire_parked_conn(&tx, retire.op_id)?),
             None => None,
         };
+        if !replaced.is_empty() && matches!(accept.kind, FinderAcceptKind::Create { .. }) {
+            // Keep both: the first file is the server's again, but its row still has the refused save's size and time,
+            // and the pull passed over the version that refused it.
+            Self::request_resnapshot_conn(&tx)?;
+        }
         tx.commit()?;
         let token = WriteToken { base: b, write_id }.render();
         if let Some(released) = released {

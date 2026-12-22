@@ -19,7 +19,9 @@ use beebeeb_office_protocol::office::{
 };
 use zeroize::Zeroizing;
 
-use super::viewer_office::{EditShips, Host, HostEdit, HostEvent, OfficeView, TEXTURE_CAP_BYTES};
+use super::viewer_office::{
+    EditShips, Host, HostEdit, HostEvent, OfficeView, TEXTURE_CAP_BYTES, wait_for_dropped_saves,
+};
 use super::*;
 use crate::engine_host::office_host::{
     CannotOpen, CellData, CellRange, CloseWhy, NoPreview as HostNoPreview, OfficeState as HostState, PageSize, Rect,
@@ -1144,6 +1146,7 @@ fn the_conflict_answers_name_the_opening_whose_save_they_replace() {
         e.source.resolve_document("f1", Keep::Theirs),
         SaveOutcome::Opened(_)
     ));
+    wait_for_dropped_saves();
     assert_eq!(e.engine.s().discarded, vec![first]);
     assert!(e.engine.s().openings > first);
     assert!(e.engine.s().carried.is_empty(), "a file opened again takes nothing over");

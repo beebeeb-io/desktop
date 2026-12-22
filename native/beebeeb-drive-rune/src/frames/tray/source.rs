@@ -39,6 +39,8 @@ pub enum Status {
     WaitingMetered,
     /// DW-1205.
     NeedsDecision { files: u32 },
+    /// As `NeedsDecision`, for refused saves: their choices are in Sync history, so the button goes there.
+    NeedsChoice { files: u32 },
     /// DW-1206.
     Offline,
     /// DW-1207.
@@ -154,7 +156,7 @@ impl Status {
             Status::Syncing { files, .. } => format!("Syncing {} {}", count(*files), plural(*files, "file", "files")),
             Status::Paused { .. } => "Sync is paused".into(),
             Status::WaitingMetered => "Sync is waiting".into(),
-            Status::NeedsDecision { files } => format!(
+            Status::NeedsDecision { files } | Status::NeedsChoice { files } => format!(
                 "{} {} a decision",
                 count(*files),
                 plural(*files, "file needs", "files need")
@@ -201,7 +203,7 @@ impl Status {
                 os = beebeeb_engine::device_word!()
             ),
             Status::WaitingMetered => concat!(beebeeb_engine::device_word_cap!(), " is on a metered connection").into(),
-            Status::NeedsDecision { .. } => "Changed in two places".into(),
+            Status::NeedsDecision { .. } | Status::NeedsChoice { .. } => "Changed in two places".into(),
             Status::Offline => concat!("Files on ", beebeeb_engine::device_word!(), " are unchanged").into(),
             // Stopped by an error on this PC with no file given up: nothing to count.
             Status::Stopped { files: 0 } => return None,
@@ -247,7 +249,10 @@ impl Status {
     pub fn tone(&self) -> Tone {
         match self {
             Status::UpToDate { .. } => Tone::Green,
-            Status::NeedsDecision { .. } | Status::SignedOut | Status::NeedsRecoveryPhrase => Tone::Warn,
+            Status::NeedsDecision { .. }
+            | Status::NeedsChoice { .. }
+            | Status::SignedOut
+            | Status::NeedsRecoveryPhrase => Tone::Warn,
             Status::Stopped { .. }
             | Status::StorageFull { .. }
             | Status::UpdateRequired
@@ -273,7 +278,7 @@ impl Status {
             Status::WaitingMetered => (Action::SyncAnyway, false),
             Status::NeedsDecision { .. } => (Action::Review, true),
             Status::Offline => (Action::TryAgain, false),
-            Status::Stopped { .. } => (Action::ShowProblems, true),
+            Status::NeedsChoice { .. } | Status::Stopped { .. } => (Action::ShowProblems, true),
             Status::StorageAlmostFull { .. } => (Action::AddStorage, false),
             Status::StorageFull { .. } => (Action::AddStorage, true),
             Status::UpdateAvailable { .. } => (Action::RestartToUpdate, false),
@@ -293,7 +298,7 @@ impl Status {
             Status::Syncing { .. } => "syncing",
             Status::Paused { .. } => "paused",
             Status::WaitingMetered => "waiting",
-            Status::NeedsDecision { .. } => "needs a decision",
+            Status::NeedsDecision { .. } | Status::NeedsChoice { .. } => "needs a decision",
             Status::Offline => "offline",
             Status::Stopped { .. } => "stopped",
             Status::StorageAlmostFull { .. } => "storage almost full",
