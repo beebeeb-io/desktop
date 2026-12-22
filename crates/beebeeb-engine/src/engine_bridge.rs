@@ -124,6 +124,8 @@ mod hydrate;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
+mod parent_trashed;
+pub use parent_trashed::StrandedOps;
 pub(crate) use trashed_place::{ParentFolder, trash_landing};
 mod operations;
 mod shared_roots;
@@ -323,6 +325,7 @@ mod tests {
     mod parked_exit;
     // Task 2409: Try again on a change that failed.
     mod unsent_retry;
+    mod parent_trashed;
     // Chunk lanes: a chunk that fails twice is sent again by its lane; the session completes whole.
     mod chunk_lanes;
 

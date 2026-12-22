@@ -13,6 +13,7 @@ fn reconcile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::held_queue:
         path: row.get(2)?,
         is_folder: row.get(3)?,
         server_known: row.get(4)?,
+        trashed: false,
         current_version: row.get(5)?,
     })
 }
