@@ -383,8 +383,9 @@ async fn run(
         }
     };
 
-    // 0.9.3: what an older version left of trashed items, once, before anything on disk is judged by the rows.
-    #[cfg(target_os = "windows")]
+    // 0.9.3: what an older version left of trashed items, once, before anything on disk is judged by the rows. On a Mac
+    // too: there the wrongly marked items are missing from their folder and show in Finder's Trash.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     match db.settle_trash_once() {
         Ok(None) => {}
         Ok(Some(marked)) => tracing::info!(marked, "engine start: rows of trashed items settled; the list is asked once"),
