@@ -272,7 +272,7 @@ pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Re
         tx.execute("DELETE FROM operation_queue WHERE file_id = ?1", params![item])?;
         delete_file_conn(&tx, item)?;
     }
-    tracing::info!(items = items.len(), "a delete of items that were never sent: they leave the queue, nothing is sent");
+    tracing::info!(items = items.len(), "a delete of items that were never sent: removed from the queue, nothing is sent");
     Ok(true)
 }
 

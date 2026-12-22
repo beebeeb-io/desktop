@@ -210,7 +210,7 @@ impl MissingFiles {
             match with_a_copy_here(bridge, sync_root, &gone) {
                 Ok(copied) => gone.retain(|file| file.local_hash.as_ref().is_none_or(|hash| !copied.contains(hash))),
                 Err(e) => {
-                    tracing::warn!(error = %e, "enumeration scan: missing files could not be compared with the others; left as they are");
+                    tracing::warn!(error = %e, "enumeration scan: missing files could not be compared with the other files; left as they are");
                     gone.clear();
                 }
             }
