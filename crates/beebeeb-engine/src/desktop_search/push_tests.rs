@@ -1055,8 +1055,9 @@ fn the_pages_are_the_ones_of_an_index_in_memory_byte_for_byte() {
     names.drain(200..230);
     names.push(("added-0001".into(), "Annual report added.pdf".into()));
     apply(&mut index, &db, records(&names));
-    let second = device.run(&rt, &db, &index, &store, 1, Duration::from_secs(60));
-    assert!(second[0].is_ok(), "{second:?}");
+    // A bulk change is held until the index has been still: the first tick sees it, the next one pushes it.
+    let second = device.run(&rt, &db, &index, &store, 2, Duration::from_secs(60));
+    assert!(second.last().is_some_and(|pass| pass.is_ok()), "{second:?}");
     let old = build_local_index(&db).unwrap().index;
     assert_same_pages(&opened_on(&store), &opened_from(&old), "after changes");
 }
@@ -1150,9 +1151,12 @@ fn a_sign_out_in_the_middle_of_a_push_takes_nothing_off_the_server() {
 
     names.iter_mut().for_each(|(_, name)| name.push_str(".bak"));
     apply(&mut index, &db, records(&names));
+    // A bulk change is held until the index has been still: the first tick sees it, the next one pushes it.
+    assert!(device.run(&rt, &db, &index, &store, 1, Duration::from_secs(60)).is_empty(), "setup: held");
     clock.advance(Duration::from_secs(60));
     let pass = rt.block_on(device.state.sync_if_due(&db, &index, &SignsOut(&store, &db)));
     assert!(pass.is_some(), "setup: a pass was due");
+    assert!(db.list_files().unwrap().is_empty(), "setup: the sign-out came during the pass");
     assert_eq!(store.count("DELETE"), 0);
     assert_eq!(store.count("PUT"), puts);
     assert_same_pages(&opened_on(&store), &before, "after the sign-out");
