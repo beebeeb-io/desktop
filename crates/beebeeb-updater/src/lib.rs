@@ -8,11 +8,13 @@
 //!   trusted address, a signature that names the file and the version, never below the first native release).
 //! - [`machine`]: one [`State`] and one `step`: check, resumable download, verify, stage, hand to the installer.
 //! - [`handoff`]: the note the bridge release 0.8.25 leaves for the first native start.
+//! - [`mac_bundle`]: every rule that decides whether a new Mac app may be installed, and its refusals.
 //! - [`host`]: the small real pieces: the system clock, the JSON record on disk, the NSIS launch (Windows).
 //! - `net` (feature `net`): the https client.
 
 pub mod handoff;
 pub mod host;
+pub mod mac_bundle;
 pub mod machine;
 pub mod manifest;
 #[cfg(feature = "net")]
@@ -21,6 +23,8 @@ pub mod policy;
 pub mod signature;
 pub mod version;
 
+#[cfg(test)]
+mod mac_bundle_tests;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(all(test, feature = "net"))]
@@ -32,6 +36,7 @@ mod real_release_tests;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
+pub use mac_bundle::{CheckedBundle, MacRefusal, check_archive, check_bundle};
 pub use machine::{
     Apply, Clock, Config, EngineStopped, Event, Failure, Freshness, Http, INSTALL_UNSUPPORTED,
     INSTALL_UNSUPPORTED_CODE, Intent, Persisted, Response, State, Store, Unreachable, Updater, VerifiedInstaller,

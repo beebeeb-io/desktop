@@ -1174,11 +1174,11 @@ fn the_replay_mark_keeps_the_larger_time() {
     assert_eq!(mark, 1_800_000_000);
 }
 
-/// A Mac: its trust picks the `darwin-aarch64` entry (and a Windows-only manifest has no build for it); it only
-/// opens the download page; an install request is refused first with the code, and nothing is downloaded.
+/// A Mac: its trust picks the `darwin-aarch64` entry (and a Windows-only manifest has no build for it); it downloads
+/// and installs like Windows, except a channel downgrade, which stays on the download page.
 mod mac {
     use super::*;
-    use crate::testkit::{Did, darwin_artifact_url, darwin_updater};
+    use crate::testkit::{Did, darwin_artifact_name, darwin_artifact_url, darwin_updater};
 
     fn mac_world(published: Publish) -> (World, TestUpdater, String) {
         let world = World::new();
@@ -1247,34 +1247,106 @@ mod mac {
         ));
     }
 
+    /// A Mac downloads, verifies and stages like Windows, and hands over only on Apply.
     #[test]
-    fn an_install_request_on_a_mac_is_refused_first_with_the_code() {
+    fn a_mac_downloads_and_hands_over_only_on_apply() {
+        let publish = Publish::for_darwin(Channel::Stable, "0.9.1", artifact_bytes(SIZE));
+        let (world, mut updater, _) = mac_world(publish);
+        settle(&mut updater, CHECK);
+        let state = settle(&mut updater, Event::Download);
+        let State::ReadyToRestart { offer, installer } = state else {
+            panic!("staged: {state:?}")
+        };
+        assert_eq!(installer, world.dir.path().join(darwin_artifact_name("0.9.1")));
+        assert!(updater.apply.did.is_empty(), "nothing starts before the person asks");
+        assert_eq!(updater.step(Event::Apply), &State::Restarting { offer });
+        assert_eq!(updater.apply.launched(), [(installer, version("0.9.1"))]);
+    }
+
+    #[test]
+    fn a_changed_archive_on_a_mac_is_deleted_and_never_handed_over() {
         let publish = Publish::for_darwin(Channel::Stable, "0.9.1", artifact_bytes(SIZE));
         let (world, mut updater, url) = mac_world(publish);
+        let mut tampered = artifact_bytes(SIZE);
+        tampered[SIZE / 2] ^= 1;
+        updater.http.files.insert(url, tampered);
         settle(&mut updater, CHECK);
-        for event in [
-            Event::Download,
-            Event::Apply,
-            Event::DownloadDowngrade(version("0.9.1")),
-        ] {
-            let state = updater.step(event).clone();
-            let State::Failed {
-                failure,
-                resume: Some(offer),
-            } = state
-            else {
-                panic!("refused, with the offer kept: {state:?}")
-            };
-            assert_eq!(failure, Failure::InstallUnsupported);
-            assert_eq!(failure.code(), Some("update_install_unsupported"));
-            assert_eq!(offer.version, version("0.9.1"));
-        }
         assert_eq!(
-            crate::machine::install_unsupported_message(),
-            "update_install_unsupported: Beebeeb on a Mac downloads updates and cannot install them in place."
+            settle(&mut updater, Event::Download),
+            State::Failed {
+                failure: Failure::BadSignature,
+                resume: None
+            }
         );
         assert!(world.staged().is_empty());
-        assert!(updater.http.requests_for(&url).is_empty());
-        assert!(updater.apply.did.is_empty(), "no engine stop, no installer");
+        updater.step(Event::Apply);
+        assert!(updater.apply.did.is_empty());
+    }
+
+    /// The shell's service refused: the engine runs again and the download page is the way out.
+    #[test]
+    fn after_a_refusal_the_download_page_is_the_way_out() {
+        let publish = Publish::for_darwin(Channel::Stable, "0.9.1", artifact_bytes(SIZE));
+        let (_world, mut updater, _) = mac_world(publish);
+        settle(&mut updater, CHECK);
+        settle(&mut updater, Event::Download);
+        updater.apply.refuse = true;
+        let refused = updater.step(Event::Apply).clone();
+        assert!(matches!(
+            refused,
+            State::Failed {
+                failure: Failure::InstallerDidNotStart,
+                resume: Some(_)
+            }
+        ));
+        assert_eq!(updater.step(Event::OpenDownloadPage).clone(), refused);
+        assert_eq!(
+            updater.apply.did,
+            [
+                Did::StoppedEngine,
+                Did::LaunchFailed,
+                Did::ResumedEngine,
+                Did::OpenedDownloadPage(version("0.9.1"))
+            ]
+        );
+    }
+
+    /// A Mac has no channel downgrade: it is refused with the code however it is asked for, nothing is downloaded,
+    /// and the page of the older version opens.
+    #[test]
+    fn a_downgrade_on_a_mac_stays_refused_and_opens_the_page() {
+        let publish = Publish::for_darwin(Channel::Stable, "0.9.1", artifact_bytes(SIZE));
+        let world = World::new();
+        let mut http = FakeHttp::default();
+        publish.serve(&mut http, &world.key);
+        let url = publish.url.clone();
+        let mut updater = darwin_updater(&world.key, "0.9.2", world.dir.path(), http, MemStore::default());
+        let state = settle(&mut updater, MANUAL_CHECK);
+        assert!(
+            matches!(&state, State::Available { offer } if offer.downgrade),
+            "{state:?}"
+        );
+        for event in [
+            Event::Download,
+            Event::DownloadDowngrade(version("0.9.1")),
+            // Again, now that the refusal holds the offer: still no download.
+            Event::Download,
+            Event::Apply,
+        ] {
+            updater.step(event.clone());
+            updater.step(Event::Tick);
+            assert!(updater.http.requests_for(&url).is_empty(), "{event:?}");
+        }
+        let State::Failed {
+            failure,
+            resume: Some(_),
+        } = updater.state().clone()
+        else {
+            panic!("refused, with the offer kept: {:?}", updater.state())
+        };
+        assert_eq!(failure.code(), Some("update_install_unsupported"));
+        updater.step(Event::OpenDownloadPage);
+        assert_eq!(updater.apply.did, [Did::OpenedDownloadPage(version("0.9.1"))]);
+        assert!(world.staged().is_empty());
     }
 }
