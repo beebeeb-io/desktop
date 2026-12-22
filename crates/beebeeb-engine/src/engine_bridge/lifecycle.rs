@@ -730,6 +730,19 @@ impl EngineBridge {
                             } else {
                                 count
                             };
+                            // 0.9.4: a rename or move that waiting cures (no connection, a 5xx, a lock, a create that
+                            // did not land yet: the only 404 that is no refusal) is still sent when that is over.
+                            #[cfg(target_os = "windows")]
+                            let count = if count == AttemptCount::UsesUp
+                                && matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile)
+                                && !refused_rename
+                                && (finder_write_failure_is_transient(class, &error)
+                                    || error_http_status(&error) == Some(404))
+                            {
+                                AttemptCount::UpToTheBackoffCap
+                            } else {
+                                count
+                            };
                             // §8.6 rule 6 and §8.4: a recorded completion, and a File Provider
                             // write whose failure waiting cures, keep retrying on the normal
                             // backoff and never use up their attempts.
@@ -773,10 +786,17 @@ impl EngineBridge {
                                 outcome.invalidated_item_ids.extend(op.file_id.clone());
                             }
                             // A rename or move the server answered for good (a 403 never gets here: it pauses), or one
-                            // given up, is not coming: the old place is the server's. On Windows only one given up: it is
-                            // tried until then, and the entry on disk would go back and forth.
+                            // given up, is not coming: the old place is the server's. On Windows only one that is both: it
+                            // is tried until then (the entry on disk would go back and forth), and one given up for another
+                            // reason was never refused: the person's name stays, and it holds the row.
                             #[cfg(any(target_os = "macos", target_os = "windows"))]
-                            if (cfg!(target_os = "macos") && refused_rename) || (uses_up_attempts && attempts >= op.max_attempts) {
+                            let given_up = uses_up_attempts && attempts >= op.max_attempts;
+                            #[cfg(target_os = "macos")]
+                            let put_back = refused_rename || given_up;
+                            #[cfg(target_os = "windows")]
+                            let put_back = refused_rename && given_up;
+                            #[cfg(any(target_os = "macos", target_os = "windows"))]
+                            if put_back {
                                 self.put_back_a_refused_rename(&op, &mut outcome);
                             }
                             outcome.retried_op_ids.push(op.op_id);
