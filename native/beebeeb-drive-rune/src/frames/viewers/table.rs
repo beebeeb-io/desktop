@@ -8,7 +8,7 @@ use rune::{col, row, Align, El, TextStyle};
 use super::chrome::{Dot, Status};
 use super::media::TABLE_KEY;
 use super::source::TableDoc;
-use super::{details, style, ui, Ui};
+use super::{details, style, Ui};
 use crate::theme::scale;
 use crate::theme::tokens::Theme;
 use crate::ui::kit;
@@ -82,7 +82,7 @@ pub fn body_in(ui: &Ui, doc: &TableDoc, t: &Theme, root_key: &str, table_rows: V
                 .focus_ring(2.0, -2.0, t.accent_deep)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut State| {
-                    if let Some(ui) = ui(s) {
+                    if let Some(ui) = super::ui(s) {
                         ui.sort_by(c);
                     }
                 }),
@@ -115,7 +115,7 @@ pub fn body_in(ui: &Ui, doc: &TableDoc, t: &Theme, root_key: &str, table_rows: V
             .border_sides([0.0, 0.0, kit::HAIR, 0.0], t.separator)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut State| {
-                if let Some(ui) = ui(s) {
+                if let Some(ui) = super::ui(s) {
                     ui.select_cell(r, c);
                 }
             });
