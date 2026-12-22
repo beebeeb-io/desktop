@@ -304,7 +304,7 @@ fn the_status_line_says_when_the_content_is_the_copy_on_this_pc_and_when_it_is_n
         !words.contains(concat!(
             "Decrypted on ",
             beebeeb_engine::device_word!(),
-            " \u{00B7} the key never left it"
+            " \u{00B7} we never hold its key in a form we can use"
         )),
         "{words}"
     );
