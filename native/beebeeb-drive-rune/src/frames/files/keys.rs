@@ -220,6 +220,8 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Command('z') => s.undo(tx),
         Key::Command('d') => s.duplicate_selected(tx),
+        // A held Enter opens once, never the same file again and again.
+        Key::Enter if tx.key_repeat() => true,
         Key::Enter if m.alt && s.selected.is_some() => {
             s.intent(Intent::Frame("DW-0411"));
             true

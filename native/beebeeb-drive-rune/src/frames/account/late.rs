@@ -7,14 +7,14 @@
 //! kind), dropped by `end_flows` (a lock, a sign-out, another account), never drawn while the gate is not Ready, and
 //! held outside the form so that leaving the account's sections does not lose it.
 
-use rune::{Cx, El, el, row};
+use rune::{Cx, El, Tx, el, row};
 
 use super::AccountUi;
 use super::source::{Answered, CallKind, CallMark, Refused};
 use crate::State;
 use crate::theme::tokens;
 use crate::ui::toast::{self, Lead};
-use crate::ui::{global_icons, kit};
+use crate::ui::{banner, global_icons, kit};
 
 /// The answer of one password press, with that press's serial.
 pub struct Late {
@@ -94,7 +94,6 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .press(t.press)
         .focusable(true)
         .center()
-        .on_press(|s: &mut State| super::go(s, "DW-A67"))
         .child(kit::label("late-change-action-text", "Show", toast::ACTION, t.text));
     let dismiss = el()
         .key("late-change-close")
@@ -106,9 +105,10 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .press(t.press)
         .focusable(true)
         .center()
-        .on_press(|s: &mut State| s.account.late_change = None)
         .child(kit::glyph("late-change-close-icon", &global_icons::CLOSE, 12.0, t.text_secondary));
-    let action = row().key("late-change-buttons").center_y().gap(3.0).child(show).child(dismiss);
+    let action = row().key("late-change-buttons").center_y().gap(3.0)
+        .child(banner::pressable(show, |s: &mut State, _: &mut Tx| super::go(s, "DW-A67")))
+        .child(banner::pressable(dismiss, |s: &mut State, _: &mut Tx| s.account.late_change = None));
     window.child(
         // One toast line above a toast's own place (`ui::toast::layer`: 42 pt): it stands until Show, so it never
         // covers a screen's own toast (Files' Undo, an account page's notice).

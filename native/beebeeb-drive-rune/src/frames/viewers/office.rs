@@ -1260,7 +1260,7 @@ pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: Option<&WordDoc>) -> 
             .child(sidebar::sidebar(s, &t))
             .child(main),
     );
-    if let Some(over) = super::office_over::over(ui, &t) {
+    if let Some(over) = super::office_over::over(ui, cx, &t) {
         under = under.child(over);
     }
     // Over the question too: "not saved" is said where it is read.

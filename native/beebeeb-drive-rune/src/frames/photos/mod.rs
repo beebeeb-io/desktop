@@ -846,7 +846,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ui.close_dialog();
                 true
             }
-            Key::Enter if plain => {
+            // With a modifier Rune hands Enter on even while Cancel has the keyboard: it answers nothing.
+            Key::Enter if ev.mods == rune::Mods::default() => {
                 ui.confirm_dialog();
                 true
             }

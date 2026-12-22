@@ -21,7 +21,7 @@ use crate::ui::settings_list::VALUE_MONO;
 use crate::ui::settings_shell::SUB;
 use crate::ui::skin;
 use crate::ui::view_state::{self, ViewState};
-use crate::ui::{button, dialog, field, kit};
+use crate::ui::{banner, button, dialog, field, kit};
 use rune::{Color, El, KeyEvent, TextEdit, TextStyle, Tx, col, el, row};
 
 /// The key of the New folder dialog's text input.
@@ -699,14 +699,14 @@ fn new_folder(s: &State, new: &NewFolder, t: &Theme) -> El {
         .center_y()
         .justify_end()
         .child(
-            settings_dialog::button(0, "Create", Weight::Primary, t)
-                .default_button()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.create_folder(tx)),
+            banner::pressable(settings_dialog::button(0, "Create", Weight::Primary, t), State::create_folder)
+                .default_button(),
         )
-        .child(
-            settings_dialog::button(1, "Cancel", Weight::Quiet, t)
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_dialog(tx)),
-        );
+        // Enter on the focused Cancel is Cancel's, never Create's (the Files window has no web focus).
+        .child(banner::pressable(
+            settings_dialog::button(1, "Cancel", Weight::Quiet, t),
+            State::close_dialog,
+        ));
     shell("New folder", 380.0, "New folder", None, body, foot, t)
 }
 
@@ -796,15 +796,15 @@ fn move_to(m: &MoveTo, t: &Theme) -> El {
     for (i, crumb) in m.path.iter().enumerate() {
         if i < last {
             path = path
-                .child(
+                .child(banner::pressable(
                     kit::label(format!("dlg-path-{i}"), crumb.name.clone(), SUB, t.text_tertiary)
                         .role("link")
-                        .focusable(true)
-                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                            s.move_up_to(i);
-                            s.focus_move_list(tx);
-                        }),
-                )
+                        .focusable(true),
+                    move |s: &mut State, tx: &mut Tx| {
+                        s.move_up_to(i);
+                        s.focus_move_list(tx);
+                    },
+                ))
                 .child(kit::glyph(
                     format!("dlg-path-sep-{i}"),
                     &icons::CHEVRON_RIGHT,
@@ -822,7 +822,7 @@ fn move_to(m: &MoveTo, t: &Theme) -> El {
     }
     let mut body = vec![path];
     if let Some(why) = m.failed {
-        let retry = view_state::try_again("move-failed", t).on_press(|s: &mut State| s.move_retry());
+        let retry = banner::pressable(view_state::try_again("move-failed", t), |s: &mut State, _: &mut Tx| s.move_retry());
         body.push(view_state::view_state(
             ViewState::Failed {
                 key: "move-failed",
@@ -853,6 +853,10 @@ fn move_to(m: &MoveTo, t: &Theme) -> El {
             .role("tree")
             .label("Folders")
             .focusable(true)
+            // The keyboard arrives here, not on the path's links: Enter is Move.
+            .autofocus()
+            // Its keys are the dialog's (`dialog_key`). On a Mac, Tab stops only at what has a key handler of its own.
+            .on_key(|_: &mut State, _: &KeyEvent, _: &mut Tx| false)
             .no_focus_ring()
             .w_full()
             .radius(radius::LG)
@@ -885,24 +889,22 @@ fn move_to(m: &MoveTo, t: &Theme) -> El {
         // The items are in that folder already.
         primary.opacity(0.4).disabled(true)
     } else {
-        primary
-            .default_button()
-            .on_press_tx(|s: &mut State, tx: &mut Tx| s.commit_move(tx))
+        let primary = banner::pressable(primary, State::commit_move).default_button();
+        // A folder without folders has no list to arrive on.
+        if m.choices.is_empty() { primary.autofocus() } else { primary }
     };
     let foot = col()
         .child(primary)
-        .child(
-            button::outline_button("btn-1", "New folder", Some(&icons::PLUS), t)
-                .w_full()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.begin_new_folder_in_move(tx)),
-        )
+        .child(banner::pressable(
+            button::outline_button("btn-1", "New folder", Some(&icons::PLUS), t).w_full(),
+            State::begin_new_folder_in_move,
+        ))
         // `.flex-1` between the actions and the way out: one more gap.
         .child(el().key("dlg-foot-gap").h(0.0))
-        .child(
-            settings_dialog::button(2, "Cancel", Weight::Quiet, t)
-                .w_full()
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_dialog(tx)),
-        );
+        .child(banner::pressable(
+            settings_dialog::button(2, "Cancel", Weight::Quiet, t).w_full(),
+            State::close_dialog,
+        ));
     let title = if adding { "Add a folder" } else { "Move to" };
     shell(title, 460.0, title, Some(&m.subject()), body, foot, t)
 }
