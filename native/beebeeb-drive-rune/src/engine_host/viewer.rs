@@ -348,7 +348,15 @@ pub struct LiveViewerEngine<C: CredentialStores> {
     launcher: super::launcher::Launcher,
     /// What opens a file (the system's own; a test's stand-in).
     open: super::files_launch::Start,
+    /// "Open with…": the system's app chooser, Files' own (`choose_app`; a test's stand-in).
+    pub(super) choose: Choose,
+    /// "Show in File Explorer": Files' own reveal (`reveal_in_file_explorer`; a test's stand-in).
+    pub(super) reveal: super::files_launch::Start,
 }
+
+/// The app chooser for a path; it opens only while the second argument holds.
+pub(super) type Choose =
+    fn(&std::path::Path, Box<dyn Fn() -> bool + Send>) -> Result<(), crate::frames::files::source::ActionError>;
 
 impl<C: CredentialStores> LiveViewerEngine<C> {
     pub(super) fn new(engine: Arc<Engine<C>>) -> Self {
@@ -356,6 +364,8 @@ impl<C: CredentialStores> LiveViewerEngine<C> {
             engine,
             launcher: super::launcher::Launcher::default(),
             open: super::open_path,
+            choose: |path, still| super::choose_app(path, still),
+            reveal: super::reveal_in_file_explorer,
         }
     }
 }
@@ -369,6 +379,17 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
 
     /// [`Self::elsewhere_path`] on the engine's handle alone (a Mac's Open with asks it again on its own thread).
     fn elsewhere_path_of(engine: &Engine<C>, file_id: &str) -> Result<std::path::PathBuf, Elsewhere> {
+        Self::file_path_of(engine, file_id, |db, sync_root| {
+            super::path_the_system_opens(db, sync_root, file_id).ok()
+        })
+    }
+
+    /// The place of one file in the account's folder, as `place` reads it under the account-bound handle.
+    fn file_path_of(
+        engine: &Engine<C>,
+        file_id: &str,
+        place: impl FnOnce(&beebeeb_engine::state_db::StateDb, &std::path::Path) -> Option<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf, Elsewhere> {
         if !engine.is_syncing() {
             return Err(Elsewhere::NeedsSync);
         }
@@ -379,7 +400,7 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
             state.with(|db| {
                 // A folder is not a file to open from a viewer.
                 file_ops::resolve(db, file_id).ok().filter(|entry| !entry.is_dir())?;
-                super::path_the_system_opens(db, &sync_root, file_id).ok()
+                place(db, &sync_root)
             })
         });
         match path {
@@ -388,37 +409,60 @@ impl<C: CredentialStores + 'static> LiveViewerEngine<C> {
         }
     }
 
-    /// macOS: Finder with the file selected (`reveal` true) on a thread of its own, or the chooser and the app picked
-    /// (`reveal` false: [`Self::mac_open_with`]). Elsewhere: not here.
-    fn mac_elsewhere(&self, file_id: &str, reveal: bool) -> Elsewhere {
-        #[cfg(target_os = "macos")]
-        {
-            if !reveal {
-                return self.mac_open_with(file_id, super::open_with_apps::mac::Pick::Choose);
-            }
-            // dm-100: the same checks as Open with, so a file shared with the account is never shown in Finder
-            // (ruling 1701); the press is refused before Finder is asked anything.
-            let path = match Self::mac_open_with_checks(&self.engine, file_id) {
-                Ok(path) => path,
-                Err(why) => return why,
-            };
-            let engine = self.engine.clone();
-            let started = std::thread::Builder::new().name("viewer-elsewhere".into()).spawn(move || {
-                if super::open_with_apps::mac::reveal(&path).is_err() {
-                    log("viewer: the file was not shown in Finder");
-                }
-                engine.wake_host();
-            });
-            if started.is_ok() { Elsewhere::Opened } else { Elsewhere::Refused }
+    /// Windows: Files' "Open in another app…" for the open file, behind the same check ([`Self::elsewhere_path`]).
+    #[cfg(not(target_os = "macos"))]
+    fn chooser_elsewhere(&self, file_id: &str) -> Elsewhere {
+        let path = match self.elsewhere_path(file_id) {
+            Ok(path) => path,
+            Err(why) => return why,
+        };
+        let (engine, turn) = (self.engine.clone(), self.engine.session_turn());
+        match (self.choose)(&path, Box::new(move || engine.session_turn() == turn)) {
+            Ok(()) => Elsewhere::Opened,
+            Err(_) => Elsewhere::Refused,
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = reveal;
-            match self.elsewhere_path(file_id) {
-                Ok(_) => Elsewhere::NotBound,
-                Err(why) => why,
-            }
+    }
+
+    /// Windows: Files' "Show in File Explorer" for the open file. As there, a kind that is not opened for safety is
+    /// shown too: showing a file runs nothing.
+    #[cfg(not(target_os = "macos"))]
+    fn explorer_elsewhere(&self, file_id: &str) -> Elsewhere {
+        let path = match Self::file_path_of(&self.engine, file_id, |db, sync_root| {
+            let entry = file_ops::resolve(db, file_id).ok()?;
+            file_ops::item_path_for(db, sync_root, &entry).ok()
+        }) {
+            Ok(path) => path,
+            Err(why) => return why,
+        };
+        let asked = self.launcher.open_for(
+            &self.engine,
+            self.reveal,
+            path,
+            "viewer: the file was not shown in File Explorer",
+        );
+        match asked {
+            Ok(()) => Elsewhere::Opened,
+            Err(()) => Elsewhere::Refused,
         }
+    }
+
+    /// macOS: Finder with the file selected, on a thread of its own.
+    #[cfg(target_os = "macos")]
+    fn mac_reveal(&self, file_id: &str) -> Elsewhere {
+        // dm-100: the same checks as Open with, so a file shared with the account is never shown in Finder
+        // (ruling 1701); the press is refused before Finder is asked anything.
+        let path = match Self::mac_open_with_checks(&self.engine, file_id) {
+            Ok(path) => path,
+            Err(why) => return why,
+        };
+        let engine = self.engine.clone();
+        let started = std::thread::Builder::new().name("viewer-elsewhere".into()).spawn(move || {
+            if super::open_with_apps::mac::reveal(&path).is_err() {
+                log("viewer: the file was not shown in Finder");
+            }
+            engine.wake_host();
+        });
+        if started.is_ok() { Elsewhere::Opened } else { Elsewhere::Refused }
     }
 
     /// macOS (dm-73): Open with, on Finder's copy of the file (`open_with_apps::mac`): it is made present first, then
@@ -579,11 +623,26 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
     }
 
     fn choose_elsewhere(&self, file_id: &str) -> Elsewhere {
-        self.mac_elsewhere(file_id, false)
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (self.choose, self.reveal);
+            self.mac_open_with(file_id, super::open_with_apps::mac::Pick::Choose)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.chooser_elsewhere(file_id)
+        }
     }
 
     fn reveal_elsewhere(&self, file_id: &str) -> Elsewhere {
-        self.mac_elsewhere(file_id, true)
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_reveal(file_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.explorer_elsewhere(file_id)
+        }
     }
 
     fn screen_open(&self) -> bool {
