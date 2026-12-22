@@ -5,8 +5,6 @@
 pub struct Reading {
     /// Windows: private bytes (what Task Manager calls the commit size). Linux: `RssAnon`.
     pub private_bytes: u64,
-    /// The highest so far. Windows: of the private bytes. Linux: of the whole resident size (`VmHWM`).
-    pub peak_bytes: u64,
     /// Windows: open handles. Linux: open file descriptors.
     pub handles: u64,
     pub read_calls: u64,
@@ -38,12 +36,24 @@ mod os {
             .unwrap_or(0)
     }
 
+    /// From here on the peak counts anew (`man proc`, `clear_refs`).
+    pub fn forget_peak() {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+    }
+
+    /// The highest resident size since [`forget_peak`]: the kernel's own record, with the shared pages (the program
+    /// itself, about 20 MB) in it. Read by hand: `read_to_string` would add several counted reads to every look.
+    pub fn peak_now() -> u64 {
+        let mut text = [0u8; 4096];
+        let got = std::fs::File::open("/proc/self/status").and_then(|mut f| std::io::Read::read(&mut f, &mut text));
+        number(&String::from_utf8_lossy(&text[..got.unwrap_or(0)]), "VmHWM:") * 1024
+    }
+
     pub fn read() -> Reading {
         let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         Reading {
             private_bytes: number(&status, "RssAnon:") * 1024,
-            peak_bytes: number(&status, "VmHWM:") * 1024,
             handles: std::fs::read_dir("/proc/self/fd").map_or(0, |dir| dir.count() as u64),
             read_calls: number(&io, "syscr:"),
             read_bytes: number(&io, "rchar:"),
@@ -89,21 +99,33 @@ mod os {
         (ticks(&t[2]) + ticks(&t[3])) / 10_000
     }
 
-    pub fn read() -> Reading {
+    /// Windows keeps no peak that can be started anew: [`peak_now`] is called at every look and the caller keeps the
+    /// highest, so a peak between two looks (50 ms) is not seen.
+    pub fn forget_peak() {}
+
+    pub fn peak_now() -> u64 {
+        memory().private as u64
+    }
+
+    fn memory() -> MemoryCounters {
         let size = std::mem::size_of::<MemoryCounters>() as u32;
         let mut memory = MemoryCounters { size, ..Default::default() };
+        // SAFETY: the pseudo-handle of this process; `memory` outlives the call and `size` is its own.
+        let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, size) };
+        memory
+    }
+
+    pub fn read() -> Reading {
         let mut io = IO_COUNTERS::default();
         let mut handles = 0u32;
-        // SAFETY: the pseudo-handle of this process; every struct outlives its call and `size` is the struct's own.
+        // SAFETY: the pseudo-handle of this process; both outlive their call.
         unsafe {
             let me = GetCurrentProcess();
-            let _ = K32GetProcessMemoryInfo(me, &mut memory, size);
             let _ = GetProcessIoCounters(me, &mut io);
             let _ = GetProcessHandleCount(me, &mut handles);
         }
         Reading {
-            private_bytes: memory.private as u64,
-            peak_bytes: memory.peak_pagefile as u64,
+            private_bytes: memory().private as u64,
             handles: u64::from(handles),
             read_calls: io.ReadOperationCount,
             read_bytes: io.ReadTransferCount,
@@ -112,4 +134,4 @@ mod os {
     }
 }
 
-pub use os::{cpu_ms, read};
+pub use os::{cpu_ms, forget_peak, peak_now, read};
