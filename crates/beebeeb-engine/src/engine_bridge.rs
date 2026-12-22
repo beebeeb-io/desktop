@@ -148,6 +148,9 @@ pub(crate) use kept_refetch::spawn_kept_batch;
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };
+// A refused edit in the sync folder: kept both, before the pass below.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
 // Task 2523: another device's version reaches the copy on this PC.
 mod stale_copies;
 pub use stale_copies::{REFRESH_ORDER, RefreshStep, STALE_COPIES_PER_PASS, STALE_COPIES_READ_PER_PASS, StaleCopyPass};
