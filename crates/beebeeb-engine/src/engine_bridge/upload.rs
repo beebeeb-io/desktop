@@ -36,7 +36,8 @@ impl EngineBridge {
         let finder_write = claim.and_then(|c| c.write.as_ref()).is_some();
         // §9.1 (m-8): an item in the trash never looks writable. A Finder write's attempt
         // leaves a `Trashing` row in the trash; its `init` meets the server's refusal and retries.
-        if finder_write {
+        // 0.9.3: nor does one deleted here before its upload was sent.
+        if finder_write || self.db.has_pending_trash(local_file_id)? {
             self.db.set_uploading_unless_trashing(local_file_id)?;
         } else {
             self.db.set_status(local_file_id, FileStatus::Uploading)?;

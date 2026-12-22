@@ -129,7 +129,13 @@ fn finish(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result
 /// disk. `Err` only for the journal's own reads, which leave the row pending.
 fn stamp(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result<Outcome> {
     use super::placeholders::{self, Local, Restamped};
-    let server_path = db.get_file(&row.server_file_id)?.map(|entry| entry.path);
+    let server_row = db.get_file(&row.server_file_id)?;
+    // 0.9.3: deleted before its upload landed. What is at its path now was put there since and never becomes the
+    // trashed item's placeholder.
+    if server_row.as_ref().is_some_and(|entry| entry.status == crate::state_db::FileStatus::Trashing) {
+        return Ok(Outcome::Done);
+    }
+    let server_path = server_row.map(|entry| entry.path);
     let on_disk = crate::engine_bridge::local_file_path_under_sync_root(root, &row.target_path)?;
     let view = placeholders::platform_view(&on_disk);
     let applied = match first_step(row, server_path.as_deref(), &view) {
