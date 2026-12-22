@@ -1105,7 +1105,8 @@ async fn run(
                         #[cfg(target_os = "windows")]
                         refresh_status_ui_snapshot(&db, RunMode::Running, false);
 
-                        match search_index.refresh(&db) {
+                        // A stop of the engine ends the walk between two pages: it runs on this task, with no await.
+                        match search_index.refresh_unless(&db, &|| bridge.is_stopping()) {
                             // RS-g: sync_if_due makes no request unless a bucket changed since it was pushed (or the
                             // server was not asked for hours), pauses after a failure and caps the requests per window.
                             // A pass that met the cap is not a failure: the budget said so once for the window, and the

@@ -170,6 +170,13 @@ impl OwnedState<'_> {
         Ok(answer)
     }
 
+    /// Bring Search's index up to date for a window (`desktop_search`, on a handle for the index). The walk ends
+    /// between two pages once the session is no longer the one this handle was made for (a lock, a sign-out, another
+    /// account). `Ok(false)`: not done for now.
+    pub fn refresh_search_index_unless_busy(&self) -> Result<anyhow::Result<bool>, LocalStateRefused> {
+        self.with_while(|db, still| crate::desktop_search::refresh_search_index_unless_busy(db, &|| !still()))
+    }
+
     /// [`Self::with`] for the engine's own operations that need the database shared (the sync bridge takes an
     /// `Arc`). The same checks, before and after; the engine's alone, so a shell cannot keep the `Arc`.
     pub(crate) fn with_shared<T>(

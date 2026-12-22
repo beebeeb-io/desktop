@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::desktop_search::{
-    DesktopSearchResult, Searched, is_database_busy, refresh_search_index_unless_busy, search_built, search_index_built,
+    DesktopSearchResult, Searched, is_database_busy, search_built, search_index_built,
 };
 use beebeeb_engine::drive_v2::model::{ROOT_NAME, mime_for_name};
 use chrono::Local;
@@ -150,7 +150,7 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
         // Task 2488: the signed-in account's local state only; any refusal touches nothing, and keeps its kind.
         let written = self
             .local_state_for_search_index()
-            .and_then(|state| state.with(refresh_search_index_unless_busy));
+            .and_then(|state| state.refresh_search_index_unless_busy());
         if matches!(written, Ok(Ok(true))) {
             return Ok(());
         }

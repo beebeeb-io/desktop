@@ -1113,7 +1113,7 @@ pub(super) async fn sync_local_index_to_store(
     store: &impl SearchShardStore,
 ) -> anyhow::Result<SearchIndexSyncSummary> {
     let mut state = SearchSyncState::with_budget(RequestBudget::new(usize::MAX, REQUEST_WINDOW));
-    names::refresh(db)?;
+    names::refresh(db, &|| false)?;
     let digests = names::digests(db)?;
     state.run_pass(db, db.search_name_count()?, &digests, store).await
 }

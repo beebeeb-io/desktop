@@ -9,7 +9,7 @@
 //! Owns: what is offered, the refresh, the match and its order. Must not: talk to the server or log a name.
 
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, SearchIndex, tokenize, try_tokenize};
@@ -113,10 +113,41 @@ fn format_mark() -> Vec<u8> {
 /// made another way or what is hidden may have changed. Answers how many names were added, renamed or removed.
 ///
 /// One refresh of a database at a time in the process: a second one waits here, then finds the work done.
-pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
+///
+/// `stop` is asked while it waits and between pages. Once it says yes the refresh ends in an error ([`Stopped`]), so
+/// that no bucket numbers are made from a half index; a later one does what was left.
+pub(super) fn refresh(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
     let turn = refresh_turn(db);
-    let _one = turn.lock().unwrap_or_else(PoisonError::into_inner);
-    refresh_in_turn(db)
+    let _one = wait_for_turn(&turn, stop)?;
+    refresh_in_turn(db, stop)
+}
+
+/// A refresh that was told to stop.
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the refresh of the search index was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+fn go_on(stop: &dyn Fn() -> bool) -> Result<(), Stopped> {
+    if stop() { Err(Stopped) } else { Ok(()) }
+}
+
+/// The turn, waited for without blocking in the lock, so that a waiting refresh can be stopped too.
+fn wait_for_turn<'a>(turn: &'a Mutex<()>, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'a, ()>, Stopped> {
+    loop {
+        go_on(stop)?;
+        match turn.try_lock() {
+            Ok(one) => return Ok(one),
+            Err(TryLockError::Poisoned(one)) => return Ok(one.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(BETWEEN_PAGES),
+        }
+    }
 }
 
 /// The lock a refresh of this database holds, by the database's file.
@@ -133,7 +164,8 @@ fn between_pages(db: &StateDb) {
     std::thread::sleep(BETWEEN_PAGES);
 }
 
-fn refresh_in_turn(db: &StateDb) -> anyhow::Result<usize> {
+fn refresh_in_turn(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<usize> {
+    go_on(stop)?;
     let format = format_mark();
     let rebuild = db.search_format()?.as_deref() != Some(format.as_slice());
     if rebuild {
@@ -150,6 +182,7 @@ fn refresh_in_turn(db: &StateDb) -> anyhow::Result<usize> {
             let backups = BackupsTree::read(db);
             let mut after = Some(String::new());
             while let Some(from) = after {
+                go_on(stop)?;
                 let page = SearchPage::Walk {
                     after: &from,
                     limit: PAGE,
@@ -164,6 +197,7 @@ fn refresh_in_turn(db: &StateDb) -> anyhow::Result<usize> {
             db.search_changes_done(last)?;
             walk = false;
         } else if due.last > 0 {
+            go_on(stop)?;
             let backups = BackupsTree::read(db);
             let page = SearchPage::Changed {
                 ids: &due.ids,
@@ -180,6 +214,7 @@ fn refresh_in_turn(db: &StateDb) -> anyhow::Result<usize> {
     if rebuild {
         db.put_search_format(&format)?;
     }
+    go_on(stop)?;
     Ok(changed)
 }
 
@@ -395,7 +430,7 @@ pub fn search_local(
     exclude_shared: bool,
 ) -> anyhow::Result<DesktopSearchResponse> {
     // What changed since the engine's last tick. A state this handle cannot write is searched as it stands.
-    if let Err(error) = refresh(db) {
+    if let Err(error) = refresh(db, &|| false) {
         tracing::debug!(error = %error, "quick search: the index was not brought up to date");
     }
     let results = best_matches(db, query, limit, exclude_shared, &|| false)?.unwrap_or_default();
@@ -409,23 +444,26 @@ pub fn search_local(
 
 /// Bring the index up to date with `files` (WRITES): what a window does once, before it asks [`search_built`].
 pub fn refresh_search_index(db: &StateDb) -> anyhow::Result<()> {
-    refresh(db).map(drop)
+    refresh(db, &|| false).map(drop)
 }
 
 /// [`refresh_search_index`] for a window. `false`: not done for now, because the database is busy, or the index is not
 /// whole and another refresh of it is under way (the walk is left to that one: the window does not wait for it). With a
-/// whole index it waits its turn, and then reads what changed.
-pub fn refresh_search_index_unless_busy(db: &StateDb) -> anyhow::Result<bool> {
+/// whole index it waits its turn, and then reads what changed. `false` too when `stop` ended it (see [`refresh`]).
+pub(crate) fn refresh_search_index_unless_busy(db: &StateDb, stop: &dyn Fn() -> bool) -> anyhow::Result<bool> {
     let turn = refresh_turn(db);
     let _one = match turn.try_lock() {
         Ok(one) => one,
         Err(TryLockError::Poisoned(one)) => one.into_inner(),
         Err(TryLockError::WouldBlock) if !search_index_built(db) => return Ok(false),
-        Err(TryLockError::WouldBlock) => turn.lock().unwrap_or_else(PoisonError::into_inner),
+        Err(TryLockError::WouldBlock) => match wait_for_turn(&turn, stop) {
+            Ok(one) => one,
+            Err(Stopped) => return Ok(false),
+        },
     };
-    match refresh_in_turn(db) {
+    match refresh_in_turn(db, stop) {
         Ok(_) => Ok(true),
-        Err(error) if is_database_busy(&error) => Ok(false),
+        Err(error) if is_database_busy(&error) || error.is::<Stopped>() => Ok(false),
         Err(error) => Err(error),
     }
 }
