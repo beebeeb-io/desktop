@@ -11,6 +11,8 @@ pub struct LocalFile {
     /// As the row stores it.
     pub path: String,
     pub size_bytes: i64,
+    /// The content this PC last agreed on with the server.
+    pub local_hash: Option<String>,
 }
 
 /// Nothing of the file `?1` is on its way or kept back: no operation of any kind or state, no held edit, no landed
@@ -50,7 +52,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         // `+`: through `idx_status`, which gives the rowids in order; the namespace's index would read every row.
         conn.prepare_cached(
-            "SELECT rowid, file_id, path, size_bytes FROM files
+            "SELECT rowid, file_id, path, size_bytes, local_hash FROM files
               WHERE status = 'local' AND rowid > ?1 AND item_kind = 'file' AND +namespace = 'my_files'
               ORDER BY rowid LIMIT ?2",
         )?
@@ -60,6 +62,7 @@ impl StateDb {
                 file_id: row.get(1)?,
                 path: row.get(2)?,
                 size_bytes: row.get(3)?,
+                local_hash: row.get(4)?,
             })
         })?
         .collect()

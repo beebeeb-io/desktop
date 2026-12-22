@@ -6,6 +6,8 @@
 //! - Each of them is looked at twice, [`BETWEEN_LOOKS`] apart: its place is empty (not merely unreadable), its folder
 //!   lists, the sync folder is the same folder, and no entry the walk had no row for, or one beside it, is that file
 //!   under another name.
+//! - Nor one whose content another file here has ([`with_a_copy_here`]): a plain file renamed or moved while the app was
+//!   closed got a row of its own at its new place.
 //! - Then its row is online only (`StateDb::missing_files_back_online`, which refuses a row with anything not sent),
 //!   and one placeholder pass makes the entries. When the app ends between the two, the next start's pass makes them.
 //!
@@ -58,6 +60,8 @@ pub(super) struct Walk {
     seen: RefCell<HashSet<u64>>,
     /// The files no row was found for, with their size: a missing file may be one of them.
     rowless: RefCell<Vec<(PathBuf, u64)>>,
+    /// The sizes of the files with a name that is never sent: one of them may be a missing file too. Not counted.
+    unsent_sizes: RefCell<HashSet<u64>>,
     too_many: Cell<bool>,
 }
 
@@ -70,7 +74,12 @@ impl Walk {
 
     pub(super) fn saw_file(&self, sync_root: &Path, path: &Path, len: u64, has_row: bool) {
         self.saw_folder(sync_root, path);
-        if !has_row {
+        let never_sent = || {
+            path.file_name().and_then(|name| name.to_str()).is_some_and(crate::engine_bridge::is_ignored_finder_name)
+        };
+        if !has_row && never_sent() {
+            self.unsent_sizes.borrow_mut().insert(len);
+        } else if !has_row {
             let mut rowless = self.rowless.borrow_mut();
             if rowless.len() < PER_TICK {
                 rowless.push((path.to_path_buf(), len));
@@ -111,6 +120,7 @@ impl MissingFiles {
             root: folder_id(sync_root)?,
             seen: RefCell::default(),
             rowless: RefCell::default(),
+            unsent_sizes: RefCell::default(),
             too_many: Cell::new(false),
         })
     }
@@ -130,7 +140,7 @@ impl MissingFiles {
         // A file moved or renamed while the app was closed is not missing: an entry without a row names it, or (no
         // placeholder any more) has its size.
         let mut elsewhere = HashSet::new();
-        let mut sizes = HashSet::new();
+        let mut sizes = walk.unsent_sizes.borrow().clone();
         for (path, len) in walk.rowless.borrow().iter() {
             sizes.insert(*len);
             match named_at(bridge, path) {
@@ -197,6 +207,15 @@ impl MissingFiles {
             }
         }
         if !gone.is_empty() {
+            match with_a_copy_here(bridge, sync_root, &gone) {
+                Ok(copied) => gone.retain(|file| file.local_hash.as_ref().is_none_or(|hash| !copied.contains(hash))),
+                Err(e) => {
+                    tracing::warn!(error = %e, "enumeration scan: missing files could not be compared with the others; left as they are");
+                    gone.clear();
+                }
+            }
+        }
+        if !gone.is_empty() {
             match bridge.db().missing_files_back_online(&gone) {
                 Ok(back) => self.back += back,
                 Err(e) => tracing::warn!(error = %e, "enumeration scan: missing files could not be made online only"),
@@ -233,6 +252,36 @@ fn missing_from(bridge: &EngineBridge, walk: &Walk) -> Result<Vec<LocalFile>, ru
     Ok(missing)
 }
 
+/// The contents of `missing` that another synced file, whose own entry is on this PC, has too. All rows are read once,
+/// in pages: no index has the content.
+fn with_a_copy_here(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    missing: &[LocalFile],
+) -> Result<HashSet<String>, rusqlite::Error> {
+    let db = bridge.db();
+    let ids: HashSet<&str> = missing.iter().map(|file| file.file_id.as_str()).collect();
+    let mut asked: HashSet<&str> = missing.iter().filter_map(|file| file.local_hash.as_deref()).collect();
+    let mut copied = HashSet::new();
+    let mut after = i64::MIN;
+    while !asked.is_empty() {
+        let page = db.local_files_after(after, PAGE)?;
+        let Some(last) = page.last() else { break };
+        after = last.rowid;
+        for file in &page {
+            let Some(hash) = file.local_hash.as_deref().filter(|hash| asked.contains(hash)) else { continue };
+            if !ids.contains(file.file_id.as_str())
+                && entry_place(db, sync_root, &file.file_id, &file.path)
+                    .is_some_and(|place| place.is_file() && crate::engine_bridge::is_items_own(db, &place, &file.file_id))
+            {
+                asked.remove(hash);
+                copied.insert(hash.to_string());
+            }
+        }
+    }
+    Ok(copied)
+}
+
 /// The item the entry at `path` is, by its placeholder. `Ok(None)`: it names none. `Err`: not known.
 fn named_at(bridge: &EngineBridge, path: &Path) -> Result<Option<String>, ()> {
     match entry_identity_at(path) {
@@ -253,8 +302,8 @@ enum Look {
 /// The folders one tick looked into, each once.
 #[derive(Default)]
 struct Folders {
-    /// The items the files of a folder are. `None`: the folder does not list, holds more files than one tick may open,
-    /// or has one that cannot be read.
+    /// The items the files of a folder are. `None`: the folder does not list, holds more than [`PER_WALK`] files, or has
+    /// one that cannot be read. One with more than a tick may open gets a tick of its own.
     named: HashMap<PathBuf, Option<HashSet<String>>>,
     opened: usize,
 }
@@ -278,7 +327,7 @@ impl Folders {
                     .map(|entry| folder.join(entry.name))
                     .collect()
             });
-            let files = files.filter(|files| files.len() <= PER_TICK);
+            let files = files.filter(|files| files.len() <= PER_WALK);
             let count = files.as_ref().map_or(0, Vec::len);
             if self.opened > 0 && self.opened + count > PER_TICK {
                 return Look::Later;
