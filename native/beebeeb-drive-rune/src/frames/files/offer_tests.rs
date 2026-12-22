@@ -125,7 +125,7 @@ fn a_link_to_a_folder_offers_no_copy_link() {
     let mut board = crate::frames::shared::source::BoardShared::new();
     board.set_link_kind("l-budget", Kind::Folder);
     let mut rt = crate::frames::shared::tests::runtime(crate::frames::shared::scenes::dw_0502);
-    let at = rt.state.frames.shared.source.people().len();
+    let at = rt.state.frames.shared.source.people_shares().len();
     rt.state.frames.shared.source = Box::new(board);
     rt.state.frames.shared.selected = Some(at);
     rt.state.frames.shared.menu = Some(crate::frames::shared::parts::menu::Open::at(500.0, 200.0));
