@@ -980,6 +980,8 @@ pub enum ParkReason {
     StaleBase,
     BaseUnknown,
     PayloadMissing,
+    /// The staged copy is there, but its bytes are not the ones that were staged (M13).
+    PayloadDamaged,
     PredecessorParked,
     PredecessorLost,
     RekeyFailed,
@@ -994,6 +996,7 @@ impl ParkReason {
             ParkReason::StaleBase => "stale_base",
             ParkReason::BaseUnknown => "base_unknown",
             ParkReason::PayloadMissing => "payload_missing",
+            ParkReason::PayloadDamaged => "payload_damaged",
             ParkReason::PredecessorParked => "predecessor_parked",
             ParkReason::PredecessorLost => "predecessor_lost",
             ParkReason::RekeyFailed => "rekey_failed",

@@ -454,6 +454,10 @@ impl EngineBridge {
                 // The session checks and `SessionAbandoned` speak `anyhow`, as the API client
                 // does; `land_error_to_anyhow` hands them the error itself, so a marker it
                 // carries stays findable (done above, where a committed upload is looked for).
+                if engine_cause::<crate::staged_payload::StagedCopyDamaged>(&error).is_some() {
+                    self.abandon_own_session(&session).await?;
+                    return Err(self.after_damaged_copy(op, claim, sync_root));
+                }
                 if upload_file_changed(&error) {
                     // `complete` refused the completion name: the file was renamed since this
                     // session's init. The session just answered, so it is this device's and live:
@@ -560,7 +564,14 @@ impl EngineBridge {
             .map(str::to_string);
         let completed_payload_hash = match (claim.and_then(|c| c.write.as_ref()), payload_path.as_deref()) {
             (None, Some(_)) if sealed_office => None,
-            (None, Some(path)) => match sha256_file_hex(Path::new(path)) {
+            // M13: the hash the copy was staged with, which the upload compared; read again only without one.
+            (None, Some(path)) => match self
+                .db
+                .staged_payload_hash(path)
+                .ok()
+                .flatten()
+                .map_or_else(|| sha256_file_hex(Path::new(path)), Ok)
+            {
                 Ok(hash) => Some(hash),
                 Err(e) => {
                     tracing::warn!(
@@ -787,14 +798,24 @@ impl EngineBridge {
                 return Err(anyhow::anyhow!("an upload never continues a persisted session").into());
             }
             // A sealed Office save is opened here, as it is read: the plaintext lives in memory only, never on disk.
+            // M13: the copy's bytes are compared with the hash they were staged with, as they are read, so a large copy
+            // is not read twice and what is compared is what is sent. The last chunk is held back until they agree:
+            // the server never holds all of a damaged copy, nor does a session that is only completed after a restart.
+            let staged_hash = self.db.staged_payload_hash(&payload_path.to_string_lossy())?;
+            let mut check = None;
             let source: Box<dyn std::io::Read + Send> = if super::finder_edit::is_sealed_office(metadata) {
-                let plain = self.open_sealed_office(op, payload_path)?;
+                let plain = self.open_sealed_office(op, payload_path, staged_hash.as_deref())?;
                 if plain.len() as u64 != session.payload_size as u64 {
                     return Err(anyhow::anyhow!("staged upload payload could not be read").into());
                 }
                 Box::new(std::io::Cursor::new(plain))
             } else {
-                Box::new(std::fs::File::open(payload_path)?)
+                let file = std::fs::File::open(payload_path)?;
+                check = staged_hash.map(crate::staged_payload::CopyCheck::new);
+                match &check {
+                    Some(check) => Box::new(check.read(file)),
+                    None => Box::new(file),
+                }
             };
             let mut writer = beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
                 file_key,
@@ -823,6 +844,11 @@ impl EngineBridge {
                     let encrypted = writer
                         .next_chunk()?
                         .ok_or_else(|| anyhow::anyhow!("staged upload ended early"))?;
+                    if chunk_index + 1 == chunk_count
+                        && let Some(check) = &check
+                    {
+                        check.verify().map_err(anyhow::Error::new)?;
+                    }
                     if chunk_index == 0 {
                         // Frame 0 is sealed, so the version id exists: seal the name `complete` will
                         // publish and store it BEFORE the first chunk is sent. From here on a retry
@@ -1051,6 +1077,12 @@ impl EngineBridge {
             }
             kind => std::io::Error::from(kind),
         };
+        // M13: a damaged staged copy never becomes a file of its own.
+        if let Some(staged) = self.db.staged_payload_hash(&source.to_string_lossy())?
+            && sha256_file_hex(&source)? != staged
+        {
+            return Err(anyhow::Error::new(ParkNow(ParkReason::PayloadDamaged)).into());
+        }
         let (temp, mut copy) = beebeeb_core::path_safety::TempSibling::create(&dest).map_err(nameless)?;
         std::io::copy(&mut std::fs::File::open(&source)?, &mut copy)?;
         drop(copy);
@@ -1165,10 +1197,15 @@ impl EngineBridge {
         &self,
         op: &PendingOperation,
         payload_path: &Path,
+        staged_hash: Option<&str>,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, EngineError> {
         let unreadable = || anyhow::anyhow!("staged upload payload could not be read");
         let file_id = op.file_id.as_deref().ok_or_else(unreadable)?;
         let sealed = std::fs::read(payload_path).map_err(|_| unreadable())?;
+        // M13: the blob as it lies there, before a byte of it is sent.
+        if staged_hash.is_some_and(|staged| sha256_hex(&sealed) != staged) {
+            return Err(anyhow::Error::new(crate::staged_payload::StagedCopyDamaged).into());
+        }
         let (_, plain) = beebeeb_core::local_seal::open_recovery_snapshot(
             &beebeeb_core::kdf::MasterKey::from_bytes(*self.api.master_key()),
             file_id,

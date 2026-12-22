@@ -597,6 +597,8 @@ impl StateDb {
         // LD-0105 / task 2180: the version a Windows placeholder was minted from (`cf_streaming.rs`).
         // NULL on every row from before it: no identity, so bytes on disk for it are never trusted.
         ensure_column(conn, "files", "minted_object_version_id", "TEXT")?;
+        // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
+        ensure_column(conn, "files", "minted_version_number", "INTEGER")?;
         // LD-0105 S6: placeholders a failed fetch wrote into, until the empty step has dehydrated them.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cf_poison (
@@ -630,6 +632,8 @@ impl StateDb {
         super::backup_digest_cache::create_table(conn)?;
         super::backup_scan_stats::create_table(conn)?;
         super::backup_skip_overrides::create_table(conn)?;
+        // M13: the hash a staged copy was given while it was made. NULL on a copy an older version staged.
+        ensure_column(conn, "staged_payloads", "sha256", "TEXT")?;
         // Upgrade inventory: old one-shot Keep Mine rows may have no queue
         // owner. Preserve their plaintext reference before any resume purge.
         conn.execute(

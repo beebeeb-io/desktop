@@ -286,6 +286,7 @@ cx
 daemon
 daemon_uid
 daily
+damaged
 data
 database
 dated

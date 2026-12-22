@@ -389,7 +389,8 @@ again, the old identifier no longer matches, and the write meets 409 and parks.
     so it can meet 409 and park `stale_base`: a false park, with its bytes kept.
 - **Immediate parks.** The 409 "stale base version for replacement upload" at
   `init` parks a File Provider upload at once: the server's version only grows.
-  A staged copy that is gone (`NotFound`) parks it `payload_missing` at once. Any
+  A staged copy that is gone (`NotFound`) parks it `payload_missing` at once; one whose bytes are not the ones that
+  were staged (its recorded hash) parks it `payload_damaged`, and nothing of it is completed on the server. Any
   other error reading the copy retries, with a fixed text and no path.
 - **A failure that waiting or the person can cure never parks a File Provider
   upload** (spec §8.4, final review). Decided by the error's type and kind
