@@ -82,7 +82,10 @@ mod setup_passkey;
 #[path = "setup_tests.rs"]
 mod tests;
 
-pub use folder::{choose_another_after_loss, reopen_after_sign_in_without_folder, make_new_after_loss, start_now};
+pub use folder::{
+    choose_another_after_loss, make_new_after_loss, note_started_in, refused_folder,
+    reopen_after_sign_in_without_folder, start_now,
+};
 pub use setup_passkey::SetupPasskeyEngine;
 
 /// Whether this PC still has its first run to do, as the shell's gate reads it on every frame: in memory, set
@@ -330,6 +333,11 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     fn release_lost_folder(&self, _reopen_setup: bool) -> Result<(), LostFolderRefused> {
         Err(LostFolderRefused::NotLost)
     }
+    /// S14: let go of a folder a new install found files in (`Engine::let_go_of_folder_with_found_files`). BLOCKS.
+    /// `false`: nothing was let go of.
+    fn let_go_of_found_files(&self) -> Result<bool, SetupRefused> {
+        Ok(false)
+    }
     /// The known folders this PC has, for step 3 (`Engine::backups_overview`). BLOCKS (a disk walk). Empty when
     /// they cannot be read: `None`, and the step then says it could not read them (never "not in this version").
     fn backup_choices(&self) -> Option<Vec<BackupChoice>> {
@@ -484,6 +492,9 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     }
     fn release_lost_folder(&self, reopen_setup: bool) -> Result<(), LostFolderRefused> {
         self.release_lost_sync_folder(reopen_setup)
+    }
+    fn let_go_of_found_files(&self) -> Result<bool, SetupRefused> {
+        self.let_go_of_folder_with_found_files()
     }
     fn backup_choices(&self) -> Option<Vec<BackupChoice>> {
         use beebeeb_engine::app::backups_api::FolderState;

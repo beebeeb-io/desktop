@@ -205,7 +205,7 @@ impl<C: CredentialStores> Engine<C> {
         };
         if cfg!(windows) {
             for part in &mut path {
-                *part = crate::app::parked_exit_api::part_windows_takes(part);
+                *part = crate::app::owned_state::parked_exit_api::part_windows_takes(part);
             }
         }
         let name = path.pop().ok_or("a file has no name")?;

@@ -115,7 +115,7 @@ impl<C: CredentialStores> Engine<C> {
                 return Err(DiscardRefused::Unreadable);
             }
             if holds_a_known_folder(sync_root) {
-                tracing::warn!("keep aside: one of the system's own folders is in the sync folder; nothing was moved");
+                tracing::warn!("keep aside: a folder of the system is in the sync folder; nothing was moved");
                 return Err(DiscardRefused::KeepFailed);
             }
             let (kept_in, moved, stays) = move_aside(sync_root, port).map_err(|_| {
