@@ -208,13 +208,17 @@ impl Inner {
     }
 
     /// Forgets every "there is none" that owes no redraw, so the next draw asks again. `true`: a picture's was among
-    /// them (a video's length this PC cannot say is no reason to draw).
-    fn ask_again(&mut self) -> bool {
+    /// them (a video's length this PC cannot say is no reason to draw). The open photo's stay and are due instead: it
+    /// is asked again all the same, and its chip does not go back to "Loading preview" for it
+    /// ([`EngineThumbStore::busy_for`]).
+    fn ask_again(&mut self, now: Instant) -> bool {
+        let first = self.first.as_deref();
         let mut pictures = false;
         self.held.retain(|key, held| {
-            let goes = matches!(held, Held::Nothing { again: Again::No | Again::Done, .. });
-            pictures |= goes && matches!(key.1, Ask::Picture(_));
-            !goes
+            let Held::Nothing { until, again: Again::No | Again::Done } = held else { return true };
+            pictures |= matches!(key.1, Ask::Picture(_));
+            *until = now;
+            first == Some(key.0.as_str())
         });
         pictures
     }
@@ -555,7 +559,7 @@ impl<C: CredentialStores> EngineThumbStore<C> {
     /// A check changed something: a picture that was not there may be now. What had none is asked for at the next
     /// draw. `true`: there was such a picture, so a draw is owed.
     pub fn ask_again(&self) -> bool {
-        self.inner().ask_again()
+        self.inner().ask_again(Instant::now())
     }
 
     /// Nothing of the session that was here is kept.
