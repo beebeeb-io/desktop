@@ -248,7 +248,7 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
     // Account and Devices and sessions read the engine; every other account pane is the shell's frame
     // (`engine_host::account`).
     // Turning app lock off asks the main window's Windows Hello prompt first; so does approving another device's
-    // sign-in, with its own line ("Approve a sign-in on another device").
+    // sign-in, with its own line ("Sign in a new device").
     s.account.source = Some(Box::new(
         crate::engine_host::account::EngineAccountSource::new(engine.clone())
             .with_hello(Box::new(crate::engine_host::hello::WindowHello::for_reason(

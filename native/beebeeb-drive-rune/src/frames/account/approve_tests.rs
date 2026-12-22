@@ -104,7 +104,7 @@ fn review_of(code: &str) -> Runtime<State> {
 #[test]
 fn the_six_frames_are_scenes_with_their_headings_in_both_themes() {
     for (frame, key, heading) in [
-        ("DW-A12", "set-title", "Approve a sign-in"),
+        ("DW-A12", "set-title", "Sign in a new device"),
         ("DW-A13", "dlg-title", "Allow Drive on Anna's iPhone?"),
         ("DW-A14", "dlg-title", "Allow Drive on Anna's iPhone?"),
         ("DW-A15", "dlg-title", "Approved"),

@@ -34,7 +34,7 @@ of DW-A52 (a list of rows) and the security checkup DW-A84 / DW-A84a (a second s
   (the first is the page's one primary action);
 - Sign-in: Password, Two-factor authentication, Passkeys, each with its state and the mark of a thing that is done;
 - This PC and your devices: App lock with its switch and delay, Devices and sessions with how many are signed in,
-  Approve a sign-in;
+  Sign in a new device;
 - Recent sign-in activity: the last three, then "All sign-in activity";
 - Sign out (two confirms, which wait for the answer) and Delete, at the bottom.
 
@@ -121,7 +121,7 @@ a design. Proven able to fail: with the score card's padding changed, `DW-S01` r
 failing`. When the board draws the page, capture these goldens from the board instead.
 
 Decision (lead, 2026-11-15 02:05, PR #428): the goldens of `DW-S01u` (both themes) are recaptured from the app with the
-honest wording on the "Approve a sign-in" row, "Not available in this version yet. Approve on the web." (the triage's
+honest wording on the "Sign in a new device" row (then "Approve a sign-in"), "Not available in this version yet. Approve on the web." (the triage's
 honest state, `TRIAGE-fixture-only-1114.md` section 4), in place of the old sub "Let another device sign in" with the
 value "Not available yet". An intended change, not a regression: the page has no board frame, so its golden is the
 app's own record of the approved render (above). `compare.sh DW-S01u` reads 0 failing in both themes after it.
@@ -227,7 +227,7 @@ DW-A14 are in the capture-exclusion decision (`Pane::shows_secret`, `Dialog::sho
 | Frame | What it is | Status |
 | --- | --- | --- |
 | `DW-A11` | Windows' toast: "Allow Drive on Anna's iPhone?" | OS-drawn toast, verified by a real-window capture (not done yet: phase 2 sends it). No gated scene: Windows draws it. Its words are `approve::notification`, bound to the golden by a test; a click is `approve::notification_clicked` (opens DW-A13 with an empty code field) |
-| `DW-A12` | Approve a sign-in: type the code the other device shows. | built (light and dark: 0 failing on all six lines) |
+| `DW-A12` | Sign in a new device (the board still says "Approve a sign-in"): type the code the other device shows. | built (light and dark: 0 failing on all six lines) |
 | `DW-A13` | The review: what the server measured, what the device reports, the code, Approve and Deny. | built; light: 0 failing on all six lines; dark: 1 pixel line red, 2 keys (`list-0-body edge 10 > 9`, `item-0-1 edge 10 > 9`: where the dialog lies over that list's edge, as DW-A78) |
 | `DW-A14` | Windows Hello is asking; what approving shares, in amber. | built; geometry, text, icons and fills 0 failing in both themes; pixels differ (71 keys light, 30 dark): the board draws Windows' own prompt and a second scrim over the frame (as DW-A04, DW-A29) |
 | `DW-A15` | Approved: the new session, and where to end it. | built (light and dark: 0 failing on all six lines) |

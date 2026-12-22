@@ -287,7 +287,7 @@ fn terms(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
                 ck::checkbox(
                     k,
                     understood,
-                    "I understand that Beebeeb cannot recover my account if I lose both my password and my master key.",
+                    "I understand that Beebeeb can't recover my account if I forget my password and lose my master key.",
                     true,
                     t,
                 )

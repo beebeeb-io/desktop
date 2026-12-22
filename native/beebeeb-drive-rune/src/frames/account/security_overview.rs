@@ -447,7 +447,7 @@ fn devices(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> Opti
     let sessions = Row::new(&ic::LAPTOP, "Devices and sessions", End::Arrow(Some(signed_in)))
         .description("Where your account is signed in");
     let approve =
-        Row::new(&icons::SCAN, "Approve a sign-in", End::Arrow(None)).description("Let another device sign in");
+        Row::new(&icons::SCAN, "Sign in a new device", End::Arrow(None)).description("Let another device sign in");
     let (value, desc) = match &facts.activity {
         // Not read: the way to the page stays, when the page answers.
         None => (

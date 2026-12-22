@@ -44,7 +44,7 @@ use crate::frames::account::approve::Reported;
 use super::*;
 
 /// The line Windows shows in its prompt for an approval.
-pub const APPROVE_REASON: &str = "Approve a sign-in on another device";
+pub const APPROVE_REASON: &str = "Sign in a new device";
 /// How many requests found by code are held at most, for one session and account: the newest.
 const HELD_AT_MOST: usize = 4;
 /// How long a Deny waits for this PC's own approval of the same request to answer, when Beebeeb says the request

@@ -92,7 +92,7 @@ pub enum Pane {
     DeleteLink,
     DeleteScheduled,
     DeleteUndone,
-    /// Security › Approve a sign-in: the code (DW-A12).
+    /// Security › Sign in a new device: the code (DW-A12).
     ApproveCode,
     /// The request under review and how it ended (DW-A13 to DW-A17), over Sign-in and security.
     ApproveReview,

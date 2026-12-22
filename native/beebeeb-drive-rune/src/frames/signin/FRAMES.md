@@ -34,7 +34,7 @@ Gate state per frame is in the PR body; `0` = all six counts at 0 failing in bot
 | DW-A36 | Step 5: the password, strong | built (master key 4, password 5, no Back on the password; golden regenerated from the redrawn board, workspace mkn35-board); tree gate 0, pixels owed (PR body) |
 | DW-A37 | Step 5: the password is two characters short | built; tree gate 0, pixels owed (PR body) |
 | DW-A38 | Step 5: the password is known from a breach | built; tree gate 0, pixels owed (PR body) |
-| DW-A39 | Step 4: the master key, shown once | built; tree gate 0, pixels owed (PR body) |
+| DW-A39 | Step 4: the master key, shown once; the line under the title and the box use the agreed master-key words | built; tree gate 0, pixels owed (PR body) |
 | A40, A41 | Step 5: three words typed back, and the mismatch | retired (decision drop-confirm-3): the phrase step goes to DW-A42 |
 | DW-A42 | Step 6: this device's name | built; tree gate 0, pixels owed (PR body) |
 | DW-A43 | Creating your account | built; tree gate 0, pixels owed (PR body) |
