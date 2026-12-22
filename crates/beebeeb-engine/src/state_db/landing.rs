@@ -994,7 +994,8 @@ impl StateDb {
         .query_row(params![file_id], |r| r.get(0))
     }
     /// 0.9.3: the renames and moves still queued of `file_id` and of every folder it is in: the path the row of the
-    /// moved item has, and the new name the op gives it.
+    /// moved item has, and the new name the op gives it. Not one the server refused or that is given up: its item has
+    /// its old place in the account for good.
     pub fn queued_moves_at_or_above(&self, file_id: &str) -> Result<Vec<(String, String)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(
@@ -1006,10 +1007,33 @@ impl StateDb {
              SELECT f.path, o.target_path FROM up
              JOIN files f ON f.file_id = up.id
              JOIN operation_queue o ON o.file_id = up.id
-             WHERE o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL",
+             WHERE o.kind IN ('rename_file', 'move_file') AND o.target_path IS NOT NULL
+               AND o.attempts < o.max_attempts AND (o.paused_reason IS NULL OR o.paused_reason = 'auth')",
         )?
         .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()
+    }
+    /// 0.9.3: the queued renames of `file_id` that moved no row (made in a folder renamed here and not pulled yet), oldest
+    /// first: the op and the name it gives.
+    pub fn queued_plain_renames(&self, file_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT op_id, target_path FROM operation_queue
+             WHERE file_id = ?1 AND kind = 'rename_file' AND target_path IS NOT NULL
+               AND IFNULL(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.local_rename') END, 0) != 1
+             ORDER BY rowid",
+        )?
+        .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    }
+    /// 0.9.3: take the rename `op_id` off the queue, unless it is being sent.
+    pub fn drop_unsent_rename(&self, op_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "DELETE FROM operation_queue WHERE op_id = ?1 AND kind = 'rename_file' AND claim_id IS NULL",
+            params![op_id],
+        )?;
+        Ok(())
     }
     /// 0.9.3: whether something of the folder `folder_id` was put on this PC: an item made or downloaded here, or a
     /// placeholder made for it (also when it is in the Trash since).
@@ -1038,13 +1062,15 @@ impl StateDb {
             |r| r.get(0),
         )
     }
-    /// The path this file's pending Windows rename vacated, if one is still waiting to be sent.
+    /// The path this file's pending Windows rename vacated, if one is still waiting to be sent. Of several, the newest:
+    /// the one a program's save just made.
     pub fn pending_local_rename_vacated(&self, file_id: &str) -> Result<Option<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
             &format!(
                 "SELECT json_extract(metadata_json, '$.vacated_path') FROM operation_queue
-                 WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1 LIMIT 1"
+                 WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1
+                 ORDER BY rowid DESC LIMIT 1"
             ),
             params![file_id],
             |r| r.get::<_, Option<String>>(0),
