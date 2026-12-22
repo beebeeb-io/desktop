@@ -2,7 +2,8 @@
 //!
 //! Keys: `<key>`, `<key>-icon`, `<key>-label` (see [`keys`]), or any three a caller names.
 //! The look is the app's main sidebar and settings look: on paper or transparent, hover `t.hover`
-//! and press `t.press`; a filled button darkens 5 % / 10 %. Every enabled button takes focus, draws
+//! and press `t.press`; a filled button darkens 5 % / 10 %. Flat: no glow, no gradient. The main button
+//! (Primary) has corners of 10, on every surface; the others 6. Every enabled button takes focus, draws
 //! the 2/2 accent ring and shows the pointer.
 
 use crate::theme::tokens::{self, Theme, radius, type_};
@@ -21,7 +22,7 @@ const GAP: f32 = 7.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
-    /// `t.accent` fill, `t.accent_text_on` words.
+    /// The main button: `t.accent` fill, `t.accent_text_on` words, corners of 10.
     Primary,
     /// `t.paper` fill, a 1 pt `t.card_border` border, `t.text` words.
     Secondary,
@@ -115,7 +116,7 @@ pub fn button(
         .px(PX)
         .gap(GAP)
         .center()
-        .radius(radius::MD);
+        .radius(if variant == Variant::Primary { radius::LG } else { radius::MD });
     let ink = match variant {
         Variant::Primary => {
             let fill = t.accent;
