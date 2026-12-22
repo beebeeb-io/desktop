@@ -4,7 +4,8 @@
 //! Two kinds: an item that is live here inside a folder that is in the Trash (an older version marked only the folder;
 //! such a row would answer for a file of a new folder of that name), and an item that is in the Trash here while the
 //! server has it back (an older version did not take a restore made in the app into its rows). The first is marked at
-//! once; the second only the server knows, so its list is asked once, and an item it lists is live again.
+//! once; the second only the server knows, so its list is asked once, and an item it lists is live again. What the others left in the sync folder goes then
+//! (`engine_bridge/trashed_place.rs`).
 
 use super::*;
 
@@ -14,17 +15,22 @@ const OWED: &str = "list_owed";
 
 impl StateDb {
     /// The first of the two, at a start of the engine. `Some(marked)`: it ran now, and the server's list is asked for.
-    /// `None`: it ran before, or nothing is in the Trash.
+    /// `None`: it ran before, or nothing is in the Trash. While that list did not come whole (it failed, or the app
+    /// ended during it), each start asks for it again.
     pub fn settle_trash_once(&self) -> Result<Option<usize>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (settled, any): (bool, bool) = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key = ?1),
+        let (stored, any): (Option<String>, bool) = tx.query_row(
+            "SELECT (SELECT value FROM sync_state WHERE key = ?1),
                     EXISTS(SELECT 1 FROM files WHERE status = 'trashing')",
             params![KEY],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if settled {
+        if let Some(stored) = stored {
+            if stored == OWED {
+                Self::request_resnapshot_conn(&tx)?;
+                tx.commit()?;
+            }
             return Ok(None);
         }
         if !any {

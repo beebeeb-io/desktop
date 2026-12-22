@@ -922,6 +922,12 @@ async fn sync_tick_pull(
                 }
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
+                    // 0.9.3: the request was taken before the list was asked for. The one that settles an older
+                    // version's trashed rows is asked again until it came whole: nothing else puts them right.
+                    #[cfg(not(target_os = "macos"))]
+                    if bridge.db().trash_list_owed()? {
+                        bridge.db().request_resnapshot()?;
+                    }
                     after_failed_snapshot(bridge, c, e.into())?
                 }
             }
@@ -1608,6 +1614,10 @@ fn apply_snapshot_rows(
     }
 
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    #[cfg(target_os = "windows")]
+    if bridge.db().trash_list_owed()? {
+        remove_older_leftovers(bridge.db(), sync_root, &seen)?;
+    }
     bridge.db().trash_list_applied()?;
     Ok(applied)
 }
@@ -1952,6 +1962,8 @@ pub(super) fn apply_sync_op(
                 let _landing = trash_landing();
                 let flipped = bridge.db().untrash_subtree(id)?;
                 remove_pruned_placeholders(bridge.db(), sync_root, &flipped);
+                #[cfg(target_os = "windows")]
+                put_back_unsent(bridge.db(), sync_root, &flipped);
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
             }
             bridge.db().request_resnapshot()?;

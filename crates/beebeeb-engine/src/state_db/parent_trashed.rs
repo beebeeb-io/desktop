@@ -32,6 +32,25 @@ impl StateDb {
         )
     }
 
+    /// The staged copy of the newest queued upload of `file_id`, a file the server never had: the queue holds those
+    /// bytes until they are sent or the change is cancelled. `None`: no such upload (a File Provider write and a
+    /// backup have their own rules).
+    pub fn staged_copy_of_new_file(&self, file_id: &str) -> Result<Option<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let newest: Option<Option<String>> = conn
+            .query_row(
+                "SELECT q.payload_path FROM operation_queue q JOIN files f ON f.file_id = q.file_id
+                 WHERE q.file_id = ?1 AND q.kind IN ('upload_version', 'upload_file')
+                   AND q.write_id IS NULL AND q.origin != 'backup'
+                   AND f.current_version <= 0 AND f.remote_updated_at <= 0
+                 ORDER BY q.rowid DESC LIMIT 1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(newest.flatten())
+    }
+
     /// Every change sent into a folder that is in the Trash, with that folder's path, or into one that has no row any
     /// more (`None`).
     pub fn ops_under_trashed(&self) -> Result<Vec<(PendingOperation, Option<String>)>> {

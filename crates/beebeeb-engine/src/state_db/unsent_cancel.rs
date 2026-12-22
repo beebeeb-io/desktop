@@ -44,6 +44,9 @@ impl StateDb {
     /// back: every row is as it was and the change is still queued. No claim can come between the decision and the
     /// move, since a claim waits for this transaction and then finds the change gone.
     ///
+    /// 0.9.3: a file that went to the Trash with its folder is not at its row's path any more (what is there may be
+    /// another file): its staged copy, the only one, goes to the Recycle Bin instead.
+    ///
     /// `recycle` runs while the write lock is held: it must be one move of one file, and must not touch this
     /// database. A commit that fails after the move leaves the change queued for a file in the Recycle Bin (the
     /// upload then stops on a missing file; nothing is lost).
@@ -59,14 +62,13 @@ impl StateDb {
             CancelNew::Ready { file_id } => file_id,
             left => return Ok(CancelDone::Left(left)),
         };
-        let rel: Option<String> = tx
-            .query_row("SELECT path FROM files WHERE file_id = ?1", params![file_id], |row| {
-                row.get(0)
-            })
+        let row: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT path, status = 'trashing' FROM files WHERE file_id = ?1",
+                params![file_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
-        let Some(path) = rel.as_deref().and_then(path_of) else {
-            return Ok(CancelDone::NoPath);
-        };
         let payload: Option<String> = tx
             .query_row(
                 "SELECT payload_path FROM operation_queue WHERE op_id = ?1",
@@ -75,6 +77,14 @@ impl StateDb {
             )
             .optional()?
             .flatten();
+        let copy = match row {
+            Some((_, true)) => payload.as_deref().map(PathBuf::from),
+            Some((rel, false)) => path_of(&rel),
+            None => None,
+        };
+        let Some(path) = copy else {
+            return Ok(CancelDone::NoPath);
+        };
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
         tx.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![op_id])?;
         if let Some(path) = payload {

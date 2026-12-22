@@ -241,7 +241,8 @@ pub(crate) fn run_scan(
             // 0.9.3: only a trashed folder has this name: a new folder is made, a leftover of the trashed one is not.
             if row.is_some_and(|row| row.status == crate::state_db::FileStatus::Trashing) {
                 if bridge.folder_over_trashed(sync_root, dir_path, false).is_none()
-                    && rel.is_some_and(|rel| bridge.trash_waits_at(&rel))
+                    && (bridge.db().trash_list_owed().unwrap_or(false)
+                        || rel.is_some_and(|rel| bridge.trash_waits_at(&rel)))
                 {
                     ask_again.borrow_mut().push(dir_path.to_path_buf());
                 }

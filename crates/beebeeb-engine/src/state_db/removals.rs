@@ -191,9 +191,20 @@ impl StateDb {
             if status != FileStatus::Trashing.as_str() {
                 return Ok(false);
             }
+            // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
             tx.execute(
-                "UPDATE files SET status = ?1 WHERE file_id = ?2",
-                params![FileStatus::CloudOnly.as_str(), row.file_id],
+                "UPDATE files SET status = CASE
+                     WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
+                          AND EXISTS (SELECT 1 FROM operation_queue o
+                                      WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
+                                        AND o.write_id IS NULL AND o.origin != 'backup')
+                     THEN ?3 ELSE ?1 END
+                 WHERE file_id = ?2",
+                params![
+                    FileStatus::CloudOnly.as_str(),
+                    row.file_id,
+                    FileStatus::Uploading.as_str()
+                ],
             )?;
             record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
             Ok(true)
@@ -231,8 +242,30 @@ impl StateDb {
         if flip(&tx, &root)? {
             flipped.push(root);
         }
+        if out_of_a_trashed_folder {
+            // A restore made here: a list asked for before it does not know it (`prune_absent`'s freshness cutoff). A
+            // row the server never had keeps its 0.
+            for row in &flipped {
+                tx.execute(
+                    "UPDATE files SET remote_updated_at = MAX(remote_updated_at, CAST(strftime('%s', 'now') AS INTEGER))
+                     WHERE file_id = ?1 AND remote_updated_at > 0",
+                    params![row.file_id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(flipped)
+    }
+    /// 0.9.3: the person's items that are in the Trash with no change of theirs queued, deepest path first.
+    pub fn settled_trashed_rows(&self) -> Result<Vec<PrunedRow>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PRUNED_ROW_COLUMNS} FROM files
+             WHERE status = 'trashing' AND namespace = 'my_files'
+               AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)
+             ORDER BY length(path) DESC, path DESC"
+        ))?;
+        stmt.query_map([], pruned_row)?.collect()
     }
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
