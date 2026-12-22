@@ -94,6 +94,11 @@ pub trait DriveSource: Send + 'static {
     fn storage(&self) -> Option<StorageSummary>;
 }
 
+/// "1 item", "48 items": a folder's count, in one place.
+pub fn count_items(n: i64) -> String {
+    if n == 1 { "1 item".to_string() } else { format!("{n} items") }
+}
+
 /// Format bytes as "84 KB", "1.2 MB", "3.1 GB" etc. Shared by file_list and detail_pane. The decimal separator is
 /// the regional format's ("1,2 MB" in nl-NL, `ui::region`); the units stay English.
 pub fn format_size(bytes: i64) -> String {

@@ -35,7 +35,7 @@ pub fn detail_pane(item: Option<&DriveItem>, t: &Theme) -> El {
 
     let kind = kind_of(item);
     let size = if item.is_folder {
-        item.child_count.map(|c| format!("{c} items")).unwrap_or_default()
+        item.child_count.map(crate::source::count_items).unwrap_or_default()
     } else {
         item.size.map(crate::source::format_size).unwrap_or_default()
     };

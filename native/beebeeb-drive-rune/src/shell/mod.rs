@@ -56,6 +56,7 @@ pub(crate) mod viewer_save;
 pub(crate) mod secret_save;
 pub mod placeholder;
 pub mod platform;
+mod frame_stats;
 pub(crate) mod redraw;
 pub mod registry;
 pub mod session_gate;

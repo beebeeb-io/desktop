@@ -7,7 +7,7 @@ use crate::ui::file_list::format_date;
 /// What a row itself says about the item, for a source that knows no more.
 pub fn details_of_row(item: &DriveItem, folder: &str) -> Details {
     let size = if item.is_folder {
-        item.child_count.map(|c| format!("{c} items")).unwrap_or_default()
+        item.child_count.map(crate::source::count_items).unwrap_or_default()
     } else {
         item.size.map(format_size).unwrap_or_default()
     };
