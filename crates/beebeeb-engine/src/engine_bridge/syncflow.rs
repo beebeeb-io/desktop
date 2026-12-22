@@ -985,13 +985,44 @@ async fn sync_tick_pull(
         });
     }
 
-    // Apply the delta ops in order, advancing the cursor to the last op that
-    // landed. Task 2272: an op that fails to apply holds the cursor just before
-    // it (the ops after it wait too, so order is kept) and is tried again after a
-    // back-off; one that keeps failing is parked with words and a re-snapshot
-    // brings its item level. It is never stepped over silently.
+    applied_item_ids.extend(apply_ops_page(bridge, sync_root, &ops.ops, cursor, now_secs, false, &mut conflicts).await?);
+    Ok(SyncTickOutcome {
+        conflicts,
+        applied_item_ids: dedupe(applied_item_ids),
+        reached_server: true,
+        pull_failure: None,
+        rebuilt_agreed: 0,
+    })
+}
+
+/// Apply a page of the change log in order, advancing the cursor to the last op that
+/// landed. Task 2272: an op that fails to apply holds the cursor just before
+/// it (the ops after it wait too, so order is kept) and is tried again after a
+/// back-off; one that keeps failing is parked with words and a re-snapshot
+/// brings its item level. It is never stepped over silently.
+///
+/// `beside` (the pull beside a queue step, `beside_pull.rs`): an op whose item still has something to send is left
+/// out, with every later op of that item; the cursor stays before the first of them, and what is applied past it is
+/// remembered, so no pull applies it a second time. Only the ids whose item changed are returned then.
+pub(super) async fn apply_ops_page(
+    bridge: &EngineBridge,
+    sync_root: &Path,
+    ops: &[crate::api_client::SyncOp],
+    cursor: i64,
+    now_secs: i64,
+    beside: bool,
+    conflicts: &mut Vec<ConflictDetected>,
+) -> anyhow::Result<Vec<String>> {
+    let mut applied_item_ids: Vec<String> = Vec::new();
+    let mut left_out: HashSet<String> = HashSet::new();
     let mut max_seq = cursor;
-    for original in &ops.ops {
+    for original in ops {
+        if bridge.applied_ahead.holds(original.seq_id) {
+            if left_out.is_empty() {
+                max_seq = max_seq.max(original.seq_id);
+            }
+            continue;
+        }
         if let Some(retry_at) = op_retry_pending(sync_root, original.seq_id, now_secs) {
             tracing::info!(
                 seq_id = original.seq_id,
@@ -1000,17 +1031,37 @@ async fn sync_tick_pull(
             );
             break;
         }
+        let item = original.payload["id"].as_str().unwrap_or_default().to_string();
+        if beside && (left_out.contains(&item) || bridge.waits_for_the_queue(original)?) {
+            left_out.insert(item);
+            continue;
+        }
         let prepared = prepare_owned_sync_op(bridge, original).await?;
         bridge.owner_key_scope().check()?;
+        // Asked again: preparing it can wait for the server, and a change can be queued meanwhile.
+        if beside && bridge.waits_for_the_queue(original)? {
+            left_out.insert(item);
+            continue;
+        }
+        let done = |max_seq: &mut i64| {
+            if left_out.is_empty() {
+                *max_seq = (*max_seq).max(original.seq_id);
+            } else {
+                bridge.applied_ahead.add(original.seq_id);
+            }
+        };
         let Some(op) = prepared else {
-            max_seq = max_seq.max(original.seq_id);
+            done(&mut max_seq);
             continue;
         };
-        match apply_sync_op_once(bridge, sync_root, &op, now_secs, &mut conflicts) {
+        let before = if beside { bridge.item_as_listed(&item)? } else { None };
+        match apply_sync_op_once(bridge, sync_root, &op, now_secs, conflicts) {
             Ok(applied) => {
                 // A failed op applied nothing, so only a landed one contributes ids.
-                applied_item_ids.extend(applied);
-                max_seq = max_seq.max(original.seq_id);
+                if !beside || bridge.item_as_listed(&item)? != before {
+                    applied_item_ids.extend(applied);
+                }
+                done(&mut max_seq);
             }
             Err(e) => match note_op_apply_failure(sync_root, &op, &e, now_secs) {
                 OpFailure::Retry { attempts, retry_at } => {
@@ -1036,22 +1087,17 @@ async fn sync_tick_pull(
                     // The snapshot is authoritative: it carries the item's state, so the
                     // change the op described still reaches this PC.
                     bridge.db().request_resnapshot()?;
-                    max_seq = max_seq.max(original.seq_id);
+                    done(&mut max_seq);
                 }
             },
         }
     }
     if max_seq > cursor {
         bridge.db().set_sync_cursor(max_seq)?;
+        bridge.applied_ahead.forget_through(max_seq);
         forget_op_failures_through(sync_root, max_seq);
     }
-    Ok(SyncTickOutcome {
-        conflicts,
-        applied_item_ids: dedupe(applied_item_ids),
-        reached_server: true,
-        pull_failure: None,
-        rebuilt_agreed: 0,
-    })
+    Ok(applied_item_ids)
 }
 
 // ── Task 2272: an op that fails to apply ─────────────────────────────────────
@@ -1594,6 +1640,7 @@ fn apply_snapshot_rows(
     }
 
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    bridge.applied_ahead.forget_all();
     Ok(applied)
 }
 

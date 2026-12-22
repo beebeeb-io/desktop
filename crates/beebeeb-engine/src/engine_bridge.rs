@@ -99,6 +99,8 @@ pub struct EngineBridge {
     /// Which queued write of a file a content modify may be queued after ([`Self::chained_after`]): any, unless the
     /// caller says otherwise (the viewer's save: its own opening's only).
     chain_after: crate::write_token::ChainAfter,
+    /// The changes of the log applied past the cursor on disk (`beside_pull.rs`).
+    applied_ahead: beside_pull::AppliedAhead,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }
@@ -124,6 +126,8 @@ mod hydrate;
 mod local_classify;
 mod local_layout;
 mod operations;
+mod beside_pull; // The change log read while a long queue step sends.
+pub use beside_pull::OpsPage;
 mod send_lanes; // Several queued changes at once: which may start beside which.
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.

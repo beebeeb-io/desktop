@@ -718,7 +718,7 @@ impl<C: CredentialStores> Engine<C> {
         // while this one sends it (`OPS_IN_FLIGHT`), and picks it up again if this send fails.
         if local_first && self.is_syncing() && self.link_failure().is_none() {
             // The answer is given here: the upload runs on the runtime, and its landing is watched there.
-            self.send_in_background(&asking);
+            self.send_in_background(&asking, file_id);
             self.nudge_runner();
             if let Ok(mut last) = LAST_SAVE_MS.lock() {
                 *last = (queued_ms, 0);
@@ -727,7 +727,7 @@ impl<C: CredentialStores> Engine<C> {
             return Ok(SaveEnd::Uploading { base });
         }
         if !local_first {
-            self.send_now(&asking);
+            self.send_now(&asking, file_id);
         }
         self.nudge_runner();
         // Wait, bounded, for the upload to land: the op leaves the queue, and the version it became is the one the
@@ -918,24 +918,26 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Ask the runner for a queue step now (it would otherwise send the save at its next tick). No runner: nothing.
-    /// The due sync changes, sent on this thread now (never the backup's uploads). A failure is the runner's to retry.
-    fn send_now(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+    /// The due changes of `file_id`, sent on this thread now; every other change is the runner's step's. A failure is
+    /// the runner's to retry.
+    fn send_now(&self, credentials: &(String, Zeroizing<[u8; 32]>), file_id: &str) {
         let Some((bridge, root)) = self.send_job(credentials) else {
             return;
         };
         let now = unix_now();
-        if let Err(error) = self.runtime.block_on(bridge.process_due_changes(&root, now)) {
+        if let Err(error) = self.runtime.block_on(bridge.process_due_file(&root, now, file_id)) {
             tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
         }
     }
 
     /// [`Self::send_now`] on the runtime, not waited for (mac-254). A failure is the runner's to retry.
-    fn send_in_background(&self, credentials: &(String, Zeroizing<[u8; 32]>)) {
+    fn send_in_background(&self, credentials: &(String, Zeroizing<[u8; 32]>), file_id: &str) {
         let Some((bridge, root)) = self.send_job(credentials) else {
             return;
         };
+        let file_id = file_id.to_string();
         self.runtime.spawn(async move {
-            if let Err(error) = bridge.process_due_changes(&root, unix_now()).await {
+            if let Err(error) = bridge.process_due_file(&root, unix_now(), &file_id).await {
                 tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
             }
         });
@@ -982,6 +984,10 @@ impl<C: CredentialStores> Engine<C> {
             #[cfg(any(test, feature = "test-support"))]
             None => return None,
         };
+        // The runner's own stop flag: a sign-out or a lock ends this send with the runner's, and its key with it.
+        let stopping = self
+            .runtime
+            .block_on(async { self.acct.engine.lock().await.as_ref().map(|runner| runner.stop_flag()) })?;
         let state = self.local_state_for_changes().ok()?;
         let bridge = state
             .with_shared(|db| {
@@ -990,7 +996,7 @@ impl<C: CredentialStores> Engine<C> {
                     credentials.0.clone(),
                     *credentials.1,
                 ));
-                EngineBridge::new(self.identity, db.clone(), api)
+                EngineBridge::new_with_stop_flag(self.identity, db.clone(), api, stopping)
             })
             .ok()?;
         Some((bridge, root))

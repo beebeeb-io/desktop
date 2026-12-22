@@ -41,6 +41,7 @@ impl EngineBridge {
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
+            applied_ahead: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             seams: Seams::default(),
         }
@@ -448,10 +449,10 @@ impl EngineBridge {
                 }
                 if !list_again {
                     // Nothing in flight, nothing that can start and nothing new: the step is over.
-                    match turn.as_mut() {
-                        Some(turn) if !turn.end() => list_again = true,
-                        _ => break,
+                    if turn.as_mut().is_none_or(StepTurn::end) {
+                        break;
                     }
+                    list_again = true;
                 }
             } else {
                 tokio::select! {

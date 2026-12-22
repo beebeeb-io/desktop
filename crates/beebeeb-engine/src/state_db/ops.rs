@@ -40,6 +40,39 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// Whether anything is queued (due, waiting, paused or parked) for the item `id`, for an item in the folder `id`, or
+    /// into that folder. The folder is matched by path, as the removals match it.
+    pub fn has_queued_change_at(&self, id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let own: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if own {
+            return Ok(true);
+        }
+        let folder: Option<String> = conn
+            .query_row(
+                "SELECT trim(path, '/') FROM files WHERE file_id = ?1 AND item_kind = 'folder'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(folder) = folder else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM operation_queue AS op
+                WHERE op.parent_id = ?1
+                   OR EXISTS(SELECT 1 FROM files AS f
+                             WHERE f.file_id IN (op.file_id, op.parent_id) AND ?2 != ''
+                               AND substr(ltrim(f.path, '/'), 1, length(?2) + 1) = ?2 || '/'))",
+            params![id, folder],
+            |row| row.get(0),
+        )
+    }
     /// The id of every queued op, due or not.
     pub fn operation_ids(&self) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
