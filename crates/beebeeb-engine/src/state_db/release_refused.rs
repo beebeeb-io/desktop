@@ -91,6 +91,13 @@ impl StateDb {
         let mut released = 0;
         for (op_id, opens) in ops {
             if !may_be_sent_conn(&tx, op_id)? {
+                // A rename still being tried is sent by the queue all the same: the account is asked first for it too.
+                tx.execute(
+                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.too_old_rename', json('true'))
+                     WHERE op_id = ?1 AND kind IN ('rename_file', 'move_file') AND attempts < max_attempts
+                       AND paused_reason IS NULL AND json_valid(metadata_json)",
+                    params![op_id],
+                )?;
                 continue;
             }
             if *opens {
