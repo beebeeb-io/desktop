@@ -753,12 +753,14 @@ mod tests {
         assert_eq!(create_folder(&db, root.path(), None, "reports").unwrap(), "reports");
         assert_eq!(create_file(&db, root.path(), None, "old.txt", b"new").unwrap(), "old.txt");
         assert_eq!(rename(&db, root.path(), &resolve(&db, "f-a").unwrap(), "b.txt").unwrap(), "b.txt");
-        // The engine moves the row after the rename on disk; here the test does.
+        // The engine moves the row after the rename on disk; here the test does, and its entry is there already.
         seed(&db, "f-a", "b.txt", None, false);
+        db.forget_moved_place("f-a").unwrap();
         let dest = resolve_folder(&db, Some("d-dest")).unwrap();
         move_items(&db, root.path(), &[resolve(&db, "f-a").unwrap()], dest.as_ref()).unwrap();
         assert!(root.path().join("Dest").join("b.txt").exists());
         seed(&db, "f-a", "Dest/b.txt", Some("d-dest"), false);
+        db.forget_moved_place("f-a").unwrap();
         let copy = duplicate(&db, root.path(), &resolve(&db, "f-a").unwrap()).unwrap();
         assert_eq!(copy, format!("Dest/{}", copy_name("b.txt", 1)));
     }
