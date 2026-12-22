@@ -22,7 +22,7 @@ pub enum EngineError {
     ParkNow(ParkNow),
     Database(rusqlite::Error),
     Io(std::io::Error),
-    /// A thumbnail, its blurhash or a thumbnail-carried value could not be built.
+    /// A thumbnail or a thumbnail-carried value could not be built.
     Media(MediaError),
     /// A Finder write found no staging root it may use.
     #[cfg_attr(

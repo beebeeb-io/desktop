@@ -707,7 +707,7 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return SendResult::Stop(Stopped::Failed);
             }
-            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed, None)) {
+            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed)) {
                 Ok(()) => SendResult::Sent,
                 Err(error) if error.downcast_ref::<crate::api_client::DesktopApiError>().is_none() => {
                     offline = true;
@@ -827,7 +827,7 @@ impl<C: CredentialStores> Engine<C> {
             if !self.session_is_still(session, &key) {
                 return SendResult::Stop(Stopped::Failed);
             }
-            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed, None)) {
+            match self.runtime.block_on(api.upload_thumbnail(id, "medium", sealed)) {
                 Ok(()) => SendResult::Sent,
                 Err(error) if error.downcast_ref::<crate::api_client::DesktopApiError>().is_none() => {
                     offline = true;
@@ -857,7 +857,7 @@ impl<C: CredentialStores> Engine<C> {
             && self.session_is_still(session, &key)
             && self
                 .runtime
-                .block_on(api.upload_thumbnail(file_id, "large", &sealed, None))
+                .block_on(api.upload_thumbnail(file_id, "large", &sealed))
                 .is_err()
         {
             tracing::info!("generated thumbnails: the large thumbnail was not sent");

@@ -159,7 +159,7 @@ pub struct TransferLoopOutcome {
     /// (thumbnail generation/upload). These never fail the op — the upload
     /// itself is committed — but they used to vanish into a
     /// `tracing::warn!` that no test subscriber captures, so a red CI run
-    /// said only "medium thumbnail upload with blurhash query" with no
+    /// said only "medium thumbnail upload" with no
     /// trail. Each entry is `"<op_id>: <error>"`.
     pub post_complete_errors: Vec<String>,
     /// Spec 2026-10-10 §6.4: an attempt failed at the link level (`offline`), the server refused the session
@@ -1051,8 +1051,14 @@ mod due_operations_tests {
         // Nothing landed: the pass does not list again.
         assert!(due.next(&db, now).unwrap().is_none());
         due.upload_landed();
-        assert_eq!(due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(), Some("second"));
-        assert!(due.next(&db, now).unwrap().is_none(), "a retry time that is ahead is not due");
+        assert_eq!(
+            due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(),
+            Some("second")
+        );
+        assert!(
+            due.next(&db, now).unwrap().is_none(),
+            "a retry time that is ahead is not due"
+        );
     }
 }
 
@@ -1073,13 +1079,17 @@ mod region_strict_tests {
     #[test]
     fn region_strict_ignores_other_errors_and_an_empty_country() {
         assert!(StorageCountryRefused::from_body(&serde_json::json!({"error":"stale_base"})).is_none());
-        let none = StorageCountryRefused::from_body(&serde_json::json!({"error":"region_unavailable_strict","country":" "}));
+        let none =
+            StorageCountryRefused::from_body(&serde_json::json!({"error":"region_unavailable_strict","country":" "}));
         assert_eq!(none, Some(StorageCountryRefused { country: None }));
     }
 
     #[test]
     fn region_strict_refusal_is_found_through_the_error_chain() {
-        let error = anyhow::Error::new(StorageCountryRefused { country: Some("Finland".into()) }).context("upload");
+        let error = anyhow::Error::new(StorageCountryRefused {
+            country: Some("Finland".into()),
+        })
+        .context("upload");
         assert!(crate::engine_bridge::engine_cause::<StorageCountryRefused>(&error).is_some());
     }
 }

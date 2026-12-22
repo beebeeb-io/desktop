@@ -408,12 +408,7 @@ impl EngineBridge {
         let uploads = prepare_thumbnail_uploads_with_pin(&op.source_path, op.content_type.as_deref(), &file_key, pin)?;
         for upload in uploads {
             self.backup_api()
-                .upload_thumbnail(
-                    server_file_id,
-                    upload.variant.label(),
-                    &upload.encrypted,
-                    upload.blurhash.as_deref(),
-                )
+                .upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
                 .await
                 .map_err(|e| anyhow::anyhow!("upload {} thumbnail: {e}", upload.variant.label()))?;
         }

@@ -10,10 +10,10 @@ pub(super) fn test_bridge(db_path: &Path) -> EngineBridge {
 
 pub(super) fn test_bridge_with_api(db_path: &Path, base_url: String, master_key: [u8; 32]) -> EngineBridge {
     let db = Arc::new(StateDb::open(db_path).unwrap());
-    let api = Arc::new(
-        ApiClient::new(base_url, "token".into(), master_key)
-            .with_rate_limits(std::time::Duration::from_millis(10), std::time::Duration::from_millis(100)),
-    );
+    let api = Arc::new(ApiClient::new(base_url, "token".into(), master_key).with_rate_limits(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(100),
+    ));
     EngineBridge::new(&crate::identity::REAL, db, api)
 }
 
@@ -68,7 +68,7 @@ impl UploadMockServer {
                 // post-complete thumbnail work: every mock response says
                 // `Connection: close`, so the thumbnail PUTs need a fresh
                 // accept, and under enough runner load the decode + 2×
-                // WebP-encode + blurhash + encrypt gap exceeds the window.
+                // WebP-encode + encrypt gap exceeds the window.
                 // The listener then dies first, the upload fails with a
                 // connection error, the product's warn swallows it (no
                 // subscriber in tests), and the test panicked at the
