@@ -105,6 +105,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         // the session (the version the view holds stays what it was: a newer one raises the banner as usual).
         let epoch = engine.begin_opening(session, file_id);
         opening.session = session;
+        // The window keeps the same document: the refused saves of the opening before the lock are still its own.
+        engine.carry_saves(file_id, opening.epoch, epoch);
         opening.epoch = epoch;
         if let Some(edit) = engine.edit_facts(session, file_id, epoch) {
             opening.edit = Some(edit);
