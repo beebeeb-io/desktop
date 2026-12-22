@@ -31,6 +31,12 @@ use crate::frames::files::actions_data::{Page, PreviewOf, Previewed};
 use crate::frames::files::source::ActionError;
 use crate::source::{DriveItem, format_size};
 
+/// Does the panel draw anything but a refusal for this kind of file? A picture and a PDF are not drawn here yet
+/// (Enter opens them), so Files does not offer Preview for them.
+pub(super) fn draws(name: &str) -> bool {
+    !matches!(shows(name), Shows::Picture | Shows::Pdf)
+}
+
 #[cfg(test)]
 #[path = "files_preview_tests.rs"]
 mod tests;

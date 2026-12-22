@@ -74,7 +74,7 @@ impl State {
         self.actions.dialog = Some(Dialog::Preview(Box::new(Panel { item, state })));
     }
 
-    /// Left and Right in the panel: the previous or next FILE of the list, previewed in turn.
+    /// Left and Right in the panel: the previous or next file of the list the panel can draw, previewed in turn.
     pub fn preview_step(&mut self, delta: isize) -> bool {
         let Some(Dialog::Preview(panel)) = &self.actions.dialog else {
             return false;
@@ -88,7 +88,7 @@ impl State {
                 return false;
             };
             at = next;
-            if !items[at].is_folder {
+            if !items[at].is_folder && self.actions.source.previews(&items[at]) {
                 break;
             }
         }

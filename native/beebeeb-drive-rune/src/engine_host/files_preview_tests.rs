@@ -410,3 +410,13 @@ fn byline_without_a_size() {
     assert!(!shown.page.byline.contains("0 B"), "{}", shown.page.byline);
     assert_eq!(calls(&fake), (1, 1), "read like any other text");
 }
+
+#[test]
+fn preview_is_offered_only_for_kinds_the_panel_draws() {
+    for name in ["invented paper.pdf", "invented picture.png"] {
+        assert!(!super::draws(name), "{name}");
+    }
+    for name in ["invented notes.txt", "invented readme.md", "invented backup.zip"] {
+        assert!(super::draws(name), "{name}");
+    }
+}

@@ -956,11 +956,12 @@ impl State {
         self.open_selection(tx)
     }
 
-    /// Preview in the window (DW-0408): of a file. A folder has none (DW-0402: "Preview is dimmed").
+    /// Preview in the window (DW-0408): of a file the source can draw. A folder has none (DW-0402: "Preview is
+    /// dimmed"), and neither has a file the panel would only refuse.
     pub fn can_preview(&self) -> bool {
         self.selected
             .and_then(|i| self.listing.items.get(i))
-            .is_some_and(|item| !item.is_folder)
+            .is_some_and(|item| !item.is_folder && self.actions.source.previews(item))
     }
 
     pub fn preview(&mut self) -> bool {

@@ -1910,6 +1910,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.conflicts.keep(file, keep)
     }
 
+    fn previews(&self, item: &DriveItem) -> bool {
+        files_preview::draws(&item.name)
+    }
+
     fn preview(&mut self, item: &DriveItem) -> Option<crate::frames::files::actions_data::PreviewOf> {
         // Answered later: the read starts here, and the panel asks `preview_later` until it lands.
         self.previews.start(item);
