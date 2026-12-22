@@ -299,12 +299,13 @@ Function RemoveWixInstall
     Goto wix_running
   ${EndIf}
 
-  ; Before the old one goes: does this version fit? In MB; a disk that does not answer is not asked again.
+  ; Before the old one goes: does this version fit? In MB; a disk that does not answer is not asked again. Twice its size:
+  ; a solid installer unpacks to the temp folder first, mostly on the same disk, and copies from there.
   ${GetRoot} "$INSTDIR" $0
   ClearErrors
   ${DriveSpace} "$0\" "/D=F /S=M" $0
   ${IfNot} ${Errors}
-    IntOp $1 ${ESTIMATEDSIZE} / 1024
+    IntOp $1 ${ESTIMATEDSIZE} / 512
     IntOp $1 $1 + 50
     ${If} $0 < $1
       StrCpy $R8 "space"
