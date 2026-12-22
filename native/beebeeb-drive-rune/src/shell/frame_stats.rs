@@ -19,11 +19,14 @@ fn asked() -> bool {
 }
 
 /// At the end of every poll of the main window.
-pub(crate) fn note(main: Option<&rune::WindowHandle>, changed: bool) {
+pub(crate) fn note(shell: &super::host::Shell, changed: bool) {
     if !asked() {
         return;
     }
-    let Some(stats) = main.map(rune::WindowHandle::surface_stats) else { return };
+    let slot = shell.main_window_slot();
+    let Some(stats) = slot.lock().ok().and_then(|main| main.as_ref().map(rune::WindowHandle::surface_stats)) else {
+        return;
+    };
     let (presents, wakes, now) = (stats.totals.presents, stats.totals.wakes, Instant::now());
     WINDOW.with(|w| {
         let (since, polls, news, presents_then, wakes_then) = w.get().unwrap_or((now, 0, 0, presents, wakes));

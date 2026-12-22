@@ -659,7 +659,7 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= super::redraw::follow_engine(s, changed);
     #[cfg(target_os = "macos")]
     follow_menu(s);
-    super::frame_stats::note(s.shell.wiring.main.as_ref(), changed);
+    super::frame_stats::note(&s.shell, changed);
     changed
 }
 
