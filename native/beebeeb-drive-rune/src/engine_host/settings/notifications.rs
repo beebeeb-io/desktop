@@ -174,14 +174,16 @@ enum Stored {
     Pc(PcSwitch),
 }
 
-/// The groups as the board draws them (DW-0750): a title, and each row's words and store.
-const GROUPS: [Group; 3] = [
+/// The groups of DW-0750: a title, and each row's words and store. Only rows something sends: the board also draws
+/// "Sync stopped", "Backup finished" and "Backup needs attention", and no notice of the engine raises any of the
+/// three, so they are not drawn. Their values stay in the settings file as they are.
+const GROUPS: [Group; 2] = [
     (
         "Your account",
         &[
             (
-                "Shared with you",
-                "When someone shares a file with you",
+                "Share links",
+                "When you share a file by link",
                 Stored::Account(AccountSwitch::Shared),
             ),
             (
@@ -200,11 +202,6 @@ const GROUPS: [Group; 3] = [
         concat!("Sync on ", beebeeb_engine::device_word!()),
         &[
             (
-                "Sync stopped",
-                "When files couldn't upload",
-                Stored::Pc(PcSwitch::SyncStopped),
-            ),
-            (
                 "Files need a decision",
                 "When a file changed in two places",
                 Stored::Pc(PcSwitch::NeedsDecision),
@@ -218,21 +215,6 @@ const GROUPS: [Group; 3] = [
                 concat!("Space on ", beebeeb_engine::device_word!()),
                 "When downloaded files near their limit",
                 Stored::Pc(PcSwitch::LocalSpace),
-            ),
-        ],
-    ),
-    (
-        concat!("Backups on ", beebeeb_engine::device_word!()),
-        &[
-            (
-                "Backup finished",
-                "When a backup completes",
-                Stored::Pc(PcSwitch::BackupFinished),
-            ),
-            (
-                "Backup needs attention",
-                "Such as a folder that can't be read",
-                Stored::Pc(PcSwitch::BackupAttention),
             ),
         ],
     ),

@@ -1,5 +1,5 @@
 //! Notifications (DW-0750, NTF-01..13) on the settings kit of variant A (`design/desktop-settings-2026-12/A-notifications-*`):
-//! one card with Allow notifications and Recent notifications, Security, then the account's, this Mac's sync and backup
+//! one card with Allow notifications and Recent notifications, Security, then the account's and this Mac's sync
 //! switches, each row ending with one thing (a switch, a value, an arrow) at -16 (-32 before an arrow). Notifications
 //! turned off for Beebeeb in the OS (DW-0750b): a notice with "Open System Settings", the choices kept and dimmed.
 //! What could not be read or confirmed is a grey notice above the first card, with "Try again".
@@ -22,6 +22,8 @@ pub const UNCONFIRMED: &str = "Couldn't check with Beebeeb. What's shown here ma
 /// The account's switches could not be read: the rows say so, and this offers the way to ask again. Nothing
 /// about the other switches: whether they can be pressed is theirs to show.
 pub const NOT_READ: &str = "Couldn't load your account's alerts.";
+/// Under the account's switches: where what they switch arrives.
+pub const FOR_YOUR_PHONE: &str = "These are alerts from the Beebeeb app on your phone.";
 /// What the source's toasts about the account's notifications say. They are these panes' own: drawn only over
 /// Notifications and Recent notifications (`super::poll`), each as what it is ([`toast_worked`]).
 pub const SAVED: &str = "Notification setting updated";
@@ -134,15 +136,13 @@ fn slug(words: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// The symbol of the account's, this Mac's sync and this Mac's backup alerts, as the board draws them.
+/// The symbol of the account's and this Mac's sync alerts, as the board draws them.
 fn alert_icon(group: usize, index: usize) -> &'static rune::Icon {
     const ACCOUNT: [&rune::Icon; 3] = [&ic::PEOPLE, &ic::DOCUMENT, &ic::DATABASE];
-    const SYNC: [&rune::Icon; 4] = [&ic::WARN_CIRCLE, &ic::COPY, &ic::CHECK, &ic::DOWNLOAD_TRAY];
-    const BACKUPS: [&rune::Icon; 2] = [&ic::CLOCK, &ic::WARN_CIRCLE];
+    const SYNC: [&rune::Icon; 3] = [&ic::COPY, &ic::CHECK, &ic::DOWNLOAD_TRAY];
     let set: &[&rune::Icon] = match group {
         0 => &ACCOUNT,
         1 => &SYNC,
-        2 => &BACKUPS,
         _ => &[],
     };
     set.get(index).copied().unwrap_or(&ic::BELL)
@@ -153,7 +153,7 @@ const SHAPE: [SkelGroup; 4] = [
     SkelGroup { title: false, rows: 2 },
     SkelGroup { title: false, rows: 1 },
     SkelGroup { title: false, rows: 3 },
-    SkelGroup { title: false, rows: 4 },
+    SkelGroup { title: false, rows: 3 },
 ];
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
@@ -291,7 +291,10 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 }
             })
             .collect();
-        let grp = group(&format!("group-notifications-{g}"), Some(title), rows, None, t);
+        // The account's switches are what Beebeeb pushes to a phone; this computer registers for none, so the
+        // group says where they arrive.
+        let note = (g == 0).then_some(FOR_YOUR_PHONE);
+        let grp = group(&format!("group-notifications-{g}"), Some(title), rows, note, t);
         // Off in the OS: the choices stay, dimmed, so nothing is lost when they come back.
         body.push(if n.allowed_in_windows { grp } else { grp.opacity(0.45) });
     }
