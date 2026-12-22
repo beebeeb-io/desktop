@@ -66,14 +66,12 @@ impl<C: CredentialStores> Engine<C> {
     /// Whether `db` never held an account's list and no rebuild explains that. An owner alone, the session's own, says
     /// a start got past the question already (its first list has not landed yet).
     fn never_had_a_list(&self, db: &StateDb, session: &Identity) -> rusqlite::Result<bool> {
-        if db.has_account_data()? {
+        // The owner first: every later start ends here, with no table counted.
+        let owner = db.owner()?;
+        if owner.is_some_and(|owner| same_account(&owner, session) == Some(true)) || db.has_account_data()? {
             return Ok(false);
         }
-        let started_before = db
-            .owner()?
-            .is_some_and(|owner| same_account(&owner, session) == Some(true));
-        let rebuilt = matches!(RebuiltCheck::read(&self.config.state_dir), Ok(Some(_)));
-        Ok(!started_before && !rebuilt)
+        Ok(!matches!(RebuiltCheck::read(&self.config.state_dir), Ok(Some(_))))
     }
 
     /// "Keep them aside" for found files: `None` when this is no such case (the caller goes on with another
@@ -157,13 +155,12 @@ impl<C: CredentialStores> Engine<C> {
     }
 }
 
-/// What the look and the move leave alone wherever they are met: the engine's own files, and what a system or an app
-/// leaves behind (never sent either).
-fn left_alone(sync_root: &Path, path: &Path) -> bool {
-    crate::engine_bridge::path_is_engine_internal(sync_root, path)
-        || path
-            .file_name()
-            .is_some_and(|name| crate::engine_bridge::is_ignored_finder_name(&name.to_string_lossy()))
+/// What the look and the move leave alone wherever they are met: the engine's own files, and the files a system or an
+/// app leaves behind (never sent either; a folder of such a name is read like any other, as the scan does).
+fn left_alone(sync_root: &Path, entry: &std::fs::DirEntry) -> bool {
+    crate::engine_bridge::path_is_engine_internal(sync_root, &entry.path())
+        || (crate::engine_bridge::is_ignored_finder_name(&entry.file_name().to_string_lossy())
+            && !entry.file_type().is_ok_and(|kind| kind.is_dir()))
 }
 
 /// Whether the folder holds one file that would be sent as new. Only reads, and stops at the first. A folder that is
@@ -179,7 +176,7 @@ fn a_file_made_here(sync_root: &Path, port: &dyn SyncRootPort) -> std::io::Resul
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if left_alone(sync_root, &path) {
+            if left_alone(sync_root, &entry) {
                 continue;
             }
             match entry.file_type() {
@@ -294,7 +291,7 @@ impl Mover<'_> {
         let entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
         for entry in entries {
             let (path, target) = (entry.path(), to.join(entry.file_name()));
-            if left_alone(self.sync_root, &path) {
+            if left_alone(self.sync_root, &entry) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
