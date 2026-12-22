@@ -512,7 +512,7 @@ fn a_read_that_answers_after_the_gate_closed_is_dropped() {
 
 /// The engine rang: whether the window is drawn for it (`redraw::engine_woke`, as the running app asks).
 fn drawn_for_a_ring(rt: &mut Runtime<State>) -> bool {
-    let drawn = rt.update_if(super::super::redraw::engine_woke);
+    let drawn = rt.update_if(crate::shell::redraw::engine_woke);
     if drawn {
         settle(rt);
     }
