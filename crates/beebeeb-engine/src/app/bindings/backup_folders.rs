@@ -289,6 +289,22 @@ fn address_tag(email: &str) -> Option<String> {
     (!canonical.is_empty()).then(|| tag_of(&format!("email:{canonical}")))
 }
 
+/// The local state's owner, recorded by an email alone, takes the user id `asker` (`Engine::switch_asker`) proved to be
+/// the same account's, as the next sync start would. The runner reads the switches by the recorded owner, so this runs
+/// before one is written; else the page says on and nothing is backed up.
+pub(crate) fn record_the_askers_id(handle: &OwnedState<'_>, asker: &Identity) -> Result<(), BackupsError> {
+    if asker.user_id.is_none() {
+        return Ok(());
+    }
+    handle
+        .with(|db| match db.owner()? {
+            Some(owner) if owner.user_id.is_none() && same_account(&owner, asker) == Some(true) => db.set_owner(asker),
+            _ => Ok(()),
+        })
+        .map_err(BackupsError::Refused)?
+        .map_err(|_| BackupsError::State)
+}
+
 /// Whether `folder` is `owner`'s: its tag is `owner`'s ([`owner_tag`], by the id alone). Untagged, tagged by an
 /// address (until [`retag_by_id`]), or no owner: never.
 pub fn is_owners(folder: &ChosenFolder, owner: Option<&Identity>) -> bool {
@@ -978,6 +994,9 @@ impl<C: CredentialStores> Engine<C> {
             .switch_asker(handle.as_ref())
             .filter(|asker| owner_tag(asker).is_some())
             .ok_or(BackupsError::Refused(LocalStateRefused::IdentityUnknown))?;
+        if let Some(handle) = &handle {
+            record_the_askers_id(handle, &asker)?;
+        }
         DesktopConfig::update_for(identity, |config| (config.set_backup_source_for(&asker, key, choice), ()))
         .map_err(|_| BackupsError::Settings)?;
         if let Some(handle) = &handle {

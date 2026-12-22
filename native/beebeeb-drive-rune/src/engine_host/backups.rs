@@ -717,6 +717,13 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
             .map(|row| {
                 let mut folder = folder_of(row, today);
                 folder.on = self.effective_on(row);
+                // Off, and not by the person: the row says why.
+                if !folder.on
+                    && row.state == FolderState::Off
+                    && let Some(why) = &row.stop_words
+                {
+                    folder.last_backup = Some(format!("off: {why}"));
+                }
                 folder
             })
             .collect()
