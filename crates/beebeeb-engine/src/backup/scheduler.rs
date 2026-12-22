@@ -116,6 +116,8 @@ pub struct TickReport {
 pub struct BackupScheduler {
     debounce: Duration,
     last_full: Option<Instant>,
+    /// The notices could not be asked for: when a pass is tried again.
+    retry_at: Option<Instant>,
     /// When a watched source last changed, until a pass takes it.
     changed: Arc<Mutex<Option<Instant>>>,
     watcher: Option<notify::RecommendedWatcher>,
@@ -161,6 +163,7 @@ impl BackupScheduler {
         Self {
             debounce,
             last_full: None,
+            retry_at: None,
             changed: Arc::default(),
             watcher: None,
             watched: Vec::new(),
@@ -238,6 +241,7 @@ impl BackupScheduler {
     /// Whether a pass is due at `now`: the first one, the 10-minute one, or a change that has settled.
     pub fn due(&self, now: Instant) -> bool {
         let full = pass_requested()
+            || self.retry_at.is_some_and(|at| now >= at)
             || self
                 .last_full
                 .is_none_or(|at| now.duration_since(at) >= FULL_PASS_EVERY);
@@ -289,6 +293,7 @@ impl BackupScheduler {
         // A layout that cannot be resolved now is tried again at the next 10-minute pass or after the next change,
         // never on every tick.
         self.last_full = Some(now);
+        self.retry_at = None;
         self.backlog = false;
         // LD-0139: a pass that cannot start (no layout, no device name) attempts no check, so none is shown as failed.
         super::stop::set_check_failed(false);
@@ -338,9 +343,7 @@ impl BackupScheduler {
             .for_each(|(category, _)| not_looked_at(category));
         drop(running);
         // Beebeeb could not be asked: tried again soon, so a backup goes on when the connection is back.
-        if report.check_failed {
-            self.last_full = now.checked_sub(FULL_PASS_EVERY - CHECK_RETRY);
-        }
+        self.retry_at = report.check_failed.then(|| now + CHECK_RETRY);
         super::stop::set_check_failed(report.check_failed);
         self.note_passes(&report);
         Some(report)

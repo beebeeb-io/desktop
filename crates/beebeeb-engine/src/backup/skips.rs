@@ -172,7 +172,8 @@ pub fn walks_made(source: &Path) -> u64 {
 }
 
 struct Cached {
-    at: Instant,
+    /// When it was made; `None`: it is not reused (`forget_scan`).
+    at: Option<Instant>,
     scan: SourceScan,
     skipped: Vec<SkippedFolder>,
     allowed: Vec<PathBuf>,
@@ -196,7 +197,7 @@ pub fn skips_for_pass(
             last.insert(
                 key.to_string(),
                 Cached {
-                    at: Instant::now(),
+                    at: Some(Instant::now()),
                     scan: scan.clone(),
                     skipped: skipped.clone(),
                     allowed,
@@ -212,17 +213,15 @@ pub fn skips_for_pass(
 pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
     let last = LAST.lock().ok()?;
     let c = last.get(key)?;
-    (c.at.elapsed() < REUSE && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
+    (c.at.is_some_and(|at| at.elapsed() < REUSE) && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
 }
 
 /// The next pass walks `key`'s folder again, whatever is kept ("Try again": what could not be read may be readable now).
 pub fn forget_scan(key: &str) {
     if let Ok(mut last) = LAST.lock() {
         // Never dropped: a scan that fails falls back to the last known skips.
-        if let Some(kept) = last.get_mut(key)
-            && let Some(past) = Instant::now().checked_sub(REUSE)
-        {
-            kept.at = past;
+        if let Some(kept) = last.get_mut(key) {
+            kept.at = None;
         }
     }
 }
