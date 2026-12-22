@@ -16,6 +16,7 @@
 //! The decisions are pure and cross-platform so the macOS suite reaches them; the Windows
 //! adapters live in `windows_cf`.
 
+use crate::engine_bridge::{ByPlace, EntryFound, entry_found, item_by_place, item_id_of};
 use crate::state_db::{FileStatus, GuardedRow, StateDb};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -260,7 +261,8 @@ pub enum Ownership {
 }
 
 /// Task 2283: whether `identity` names `file_id`: its own id, or a provisional id this file's server id replaced
-/// (`id_aliases`). A placeholder that names no id is the row's only while no other live row has `rel_path`: two
+/// (`id_aliases`, or an upload that landed and is not on the entry yet). `rel_path` is the entry's place on disk. A
+/// placeholder that names no id is the row's only while no other live row has `rel_path`: two
 /// server items at one path are one entry, and nothing on it says whose it is. An ordinary file carries no identity;
 /// the row's content rules decide for it.
 pub fn ownership(db: &StateDb, identity: &EntryIdentity, file_id: &str, rel_path: &str) -> Ownership {
@@ -268,12 +270,12 @@ pub fn ownership(db: &StateDb, identity: &EntryIdentity, file_id: &str, rel_path
         EntryIdentity::NotPlaceholder => Ownership::Own,
         EntryIdentity::Unreadable => Ownership::Unknown,
         EntryIdentity::Names(id) if id == file_id => Ownership::Own,
-        EntryIdentity::Names(id) => match db.resolve_alias(id) {
-            Ok(Some(server_id)) if server_id == file_id => Ownership::Own,
+        EntryIdentity::Names(id) => match item_id_of(db, id) {
+            Ok(named) if named == file_id => Ownership::Own,
             Ok(_) => Ownership::Other,
             Err(_) => Ownership::Unknown,
         },
-        EntryIdentity::Nameless => match db.file_rows_at_path(rel_path) {
+        EntryIdentity::Nameless => match db.file_rows_at_disk(rel_path) {
             Ok(rows) => {
                 if rows
                     .iter()
@@ -427,8 +429,10 @@ fn guard_row(
     empty: &mut Vec<String>,
     left_alone: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    // `None` also for a name Windows allows no file with: nothing is there to mark.
-    let Some(path) = crate::engine_bridge::EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+    // Where the entry is on disk; a name Windows refuses can be the row's while the entry still has its old one. `None`
+    // also for a name Windows allows no file with: nothing is there to mark.
+    let rel = db.disk_path_of(&row.file_id, &row.path)?;
+    let Some(path) = crate::engine_bridge::EngineBridge::placeholder_path_under(sync_root, &rel) else {
         return clear(&row.file_id);
     };
     let seen = view(&path);
@@ -447,7 +451,7 @@ fn guard_row(
     } = &seen
     {
         let named = EntryIdentity::Names(identity.clone());
-        match ownership(db, &named, &row.file_id, &row.path) {
+        match ownership(db, &named, &row.file_id, &rel) {
             Ownership::Own => {}
             Ownership::Other => {
                 left_alone.push(row.file_id.clone());
@@ -538,6 +542,10 @@ fn same_place(a: &str, b: &str) -> bool {
 /// a file with no row at all. A row of ANOTHER file at `rel_path` does not matter: the identity
 /// decides. An orphan that reads in sync is marked not in sync and kept on record for the check
 /// (S3); anything else is forgotten. `Ok(true)`: a mark was made.
+///
+/// 0.9.4 (R6): the entry of a live item at another place than its row's gets its line here (`entry_found`), so the mover
+/// brings it home; what is not certain now is looked at again. The rule above still decides whether its bytes need the
+/// mark and the record.
 pub fn verify_orphan(
     db: &StateDb,
     sync_root: &Path,
@@ -562,6 +570,22 @@ pub fn verify_orphan(
             return Ok(false);
         }
     };
+    // An id nothing knows, at the place of a live file: that file's own entry, never an orphan.
+    match item_by_place(db, &identity, rel_path)? {
+        ByPlace::No => {}
+        ByPlace::Later => return Ok(false),
+        ByPlace::Item(_) => {
+            db.forget_unknown_orphan(rel_path)?;
+            return Ok(false);
+        }
+    }
+    let identity = item_id_of(db, &identity)?;
+    if matches!(
+        entry_found(db, sync_root, &path, &EntryIdentity::Names(identity.clone()))?,
+        EntryFound::Later
+    ) {
+        return Ok(false);
+    }
     let owner = db.get_file(&identity)?;
     // Review-157 F7: bytes at another path than the owner's are the owner's state's business only
     // when the owner has agreed content; a row merely marked empty (its new placeholder) says

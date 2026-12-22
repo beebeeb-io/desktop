@@ -53,7 +53,7 @@ impl EngineBridge {
         let Some(row) = self.db.get_file(file_id)? else {
             return Ok(false);
         };
-        let place = local_file_path_under_sync_root(sync_root, &row.path)?;
+        let place = try_entry_place(&self.db, sync_root, file_id, &row.path)?;
         // Task 2407: the row's own file only, never another one its name reaches.
         crate::name_alias::refuse_conflict_below(sync_root, &place)?;
         // Reading a placeholder that is not wholly on disk would fetch it.
@@ -62,9 +62,9 @@ impl EngineBridge {
             return Ok(false);
         }
         // The place must be this item's own: without the equal hash nothing else says so.
+        let rel = self.db.disk_path_of(file_id, &row.path)?;
         let identity = crate::unknown_check::entry_identity_at(&place);
-        if crate::unknown_check::ownership(&self.db, &identity, file_id, &row.path) != crate::unknown_check::Ownership::Own
-        {
+        if crate::unknown_check::ownership(&self.db, &identity, file_id, &rel) != crate::unknown_check::Ownership::Own {
             return Ok(false);
         }
         let staged = StagedPayload::copy(self.db.clone(), &place, self.finder_staging_root()?)?;

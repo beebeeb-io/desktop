@@ -743,9 +743,14 @@ impl<C: CredentialStores> Engine<C> {
             None => return None,
         };
         // As the Files window resolves a row for the system's Open: below the folder, by plain names only.
-        let path = crate::file_ops::full_path(&root, &entry.path).ok()?;
+        let path = crate::file_ops::full_path(&root, &self.rel_on_disk(entry)?).ok()?;
         (matches!(crate::name_alias::conflict_below(&root, &path), Ok(None)) && self.place_is_this_rows(&root, entry))
             .then_some(path)
+    }
+
+    /// Where `entry` is below the folder on this computer (`state_db::moved_places`). `None`: it cannot be asked.
+    pub(crate) fn rel_on_disk(&self, entry: &crate::state_db::FileEntry) -> Option<String> {
+        self.local_state().ok()?.with(|db| db.disk_path_of(&entry.file_id, &entry.path)).ok()?.ok()
     }
 
     /// Whether the entry at `entry`'s place below `root` is this row's, asked of the local state: not another row's

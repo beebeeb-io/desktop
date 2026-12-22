@@ -75,7 +75,7 @@ pub struct Local {
     pub files: Option<u32>,
     /// Files changed in two places.
     pub conflicts: u32,
-    /// Changes Beebeeb stopped retrying (out of attempts).
+    /// Changes Beebeeb stopped retrying (out of attempts), and those the account or a refusal holds back.
     pub gave_up: u32,
     /// Saves refused because someone else saved first, waiting for the person's choice in Sync history. Not in
     /// `gave_up`.

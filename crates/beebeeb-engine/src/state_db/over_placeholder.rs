@@ -43,6 +43,24 @@ impl StateDb {
             .filter(|base| *base > 0))
     }
 
+    /// The placeholder of `file_id` was moved to its row's place by this app, a folder's with what is in it: what stands
+    /// there is what was made from the recorded version, so the number counts again ([`follow_the_place`]). Not of an
+    /// item in the folder whose own entry is somewhere else.
+    pub fn placeholder_came_along(&self, file_id: &str) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE files SET minted_version_number = -minted_version_number
+             WHERE minted_version_number < 0 AND file_id IN (
+                 WITH RECURSIVE moved(id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT f.file_id FROM moved CROSS JOIN files AS f ON f.parent_id = moved.id
+                      WHERE NOT EXISTS (SELECT 1 FROM moved_places AS m WHERE m.file_id = f.file_id))
+                 SELECT id FROM moved)",
+            params![file_id],
+        )
+    }
+
     /// The placeholder of `made` was created now, from that row as the pass read it: its version's number is recorded.
     /// Only while the row still reads the same (place, size and time): the pass can be minutes behind the list, and a
     /// number the placeholder does not show would let a newer version be covered. Else [`NO_NUMBER`].
@@ -64,8 +82,9 @@ impl StateDb {
 /// row's version: a plain file there is held. A placeholder made there writes the number again.
 const NO_NUMBER: i64 = 0;
 
-/// The number counts only where the placeholder was made. A row that gets another place, or goes to the Trash, may find
-/// a file there that has nothing to do with the item, and that file must never go up over it.
+/// The number counts only where the placeholder is. A row that gets another place, or goes to the Trash, may find
+/// a file there that has nothing to do with the item, and that file must never go up over it. For another place it is
+/// kept below zero, until the placeholder is there too ([`StateDb::placeholder_came_along`]).
 ///
 /// `first`: the column was added just now (once per database). An older version read every plain file at a row's place
 /// as `local` and held it; nothing says whether it was put over a placeholder or lay there before, so it stays held.
@@ -84,7 +103,9 @@ pub(super) fn follow_the_place(conn: &Connection, first: bool) -> Result<()> {
           AND (trim(NEW.path, '/') IS NOT trim(OLD.path, '/')
                OR (NEW.status = 'trashing' AND OLD.status != 'trashing'))
          BEGIN
-             UPDATE files SET minted_version_number = {NO_NUMBER} WHERE file_id = NEW.file_id;
+             UPDATE files SET minted_version_number =
+                 CASE WHEN NEW.status = 'trashing' THEN {NO_NUMBER} ELSE COALESCE(-abs(NEW.minted_version_number), {NO_NUMBER}) END
+             WHERE file_id = NEW.file_id;
          END;"
     ))
 }

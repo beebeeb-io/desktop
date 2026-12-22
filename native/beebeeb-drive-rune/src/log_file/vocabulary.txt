@@ -51,6 +51,7 @@ alac
 alias
 all
 allow
+allowed
 alone
 already
 already-tracked
@@ -176,6 +177,7 @@ capped
 capture
 carries
 category
+certain
 cf
 cf_callback_info
 cfconnectsyncroot
@@ -312,6 +314,7 @@ dehydrated
 delete
 delete_count
 deleted
+deletes
 delivered
 depth
 descendant
@@ -621,6 +624,7 @@ launchagent
 layout
 ld-0105
 lease
+leaves_its_share
 left
 leftover
 legacy
@@ -634,6 +638,7 @@ lifetime
 limit
 limited
 limits
+line
 lines
 link
 linux
@@ -796,6 +801,7 @@ once
 one
 onedrive
 online
+online_only
 only
 op
 op-log
@@ -998,6 +1004,7 @@ reactivation
 read
 read-only
 read_ms
+read_only
 readable
 reader
 reading
@@ -1049,6 +1056,7 @@ removing
 ren
 rename
 renamed
+renames
 render_ms
 reopened
 repair
@@ -1057,6 +1065,7 @@ replacement
 replay
 report
 reported
+reports
 request
 request_key
 requested
@@ -1334,6 +1343,7 @@ transferred
 transport
 trash
 trashed
+trashes
 trashing
 tree
 tried

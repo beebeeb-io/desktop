@@ -47,7 +47,7 @@ fn reconcile_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::held_queue::
 /// Whether an upload's staged copy is still on disk, as the pass asks it. Gone means `NotFound`, as the uploader reads
 /// it (`engine_bridge/upload.rs`: any other read error retries); a copy that cannot be read just now is not gone
 /// (task 2414 self-review: `Path::exists` said gone on a permission error).
-fn payload_on_disk(path: &str) -> bool {
+pub(super) fn payload_on_disk(path: &str) -> bool {
     !matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
@@ -120,6 +120,20 @@ pub(super) fn presend_block_conn(conn: &Connection, op_id: &str) -> Result<Optio
 /// without them, 0.25 s with).
 pub(super) const REMAP_FILES_SQL: &str = "UPDATE files SET parent_id = ?2 WHERE parent_id = ?1";
 
+/// 0.9.4: the twin is the same folder on disk, so what is in it did not move: a line that says so goes, and one of an
+/// item that is somewhere else names the twin.
+fn keep_places_of_a_remap_conn(conn: &Connection, ghost: &str, twin: &str) -> Result<()> {
+    conn.execute("UPDATE moved_places SET parent_id = ?2 WHERE parent_id = ?1", params![ghost, twin])?;
+    conn.execute(
+        "DELETE FROM moved_places
+         WHERE parent_id = ?1
+           AND EXISTS (SELECT 1 FROM files AS f WHERE f.file_id = moved_places.file_id AND f.parent_id = ?1
+                         AND substr('/' || TRIM(f.path, '/'), -(length(name) + 1)) = '/' || name)",
+        params![twin],
+    )?;
+    Ok(())
+}
+
 pub(super) const REMAP_OPS_SQL: &str =
     "UPDATE operation_queue SET parent_id = ?2, updated_at = ?3 WHERE parent_id = ?1";
 
@@ -164,6 +178,7 @@ pub(super) fn apply_reconcile_unit_conn(conn: &Connection, unit: &crate::held_qu
             hold: superseded,
         } => {
             conn.execute(REMAP_FILES_SQL, params![ghost, twin])?;
+            keep_places_of_a_remap_conn(conn, ghost, twin)?;
             conn.execute(REMAP_OPS_SQL, params![ghost, twin, now])?;
             for op_id in rearm {
                 rearm_operation_conn(conn, op_id, now)?;
@@ -204,6 +219,8 @@ pub(super) fn apply_reconcile_unit_conn(conn: &Connection, unit: &crate::held_qu
                     "UPDATE files SET parent_id = ?2 WHERE file_id = ?1",
                     params![file_id, parent],
                 )?;
+                // Found by its path: the entry did not move.
+                super::moved_places::forget_place_conn(conn, file_id)?;
             }
         }
         Unit::DropScaffold { op_ids, file_ids, .. } => {

@@ -160,6 +160,12 @@ pub fn plan<'a>(
 /// entry is that item's. Asked right before the original is read: the other item's bytes are never made into this
 /// photo's preview. A place that cannot be told is not its own.
 pub fn own_place(db: &StateDb, sync_root: &Path, photo: &LocalPhoto) -> bool {
+    // One whose entry waits to be moved to its row's path (`state_db::moved_places`) is left to a later run.
+    let still_there = matches!(db.get_file(&photo.id), Ok(Some(row))
+        if db.disk_path_of(&row.file_id, &row.path).is_ok_and(|rel| rel.trim_matches('/') == photo.rel_path.trim_matches('/')));
+    if !still_there {
+        return false;
+    }
     crate::drive_v2::case_place::PlaceCheck::new(db, sync_root, crate::drive_v2::case_place::CaseRule::host())
         .is_own_place(&photo.id)
 }

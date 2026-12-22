@@ -712,7 +712,12 @@ impl<C: CredentialStores> Engine<C> {
         }
         let facts = facts
             .filter(|facts| facts.duration_seconds.is_some())
-            .unwrap_or_else(|| facts_of_copy(&sync_root, &entry.path, true));
+            .unwrap_or_else(|| {
+                let Some(rel) = self.rel_on_disk(&entry).filter(|_| self.place_is_this_rows(&sync_root, &entry)) else {
+                    return PhotoMeta::default();
+                };
+                facts_of_copy(&sync_root, &rel, true)
+            });
         // Handed over only for the session it was read for.
         state.still_this_session()?;
         Ok(facts.duration_seconds)
@@ -768,7 +773,8 @@ impl<C: CredentialStores> Engine<C> {
         else {
             return Ok(None);
         };
-        let Ok(path) = local_file_path_under_sync_root(&sync_root, &entry.path) else {
+        let place = self.rel_on_disk(&entry).filter(|_| self.place_is_this_rows(&sync_root, &entry));
+        let Some(Ok(path)) = place.map(|rel| local_file_path_under_sync_root(&sync_root, &rel)) else {
             return Ok(None);
         };
         if !copy_fits(&path, max_bytes) {

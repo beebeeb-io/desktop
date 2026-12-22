@@ -55,8 +55,13 @@ pub enum Reason {
     /// raw error code, a path or a server's words.
     Said(&'static str),
     /// Task 2524: a sync-folder edit the engine holds and does not send (`drive_v2::status::held_edit_problems`).
-    /// The engine has no action for it, so the row has no Try again.
+    /// The engine cannot try it again, so the row has no Try again.
     Held(&'static str),
+    /// 0.9.4: the item has a new name in Beebeeb that it does not have here yet: why, and what it is still called.
+    StillCalled {
+        why: &'static str,
+        old: String,
+    },
 }
 
 /// Task 2530: a way out a problem row offers. The engine lists them per row (`drive_v2::status::Exit`); the window
@@ -67,13 +72,18 @@ pub enum Exit {
     KeepBoth,
     KeepOther,
     KeepThisPcs,
+    /// 0.9.4: a file that is not sent goes up as a new file.
+    UploadAsNew,
     RemoveFromList,
 }
 
 impl Exit {
-    /// One of the two-versions answers (Keep both, Keep the other, Keep this PC's).
+    /// One of the answers behind Choose (Keep both, Keep the other, Keep this PC's, Upload as a new file).
     pub fn is_keep(self) -> bool {
-        matches!(self, Exit::KeepBoth | Exit::KeepOther | Exit::KeepThisPcs)
+        matches!(
+            self,
+            Exit::KeepBoth | Exit::KeepOther | Exit::KeepThisPcs | Exit::UploadAsNew
+        )
     }
 }
 
@@ -87,6 +97,7 @@ impl Reason {
             }
             Reason::NameInUse { place } => format!("The name is already in use in {place}. Nothing was lost."),
             Reason::Said(words) | Reason::Held(words) => (*words).to_string(),
+            Reason::StillCalled { why, old } => format!("Still “{old}” here. {why}"),
         }
     }
 }

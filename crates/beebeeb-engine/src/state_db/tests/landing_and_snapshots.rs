@@ -541,7 +541,7 @@ fn a_landing_journals_its_finalization_in_its_own_transaction() {
         .execute_batch(
             r#"INSERT INTO operation_queue (op_id, kind, file_id, target_path, metadata_json, payload_path,
                                                claim_id, attempts, max_attempts)
-                   VALUES ('create', 'upload_version', 'provisional', 'p.txt', '{"operation":"create_file"}',
+                   VALUES ('create', 'upload_version', 'provisional', 'provisional.txt', '{"operation":"create_file"}',
                            '/staged/create', 'claim-c', 0, 25);
                    INSERT INTO upload_finalizations (op_id, local_file_id, server_file_id, target_path, payload_path)
                    VALUES ('create', 'other', 'other', 'other.txt', '/staged/other');"#,
@@ -570,7 +570,7 @@ fn a_landing_journals_its_finalization_in_its_own_transaction() {
         op_id: "create".into(),
         local_file_id: "provisional".into(),
         server_file_id: "server".into(),
-        target_path: "p.txt".into(),
+        target_path: "provisional.txt".into(),
         payload_path: "/staged/create".into(),
         stamped: false,
         review: None,
@@ -581,7 +581,7 @@ fn a_landing_journals_its_finalization_in_its_own_transaction() {
         write_id: None,
         local_file_id: "provisional",
         server_file_id: "server",
-        target_path: Some("p.txt"),
+        target_path: Some("provisional.txt"),
         parent_id: None,
         landed_base: None,
         produced_version: 1,

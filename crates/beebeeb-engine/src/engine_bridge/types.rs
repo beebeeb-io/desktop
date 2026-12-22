@@ -978,6 +978,9 @@ pub enum RemovedKind {
 )]
 pub(crate) fn engine_remove(path: &Path, kind: RemovedKind) -> std::io::Result<()> {
     crate::watcher::suppress_engine_delete(path);
+    if kind == RemovedKind::Dir {
+        crate::watcher::note_engine_removed_folder(path);
+    }
     let removed = match kind {
         RemovedKind::Dir => std::fs::remove_dir(path),
         RemovedKind::File => {
@@ -990,6 +993,7 @@ pub(crate) fn engine_remove(path: &Path, kind: RemovedKind) -> std::io::Result<(
     };
     if removed.is_err() {
         crate::watcher::cancel_engine_delete_suppression(path);
+        crate::watcher::forget_engine_removed_folder(path);
     }
     removed
 }

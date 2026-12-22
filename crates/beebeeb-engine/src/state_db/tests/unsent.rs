@@ -452,7 +452,7 @@ fn try_again_refuses_what_did_not_fail_and_changes_nothing() {
         &db,
         "held",
         ("upload_file", None),
-        (Some("quota"), 3, NOW + 600),
+        (Some("auth"), 3, NOW + 600),
         None,
         1,
     );

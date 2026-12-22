@@ -171,6 +171,10 @@ pub enum UploadRefusalCode {
     ObjectBudgetExceeded,
     /// 403: the account is read-only for an unpaid invoice.
     BillingReadOnly,
+    /// 403: the account is suspended for an unpaid invoice.
+    BillingSuspended,
+    /// 403: the person froze the account in its settings.
+    AccountFrozen,
     /// 409 (the upload gate): the trial ended and the account is read-only.
     AccountLapsed,
     /// 409 (the upload gate): the account has no plan.
@@ -185,6 +189,8 @@ impl UploadRefusalCode {
             "quota_exceeded" => Some(UploadRefusalCode::QuotaExceeded),
             "object_budget_exceeded" => Some(UploadRefusalCode::ObjectBudgetExceeded),
             "billing_read_only" => Some(UploadRefusalCode::BillingReadOnly),
+            "billing_suspended" => Some(UploadRefusalCode::BillingSuspended),
+            "account_frozen" => Some(UploadRefusalCode::AccountFrozen),
             "account_lapsed" => Some(UploadRefusalCode::AccountLapsed),
             "plan_required" => Some(UploadRefusalCode::PlanRequired),
             "trial_cancelled_read_only" => Some(UploadRefusalCode::TrialCancelledReadOnly),
@@ -269,16 +275,23 @@ impl std::error::Error for ProtectedFolderRefused {
 }
 
 /// `resp` when it is a 2xx; a 409 whose body names `protected_folder` is a
-/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; any other status is
-/// `error_for_status`'s error, as before.
+/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; any status whose body names a
+/// refusal the person cures ([`UploadRefusalCode`]) an [`AccountRefused`]; any other is `error_for_status`'s error.
 pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     let Some(status_error) = resp.error_for_status_ref().err() else {
         return Ok(resp);
     };
-    if resp.status() != reqwest::StatusCode::CONFLICT {
+    let conflict = resp.status() == reqwest::StatusCode::CONFLICT;
+    if !conflict && !matches!(resp.status().as_u16(), 402 | 403 | 413 | 507) {
         return Err(status_error.into());
     }
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if let Some(code) = body["error"].as_str().and_then(UploadRefusalCode::from_code) {
+        return Err(AccountRefused { code, status_error }.into());
+    }
+    if !conflict {
+        return Err(status_error.into());
+    }
     if body.get("error").and_then(|value| value.as_str()) == Some(beebeeb_types::backup::PROTECTED_FOLDER_ERROR) {
         let message = body
             .get("message")
@@ -291,6 +304,26 @@ pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::R
         return Err(ParentTrashed { status_error }.into());
     }
     Err(status_error.into())
+}
+
+/// 0.9.4: a new folder, a rename, a move or a trash the server refused because the account cannot take changes now (a
+/// full plan, an unpaid invoice). Shown, and with the source, as [`ProtectedFolderRefused`] is.
+#[derive(Debug)]
+pub struct AccountRefused {
+    pub code: UploadRefusalCode,
+    pub(super) status_error: reqwest::Error,
+}
+
+impl std::fmt::Display for AccountRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.status_error.fmt(f)
+    }
+}
+
+impl std::error::Error for AccountRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status_error)
+    }
 }
 
 /// 0.9.3: a create or a move the server refused because its folder is in the Trash: `409 {"error": "parent_trashed"}`.

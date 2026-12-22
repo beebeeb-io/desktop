@@ -18,7 +18,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{folder_rel, full_path, join_rel, name_taken, refuse_if_shared_read_only, validate_name};
+use super::{child_path, folder_rel, full_path, join_rel, name_taken, refuse_if_shared_read_only, validate_name};
 use crate::backup_protect;
 use crate::drive_v2::DriveError;
 use crate::state_db::{FileEntry, StateDb};
@@ -47,7 +47,8 @@ pub fn create_file(
 /// second New file of the same name is refused as taken by the file on disk. `false`: not queued here (the scan
 /// still finds it, as before).
 pub fn list_new_file(bridge: &crate::engine_bridge::EngineBridge, sync_root: &Path, rel: &str) -> bool {
-    match full_path(sync_root, rel) {
+    let on_disk = bridge.db().disk_path_at(rel).map_err(DriveError::db);
+    match on_disk.and_then(|rel| full_path(sync_root, &rel)) {
         Ok(path) => crate::watcher::dispatch_local_create(bridge, sync_root, &path, "new_file"),
         Err(_) => false,
     }
@@ -84,7 +85,7 @@ fn create_file_with(
     if name_taken(db, sync_root, parent.map(|p| p.file_id.as_str()), &parent_rel, &name) {
         return Err(DriveError::NameTaken);
     }
-    let path = full_path(sync_root, &rel)?;
+    let path = child_path(db, sync_root, parent.map(|p| p.file_id.as_str()), &parent_rel, &name)?;
     write_new(&path, bytes, write)?;
     Ok(rel)
 }

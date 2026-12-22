@@ -112,7 +112,7 @@ pub fn reclaim_place_of(
     file_id: &str,
     rel: &str,
 ) -> Option<PathBuf> {
-    let place = reclaim_place(places.sync_root(), rel)?;
+    let place = reclaim_place(places.sync_root(), &places.rel_on_disk(file_id, rel)?)?;
     places.is_own_place(file_id).then_some(place)
 }
 

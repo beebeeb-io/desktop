@@ -957,8 +957,8 @@ impl StateDb {
     }
     /// Engine start: no runner survives a restart, so every claim is cleared (S3), and
     /// aliases older than [`ALIAS_MAX_AGE_SECS`] are swept (§7.1).
-    /// On macOS it also lists the journalled payloads marked released that nothing
-    /// references any more, for the caller to unlink (S6).
+    /// It also lists the journalled payloads marked released that nothing references any more,
+    /// for the caller to unlink (S6).
     pub fn engine_start_repair(&self) -> Result<EngineStartRepair> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         // Spec 2026-10-10 §15 question 3: an engine that starts takes Finder writes again, whatever a stopped
@@ -978,8 +978,8 @@ impl StateDb {
             "DELETE FROM id_aliases WHERE created_at < ?1",
             params![now_secs() - ALIAS_MAX_AGE_SECS],
         )?;
-        // macOS only: the release journal is written only by the macOS landing.
-        #[cfg(target_os = "macos")]
+        // 0.9.4: on every system: an operation's end marks its copy released everywhere, and a stop before the unlink left
+        // it, plaintext, for good. Not one the sync folder's own place is still served from (`place_writes`, Windows).
         let released_payloads = {
             let mut stmt = tx.prepare(
                 "SELECT path FROM staged_payloads
@@ -987,13 +987,12 @@ impl StateDb {
                    AND path NOT IN (SELECT payload_path FROM operation_queue WHERE payload_path IS NOT NULL)
                    AND path NOT IN (SELECT payload_path FROM upload_resume)
                    AND path NOT IN (SELECT payload_path FROM upload_finalizations)
+                   AND path NOT IN (SELECT payload_path FROM place_writes)
                  ORDER BY path",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>>>()?
         };
-        #[cfg(not(target_os = "macos"))]
-        let released_payloads: Vec<String> = Vec::new();
         // §6.3.2: a server-known file row at version 0 asks for a snapshot to learn its
         // version. A provisional row (its create is queued) has no server version yet. A
         // malformed metadata row must not fail the start, so it is read as no create.

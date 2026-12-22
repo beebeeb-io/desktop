@@ -31,6 +31,9 @@ pub struct PopulateStats {
     pub name_conflicts: usize,
     /// Rows skipped because that check could not finish (retried next pass).
     pub name_check_errors: usize,
+    /// 0.9.4: rows that get no entry yet: their own is at another place and waits to be moved (or its rename to be sent),
+    /// or their place still has the entry of an item that does.
+    pub waiting: usize,
     /// w36: rows that got per-row file work this pass (every row but the ones the memo skipped).
     pub visited: usize,
     /// dc-164: rows an early pass left for later (their folder is not on disk yet).
@@ -132,10 +135,25 @@ pub(super) fn populate_placeholders_in(
     }
     let started = std::time::Instant::now();
     let mut stats = PopulateStats::default();
+    // 0.9.4: an item renamed while the app was closed may have its entry anywhere in the sync folder, so a library
+    // synced before gets no new entry until the first walk ended (at most 15 minutes). Its end wakes the tick's pass.
+    if crate::state_db::first_walk_owed() {
+        return stats;
+    }
     let mut entries = match db.list_by_status(crate::state_db::FileStatus::CloudOnly) {
         Ok(entries) => entries,
         Err(e) => {
             tracing::warn!(error = %e, "could not list cloud-only files for placeholder seeding");
+            return stats;
+        }
+    };
+    // After the rows: one renamed elsewhere in between has its line here, so its old path gets no second entry.
+    let moved = match Moved::read(db) {
+        Ok(moved) => moved,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read which items wait to be moved; no placeholder is made this pass");
+            // Asked again next pass.
+            stats.name_check_errors = 1;
             return stats;
         }
     };
@@ -180,6 +198,9 @@ pub(super) fn populate_placeholders_in(
             backups: crate::backup_protect::BackupsTree::read(db),
             // Task 2407 (core 2404): the folders this pass found to be their own names, each looked up once per pass.
             dirs: crate::name_alias::CheckedDirs::new(sync_root),
+            moved: moved.as_ref(),
+            renamed_here: RenamedHere::read(db),
+            gone_now: Default::default(),
             stats: &mut stats,
         };
         let folder_of = |e: &crate::state_db::FileEntry| {
@@ -207,10 +228,97 @@ pub(super) fn populate_placeholders_in(
     stats
 }
 
+/// 0.9.4: the items whose entry is not at their row's place, read once for the pass.
+struct Moved {
+    own: std::collections::HashSet<String>,
+    /// Their rows' paths.
+    rows: std::collections::HashSet<String>,
+    /// Where their entries are, without case.
+    places: std::collections::HashSet<String>,
+}
+
+impl Moved {
+    /// `None`: every entry is at its row's place, and the pass asks nothing more.
+    fn read(db: &crate::state_db::StateDb) -> rusqlite::Result<Option<Self>> {
+        if !db.any_moved_place()? {
+            return Ok(None);
+        }
+        let mut moved = Self {
+            own: Default::default(),
+            rows: Default::default(),
+            places: Default::default(),
+        };
+        for (file_id, row, place) in db.moved_entries()? {
+            moved.own.insert(file_id);
+            moved.rows.insert(row);
+            moved.places.insert(place.trim_matches('/').to_lowercase());
+        }
+        Ok(Some(moved))
+    }
+
+    /// Whether `paths` has `rel` or a folder it is in.
+    fn has(paths: &std::collections::HashSet<String>, rel: &str) -> bool {
+        paths.contains(rel) || rel.match_indices('/').any(|(at, _)| paths.contains(&rel[..at]))
+    }
+
+    /// Where the entry of `entry` (a row at `rel`) is made: in its folder's place on disk. `None`: not now.
+    fn place(
+        &self,
+        db: &crate::state_db::StateDb,
+        entry: &crate::state_db::FileEntry,
+        rel: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        if self.own.contains(&entry.file_id) {
+            return Ok(None);
+        }
+        let place = if Self::has(&self.rows, rel) {
+            db.disk_path_of(&entry.file_id, rel)?.trim_matches('/').to_string()
+        } else {
+            rel.to_string()
+        };
+        // The entry of an item that waits is there, or a folder that is another one than this row's.
+        if Self::has(&self.places, &place.to_lowercase()) && db.row_path_at_disk(&place)?.trim_matches('/') != rel {
+            return Ok(None);
+        }
+        Ok(Some(place))
+    }
+}
+
+/// 0.9.4: the items with an entry that was renamed on this PC and cannot be sent yet: that is their entry, and what is in
+/// such a folder is in it. A second one at the old place would make the renamed one read as a copy that was left behind.
+#[derive(Default)]
+struct RenamedHere {
+    ids: std::collections::HashSet<String>,
+    /// Their rows' paths.
+    rows: std::collections::HashSet<String>,
+}
+
+impl RenamedHere {
+    fn read(db: &crate::state_db::StateDb) -> Self {
+        let ids = super::bridge().map(|bridge| bridge.renamed_here_ids()).unwrap_or_default();
+        let rows = ids
+            .iter()
+            .filter_map(|id| db.get_file(id).ok().flatten())
+            .map(|row| row.path.trim_matches('/').to_string())
+            .filter(|path| !path.is_empty())
+            .collect();
+        Self { ids, rows }
+    }
+
+    /// Whether the row `entry` at `rel`, or a folder it is in, is one of them.
+    fn has(&self, entry: &crate::state_db::FileEntry, rel: &str) -> bool {
+        !self.ids.is_empty()
+            && (self.ids.contains(&entry.file_id)
+                || rel.match_indices('/').any(|(at, _)| self.rows.contains(&rel[..at])))
+    }
+}
+
 /// One row on its way to a create call.
 struct ToMint<'e> {
     entry: &'e crate::state_db::FileEntry,
     rel: &'e str,
+    /// 0.9.4: where its entry goes; `rel`, unless a folder it is in waits to be moved.
+    place: String,
     parent_dir: std::path::PathBuf,
     name: String,
     in_backups: bool,
@@ -229,6 +337,10 @@ struct Pass<'a> {
     needs_identity: std::collections::HashSet<String>,
     backups: crate::backup_protect::BackupsTree,
     dirs: crate::name_alias::CheckedDirs<'a>,
+    moved: Option<&'a Moved>,
+    renamed_here: RenamedHere,
+    /// 0.9.4: folders placed before and gone now, while the scan runs: nothing is made in them this pass.
+    gone_now: std::collections::HashSet<std::path::PathBuf>,
     stats: &'a mut PopulateStats,
 }
 
@@ -257,7 +369,11 @@ impl Pass<'_> {
                 after.push(row);
             }
         }
-        for chunk in batch.chunks(MINT_BATCH) {
+        // One folder on disk per call: two folders with one name may be at different places while one waits.
+        for chunk in batch
+            .chunk_by(|a, b| a.parent_dir == b.parent_dir)
+            .flat_map(|run| run.chunks(MINT_BATCH))
+        {
             let parent_dir = &chunk[0].parent_dir;
             let specs: Vec<placeholders::MintSpec<'_>> = chunk
                 .iter()
@@ -305,15 +421,32 @@ impl Pass<'_> {
             self.stats.skipped += 1;
             return None;
         }
-        // Before anything touches the disk by this path: a `:` would open an alternate data stream, and a refused
-        // folder name fails for every row below it. A row placed at this path before had its name checked then.
-        let has_place =
-            self.earlier.get(&entry.file_id).is_some_and(|(at, _)| at == rel) || case_place::has_place_on_windows(rel);
-        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| at == rel) || !has_place {
-            self.refuse(entry, rel);
+        if self.renamed_here.has(entry, rel) {
+            self.stats.waiting += 1;
             return None;
         }
-        let local_path = self.sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let place = match self.moved.map(|moved| moved.place(self.db, entry, rel)) {
+            None => rel.to_string(),
+            Some(Ok(Some(place))) => place,
+            Some(Ok(None)) => {
+                self.stats.waiting += 1;
+                return None;
+            }
+            Some(Err(e)) => {
+                tracing::debug!(error = %e, file_id = %entry.file_id, "placeholder skipped: its place could not be read");
+                self.stats.name_check_errors += 1;
+                return None;
+            }
+        };
+        // Before anything touches the disk by this path: a `:` would open an alternate data stream, and a refused
+        // folder name fails for every row below it. A row placed at this path before had its name checked then.
+        let has_place = self.earlier.get(&entry.file_id).is_some_and(|(at, _)| *at == place)
+            || case_place::has_place_on_windows(&place);
+        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| *at == place) || !has_place {
+            self.refuse(entry, &place);
+            return None;
+        }
+        let local_path = self.sync_root.join(place.replace('/', std::path::MAIN_SEPARATOR_STR));
         let (parent_dir, name) = match (local_path.parent(), local_path.file_name()) {
             (Some(parent), Some(name)) => (parent.to_path_buf(), name.to_string_lossy().into_owned()),
             _ => {
@@ -327,23 +460,45 @@ impl Pass<'_> {
 
         // w36: placed at this path by an earlier pass and still in its folder's listing: nothing to do.
         let earlier = self.earlier;
-        if let Some((_, listed)) = earlier.get(&entry.file_id).filter(|(at, _)| at == rel) {
+        if let Some((_, listed)) = earlier.get(&entry.file_id).filter(|(at, _)| *at == place) {
             let listed = listed.clone();
             if self
                 .listing(&parent_dir)
                 .as_ref()
                 .is_some_and(|names| names.contains(&listed))
             {
-                self.placed.insert(entry.file_id.clone(), (rel.to_string(), listed));
+                self.placed.insert(entry.file_id.clone(), (place, listed));
+                return None;
+            }
+            // 0.9.4: a folder (or a file with its folder) that went while the scan runs: the journal says after it whether
+            // it was deleted. It stays placed, so the next pass finds it the same way.
+            if crate::watcher::scan_runs() && (entry.is_dir() || self.listing(&parent_dir).is_none()) {
+                self.gone_now.insert(if entry.is_dir() { local_path } else { parent_dir });
+                self.placed.insert(entry.file_id.clone(), (place, listed));
+                self.stats.deferred += 1;
                 return None;
             }
         }
+        // 0.9.4: a folder just deleted in Explorer is not made again, nor anything in it, before its delete is judged.
+        if crate::watcher::folder_gone_here(&local_path)
+            || (!self.gone_now.is_empty() && local_path.ancestors().skip(1).any(|above| self.gone_now.contains(above)))
+        {
+            self.stats.deferred += 1;
+            return None;
+        }
+        // 0.9.4: its folder waits to be moved and is not where it was: found again, or made, before what is in it.
+        if place != rel && self.listing(&parent_dir).is_none() {
+            self.stats.waiting += 1;
+            return None;
+        }
         // 0.9.3: a live row in a folder that is in the Trash (its own row not settled yet) does not bring that folder
         // back in Explorer. Asked only when the folder is not there, so a pass over a synced tree looks nothing up.
+        // 0.9.4: nor one above it (a live folder in a trashed one: a move out of it that the server refused).
         if parent_dir != self.sync_root
             && self.listing(&parent_dir).is_none()
-            && let Some((folder, _)) = rel.rsplit_once('/')
-            && matches!(self.db.get_file_by_path(folder), Ok(Some(row)) if row.status == crate::state_db::FileStatus::Trashing)
+            && rel.rmatch_indices('/').any(|(at, _)| {
+                matches!(self.db.get_file_by_path(&rel[..at]), Ok(Some(row)) if row.status == crate::state_db::FileStatus::Trashing)
+            })
         {
             self.stats.skipped += 1;
             return None;
@@ -374,6 +529,29 @@ impl Pass<'_> {
             }
         }
 
+        // 0.9.4: the rows were read as the pass began. One deleted, renamed or moved here since is not made again: its
+        // placeholder would read as a delete that was taken back, or as a copy left behind. Before its folder is made, which
+        // would come back with it. Asked only for a name the folder does not list.
+        if self.mode == Mode::Full
+            && !self
+                .listing(&parent_dir)
+                .as_ref()
+                .is_some_and(|names| names.contains(std::ffi::OsStr::new(&name)))
+        {
+            match self.db.get_file(&entry.file_id) {
+                Ok(Some(now)) if now.status != crate::state_db::FileStatus::Trashing && now.path == entry.path => {}
+                Ok(_) => {
+                    self.stats.skipped += 1;
+                    return None;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, file_id = %entry.file_id, "placeholder skipped: its row could not be read");
+                    self.stats.name_check_errors += 1;
+                    return None;
+                }
+            }
+        }
+
         // Ensure the immediate parent directory exists on disk. For a nested
         // row, depth-ordering means the parent FOLDER row was already minted as
         // a CF directory placeholder above, so this is a no-op for it; this call
@@ -393,6 +571,7 @@ impl Pass<'_> {
         let row = ToMint {
             entry,
             rel,
+            place,
             parent_dir,
             name,
             in_backups,
@@ -449,16 +628,19 @@ impl Pass<'_> {
     /// owed ([`Self::mark_fresh`]).
     fn settle(&mut self, row: &ToMint<'_>, made: anyhow::Result<bool>, listed: std::ffi::OsString) -> bool {
         let (entry, rel, parent_dir, name) = (row.entry, row.rel, &row.parent_dir, &row.name);
+        let place = &row.place;
         match made {
             Ok(true) => {
                 if let Some(names) = self.listing(parent_dir).as_mut() {
                     names.insert(std::ffi::OsString::from(name));
                 }
                 self.stats.created += 1;
-                self.placed.insert(entry.file_id.clone(), (rel.to_string(), listed));
+                self.placed.insert(entry.file_id.clone(), (place.clone(), listed));
                 // Created under exactly its name: rows below it need no lookup of it this pass.
                 if entry.is_dir() {
                     self.dirs.mark_own(parent_dir.join(name));
+                    // The engine may have removed one here before: a delete from now on is the person's.
+                    crate::watcher::forget_engine_removed_folder(&parent_dir.join(name));
                 }
                 // LD-0113 Amendment 8a: a Backups root minted again (the after-the-fact restore) shows its
                 // badge again.
@@ -471,7 +653,7 @@ impl Pass<'_> {
                 self.stats.already_existed += 1;
                 // w36: a row still waiting for its version record is asked again next pass, as before.
                 if entry.is_dir() || !self.needs_identity.contains(&entry.file_id) {
-                    self.placed.insert(entry.file_id.clone(), (rel.to_string(), listed));
+                    self.placed.insert(entry.file_id.clone(), (place.clone(), listed));
                 }
                 // Review P2 (task 2180): a placeholder minted before identities were recorded (0.8.21), or
                 // kept across a version change, takes the listing's version when it holds nothing: as at a
@@ -486,6 +668,8 @@ impl Pass<'_> {
                         Ok(None)
                     )
                     && not_another_rows(self.db, self.sync_root, entry)
+                    // 0.9.4: while entries wait at other places, only its own identity says whose this one is.
+                    && (self.moved.is_none() || names_row(self.db, &parent_dir.join(name), entry))
                     && matches!(
                         placeholders::platform_view(&parent_dir.join(name)),
                         crate::unknown_check::PlatformView::Placeholder {
@@ -500,7 +684,7 @@ impl Pass<'_> {
                 false
             }
             Err(e) if e.is::<placeholders::NameRefused>() => {
-                self.refuse(entry, rel);
+                self.refuse(entry, place);
                 false
             }
             Err(e) => {
@@ -625,8 +809,21 @@ impl EarlyPasses {
 }
 
 /// LD-0113 §6.3: put back every placeholder a protected row lost (the after-the-fact restore), now.
+///
+/// Never beside another pass or the mover (`placed_memo`): a folder renamed on disk between two of its steps would be
+/// made again under its old name. It looks at every row, so it keeps its own memo.
 pub fn restore_placeholders(db: &crate::state_db::StateDb, sync_root: &std::path::Path) -> usize {
+    let _one_at_a_time = super::placed_memo();
     populate_placeholders(db, sync_root, &mut PlacedMemo::default()).created
+}
+
+/// Whether the placeholder at `path` names the item of `entry`.
+fn names_row(db: &crate::state_db::StateDb, path: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+    matches!(
+        placeholders::entry_identity(path),
+        crate::unknown_check::EntryIdentity::Names(identity)
+            if crate::engine_bridge::item_id_of(db, &identity).is_ok_and(|id| id == entry.file_id)
+    )
 }
 
 /// Whether the entry at `entry`'s place is not another row's (`drive_v2::case_place`); asked only of a row whose

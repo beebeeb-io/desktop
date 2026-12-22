@@ -96,7 +96,12 @@ Sync history › Problems (DW-0428's row) draws, per problem, only the ways out 
 | a write the server refused (403) | Keep the other | Choose | as above |
 | a change parked after a failed rekey | Try again | Try again | DW-0428's Try again |
 | a change whose staged copy is gone (no bytes on this PC) | Remove from the list | Remove | DW-0428's row; the question below |
-| a change that waits for an earlier one, a base not known, a sync-folder edit on a stale base, a held edit, files not checked yet | none | none | DW-0428's row, words only |
+| a change that waits for an earlier one, a base not known, a sync-folder edit on a stale base, a held edit the engine cannot copy, files not checked yet, a file in a folder that can't be synced | none | none | DW-0428's row, words only |
+| 0.9.4: a held edit whose version is not known, once the file has a version after its first | Keep both | Choose | DW-0428's row; the question below |
+| 0.9.4: a changed second copy of a file, a file no longer in the account | Upload as a new file | Choose | as above |
+| 0.9.4: an item renamed or moved elsewhere that waits here because it is in use (after a minute) or because its name is taken | Try again | Try again | DW-0428's row as drawn |
+| 0.9.4: the same, because Windows refuses the name | none | none | DW-0428's row, words only |
+| 0.9.4: every such item past the first five, as one row | Try again | Try again | DW-0428's row as drawn |
 
 Words (the engine's, `drive_v2::status::parked_words`): "Not sent: this file changed in Beebeeb before this change
 reached it. Choose which version to keep. Nothing was lost." · "Not sent: this account can no longer change this file
@@ -112,6 +117,8 @@ on Beebeeb is as it was."
   goes: "Changes not sent, in Beebeeb's app data".
 - Remove: "Remove this change?" · "This PC no longer has its bytes. The file on Beebeeb stays as it is." · Remove from
   the list · Cancel (no default answer: a stray Enter removes nothing).
+- Choose on a file that is not sent (0.9.4): "Upload as a new file?", the file's name, one line of what happens, then
+  Upload as a new file (default) and Cancel.
 - Cancel, Esc and a press outside change nothing. The question closes when its problem leaves the list or the section
   closes. What an answer did is said in the window's toast ("This PC's version is in Changes not sent, in Beebeeb's app
   data.", "This change moved since you saw it. Nothing was changed.", …).

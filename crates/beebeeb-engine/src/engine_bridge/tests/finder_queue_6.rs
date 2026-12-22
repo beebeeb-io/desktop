@@ -265,11 +265,20 @@ async fn refused_upload_without_a_write_id(
     (outcome, op)
 }
 
-/// Today's pause, for each class that pauses an upload without a write id.
+/// The pause, for each class that still pauses an upload without a write id.
 async fn assert_upload_without_a_write_id_pauses(master_key: [u8; 32], file_id: &str, refusal: &'static str) {
     let (outcome, op) = refused_upload_without_a_write_id(master_key, file_id, refusal, 0).await;
     assert_eq!(outcome.paused_op_ids, vec![op.op_id.clone()], "{refusal}: paused");
     assert_eq!(op.attempts, 0, "{refusal}: a pause is not an attempt");
+}
+
+/// 0.9.4 (`retry_rule`): what waiting cures is tried again after `wait`, never paused.
+async fn assert_upload_without_a_write_id_waits(master_key: [u8; 32], file_id: &str, refusal: &'static str, wait: i64) {
+    let before = now_secs();
+    let (outcome, op) = refused_upload_without_a_write_id(master_key, file_id, refusal, 0).await;
+    assert!(outcome.paused_op_ids.is_empty(), "{refusal}: {outcome:?}");
+    assert_eq!(op.attempts, 1, "{refusal}: the wait grows with it");
+    assert!(op.next_retry_at >= before + wait, "{refusal}: not before {wait} s");
 }
 
 #[tokio::test]
@@ -279,11 +288,12 @@ async fn an_upload_without_a_write_id_still_pauses_for_auth() {
 }
 
 #[tokio::test]
-async fn an_upload_without_a_write_id_still_pauses_for_quota() {
-    assert_upload_without_a_write_id_pauses(
+async fn an_upload_without_a_write_id_waits_for_quota() {
+    assert_upload_without_a_write_id_waits(
         [146u8; 32],
         "d1000000-0000-4000-8000-000000000002",
         "507 Insufficient Storage",
+        30,
     )
     .await;
 }
@@ -294,17 +304,17 @@ async fn an_upload_without_a_write_id_still_pauses_for_permission() {
 }
 
 #[tokio::test]
-async fn an_upload_without_a_write_id_still_pauses_when_locked() {
-    assert_upload_without_a_write_id_pauses([148u8; 32], "d1000000-0000-4000-8000-000000000004", "423 Locked").await;
+async fn an_upload_without_a_write_id_waits_when_locked() {
+    assert_upload_without_a_write_id_waits([148u8; 32], "d1000000-0000-4000-8000-000000000004", "423 Locked", 1).await;
 }
 
-/// Today's give-up: a retryable failure at the last attempt uses the attempts up.
+/// Today's give-up: a failure waiting does not cure, at the last attempt, uses the attempts up.
 #[tokio::test]
 async fn an_upload_without_a_write_id_still_gives_up_after_its_attempts() {
     let (outcome, op) = refused_upload_without_a_write_id(
         [149u8; 32],
         "d1000000-0000-4000-8000-000000000005",
-        "503 Service Unavailable",
+        "400 Bad Request",
         24,
     )
     .await;

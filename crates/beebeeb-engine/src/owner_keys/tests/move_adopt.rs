@@ -450,9 +450,9 @@ fn review_p2_3_a_parent_change_without_a_source_uploads() {
     );
 }
 
-/// P2-3: the watcher's edit of an F item inside a shared folder (its upload
-/// sends the parent, as every save without a recorded move does) uploads. The
-/// guard used to run on that bare parent and refuse with "move needs adoption".
+/// P2-3: the watcher's edit of an F item inside a shared folder uploads, and
+/// sends no parent: an edit never moves its file (audit S12). The guard used to
+/// run on the bare parent and refuse with "move needs adoption".
 #[test]
 fn review_p2_3_a_watcher_edit_in_a_shared_folder_uploads() {
     let (fixture, seen) = bare_world();
@@ -479,7 +479,8 @@ fn review_p2_3_a_watcher_edit_in_a_shared_folder_uploads() {
     let op = bridge.db().list_operations_for_file(GUEST).unwrap().remove(0);
     let error = op.last_error.unwrap_or_default();
     assert!(!error.contains("move needs adoption"), "an edit is not a move: {error}");
-    assert_eq!(count(&seen, &format!("PATCH /api/v1/files/{GUEST}")), 1, "{seen:?}");
+    assert_eq!(count(&seen, "POST /api/v1/uploads/init"), 1, "{seen:?}");
+    assert_eq!(count(&seen, &format!("PATCH /api/v1/files/{GUEST}")), 0, "{seen:?}");
 }
 
 /// P3-1: a real accept-level move (the row leaves OWNER_FOLDER for PRIVATE) records

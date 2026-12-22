@@ -62,14 +62,6 @@ impl StateDb {
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
     }
-    /// A local content write was queued: the row is `Uploading` and describes
-    /// the bytes the write holds (`size_bytes`, `modified_at`). Path, content
-    /// hash and the remote stamp are left alone, so the content version does
-    /// not move until the upload lands. A missing row is left missing.
-    pub fn record_local_write(&self, file_id: &str, size_bytes: i64, modified_at: i64) -> Result<()> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        record_local_write_conn(&conn, file_id, size_bytes, modified_at)
-    }
     /// Task 1640: the content this device last agreed with the server on, for a sync-folder
     /// file: the version its bytes are based on and their SHA-256. Written when a hydrate wrote
     /// the server's bytes; a landing writes it in its own transaction (`apply_landing`).

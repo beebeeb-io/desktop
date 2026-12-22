@@ -59,7 +59,7 @@ pub use ids::{FileId, FolderId, InviteId, SharedFolderId, UploadSessionId, Versi
 mod types;
 use types::*;
 pub use types::{
-    CreatedSession, DesktopUploadInitRequest, DesktopUploadInitResponse, HeartbeatBody, InitConflict,
+    AccountRefused, CreatedSession, DesktopUploadInitRequest, DesktopUploadInitResponse, HeartbeatBody, InitConflict,
     InitConflictClass, ListFilesScope, MAX_SEARCH_SHARD_BLOB_BYTES, ParentChange, ParentTrashed, ProtectedFolderRefused,
     RegisteredDevice, SearchShardRef, SyncOp, SyncOps, SyncSnapshot, UploadChunkResponse, UploadRefusalCode,
     UploadRefused, classify_init_conflict,
