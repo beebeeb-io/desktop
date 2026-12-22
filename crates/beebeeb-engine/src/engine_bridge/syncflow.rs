@@ -978,7 +978,7 @@ async fn sync_tick_pull(
         match bridge.api().sync_snapshot().await {
             Ok(mut snap) if snap.seq_id < cursor => {
                 snap.nodes = bridge
-                    .prepare_owned_rows(&snap.nodes)
+                    .prepare_owned_rows_reporting(std::mem::take(&mut snap.nodes), &mut |_| {})
                     .await?
                     .into_iter()
                     .map(|p| p.row)
@@ -1372,7 +1372,7 @@ pub(crate) async fn ingest_snapshot(
 ) -> Result<Vec<String>, EngineError> {
     let fetched_at = now_secs;
     let prepared = bridge
-        .prepare_owned_rows_reporting(&snapshot.nodes, &mut |done| progress.decrypted(done))
+        .prepare_owned_rows_reporting(std::mem::take(&mut snapshot.nodes), &mut |done| progress.decrypted(done))
         .await;
     let prepared = match prepared {
         Ok(prepared) => prepared,
