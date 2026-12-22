@@ -1237,7 +1237,7 @@ impl StateDb {
             }
             // The ops' staged copies are released in this transaction, so the next start's
             // release path unlinks them (spec §8.7 S6). Before, the op went and its plaintext
-            // copy stayed until a sign-out. macOS only: the release journal is read only there.
+            // copy stayed until a sign-out. macOS only: elsewhere the copy can be all that is left of an edit.
             #[cfg(target_os = "macos")]
             tx.execute(
                 "INSERT INTO staged_payloads(path, completed)

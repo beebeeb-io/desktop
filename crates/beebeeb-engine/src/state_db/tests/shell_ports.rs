@@ -1,7 +1,7 @@
 //! Ports of the state-database tests the old shell crate kept (`state_db_shell_tests.rs`): what engine start does with
-//! the staging journal's released copies, and what a revoked share's purge releases. Both are engine behaviour; the
-//! release journal is written and read on macOS only, so the two ports are macOS-only too, and one test per
-//! other platform pins that the journal is left alone there.
+//! the staging journal's released copies, and what a revoked share's purge releases. Both are engine behaviour.
+//! The two ports are macOS-only (its staging folders, its purge); one test for the other platforms pins that a released
+//! copy goes there too (0.9.4).
 
 use super::*;
 
@@ -157,12 +157,11 @@ fn engine_start_unlinks_released_copies_in_the_new_and_the_old_root_and_keeps_li
     }
 }
 
-/// New (the other-platform half of the two ports above): off macOS the start lists no released copy, and a copy whose
-/// upload is done keeps its journal row, so the sign-out's sweep still finds it. Fails if the release journal is ever
-/// read there without the port being widened.
+/// The other-platform half of the two ports above (0.9.4): off macOS too the start lists a released copy no queued
+/// change names, and removing it takes its journal row along, so it blocks no account switch.
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn off_macos_engine_start_lists_no_released_copy_and_keeps_the_journal_row() {
+fn off_macos_engine_start_removes_a_released_copy_and_its_journal_row() {
     let dir = tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     let landed = dir.path().join("landed");
@@ -174,14 +173,12 @@ fn off_macos_engine_start_lists_no_released_copy_and_keeps_the_journal_row() {
 
     let repair = db.engine_start_repair().unwrap();
 
-    assert!(
-        repair.released_payloads.is_empty(),
-        "nothing is listed for removal off macOS"
-    );
-    assert!(landed.exists(), "the copy is not touched by the start");
+    assert_eq!(repair.released_payloads, vec![landed_path]);
+    assert!(landed.exists(), "listed only: the caller removes it");
     assert_eq!(
-        db.staged_payloads_for_signout().unwrap(),
-        vec![(landed_path, None, true)],
-        "its journal row stays for the sign-out"
+        crate::staged_payload::remove_released(&db, &repair.released_payloads),
+        1
     );
+    assert!(!landed.exists(), "the start removed it");
+    assert!(db.staged_payloads_for_signout().unwrap().is_empty());
 }
