@@ -1,0 +1,175 @@
+//! Small files go up several at once, and a change made on another device lands while they do (drive-parallel-small-uploads).
+//! The whole engine, as the app runs it, against the fake account behind a server that answers after 100 ms.
+//!
+//! 1. 356 files of a few bytes: at least 3 times as fast as one after another. "One after another" is not a second run:
+//!    it is the requests the uploads made times the 100 ms each took, which a queue that sends one file at a time can
+//!    never beat.
+//! 2. A newer version saved on another device just after the upload began is on this PC within 30 s, while files are
+//!    still going up.
+//!
+//! Each scenario in a process of its own (the state folder is set once per process). Everything invented.
+
+mod common;
+
+#[cfg(not(target_os = "macos"))]
+mod scenarios {
+    use super::common;
+    use beebeeb_engine::app::SyncStart;
+    use beebeeb_engine::state_db::StateDb;
+    use beebeeb_engine::test_api::{Handler, Request};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub const REMOTE: &str = "c0940000-0000-4000-8000-000000000001";
+    /// What the server takes for every answer.
+    pub const ANSWER: Duration = Duration::from_millis(100);
+
+    /// Runs `scenario` in a child process of this test binary.
+    pub fn in_own_process(name: &str, scenario: impl FnOnce()) {
+        const SCENARIO: &str = "BB_PARALLEL_UPLOADS_SCENARIO";
+        if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
+            scenario();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(SCENARIO, name)
+            .output()
+            .expect("the scenario's own process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for line in stderr.lines().filter(|line| line.starts_with("measured:")) {
+            eprintln!("{line}");
+        }
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{name}, in its own process ({}):\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+            out.status,
+        );
+    }
+
+    /// What the server saw of the uploads: when each request began and ended.
+    #[derive(Default)]
+    pub struct Seen {
+        pub first_init: Option<Instant>,
+        pub last_complete: Option<Instant>,
+        pub inits: usize,
+        pub completes: usize,
+        /// Every request of an upload, the reads of its row included, between the first init and the last complete.
+        pub requests: usize,
+    }
+
+    pub fn start() -> (common::Setup, Arc<Mutex<Seen>>) {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let watch = seen.clone();
+        let s = common::setup_with(move |inner, _, _| -> Handler {
+            Arc::new(move |req: &Request| {
+                let upload = req.path.starts_with("/api/v1/uploads/");
+                if upload {
+                    let mut seen = watch.lock().unwrap();
+                    seen.requests += 1;
+                    if req.path.ends_with("/init") {
+                        seen.inits += 1;
+                        seen.first_init.get_or_insert_with(Instant::now);
+                    }
+                }
+                std::thread::sleep(ANSWER);
+                let reply = inner(req);
+                if upload && req.path.ends_with("/complete") && reply.status == 200 {
+                    let mut seen = watch.lock().unwrap();
+                    seen.completes += 1;
+                    seen.last_complete = Some(Instant::now());
+                }
+                reply
+            })
+        });
+        s.account
+            .add_file_with_content(REMOTE, None, "From another device.txt", b"version one");
+        s.sign_in();
+        s.unlock();
+        let folder = s.home.join("Beebeeb Test");
+        assert_eq!(s.engine.start_sync(folder.clone()), Ok(SyncStart::Started));
+        s.engine.use_sync_root_for_test(folder);
+        assert!(common::wait_for_rows(&s.state_db(), 8) >= 8);
+        std::thread::sleep(Duration::from_secs(3));
+        (s, seen)
+    }
+
+    /// `count` new files of a few bytes, queued while sync is paused so that they are one queue, then sent.
+    pub fn queue_small_files(s: &common::Setup, count: usize) {
+        s.engine.pause().expect("paused");
+        let folder = s.home.join("Beebeeb Test");
+        for n in 0..count {
+            let name = format!("small {n:03}.txt");
+            std::fs::write(folder.join(&name), format!("file {n}")).unwrap();
+            s.engine.list_new_file(&name);
+        }
+        assert!(
+            common::wait_until(60, || queued(s) == count),
+            "{} of {count} files are queued",
+            queued(s)
+        );
+        s.engine.resume().expect("resumed");
+    }
+
+    pub fn queued(s: &common::Setup) -> usize {
+        StateDb::open(s.state_db()).unwrap().list_due_operations(i64::MAX).unwrap().len()
+    }
+
+    /// The version of [`REMOTE`] this PC lists.
+    pub fn remote_version(s: &common::Setup) -> i64 {
+        StateDb::open(s.state_db())
+            .unwrap()
+            .get_file_contract_state(REMOTE)
+            .unwrap()
+            .map_or(0, |contract| contract.current_version)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn small_files_go_up_together_and_another_devices_change_lands_meanwhile() {
+    use scenarios::*;
+    use std::time::{Duration, Instant};
+    in_own_process("small_files_go_up_together_and_another_devices_change_lands_meanwhile", || {
+        const FILES: usize = 356;
+        let (s, seen) = start();
+        assert_eq!(remote_version(&s), 1);
+        queue_small_files(&s, FILES);
+        assert!(
+            common::wait_until(60, || seen.lock().unwrap().completes >= 5),
+            "the uploads did not begin"
+        );
+        s.account.push_newer_version(REMOTE, b"version two, from the other device").unwrap();
+        let pushed = Instant::now();
+        let mut landed = None;
+        let done = common::wait_until(600, || {
+            if landed.is_none() && remote_version(&s) == 2 {
+                landed = Some((pushed.elapsed(), seen.lock().unwrap().completes));
+            }
+            landed.is_some() && seen.lock().unwrap().completes >= FILES && queued(&s) == 0
+        });
+        let seen = seen.lock().unwrap();
+        let took = seen.last_complete.unwrap().duration_since(seen.first_init.unwrap());
+        let one_by_one = ANSWER * u32::try_from(seen.requests).unwrap();
+        eprintln!(
+            "measured: files={} upload_ms={} requests={} one_by_one_ms={} remote_change={landed:?}",
+            seen.completes,
+            took.as_millis(),
+            seen.requests,
+            one_by_one.as_millis(),
+        );
+        assert!(done, "not everything arrived");
+        assert_eq!((seen.inits, seen.completes), (FILES, FILES), "each file is sent once");
+        assert!(took * 3 <= one_by_one, "{took:?} is not 3 times as fast as {one_by_one:?}");
+        let (after, _) = landed.unwrap();
+        assert!(after <= Duration::from_secs(30), "the other device's change took {after:?}");
+        s.engine.stop();
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_test_build_is_refused_on_macos() {
+    common::assert_the_test_build_is_refused();
+}
