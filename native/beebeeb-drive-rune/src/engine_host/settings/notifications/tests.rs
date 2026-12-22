@@ -428,6 +428,22 @@ fn no_switch_is_drawn_for_an_alert_nothing_sends() {
     assert_eq!(titles, want);
 }
 
+/// The OS's own switch: read when the pane opens (never from a draw), and said by the pane.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn notifications_turned_off_in_the_os_are_read_when_the_pane_opens() {
+    let fake = fake("os-off");
+    let mut source = Source::new(signed_in(&fake));
+    source.alerts.os_reads = || false;
+    assert!(source.notifications().allowed_in_windows, "a draw asks nothing");
+    opened(&mut source, Pane::Notifications);
+    assert!(!source.notifications().allowed_in_windows);
+    source.alerts.os_reads = || true;
+    opened(&mut source, Pane::General);
+    opened(&mut source, Pane::Notifications);
+    assert!(source.notifications().allowed_in_windows, "back on: the choices are live again");
+}
+
 /// Every group with its count of rows.
 fn places(source: &Source) -> Vec<(String, usize)> {
     source

@@ -705,6 +705,13 @@ fn the_accounts_switches_say_they_are_for_the_phone_and_no_dead_switch_is_drawn(
     );
     assert!(find(&rt, "group-notifications-1-note").is_none());
     assert!(find(&rt, "row-notifications-1-sync-stopped").is_none());
+    // Nothing pops these up here: the row says where they are listed, not "Always on".
+    let security = "row-notifications-security";
+    assert_eq!(part(&rt, security, "desc"), "Listed in Recent notifications");
+    assert!(find(&rt, &format!("{security}-value")).is_none());
+    assert!(info(&rt, "group-notifications-security-note")
+        .text
+        .is_some_and(|words| words.starts_with("They don't pop up on ")));
     assert!(find(&rt, "group-notifications-2").is_none(), "nothing sends a backup alert");
 }
 
@@ -719,7 +726,8 @@ fn notifications_off_in_windows_keep_the_choices_out_of_reach_and_open_windows_s
         rt.state.settings.source.notifications().groups[0].1[0].on == Some(true),
         "and a press changes nothing"
     );
-    assert!(part(&rt, "row-notifications-security", "value").starts_with("Off in "));
+    let off = info(&rt, "notice-off-text").text.unwrap_or_default();
+    assert!(off.ends_with("shows none until they're on."), "{off}");
     tab_to(&mut rt, "notifications-open-os");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.settings.intents, vec![Intent::OpenWindowsNotificationSettings]);

@@ -22,6 +22,8 @@ pub const UNCONFIRMED: &str = "Couldn't check with Beebeeb. What's shown here ma
 /// The account's switches could not be read: the rows say so, and this offers the way to ask again. Nothing
 /// about the other switches: whether they can be pressed is theirs to show.
 pub const NOT_READ: &str = "Couldn't load your account's alerts.";
+/// Under Security: these have no switch, and no pop-up.
+pub const SECURITY_NOTE: &str = concat!("They don't pop up on ", beebeeb_engine::device_word!(), ".");
 /// Under the account's switches: where what they switch arrives.
 pub const FOR_YOUR_PHONE: &str = "These are alerts from the Beebeeb app on your phone.";
 /// What the source's toasts about the account's notifications say. They are these panes' own: drawn only over
@@ -182,7 +184,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         "Recent notifications",
         End::Arrow((n.new_recent > 0).then(|| format!("{} new", n.new_recent))),
     )
-    .description("Sign-ins, shares and storage warnings");
+    .description("Sign-ins, security changes and shares");
     let recent = row("row-notifications-recent", recent, t).on_press(|s: &mut State| super::go(s, "DW-0791"));
     if n.allowed_in_windows {
         let on = n.allow;
@@ -220,8 +222,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             Notice {
                 tone: NoticeTone::Error,
                 text: format!(
-                    "Notifications are off. Turned off for Beebeeb in {}. Nothing below arrives until they're on.",
-                    super::source::settings_app()
+                    "Notifications are off. Turned off for Beebeeb in {}. {} shows none until they're on.",
+                    super::source::settings_app(),
+                    beebeeb_engine::device_word_cap()
                 ),
                 action: Some(open),
             },
@@ -230,20 +233,18 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         body.push(group("group-notifications-app", None, vec![recent], None, t));
     }
 
-    let security = if n.allowed_in_windows {
-        "Always on".to_string()
-    } else {
-        format!("Off in {}", super::source::os_name())
-    };
+    // Nothing raises a pop-up for these on this computer (Beebeeb pushes them to a phone); what reaches it is the
+    // entry in Recent notifications, so the row says that and promises nothing else.
     body.push(group(
         "group-notifications-security",
         Some("Security"),
         vec![row(
             "row-notifications-security",
-            Row::new(&ic::SHIELD, "New sign-ins and security changes", End::Value(security)),
+            Row::new(&ic::SHIELD, "New sign-ins and security changes", End::None)
+                .description("Listed in Recent notifications"),
             t,
         )],
-        Some("These can't be turned off here, so you always hear if someone else gets in."),
+        Some(SECURITY_NOTE),
         t,
     ));
 
