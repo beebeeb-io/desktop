@@ -158,7 +158,7 @@ fn a_database_without_trashed_rows_asks_for_no_list() {
     db.set_sync_cursor(3).unwrap();
     put(&db, NEW, "b.txt", None, ItemKind::File, FileStatus::Local);
     assert_eq!(db.settle_trash_once().unwrap(), None);
-    assert!(!db.resnapshot_reason().unwrap().is_some());
+    assert!(db.resnapshot_reason().unwrap().is_none());
 }
 
 /// Restored in the app under an older version: the row stayed in the Trash here while the server lists the item.

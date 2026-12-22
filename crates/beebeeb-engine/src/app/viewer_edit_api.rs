@@ -833,8 +833,8 @@ impl<C: CredentialStores> Engine<C> {
             });
         };
         while self.is_syncing() && Instant::now() < deadline {
-            use viewer_edit_landing::{look_with_head, Fate, Refused};
-            match state.with(|db| look_with_head(db, file_id, &queued, base, head, Refused::Retire)) {
+            use viewer_edit_landing::{look_with_head, Fate};
+            match state.with(|db| look_with_head(db, file_id, &queued, base, head)) {
                 Err(_) | Ok(Err(_)) => return Err(EditRefused::NotSignedIn),
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
@@ -850,7 +850,7 @@ impl<C: CredentialStores> Engine<C> {
                     return Ok(SaveEnd::Saved { version });
                 }
                 Ok(Ok(Fate::Conflict { theirs })) => {
-                    // The refused save is out of the queue: the person's choice starts from the file as it is.
+                    // The refused save stays parked with its copy until the answer (or Sync history) settles it.
                     forget();
                     return Ok(SaveEnd::Conflict { theirs });
                 }
@@ -869,8 +869,8 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::ParkedStale)) => {
                     parked_stale = true;
                     // The server refused the upload as stale (409): final. This PC's pull learns the newer version at
-                    // its next tick (30 s); the server is asked now (once a second), and its head settles the refused
-                    // save in the next look, so the person is asked at once.
+                    // its next tick (30 s); the server is asked now (once a second), and its head makes the next
+                    // look a conflict, so the person is asked at once.
                     if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         asked = Some(Instant::now());
                         head = self
@@ -928,7 +928,7 @@ impl<C: CredentialStores> Engine<C> {
         let (file_id, base, session) = (file_id.to_string(), queued.base, queued.session);
         let bytes = Zeroizing::new(bytes.to_vec());
         let watcher = self.runtime.spawn(async move {
-            use viewer_edit_landing::{look_with_head, Fate, Refused};
+            use viewer_edit_landing::{look_with_head, Fate};
             let deadline = Instant::now() + WATCH_LANDING;
             let (mut head, mut asked, mut gone_since) = (None::<(i64, i64)>, None::<Instant>, None::<Instant>);
             let forget = || {
@@ -937,8 +937,7 @@ impl<C: CredentialStores> Engine<C> {
                 });
             };
             while Instant::now() < deadline {
-                // Never retired here: the window may be closed, and then nothing else holds what was saved.
-                match look_with_head(&db, &file_id, &queued, base, head, Refused::Keep) {
+                match look_with_head(&db, &file_id, &queued, base, head) {
                     Err(_) => return,
                     Ok(Fate::Landed(version)) => {
                         retire_overtaken(&db, &acct.viewer_saves, &file_id, &queued);
