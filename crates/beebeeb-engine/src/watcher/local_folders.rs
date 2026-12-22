@@ -216,6 +216,8 @@ fn renamed_item(
     match std::fs::symlink_metadata(&own) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(row)),
         Err(_) => return Err(NotNow),
+        // A file has its old name now.
+        Ok(meta) if !meta.is_dir() => return Ok(Some(row)),
         Ok(_) => {}
     }
     match folder_at(&own) {
