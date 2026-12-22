@@ -49,6 +49,16 @@ impl Platform for MacPlatform {
     fn adopt_autostart(&self) -> Result<bool, PlatformError> {
         autostart::adopt_autostart()
     }
+    fn can_print_key_sheet(&self) -> bool {
+        true
+    }
+    fn print_key_sheet(
+        &self,
+        window: Option<rune::WindowHandle>,
+        job: &std::sync::Arc<super::PrintJob>,
+    ) -> super::PrintAnswer {
+        super::macos_key_sheet::print(window, job)
+    }
     fn file_provider(&self) -> Option<std::sync::Arc<dyn beebeeb_engine::file_provider_port::FileProviderPort>> {
         Some(std::sync::Arc::new(macos_fp::FileProviderBridgePort))
     }

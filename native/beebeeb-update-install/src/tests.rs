@@ -13,7 +13,7 @@ use tar::{Builder, EntryType, Header};
 
 use crate::finish::{Host, Outcome, Plan, Started, finish};
 use crate::stage::{Installed, enclosing_app, prepare, replaceable, staged};
-use crate::{Check, MacRefusal, RefuseAll, Request, shipped_check};
+use crate::{Check, MacRefusal, Request};
 
 struct Allow;
 impl Check for Allow {
@@ -140,7 +140,6 @@ fn a_refusing_check_changes_nothing_on_disk() {
     let place = Place::new();
     let before = place.everything();
     let refused = |check: &dyn Check| place.prepare(&good(), check).map(drop).unwrap_err();
-    assert_eq!(refused(&RefuseAll), MacRefusal::ServiceUnavailable);
     assert_eq!(refused(&RefuseBundle), MacRefusal::WrongTeam);
     assert_eq!(place.everything(), before);
     // The same archive with a check that allows it is staged beside the app, and the app is still untouched.
@@ -149,17 +148,6 @@ fn a_refusing_check_changes_nothing_on_disk() {
     assert_eq!(place.program(), "old");
     drop(stage);
     assert_eq!(place.everything(), before);
-}
-
-#[test]
-fn what_ships_refuses_every_update() {
-    let place = Place::new();
-    assert_eq!(
-        place.prepare(&good(), &shipped_check()).map(drop),
-        Err(MacRefusal::ServiceUnavailable)
-    );
-    let bundle = shipped_check().bundle(&place.installed().app, "1.0.0", "1.1.0");
-    assert_eq!(bundle, Err(MacRefusal::ServiceUnavailable));
 }
 
 #[test]

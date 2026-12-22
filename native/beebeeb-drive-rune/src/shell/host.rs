@@ -210,7 +210,6 @@ impl Shell {
 
     /// Tests: put a fake OS seam under a shell that was made on the real one.
     #[cfg(test)]
-    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn use_platform(&mut self, platform: Arc<dyn Platform>) {
         self.platform = platform;
     }
@@ -688,6 +687,9 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::frames::files::create_file::poll(s, tx);
     // The engine's answers that arrive between presses (a sign-in that took a second, the other device).
     changed |= crate::frames::signin::poll(s, tx);
+    // Sign-up's print panel: a lock of the app ends it; one that could not open is said on the screen.
+    let locked = s.shell.app.gate() == super::app::GateState::Locked || s.shell.covered();
+    changed |= s.signin.as_mut().is_some_and(|ui| ui.follow_print(locked));
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
@@ -1016,6 +1018,33 @@ fn save_phrase(s: &mut State) {
     }
 }
 
+/// Sign-up's "Print": the platform's print panel with the one-page key sheet, on a worker of its own (the call
+/// blocks until the panel closed). The words travel in the job only and are wiped when it ends.
+fn print_phrase(s: &mut State) {
+    let platform = s.shell.platform();
+    if !platform.can_print_key_sheet() {
+        log("NotWired(sign-up: print the phrase)");
+        return;
+    }
+    let Some(job) = s.signin.as_mut().and_then(crate::frames::signin::Ui::begin_print) else {
+        return;
+    };
+    let window = unpoisoned(&s.shell.wiring.window).clone();
+    let main = s.shell.wiring.main.clone();
+    let shown = job.clone();
+    let worker = std::thread::Builder::new().name("print-secret".into()).spawn(move || {
+        let answer = platform.print_key_sheet(window, &shown);
+        shown.finish(answer);
+        if let Some(main) = main {
+            main.wake();
+        }
+    });
+    if worker.is_err() {
+        job.finish(super::platform::PrintAnswer::Failed);
+        log("the print could not start");
+    }
+}
+
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished
 /// sign-in is not routed from here: the session's gate is the one authority on which screen shows, and
 /// [`on_gate_change`] runs when it opens. What the shell cannot do yet is logged, never dropped silently.
@@ -1040,7 +1069,7 @@ pub fn drain_signin_intents(s: &mut State) -> bool {
             SignIn::OpenTerms => open_web_page(super::web_pages::TERMS_PAGE),
             SignIn::OpenPrivacy => open_web_page(super::web_pages::PRIVACY_PAGE),
             SignIn::SavePhraseAsFile => save_phrase(s),
-            SignIn::PrintPhrase => log("NotWired(sign-up: print the phrase)"),
+            SignIn::PrintPhrase => print_phrase(s),
             SignIn::WriteToSupport => open_web_page(&super::web_pages::support_mailto("Help signing in")),
             // The web app holds these three; the addresses are `web_pages`' only.
             SignIn::CancelBilling => open_named_page("plan"),
@@ -1508,6 +1537,9 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     // then cancels leaves its Unlock working), and Windows is asked to close every prompt before the process ends. A
     // prompt whose owner is gone stays on screen with nobody to answer.
     crate::frames::signin::on_quit(s);
+    if let Some(ui) = s.signin.as_mut() {
+        ui.end_print();
+    }
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
     // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
