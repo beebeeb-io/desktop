@@ -191,6 +191,15 @@ fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
     false
 }
 
+/// Whether the entry of `row`, at `target_rel` under the other name `name`, is in a new folder at its own old place.
+fn below_its_old_place(db: &StateDb, sync_root: &Path, row: &FileEntry, target_rel: &str, name: &str) -> bool {
+    let (old_path, target) = (row.path.trim_matches('/').to_lowercase(), target_rel.to_lowercase());
+    target.strip_prefix(&old_path).is_some_and(|below| below.starts_with('/'))
+        && !same_place(name, name_of(&old_path))
+        && entry_place(db, sync_root, &row.file_id, &row.path)
+            .is_some_and(|old| old.is_dir() && entry_identity_at(&old) == EntryIdentity::NotPlaceholder)
+}
+
 /// The entry of `file_id` is at `target` now: the account gets its new name and folder (R5). One transaction queues the
 /// change, moves the row (a folder with everything in it) and ends its line. `check`: whether the Backups rule still
 /// has to be asked (a walk); a refused change gets a line, and the entry is moved back to its row's place.
@@ -202,6 +211,10 @@ fn leaves_its_share(db: &StateDb, file_id: &str, folder: Option<&str>) -> bool {
 /// sent then: another name in the same folder is a rename of the item in the folder the account has it in, and another
 /// folder under the same name keeps the account's name. The entry is where neither has it, so the line says where, and
 /// the mover does the other half.
+///
+/// An item that is now below its own old place, where a new folder has its old name ([`below_its_old_place`]), is sent
+/// in two steps: its new name in its old folder, which frees the old place in the account, and then the move into the new
+/// folder, which can be made only then. A stop in between leaves an entry at another place than its row's, as above.
 pub(super) fn send_rename(
     bridge: &EngineBridge,
     sync_root: &Path,
@@ -269,7 +282,8 @@ pub(super) fn send_rename(
         Was::At(from, _) if name_of(from) == name => name_of(old_path),
         _ => name,
     };
-    let folder_stays = folder_stays(&was);
+    let frees_its_place = matches!(was, Was::AtItsRow) && below_its_old_place(db, sync_root, &row, &target_rel, name);
+    let folder_stays = frees_its_place || folder_stays(&was);
     let parent_id = if folder_stays {
         row.parent_id.clone()
     } else {
@@ -377,6 +391,10 @@ pub(super) fn send_rename(
             bridge.gone_from_old_place.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(file_id);
             for other in replaced {
                 note_without_entry(bridge, sync_root, &other, None);
+            }
+            if frees_its_place {
+                drop(_landing);
+                return send_rename(bridge, sync_root, target, file_id, identity, None, check);
             }
             Rename::Sent
         }
