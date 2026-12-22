@@ -239,7 +239,7 @@ impl StateDb {
             |row| row.get(0),
         )
     }
-    pub fn evict_unpinned_cache_until_under(&self, max_unpinned_cache_bytes: i64, now: i64) -> Result<Vec<String>> {
+    pub fn evict_unpinned_cache_until_under(&self, max_unpinned_cache_bytes: i64) -> Result<Vec<String>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
         let mut total: i64 = tx.query_row(
@@ -273,14 +273,14 @@ impl StateDb {
             if total <= max_unpinned_cache_bytes.max(0) {
                 break;
             }
+            // Not `modified_at`: it is the file's date, and an eviction changes no file. The status says what happened.
             tx.execute(
                 "UPDATE files
                  SET cache_path = NULL,
                      cache_bytes = 0,
-                     status = 'cloud_only',
-                     modified_at = ?2
+                     status = 'cloud_only'
                  WHERE file_id = ?1",
-                params![file_id, now],
+                params![file_id],
             )?;
             total = total.saturating_sub(bytes);
             evicted.push(file_id);
