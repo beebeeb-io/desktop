@@ -7,7 +7,9 @@
 //! What a row must hold so that no pass has work for it:
 //! - `path` has no leading slash, as the engine writes it; an owner's row has one record in `owned_key_records` (the
 //!   first list stores one for EVERY item, and each tick reads them all, so a library without them looks too cheap);
-//! - `fetched_min_version = 0` (the default, -1, means "content not known": Windows would check each file);
+//! - `fetched_min_version` is what each system leaves: on Windows 0 (the placeholder was made empty), elsewhere the
+//!   default -1 on a file that was never fetched;
+//! - the listing's own fields (version id, type, permissions, thumbnail) are filled: they are read back in every row;
 //! - a file on this PC carries the SHA-256 of what is on disk, at the version the server has.
 
 use std::path::Path;
@@ -15,8 +17,9 @@ use std::path::Path;
 use beebeeb_core::kdf::MasterKey;
 use beebeeb_engine::engine_bridge::sha256_hex;
 use beebeeb_engine::owner_keys::OwnedKeyRecord;
-use beebeeb_engine::state_db::StateDb;
+use beebeeb_engine::state_db::{PERMISSION_READ, PERMISSION_SHARE, PERMISSION_WRITE, StateDb};
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 
 /// How many of a library's items are what.
 #[derive(Debug, Clone, Copy)]
@@ -52,8 +55,25 @@ const TOP_FOLDERS: usize = 40;
 const FIRST_DAY: i64 = 1_767_225_600;
 
 const WORDS: [&str; 20] = [
-    "Annual report", "Café receipts", "Überweisung", "São Paulo trip", "Ærø summer", "invoice", "budget", "draft",
-    "Kraków plan", "meeting", "taxes", "contract", "scan", "notes", "résumé", "Zürich", "holiday", "design", "minutes",
+    "Annual report",
+    "Café receipts",
+    "Überweisung",
+    "São Paulo trip",
+    "Ærø summer",
+    "invoice",
+    "budget",
+    "draft",
+    "Kraków plan",
+    "meeting",
+    "taxes",
+    "contract",
+    "scan",
+    "notes",
+    "résumé",
+    "Zürich",
+    "holiday",
+    "design",
+    "minutes",
     "recording",
 ];
 const EXTENSIONS: [&str; 10] = ["jpg", "jpg", "jpg", "heic", "pdf", "docx", "txt", "xlsx", "mp4", "zip"];
@@ -68,7 +88,9 @@ struct Folder {
 
 /// A stable pseudo-random number for item `n` of stream `salt` (splitmix64).
 fn mix(salt: u64, n: usize) -> u64 {
-    let mut z = (n as u64).wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = (n as u64)
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
@@ -113,7 +135,14 @@ fn folders(count: usize) -> Vec<(Folder, Option<usize>)> {
         let above = parent.map(|p| &made[p].0);
         let path = below(above, &name(1, n, above, None));
         let depth = above.map_or(1, |p| p.depth + 1);
-        made.push((Folder { id: id(100, n), path, depth }, parent));
+        made.push((
+            Folder {
+                id: id(100, n),
+                path,
+                depth,
+            },
+            parent,
+        ));
     }
     made
 }
@@ -128,6 +157,26 @@ fn parent_of(n: usize, folders: usize) -> Option<usize> {
     }
     let at = (mix(2, n) >> 11) as f64 / (1u64 << 53) as f64;
     Some(((at * at * folders as f64) as usize).min(folders - 1))
+}
+
+/// The type a listing gives a file with this extension, and whether it has a thumbnail.
+fn content_type(extension: &str) -> (&'static str, bool) {
+    match extension {
+        "jpg" => ("image/jpeg", true),
+        "heic" => ("image/heic", true),
+        "mp4" => ("video/mp4", true),
+        "pdf" => ("application/pdf", false),
+        "txt" => ("text/plain", false),
+        "zip" => ("application/zip", false),
+        "docx" => (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            false,
+        ),
+        _ => (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            false,
+        ),
+    }
 }
 
 /// Made-up contents of a local file: 1 to 8 KB, different for every file.
@@ -156,24 +205,52 @@ pub fn write(state_db: &Path, sync_root: &Path, shape: &Shape) -> Result<(), Box
         let mut row = tx.prepare(
             "INSERT INTO files (file_id, path, status, size_bytes, modified_at, remote_updated_at, parent_id, item_kind,
                                 current_version, local_base_version, local_hash, fetched_min_version, cache_path,
-                                cache_bytes, server_created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1, ?8, ?9, 0, ?10, ?11, ?5)",
+                                cache_bytes, server_created_at, last_sync_at, permission_bits,
+                                current_object_version_id, minted_object_version_id, content_type, has_thumbnail,
+                                has_thumbnail_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?5, ?5, ?13, ?14, ?15, ?16, ?17,
+                     IIF(?17 IS NULL, NULL, 1))",
         )?;
         let mut record = tx.prepare("INSERT INTO owned_key_records (file_id, record) VALUES (?1, ?2)")?;
         let mut key_record = |id: &str, name: &str| -> Result<(), Box<dyn std::error::Error>> {
             #[allow(deprecated)] // what an owner's own names are stored as
             let name_encrypted = beebeeb_core::encrypt::encrypt_name(&key, id, name, None)?;
-            let stored = OwnedKeyRecord { file_id: id.into(), name_encrypted, ..Default::default() };
+            let stored = OwnedKeyRecord {
+                file_id: id.into(),
+                name_encrypted,
+                ..Default::default()
+            };
             record.execute(params![id, serde_json::to_string(&stored)?])?;
             Ok(())
         };
         let none = None::<String>;
+        // An owner's rights on every row: read, write, share.
+        let rights = PERMISSION_READ | PERMISSION_WRITE | PERMISSION_SHARE;
+        let never_fetched = if cfg!(windows) { 0 } else { -1 };
 
         let folders = folders(shape.folders);
         for (n, (folder, parent)) in folders.iter().enumerate() {
             let parent = parent.map(|p| &folders[p].0.id);
             let at = FIRST_DAY + (mix(5, n) % 30_000_000) as i64;
-            row.execute(params![folder.id, folder.path, "cloud_only", 0, at, parent, "folder", 0, none, none, 0])?;
+            row.execute(params![
+                folder.id,
+                folder.path,
+                "cloud_only",
+                0,
+                at,
+                parent,
+                "folder",
+                0,
+                none,
+                never_fetched,
+                none,
+                0,
+                rights,
+                none,
+                none,
+                none,
+                None::<bool>
+            ])?;
             key_record(&folder.id, folder.path.rsplit('/').next().unwrap_or_default())?;
         }
         for n in 0..shape.files {
@@ -181,29 +258,59 @@ pub fn write(state_db: &Path, sync_root: &Path, shape: &Shape) -> Result<(), Box
             let is_local = n < shape.local;
             let is_refused = !is_local && n < shape.local + shape.refused;
             // A refused name stays below a folder: at the top "a:b" reads as a drive letter.
-            let parent = parent_of(n, folders.len()).or(is_refused.then_some(1)).map(|p| &folders[p].0);
+            let parent = parent_of(n, folders.len())
+                .or(is_refused.then_some(1))
+                .map(|p| &folders[p].0);
+            let extension = EXTENSIONS[(mix(8, n) % 10) as usize];
             let name = if is_refused {
                 format!("{} {n}.txt", REFUSED[n % REFUSED.len()])
             } else {
-                name(7, n, parent, Some(EXTENSIONS[(mix(8, n) % 10) as usize]))
+                name(7, n, parent, Some(extension))
             };
             let path = below(parent, &name);
             let parent_id = parent.map(|p| &p.id);
+            let version = self::id(300, n);
+            let (kind, thumbnail) = content_type(if is_refused { "txt" } else { extension });
             if is_local {
                 let bytes = contents(n);
-                let place = path.split('/').fold(sync_root.to_path_buf(), |dir, part| dir.join(part));
+                let place = path
+                    .split('/')
+                    .fold(sync_root.to_path_buf(), |dir, part| dir.join(part));
                 std::fs::create_dir_all(place.parent().ok_or("a file has a folder")?)?;
                 std::fs::write(&place, &bytes)?;
                 let (size, hash) = (bytes.len() as i64, sha256_hex(&bytes));
                 let cache = place.to_string_lossy();
-                row.execute(params![id, path, "local", size, at, parent_id, "file", 1, hash, cache, size])?;
+                row.execute(params![
+                    id, path, "local", size, at, parent_id, "file", 1, hash, 0, cache, size, rights, version, version,
+                    kind, thumbnail
+                ])?;
             } else {
                 let size = (mix(9, n) % 6_000_000) as i64 + 1;
-                row.execute(params![id, path, "cloud_only", size, at, parent_id, "file", 0, none, none, 0])?;
+                row.execute(params![
+                    id,
+                    path,
+                    "cloud_only",
+                    size,
+                    at,
+                    parent_id,
+                    "file",
+                    0,
+                    none,
+                    never_fetched,
+                    none,
+                    0,
+                    rights,
+                    version,
+                    none,
+                    kind,
+                    thumbnail
+                ])?;
             }
             key_record(&id, &name)?;
         }
     }
+    // A trigger only Windows and the tests have asked for a check of every row of unknown content.
+    tx.execute("DELETE FROM unknown_checks", [])?;
     tx.commit()?;
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     Ok(())
@@ -219,12 +326,24 @@ pub struct Counts {
     pub key_records: i64,
     pub queued: i64,
     pub unknown: i64,
+    /// Over every row's id, place, status and versions: a rename or an exchange of two rows shows too.
+    pub rows_hash: String,
 }
 
 pub fn counts(state_db: &Path) -> rusqlite::Result<Counts> {
     let conn = Connection::open_with_flags(state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let one = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let mut hash = Sha256::new();
+    let mut rows = conn.prepare(
+        "SELECT file_id || '|' || path || '|' || status || '|' || current_version || '|' || local_base_version
+         FROM files ORDER BY file_id",
+    )?;
+    for row in rows.query_map([], |row| row.get::<_, String>(0))? {
+        hash.update(row?.as_bytes());
+        hash.update([0]);
+    }
     Ok(Counts {
+        rows_hash: hash.finalize()[..6].iter().map(|byte| format!("{byte:02x}")).collect(),
         items: one("SELECT COUNT(*) FROM files")?,
         folders: one("SELECT COUNT(*) FROM files WHERE item_kind = 'folder'")?,
         local: one("SELECT COUNT(*) FROM files WHERE status = 'local'")?,
