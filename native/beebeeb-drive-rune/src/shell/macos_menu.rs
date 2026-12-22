@@ -1,7 +1,7 @@
 //! The macOS menu bar (`docs/macos/menu-bar-and-windows.md` §1, F1-F15): ONE table of the app's own items, each with
 //! its words, its key and the shell action the Windows tray or Settings already has. Rune's `native_menu` draws it
 //! (`menu_item`, key equivalents); `App::standard_menus` draws Edit and Window; AppKit's default app menu keeps
-//! About, Hide, Hide Others, Show All and Quit (⌘Q, which runs `host::on_quit`). An item whose action is not built
+//! About, Hide, Hide Others, Show All and Quit (⌘Q: `macos_quit` asks about unsaved changes first, then `host::on_quit`). An item whose action is not built
 //! on macOS yet is not in the table at all: a dead item is worse than none (Upload Files…, New Folder…, Zoom,
 //! Documentation and Service status come back with the work that builds them).
 //!

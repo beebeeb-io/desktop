@@ -376,7 +376,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let group = group_for(&s.shell.app);
     // The away lock's cover: no frame, tip or dialog shows ([`covered`]).
     if covered(s) {
-        return crate::frames::signin::before_files::cover(s, cx);
+        let cover = crate::frames::signin::before_files::cover(s, cx);
+        // A quit is asked over the cover too, with no file name.
+        return crate::frames::viewers::unsaved_guard::over(s, cx, cover);
     }
     let behind = match frame(group) {
         Some(frame) => (frame.view)(s, cx),

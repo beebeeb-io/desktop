@@ -105,18 +105,27 @@ pub(crate) fn save_open_editor(s: &mut State) -> bool {
             ui.save();
             true
         } else {
+            // Only the newer-version question stops a save. Whatever else sits over the document (the command search,
+            // About, Back's own question) goes, or nothing would be sent.
+            if !matches!(ui.office.over, Some(super::office_over::Over::Conflict(_))) {
+                ui.office.over = None;
+            }
             ui.office_save();
             ui.office.edit.is_some()
         }
     })
 }
 
+/// A save of the open editor is on its way.
+fn saving(s: &State) -> bool {
+    s.viewer.ui.as_ref().is_some_and(|ui| {
+        (ui.editor.is_some() && ui.source.saving()) || ui.office.edit.as_ref().is_some_and(|e| e.saving)
+    })
+}
+
 /// While Save waits for the editor. `Some(true)`: it landed, go on; `Some(false)`: it did not; `None`: still going.
 pub(crate) fn save_state(s: &State) -> Option<bool> {
-    let saving = s.viewer.ui.as_ref().is_some_and(|ui| {
-        ui.source.saving() || ui.office.edit.as_ref().is_some_and(|e| e.saving)
-    });
-    if saving {
+    if saving(s) {
         return None;
     }
     Some(!holds(s))
@@ -166,14 +175,19 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if !holds(s) {
         return false;
     }
-    // A quit asked while the update's question is up takes its place: the answer must not start an update instead.
-    if s.viewer.leave.as_ref().is_none_or(|l| l.then == Then::Update) {
+    // A quit takes another question's place: its answer must quit, not start an update or sign out.
+    if s.viewer.leave.as_ref().is_none_or(|l| l.then == Then::Update || (then == Then::Quit && l.then != Then::Quit)) {
         s.viewer.leave = Some(Leave {
             then,
             name: name(s),
-            saving: false,
+            // A save already on its way is followed to its end, and then this goes on.
+            saving: saving(s),
             refused: false,
         });
+    }
+    // An open dialog would be drawn over the question.
+    if s.shell.app.dialog().is_some() {
+        crate::shell::host::dispatch(s, crate::shell::app::Event::Escape);
     }
     s.shell.open_main();
     true
@@ -183,7 +197,12 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
 fn proceed(s: &mut State, tx: &mut Tx, then: Then, discard: bool) {
     s.viewer.leave = None;
     match then {
-        Then::Quit => tx.quit(),
+        Then::Quit => {
+            // A quit the Mac waits for is answered; any other is asked here.
+            if !crate::shell::macos_quit::answer(true) {
+                tx.quit();
+            }
+        }
         Then::GateSignOut => crate::frames::signin::before_files::sign_out_now(s, discard),
         Then::Update => {
             // The gate on the updater's worker reads this at once: not what the last poll saw.
@@ -198,6 +217,7 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
     if let Some(leave) = s.viewer.leave.as_mut() {
         if asked {
             leave.saving = true;
+            leave.refused = false;
         } else {
             leave.refused = true;
         }
@@ -241,6 +261,7 @@ fn on_discard(s: &mut State, tx: &mut Tx) {
 
 fn on_cancel(s: &mut State, _tx: &mut Tx) {
     s.viewer.leave = None;
+    crate::shell::macos_quit::answer(false);
 }
 
 /// Where the keyboard goes as the question closes, when what opened it (the b's menu row, the tray, a sign-out
@@ -263,7 +284,9 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let words = if leave.refused {
         format!("The changes were not saved. {}", leave.then.nothing_done())
     } else {
-        words(&leave.name, leave.saving)
+        // A locked app names no file.
+        let locked = s.shell.app.gate() == crate::shell::app::GateState::Locked || crate::shell::registry::covered(s);
+        words(if locked { "an open document" } else { &leave.name }, leave.saving)
     };
     let card = question(
         leave.then.title(),
@@ -292,6 +315,8 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if !leave.saving {
         if !holds(s) {
             s.viewer.leave = None;
+            // A quit the Mac waits for goes on: nothing is unsaved any more.
+            crate::shell::macos_quit::answer(true);
             return true;
         }
         return false;

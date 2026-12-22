@@ -43,6 +43,7 @@ pub mod identity;
 pub mod instance;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos_menu;
+pub mod macos_quit;
 pub mod intents;
 pub(crate) mod files_picker;
 pub(crate) mod support_ask;
@@ -474,6 +475,8 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         {
             main_app = macos_menu::install(main_app, actions.tray_inputs().paused);
+            // What a quit the Mac asks for reads (`macos_quit`): true after every turn that can change it.
+            main_app = main_app.turn_scope(|_| {}, |s| crate::frames::viewers::unsaved_guard::publish(s));
         }
         flyout_app = flyout_app.keep_running();
         tray_tip_app = tray_tip_app.keep_running();
@@ -564,6 +567,11 @@ pub fn run() {
         // macOS: the app menu's pause item follows the engine's state (Resume Sync while paused).
         #[cfg(target_os = "macos")]
         macos_menu::follow_pause(main.clone(), menu_actions);
+        #[cfg(target_os = "macos")]
+        {
+            let handle = main.clone();
+            main.update(move |_, _| macos_quit::install(handle));
+        }
         main.update(|s, _| {
             s.shell.start_tray();
             s.shell.start_sync();

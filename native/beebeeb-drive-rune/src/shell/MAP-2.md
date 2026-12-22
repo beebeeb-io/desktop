@@ -7,6 +7,7 @@ Modules 43–77, sorted by path.
 | Module | Purpose | Public API |
 |---|---|---|
 | `macos_menu.rs` | The macOS menu bar (`docs/macos/menu-bar-and-windows.md` §1, F1-F15): ONE table of the app's own items, each with its words, its key and the | — |
+| `macos_quit.rs` | A quit the Mac asks for (`applicationShouldTerminate:`): with something unsaved it answers later, asks the unsaved-changes question and replies with the answer. | — |
 | `macos_menu_tests.rs` | The menu table of `docs/macos/menu-bar-and-windows.md` §1, read as data (tests ported from §9.2). | — |
 | `mod.rs` | The app shell: lifetime, windows, the b in the notification area, single instance, start at login, deep links and routing. | — |
 | `placeholder.rs` | The "not built yet" frame: what a route shows until its frame lane registers a view. | — |
