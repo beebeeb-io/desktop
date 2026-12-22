@@ -227,6 +227,7 @@ codec
 coinitializeex
 column
 com
+come
 comes
 commit
 commits
@@ -1155,6 +1156,7 @@ set
 setting
 settings
 settled
+settles
 settling
 setup
 several

@@ -799,6 +799,9 @@ async fn sync_tick_pull(
         false
     };
 
+    // 0.9.3: the list that settles trashed rows, asked for again when its wait is over (`state_db/trash_settle.rs`).
+    bridge.db().ask_owed_trash_list(now_secs)?;
+
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
     // tick regardless of the cursor. On macOS the request is read here and cleared
@@ -897,6 +900,7 @@ async fn sync_tick_pull(
                 asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
                 "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
             );
+            bridge.db().count_trash_list_try(unix_now_secs())?;
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
@@ -922,13 +926,14 @@ async fn sync_tick_pull(
                 }
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
-                    // 0.9.3: the request was taken before the list was asked for. The one that settles an older
-                    // version's trashed rows is asked again until it came whole: nothing else puts them right.
-                    #[cfg(not(target_os = "macos"))]
-                    if bridge.db().trash_list_owed()? {
-                        bridge.db().request_resnapshot()?;
-                    }
-                    after_failed_snapshot(bridge, c, e.into())?
+                    let e: anyhow::Error = e.into();
+                    // 0.9.3: the list that settles an older version's trashed rows is asked again after a wait
+                    // (`ask_owed_trash_list`); the ticks until then pull and send as always.
+                    let offline = crate::link_health::classify_error(&e)
+                        .is_some_and(|failure| failure.kind == crate::link_health::LinkFailureKind::Offline);
+                    let reached = !offline && crate::engine_bridge::error_http_status(&e) != Some(401);
+                    bridge.db().trash_list_try_failed(unix_now_secs(), reached)?;
+                    after_failed_snapshot(bridge, c, e)?
                 }
             }
         }

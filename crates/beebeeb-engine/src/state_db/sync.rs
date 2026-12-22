@@ -21,11 +21,11 @@ impl StateDb {
     // deletion-reconciliation bug (the snapshot path prunes server-deleted
     // rows; the ops path applies trash/delete ops).
     const SYNC_CURSOR_KEY: &'static str = "sync_ops_cursor";
-    const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
+    pub(super) const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
     /// mac-250: the key tag the unreadable names were last tried under.
     pub(super) const UNREADABLE_TRIED_KEY: &'static str = "unreadable_names_tried_key";
     /// mac-250: who first asked for the pending re-snapshot (call site), kept across a restart so the log names why.
-    const RESNAPSHOT_REASON_KEY: &'static str = "sync_resnapshot_reason";
+    pub(super) const RESNAPSHOT_REASON_KEY: &'static str = "sync_resnapshot_reason";
     /// Read the persisted `/sync/ops` cursor (highest applied `seq_id`).
     /// `Ok(None)` when unset (fresh DB / never bootstrapped) — the caller treats
     /// that as "needs a full snapshot". A stored-but-unparseable value is also
@@ -433,7 +433,7 @@ impl StateDb {
         tx.commit()?;
         Ok(outcome)
     }
-    fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
+    pub(super) fn sync_state_i64(conn: &Connection, key: &str) -> Result<Option<i64>> {
         conn.query_row(
             "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
             params![key],
@@ -441,7 +441,7 @@ impl StateDb {
         )
         .optional()
     }
-    fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
+    pub(super) fn set_sync_state_i64(conn: &Connection, key: &str, value: i64) -> Result<()> {
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
