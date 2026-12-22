@@ -489,6 +489,28 @@ impl EngineBridge {
         if rows.len() < 2 {
             return Ok(rows.pop().map_or(RowAtPath::None, RowAtPath::One));
         }
+        // 0.9.3: several live items at one path (a restore beside a new file of its name): the placeholder names the
+        // one the entry is, and an ordinary file is the only one of them that is on this PC. Else the content decides.
+        let own = match crate::unknown_check::entry_identity_at(path) {
+            crate::unknown_check::EntryIdentity::Names(id) => {
+                let id = self.db.resolve_alias(&id)?.unwrap_or(id);
+                rows.iter().position(|row| !row.is_dir() && row.file_id == id)
+            }
+            crate::unknown_check::EntryIdentity::NotPlaceholder => {
+                let mut here = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| !row.is_dir() && row.status != FileStatus::CloudOnly);
+                match (here.next(), here.next()) {
+                    (Some((at, _)), None) => Some(at),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(at) = own {
+            return Ok(RowAtPath::One(rows.swap_remove(at)));
+        }
         let mut recorded = Vec::new();
         for (at, row) in rows.iter().enumerate() {
             if row.is_dir() {

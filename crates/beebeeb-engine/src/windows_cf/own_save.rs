@@ -543,6 +543,10 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
     let Ok(Some(row)) = db.get_file(file_id) else {
         return;
     };
+    // Deleted before the save landed: what is at its path now is not this item's.
+    if row.status == crate::state_db::FileStatus::Trashing {
+        return;
+    }
     let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
         return;
     };

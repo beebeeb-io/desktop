@@ -466,10 +466,13 @@ async fn deleting_what_a_moved_item_left_behind_does_not_trash_it() {
 #[tokio::test]
 async fn deleting_an_item_whose_row_is_behind_trashes_that_item() {
     let f = Fixture::new();
-    f.file(NEW, "Before/a.txt", None, FileStatus::Local, 6);
+    f.folder(NEW_CHILD, "Before", None, FileStatus::Local);
+    f.file(NEW, "Before/a.txt", Some(NEW_CHILD), FileStatus::Local, 6);
+    f.renamed(&f.root.join("Before"), &f.root.join("After"), Some(NEW_CHILD)).await;
     f.deleted(&f.root.join("After/a.txt"), Some(NEW)).await;
-    assert_eq!(f.ops().len(), 1);
-    assert_eq!(f.ops()[0].file_id.as_deref(), Some(NEW));
+    let trashed: Vec<_> = f.ops().into_iter().filter(|op| op.kind == OperationKind::TrashFile).collect();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(trashed[0].file_id.as_deref(), Some(NEW));
 }
 
 /// An old child left live inside a folder deleted in Explorer was matched to a file of the folder made again.

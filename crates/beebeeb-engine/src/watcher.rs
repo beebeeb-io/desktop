@@ -385,7 +385,7 @@ fn in_disabled_backup(
 pub(crate) fn may_make_folder(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) -> bool {
     let enabled = crate::config::DesktopConfig::load_for(bridge.identity)
         .ok()
-        .map(|cfg| cfg.known_folder_backup.iter().cloned().collect());
+        .map(|cfg| cfg.backup_keys_of(bridge.db()).into_iter().collect());
     !in_disabled_backup(enabled.as_ref(), sync_root, path)
 }
 
@@ -577,7 +577,7 @@ pub(crate) async fn handle_delete_with(
         restore_protected(bridge, sync_root, &rel, &words);
         return;
     }
-    let entry = match event_row(bridge, sync_root, &rel, identity) {
+    let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
         Ok(Some(entry)) => entry,
         // An untracked local file removed, or a leftover of an item that is in the Trash or elsewhere already:
         // nothing to propagate.
@@ -598,12 +598,20 @@ pub(crate) async fn handle_delete_with(
         // Review-155 P1-B: only onto a row that can take the new bytes as an edit (a synced file
         // with a known base); a file synced before task 1640 (unknown content) or not on this PC
         // keeps the delete, and its new bytes upload as a new file once the rename is sent.
-        && entry.status == crate::state_db::FileStatus::Local
-        && matches!(
-            crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
-            Ok(crate::engine_bridge::SyncFolderContent::Agreed
-                | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
-        )
+        // 0.9.3: or one whose upload is still queued (a second save, offline): its landing gives the
+        // base, and the new bytes are looked at again then.
+        && match entry.status {
+            crate::state_db::FileStatus::Local => matches!(
+                crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
+                Ok(crate::engine_bridge::SyncFolderContent::Agreed
+                    | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
+            ),
+            // `Error`: an attempt failed and the upload waits for the next one.
+            crate::state_db::FileStatus::Uploading | crate::state_db::FileStatus::Error => {
+                bridge.db().has_waiting_upload(&entry.file_id).unwrap_or(false)
+            }
+            _ => false,
+        }
         && bridge.db().fold_local_rename(&entry.file_id, &vacated).unwrap_or(false)
     {
         tracing::info!("upload driver: a safe save kept the file (rename folded back)");
@@ -636,37 +644,130 @@ pub(crate) async fn handle_delete_with(
 }
 
 /// 0.9.3: the row a delete or a rename of the entry that was at `rel` is about. `identity` is the file id the entry's
-/// placeholder names, as the event carried it. `None`: no item of the account.
+/// placeholder names, as the event carried it; `renamed_to` where a rename put it (`None`: a delete). `None`: no item of
+/// the account, or it is not certain which one; nothing is sent then.
 ///
 /// Without an identity (a plain file or folder) it is the live row at `rel`. With one it is that item, and never
-/// another one at the same path: an item in the Trash is not trashed or renamed again, and an entry left behind at an
-/// item's old place (moved elsewhere, its new entry made already) is nobody's.
+/// another one at the same path: an item in the Trash is not trashed or renamed again. An entry that was not where its
+/// item's row says is the item only when this PC moved it there and the server does not know yet ([`moved_here_to`]);
+/// else it was left behind when the item was moved elsewhere, and is nobody's. A name that is never sent (Word's
+/// `~WRL0001.tmp`) is where a program puts the original while it saves: see [`left_a_name_never_sent`].
 fn event_row(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
     rel: &str,
     identity: Option<&str>,
+    renamed_to: Option<&std::path::Path>,
+    check: ProtectionCheck,
 ) -> Result<Option<crate::state_db::FileEntry>, rusqlite::Error> {
+    use crate::state_db::FileStatus;
     use crate::unknown_check::EntryIdentity;
     let db = bridge.db();
-    let live = |row: &crate::state_db::FileEntry| row.status != crate::state_db::FileStatus::Trashing;
-    let Some(identity) = identity else {
-        return Ok(db.get_file_by_path(rel)?.filter(live));
+    let live = |row: &crate::state_db::FileEntry| row.status != FileStatus::Trashing;
+    let live_at_rel = || -> Result<Vec<_>, rusqlite::Error> {
+        Ok(db.file_rows_at_path(rel)?.into_iter().filter(live).collect::<Vec<_>>())
     };
-    let alias = db.resolve_alias(identity)?;
-    let Some(row) = db.get_file(alias.as_deref().unwrap_or(identity))?.filter(live) else {
+    let Some(identity) = identity else {
+        let mut rows = live_at_rel()?;
+        if rows.len() > 1 {
+            // The entry of an item that is only online is a placeholder that names it.
+            rows.retain(|row| row.status != FileStatus::CloudOnly);
+        }
+        return Ok(rows.pop().filter(|_| rows.is_empty()));
+    };
+    let id = item_id_of(db, identity)?;
+    let Some(row) = db.get_file(&id)?.filter(live) else {
+        // A folder can keep a trashed folder's identity while a live one has its place (populate.rs finds the name
+        // taken; a failed revert). Once something of the live folder was put in it on this PC, or the app renames it,
+        // it is the live one. Never for a file: its bytes are the trashed item's.
+        let mut folders = live_at_rel()?;
+        folders.retain(|row| row.is_dir());
+        if let Some(folder) = folders.pop().filter(|_| folders.is_empty())
+            && ((renamed_to.is_some() && check == ProtectionCheck::Skip) || db.has_items_put_in(&folder.file_id)?)
+        {
+            return Ok(Some(folder));
+        }
         tracing::debug!("upload driver: a change of a leftover entry; its item is in the Trash or gone");
         return Ok(None);
     };
-    let elsewhere = row.path.trim_matches('/') != rel.trim_matches('/')
-        && EngineBridge::placeholder_path_under(sync_root, &row.path).is_some_and(|place| {
-            matches!(crate::unknown_check::entry_identity_at(&place), EntryIdentity::Names(id) if id == identity)
-        });
-    if elsewhere {
+    if same_place(&row.path, rel) {
+        return Ok(Some(row));
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) {
+        renamed_to.is_some_and(|to| left_a_name_never_sent(bridge, sync_root, &row, to))
+    } else {
+        moved_here_to(db, &row, rel)?
+            && !EngineBridge::placeholder_path_under(sync_root, &row.path).is_some_and(|place| {
+                matches!(crate::unknown_check::entry_identity_at(&place), EntryIdentity::Names(id) if id == identity)
+            })
+    };
+    if !is_the_item {
         tracing::debug!("upload driver: a change of a leftover entry; its item is at another place already");
         return Ok(None);
     }
     Ok(Some(row))
+}
+
+/// The file id the identity of a placeholder stands for now: itself, or the server's id of an upload that landed while
+/// the placeholder still names the id it was queued under.
+fn item_id_of(db: &crate::state_db::StateDb, identity: &str) -> Result<String, rusqlite::Error> {
+    if let Some(server_id) = db.resolve_alias(identity)? {
+        return Ok(server_id);
+    }
+    if db.get_file(identity)?.is_none()
+        && let Some(landed) = db.upload_finalizations()?.into_iter().find(|landed| landed.local_file_id == identity)
+    {
+        return Ok(landed.server_file_id);
+    }
+    Ok(identity.to_string())
+}
+
+/// Whether two stored paths are one place in the sync folder (Windows reads names whatever their case).
+fn same_place(a: &str, b: &str) -> bool {
+    a.trim_matches('/').to_lowercase() == b.trim_matches('/').to_lowercase()
+}
+
+/// Whether a rename or move made here, still in the queue, of `row`'s item or of a folder it is in is what brought it
+/// to `rel`: the row follows once that is sent and pulled.
+fn moved_here_to(
+    db: &crate::state_db::StateDb,
+    row: &crate::state_db::FileEntry,
+    rel: &str,
+) -> Result<bool, rusqlite::Error> {
+    let (was, now) = (row.path.trim_matches('/').to_lowercase(), rel.trim_matches('/').to_lowercase());
+    Ok(db.queued_moves_at_or_above(&row.file_id)?.iter().any(|(path, new_name)| {
+        // What is below the moved item keeps its place in it.
+        was.strip_prefix(path.trim_matches('/').to_lowercase().as_str())
+            .filter(|below| below.is_empty() || below.starts_with('/'))
+            .and_then(|below| now.strip_suffix(below))
+            .is_some_and(|moved| moved.rsplit('/').next() == Some(new_name.to_lowercase().as_str()))
+    }))
+}
+
+/// `row`'s entry had a name that is never sent, and is renamed to `to`: whether the item takes that name. Not when it
+/// goes back to its own name, and not while something else is at its place: that is a program's save, and those bytes
+/// are an edit of the item. Another item's placeholder there is a swap of two names.
+fn left_a_name_never_sent(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    row: &crate::state_db::FileEntry,
+    to: &std::path::Path,
+) -> bool {
+    use crate::unknown_check::EntryIdentity;
+    if crate::engine_bridge::relative_db_path(sync_root, to).is_some_and(|to| same_place(&row.path, &to)) {
+        return false;
+    }
+    let Some(place) = EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+        return false;
+    };
+    match std::fs::symlink_metadata(&place) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(_) => match crate::unknown_check::entry_identity_at(&place) {
+            EntryIdentity::Names(other) => item_id_of(bridge.db(), &other).is_ok_and(|other| other != row.file_id),
+            _ => false,
+        },
+    }
 }
 
 /// A local rename/move fired. Resolve the SOURCE path to a known server file and
@@ -732,7 +833,7 @@ pub async fn handle_rename_with(
         // to be uploaded as a new item (self-review, 2026-11-06).
         tracing::warn!("protected item: it could not be put back; the change is sent as made");
     }
-    let existing = match event_row(bridge, sync_root, &source_rel, identity) {
+    let existing = match event_row(bridge, sync_root, &source_rel, identity, Some(target), check) {
         Ok(Some(entry)) => entry,
         // Source not tracked. The rename may have brought an untracked local
         // file to a new name — classify the TARGET as a possible new upload
