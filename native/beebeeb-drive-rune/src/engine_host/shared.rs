@@ -43,7 +43,7 @@
 //! Must not: log a name, an address, an id or a server's words. Holds no token, key, link or link secret.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
@@ -123,8 +123,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     inviting: HashSet<String>,
     /// The invitations' answers of the current session and account, in order, for the view.
     invite_answers: VecDeque<(String, InviteResult)>,
-    /// Which changes the server can make, and the session that asked. The read's worker writes it before it answers.
-    routes: Arc<Mutex<Option<(SessionGeneration, ShareRoutes)>>>,
+    /// Which changes the server can make, and the session that asked. Comes with the lists, in one step.
+    routes: Option<(SessionGeneration, ShareRoutes)>,
     /// `shared_links.rs`: the links Copy link made, waiting for the clipboard.
     shared_links: shared_links::SharedLinkCalls,
     /// `shared_requests.rs`: the links a new request made, until the window takes them.
@@ -157,8 +157,9 @@ pub(crate) struct Held {
 }
 
 enum Answer {
-    /// The read's number, the overview, and which of its with-me rows the engine says are kept on this PC.
-    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>),
+    /// The read's number, the overview, which of its with-me rows the engine says are kept on this PC, and what the
+    /// server can do.
+    Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>, ShareRoutes),
     /// The change for this id, the session it was sent for, and what Beebeeb said.
     Changed(String, SessionGeneration, Result<(), ShareChangeError>),
     /// The invitation for this share, the session and account it was sent under, and how it ended.
@@ -187,7 +188,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             rev: 0,
             inviting: HashSet::new(),
             invite_answers: VecDeque::new(),
-            routes: Default::default(),
+            routes: None,
             shared_links: Default::default(),
             shared_requests: Default::default(),
             safety: Default::default(),
@@ -205,8 +206,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
     /// What the server can do, as the current session heard it (nothing known: nothing offered).
     fn routes(&self) -> ShareRoutes {
         let now = self.engine.session_turn();
-        let held = self.routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.filter(|(session, _)| *session == now).map(|(_, routes)| routes).unwrap_or_default()
+        self.routes.filter(|(session, _)| *session == now).map(|(_, routes)| routes).unwrap_or_default()
     }
 
     fn read(&mut self) {
@@ -217,7 +217,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.again = false;
         self.reads += 1;
         let (engine, answers, number) = (self.engine.clone(), self.answers.clone(), self.reads);
-        let (known, routes) = (self.routes(), self.routes.clone());
+        let known = self.routes();
         let started = std::thread::Builder::new().name("shared-read".into()).spawn(move || {
             // A panic in this worker must not leave `reading` set for good: send an error.
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -238,18 +238,16 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     }
                     Err(_) => HashSet::new(),
                 };
-                // With the lists, so a menu never changes under a person who opened it over them.
-                if let Ok(overview) = &overview
-                    && !known.complete()
-                {
-                    let asked = engine.share_routes_for(overview.session, known);
-                    *routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((overview.session, asked));
-                }
-                (overview, kept)
+                // With the lists, so the window sees a menu's items change in the same step (`frames::shared::poll`).
+                let routes = match &overview {
+                    Ok(overview) if !known.complete() => engine.share_routes_for(overview.session, known),
+                    _ => known,
+                };
+                (overview, kept, routes)
             }))
-            .unwrap_or((Err(AccountCallError::Offline), HashSet::new()));
-            let (read, kept) = read;
-            let _ = answers.send(Answer::Read(number, read, kept));
+            .unwrap_or((Err(AccountCallError::Offline), HashSet::new(), known));
+            let (read, kept, routes) = read;
+            let _ = answers.send(Answer::Read(number, read, kept, routes));
             engine.wake_host();
         });
         match started {
@@ -300,7 +298,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         self.rev += 1;
         let now = self.engine.session_turn();
         match answer {
-            Answer::Read(number, result, kept) => {
+            Answer::Read(number, result, kept, routes) => {
                 if self.reading == Some(number) {
                     self.reading = None;
                 }
@@ -312,6 +310,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}
                     Ok(overview) => {
+                        self.routes = Some((overview.session, routes));
                         let mut held = held_of(overview, Local::now());
                         mark_kept(&mut held, &kept);
                         self.held = Some(held);
