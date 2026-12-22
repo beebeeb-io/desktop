@@ -134,6 +134,9 @@ pub use suppression::{cancel_engine_delete_suppression, suppress_engine_delete};
 mod tuning;
 use tuning::*;
 
+mod trash_hold;
+pub(crate) use trash_hold::TrashHold;
+
 /// One pass of the enumeration scan: walk the tree under `sync_root` and
 /// dispatch every genuinely-new file for upload, and every change of a tracked
 /// one (task 1640). Synchronous — called inside [`tokio::task::spawn_blocking`]

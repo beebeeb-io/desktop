@@ -41,6 +41,7 @@ impl EngineBridge {
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
             superseded: Default::default(),
+            trash_hold: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             seams: Seams::default(),
         }

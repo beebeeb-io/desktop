@@ -102,6 +102,8 @@ pub struct EngineBridge {
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
+    /// 0.9.4: whether deletes are still arriving from the sync folder; the trashes queued meanwhile wait for the end.
+    pub(crate) trash_hold: crate::watcher::TrashHold,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }

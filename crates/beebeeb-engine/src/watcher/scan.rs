@@ -387,6 +387,7 @@ pub(super) async fn scan_loop(
         let root_for_scan = sync_root.clone();
         let mut memo_for_scan = std::mem::take(&mut memo);
         let feed_for_scan = feed.take();
+        let scan_began = Instant::now();
         match tokio::task::spawn_blocking(move || {
             let mut feed = feed_for_scan.unwrap_or_else(|| Gathered::new(super::change_feed::open(&root_for_scan)));
             scan_tick(&bridge_for_scan, &root_for_scan, &mut memo_for_scan, &mut feed);
@@ -395,6 +396,7 @@ pub(super) async fn scan_loop(
         .await
         {
             Ok((kept, kept_feed)) => {
+                bridge.trash_hold.scan_ended(scan_began);
                 memo = kept;
                 // RC5-1: what was waiting has been looked at (and queued) now; only what came in since still waits.
                 set_changes_pending(kept_feed.named());
