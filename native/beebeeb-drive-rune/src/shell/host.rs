@@ -120,6 +120,10 @@ pub struct Shell {
     /// `TrayInputs::changes`: a check that changed something, [`TrayInputs::read_again`]): Photos reads its library again, and the Files window the folder it shows
     /// ([`read_again_after_a_check`]).
     check_finished: bool,
+    /// The engine finished a check that reached Beebeeb since the last round of [`super::ask_again`].
+    pub(super) reached: bool,
+    /// When that round last asked for something.
+    pub(super) asked_again: Option<std::time::Instant>,
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
     /// the list landed: the windows read again at once, not at the end of the (long) tick that brought it.
     first_list_awaited: bool,
@@ -187,6 +191,8 @@ impl Shell {
             #[cfg(test)]
             sync_off_opened: 0,
             check_finished: false,
+            reached: false,
+            asked_again: None,
             first_list_awaited: false,
             files_reread_due: false,
             away: super::away::AwayLock::default(),
@@ -291,6 +297,7 @@ impl Shell {
                 ReadAgain::Folder => self.files_reread_due = true,
                 ReadAgain::Everything => self.check_finished = true,
             }
+            self.reached |= inputs.last_check.is_some() && inputs.last_check != self.tray_inputs.last_check;
             // The flyout reads the inputs themselves (counts), not only what the b shows.
             self.tray_inputs = inputs;
             self.flyout_behind = true;
@@ -873,6 +880,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     // The storage figure of the account that signed in, once its read answered.
     changed |= super::storage_view::poll(s);
+    // Beebeeb was reached: what failed to load without it is asked again.
+    super::ask_again::after_beebeeb_was_reached(s, tx);
     // Windows Hello's answer to an approval of another device's sign-in (DW-A14). Read after the
     // session: an answer that comes with a lock or a sign-out finds its wait already ended.
     changed |= crate::frames::account::approve::poll(s);

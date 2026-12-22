@@ -90,6 +90,8 @@ pub struct EngineSettingsSource<C: CredentialStores> {
     /// When the region was last answered.
     read_at: Option<Instant>,
     reading: bool,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// What is held may not be what Beebeeb holds (or nothing is held for whoever is here): a read is started by
     /// the next poll that finds a session in memory and no read under way.
     read_wanted: bool,
@@ -330,6 +332,7 @@ impl<C: CredentialStores + 'static> EngineSettingsSource<C> {
             listing: None,
             read_at: None,
             reading: false,
+            unreached: false,
             read_wanted: false,
             told_later: None,
             writing: false,
@@ -356,6 +359,7 @@ impl<C: CredentialStores + 'static> EngineSettingsSource<C> {
         if self.reading {
             return;
         }
+        self.unreached = false;
         let asked = stamp(&self.engine);
         let (engine, answers, generation) = (self.engine.clone(), self.answers.clone(), self.generation);
         let started = std::thread::Builder::new()
@@ -518,6 +522,14 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
         }
     }
 
+    fn ask_again(&mut self) -> bool {
+        let region = self.unreached && !self.reading;
+        if region {
+            self.read_region();
+        }
+        self.alerts.ask_again() | region
+    }
+
     fn pump(&mut self) -> Pumped {
         let mut pumped = Pumped {
             toast: self.toast_next.take(),
@@ -559,6 +571,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                             if kind != AccountCallError::NotSignedIn {
                                 log(format!("settings: the storage location did not load ({kind})"));
                             }
+                            self.unreached = kind == AccountCallError::Offline;
                             // A read that failed is not a read: the next opening asks again.
                             self.forget_region();
                         }

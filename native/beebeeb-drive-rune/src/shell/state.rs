@@ -31,6 +31,8 @@ pub struct State {
     pub(crate) storage_split: Option<(i64, i64)>,
     /// How the live window reads the signed-in account's storage again (`shell::storage_view`); `None` in a scene.
     pub(crate) storage_reader: Option<super::storage_view::StorageReader>,
+    /// Beebeeb was reached and gave no figure (it refused): not asked again for this account.
+    pub(crate) storage_refused: bool,
     /// The read in flight, stamped with the account that asked.
     pub(crate) storage_pending: Option<super::storage_view::Pending>,
     pub(crate) selected: Option<usize>,
@@ -127,6 +129,7 @@ pub fn init_from(shell: Shell, source: Box<dyn DriveSource>, selected: Option<us
         }),
         storage_split,
         storage_reader: None,
+        storage_refused: false,
         storage_pending: None,
         selected,
         search: TextEdit::new(""),
@@ -263,7 +266,6 @@ pub fn init_on_engine<C: beebeeb_engine::app::CredentialStores>(
     s.storage_reader = Some(std::sync::Arc::new(move || {
         storage_engine
             .storage_info()
-            .ok()
             .map(|(used, quota)| source::StorageSummary {
                 used_bytes: used,
                 quota_bytes: quota,

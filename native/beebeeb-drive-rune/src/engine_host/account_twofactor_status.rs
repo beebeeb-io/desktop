@@ -43,6 +43,8 @@ pub(super) struct StatusPart<C: CredentialStores> {
     read_at: Option<Instant>,
     /// The session the last read failed for: not asked again until a pane opens again.
     failed_for: Option<u64>,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     showing: bool,
     tx: mpsc::Sender<Answer>,
     rx: mpsc::Receiver<Answer>,
@@ -110,6 +112,7 @@ impl<C: CredentialStores + 'static> StatusPart<C> {
             reading: None,
             read_at: None,
             failed_for: None,
+            unreached: false,
             showing: false,
             tx,
             rx,
@@ -153,6 +156,15 @@ impl<C: CredentialStores + 'static> StatusPart<C> {
         }
     }
 
+    /// Beebeeb was reached: the pane that shows is read again when its last read found no way to it.
+    pub(super) fn ask_again(&mut self) -> bool {
+        let due = self.showing && self.unreached && self.reading.is_none();
+        if due {
+            self.read();
+        }
+        due
+    }
+
     pub(super) fn closed(&mut self) {
         self.showing = false;
     }
@@ -170,6 +182,7 @@ impl<C: CredentialStores + 'static> StatusPart<C> {
             return;
         }
         self.reads += 1;
+        self.unreached = false;
         let number = self.reads;
         let made_for = stamp(&self.engine);
         let (engine, tx, mine) = (self.engine.clone(), self.tx.clone(), made_for.clone());
@@ -212,6 +225,7 @@ impl<C: CredentialStores + 'static> StatusPart<C> {
                 continue;
             }
             changed = true;
+            self.unreached = matches!(answer.result, Err(AccountCallError::Offline));
             match answer.result {
                 Ok(stamped) if stamped.session == answer.made_for.0 => {
                     self.held = Some(Held {

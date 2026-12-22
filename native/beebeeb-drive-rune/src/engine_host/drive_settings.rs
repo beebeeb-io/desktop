@@ -390,14 +390,14 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
         Engine::transfer_totals(self)
     }
     fn trash_count(&self, session: SessionGeneration) -> Result<u64, String> {
-        self.trash_count_for(session).map_err(|e| format!("{e:?}"))
+        self.trash_count_for(session).map_err(|e| e.words().to_string())
     }
     fn trash_bytes(&self, session: SessionGeneration) -> Option<u64> {
         let listing = self.trash_listing().ok().filter(|l| l.session == session)?;
         Some(listing.items.iter().map(|i| i.size_bytes.max(0) as u64).sum())
     }
     fn storage_info(&self) -> Result<(i64, i64), String> {
-        Engine::storage_info(self)
+        Engine::storage_info(self).map_err(|e| e.words().to_string())
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
         if paused { self.pause() } else { self.resume() }
@@ -612,10 +612,10 @@ enum Answer {
     OpenAtLogin(Option<bool>),
     Keep(Keep),
     Insights(Insights, Option<(i64, i64)>),
-    /// The account's use and quota, read alone (`None`: Beebeeb did not say).
-    Usage(Option<(i64, i64)>),
-    /// The Trash's item count (`None`: Beebeeb did not say).
-    Trash(Option<u64>, Option<u64>),
+    /// The account's use and quota, read alone (`Err`: Beebeeb did not say, and why).
+    Usage(Result<(i64, i64), String>),
+    /// The Trash's item count (`Err`: Beebeeb did not say, and why) and its bytes.
+    Trash(Result<u64, String>, Option<u64>),
     /// A change that did not happen, in words the window says (P2-6).
     Refused(&'static str),
     /// Free up space ended: the bytes it removed from this PC.
@@ -651,6 +651,10 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     trash: Option<u64>,
     /// The bytes of the files in the Trash as the server listed them (`None`: not read, or not said).
     trash_bytes: Option<u64>,
+    /// The last read of the use, and of the Trash's count, found no way to Beebeeb: asked again once it was reached
+    /// (`ask_again`).
+    usage_unreached: bool,
+    trash_unreached: bool,
     /// The Bandwidth pane's limits and traffic, as last read (`None`: not read yet, or not readable).
     bandwidth: Option<(TransferLimits, Option<History>)>,
     /// The settings file's "pause on metered networks"; none until read.
@@ -803,6 +807,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             usage: None,
             trash: None,
             trash_bytes: None,
+            usage_unreached: false,
+            trash_unreached: false,
             bandwidth: None,
             metered_pause: None,
             checking_before_freeing: 0,
@@ -997,6 +1003,11 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
     }
 }
 
+/// The read found no way to Beebeeb (the engine's word for it), as against an answer that said no.
+fn no_way<T>(read: &Result<T, String>) -> bool {
+    matches!(read, Err(kind) if kind == AccountCallError::Offline.words())
+}
+
 /// The Mac's row for a kind the insights name (`reads::kind_name`): each kind its own glyph and title. Only the true
 /// rest ("Other", and a name this version does not know) is "Other files".
 fn use_row(name: &str) -> (UseKind, &'static str) {
@@ -1164,7 +1175,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         }
         Ask::Usage => {
             let started = Instant::now();
-            let usage = still_for(engine, &account).then(|| engine.storage_info().ok()).flatten();
+            let usage = if still_for(engine, &account) { engine.storage_info() } else { Err(String::new()) };
             send(Answer::Usage(usage));
             took("the use", waited, started);
         }
@@ -1175,12 +1186,12 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
             took("the insights", waited, started);
         }
         Ask::Trash => {
-            let count = engine.trash_count(session).ok();
+            let count = engine.trash_count(session);
             // An empty Trash holds 0 bytes (it is not listed); otherwise the server's listed size, if it gave one.
             let bytes = match count {
-                Some(0) => Some(0),
-                Some(_) => engine.trash_bytes(session),
-                None => None,
+                Ok(0) => Some(0),
+                Ok(_) => engine.trash_bytes(session),
+                Err(_) => None,
             };
             send(Answer::Trash(count, bytes));
         }
@@ -1392,6 +1403,8 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.open_at_login = None;
             self.usage = None;
             self.trash = None;
+            self.usage_unreached = false;
+            self.trash_unreached = false;
             self.bandwidth = None;
             self.metered_pause = None;
             self.rate = None;
@@ -1468,13 +1481,15 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 _ if !mine => {}
                 Answer::Freed(bytes) => self.said = Some(freed_words(bytes)),
                 Answer::Trash(count, bytes) => {
-                    self.trash = count;
+                    self.trash_unreached = no_way(&count);
+                    self.trash = count.ok();
                     self.trash_bytes = bytes;
                 }
                 // Read ahead of the insights: Storage draws its bar on this. The insights' own answer follows.
                 Answer::Usage(usage) => {
-                    if usage.is_some() {
-                        self.usage = usage;
+                    self.usage_unreached = no_way(&usage);
+                    if let Ok(usage) = usage {
+                        self.usage = Some(usage);
                     }
                 }
                 Answer::Bandwidth(read) => self.bandwidth = read,
@@ -1504,6 +1519,24 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             changed |= self.activity_tick(Instant::now());
         }
         (changed, !self.idle() || sampling || rate_wanted)
+    }
+
+    fn ask_again(&mut self) -> bool {
+        if !self.mine() {
+            return false;
+        }
+        let mut asked = self.previews.ask_again();
+        if std::mem::take(&mut self.usage_unreached) {
+            asked |= self.send(Ask::Usage);
+        }
+        if std::mem::take(&mut self.trash_unreached) {
+            asked |= self.send(Ask::Trash);
+        }
+        if !self.insights_reading && matches!(&self.insights, Insights::Failed(why) if why == INSIGHTS_OFFLINE) {
+            self.ask_insights();
+            asked = true;
+        }
+        asked
     }
 
     /// The window left Settings: the App activity sampler stops and its samples go, whatever pane was open.

@@ -287,7 +287,7 @@ pub(super) fn kind_of(error: &anyhow::Error) -> AccountCallError {
     AccountCallError::ServerError
 }
 
-fn transport_kind(error: &reqwest::Error) -> AccountCallError {
+pub(super) fn transport_kind(error: &reqwest::Error) -> AccountCallError {
     match error.status() {
         Some(status) if status.as_u16() == 401 => AccountCallError::SessionEnded,
         Some(_) => AccountCallError::ServerError,

@@ -100,7 +100,7 @@ pub const INTENT_LIMIT: usize = 32;
 pub struct BackupsUi {
     /// `None`: nothing answers for Backups yet (a build that ships before the engine lane
     /// wires it). The view then draws the shell's "not built yet" frame.
-    source: Option<Box<dyn BackupsSource>>,
+    pub(crate) source: Option<Box<dyn BackupsSource>>,
     pub page: Page,
     pub dialog: Option<Dialog>,
     /// The authenticator code being typed. Secure: wiped on drop, on close and after use.

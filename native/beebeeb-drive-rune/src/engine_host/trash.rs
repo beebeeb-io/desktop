@@ -59,6 +59,7 @@ use crate::frames::shared::parts::table::{Extra, Kind, Row};
 use crate::frames::trash::source::{Emptying, Loaded, Notice, Pumped, PurgeEnd, TrashSource, TrashTotals};
 
 mod count;
+pub use count::RETRY_AFTER;
 mod purge;
 #[cfg(test)]
 mod tests;
@@ -81,6 +82,8 @@ pub struct EngineTrashSource<C: CredentialStores> {
     reading: Option<u64>,
     /// Numbers the reads.
     reads: u64,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// A read was asked for while one was on its way: start it when that one lands.
     again: bool,
     /// Rows taken out of the list while their restore is on its way (put back if Beebeeb refuses), each with the
@@ -188,6 +191,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
             read_at: None,
             reading: None,
             reads: 0,
+            unreached: false,
             again: false,
             restoring: HashMap::new(),
             restored: HashMap::new(),
@@ -257,6 +261,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                 }
                 let again = std::mem::take(&mut self.again);
                 self.read_at = Some(Instant::now());
+                self.unreached = matches!(result, Err(AccountCallError::Offline));
                 match result {
                     // Made for a session that is gone: dropped, never drawn.
                     Ok((session, _)) if session != now => {}
@@ -557,12 +562,17 @@ impl<C: CredentialStores> TrashSource for EngineTrashSource<C> {
         }
     }
 
-    /// A finished check: a list that was read in this session is read again; otherwise the next opening reads.
+    fn unreached(&self) -> bool {
+        self.unreached && self.shown && self.reading.is_none()
+    }
+
+    /// A finished check: a list that was read in this session is read again, and so is one on screen that found no way
+    /// to Beebeeb; otherwise the next opening reads.
     fn refresh(&mut self) {
         if !self.engine.has_session() {
             return;
         }
-        if self.listing.is_some() {
+        if self.listing.is_some() || self.unreached() {
             self.read();
         } else {
             self.read_at = None;

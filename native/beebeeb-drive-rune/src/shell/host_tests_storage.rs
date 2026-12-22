@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use beebeeb_engine::app::settings_api::AccountCallError;
+
 use super::*;
 use crate::source::StorageSummary;
 
@@ -32,7 +34,7 @@ fn app() -> App {
         while held.load(Ordering::SeqCst) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(2));
         }
-        Some(StorageSummary {
+        Ok(StorageSummary {
             used_bytes: if account.as_deref() == Some("fixture-account") {
                 FIRST_USED
             } else {
@@ -172,7 +174,7 @@ fn an_answer_stamped_with_another_account_is_not_taken() {
     let mut app = app();
     crate::shell::storage_view::clear(&mut app.rt.state);
     let (send, answer) = std::sync::mpsc::channel();
-    send.send(Some(StorageSummary {
+    send.send(Ok(StorageSummary {
         used_bytes: OTHER_USED,
         quota_bytes: 1,
     }))
@@ -181,4 +183,76 @@ fn an_answer_stamped_with_another_account_is_not_taken() {
     assert!(!crate::shell::storage_view::poll(&mut app.rt.state));
     assert!(!app.rt.state.storage_known);
     assert!(app.rt.state.storage_pending.is_none());
+}
+
+/// The engine reports a finished check that reached Beebeeb at `at` (unix seconds).
+fn a_check_finished(app: &mut App, at: i64) {
+    app.engine.set_inputs(TrayInputs {
+        signed_in: true,
+        engine: EngineState::Idle,
+        last_check: Some(at),
+        ..TrayInputs::default()
+    });
+    settle(&mut app.rt);
+}
+
+/// An app that started without a connection: its read of the figure failed as `kind`, and every later one does while
+/// `failing`.
+fn started_without_a_figure(kind: AccountCallError) -> (App, Arc<AtomicBool>) {
+    let mut app = app();
+    crate::shell::storage_view::clear(&mut app.rt.state);
+    let failing = Arc::new(AtomicBool::new(true));
+    let (fails, counted) = (failing.clone(), app.reads.clone());
+    app.rt.state.storage_reader = Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if fails.load(Ordering::SeqCst) {
+            return Err(kind);
+        }
+        Ok(StorageSummary {
+            used_bytes: FIRST_USED,
+            quota_bytes: 1_000_000_000_000,
+        })
+    }));
+    crate::shell::storage_view::start_read(&mut app.rt.state);
+    answered(&mut app.rt);
+    assert!(!app.rt.state.storage_known);
+    (app, failing)
+}
+
+#[test]
+fn a_figure_missed_offline_is_read_once_beebeeb_was_reached() {
+    let (mut app, failing) = started_without_a_figure(AccountCallError::Offline);
+    for _ in 0..5 {
+        settle(&mut app.rt);
+    }
+    assert_eq!(app.reads.load(Ordering::SeqCst), 1, "nothing asks again while nothing was reached");
+
+    failing.store(false, Ordering::SeqCst);
+    a_check_finished(&mut app, 1_000);
+    answered(&mut app.rt);
+    assert_eq!(
+        (app.rt.state.storage.used_bytes, app.rt.state.storage_known),
+        (FIRST_USED, true)
+    );
+    a_check_finished(&mut app, 1_030);
+    assert_eq!(app.reads.load(Ordering::SeqCst), 2, "a figure that is held is not asked for");
+}
+
+/// Every check that finishes finds the figure still missing: the second round waits.
+#[test]
+fn checks_close_together_ask_once() {
+    let (mut app, _failing) = started_without_a_figure(AccountCallError::Offline);
+    for i in 0..5 {
+        a_check_finished(&mut app, 1_000 + i);
+        answered(&mut app.rt);
+    }
+    assert_eq!(app.reads.load(Ordering::SeqCst), 2, "one round, then the wait");
+}
+
+#[test]
+fn a_figure_beebeeb_refused_is_not_asked_for_again() {
+    let (mut app, _failing) = started_without_a_figure(AccountCallError::ServerError);
+    a_check_finished(&mut app, 1_000);
+    answered(&mut app.rt);
+    assert_eq!(app.reads.load(Ordering::SeqCst), 1);
 }

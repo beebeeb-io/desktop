@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::backup_devices_api::{BackupDevice, BackupDevices, DeviceClass, DeviceRead, DevicesRefused};
+use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::backup_delete::DeleteBackupError;
 use zeroize::Zeroizing;
@@ -137,6 +138,8 @@ pub struct DeviceCalls<E: DevicesEngine> {
     /// Why the list is not (or no longer) read, for `seen`.
     note: Option<&'static str>,
     read_at: Option<Instant>,
+    /// The last read found no way to Beebeeb: asked again once it was reached (`ask_again`).
+    unreached: bool,
     /// A read is out for `seen`; `again`: another was asked meanwhile (after a delete), so one more follows it.
     reading: bool,
     again: bool,
@@ -163,6 +166,7 @@ impl<E: DevicesEngine> DeviceCalls<E> {
             complete: true,
             note: None,
             read_at: None,
+            unreached: false,
             reading: false,
             again: false,
             deleting: None,
@@ -188,6 +192,7 @@ impl<E: DevicesEngine> DeviceCalls<E> {
         self.complete = true;
         self.note = None;
         self.read_at = None;
+        self.unreached = false;
         self.reading = false;
         self.again = false;
         self.deleting = None;
@@ -243,9 +248,7 @@ impl<E: DevicesEngine> DeviceCalls<E> {
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.devices_for(stamped.0)))
                 .unwrap_or_else(|_| {
                     log("backups: reading other devices ended early");
-                    Err(DevicesRefused::Call(
-                        beebeeb_engine::app::settings_api::AccountCallError::ServerError,
-                    ))
+                    Err(DevicesRefused::Call(AccountCallError::ServerError))
                 });
             Answer::Read { pressed: stamped, read }
         });
@@ -313,7 +316,17 @@ impl<E: DevicesEngine> DeviceCalls<E> {
         pumped
     }
 
+    /// Beebeeb was reached: the list is read again when its last read found no way to it.
+    pub fn ask_again(&mut self) -> bool {
+        let due = self.unreached && !self.reading && self.current();
+        if due {
+            self.ask_read();
+        }
+        due
+    }
+
     fn take_read(&mut self, read: Result<BackupDevices, DevicesRefused>) {
+        self.unreached = matches!(read, Err(DevicesRefused::Call(AccountCallError::Offline)));
         match read {
             Ok(read) => {
                 let today = chrono::Local::now().date_naive();

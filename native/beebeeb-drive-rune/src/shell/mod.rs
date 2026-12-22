@@ -19,6 +19,7 @@
 
 pub mod actions;
 pub mod app;
+mod ask_again;
 #[cfg(test)]
 mod a11y_walk_tests;
 // The pure half of Windows-only code: used by `platform/windows.rs`, tested on every platform.

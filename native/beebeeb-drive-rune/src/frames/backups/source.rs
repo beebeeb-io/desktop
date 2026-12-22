@@ -197,6 +197,11 @@ pub const DEVICES_NOT_READ: &str = "Couldn't read your other devices. Try again 
 
 #[cfg_attr(not(test), allow(dead_code))] // the defaulted methods are for the view lane's poll (PR body)
 pub trait BackupsSource {
+    /// Beebeeb was reached (`shell::ask_again`): what failed to load for want of a connection is asked again, once.
+    /// `true`: something was asked.
+    fn ask_again(&mut self) -> bool {
+        false
+    }
     /// Whether this source answers for `part` (`false`: the view draws that part's "not built yet" state, never a
     /// value). The fixture answers for everything.
     fn wired(&self, _part: Part) -> bool {

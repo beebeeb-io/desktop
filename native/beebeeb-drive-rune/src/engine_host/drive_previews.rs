@@ -451,6 +451,15 @@ impl PreviewsHost {
         }
     }
 
+    /// Beebeeb was reached: the pane that shows is read again when its last read found no way to it.
+    pub fn ask_again(&mut self) -> bool {
+        let due = self.open && self.mine() && !self.reading && self.failed == Some(READ_OFFLINE);
+        if due {
+            self.read();
+        }
+        due
+    }
+
     /// Another pane opened.
     pub fn closed(&mut self) {
         self.open = false;

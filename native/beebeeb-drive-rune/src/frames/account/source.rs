@@ -657,6 +657,11 @@ pub struct Pumped {
 }
 
 pub trait AccountSource {
+    /// Beebeeb was reached (`shell::ask_again`): what failed to load for want of a connection is asked again, once.
+    /// `true`: something was asked.
+    fn ask_again(&mut self) -> bool {
+        false
+    }
     /// Where `pane` stands. Anything but `Ready`: the pane's own accessors are not asked; the view draws the
     /// state instead (`frames::account::state_pane`, or `unbuilt_pane` for `Unwired`).
     fn pane_state(&self, _pane: super::Pane) -> PaneState {

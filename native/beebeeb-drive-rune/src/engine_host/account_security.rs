@@ -244,6 +244,15 @@ impl<C: CredentialStores + 'static> SecurityPart<C> {
         self.read();
     }
 
+    /// Beebeeb was reached: the page that shows is read again when its last read found no way to it.
+    pub(super) fn ask_again(&mut self) -> bool {
+        let due = self.showing && self.offline();
+        if due {
+            self.read();
+        }
+        due
+    }
+
     fn read(&mut self) {
         if !self.can_ask() || self.reading.is_some() {
             return;

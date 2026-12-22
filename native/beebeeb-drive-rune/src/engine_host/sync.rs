@@ -227,6 +227,20 @@ impl<C: CredentialStores> GlobalSource for EngineGlobalSource<C> {
     fn retry_list(&mut self) {
         self.engine.retry_first_list();
     }
+
+    /// The plan question of this session (the No plan gate), on a worker.
+    fn ask_again(&mut self) -> bool {
+        if !self.engine.plan_unreached() {
+            return false;
+        }
+        let engine = self.engine.clone();
+        std::thread::Builder::new()
+            .name("plan-again".into())
+            .spawn(move || {
+                engine.ask_plan_again();
+            })
+            .is_ok()
+    }
 }
 
 /// The banner's two fields for `view`. Offline only while an engine runs and said so, with the time of its last
