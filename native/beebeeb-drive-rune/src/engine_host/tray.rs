@@ -379,6 +379,15 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
         failed.sort_by_key(|row| std::cmp::Reverse(row.at));
         rows.extend(failed);
     }
+    // 0.9.4: what waits because the account is unpaid or lapsed, or because it was refused, is not synced either, and
+    // Sync history lists it. After the rows above, which are the given-up ones alone.
+    if let Some(hold) = &hold {
+        for group in &hold.held {
+            if matches!(group.reason.as_str(), "account_refused" | "permission" | "locked") {
+                gave_up = gave_up.saturating_add(count(group.count));
+            }
+        }
+    }
     // What happened: the finished transfers and the moves to Trash, newest first.
     let mut happened: Vec<Row> = Vec::new();
     let transfers = db.list_recent_transfer_activity(read).unwrap_or_default();
