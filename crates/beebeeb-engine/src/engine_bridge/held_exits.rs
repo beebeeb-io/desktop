@@ -16,6 +16,7 @@
 
 use super::local_classify::entry_state;
 use super::*;
+use crate::unknown_check::EntryIdentity;
 
 /// What a press did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
