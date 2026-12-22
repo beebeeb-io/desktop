@@ -30,25 +30,45 @@ pub fn arrive(ui: &mut super::AccountUi) {
     }
 }
 
+/// What stays on this computer after a sign-out and can be read by whoever uses it. On Windows a sign-out disconnects
+/// the sync folder and leaves every file in it that was downloaded as an ordinary file (and the copies an Open made).
+#[cfg(not(target_os = "macos"))]
+macro_rules! stays_readable {
+    () => {
+        concat!(
+            "Files you downloaded or opened stay on ",
+            beebeeb_engine::device_word!(),
+            " and can be opened without signing in."
+        )
+    };
+}
+/// A Mac's sign-out removes the Finder location; macOS keeps the files whose changes were not sent yet.
+#[cfg(target_os = "macos")]
+macro_rules! stays_readable {
+    () => {
+        "Changes that were not sent yet stay on this Mac and can be opened without signing in."
+    };
+}
+
 /// What "Sign out of Drive" says it does, word for word what the sign-out does: this computer only (the account's other
-/// devices keep their sessions), the data on it stays, and the key that opens it is asked for again (a sign-out removes
-/// the key this computer kept, so the next sign-in asks for the master key, the 12 words). Drive is the one app here:
+/// devices keep their sessions), what stays readable here (`stays_readable`), and that the key is asked for again (a
+/// sign-out removes the key this computer kept, so the next sign-in asks for the master key, the 12 words). Drive is the one app here:
 /// no other product is promised. Pinned in `tests_security.rs`.
 pub(super) const SIGN_OUT_THIS_APP_WORDS: &str = concat!(
     "This signs out ",
     beebeeb_engine::device_word!(),
-    " only. Your other devices stay signed in. Your data stays encrypted on ",
-    beebeeb_engine::device_word!(),
-    "; to open it again, sign in and enter your master key (12 words)."
+    " only. Your other devices stay signed in. ",
+    stays_readable!(),
+    " To use Beebeeb here again, sign in and enter your master key (12 words)."
 );
 
 /// The same for "Sign out of all Beebeeb apps" (drawn only where a source can do it; the engine's cannot).
 pub(super) const SIGN_OUT_ALL_APPS_WORDS: &str = concat!(
     "Drive and Pass on ",
     beebeeb_engine::device_word!(),
-    " are signed out. Their data stays encrypted on ",
-    beebeeb_engine::device_word!(),
-    "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
+    " are signed out. ",
+    stays_readable!(),
+    " To use them again, sign in and enter your master key (12 words). Your other devices stay signed in."
 );
 
 /// The same for "Sign out of all Beebeeb apps", naming the apps that are signed in on this computer ("Drive and VPN",
@@ -63,9 +83,9 @@ pub(super) fn all_apps_words(apps: &[&str]) -> String {
         concat!(
             "{} on ",
             beebeeb_engine::device_word!(),
-            " are signed out. Their data stays encrypted on ",
-            beebeeb_engine::device_word!(),
-            "; to open it again, sign in and enter your master key (12 words). Your other devices stay signed in."
+            " are signed out. ",
+            stays_readable!(),
+            " To use them again, sign in and enter your master key (12 words). Your other devices stay signed in."
         ),
         named
     )

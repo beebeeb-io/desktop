@@ -536,21 +536,44 @@ fn a_pane_without_an_answer_is_loading_empty_or_failed_with_a_retry() {
 /// Fix-all 2, item 15a (run-2 row "12-session | sign out"): the confirm said "This signs out Drive on this Mac only.
 /// Drive, VPN, Chat and Mail stay signed in. ... signing in again opens it." The Mac app is Drive alone, and a
 /// sign-in after a sign-out asks for the master key again (the sign-out removes the key this computer kept). It now
-/// says: this computer only, the other devices stay, the data stays, and the key is asked for again.
+/// says: this computer only, the other devices stay, and the key is asked for again. It also said the data "stays
+/// encrypted" (M5): downloaded files are ordinary files and stay readable, and the confirm says that. A Mac's
+/// sign-out removes the Finder location and macOS keeps only what was not sent yet.
 #[test]
 fn the_sign_out_confirm_says_what_the_sign_out_does_and_promises_no_other_app() {
     let rt = sign_out_page(SignOutMode::Refused);
     let words = says(&rt, "dlg-text-0");
     assert_eq!(
         words,
-        beebeeb_engine::os_words::for_this_os(
-            "This signs out this PC only. Your other devices stay signed in. Your data stays encrypted on this PC; \
-             to open it again, sign in and enter your master key (12 words)."
-        )
+        beebeeb_engine::os_words::for_this_os(&format!(
+            "This signs out this PC only. Your other devices stay signed in. {STAYS_READABLE} To use Beebeeb here \
+             again, sign in and enter your master key (12 words)."
+        ))
     );
+    assert!(!words.contains("encrypted"), "{words}");
     for product in ["VPN", "Chat", "Mail", "Pass", "Drive"] {
         assert!(!words.contains(product), "the confirm names {product}: {words}");
     }
+}
+
+/// What a sign-out leaves readable, as both confirms say it.
+const STAYS_READABLE: &str = if cfg!(target_os = "macos") {
+    "Changes that were not sent yet stay on this Mac and can be opened without signing in."
+} else {
+    "Files you downloaded or opened stay on this PC and can be opened without signing in."
+};
+
+/// M5, the other device's side: a remote sign-out removes no file there, and the confirm does not call what stays
+/// encrypted.
+#[test]
+fn the_device_sign_out_confirm_says_downloaded_files_can_stay_readable_there() {
+    let rt = super::tests::runtime("DW-A56");
+    let words = says(&rt, "dlg-text-0");
+    assert!(
+        words.ends_with("Files already downloaded on that device can stay readable there until they are removed."),
+        "{words}"
+    );
+    assert!(!words.contains("encrypted"), "{words}");
 }
 
 /// The "all apps" confirm (drawn only where a source can do it) promises Drive and Pass alone, and the same key rule.
@@ -570,6 +593,11 @@ fn the_all_apps_confirm_promises_no_app_this_one_does_not_have() {
         )
         .collect();
     assert!(named.len() > 1, "the board has another app signed in: {products:?}");
+    assert!(
+        words.contains(&beebeeb_engine::os_words::for_this_os(STAYS_READABLE)),
+        "{words}"
+    );
+    assert!(!words.contains("encrypted"), "{words}");
     assert!(
         words.starts_with(&format!("{} on ", named.join(" and "))),
         "it names the apps that are signed in: {words}"

@@ -17,7 +17,7 @@
 
 ### Bug Fixes / Hardening
 
-- **Sign-out:** signing out clears what the app kept for your account on this PC.
+- **Sign-out:** signing out removes your key from this PC, but files you downloaded or opened stay on it and can be opened without signing in.
 - **Window size:** the window stays inside your screen the first time you open it.
 - **Shared view:** the footer shows your own account and storage use.
 - **First load:** your file list appears faster when you open the app.
@@ -61,7 +61,7 @@ improved:
 - The window stays inside your screen the first time you open it
 fixed:
 - The Shared view now shows your own account and storage use
-- Signing out clears what the app kept for your account on this PC
+- Signing out removes your key from this PC, but files you downloaded or opened stay on it and can be opened without signing in
 security:
 note: Windows only for now: macOS follows in a later version.
 -->
