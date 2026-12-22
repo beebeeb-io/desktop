@@ -357,7 +357,7 @@ pub fn poll(s: &mut State) -> bool {
     if s.actions.protected.rebuilt.is_none()
         && s.shell.app.gate() == crate::shell::app::GateState::Ready
         // Polls run for a hidden window too, and the note is read once.
-        && s.shell.wiring.main.as_ref().is_some_and(|main| main.is_visible())
+        && s.shell.main_is_shown()
         && s.actions.source.take_new_app_notice()
     {
         s.actions.protected.rebuilt = Some(NEW_APP_WORDS.to_string());
