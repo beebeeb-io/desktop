@@ -77,6 +77,8 @@ pub struct VersionCalls<C: CredentialStores> {
     restoring: HashMap<String, SessionGeneration>,
     /// What Beebeeb answered and the window has not taken yet.
     changes: Vec<Change>,
+    /// A list or a failure landed that is not what was held ([`Self::arrived`]).
+    moved: bool,
     /// Tests only: the next call waits on the first, on its worker, before it asks the engine anything, and says on
     /// the second that its answer is in the inbox.
     #[cfg(test)]
@@ -95,6 +97,7 @@ impl<C: CredentialStores> VersionCalls<C> {
             files: Vec::new(),
             restoring: HashMap::new(),
             changes: Vec::new(),
+            moved: false,
             #[cfg(test)]
             next_call: None,
         }
@@ -266,6 +269,11 @@ impl<C: CredentialStores> VersionCalls<C> {
                 // A failed read never keeps the older list as fresh.
                 Err(why) => Slot::Failed(why),
             };
+            self.moved |= match (self.slot(&answer.id), &slot) {
+                (Some(Slot::Known(held, _)), Slot::Known(list, _)) => held != list,
+                (Some(Slot::Failed(held)), Slot::Failed(why)) => held != why,
+                _ => true,
+            };
             self.set(&answer.id, slot);
             if let Some((restore, held_current)) = answer.restore {
                 let why = match restore {
@@ -291,6 +299,12 @@ impl<C: CredentialStores> VersionCalls<C> {
     pub fn take(&mut self) -> Vec<Change> {
         self.pump();
         std::mem::take(&mut self.changes)
+    }
+
+    /// Did a file's list come in, differ or fail since this was last asked? The dialog says "Loading" until it is
+    /// drawn again, and an idle window draws only when its poll says so.
+    pub fn arrived(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
     }
 }
 

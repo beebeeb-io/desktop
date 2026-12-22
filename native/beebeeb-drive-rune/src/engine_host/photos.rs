@@ -824,6 +824,8 @@ pub struct EnginePhotos<C: CredentialStores> {
     /// `photos_folders.rs`: what it keeps between a press and its answer: the held folder list and the calls on their way.
     photos_folders: photos_folders::PhotoFolderCalls,
     lines: Mutex<Lines>,
+    /// Photos is on screen: only then is a finished read of the library followed by a look at the lines.
+    shown: bool,
     /// Reads numbered up to this may follow a change of Photo sources' folders: the window is told even when the
     /// photos are the same.
     folder_reads: u64,
@@ -886,6 +888,7 @@ impl<C: CredentialStores> EnginePhotos<C> {
             keep_says: None,
             photos_folders: Default::default(),
             lines: Mutex::new(Lines::default()),
+            shown: false,
             folder_reads: 0,
             dates_logged: None,
             unshowable: HashSet::new(),
@@ -1272,11 +1275,12 @@ impl<C: CredentialStores> EnginePhotos<C> {
         self.dirty = true;
     }
 
-    /// `true`: the folders or the backup line are not what a draw was last handed. `read_again`: the library was
+    /// `true`: the folders or the backup line are not what a draw was last handed (never while Photos is not on
+    /// screen: opening it draws, and asks for both). `read_again`: the library was
     /// just read; when it is the same, no redraw follows that would ask for these lines again. Looks only for
     /// [`FRESH_FOR`] after they were asked for, so an idle window does not keep reading them.
     fn lines_moved(&mut self, read_again: bool) -> bool {
-        if !self.engine.has_session() {
+        if !self.shown || !self.engine.has_session() {
             return false;
         }
         let mut lines = std::mem::take(self.lines.get_mut().unwrap_or_else(PoisonError::into_inner));

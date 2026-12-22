@@ -348,6 +348,10 @@ impl Inner {
                         _ => (TRY_AGAIN_AFTER, Again::Once),
                     },
                 };
+                // The open photo says "Loading preview" until it is drawn again: its first "there is none" is an
+                // answer. Once: a later one finds this one held.
+                self.arrived |=
+                    again == Again::No && self.first.as_deref() == Some(key.0.as_str()) && !self.held.contains_key(&key);
                 self.held.insert(
                     key,
                     Held::Nothing {
@@ -556,10 +560,15 @@ impl<C: CredentialStores> EngineThumbStore<C> {
     }
 
     /// dm-225: is a picture of the file `id` itself still on its way (wished, in flight, or a redraw owed)? Other
-    /// files' work does not count.
+    /// files' work does not count, and neither does asking again for one that failed before: nobody is told of that
+    /// (no redraw is owed when it fails again), so "Loading preview" would stay.
     pub fn busy_for(&self, id: &str) -> bool {
         let inner = self.inner();
-        let mine = |key: &Key| key.0 == id && matches!(key.1, Ask::Picture(_));
+        let mine = |key: &Key| {
+            key.0 == id
+                && matches!(key.1, Ask::Picture(_))
+                && !matches!(inner.held.get(key), Some(Held::Nothing { again: Again::Done | Again::No, .. }))
+        };
         inner.wishes.iter().any(|(key, _, _)| mine(key))
             || inner.in_flight.iter().any(mine)
             || inner

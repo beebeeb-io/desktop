@@ -278,6 +278,7 @@ fn pump_until(source: &mut Source, mut done: impl FnMut(&Source, &[Answered]) ->
 
 /// The Photos section opens and the library is read.
 fn open(source: &mut Source) {
+    source.on_screen(true);
     source.opened();
     pump_until(source, |source, _| source.loaded() != Loaded::Loading);
 }
@@ -746,6 +747,9 @@ fn the_same_library_on_another_date_and_a_line_that_moved_ask_for_a_redraw() {
         detail: String::new(),
         shown: true,
     }]);
+    source.on_screen(false);
+    assert!(!source.pump().changed, "Photos is not on screen");
+    source.on_screen(true);
     assert!(source.pump().changed);
     assert_eq!(source.folders(), held);
 }

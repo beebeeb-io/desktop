@@ -2237,6 +2237,9 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.arrived |= self.places.pump();
         self.arrived |= self.facts.pump(!changes.is_empty());
         self.arrived |= self.pins.pump();
+        // Taken in above: the rows' "Two versions", and the version list a dialog waits for.
+        self.arrived |= self.conflicts.arrived();
+        self.arrived |= self.versions.arrived();
         let (ended, wake) = self.just_now.poll(chrono::Utc::now());
         self.arrived |= ended;
         if let Some(after) = wake {
