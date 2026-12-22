@@ -89,8 +89,7 @@ pub mod setup_api;
 pub mod speed_test_api;
 // Storage use and quota from the server.
 mod new_file_api;
-// The Files window's changes on a Mac, through the Finder-write queue.
-#[cfg(target_os = "macos")]
+// The Files window's changes on a Mac, through the Finder-write queue; on Windows the rename of an item it allows no file for.
 pub mod queued_files_api;
 mod storage_usage_api;
 pub mod support_bundle_api;
