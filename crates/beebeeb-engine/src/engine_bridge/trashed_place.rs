@@ -300,11 +300,16 @@ impl EngineBridge {
         })
     }
 
-    /// 0.9.4: the placeholder at `path` names an item that was deleted here, and its trash was not sent yet: Ctrl+Z, or
+    /// 0.9.4: the placeholder at `path` (or a folder that was none yet, by its file id) is an item that was deleted here, and its trash was not sent yet: Ctrl+Z, or
     /// a restore from the Recycle Bin. The delete is taken back, a folder's with what went with it. `true`: it is.
     pub(crate) fn undo_delete_at(&self, sync_root: &Path, path: &Path) -> bool {
-        let EntryIdentity::Names(named) = entry_identity_at(path) else {
-            return false;
+        let (named, plain) = match entry_identity_at(path) {
+            EntryIdentity::Names(named) => (named, None),
+            EntryIdentity::NotPlaceholder if path.is_dir() => match crate::watcher::deleted_plain_folder(self, path) {
+                Some((folder, item)) => (item, Some(folder)),
+                None => return false,
+            },
+            _ => return false,
         };
         let _landing = trash_landing();
         let undone = (|| -> Result<bool, rusqlite::Error> {
@@ -321,6 +326,8 @@ impl EngineBridge {
             let Some(rows) = self.db.rows_of_unsent_trash(&id)? else {
                 return Ok(false);
             };
+            // The look at a large folder takes longer than the trash waits.
+            self.trash_hold.delete_arrived();
             // Read once per undo: what is wholly on this PC is looked at for edits again.
             let here = rows
                 .iter()
@@ -335,6 +342,9 @@ impl EngineBridge {
         })();
         match undone {
             Ok(true) => {
+                if let Some(folder) = plain {
+                    crate::watcher::plain_folder_is_back(self, folder, &named);
+                }
                 // What did not come back with it is made again.
                 crate::state_db::note_places_freed();
                 tracing::info!("upload driver: a delete was taken back before it was sent");

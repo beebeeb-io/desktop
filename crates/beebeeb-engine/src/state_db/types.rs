@@ -1127,6 +1127,9 @@ pub struct TookOver {
 pub enum ClaimOutcome {
     /// The op is gone.
     Gone,
+    /// 0.9.4: the trash of an item the server never had left the queue with that item, and nothing is sent: the staged
+    /// copies released with it, to unlink.
+    Dropped(Vec<String>),
     /// Not an attempt: an earlier content op of the same file is queued and has not parked.
     Wait,
     /// Not an attempt: the hand-over committed, and the successor itself must still wait

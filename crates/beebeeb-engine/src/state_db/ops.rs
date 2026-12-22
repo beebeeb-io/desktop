@@ -424,9 +424,9 @@ impl StateDb {
             )?;
             if earlier || super::trash_fold::trash_waits_for_its_create_conn(&tx, &op)? {
                 // 0.9.4: also when it waits for a rename: that one waits for the same create.
-                if super::trash_fold::drop_never_sent_conn(&tx, &op)? {
+                if let Some(released) = super::trash_fold::drop_never_sent_conn(&tx, &op)? {
                     tx.commit()?;
-                    return Ok(ClaimOutcome::Gone);
+                    return Ok(ClaimOutcome::Dropped(released));
                 }
                 return Ok(ClaimOutcome::Wait);
             }

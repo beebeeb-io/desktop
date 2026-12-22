@@ -419,6 +419,8 @@ impl EngineBridge {
             crate::windows_cf::upload_finalization::retry(&self.db, sync_root);
         }
         let mut due = DueOperations::new(self.db.list_due_operations(now)?);
+        // 0.9.4: since when this step lets changes that were never sent past a brake that is on.
+        let mut asking_since: Option<std::time::Instant> = None;
 
         while let Some(op) = due.next(&self.db, now)? {
             // stop draining
@@ -442,8 +444,12 @@ impl EngineBridge {
                 continue;
             }
             // 0.9.4: the account refused one upload after another: those that failed before ask again in a moment. One
-            // that was never sent asks once, so a small change that still fits is not held behind the others.
-            if op.attempts > 0 && self.refusal_brake.holds(&op.kind) {
+            // that was never sent asks once, so a small change that still fits is not held behind the others; for a while
+            // per step, as the next pull and the trash that makes room wait for the step. The rest ask in the next ones.
+            if self.refusal_brake.holds(&op.kind)
+                && (op.attempts > 0
+                    || asking_since.get_or_insert_with(std::time::Instant::now).elapsed() > retry_rule::ASKING_PER_STEP)
+            {
                 continue;
             }
             // w36: another step is sending this op; that attempt records its outcome.
@@ -464,6 +470,10 @@ impl EngineBridge {
             let claimed = match self.db.claim_operation(&op.op_id, now)? {
                 // Waiting for an earlier content op of its file is not an attempt.
                 ClaimOutcome::Gone | ClaimOutcome::Wait => continue,
+                ClaimOutcome::Dropped(released) => {
+                    self.unlink_released(&released);
+                    continue;
+                }
                 // The hand-over committed (spec §8.4); the successor itself still waits.
                 ClaimOutcome::WaitAfterHandOver(took_over) => {
                     self.after_hand_over(&op, &took_over);

@@ -132,7 +132,7 @@ pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered
 mod local_folders;
 #[cfg(target_os = "windows")]
 pub(crate) use local_folders::{folder_gone_here, scan_runs};
-pub(crate) use local_folders::{PlainFolders, folder_made_here};
+pub(crate) use local_folders::{PlainFolders, deleted_plain_folder, folder_made_here, plain_folder_is_back};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 
 mod renames;

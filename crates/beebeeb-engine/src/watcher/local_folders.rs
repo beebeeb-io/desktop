@@ -132,6 +132,8 @@ pub(crate) struct PlainFolders(Mutex<PlainIds>);
 struct PlainIds {
     item_of: HashMap<u64, String>,
     folder_of: HashMap<String, u64>,
+    /// The ones that were deleted in this run: put back, such a folder has its file id again.
+    deleted: HashMap<u64, String>,
 }
 
 impl PlainIds {
@@ -155,6 +157,7 @@ impl PlainFolders {
         }
         let mut ids = self.ids();
         ids.forget(folder);
+        ids.deleted.remove(&folder);
         ids.item_of.insert(folder, item.to_string());
         ids.folder_of.insert(item.to_string(), folder);
     }
@@ -169,6 +172,23 @@ pub(crate) fn folder_made_here(bridge: &EngineBridge, path: &Path, item: &str) {
     {
         bridge.plain_folders.remember(folder, item);
     }
+}
+
+/// The item the plain folder at `path` was when it was deleted in this run, and its file id: it was put back.
+pub(crate) fn deleted_plain_folder(bridge: &EngineBridge, path: &Path) -> Option<(u64, String)> {
+    if bridge.plain_folders.ids().deleted.is_empty() {
+        return None;
+    }
+    let (folder, EntryIdentity::NotPlaceholder) = folder_at(path)? else {
+        return None;
+    };
+    let item = bridge.plain_folders.ids().deleted.get(&folder).cloned()?;
+    Some((folder, item))
+}
+
+/// [`deleted_plain_folder`]'s delete was taken back: it is that item again.
+pub(crate) fn plain_folder_is_back(bridge: &EngineBridge, folder: u64, item: &str) {
+    bridge.plain_folders.remember(folder, item);
 }
 
 /// It could not be read; asked again later.
@@ -334,8 +354,17 @@ fn may_be_trashed(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> bool 
 /// What [`debounce_loop`] does with `event`: a gone folder becomes a `Delete` if it still is one, and so does a move of
 /// an item into the Recycle Bin, which is what Explorer's Delete can be. A protected item keeps its own way back
 /// ([`handle_rename_with`]). Every other event stays as it is. `None`: nothing to do.
+///
+/// Nor to do now: a folder's delete while something in it was moved out here and the account does not know yet. Trashed
+/// now, that would go with it. The journal's word of the same delete is judged once the move is queued; without a journal
+/// the folder comes back.
 pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEvent) -> Option<NotifyEvent> {
     match event {
+        NotifyEvent::Delete {
+            file_id: Some(ref file_id),
+            by_this_process: false,
+            ..
+        } if may_hold_a_moved_one(bridge, file_id) => None,
         NotifyEvent::FolderGone(gone) => {
             (judge(bridge, sync_root, &gone) == Look::Deleted).then_some(NotifyEvent::Delete {
                 path: gone.path,
@@ -351,6 +380,9 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
         } if in_recycle_bin(&target)
             && may_be_trashed(bridge, sync_root, &source) =>
         {
+            if may_hold_a_moved_one(bridge, &file_id) {
+                return None;
+            }
             // Put back since, or something new is at its name: then it is no delete.
             let gone = std::fs::symlink_metadata(&source).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             gone.then_some(NotifyEvent::Delete {
@@ -361,6 +393,31 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
         }
         other => Some(other),
     }
+}
+
+/// Whether the folder `identity` names has something in it, by the rows, that may be at another place here: a plain folder,
+/// whose moves nobody reports, or an item whose rename or move is noted and not sent. `false` for a file: its own delete
+/// takes nothing along.
+fn may_hold_a_moved_one(bridge: &EngineBridge, identity: &str) -> bool {
+    let db = bridge.db();
+    let any_plain = !bridge.plain_folders.ids().folder_of.is_empty();
+    if !any_plain && bridge.renamed_here_ids().is_empty() {
+        return false;
+    }
+    let row = match item_id_of(db, identity).and_then(|id| db.get_file(&id)) {
+        Ok(Some(row)) if row.is_dir() && row.status != FileStatus::Trashing => row,
+        Ok(_) => return false,
+        Err(_) => return true,
+    };
+    if bridge.renames_waiting().holds(&row.file_id) {
+        return true;
+    }
+    // The rows first: the database is never asked under the lock of the folders.
+    any_plain
+        && db.live_folders_inside(&row.file_id).map_or(true, |inside| {
+            let ids = bridge.plain_folders.ids();
+            inside.iter().any(|id| ids.folder_of.contains_key(id))
+        })
 }
 
 // ── What the scan knows of the folders ─────────────────────────────────────────
@@ -467,6 +524,9 @@ impl Folders {
         {
             let mut plain = bridge.plain_folders.ids();
             for (id, _) in folders.changes.iter().filter(|(_, change)| *change == FolderChange::Gone) {
+                if let Some(item) = plain.item_of.get(id).cloned() {
+                    plain.deleted.insert(*id, item);
+                }
                 plain.forget(*id);
             }
         }
@@ -738,6 +798,7 @@ impl Folders {
             .collect();
         // The ones not looked at yet first, then the longest ago: one that must wait keeps no other from its turn.
         outermost.sort_unstable();
+        let renames = bridge.renames_waiting();
         let looks: Vec<(u64, Look)> = outermost
             .into_iter()
             .take(JUDGED_PER_TICK)
@@ -751,7 +812,12 @@ impl Folders {
                 };
                 // Something was moved out of it, and the account does not have it elsewhere yet.
                 let look = match look {
-                    Look::Deleted if self.holds_a_moved_one(bridge, folder, &places) => Look::Later,
+                    Look::Deleted
+                        if self.holds_a_moved_one(bridge, folder, &places)
+                            || item_id_of(bridge.db(), &folder.item).map_or(true, |id| renames.holds(&id)) =>
+                    {
+                        Look::Later
+                    }
                     look => look,
                 };
                 (id, look)

@@ -23,7 +23,7 @@ struct Burst {
     scanned: bool,
 }
 
-/// The deletes arriving now, if any. One per bridge; only [`debounce_loop`] starts it.
+/// The deletes arriving now, if any. One per bridge; only [`debounce_loop`] and an undo of a delete start it.
 #[derive(Debug, Default)]
 pub(crate) struct TrashHold(Mutex<Option<Burst>>);
 
@@ -32,8 +32,9 @@ impl TrashHold {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The person deleted something. Called before its trash is queued.
-    pub(super) fn delete_arrived(&self) {
+    /// The person deleted something: called before its trash is queued. Or a delete is being taken back: a trash that waits
+    /// is not released while that looks at the files.
+    pub(crate) fn delete_arrived(&self) {
         let now = Instant::now();
         let mut burst = self.burst();
         let first = burst.as_ref().map_or(now, |burst| burst.first);

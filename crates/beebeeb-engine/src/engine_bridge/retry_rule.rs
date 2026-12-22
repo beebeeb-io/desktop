@@ -143,10 +143,12 @@ fn refused_wait_seconds(before: i64, attempts: i64) -> i64 {
 /// How many uploads and new folders the account may refuse before the refused ones stop asking for a moment.
 const REFUSALS_IN_A_ROW: u32 = 8;
 const REFUSED_PAUSE: Duration = Duration::from_secs(60);
+/// How long one queue step goes on asking for changes that were never sent while the brake is on.
+pub(super) const ASKING_PER_STEP: Duration = Duration::from_secs(20);
 
 /// After [`REFUSALS_IN_A_ROW`] refusals by the account with nothing taken in between, no upload or new folder that failed
-/// before is sent again for [`REFUSED_PAUSE`]. One never tried always asks once (the queue step sees to it), so a small
-/// file that still fits is not held behind large ones.
+/// before is sent again for [`REFUSED_PAUSE`]. One never tried still asks once, over as many queue steps as it takes
+/// ([`ASKING_PER_STEP`] in each), so a small file that still fits is not held behind large ones.
 /// A trash, a rename and a move are always sent: a trash is what frees space. In memory only.
 #[derive(Debug, Default)]
 pub(super) struct RefusalBrake(std::sync::Mutex<(u32, Option<Instant>)>);

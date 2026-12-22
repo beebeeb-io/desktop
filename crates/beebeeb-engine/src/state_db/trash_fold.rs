@@ -198,17 +198,18 @@ const REFUSED_CREATE_SQL: &str = "(COALESCE(q.paused_reason, '') IN ('permission
       OR COALESCE(q.last_error, '') IN ('quota_exceeded', 'account_refused'))";
 
 /// The trash `op` waits for the create of an item the server never had, and that create is not on its way: both go, with
-/// the item's row and its staged copy, and nothing is sent. `false`: not so, nothing is written; the trash waits.
+/// the item's row, and nothing is sent. Returns the staged copies released, to unlink after the commit. `None`: not so,
+/// nothing is written; the trash waits.
 ///
 /// - Asked as the trash is claimed, so after the time in which an undo still finds the row.
 /// - A file: its create has no upload session, or was refused; never once its completion is recorded.
 /// - A folder: only one whose create was refused, or waits for a folder that is not made yet (so it was never sent). One
 ///   whose answer was lost may be on the server and is waited for. And only when all that is in it is new and in the
 ///   Trash too, with nothing else queued into it: a file moved out keeps the folder its create names.
-pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Result<bool> {
+pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Result<Option<Vec<String>>> {
     let Some(item) = op.file_id.as_deref().filter(|_| op.kind == OperationKind::TrashFile && !cfg!(target_os = "macos"))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     // The item first: for one the server has, what is in it is not read.
     let new_here: bool = tx.query_row(
@@ -226,7 +227,7 @@ pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Re
         |row| row.get(0),
     )?;
     if !new_here {
-        return Ok(false);
+        return Ok(None);
     }
     const INSIDE: &str = "WITH RECURSIVE inside(file_id) AS (
              SELECT ?1
@@ -252,13 +253,19 @@ pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Re
         |row| row.get(0),
     )?;
     if kept {
-        return Ok(false);
+        return Ok(None);
     }
     let items: Vec<String> = tx
         .prepare(&format!("{INSIDE} SELECT file_id FROM inside"))?
         .query_map(params![item], |row| row.get(0))?
         .collect::<Result<_>>()?;
+    let mut released = Vec::new();
     for item in &items {
+        let staged: Vec<String> = tx
+            .prepare_cached("SELECT payload_path FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL")?
+            .query_map(params![item], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        released.extend(staged);
         tx.execute(
             "INSERT INTO staged_payloads(path, completed)
              SELECT payload_path, 1 FROM operation_queue WHERE file_id = ?1 AND payload_path IS NOT NULL
@@ -273,7 +280,7 @@ pub(super) fn drop_never_sent_conn(tx: &Connection, op: &PendingOperation) -> Re
         delete_file_conn(&tx, item)?;
     }
     tracing::info!(items = items.len(), "a delete of items that were never sent: removed from the queue, nothing is sent");
-    Ok(true)
+    Ok(Some(released))
 }
 
 impl StateDb {

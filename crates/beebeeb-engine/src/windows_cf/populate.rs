@@ -561,6 +561,22 @@ impl Pass<'_> {
             self.settle(&row, Ok(false), listed);
             return None;
         }
+        // 0.9.4: the rows were read as the pass began. One deleted here since is not made again: its placeholder would read
+        // as a delete that was taken back.
+        if self.mode == Mode::Full {
+            match self.db.get_file(&entry.file_id) {
+                Ok(Some(now)) if now.status != crate::state_db::FileStatus::Trashing => {}
+                Ok(_) => {
+                    self.stats.skipped += 1;
+                    return None;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, file_id = %entry.file_id, "placeholder skipped: its row could not be read");
+                    self.stats.name_check_errors += 1;
+                    return None;
+                }
+            }
+        }
         Some(row)
     }
 
