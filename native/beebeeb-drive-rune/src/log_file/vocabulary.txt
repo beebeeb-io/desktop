@@ -50,6 +50,7 @@ ahead
 alac
 alias
 all
+allow
 alone
 already
 already-tracked
