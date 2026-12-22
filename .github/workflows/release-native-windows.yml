@@ -478,6 +478,13 @@ jobs:
         with:
           path: artifacts
 
+      # The build cannot be asked later which channel it starts on, and a promotion to stable must know (publish-manifest).
+      - name: Write down the channel this build starts on
+        shell: bash
+        env:
+          STARTS_ON: ${{ inputs.starts_on }}
+        run: printf '%s\n' "$STARTS_ON" > artifacts/starts-on.txt
+
       # make_latest is false here: GitHub's "Latest" is what beebeeb.io/download offers. A native release becomes
       # "Latest" only when its stable manifest is published (job mark-latest; decided 2026-11-11).
       - name: Create release
@@ -569,6 +576,19 @@ jobs:
           if [[ "$(jq -r '.draft' work/release.json)" != "false" || "$(jq -r '.tag_name' work/release.json)" != "$TAG" ]]; then
             echo "::error::$TAG has no published GitHub release."
             exit 1
+          fi
+          # Stable is what the website offers: a build that starts on alpha or beta would keep everyone who downloads it
+          # there. A release without the note (0.9.1, 0.9.2) followed the channel it was cut on, alpha: refused as well.
+          if [[ "$CHANNEL" == "stable" ]]; then
+            note="$(jq -r '.assets[] | select(.name == "starts-on.txt" and .state == "uploaded") | .id' work/release.json)"
+            starts_on=""
+            if [[ -n "$note" ]]; then
+              starts_on="$(gh api "repos/$REPO/releases/assets/$note" -H 'Accept: application/octet-stream')"
+            fi
+            if [[ "$starts_on" != "stable" ]]; then
+              echo "::error::$TAG starts new installs on '${starts_on:-unknown}', not on stable: it cannot go to stable. Build a new version with starts_on=stable."
+              exit 1
+            fi
           fi
           echo "$TAG is $tag_sha, in the history of $HEAD_SHA, with a published release"
 
