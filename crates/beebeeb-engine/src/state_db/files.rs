@@ -729,19 +729,8 @@ impl StateDb {
     pub(crate) fn shared_root_back_online(&self, row: &FileEntry) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // A newer version writes down here that an item's entry is at another place than its row says: not gone then.
-        let elsewhere_known: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moved_places')",
-            [],
-            |r| r.get(0),
-        )?;
-        if elsewhere_known
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM moved_places WHERE file_id = ?1)",
-                params![row.file_id],
-                |r| r.get(0),
-            )?
-        {
+        // Its entry is at another place than its row says: not gone.
+        if super::missing_files::placed_elsewhere_conn(&tx, &row.file_id)? {
             return Ok(false);
         }
         // As `set_status`: a row made online only has no bytes here.

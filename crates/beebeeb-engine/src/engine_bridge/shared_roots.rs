@@ -245,7 +245,12 @@ impl EngineBridge {
             };
             let gone = match row.status {
                 #[cfg(target_os = "windows")]
-                FileStatus::Local if !row.is_dir() => nothing_at_its_place(&row),
+                FileStatus::Local if !row.is_dir() => {
+                    // Until the first walk ended, and while a rename made here waits, its entry may be at another place.
+                    !crate::state_db::first_walk_owed()
+                        && !self.renames_waiting().takes_along(&row.file_id)
+                        && nothing_at_its_place(&self.db, &row)
+                }
                 FileStatus::Trashing => {
                     // A trash still to be sent, or refused, waits for its own end.
                     !self.db.has_pending_trash(&root.file_id).unwrap_or(true)
@@ -406,10 +411,10 @@ fn looked_at(row: &FileEntry, due: impl FnOnce(Option<Instant>) -> bool) -> bool
 /// Whether nothing has been at `row`'s place in the sync folder for [`GONE_FOR`]. A place that cannot be read, or a
 /// sync folder that is not there, says nothing.
 #[cfg(target_os = "windows")]
-fn nothing_at_its_place(row: &FileEntry) -> bool {
+fn nothing_at_its_place(db: &StateDb, row: &FileEntry) -> bool {
     let missing = crate::windows_cf::sync_root().is_some_and(|sync_root| {
         sync_root.is_dir()
-            && EngineBridge::placeholder_path_under(&sync_root, &row.path).is_some_and(|place| {
+            && entry_place(db, &sync_root, &row.file_id, &row.path).is_some_and(|place| {
                 std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             })
     });
