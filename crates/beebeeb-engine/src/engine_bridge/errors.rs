@@ -458,7 +458,7 @@ pub(super) fn has_transport_cause(error: &anyhow::Error) -> bool {
 
 /// Spec §8.4: a refusal the person cures by freeing space, subscribing or paying, read from the
 /// server's code by type, never from text, at init, a chunk or complete: 413 `quota_exceeded`, 403
-/// `object_budget_exceeded`, 403 `billing_read_only`, and the upload gate's 409s
+/// `object_budget_exceeded`, 403 `billing_read_only`, `billing_suspended` or `account_frozen`, and the upload gate's 409s
 /// (`account_lapsed`, `plan_required`, `trial_cancelled_read_only`). For a File Provider write it is
 /// a quota refusal: never paused, never parked, so the save lands once it is cured; the app's
 /// account-state banner, not the file, says why. Any other 413, 403 or 409 keeps its rule.
@@ -475,7 +475,15 @@ pub(super) fn is_curable_refusal(error: &anyhow::Error) -> bool {
             .downcast_ref::<UploadRefused>()
             .is_some_and(|refused| match (refused.status(), refused.code) {
                 (Some(413), Some(Code::QuotaExceeded)) => true,
-                (Some(403), Some(Code::ObjectBudgetExceeded | Code::BillingReadOnly)) => true,
+                (
+                    Some(403),
+                    Some(
+                        Code::ObjectBudgetExceeded
+                        | Code::BillingReadOnly
+                        | Code::BillingSuspended
+                        | Code::AccountFrozen,
+                    ),
+                ) => true,
                 (Some(409), code) => upload_gate(code),
                 _ => false,
             })
@@ -543,12 +551,16 @@ impl std::fmt::Display for BehindAnotherWrite {
 impl std::error::Error for BehindAnotherWrite {}
 
 /// What the failed attempt had already done when it failed: a completion it
-/// recorded, a plain upload, or a File Provider write whose refusal either looks
+/// recorded, a change waiting cures or another one (`Upload`: every kind of change), or a File Provider write whose refusal either looks
 /// transient (the network, a 5xx, a lock) or does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttemptState {
     Completed,
     Upload,
+    /// No answer, or one that says "later" (`retry_rule`).
+    Unreachable,
+    /// The account cannot take the change now (`retry_rule`).
+    AccountRefused,
     FinderWriteTransient,
     FinderWriteFinal,
 }
@@ -577,6 +589,8 @@ pub(super) enum AttemptCount {
     /// above stays (a transient failure of a File Provider write, §8.4). The backoff still reaches
     /// its cap, and an outage leaves the remaining attempts to the failures waiting does not cure.
     UpToTheBackoffCap,
+    /// One more, up to where the wait between two tries has grown to an hour (`retry_rule`), and never the last.
+    UpToTheLongestWait,
 }
 
 /// The count an attempt records ([`AttemptCount`]).
@@ -593,6 +607,7 @@ pub(super) fn next_attempt_count(attempts: i64, max_attempts: i64, count: Attemp
                 attempts.saturating_add(1)
             }
         }
+        AttemptCount::UpToTheLongestWait => super::retry_rule::refused_attempt_count(attempts, max_attempts),
     }
 }
 
@@ -607,11 +622,13 @@ pub(super) fn next_attempt_count(attempts: i64, max_attempts: i64, count: Attemp
 ///   the network, the lock or the space comes back; any other `Retryable` failure uses them up and
 ///   parks the write at the cap; a permission refusal parks it at once as `permission_denied`,
 ///   which presents it read-only; `auth` pauses it until the next sign-in.
-/// - Every other upload keeps the rules it had: `Retryable` uses up its attempts, every other
-///   class pauses it.
+/// - Any other change (0.9.4, `retry_rule`): what waiting cures is tried again and never uses up its attempts; else
+///   `Retryable` uses them up, and every other class pauses it.
 pub(super) fn failed_attempt_rule(class: OperationFailureClass, stage: AttemptState) -> FailedAttemptRule {
     match stage {
         AttemptState::Completed => FailedAttemptRule::Retry(AttemptCount::ShortOfTheCap),
+        AttemptState::Unreachable => FailedAttemptRule::Retry(AttemptCount::UpToTheBackoffCap),
+        AttemptState::AccountRefused => FailedAttemptRule::Retry(AttemptCount::UpToTheLongestWait),
         AttemptState::Upload => match class.pause_reason() {
             Some(reason) => FailedAttemptRule::Pause(reason),
             None => FailedAttemptRule::Retry(AttemptCount::UsesUp),

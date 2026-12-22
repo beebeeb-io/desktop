@@ -688,8 +688,10 @@ pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 mod unsent_cancel;
 mod superseded;
 pub use superseded::Superseded;
+// 0.9.4: the uploads and new folders an older version stopped, sent again once.
+mod release_refused;
 use superseded::retire_superseded_conn;
-use unsent::{NOT_DOWNLOADED_SQL, UNSENT_KINDS_SQL};
+use unsent::{NOT_DOWNLOADED_SQL, REFUSAL_PAUSES_SQL, UNSENT_KINDS_SQL, send_again_conn};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
 pub use unsent_cancel::{CancelDone, CancelNew};
 
@@ -704,7 +706,8 @@ pub use types::{
     NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
-    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WaitingRow, WriteOrigin,
+    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_SPACE,
+    WaitingRow, WriteOrigin,
 };
 
 mod types_surface;

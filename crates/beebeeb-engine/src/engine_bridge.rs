@@ -102,6 +102,8 @@ pub struct EngineBridge {
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
+    /// 0.9.4: the account refuses uploads: the others wait a moment ([`retry_rule`]).
+    refusal_brake: retry_rule::RefusalBrake,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }
@@ -136,6 +138,9 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+// 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
+mod release_refused;
+mod retry_rule;
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;

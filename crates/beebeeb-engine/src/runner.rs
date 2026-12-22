@@ -424,6 +424,22 @@ async fn run(
             .with_transfers(transfers.clone())
             .with_resume(resume.clone()),
     );
+    // 0.9.4: what an older version stopped for good is sent again, once, and before the first tick's reconcile pass.
+    {
+        let bridge = bridge.clone();
+        let release = move || bridge.release_what_an_older_version_stopped(now_secs());
+        match tokio::task::spawn_blocking(release).await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(released))) => {
+                tracing::info!(released, "engine start: uploads an earlier build stopped are sent again");
+            }
+            Ok(Err(e)) => tracing::warn!(
+                reason = crate::engine_bridge::error_category(&e),
+                "engine start: uploads an earlier build stopped could not be released"
+            ),
+            Err(_) => tracing::warn!("engine start: uploads an earlier build stopped could not be released"),
+        }
+    }
     // What each request saw of the link (offline vs server did not answer).
     let link = api.link();
     send_phase.attach(link.clone());
