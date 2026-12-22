@@ -1070,14 +1070,15 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// A quit cuts a running full list short, which is no failure of that list. Said before [`Self::stop_for_quit`],
-    /// which the quit may not wait out; a crash or a force quit leaves the mark and still counts.
+    /// which the quit may not wait out; a crash or a force quit leaves the mark and still counts. A Mac only, and
+    /// without the database's write lock, which a running list takes again after every batch.
     pub fn forget_running_list(&self) {
-        let path = state_paths::state_db_path_from_state_dir(&self.config.state_dir);
-        if !path.exists() {
-            return;
-        }
-        if StateDb::open(&path).and_then(|db| db.forget_running_list()).is_err() {
-            tracing::warn!("quit: the running list's mark could not be cleared");
+        #[cfg(target_os = "macos")]
+        {
+            let path = state_paths::state_db_path_from_state_dir(&self.config.state_dir);
+            if path.exists() && StateDb::note_quit(&path).is_err() {
+                tracing::warn!("quit: the quit could not be noted for the next start");
+            }
         }
     }
 
