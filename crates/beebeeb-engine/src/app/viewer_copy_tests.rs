@@ -111,8 +111,9 @@ fn save_a_copy_after_the_refusal_keeps_the_original() {
         Some(EditRefused::EarlierChangeNotSent)
     );
     let session = engine.acct.session_generation();
+    let opening = engine.viewer_opening(session, NOTE);
     let copy = engine
-        .save_text_copy_for(session, NOTE, EDIT, "Invented-PC", "09:41")
+        .save_text_copy_for(session, NOTE, EDIT, "Invented-PC", "09:41", opening)
         .unwrap_or_else(|refused| panic!("the copy is made: {refused:?}"));
     assert_ne!(copy.id, NOTE, "a new file");
     assert_eq!(

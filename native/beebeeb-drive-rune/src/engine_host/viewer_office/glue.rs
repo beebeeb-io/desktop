@@ -234,6 +234,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if let Some(opening) = self.open.as_mut().filter(|opening| opening.file_id == file_id) {
             let epoch = engine.begin_opening(turn, file_id);
             opening.session = turn;
+            // The editor keeps the document and what was typed: the refused saves before the lock are still its own.
+            engine.carry_saves(file_id, opening.epoch, epoch);
             opening.epoch = epoch;
             shown.epoch = epoch;
             if let Some(edit) = engine.edit_facts(turn, file_id, epoch) {

@@ -359,13 +359,26 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         match keep {
             // My edit is dropped; the file as Beebeeb has it is opened again (the editing session ends with it). Its kept
             // draft is dropped with it, once it is opened: nothing of what the person discarded is offered back.
-            Keep::Theirs => match self.begin(file_id) {
-                Ok(file) => {
-                    self.office_discard_unsaved(file_id, "reopen");
-                    SaveOutcome::Opened(file)
+            Keep::Theirs => {
+                // Named before the new opening takes its place: the save the server refused is this one's.
+                let dropped = self
+                    .open
+                    .as_ref()
+                    .filter(|opening| opening.file_id == file_id)
+                    .map(|opening| opening.epoch);
+                match self.begin(file_id) {
+                    Ok(file) => {
+                        // Only once the file is open again. A drop that fails leaves the save listed in Sync history.
+                        if let Some(epoch) = dropped {
+                            let session = self.engine.session_turn();
+                            let _ = self.engine.discard_saves(session, file_id, epoch);
+                        }
+                        self.office_discard_unsaved(file_id, "reopen");
+                        SaveOutcome::Opened(file)
+                    }
+                    Err(_) => SaveOutcome::Failed,
                 }
-                Err(_) => SaveOutcome::Failed,
-            },
+            }
             Keep::Mine => self.office_ask_save(file_id, 0, How::Mine),
             Keep::Both => self.office_ask_save(file_id, 0, How::Both),
         }
@@ -608,7 +621,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 // does not move.
                 How::Both => {
                     let at = hhmm();
-                    match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at) {
+                    match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at, epoch) {
                         Ok(copy) => (
                             Settled::Saved {
                                 id: copy.id,

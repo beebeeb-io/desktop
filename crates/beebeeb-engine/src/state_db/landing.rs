@@ -208,13 +208,28 @@ impl StateDb {
         legacy_identifiers: &dyn Fn(&FileEntry, &FileContractState) -> Vec<String>,
         chain: &crate::write_token::ChainAfter,
     ) -> Result<AcceptOutcome> {
+        self.accept_finder_write_superseding(accept, legacy_identifiers, chain, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::accept_finder_write_after`], for a write that replaces the window's own refused saves: they are
+    /// retired in this same transaction ([`superseded`](super::superseded)), before the base is decided. The second
+    /// value: their staged copies, released in the journal, for the caller to unlink. An accept that writes nothing
+    /// retires nothing.
+    pub fn accept_finder_write_superseding(
+        &self,
+        accept: &FinderAccept<'_>,
+        legacy_identifiers: &dyn Fn(&FileEntry, &FileContractState) -> Vec<String>,
+        chain: &crate::write_token::ChainAfter,
+        superseded: Option<&Superseded<'_>>,
+    ) -> Result<(AcceptOutcome, Vec<String>)> {
         use crate::write_token::{BaseDecision, WriteToken, decide_base, mint_write_id};
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Spec 2026-10-10 §15 question 3: a sign-out's keep step closed accepts after its engine stop. Read in this
         // transaction, so an accept that outlived the stop either committed before the close or queues nothing.
         if finder_accepts_closed_conn(&tx)? {
-            return Ok(AcceptOutcome::AcceptsClosed);
+            return Ok((AcceptOutcome::AcceptsClosed, Vec::new()));
         }
         // §8.7 S6: the copy must still be journalled as unfinished. An engine-start sweep deletes
         // such a row, guarded, before it unlinks the copy, so either this transaction comes first
@@ -226,7 +241,7 @@ impl StateDb {
             |row| row.get(0),
         )?;
         if !journalled {
-            return Ok(AcceptOutcome::CopyGone);
+            return Ok((AcceptOutcome::CopyGone, Vec::new()));
         }
         // Task 2190 (review-169 #3): a create that takes a parked write's place is written only while
         // that write is still decidable at the version shown, in this transaction (task 2530: the stale base, or Keep
@@ -234,8 +249,14 @@ impl StateDb {
         if let Some(retire) = accept.retire_parked
             && !settleable_at_conn(&tx, retire.op_id, retire.shown_version, ParkedSettle::KeepBoth)?
         {
-            return Ok(AcceptOutcome::ParkedMoved);
+            return Ok((AcceptOutcome::ParkedMoved, Vec::new()));
         }
+        // Before the base is read: what this write replaces is no predecessor of it. Rolled back with every
+        // refusal below.
+        let replaced = match superseded {
+            Some(superseded) => retire_superseded_conn(&tx, superseded)?,
+            None => Vec::new(),
+        };
         // The parent the op carries: the template's (§7.2).
         let parent_id = accept.parent_id.map(str::to_string);
         // A modify's record, for the upload's metadata step, of whether it moved the file.
@@ -281,13 +302,13 @@ impl StateDb {
                     get_file_conn(&tx, accept.file_id)?,
                     get_file_contract_state_conn(&tx, accept.file_id)?,
                 ) else {
-                    return Ok(AcceptOutcome::UnknownItem);
+                    return Ok((AcceptOutcome::UnknownItem, Vec::new()));
                 };
                 // §7.2 (final review): an item in the trash takes no save, as a create in the
                 // trash is refused: the system holds it there, and a reply would describe it
                 // somewhere else. Refused before anything is written, in this transaction.
                 if entry.status == FileStatus::Trashing || parent_id.as_deref().is_some_and(is_file_provider_trash) {
-                    return Ok(AcceptOutcome::InTrash);
+                    return Ok((AcceptOutcome::InTrash, Vec::new()));
                 }
                 let facts = base_facts_conn(&tx, accept.file_id, &contract, legacy_identifiers(&entry, &contract))?;
                 let decision = decide_base(&facts, *incoming_base);
@@ -296,7 +317,7 @@ impl StateDb {
                 if let BaseDecision::After { write_id, .. } = &decision
                     && !chain.allows(write_id)
                 {
-                    return Ok(AcceptOutcome::BehindAnotherWrite);
+                    return Ok((AcceptOutcome::BehindAnotherWrite, Vec::new()));
                 }
                 record_local_write_conn(&tx, accept.file_id, accept.size_bytes, accept.modified_at)?;
                 let moved = entry.parent_id != parent_id;
@@ -393,16 +414,17 @@ impl StateDb {
         tx.commit()?;
         let token = WriteToken { base: b, write_id }.render();
         if let Some(released) = released {
-            return Ok(AcceptOutcome::QueuedRetiring { token, released });
+            return Ok((AcceptOutcome::QueuedRetiring { token, released }, replaced));
         }
-        Ok(if parked {
+        let outcome = if parked {
             AcceptOutcome::ParkedAtOnce {
                 token,
                 reason: ParkReason::BaseUnknown,
             }
         } else {
             AcceptOutcome::Queued { token, decision }
-        })
+        };
+        Ok((outcome, replaced))
     }
     /// §8.6.1: the completion the server confirmed, recorded before any local bookkeeping, only
     /// while the claimed op exists (S4). `false`: the op moved since the claim and nothing was

@@ -285,6 +285,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         };
         self.changes.openings += 1;
         opening.session = session;
+        // The window still holds the edit of the earlier opening: its refused saves are this one's to replace.
+        engine.carry_saves(file_id, opening.epoch, epoch);
         opening.epoch = epoch;
         opening.edit = Some(edit);
         opening.serial = self.changes.openings;
@@ -385,7 +387,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // does not move.
             Keep::Both => {
                 let at = hhmm();
-                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at) {
+                let settled = match engine.save_copy(session, &id, &text, &this_pc(), &at, epoch) {
                     Ok(copy) => match body_of_text(&text, shows) {
                         Some(body) => Settled::Saved {
                             id: copy.id,

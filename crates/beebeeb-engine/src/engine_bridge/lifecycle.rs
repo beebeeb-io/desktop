@@ -40,6 +40,7 @@ impl EngineBridge {
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
+            superseded: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             seams: Seams::default(),
         }
@@ -133,6 +134,28 @@ impl EngineBridge {
     pub(crate) fn with_chain_after(mut self, chain: crate::write_token::ChainAfter) -> Self {
         self.chain_after = chain;
         self
+    }
+
+    /// The content write this bridge queues next replaces these saves of `file_id`, the window's own
+    /// ([`crate::state_db::Superseded`]); for a copy made next to the file, `file_id` is the original.
+    pub(crate) fn with_superseded(mut self, file_id: &str, op_ids: Vec<String>) -> Self {
+        self.superseded = (file_id.to_string(), op_ids);
+        self
+    }
+
+    /// What [`Self::with_superseded`] named, as the accept takes it.
+    pub(super) fn superseded(&self) -> crate::state_db::Superseded<'_> {
+        crate::state_db::Superseded {
+            file_id: &self.superseded.0,
+            op_ids: &self.superseded.1,
+        }
+    }
+
+    /// Unlink the staged copies an accept released (they are already marked in the journal).
+    pub(super) fn unlink_released(&self, released: &[String]) {
+        for path in released {
+            crate::staged_payload::remove_or_log(&self.db, std::path::Path::new(path));
+        }
     }
 
     /// Share the account's resume and pass requests (spec D11; review P2). [`crate::runner`]'s `run` passes the same
