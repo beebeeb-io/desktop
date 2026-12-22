@@ -194,6 +194,12 @@ impl ViewerSavesStore {
             .unwrap_or_default()
     }
 
+    /// Every save this app queued, of any opening.
+    fn all_ops(&self) -> std::collections::HashSet<String> {
+        let all = self.2.lock();
+        all.map(|all| all.values().flat_map(|(_, ops)| ops.iter().cloned()).collect()).unwrap_or_default()
+    }
+
     /// The ops of the opening `epoch` queued before `op_id`.
     fn ops_before(&self, file_id: &str, epoch: u64, op_id: &str) -> Vec<String> {
         let mut ops = self.ops_of(file_id, epoch);
@@ -583,6 +589,12 @@ impl<C: CredentialStores> Engine<C> {
     /// open, Try again or Show theirs, whose window holds nothing of those saves.
     pub fn viewer_opening_continues(&self, file_id: &str, earlier: u64, opening: u64) {
         self.acct.viewer_saves.carry_ops(file_id, earlier, opening);
+    }
+
+    /// The queue ids of the saves made in this app's own editors since it started: they are queued as a save from Finder
+    /// is, and this tells them apart.
+    pub fn viewer_own_saves(&self) -> std::collections::HashSet<String> {
+        self.acct.viewer_saves.all_ops()
     }
 
     /// The person drops the edit of the opening `opening`: the saves they were asked about (`refused`, the ids

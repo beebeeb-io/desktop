@@ -77,15 +77,16 @@ pub(crate) fn folder_writable(mode: u32, owner: u32, group: u32, me: u32, groups
 }
 
 /// A save Finder handed over that is still on its way: an upload with a write id, not landed, and not stopped (held,
-/// given up or parked: those wait for the person, and stay in the queue across the update).
-pub(crate) fn finder_save_waits(rows: &[WaitingRow], parked: &HashSet<String>) -> bool {
+/// given up or parked: those wait for the person, and stay in the queue across the update). `passed`: the parked ones and
+/// the app's own editors' saves.
+pub(crate) fn finder_save_waits(rows: &[WaitingRow], passed: &HashSet<String>) -> bool {
     rows.iter().any(|row| {
         row.origin.is_some()
             && matches!(row.kind, OperationKind::UploadVersion | OperationKind::UploadFile)
             && !row.completed
             && !row.paused
             && row.attempts < row.max_attempts
-            && !parked.contains(&row.op_id)
+            && !passed.contains(&row.op_id)
     })
 }
 
@@ -111,15 +112,18 @@ fn unsent_refusal<C: CredentialStores>(engine: &Engine<C>) -> Option<&'static st
     let now = chrono::Utc::now().timestamp();
     let saves = state.with(|db| {
         let rows = db.waiting_rows().ok()?;
-        let parked: HashSet<String> = db
+        // An own editor's save is queued as Finder's is: it is among the uploads below, not a save from Finder.
+        let own = engine.viewer_own_saves();
+        let passed: HashSet<String> = db
             .unsent_changes(0, u32::MAX, now)
             .ok()?
             .items
             .into_iter()
             .filter(|change| change.parked)
             .map(|change| change.id)
+            .chain(own)
             .collect();
-        Some(finder_save_waits(&rows, &parked))
+        Some(finder_save_waits(&rows, &passed))
     });
     match saves {
         Ok(Some(false)) => {}

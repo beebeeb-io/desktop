@@ -11,6 +11,7 @@
 //! confirm; both use [`question`] and [`save_open_editor`], so the words, the buttons and the Save are one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rune::{Cx, El, Tx};
 
@@ -66,7 +67,12 @@ pub(crate) struct Leave {
     /// The editor stopped while the question was up: nothing can be saved any more. Until when this PC kept its
     /// changes ("14:32"), when it did.
     pub stopped: Option<Option<String>>,
+    /// An update: until when it waits for the upload of the save it asked for.
+    pub landing: Option<Instant>,
 }
+
+/// How long an update waits for that upload; after it the update goes on, and its row says what is still uploading.
+const LANDS_WITHIN: Duration = Duration::from_secs(60);
 
 /// What the answer to a question does (the buttons' presses).
 pub(crate) type Press = fn(&mut State, &mut Tx);
@@ -272,6 +278,7 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
             saving: saving(s),
             refused: false,
             stopped: None,
+            landing: None,
         });
     }
     // An open dialog would be drawn over the question.
@@ -424,6 +431,12 @@ fn say_stopped(s: &mut State) -> bool {
     }
 }
 
+/// The Office save that was just made is still uploading.
+fn uploading(s: &State) -> bool {
+    let edit = s.viewer.ui.as_ref().and_then(|ui| ui.office.edit.as_ref());
+    edit.is_some_and(|edit| edit.queued.is_some() && edit.uploading)
+}
+
 /// The poll: with nothing unsaved any more the ending goes on; while Save waits, it follows the save.
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let Some(leave) = s.viewer.leave.clone() else {
@@ -441,11 +454,23 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     match save_state(s) {
         None => {
-            tx.wake_after(std::time::Duration::from_millis(100));
+            tx.wake_after(Duration::from_millis(100));
             false
         }
         // Nothing landed: the editor that was to save it stopped.
         Some(true) if stopped(s) => say_stopped(s),
+        // An update is refused while a file uploads: the save it asked for lands first.
+        Some(true)
+            if leave.then == Then::Update
+                && uploading(s)
+                && leave.landing.is_none_or(|until| Instant::now() < until) =>
+        {
+            if let Some(l) = s.viewer.leave.as_mut() {
+                l.landing.get_or_insert_with(|| Instant::now() + LANDS_WITHIN);
+            }
+            tx.wake_after(Duration::from_millis(100));
+            false
+        }
         Some(true) => {
             proceed(s, tx, leave.then, false);
             true

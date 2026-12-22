@@ -483,7 +483,7 @@ fn a_finder_save_on_its_way_holds_the_update_back() {
     ] {
         assert!(!finder_save_waits(&[row], &none), "{what}");
     }
-    assert!(!finder_save_waits(&[save], &HashSet::from(["s".to_string()])), "parked");
+    assert!(!finder_save_waits(&[save], &HashSet::from(["s".to_string()])), "parked, or the app's own");
 }
 
 #[test]

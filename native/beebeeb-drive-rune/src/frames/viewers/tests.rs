@@ -1355,6 +1355,33 @@ fn a_text_save_still_in_flight_keeps_the_quit_question_waiting() {
     assert_eq!(save_state(&rt.state), None);
 }
 
+/// An update goes on once the upload of the save it asked for has landed, or its limit is over.
+#[test]
+fn an_update_waits_for_the_upload_of_the_save_it_asked_for() {
+    use super::unsaved_guard::{poll, Leave, Then};
+    let (mut rt, _) = note(false, false);
+    rt.update(|s, tx| {
+        let leave = Leave {
+            then: Then::Update,
+            name: "Plan.docx".into(),
+            saving: true,
+            refused: false,
+            stopped: None,
+            landing: None,
+        };
+        let kind = beebeeb_office_protocol::office::EditKind::Docx;
+        let mut edit = crate::frames::office::edit::EditUi::new(kind);
+        (edit.queued, edit.uploading) = (Some(4), true);
+        s.viewer.ui.as_mut().expect("a file is open").office.edit = Some(edit);
+        s.viewer.leave = Some(leave);
+        assert!(!poll(s, tx), "still uploading");
+        let until = s.viewer.leave.as_mut().and_then(|l| l.landing.as_mut()).expect("it waits, with a limit");
+        *until = std::time::Instant::now();
+        assert!(poll(s, tx));
+        assert!(s.viewer.leave.is_none(), "the update went on");
+    });
+}
+
 /// ux-53: with the editor focused behind it, Enter on the shown question presses Save.
 #[test]
 fn enter_on_the_shown_unsaved_question_presses_save() {
