@@ -114,7 +114,7 @@ fn reg_read(key: &str, name: &str, flags: u32) -> Result<Option<Vec<u8>>, Platfo
     Ok(Some(buffer))
 }
 
-fn reg_read_string(key: &str, name: &str) -> Result<Option<String>, PlatformError> {
+pub(super) fn reg_read_string(key: &str, name: &str) -> Result<Option<String>, PlatformError> {
     let Some(bytes) = reg_read(key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND)? else {
         return Ok(None);
     };
@@ -176,10 +176,11 @@ fn run_value_name() -> &'static str {
 
 /// Makes the one change `autostart::plan` allows to THIS identity's Run value, for THIS
 /// program's path. True when the registry changed. A value that starts another program is
-/// never written over or deleted, whatever the wish.
+/// never written over or deleted while that program is on this PC, whatever the wish.
 fn apply_autostart(wish: Wish) -> Result<bool, PlatformError> {
     let existing = reg_read_string(autostart::RUN_KEY, run_value_name())?;
-    match autostart::plan(wish, existing.as_deref(), &current_exe()?) {
+    let gone = existing.as_deref().is_some_and(autostart::program_is_gone);
+    match autostart::plan(wish, existing.as_deref(), &current_exe()?, gone) {
         Ok(RunChange::Write(command)) => {
             let bytes: Vec<u8> = wide(&command).iter().flat_map(|unit| unit.to_le_bytes()).collect();
             reg_write(autostart::RUN_KEY, run_value_name(), REG_SZ, &bytes)?;

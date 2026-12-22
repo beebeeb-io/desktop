@@ -446,9 +446,15 @@ The native Windows app has its own workflow, `.github/workflows/release-native-w
 merge, so that every 0.8.x install passes through it, is the maintainers' decision. Design and open decisions:
 `docs/superpowers/specs/2026-11-11-native-installer-updater.md`. **Status: the workflow has never run.**
 
-- Same inputs (`version`, `channel`, `publish_existing`); a version below 0.9.0 is refused. Same gates: authored
+- Same inputs (`version`, `channel`, `publish_existing`) and one more, `starts_on`; a version below 0.9.0 is refused. Same gates: authored
   `RELEASE_NOTES.md` (validated with `--no-macos`: a native release is Windows only), `RELEASE_BLOCKERS.md`, the
   branch-point check, the Authenticode gate (1 installer, no MSI), the updater-signature key guard.
+- `channel` is where the build is **published**; `starts_on` (default `stable`) is the channel a **new install** of it
+  follows. They differ on purpose: the same installer goes to alpha first and to stable later, and whoever downloads
+  it from the website must then follow stable. A build with `starts_on=alpha` keeps new installs on alpha for good:
+  only for a build that goes to testers by hand, and it can never go to stable. The release
+  carries the answer as `starts-on.txt`, and a publish to stable, a promotion too, refuses anything but `stable`. An
+  install that already has a channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one channel for both.
 - The installer is built by `packaging/windows/build-installer.ps1 -Mode release` (plain `makensis`), not by the
   Tauri bundler. It is signed for the updater with the same tool as 0.8.x (`tauri signer sign`) and **another
   key**: the native line's own, password-protected v2 key (minisign `FED25848C41F2348`; public half committed as
@@ -462,6 +468,15 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 - Promoting a build to another channel and **withdrawing** one are both `publish_existing=true`: a withdrawal
   publishes a newer signed manifest that points at the version to go back to. Never delete a manifest to withdraw
   a build: the host can serve it again.
+  On stable the version to go back to must carry `starts-on.txt` with `stable`; 0.9.1 and 0.9.2 do not. So release one
+  build with `starts_on=stable` to alpha or beta before the first version that goes to stable: that one is the way back.
+  Without it, only a new, higher version replaces a bad stable one.
+- **The Mac entry.** A Windows publish keeps the channel's `darwin-aarch64` entry when it is of the same version. A
+  publish of **another** version, a withdrawal too, cannot: the updater refuses an entry whose file is of another
+  version. Macs on that channel then have no build until `release-native-macos.yml` is run for the version that is now
+  published. Run it straight after, and also for a withdrawal.
+- Windows and macOS publishes of one channel wait for each other. GitHub keeps one waiting run and cancels an older
+  waiting one: start the next only once the previous one runs, and start a cancelled one again.
 - A native release is published to the **v2** manifests only: `desktop/v2/{stable,beta,alpha}.json`, each with a
   detached signature `….json.sig` (the native updater refuses an unsigned manifest), and the installer under
   `desktop/artifacts/<version>/`. `scripts/publish-release-files.sh` puts the staged files where
@@ -475,7 +490,8 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   Documents, Pictures, Music, Videos and Downloads for every account on the PC, and it stays off after the next update:
   the folders are switched on again in Backups. The 0.9.3 notes say so under the known limitations: "If you go back to
   0.9.2, turn the backup of your folders on again in Backups, and once more after you update."
-- GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`).
+- GitHub "Latest" moves to a native release only when its **stable** manifest is published (job `mark-latest`). Until then
+  the release is marked Pre-release (`channel` alpha or beta); `mark-latest` takes that mark off. Nobody sets either by hand.
 
 ## Style Notes
 

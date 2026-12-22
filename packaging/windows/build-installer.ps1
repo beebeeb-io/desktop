@@ -26,6 +26,8 @@
   (Bin\makensis.exe) and the stub it packs into the installer (Stubs\lzma_solid-x86-unicode) are checked by SHA-256:
   release mode refuses anything but NSIS 3.11 as released; test mode says so and goes on.
 
+  Both modes refuse an exe that needs the Visual C++ runtime, which a clean PC does not have (pe-imports.ps1).
+
 .EXAMPLE
   .\build-installer.ps1 -Exe C:\bb-win\native\target\release\beebeeb-drive.exe `
     -OfficeRenderExe ...\beebeeb-office-render.exe -MediaHelperExe ...\beebeeb-media-helper.exe -Version 0.9.0 -Mode test
@@ -108,6 +110,13 @@ foreach ($h in @($OfficeRenderExe, $MediaHelperExe)) { if (!(Test-Path -LiteralP
 $OfficeRenderExe = (Resolve-Path -LiteralPath $OfficeRenderExe).Path
 $MediaHelperExe = (Resolve-Path -LiteralPath $MediaHelperExe).Path
 $PluginDir = (Resolve-Path -LiteralPath $PluginDir).Path
+
+# A clean PC has no Visual C++ runtime, and an exe that needs it does not start there: all three carry it inside.
+. (Join-Path $PSScriptRoot 'pe-imports.ps1')
+foreach ($f in @($Exe, $OfficeRenderExe, $MediaHelperExe)) {
+  try { $needs = @(Get-VcRuntimeImports $f) } catch { Fail "the import table was not read: $($_.Exception.Message)" }
+  if ($needs.Count -ne 0) { Fail "$(Split-Path -Leaf $f) needs $($needs -join ', '), which a clean PC does not have: build it again with CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'" }
+}
 
 # The installer must not fetch or carry WebView2. The built installer is LZMA-compressed, so this is checked on
 # the script that builds it: no download call and no bootstrapper name outside a comment.

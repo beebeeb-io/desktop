@@ -36,6 +36,15 @@ on:
           - alpha
           - beta
           - stable
+      starts_on:
+        description: Channel a new install of this build follows (Settings, About). Not where it is published; ignored with publish_existing
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+          - alpha
       publish_existing:
         description: Publish only the selected v2 channel manifest for an existing desktop-v<version> release
         required: true
@@ -56,6 +65,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
+          STARTS_ON: ${{ inputs.starts_on }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -71,6 +81,28 @@ jobs:
             alpha|beta|stable) ;;
             *) echo "::error::Desktop release channel '$RELEASE_CHANNEL' must be alpha, beta, or stable."; exit 1 ;;
           esac
+          # A stable build that starts on alpha or beta would move everyone who downloads it off stable.
+          case "$RELEASE_CHANNEL:$STARTS_ON" in
+            alpha:alpha|alpha:beta|alpha:stable|beta:alpha|beta:beta|beta:stable|stable:stable) ;;
+            *) echo "::error::starts_on '$STARTS_ON' does not go with channel '$RELEASE_CHANNEL': a stable release starts on stable."; exit 1 ;;
+          esac
+
+      # A new build of a version that is out would replace its files and mark a stable release as Pre-release, which
+      # takes it off GitHub's "Latest". Another channel for the same version is publish_existing.
+      - name: Refuse to build a version that is already released
+        if: ${{ !inputs.publish_existing }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: desktop-v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tags="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$TAG" <<< "$tags"; then
+            echo "::error::$TAG is already released. To publish it to another channel, run this with publish_existing."
+            exit 1
+          fi
 
       - name: Checkout the ref rules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -157,7 +189,9 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Release script tests
-        run: bun test scripts/tests/nativeChannelManifest.test.ts scripts/tests/releaseChannelChecks.test.ts scripts/tests/updaterSignatureKey.test.ts
+        run: |
+          bun test scripts/tests/nativeChannelManifest.test.ts scripts/tests/releaseChannelChecks.test.ts scripts/tests/updaterSignatureKey.test.ts scripts/tests/releaseNativeWindowsWorkflow.test.ts scripts/tests/releaseNativeMacosWorkflow.test.ts
+          node --test scripts/native-channel-manifest.test.mjs
 
       # The count line is asserted: a run that executed no test is a failure, not a pass.
       - name: Updater tests
@@ -221,6 +255,9 @@ jobs:
       id-token: write
     env:
       RELEASE_VERSION: ${{ inputs.version }}
+      # The Visual C++ runtime goes inside the app and both helpers: a clean PC does not have it, and the app would not
+      # start there. build-installer.ps1 refuses an exe that needs it. A RUSTFLAGS variable would replace this one.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -260,8 +297,9 @@ jobs:
         shell: bash
         env:
           BEEBEEB_RELEASE_VERSION: ${{ inputs.version }}
-          # The channel this build is cut on: a fresh install starts there (settings/updates.rs).
-          BEEBEEB_RELEASE_CHANNEL: ${{ inputs.channel }}
+          # The channel a new install follows (settings/updates.rs), not the one this run publishes to: the same build
+          # is promoted from alpha to stable later, and a download from the website must then follow stable.
+          BEEBEEB_RELEASE_CHANNEL: ${{ inputs.starts_on }}
           # A release names its identity: the build script refuses a release build without it, and one with the
           # test identifier (native/beebeeb-drive-rune/build.rs).
           BEEBEEB_APP_IDENTIFIER: io.beebeeb.app
@@ -440,6 +478,13 @@ jobs:
         with:
           path: artifacts
 
+      # The build cannot be asked later which channel it starts on, and a promotion to stable must know (publish-manifest).
+      - name: Write down the channel this build starts on
+        shell: bash
+        env:
+          STARTS_ON: ${{ inputs.starts_on }}
+        run: printf '%s\n' "$STARTS_ON" > artifacts/starts-on.txt
+
       # make_latest is false here: GitHub's "Latest" is what beebeeb.io/download offers. A native release becomes
       # "Latest" only when its stable manifest is published (job mark-latest; decided 2026-11-11).
       - name: Create release
@@ -451,6 +496,8 @@ jobs:
           body_path: RELEASE_NOTES.md
           generate_release_notes: true
           make_latest: 'false'
+          # GitHub marks it "Pre-release" until it is on stable (mark-latest takes the mark off).
+          prerelease: ${{ inputs.channel != 'stable' }}
           fail_on_unmatched_files: true
           files: artifacts/**/*
         env:
@@ -475,10 +522,13 @@ jobs:
       - release
     runs-on: ubuntu-latest
     environment: desktop-release
-    # One publish at a time, in the order they were started: two runs that finish out of order would leave the
-    # older manifest on the host, and clients that saw the newer one would refuse it as stale.
+    # One publish per channel at a time, in the order they were started: two runs that finish out of order would leave
+    # the older manifest on the host, and clients that saw the newer one would refuse it as stale.
+    # release-native-macos.yml uses the same group, so a macOS and a Windows publish never read-modify-write the same
+    # manifest together. GitHub keeps one pending run per group and CANCELS the oldest pending one when a third is
+    # dispatched: if a run shows as cancelled, redispatch it.
     concurrency:
-      group: desktop-native-publish-manifest
+      group: desktop-manifest-${{ inputs.channel }}
       cancel-in-progress: false
     timeout-minutes: 15
     permissions:
@@ -526,6 +576,19 @@ jobs:
           if [[ "$(jq -r '.draft' work/release.json)" != "false" || "$(jq -r '.tag_name' work/release.json)" != "$TAG" ]]; then
             echo "::error::$TAG has no published GitHub release."
             exit 1
+          fi
+          # Stable is what the website offers: a build that starts on alpha or beta would keep everyone who downloads it
+          # there. A release without the note (0.9.1, 0.9.2) followed the channel it was cut on, alpha: refused as well.
+          if [[ "$CHANNEL" == "stable" ]]; then
+            note="$(jq -r '.assets[] | select(.name == "starts-on.txt" and .state == "uploaded") | .id' work/release.json)"
+            starts_on=""
+            if [[ -n "$note" ]]; then
+              starts_on="$(gh api "repos/$REPO/releases/assets/$note" -H 'Accept: application/octet-stream')"
+            fi
+            if [[ "$starts_on" != "stable" ]]; then
+              echo "::error::$TAG starts new installs on '${starts_on:-unknown}', not on stable: it cannot go to stable. Build a new version with starts_on=stable."
+              exit 1
+            fi
           fi
           echo "$TAG is $tag_sha, in the history of $HEAD_SHA, with a published release"
 
@@ -584,10 +647,15 @@ jobs:
             *) echo "::error::bad channel '$CHANNEL'"; exit 1 ;;
           esac
           mkdir -p "stage/desktop/v2" "stage/desktop/artifacts/$VER"
-          # Only a withdrawal or promotion (publish_existing) may publish a version below the channel's.
+          # The manifest that is published now: its Mac entry of this same version stays (--existing), and a version
+          # below the channel's is refused, except in a withdrawal or promotion (publish_existing, --allow-lower).
+          existing=()
+          if [[ -s "releases-repo/desktop/v2/$file" ]]; then
+            existing=(--existing "releases-repo/desktop/v2/$file")
+          fi
           node desktop-src/scripts/native-channel-manifest.mjs --version "$VER" --channel "$CHANNEL" --allow-lower "$ALLOW_LOWER" \
             --installer "work/$installer" --sig "work/$installer.sig" --notes work/notes.md \
-            --pubkey desktop-src/crates/beebeeb-updater/keys/updater-v2.pub --out "stage/desktop/v2/$file"
+            --pubkey desktop-src/crates/beebeeb-updater/keys/updater-v2.pub "${existing[@]}" --out "stage/desktop/v2/$file"
           cp "work/$installer" "stage/desktop/artifacts/$VER/$installer"
           echo "MANIFEST_FILE=$file" >> "$GITHUB_ENV"
 
@@ -650,7 +718,15 @@ jobs:
             echo "desktop/v2/$MANIFEST_FILE already up to date"
           else
             git commit -m "desktop: publish native $CHANNEL manifest $TAG"
-            git push
+            # Another channel's publish may have pushed first (the group above is per channel): put this commit on top
+            # of it and push again. It touches other files; a conflict stops the run, and nothing was published.
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then exit 0; fi
+              echo "push attempt $attempt was refused"
+              git pull --rebase origin main
+            done
+            echo "::error::Could not push the manifest after 5 attempts."
+            exit 1
           fi
 
   # Decided 2026-11-11: GitHub's "Latest" shows a native release only once it is stable. A release is created with
@@ -672,8 +748,9 @@ jobs:
           TAG: desktop-v${{ inputs.version }}
         run: |
           set -euo pipefail
+          # A build that came through alpha or beta is still marked Pre-release, and GitHub refuses one of those as Latest.
           id="$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.id')"
-          gh api -X PATCH "repos/$REPO/releases/$id" -f make_latest=true --jq '.tag_name'
+          gh api -X PATCH "repos/$REPO/releases/$id" -F prerelease=false -f make_latest=true --jq '.tag_name'
 
   # docs/RELEASING.md step 11, as a job: after a stable publish, the v2 stable manifest and GitHub's Latest release
   # must name the same version. Read-only (no token, no secrets); a red run is a failed release.
