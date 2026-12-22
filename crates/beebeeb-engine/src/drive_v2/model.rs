@@ -25,6 +25,11 @@ pub fn iso(secs: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// [`iso`] of a row's date; empty while it is not known ([`state_db::date_is_known`]).
+fn row_date(secs: i64) -> String {
+    if state_db::date_is_known(secs) { iso(secs) } else { String::new() }
+}
+
 pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -214,7 +219,7 @@ pub fn item_from(entry: &FileEntry, contract: Option<&FileContractState>, child_
         is_folder,
         size: (!is_folder).then_some(entry.size_bytes.max(0)),
         child_count: if is_folder { child_count } else { None },
-        modified_at: iso(entry.modified_at),
+        modified_at: row_date(entry.modified_at),
         mime,
         shared,
         local: local_state(&entry.status, is_folder, is_pinned(contract)),
@@ -682,7 +687,7 @@ pub fn photos(db: &StateDb, cursor: Option<&str>) -> Result<PhotoPage, DriveErro
     for (entry, date) in rows.into_iter().skip(start).take(PHOTOS_PAGE) {
         let item = item_for_entry(db, &entry)?;
         entries.push(PhotoEntry {
-            taken_at: iso(date),
+            taken_at: row_date(date),
             item,
         });
     }

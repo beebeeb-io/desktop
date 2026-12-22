@@ -26,7 +26,7 @@ use crate::theme::tokens::{type_, Theme};
 use crate::ui::backups_kit::{self, Md, TileTone};
 use crate::ui::banner::{self, Banner, Run, Tone};
 use crate::ui::button::{self, ButtonState, Size, Variant};
-use crate::ui::file_list::{format_date, pc_glyph, PcState};
+use crate::ui::file_list::{date_cell, pc_glyph, PcState};
 use crate::ui::file_row::{self, Column, RowLook, Width};
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::view_state::{self, ViewState};
@@ -549,7 +549,7 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
     let entry = s.actions.source.backup_entry(item);
     let selected = s.is_selected(i);
     let k = format!("row-{i}");
-    let date = format_date(&item.modified_at);
+    let date = date_cell(&item.modified_at);
     let meta = if selected { t.text_secondary } else { t.text_tertiary };
 
     let tile = file_row::tile_frame(&k)

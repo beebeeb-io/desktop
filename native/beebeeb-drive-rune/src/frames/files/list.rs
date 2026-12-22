@@ -14,7 +14,7 @@ use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{type_, Theme};
-use crate::ui::file_list::{file_tile, format_date, pc_glyph, shared_cell, Fit, PcState, ROW_H};
+use crate::ui::file_list::{file_tile, date_cell, pc_glyph, shared_cell, Fit, PcState, ROW_H};
 use crate::ui::file_row::{self, RowLook};
 use crate::ui::kit;
 use crate::State;
@@ -347,7 +347,7 @@ fn file_row_full(
     t: &Theme,
 ) -> El {
     let k = format!("row-{i}");
-    let date = date.unwrap_or_else(|| format_date(&item.modified_at));
+    let date = date.unwrap_or_else(|| date_cell(&item.modified_at));
     let meta = if selected { t.text_secondary } else { t.text_tertiary };
     let surface = t.bg;
 

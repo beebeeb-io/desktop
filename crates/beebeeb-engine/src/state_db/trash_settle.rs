@@ -44,10 +44,36 @@ fn waits_conn(conn: &Connection, key: &str, now: i64) -> Result<bool> {
 }
 
 impl StateDb {
+    /// 0.8.25 could not read the dates of the server's list and stored 0, which every reader takes for "the account does
+    /// not have it". A row with a version is the account's: its time becomes [`SERVER_TIME_UNKNOWN`] until a list says
+    /// it. At each start of the engine: an older version may have run in between, and the index makes it one look.
+    fn mark_server_rows_without_a_time(&self) -> Result<()> {
+        /// How many rows one transaction takes, so the window's reads get their turn.
+        const BATCH: usize = 5000;
+        const WITHOUT: &str = "remote_updated_at = 0 AND current_version > 0";
+        loop {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            conn.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS idx_files_without_time ON files(file_id) WHERE {WITHOUT};"
+            ))?;
+            let marked = conn.execute(
+                &format!(
+                    "UPDATE files SET remote_updated_at = ?1
+                      WHERE rowid IN (SELECT rowid FROM files WHERE {WITHOUT} LIMIT {BATCH})"
+                ),
+                params![SERVER_TIME_UNKNOWN],
+            )?;
+            if marked < BATCH {
+                return Ok(());
+            }
+        }
+    }
+
     /// The first of the two, at a start of the engine. `Some(marked)`: it ran now, and the server's list is asked for.
     /// `None`: it ran before, or nothing is in the Trash. While that list did not come whole (it failed, or the app
     /// ended during it), [`Self::ask_owed_trash_list`] asks for it again.
     pub fn settle_trash_once(&self) -> Result<Option<usize>> {
+        self.mark_server_rows_without_a_time()?;
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (stored, any): (Option<String>, bool) = tx.query_row(

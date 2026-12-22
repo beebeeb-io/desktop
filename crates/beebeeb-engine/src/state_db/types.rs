@@ -300,6 +300,15 @@ impl PrunedRow {
     }
 }
 
+/// `remote_updated_at` of a row the account has while its time is not known (an older version could not read it): above
+/// 0, which means that the account does not have the row, and below every real time.
+pub const SERVER_TIME_UNKNOWN: i64 = 1;
+
+/// Whether `secs` is a real date: not 0 and not [`SERVER_TIME_UNKNOWN`], which are never shown as 1 January 1970.
+pub fn date_is_known(secs: i64) -> bool {
+    secs > SERVER_TIME_UNKNOWN
+}
+
 /// One row in the `files` table.
 #[derive(Debug, Clone)]
 pub struct FileEntry {

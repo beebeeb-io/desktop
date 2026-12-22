@@ -734,6 +734,7 @@ pub use types::{
     WaitingRow, WriteOrigin,
 };
 
+pub use types::{SERVER_TIME_UNKNOWN, date_is_known};
 mod types_surface;
 pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource, TreeRow};
 
