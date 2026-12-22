@@ -210,6 +210,18 @@ pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
     (c.at.elapsed() < REUSE && c.allowed == allowed_folders()).then(|| (c.scan.clone(), c.skipped.clone()))
 }
 
+/// The next pass walks `key`'s folder again, whatever is kept ("Try again": what could not be read may be readable now).
+pub fn forget_scan(key: &str) {
+    if let Ok(mut last) = LAST.lock() {
+        // Never dropped: a scan that fails falls back to the last known skips.
+        if let Some(kept) = last.get_mut(key)
+            && let Some(past) = Instant::now().checked_sub(REUSE)
+        {
+            kept.at = past;
+        }
+    }
+}
+
 /// The folders under `source` a backup skips by default, as absolute paths (`source` itself is never one).
 /// `home` locates `~/Library/Caches`.
 pub fn default_skips(source: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -225,11 +237,19 @@ pub struct SourceScan {
     pub skipped: Vec<SkippedFolder>,
     pub files: u64,
     pub bytes: u64,
+    /// Folders the backup cannot go into, with why ([`UNREAD_FOLDER`], [`TOO_DEEP`]): nothing in them is backed up.
+    pub unread: Vec<(PathBuf, &'static str)>,
 }
 
+/// The folder cannot be listed (no permission).
+pub const UNREAD_FOLDER: &str = "unread_folder";
+/// The folder is deeper than a backup goes.
+pub const TOO_DEEP: &str = "too_deep";
+
 /// [`default_skips`] and the counts of the same walk. `also_left_out`: folders the pass excludes anyway (the sync
-/// root): not entered, not counted, not a skip by rule. Nothing is followed; an unreadable folder counts what could
-/// be listed.
+/// root): not entered, not counted, not a skip by rule. Nothing is followed; a folder that cannot be listed is named in
+/// `unread`. A folder or file whose bytes are not on this device (OneDrive's online-only ones) is neither entered nor
+/// counted, as in core's walk: listing such a folder would fetch it.
 pub fn scan_source(source: &Path, home: Option<&Path>, also_left_out: &[PathBuf]) -> SourceScan {
     if let (Ok(abs), Ok(mut w)) = (std::path::absolute(source), WALKS.lock()) {
         *w.entry(abs).or_insert(0) += 1;
@@ -252,21 +272,38 @@ fn scan(
     depth: usize,
     out: &mut SourceScan,
 ) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        out.unread.push((dir.to_path_buf(), UNREAD_FOLDER));
         return;
     };
+    // Core's walk lists nothing below this depth.
+    if depth >= MAX_DEPTH {
+        if entries.next().is_some() {
+            out.unread.push((dir.to_path_buf(), TOO_DEEP));
+        }
+        return;
+    }
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
+        // The listing's own attributes on Windows: nothing is opened.
+        let meta = entry.metadata().ok();
+        if meta.as_ref().is_some_and(|meta| beebeeb_backup::attrs_of(meta).not_local) {
+            continue;
+        }
         if ft.is_file() {
             out.files += 1;
-            out.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.bytes += meta.map(|m| m.len()).unwrap_or(0);
             continue;
         }
         if !ft.is_dir() {
             continue; // links are never followed
+        }
+        let name = entry.file_name();
+        let left_out_by_core = meta.as_ref().is_some_and(|meta| {
+            beebeeb_core::backup::skip_reason(&name.to_string_lossy(), &beebeeb_backup::attrs_of(meta)).is_some()
+        });
+        if left_out_by_core {
+            continue; // the system's own ($RECYCLE.BIN, ...): never in a backup
         }
         let path = entry.path();
         if left_out.contains(&path) {

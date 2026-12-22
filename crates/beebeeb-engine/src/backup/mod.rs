@@ -6,6 +6,7 @@
 //!   old mirror.
 //! - `change_check`: a file changed with its size and date kept (Windows); `content_seen`: what it compares with.
 //! - `device`: this device for core's identity rule (its name from today's source, its machine-derived id).
+//! - `failures`: why a file could not be backed up, in words.
 //! - `sources`: what a backup may read from (never the sync root) and what its walk leaves out.
 //! - `kfm`: a known folder OneDrive's Known Folder Move has moved, asked about once (Amendment 9).
 //! - `layout`: where the backup lives on the server: the Backups root (found, claimed or created, legacy duplicates
@@ -16,6 +17,7 @@ pub mod change_check;
 pub mod content_seen;
 pub mod device;
 pub mod digest_cache;
+pub mod failures;
 pub mod host;
 pub mod kfm;
 pub mod layout;

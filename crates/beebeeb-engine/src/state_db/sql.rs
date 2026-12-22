@@ -55,6 +55,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 35] = [
     "backup_digest_cache",
     // LD-133: each backup's last scan (counts and a time): the account's.
     "backup_scan_stats",
+    // Which files could not be backed up, and why (paths inside a backed-up folder): the account's.
+    "backup_failures",
     // LD-142: "Back this up anyway" folders (source and relative path): the account's.
     "backup_skip_overrides",
     // win-04: what each write became, the save whose bytes a sync-folder copy holds, and copies the engine placed

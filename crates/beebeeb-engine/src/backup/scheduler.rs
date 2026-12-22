@@ -49,6 +49,12 @@ pub fn clear_pass_flags() {
     super::tree_cache::clear();
     PASS_RUNNING.store(0, Ordering::SeqCst);
     RUN_NOW.store(0, Ordering::SeqCst);
+    if let Ok(mut ends) = PASS_END.lock() {
+        ends.clear();
+    }
+    if let Ok(mut counts) = NOT_LOCAL.lock() {
+        counts.clear();
+    }
 }
 
 /// Holds [`PASS_RUNNING`] while a pass runs; cleared on drop, so a pass that ends early or is cancelled never leaves
@@ -94,6 +100,43 @@ static NOT_LOCAL: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(st
 /// The last pass's `NotLocal` count of the category `key`, if a pass ran since the app started.
 pub fn not_local_count(key: &str) -> Option<u64> {
     NOT_LOCAL.lock().ok().and_then(|counts| counts.get(key).copied())
+}
+
+/// How the last pass of a backup ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassEnd {
+    /// It could not run, or did not finish: the folder was not looked at as a whole.
+    Failed,
+    /// It queued what fits in one pass; this many files wait for the next one.
+    More(u64),
+    /// Every file it found is backed up, queued, or on the list of what could not be backed up.
+    Through,
+}
+
+/// [`PassEnd`] per category, for whoever is signed in now ([`clear_pass_flags`] empties it).
+static PASS_END: Mutex<std::collections::BTreeMap<String, PassEnd>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// How the last pass of the category `key` ended, if one ran since the app started.
+pub fn pass_end(key: &str) -> Option<PassEnd> {
+    PASS_END.lock().ok().and_then(|ends| ends.get(key).copied())
+}
+
+/// The categories a pass ended for since the app started.
+pub fn pass_ends() -> Vec<String> {
+    PASS_END.lock().map(|ends| ends.keys().cloned().collect()).unwrap_or_default()
+}
+
+fn note_pass_end(key: &str, end: PassEnd) {
+    if let Ok(mut ends) = PASS_END.lock() {
+        ends.insert(key.to_string(), end);
+    }
+}
+
+fn end_of(pass: &PassReport) -> PassEnd {
+    match pass.deferred + pass.deferred_unknown {
+        0 => PassEnd::Through,
+        left => PassEnd::More(left as u64),
+    }
 }
 
 /// One folder this device backs up now and where it is read from.
@@ -291,11 +334,20 @@ impl BackupScheduler {
         self.backlog = false;
         // LD-0139: a pass that cannot start (no layout, no device name) attempts no check, so none is shown as failed.
         super::stop::set_check_failed(false);
+        let asked_in = epoch();
+        // Only for the sign-in it ran in: a pass that ends late says nothing about the next one's folders.
+        let note_end = |category: &Category, end: PassEnd| {
+            if epoch() == asked_in {
+                note_pass_end(&category.key(), end);
+            }
+        };
+        let not_run = || sources.iter().for_each(|source| note_end(&source.category, PassEnd::Failed));
         let layout = match bridge.db().backup_layout() {
             Ok(Some(layout)) => layout,
             Ok(None) => {
                 let Some(me) = super::device::device_self(bridge.identity) else {
                     tracing::warn!("backup: this device has no usable name or machine id; no pass");
+                    not_run();
                     return None;
                 };
                 let enabled: Vec<Category> = sources.iter().map(|s| s.category.clone()).collect();
@@ -303,17 +355,25 @@ impl BackupScheduler {
                     Ok(layout) => layout,
                     Err(error) => {
                         tracing::warn!(%error, "backup: the Backups layout could not be resolved; no pass");
+                        not_run();
                         return None;
                     }
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "backup: the layout could not be read; no pass");
+                not_run();
                 return None;
             }
         };
         let running = RunningGuard::start();
         let report = run_passes_with_digests(bridge, layout, sync_root, &sources, Some(&self.digests)).await;
+        if report.passes.is_empty() {
+            not_run();
+        }
+        for (category, pass) in &report.passes {
+            note_end(category, pass.as_ref().map_or(PassEnd::Failed, end_of));
+        }
         drop(running);
         super::stop::set_check_failed(report.check_failed);
         self.note_passes(&report);
@@ -510,7 +570,7 @@ pub async fn run_passes_with_digests(
             }
         }
         // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
-        let exclude = {
+        let (exclude, unread) = {
             let (root, mut all) = (source.path.clone(), exclude.clone());
             let left_out = all.clone();
             let key = category.key();
@@ -541,8 +601,9 @@ pub async fn run_passes_with_digests(
             };
             tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
             all.extend(scan.skips);
-            all
+            (all, scan.unread)
         };
+        let began_at_ms = chrono::Utc::now().timestamp_millis();
         if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {
             tracing::warn!(category = %category.key(), %error, "backup: records not rebuilt; the pass plans without them");
         }
@@ -568,6 +629,13 @@ pub async fn run_passes_with_digests(
             if let Ok(mut counts) = NOT_LOCAL.lock() {
                 counts.insert(category.key(), not_local as u64);
             }
+            // The page's "last backup" is noted here, once the pass is through, never before the folder was looked at.
+            // The time is the check's at its start: what changed after that is the next pass's.
+            let could_not = could_not_back_up(&source.path, &unread, done);
+            let checked = check.as_ref().map(|check| check.server_now_ms);
+            if let Err(error) = note_outcome(bridge, &category, done, &could_not, checked, began_at_ms) {
+                tracing::warn!(category = %category.key(), %error, "backup: what the pass left was not noted");
+            }
         }
         report.passes.push((category, pass.map_err(|e| e.to_string())));
         if bridge.db().backup_layout().ok().flatten().is_none() {
@@ -576,6 +644,46 @@ pub async fn run_passes_with_digests(
         }
     }
     report
+}
+
+/// What this pass could not back up, by its path inside the folder: the files it could not read at the handoff, and the
+/// folders it could not go into. A file that is not on this device is counted apart ([`not_local_count`]).
+fn could_not_back_up(
+    root: &Path,
+    unread: &[(PathBuf, &'static str)],
+    done: &PassReport,
+) -> Vec<(String, &'static str)> {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let folders = unread.iter().filter_map(|(path, reason)| {
+        let inside = path.strip_prefix(&root).ok()?;
+        let key: Vec<_> = inside.iter().map(|part| part.to_string_lossy()).collect();
+        (!key.is_empty()).then(|| (key.join("/"), *reason))
+    });
+    let files = done
+        .held_back
+        .iter()
+        .filter(|(_, reason)| *reason == beebeeb_core::backup::SkipReason::Unreadable)
+        .map(|(key, _)| (key.clone(), "unreadable"));
+    folders.chain(files).collect()
+}
+
+/// Keep what a pass that ran leaves: what it could not back up, and, when it was through, that it was.
+fn note_outcome(
+    bridge: &EngineBridge,
+    category: &Category,
+    done: &PassReport,
+    could_not: &[(String, &'static str)],
+    checked_at_ms: Option<i64>,
+    began_at_ms: i64,
+) -> rusqlite::Result<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    bridge.db().note_backup_failures(&category.key(), could_not, now)?;
+    match checked_at_ms {
+        Some(checked) if done.turned_off.is_none() && end_of(done) == PassEnd::Through => {
+            bridge.db().finish_backup_pass(&category.key(), checked, began_at_ms)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Spec §4.2 rule 10: a folder with no records yet (a first backup into an adopted folder, the old mirror's

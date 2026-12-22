@@ -677,6 +677,7 @@ pub fn start_over(identity: &'static EngineIdentity, db: &StateDb, key: &str) ->
 /// backed up already stays; nothing on this PC is touched. How many uploads went.
 pub fn leave_set(identity: &'static EngineIdentity, db: &StateDb, key: &str) -> Result<usize, BackupsError> {
     let purged = db.purge_backup_source_ops(key).map_err(|_| BackupsError::State)?;
+    db.forget_backup_outcome(key).map_err(|_| BackupsError::State)?;
     crate::backup_protect::refresh_own_backups(identity, db);
     tracing::info!(purged, "backups: a chosen folder was removed; its pending uploads went");
     Ok(purged)
@@ -771,6 +772,8 @@ fn restore(identity: &'static EngineIdentity, handle: Option<&OwnedState<'_>>, r
 /// S11: the state database's part of a moved known folder's answer: its question is settled, the protection follows.
 pub fn source_chosen(identity: &'static EngineIdentity, db: &StateDb, key: &str) -> Result<(), BackupsError> {
     db.settle_backup_source_question(key).map_err(|_| BackupsError::State)?;
+    // Another folder is read from now on: no pass of it is through yet.
+    db.forget_backup_outcome(key).map_err(|_| BackupsError::State)?;
     crate::backup_protect::refresh_own_backups(identity, db);
     Ok(())
 }
@@ -974,7 +977,7 @@ impl<C: CredentialStores> Engine<C> {
 
     /// S11 (wave 3, folded into A7): which folder the known folder `key`, moved by OneDrive's Known Folder Move, is
     /// backed up from (LD-0113 Amendment 9, "Ask once"), for the session a person pressed under (P3-14: bound to that
-    /// session like its neighbours). The answer is written to the settings file (`known_folder_source`), its question
+    /// session like its neighbours). The answer is written to the settings file (`backup_accounts.<owner>.source`), its question
     /// is settled and the protection follows. The answer is the asking account's alone (S13). Refused, with nothing
     /// written, while that account's user id is not known, for a key that is not one of the six, once
     /// `session` is not the one in memory, and unless the local state is the signed-in account's or nothing has
