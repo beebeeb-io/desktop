@@ -281,6 +281,16 @@ impl StateDb {
             .optional()?;
         Ok(found.is_some())
     }
+    /// 0.9.4: whether the `TrashFile` operation of `file_id` is being sent now: too late to take it out of the queue.
+    pub(crate) fn trash_is_being_sent(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+                           WHERE file_id = ?1 AND kind = 'trash_file' AND claim_id IS NOT NULL)",
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
     /// 0.9.3: whether a `TrashFile` operation for `file_id` is still to be sent: queued, backing off or waiting for a
     /// sign-in, and not out of attempts. Any other pause (the server refused it) does not end by itself.
     pub fn has_waiting_trash(&self, file_id: &str) -> Result<bool> {
@@ -428,6 +438,26 @@ impl StateDb {
                     tx.commit()?;
                     return Ok(ClaimOutcome::Dropped(released));
                 }
+                return Ok(ClaimOutcome::Wait);
+            }
+        }
+        // 0.9.4: a restore waits for the delete it takes back, which was being sent as the item was put back.
+        if op.kind == OperationKind::RestoreFile {
+            let waits: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM operation_queue AS this
+                        JOIN operation_queue AS earlier
+                          ON earlier.file_id = this.file_id AND earlier.op_id != this.op_id
+                        WHERE this.op_id = ?1 AND earlier.kind = 'trash_file'
+                          AND earlier.attempts < earlier.max_attempts
+                          AND (earlier.paused_reason IS NULL OR earlier.paused_reason = 'auth')
+                          AND ({EARLIER_IN_QUEUE_SQL}))"
+                ),
+                params![op_id],
+                |row| row.get(0),
+            )?;
+            if waits {
                 return Ok(ClaimOutcome::Wait);
             }
         }

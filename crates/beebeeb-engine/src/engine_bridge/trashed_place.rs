@@ -381,7 +381,8 @@ impl EngineBridge {
     }
 
     /// 0.9.4: the entry at `path` was put back into the sync folder from outside it (a restore from the Recycle Bin), and
-    /// its item is in the Trash with no delete of it left to take back: the account is asked to restore it. Its row
+    /// its item is in the Trash with no delete of it left to take back: the account is asked to restore it (after the
+    /// delete, when that is being sent in this very moment). Its row
     /// follows when the account says so. Only at its own place, and only for such an event: an entry of a trashed item that
     /// a walk finds is a leftover.
     pub(crate) fn restore_put_back(&self, sync_root: &Path, path: &Path) {
@@ -396,7 +397,7 @@ impl EngineBridge {
             };
             Ok((row.status == FileStatus::Trashing
                 && same_place(&self.db.disk_path_of(&id, &row.path)?, &rel)
-                && !self.db.has_pending_trash(&id)?)
+                && (!self.db.has_pending_trash(&id)? || self.db.trash_is_being_sent(&id)?))
             .then_some(id))
         })();
         let queued = match item {
