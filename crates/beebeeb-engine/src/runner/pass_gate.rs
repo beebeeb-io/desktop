@@ -45,12 +45,12 @@ pub struct TickWork {
     pub finished_ops: usize,
 }
 
-/// What one gated run of the passes reported back: whether something is left to retry next tick.
+/// What one gated run of the passes reported back: how much is left to retry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PassOutcome {
-    /// A row was left for the next pass (a folder that could not be made or listed, a create that failed, a
-    /// name check that did not finish, a listing that lagged).
-    pub retry: bool,
+    /// Rows left for the next pass (a folder that could not be made or listed, a create that failed, a name check
+    /// that did not finish). 0: a clean run.
+    pub left: usize,
 }
 
 /// Why the passes run this tick; `None` from [`PassGate::due`] when they do not.
@@ -129,16 +129,16 @@ impl PassGate {
     }
 
     /// The passes ran (for `why`) and reported `outcome`. A run that did not finish (it panicked) passes
-    /// `PassOutcome { retry: true }`.
+    /// `PassOutcome { left: 1 }`.
     pub fn ran(&mut self, why: RunWhy, outcome: PassOutcome, now: Instant) {
         self.last_full = Some(now);
         self.owed = why.was_a_change();
-        self.failed = if outcome.retry {
+        self.failed = if outcome.left > 0 {
             self.failed.saturating_add(1)
         } else {
             0
         };
-        self.retry_at = outcome.retry.then(|| now + retry_after(self.failed));
+        self.retry_at = (outcome.left > 0).then(|| now + retry_after(self.failed));
     }
 
     /// The whole gated step: decides, runs `passes` when due, records what it reported. `None`: skipped.

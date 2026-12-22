@@ -205,7 +205,6 @@ fn without_a_queued_rename_the_server_still_decides_the_name() {
 /// The server refuses the rename for good (403): the old name comes back, with the file under it, and the pull that
 /// still lists the old name agrees. The op stays in the queue, paused, for the words the window already has for a
 /// change that was not sent. A pull after that is the server's again: nothing holds the folder any more.
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_refused_app_rename_puts_the_old_name_back_and_lets_go_of_the_folder() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,7 +237,6 @@ async fn a_refused_app_rename_puts_the_old_name_back_and_lets_go_of_the_folder()
 }
 
 /// The same refusal of a MOVE puts the item back under the folder it came from.
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_refused_app_move_puts_the_item_back_in_its_folder() {
     let dir = tempfile::tempdir().unwrap();
@@ -406,4 +404,103 @@ fn a_file_and_a_folder_with_a_name_windows_refuses_are_renamed_through_the_queue
     }
     // The new name follows the same rules.
     assert!(queued::rename(&bridge, &row(TOP), "still \"wrong\".txt").is_err());
+}
+
+// ── A refused rename made in the app is put back on Windows too, and one made in Explorer never is ──────────────────
+
+const REFUSED: &str = "say \"hi\".txt";
+
+/// The list as the server has it: `TOP` under a name Windows allows no file to have.
+fn refused_name_list(updated_at: i64) -> crate::api_client::SyncSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "seq_id": 7,
+        "nodes": [snap_node(&KEY, TOP, REFUSED, None, false, updated_at)],
+    }))
+    .unwrap()
+}
+
+/// The Files window renames that item, through the queue as it does on Windows.
+fn renamed_in_the_app(dir: &tempfile::TempDir, base_url: &str) -> EngineBridge {
+    let bridge = test_bridge_with_api(&dir.path().join("state.db"), base_url.into(), KEY);
+    pull(&bridge, dir, &refused_name_list(100));
+    let row = crate::file_ops::resolve(bridge.db(), TOP).unwrap();
+    crate::file_ops::queued::rename(&bridge, &row, "say hi.txt").unwrap();
+    assert_eq!(path(&bridge, TOP), "say hi.txt");
+    bridge
+}
+
+/// The person renames the file at the row's place in Explorer: the op the watcher queues.
+fn renamed_in_explorer(bridge: &EngineBridge, name: &str) {
+    bridge
+        .queue_local_rename(target(TOP, None, name, FinderWriteItemKind::File), name)
+        .unwrap();
+}
+
+fn refusing(status: &str) -> SyncMockServer {
+    SyncMockServer::start(vec![(status.into(), serde_json::json!({ "error": "no" }))])
+}
+
+/// 403 pauses the op and any other final 4xx is retried by the queue: both are an answer for good, and the name every
+/// other device shows comes back at the first one.
+#[tokio::test]
+async fn a_rename_made_in_the_app_that_is_refused_for_good_is_put_back() {
+    for status in ["403 Forbidden", "404 Not Found", "422 Unprocessable Entity"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = refusing(status);
+        let bridge = renamed_in_the_app(&dir, &server.base_url);
+        let outcome = bridge.process_due_operations(dir.path(), now_secs()).await.unwrap();
+        assert_eq!(path(&bridge, TOP), REFUSED, "{status}");
+        assert!(outcome.invalidated_item_ids.iter().any(|id| id == TOP), "{status}");
+        assert!(!bridge.db().has_queued_local_rename(TOP).unwrap(), "{status}: nothing holds the row");
+        drop(server.finish());
+    }
+}
+
+/// A server error is not an answer: the new name stays while the op is tried again, and the old one comes back when
+/// its attempts are used up.
+#[tokio::test]
+async fn a_rename_made_in_the_app_is_put_back_when_its_attempts_ran_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = refusing("500 Internal Server Error");
+    let bridge = renamed_in_the_app(&dir, &server.base_url);
+    let op = bridge.db().list_due_operations(i64::MAX / 2).unwrap().remove(0);
+    let mut now = now_secs();
+    for attempt in 1..=op.max_attempts {
+        assert_eq!(path(&bridge, TOP), "say hi.txt", "before attempt {attempt}");
+        now += 7 * 24 * 3600;
+        bridge.process_due_operations(dir.path(), now).await.unwrap();
+    }
+    assert_eq!(path(&bridge, TOP), REFUSED);
+    drop(server.finish());
+}
+
+/// A file renamed in Explorer has its new name on disk: its row keeps it, whatever the server says.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_refused_rename_made_in_explorer_is_never_put_back() {
+    for status in ["403 Forbidden", "422 Unprocessable Entity"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = refusing(status);
+        let bridge = seeded(&dir, &server.base_url);
+        renamed_in_explorer(&bridge, "mine.txt");
+        // The op waits a moment for the rest of a safe save.
+        bridge.process_due_operations(dir.path(), now_secs() + 3600).await.unwrap();
+        assert_eq!(path(&bridge, TOP), "mine.txt", "{status}");
+        assert!(bridge.db().has_queued_local_rename(TOP).unwrap(), "{status}: the row is still held");
+        drop(server.finish());
+    }
+}
+
+/// Renamed in the app, then in Explorer, away and back to the very name the app gave: the last word is Explorer's.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_refused_app_rename_never_undoes_a_later_one_made_in_explorer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = refusing("403 Forbidden");
+    let bridge = renamed_in_the_app(&dir, &server.base_url);
+    renamed_in_explorer(&bridge, "other.txt");
+    renamed_in_explorer(&bridge, "say hi.txt");
+    bridge.process_due_operations(dir.path(), now_secs() + 3600).await.unwrap();
+    assert_eq!(path(&bridge, TOP), "say hi.txt");
+    drop(server.finish());
 }
