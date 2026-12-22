@@ -211,10 +211,9 @@ pub(crate) fn hand_over(presence: Arc<Presence>, mut install: Install) -> HandOv
         match install(archive, offer.signature.clone(), offer.version.to_string()) {
             Ok(()) => true,
             Err(code) => {
-                let words = refusal_words(code);
-                // The fixed words of the refusal, never a text of the service's own.
-                log(words);
-                presence.say(words);
+                // A fixed line: the service logs its own code.
+                log("settings: the install service did not install the update");
+                presence.say(refusal_words(code));
                 false
             }
         }
