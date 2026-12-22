@@ -75,13 +75,16 @@ pub struct BackupFolderRow {
     /// Files, bytes and skipped folders from its last completed scan (LD-130); `None` before the first pass since
     /// the app started.
     pub scan: Option<crate::backup::stats::FolderScan>,
-    /// OneDrive (or the person) moved this folder and nobody answered yet which one to back up. Also while it is off:
-    /// switched on, it is asked first.
+    /// OneDrive (or the person) moved this folder: its two places and which one the person said to back up. Also while
+    /// it is off: switched on, it is asked first.
     pub moved: Option<MovedQuestion>,
+    /// It is read from one of OneDrive's folders.
+    pub in_onedrive: bool,
+    /// It was passed before, by a version that did not keep how that ended.
+    pub passed_before: bool,
 }
 
-/// The two places of a known folder that was moved, for the question which one to back up
-/// (`Engine::choose_backup_source_for`).
+/// The two places of a known folder that was moved, and which one is backed up (`Engine::choose_backup_source_for`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct MovedQuestion {
     /// It is in OneDrive's folder; else the person or a policy moved it.
@@ -90,6 +93,8 @@ pub struct MovedQuestion {
     pub now: String,
     /// Where Windows keeps it by default.
     pub default: String,
+    /// The person's answer. `None`: not given yet, and the folder is not backed up until then.
+    pub answer: Option<KnownFolderSource>,
 }
 
 /// Never a path.
@@ -107,8 +112,10 @@ pub struct FolderUploads {
     /// Queued, or left for the next pass.
     pub waiting: u64,
     pub failed: u64,
-    /// Not on this computer (OneDrive's online-only files): never read, so never backed up.
-    pub online_only: u64,
+    /// Not on this computer (online-only) and not in the backup: files, and folders with all that is in them. They are
+    /// never read, so never backed up.
+    pub online_files: u64,
+    pub online_folders: u64,
     /// The last pass could not look at the folder: changes in it may not be backed up.
     pub not_looked_at: bool,
 }
@@ -122,6 +129,8 @@ pub struct NotBackedUpRow {
     pub path: String,
     /// Why, in words, to follow the folder's name.
     pub why: &'static str,
+    /// It is a folder with all that is in it, not one file.
+    pub is_folder: bool,
 }
 
 /// Never a name.
@@ -143,6 +152,11 @@ pub struct BackupsUploads {
 pub const FAILURES_LISTED: u32 = 200;
 
 impl BackupFolderRow {
+    /// It was moved and the person has not said which one to back up: nothing of it is backed up until then.
+    pub fn asks_which(&self) -> bool {
+        self.moved.as_ref().is_some_and(|moved| moved.answer.is_none())
+    }
+
     /// A folder the person chose (DW-0737 "chosen by you"): removed, never switched off.
     pub fn chosen_by_you(&self) -> bool {
         matches!(
@@ -200,6 +214,8 @@ pub struct StateRead {
     pub stopped: Vec<String>,
     /// Each known folder's last pass that was through (server clock, milliseconds).
     pub last_pass: BTreeMap<String, i64>,
+    /// The folders an older version passed, before their first pass in this one.
+    pub passed_before: std::collections::BTreeSet<String>,
     /// The stop rows themselves (reason and time), for the words of a stopped folder.
     pub stops: Vec<crate::state_db::BackupStop>,
 }
@@ -219,10 +235,12 @@ pub fn read_state(db: &StateDb) -> Result<StateRead, BackupsError> {
     let stopped = stops.iter().map(|stop| stop.category.clone()).collect();
     let mut last_pass = db.backup_finished_at().map_err(|_| BackupsError::State)?;
     last_pass.retain(|key, _| known_folder_by_key(key).is_some());
+    let passed_before = db.backups_passed_before().map_err(|_| BackupsError::State)?;
     Ok(StateRead {
         root,
         stopped,
         last_pass,
+        passed_before,
         stops,
     })
 }
@@ -241,15 +259,17 @@ pub fn overview_from(
         .map(|folder| {
             let on = enabled.iter().any(|key| key == folder.key);
             let both = paths(folder.key);
-            let resolution = kfm::resolve(&both, choices.get(folder.key).copied());
+            let answer = choices.get(folder.key).copied();
+            let resolution = kfm::resolve(&both, answer);
             let stopped = state.stopped.iter().any(|key| key == folder.key);
-            let moved = match &resolution {
-                SourceResolution::Waiting { default, moved } => Some(MovedQuestion {
-                    by_onedrive: kfm::moved_by_onedrive(moved),
-                    now: moved.to_string_lossy().into_owned(),
+            let moved = match (&both.default, &both.current) {
+                (Some(default), Some(now)) if kfm::is_moved(&both) => Some(MovedQuestion {
+                    by_onedrive: kfm::moved_by_onedrive(now),
+                    now: now.to_string_lossy().into_owned(),
                     default: default.to_string_lossy().into_owned(),
+                    answer,
                 }),
-                SourceResolution::Read(_) | SourceResolution::Unavailable => None,
+                _ => None,
             };
             let (folder_state, read_from) = match resolution {
                 SourceResolution::Unavailable => (FolderState::Unavailable, None),
@@ -272,6 +292,7 @@ pub fn overview_from(
                 }
             };
             let reads_default = read_from.is_some() && read_from == both.default;
+            let in_onedrive = read_from.as_deref().is_some_and(kfm::moved_by_onedrive);
             BackupFolderRow {
                 key: folder.key.to_string(),
                 name: folder.display_name.to_string(),
@@ -284,6 +305,8 @@ pub fn overview_from(
                     .then(|| crate::backup::stop::stop_view(&state.stops, folder.key, folder.display_name, false))
                     .and_then(|view| view.stop_words),
                 moved,
+                in_onedrive,
+                passed_before: state.passed_before.contains(folder.key),
             }
         })
         .collect();
@@ -308,7 +331,6 @@ pub fn read_state_with(db: &StateDb, chosen: &[ChosenFolder]) -> Result<StateRea
 
 /// What waits and what could not be backed up, from the queue and the last passes. No file and no operation is read.
 pub fn read_uploads(db: &StateDb) -> rusqlite::Result<BackupsUploads> {
-    use crate::backup::scheduler::{PassEnd, not_local_count, pass_end, pass_ends};
     let mut folders: BTreeMap<String, FolderUploads> = db
         .backup_upload_counts()?
         .into_iter()
@@ -321,20 +343,19 @@ pub fn read_uploads(db: &StateDb) -> rusqlite::Result<BackupsUploads> {
             (key, uploads)
         })
         .collect();
-    for key in pass_ends() {
-        let uploads = folders.entry(key.clone()).or_default();
-        uploads.online_only = not_local_count(&key).unwrap_or(0);
-        match pass_end(&key) {
-            Some(PassEnd::More(left)) => uploads.waiting += left,
-            Some(PassEnd::Failed) => uploads.not_looked_at = true,
-            Some(PassEnd::Through) | None => {}
-        }
+    for (key, end) in db.backup_pass_ends()? {
+        let uploads = folders.entry(key).or_default();
+        uploads.waiting += end.left;
+        uploads.not_looked_at = end.not_looked_at;
+        uploads.online_files = end.online_files;
+        uploads.online_folders = end.online_folders;
     }
     let not_backed_up = db
         .backup_failures(FAILURES_LISTED)?
         .into_iter()
         .map(|failure| NotBackedUpRow {
             why: crate::backup::failures::words(&failure.reason, failure.detail.as_deref()),
+            is_folder: crate::backup::failures::is_folder(&failure.reason),
             folder: failure.category,
             path: failure.key,
         })
@@ -369,6 +390,8 @@ pub fn chosen_rows(
             BackupFolderRow {
                 items: on.then(|| count(&folder.path)).flatten(),
                 last_pass_at_ms: state.last_pass.get(&key).copied(),
+                in_onedrive: kfm::moved_by_onedrive(&folder.path),
+                passed_before: state.passed_before.contains(&key),
                 scan: crate::backup::stats::last_scan(&key),
                 stop_words: (folder_state == FolderState::Stopped)
                     .then(|| crate::backup::stop::stop_view(&state.stops, &key, &folder.name, false))

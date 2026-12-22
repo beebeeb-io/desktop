@@ -497,14 +497,39 @@ pub fn switch_on_refusal_with(
     owner: Option<&Identity>,
     paths: impl Fn(&str) -> KnownFolderPaths,
 ) -> Option<SwitchRefused> {
-    let all = places(config, owner, paths);
+    nests(&places(config, owner, paths), key, None)
+}
+
+/// [`switch_on_refusal`] for the answer about the moved known folder `key`: whether the place chosen (`choice`) is, holds
+/// or lies inside a chosen folder of `owner`'s that is backed up. Only while `key` is on: off, it backs nothing up, and
+/// its switch is refused then.
+fn answer_refusal_with(
+    config: &DesktopConfig,
+    key: &str,
+    owner: &Identity,
+    choice: KnownFolderSource,
+    paths: impl Fn(&str) -> KnownFolderPaths,
+) -> Option<SwitchRefused> {
+    if !config.backup_enabled_for(Some(owner), key) {
+        return None;
+    }
+    let both = paths(key);
+    let read = match choice {
+        KnownFolderSource::OneDrive => both.current,
+        KnownFolderSource::Default => both.default,
+    }?;
+    nests(&places(config, Some(owner), paths), key, Some(&read))
+}
+
+/// How `key`'s folder in `all` (only its place `at`, when given) lies against another folder that is backed up.
+fn nests(all: &[Place], key: &str, at: Option<&Path>) -> Option<SwitchRefused> {
     let known = all.iter().any(|place| place.key == key && place.known);
     let backed_up: Vec<&Place> = all
         .iter()
         .filter(|place| place.key != key && place.on && !(known && place.known))
         .collect();
     all.iter()
-        .filter(|place| place.key == key)
+        .filter(|place| place.key == key && at.is_none_or(|at| place.path == at))
         .find_map(|place| nested_with(&place.path, &backed_up, |other| other.path.as_path()))
         .map(|(how, other)| SwitchRefused {
             other: other.name.clone(),
@@ -772,8 +797,9 @@ fn restore(identity: &'static EngineIdentity, handle: Option<&OwnedState<'_>>, r
 /// S11: the state database's part of a moved known folder's answer: its question is settled, the protection follows.
 pub fn source_chosen(identity: &'static EngineIdentity, db: &StateDb, key: &str) -> Result<(), BackupsError> {
     db.settle_backup_source_question(key).map_err(|_| BackupsError::State)?;
-    // Another folder is read from now on: no pass of it is through yet.
+    // Another folder is read from now on: what waits from the other one goes, and no pass of it is through yet.
     crate::backup::skips::forget_scan(key);
+    db.drop_waiting_backup_uploads(key).map_err(|_| BackupsError::State)?;
     db.forget_backup_outcome(key).map_err(|_| BackupsError::State)?;
     crate::backup_protect::refresh_own_backups(identity, db);
     Ok(())
@@ -976,11 +1002,29 @@ impl<C: CredentialStores> Engine<C> {
         removed
     }
 
+    /// Whether the known folder `key` was moved and the signed-in account has not said which one to back up: it is not
+    /// backed up then, on or off. BLOCKS: a worker's.
+    pub fn backup_waits_for_an_answer(&self, key: &str) -> bool {
+        let asker = match self.local_state() {
+            Ok(handle) => self.switch_asker(Some(&handle)),
+            Err(LocalStateRefused::NothingSynced) => self.switch_asker(None),
+            Err(_) => None,
+        };
+        let answer = DesktopConfig::load_for(self.identity)
+            .ok()
+            .and_then(|config| config.backup_sources_chosen_for(asker.as_ref()).get(key).copied());
+        matches!(
+            kfm::resolve(&kfm::known_folder_paths(key), answer),
+            kfm::SourceResolution::Waiting { .. }
+        )
+    }
+
     /// S11 (wave 3, folded into A7): which folder the known folder `key`, moved by OneDrive's Known Folder Move, is
     /// backed up from (LD-0113 Amendment 9, "Ask once"), for the session a person pressed under (P3-14: bound to that
     /// session like its neighbours). The answer is written to the settings file (`backup_accounts.<owner>.source`), its question
     /// is settled and the protection follows. The answer is the asking account's alone (S13). Refused, with nothing
-    /// written, while that account's user id is not known, for a key that is not one of the six, once
+    /// written, while that account's user id is not known, for a key that is not one of the six, when the place chosen
+    /// would back files up twice (`BackupsError::Nested`; [`Self::switch_on_refused`] names the other folder), once
     /// `session` is not the one in memory, and unless the local state is the signed-in account's or nothing has
     /// synced on this computer yet. BLOCKS: a worker's.
     pub fn choose_backup_source_for(
@@ -1001,8 +1045,14 @@ impl<C: CredentialStores> Engine<C> {
         if let Some(handle) = &handle {
             record_the_askers_id(handle, &asker)?;
         }
-        DesktopConfig::update_for(identity, |config| (config.set_backup_source_for(&asker, key, choice), ()))
-        .map_err(|_| BackupsError::Settings)?;
+        DesktopConfig::update_for(identity, |config| {
+            // Never backed up twice: a folder the person added may hold the place chosen now.
+            if answer_refusal_with(config, key, &asker, choice, kfm::known_folder_paths).is_some() {
+                return (false, Err(BackupsError::Nested));
+            }
+            (config.set_backup_source_for(&asker, key, choice), Ok(()))
+        })
+        .map_err(|_| BackupsError::Settings)??;
         if let Some(handle) = &handle {
             handle
                 .with(|db| source_chosen(identity, db, key))

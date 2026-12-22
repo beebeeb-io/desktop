@@ -1,6 +1,7 @@
 //! What a folder backup still has to do, for the Backups page: how many files wait, and which could not be backed up
-//! and why (`backup_failures`, one row per file), and when each backup's last pass was through
-//! (`backup_pass_marks.finished_at_ms`).
+//! and why (`backup_failures`, one row per file), and how each backup's last pass ended (`backup_pass_marks`:
+//! `finished_at_ms`, what it left, what is not on this device, and whether it could look at all). Kept here, not in
+//! memory: a restart while sync is paused must not read as "Backed up".
 //!
 //! A row is written when an upload stops (the trigger below: every way the queue pauses or gives up a backup upload),
 //! when the uploader drops one ([`StateDb::drop_backup_op_noted`]) and when a pass finds an item it cannot read
@@ -22,6 +23,13 @@ const STUCK_PAUSES_SQL: &str = "('quota', 'permission', 'locked', 'key_replaced'
 /// A stopped upload that is dropped this often in a row is a failure, not something that waits.
 const TRIES_BEFORE_LISTED: i64 = 3;
 
+/// The server has every byte of this upload and only its end is missing: it is finished, never sent again as a new file.
+/// One made ready with an earlier key is not.
+const ALL_SENT_SQL: &str = "(operation_queue.paused_reason IS NULL OR operation_queue.paused_reason = 'locked')
+     AND EXISTS (SELECT 1 FROM backup_upload_resume r
+                 WHERE r.op_id = operation_queue.op_id AND r.chunk_count > 0 AND r.acked_chunks >= r.chunk_count
+                   AND r.completion_name_encrypted IS NOT NULL)";
+
 /// The upload in `row` ("" or `NEW.`) has stopped: given up after its tries, or paused for a reason that stays.
 fn stuck_sql(row: &str) -> String {
     format!(
@@ -34,11 +42,25 @@ const UPSERT_SQL: &str = "ON CONFLICT(account_owner, category, key) DO UPDATE SE
      reason = excluded.reason, detail = excluded.detail, tries = backup_failures.tries + 1,
      listed = MAX(backup_failures.listed, excluded.listed, backup_failures.tries + 1 >= ";
 
+/// The last column [`create_table`] adds.
+const LAST_COLUMN: &str = "online_folders";
+
+/// Whether this version has opened the database for writing yet. Until then (an app just updated whose sync has not
+/// started) a read finds none of what this module keeps, and answers with nothing.
+fn is_updated(conn: &Connection) -> Result<bool> {
+    has_column(conn, "backup_pass_marks", LAST_COLUMN)
+}
+
 /// Create the table, the two indexes and the trigger (a re-open is a no-op), and take in the uploads an older version
 /// left stopped.
 pub(super) fn create_table(conn: &Connection) -> Result<()> {
     let fresh = !has_column(conn, "backup_failures", "key")?;
     ensure_column(conn, "backup_pass_marks", "finished_at_ms", "INTEGER")?;
+    // NULL: no pass of it ended in a version that keeps this.
+    ensure_column(conn, "backup_pass_marks", "left_count", "INTEGER")?;
+    ensure_column(conn, "backup_pass_marks", "not_looked_at", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "backup_pass_marks", "online_files", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "backup_pass_marks", LAST_COLUMN, "INTEGER NOT NULL DEFAULT 0")?;
     let from_op = |row: &str| {
         format!(
             "INSERT INTO backup_failures (account_owner, category, key, reason, detail, tries, listed, queued, at_ms)
@@ -116,6 +138,18 @@ pub enum BackupDropNote {
 pub struct BackupUploadCounts {
     pub waiting: u64,
     pub failed: u64,
+}
+
+/// How the last pass of one backup ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackupPassEnd {
+    /// Files it found and left for the next pass.
+    pub left: u64,
+    /// The last try could not look at the folder as a whole.
+    pub not_looked_at: bool,
+    /// What is not on this device and has no copy in the backup: files, and folders with all that is in them.
+    pub online_files: u64,
+    pub online_folders: u64,
 }
 
 /// One file (or folder) that could not be backed up.
@@ -246,6 +280,17 @@ impl StateDb {
              ON CONFLICT(account_owner, category) DO UPDATE SET finished_at_ms = excluded.finished_at_ms",
             params![owner, category, checked_at_ms],
         )?;
+        // This pass queued every file it found again that had given up: one that is still given up was not found.
+        tx.execute(
+            "DELETE FROM operation_queue
+             WHERE origin = 'backup' AND backup_source_key = ?2 AND claim_id IS NULL AND paused_reason IS NULL
+               AND attempts >= max_attempts
+               AND EXISTS (SELECT 1 FROM backup_failures f
+                           WHERE f.account_owner = ?1 AND f.category = ?2 AND f.at_ms < ?3
+                             AND f.key = json_extract(operation_queue.metadata_json, '$.backup.key'))",
+            params![owner, category, began_at_ms],
+        )?;
+        super::reconcile::drop_orphaned_upload_resumes(&tx)?;
         tx.execute(
             "DELETE FROM backup_failures
              WHERE account_owner = ?1 AND category = ?2 AND at_ms < ?3
@@ -257,10 +302,95 @@ impl StateDb {
         tx.commit()
     }
 
+    /// A pass of `category` looked at the whole folder; what it left and what is not on this device.
+    pub fn note_backup_pass_ran(&self, category: &str, end: &BackupPassEnd) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(owner) = owner_key_conn(&conn)? else {
+            return Ok(());
+        };
+        let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        conn.execute(
+            "INSERT INTO backup_pass_marks (account_owner, category, left_count, not_looked_at, online_files, online_folders)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)
+             ON CONFLICT(account_owner, category) DO UPDATE SET left_count = excluded.left_count, not_looked_at = 0,
+                 online_files = excluded.online_files, online_folders = excluded.online_folders",
+            params![owner, category, number(end.left), number(end.online_files), number(end.online_folders)],
+        )?;
+        Ok(())
+    }
+
+    /// A pass of `category` could not look at the folder. What the pass before it left still waits.
+    pub fn note_backup_not_looked_at(&self, category: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(owner) = owner_key_conn(&conn)? else {
+            return Ok(());
+        };
+        conn.execute(
+            "INSERT INTO backup_pass_marks (account_owner, category, not_looked_at) VALUES (?1, ?2, 1)
+             ON CONFLICT(account_owner, category) DO UPDATE SET not_looked_at = 1",
+            params![owner, category],
+        )?;
+        Ok(())
+    }
+
+    /// How each backup's last pass ended.
+    pub fn backup_pass_ends(&self) -> Result<BTreeMap<String, BackupPassEnd>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(owner) = owner_key_conn(&conn)?.filter(|_| is_updated(&conn).unwrap_or(false)) else {
+            return Ok(BTreeMap::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT category, COALESCE(left_count, 0), not_looked_at, online_files, online_folders
+             FROM backup_pass_marks WHERE account_owner = ?1",
+        )?;
+        let rows = stmt.query_map(params![owner], |row| {
+            let end = BackupPassEnd {
+                left: count(row.get(1)?),
+                not_looked_at: row.get(2)?,
+                online_files: count(row.get(3)?),
+                online_folders: count(row.get(4)?),
+            };
+            Ok((row.get(0)?, end))
+        })?;
+        rows.collect()
+    }
+
+    /// The backups that had a pass, none of which is known to have ended: an older version's, before the first pass of
+    /// this one.
+    pub fn backups_passed_before(&self) -> Result<std::collections::BTreeSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let Some(owner) = owner_key_conn(&conn)? else {
+            return Ok(Default::default());
+        };
+        let not_ended = if is_updated(&conn)? {
+            "AND finished_at_ms IS NULL AND left_count IS NULL"
+        } else {
+            ""
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT category FROM backup_pass_marks
+             WHERE account_owner = ?1 AND last_pass_at_ms IS NOT NULL {not_ended}"
+        ))?;
+        let rows = stmt.query_map(params![owner], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// `category` is read from another folder now: what waits from the old one goes (one being sent is left to end).
+    pub fn drop_waiting_backup_uploads(&self, category: &str) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM operation_queue WHERE origin = 'backup' AND backup_source_key = ?1 AND claim_id IS NULL",
+            params![category],
+        )?;
+        super::reconcile::drop_orphaned_upload_resumes(&tx)?;
+        tx.commit()
+    }
+
     /// When the last pass that was through began (server clock), by backup.
     pub fn backup_finished_at(&self) -> Result<BTreeMap<String, i64>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let Some(owner) = owner_key_conn(&conn)? else {
+        let Some(owner) = owner_key_conn(&conn)?.filter(|_| is_updated(&conn).unwrap_or(false)) else {
             return Ok(BTreeMap::new());
         };
         let mut stmt = conn.prepare(
@@ -280,7 +410,9 @@ impl StateDb {
             return Ok(());
         };
         tx.execute(
-            "UPDATE backup_pass_marks SET finished_at_ms = NULL WHERE account_owner = ?1 AND category = ?2",
+            "UPDATE backup_pass_marks SET finished_at_ms = NULL, left_count = NULL, not_looked_at = 0, online_files = 0,
+                 online_folders = 0
+             WHERE account_owner = ?1 AND category = ?2",
             params![owner, category],
         )?;
         tx.execute(
@@ -310,22 +442,24 @@ impl StateDb {
             let (category, n) = row?;
             waiting.insert(category, n);
         }
-        let mut noted = conn.prepare(
-            "SELECT category, SUM(listed), SUM(listed AND queued), SUM(NOT listed AND NOT queued)
-             FROM backup_failures WHERE account_owner = ?1 GROUP BY category",
-        )?;
-        let rows = noted.query_map(params![owner], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (category, listed, listed_in_queue, waits_for_a_pass) = row?;
-            *waiting.entry(category.clone()).or_default() += waits_for_a_pass - listed_in_queue;
-            failed.insert(category, listed);
+        if is_updated(&conn)? {
+            let mut noted = conn.prepare(
+                "SELECT category, SUM(listed), SUM(listed AND queued), SUM(NOT listed AND NOT queued)
+                 FROM backup_failures WHERE account_owner = ?1 GROUP BY category",
+            )?;
+            let rows = noted.query_map(params![owner], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (category, listed, listed_in_queue, waits_for_a_pass) = row?;
+                *waiting.entry(category.clone()).or_default() += waits_for_a_pass - listed_in_queue;
+                failed.insert(category, listed);
+            }
         }
         let mut counts: BTreeMap<String, BackupUploadCounts> = BTreeMap::new();
         for (category, n) in waiting {
@@ -340,7 +474,7 @@ impl StateDb {
     /// The first `limit` files that could not be backed up, by backup and path.
     pub fn backup_failures(&self, limit: u32) -> Result<Vec<BackupFailure>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let Some(owner) = owner_key_conn(&conn)? else {
+        let Some(owner) = owner_key_conn(&conn)?.filter(|_| is_updated(&conn).unwrap_or(false)) else {
             return Ok(Vec::new());
         };
         let mut stmt = conn.prepare(
@@ -359,8 +493,8 @@ impl StateDb {
     }
 
     /// "Try again" on one file (`(category, key)`), or on every file that could not be backed up (`None`): its stopped
-    /// upload goes, so the next pass reads the file as it is now and queues it afresh; one that is in the queue already
-    /// is sent at once. The caller asks for that pass. An upload being sent right now is left alone.
+    /// upload goes, so the next pass reads the file as it is now and queues it afresh; one that is in the queue already,
+    /// or that the server has every byte of, is tried at once. The caller asks for that pass. An upload being sent right now is left alone.
     pub fn retry_backup_failures(&self, only: Option<(&str, &str)>) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -368,10 +502,15 @@ impl StateDb {
             return Ok(());
         };
         let stuck = stuck_sql("");
+        let finish = format!(
+            "UPDATE operation_queue SET attempts = 0, next_retry_at = 0, paused_reason = NULL
+             WHERE {stuck} AND {ALL_SENT_SQL} AND "
+        );
         match only {
             Some((category, key)) => {
                 let this = "origin = 'backup' AND claim_id IS NULL AND backup_source_key = ?1
                             AND json_extract(metadata_json, '$.backup.key') = ?2";
+                tx.execute(&format!("{finish} {this}"), params![category, key])?;
                 tx.execute(
                     &format!("DELETE FROM operation_queue WHERE {this} AND {stuck}"),
                     params![category, key],
@@ -386,6 +525,7 @@ impl StateDb {
                 settle_conn(&tx, &owner, category, key)?;
             }
             None => {
+                tx.execute(&format!("{finish} origin = 'backup' AND claim_id IS NULL"), [])?;
                 tx.execute(
                     &format!("DELETE FROM operation_queue WHERE origin = 'backup' AND claim_id IS NULL AND {stuck}"),
                     [],

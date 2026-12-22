@@ -8,19 +8,22 @@
 //!
 //! Logs carry counts and categories, never paths or names.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use beebeeb_backup::PassReport;
-use beebeeb_core::backup::PassBudget;
+use beebeeb_core::backup::{PassBudget, SkipReason, normalize_key};
 use beebeeb_types::backup::Category;
 
 use crate::engine_bridge::EngineBridge;
 
 /// A full pass of every folder that is on.
 pub const FULL_PASS_EVERY: Duration = Duration::from_secs(10 * 60);
+/// A check that failed (no connection) is tried again after this.
+const CHECK_RETRY: Duration = Duration::from_secs(60);
 /// How long a source must be quiet after a change before its pass runs.
 pub const DEBOUNCE: Duration = Duration::from_secs(5);
 /// What one pass of one folder may queue (core plans a prefix in key order; the next pass takes the rest).
@@ -49,12 +52,7 @@ pub fn clear_pass_flags() {
     super::tree_cache::clear();
     PASS_RUNNING.store(0, Ordering::SeqCst);
     RUN_NOW.store(0, Ordering::SeqCst);
-    if let Ok(mut ends) = PASS_END.lock() {
-        ends.clear();
-    }
-    if let Ok(mut counts) = NOT_LOCAL.lock() {
-        counts.clear();
-    }
+    super::nothing_unanswered();
 }
 
 /// Holds [`PASS_RUNNING`] while a pass runs; cleared on drop, so a pass that ends early or is cancelled never leaves
@@ -93,50 +91,10 @@ pub fn pass_requested() -> bool {
     RUN_NOW.load(Ordering::SeqCst) == epoch()
 }
 
-/// The last pass's count of items whose bytes are not on this device (`NotLocal`), per category: the follow-up note
-/// of a folder backed up from OneDrive (Amendment 9). In memory: the next pass after a restart sets it again.
-static NOT_LOCAL: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// The last pass's `NotLocal` count of the category `key`, if a pass ran since the app started.
-pub fn not_local_count(key: &str) -> Option<u64> {
-    NOT_LOCAL.lock().ok().and_then(|counts| counts.get(key).copied())
-}
-
-/// How the last pass of a backup ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassEnd {
-    /// It could not run, or did not finish: the folder was not looked at as a whole.
-    Failed,
-    /// It queued what fits in one pass; this many files wait for the next one.
-    More(u64),
-    /// Every file it found is backed up, queued, or on the list of what could not be backed up.
-    Through,
-}
-
-/// [`PassEnd`] per category, for whoever is signed in now ([`clear_pass_flags`] empties it).
-static PASS_END: Mutex<std::collections::BTreeMap<String, PassEnd>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// How the last pass of the category `key` ended, if one ran since the app started.
-pub fn pass_end(key: &str) -> Option<PassEnd> {
-    PASS_END.lock().ok().and_then(|ends| ends.get(key).copied())
-}
-
-/// The categories a pass ended for since the app started.
-pub fn pass_ends() -> Vec<String> {
-    PASS_END.lock().map(|ends| ends.keys().cloned().collect()).unwrap_or_default()
-}
-
-fn note_pass_end(key: &str, end: PassEnd) {
-    if let Ok(mut ends) = PASS_END.lock() {
-        ends.insert(key.to_string(), end);
-    }
-}
-
-fn end_of(pass: &PassReport) -> PassEnd {
-    match pass.deferred + pass.deferred_unknown {
-        0 => PassEnd::Through,
-        left => PassEnd::More(left as u64),
-    }
+/// The files a pass found and left for the next one. 0: every file it found is backed up, queued, or on the list of
+/// what could not be backed up.
+fn left_of(pass: &PassReport) -> u64 {
+    (pass.deferred + pass.deferred_unknown) as u64
 }
 
 /// One folder this device backs up now and where it is read from.
@@ -336,12 +294,14 @@ impl BackupScheduler {
         super::stop::set_check_failed(false);
         let asked_in = epoch();
         // Only for the sign-in it ran in: a pass that ends late says nothing about the next one's folders.
-        let note_end = |category: &Category, end: PassEnd| {
-            if epoch() == asked_in {
-                note_pass_end(&category.key(), end);
+        let not_looked_at = |category: &Category| {
+            if epoch() == asked_in
+                && let Err(error) = bridge.db().note_backup_not_looked_at(&category.key())
+            {
+                tracing::warn!(category = %category.key(), %error, "backup: a pass that did not run was not noted");
             }
         };
-        let not_run = || sources.iter().for_each(|source| note_end(&source.category, PassEnd::Failed));
+        let not_run = || sources.iter().for_each(|source| not_looked_at(&source.category));
         let layout = match bridge.db().backup_layout() {
             Ok(Some(layout)) => layout,
             Ok(None) => {
@@ -371,10 +331,16 @@ impl BackupScheduler {
         if report.passes.is_empty() {
             not_run();
         }
-        for (category, pass) in &report.passes {
-            note_end(category, pass.as_ref().map_or(PassEnd::Failed, end_of));
-        }
+        report
+            .passes
+            .iter()
+            .filter(|(_, pass)| pass.is_err())
+            .for_each(|(category, _)| not_looked_at(category));
         drop(running);
+        // Beebeeb could not be asked: tried again soon, so a backup goes on when the connection is back.
+        if report.check_failed {
+            self.last_full = now.checked_sub(FULL_PASS_EVERY - CHECK_RETRY);
+        }
         super::stop::set_check_failed(report.check_failed);
         self.note_passes(&report);
         Some(report)
@@ -570,39 +536,20 @@ pub async fn run_passes_with_digests(
             }
         }
         // LD-127: build output, caches and VCS internals are skipped by default (counted by the walk, not uploaded).
-        let (exclude, unread) = {
-            let (root, mut all) = (source.path.clone(), exclude.clone());
-            let left_out = all.clone();
-            let key = category.key();
-            // One walk per pass: a scan made in the last minutes is reused; core's walk is the pass's own.
-            super::skips::sync_overrides(bridge.db(), &root); // LD-142: "back this up anyway" survives a restart
-            let scan_key = key.clone();
-            let scanned = tokio::task::spawn_blocking(move || {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                super::skips::scan_for_pass(&scan_key, &root, home.as_deref(), &left_out)
-            })
-            .await
-            .ok();
-            // A failed scan keeps the last known skips; with none known the pass does not run.
-            let known = match scanned {
-                Some((known, fresh)) => {
-                    if let (true, Some((scan, skipped))) = (fresh, &known) {
-                        super::stats::record_and_persist(bridge.db(), &key, scan.into()); // LD-130/133: the card's numbers
-                        super::stats::record_skipped(&key, skipped.clone());
-                    }
-                    known
-                }
-                None => super::skips::skips_for_pass(&key, None),
-            };
-            let Some((scan, _)) = known else {
-                tracing::warn!(category = %key, "backup: the scan failed and no skips are known; no pass");
-                report.passes.push((category, Err("folder scan failed".into())));
-                continue;
-            };
-            tracing::info!(category = %key, skipped_folders = scan.skips.len(), "backup: default skips");
-            all.extend(scan.skips);
-            (all, scan.unread)
+        super::skips::sync_overrides(bridge.db(), &source.path); // LD-142: "back this up anyway" survives a restart
+        let Some((scan, fresh)) = scan_of(bridge, &category, &source.path, &exclude).await else {
+            tracing::warn!(category = %category.key(), "backup: the scan failed and no skips are known; no pass");
+            report.passes.push((category, Err("folder scan failed".into())));
+            continue;
         };
+        if scan.not_here {
+            tracing::warn!(category = %category.key(), "backup: the folder is not on this device; no pass");
+            report.passes.push((category, Err("folder not on this device".into())));
+            continue;
+        }
+        tracing::info!(category = %category.key(), skipped_folders = scan.skips.len(), "backup: default skips");
+        let left_out = exclude.clone();
+        let exclude: Vec<PathBuf> = left_out.iter().chain(&scan.skips).cloned().collect();
         let began_at_ms = chrono::Utc::now().timestamp_millis();
         if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {
             tracing::warn!(category = %category.key(), %error, "backup: records not rebuilt; the pass plans without them");
@@ -621,19 +568,28 @@ pub async fn run_passes_with_digests(
             Err(error) => tracing::warn!(category = %category.key(), %error, "backup: pass failed"),
         }
         if let Ok(done) = &pass {
-            let not_local = done
-                .skipped
-                .get(&beebeeb_core::backup::SkipReason::NotLocal)
-                .copied()
-                .unwrap_or(0);
-            if let Ok(mut counts) = NOT_LOCAL.lock() {
-                counts.insert(category.key(), not_local as u64);
+            let mut scan = scan;
+            let mut could_not = could_not_back_up(&source.path, &scan.unread, done);
+            // The walk met more it could not read than a scan of some minutes ago names: look again, so it is listed.
+            let unreadable = done.skipped.get(&SkipReason::Unreadable).copied().unwrap_or(0);
+            if !fresh && unreadable > could_not.len() {
+                super::skips::forget_scan(&category.key());
+                if let Some((again, true)) = scan_of(bridge, &category, &source.path, &left_out).await {
+                    scan = again;
+                    could_not = could_not_back_up(&source.path, &scan.unread, done);
+                }
             }
+            let went_online_only = done.held_back.iter().filter(|(_, reason)| *reason == SkipReason::NotLocal);
+            let end = crate::state_db::BackupPassEnd {
+                left: left_of(done),
+                not_looked_at: false,
+                online_files: scan.online_files + went_online_only.count() as u64,
+                online_folders: scan.online_folders,
+            };
             // The page's "last backup" is noted here, once the pass is through, never before the folder was looked at.
             // The time is the check's at its start: what changed after that is the next pass's.
-            let could_not = could_not_back_up(&source.path, &unread, done);
             let checked = check.as_ref().map(|check| check.server_now_ms);
-            if let Err(error) = note_outcome(bridge, &category, done, &could_not, checked, began_at_ms) {
+            if let Err(error) = note_outcome(bridge, &category, done, &end, &could_not, checked, began_at_ms) {
                 tracing::warn!(category = %category.key(), %error, "backup: what the pass left was not noted");
             }
         }
@@ -646,8 +602,58 @@ pub async fn run_passes_with_digests(
     report
 }
 
+/// The pre-scan of `root` (its default skips, what cannot be read, what is not on this device), and whether it was made
+/// now: a scan made in the last minutes is reused, core's walk is the pass's own. A failed scan gives the last known
+/// skips; `None`: none are known, and the pass must not run.
+async fn scan_of(
+    bridge: &Arc<EngineBridge>,
+    category: &Category,
+    root: &Path,
+    left_out: &[PathBuf],
+) -> Option<(super::skips::SourceScan, bool)> {
+    let key = category.key();
+    let (scan_bridge, scan_key, source, left_out) =
+        (Arc::clone(bridge), key.clone(), root.to_path_buf(), left_out.to_vec());
+    let scanned = tokio::task::spawn_blocking(move || {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        // Read only once something is not on this device: the keys of what is backed up (a folder's: what is in it).
+        let copies = std::cell::OnceCell::new();
+        let has_copy = |inside: &Path| {
+            let key = key_of(inside);
+            let copies: &BTreeSet<String> = copies.get_or_init(|| {
+                let records = scan_bridge.db().backup_records(&scan_key).unwrap_or_default();
+                records.iter().map(|record| normalize_key(&record.key)).collect()
+            });
+            let below = format!("{key}/");
+            copies.contains(&key) || copies.range(below.clone()..).next().is_some_and(|next| next.starts_with(&below))
+        };
+        super::skips::scan_for_pass(&scan_key, &source, home.as_deref(), &left_out, &has_copy)
+    })
+    .await;
+    match scanned {
+        Ok((known, fresh)) => {
+            let (scan, skipped) = known?;
+            if fresh {
+                super::stats::record_and_persist(bridge.db(), &key, (&scan).into()); // LD-130/133: the card's numbers
+                super::stats::record_skipped(&key, skipped);
+            }
+            Some((scan, fresh))
+        }
+        Err(_) => {
+            let (scan, _) = super::skips::skips_for_pass(&key, None).filter(|(scan, _)| scan.is_of(root))?;
+            Some((scan, false))
+        }
+    }
+}
+
+/// A path inside a backed-up folder as a record's key.
+fn key_of(inside: &Path) -> String {
+    let parts: Vec<_> = inside.iter().map(|part| part.to_string_lossy()).collect();
+    normalize_key(&parts.join("/"))
+}
+
 /// What this pass could not back up, by its path inside the folder: the files it could not read at the handoff, and the
-/// folders it could not go into. A file that is not on this device is counted apart ([`not_local_count`]).
+/// folders it could not go into. What is not on this device is counted apart (`BackupPassEnd`).
 fn could_not_back_up(
     root: &Path,
     unread: &[(PathBuf, &'static str)],
@@ -662,7 +668,7 @@ fn could_not_back_up(
     let files = done
         .held_back
         .iter()
-        .filter(|(_, reason)| *reason == beebeeb_core::backup::SkipReason::Unreadable)
+        .filter(|(_, reason)| *reason == SkipReason::Unreadable)
         .map(|(key, _)| (key.clone(), "unreadable"));
     folders.chain(files).collect()
 }
@@ -672,14 +678,16 @@ fn note_outcome(
     bridge: &EngineBridge,
     category: &Category,
     done: &PassReport,
+    end: &crate::state_db::BackupPassEnd,
     could_not: &[(String, &'static str)],
     checked_at_ms: Option<i64>,
     began_at_ms: i64,
 ) -> rusqlite::Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     bridge.db().note_backup_failures(&category.key(), could_not, now)?;
+    bridge.db().note_backup_pass_ran(&category.key(), end)?;
     match checked_at_ms {
-        Some(checked) if done.turned_off.is_none() && end_of(done) == PassEnd::Through => {
+        Some(checked) if done.turned_off.is_none() && end.left == 0 => {
             bridge.db().finish_backup_pass(&category.key(), checked, began_at_ms)
         }
         _ => Ok(()),

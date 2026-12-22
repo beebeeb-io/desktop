@@ -762,6 +762,7 @@ impl StateDb {
         tx.execute(
             "INSERT INTO backup_pass_marks (account_owner, category, last_pass_at_ms, setup_at_ms) VALUES (?1, ?2, NULL, ?3)
              ON CONFLICT(account_owner, category) DO UPDATE SET last_pass_at_ms = NULL, finished_at_ms = NULL,
+                 left_count = NULL, not_looked_at = 0, online_files = 0, online_folders = 0,
                  setup_at_ms = excluded.setup_at_ms",
             params![owner, category, setup_at_ms],
         )?;

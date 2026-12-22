@@ -50,6 +50,7 @@ fn the_six_known_folders_read_their_switch_their_stop_and_their_last_pass() {
             reason: "unknown".into(),
             at_ms: 5,
         }],
+        ..StateRead::default()
     };
     let enabled = vec!["documents".to_string(), "desktop".to_string()];
     let counted = std::cell::RefCell::new(Vec::new());

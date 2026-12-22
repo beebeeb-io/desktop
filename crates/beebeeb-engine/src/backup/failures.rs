@@ -18,11 +18,16 @@ pub fn words(reason: &str, detail: Option<&str>) -> &'static str {
         "quota" => "there isn't enough space in your Beebeeb",
         "permission" => "this account may not add files to this backup",
         "key_replaced" => "it was made ready with an earlier key of your account",
-        super::skips::UNREAD_FOLDER => concat!(device_word_cap!(), " doesn't let Beebeeb open this folder"),
-        super::skips::TOO_DEEP => "it is inside too many folders",
+        super::skips::UNREAD_FOLDER => concat!(device_word_cap!(), " doesn't let Beebeeb open this folder, so nothing in it is backed up"),
+        super::skips::TOO_DEEP => "it is inside too many folders, so nothing in it is backed up",
         "gave_up" => gave_up(detail),
         _ => "it didn't upload",
     }
+}
+
+/// `reason` is about a folder with all that is in it, never one file.
+pub fn is_folder(reason: &str) -> bool {
+    matches!(reason, super::skips::UNREAD_FOLDER | super::skips::TOO_DEEP)
 }
 
 fn gave_up(detail: Option<&str>) -> &'static str {

@@ -199,6 +199,8 @@ pub fn chosen_sources(
 pub struct SourcesRead {
     pub sources: Vec<super::scheduler::BackupSource>,
     pub newly_asked: Vec<String>,
+    /// How many switched-on folders are not backed up until the person says which one to read.
+    pub waiting: u32,
 }
 
 /// The folders this device backs up now, from the settings' switched-on keys, each with where it is read from.
@@ -247,6 +249,7 @@ pub fn backup_sources_with(
                 read.sources.push(super::scheduler::BackupSource { category, path });
             }
             SourceResolution::Waiting { default, moved } => {
+                read.waiting += 1;
                 let Some(db) = questions else {
                     continue;
                 };

@@ -10,8 +10,8 @@
 //! Unchanged: one way. Nothing is ever written into OneDrive's folder, and an online-only file there is never read
 //! (core's walk reports it `NotLocal`, rule 8), so nothing is downloaded.
 //!
-//! The words are desktop's until core's screen model has them (the amendment puts the question and its follow-up
-//! note in core; core v0.2.1 has neither): [`question`] and [`not_local_note`].
+//! The words are desktop's until core's screen model has them (the amendment puts the question in core; core v0.2.1
+//! has none): [`question`].
 
 use std::path::{Path, PathBuf};
 
@@ -79,63 +79,6 @@ pub fn known_folder_paths(key: &str) -> KnownFolderPaths {
     }
 }
 
-/// What the Backups card shows for one known folder.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FolderView {
-    /// Where it is backed up from (the default location while the question is open).
-    pub source_path: Option<PathBuf>,
-    /// `source_path` is the default location (counted for the card; OneDrive's folder never is).
-    pub reads_default: bool,
-    pub moved: MovedFolder,
-}
-
-/// The card's fields for a folder OneDrive moved (all `None` for one it did not).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct MovedFolder {
-    /// Where the folder is now.
-    pub moved_path: Option<String>,
-    /// It is under one of OneDrive's folders (Known Folder Move); else the person or a policy moved it.
-    pub moved_by_onedrive: bool,
-    pub source_choice: Option<KnownFolderSource>,
-    /// While the folder is on and unanswered: it is not backed up until then.
-    pub question: Option<String>,
-    /// After a pass of OneDrive's folder that left online-only items out.
-    pub note: Option<String>,
-}
-
-/// [`FolderView`] of the known folder `key` on this device.
-pub fn folder_view(key: &str, display_name: &str, enabled: bool, choice: Option<KnownFolderSource>) -> FolderView {
-    let paths = known_folder_paths(key);
-    let moved = is_moved(&paths);
-    let by_onedrive = paths.current.as_deref().is_some_and(moved_by_onedrive);
-    let (source_path, question) = match resolve(&paths, choice) {
-        SourceResolution::Read(path) => (Some(path), None),
-        SourceResolution::Waiting { default, moved } => (
-            Some(default.clone()),
-            enabled.then(|| question(display_name, &default, &moved, by_onedrive)),
-        ),
-        SourceResolution::Unavailable => (None, None),
-    };
-    let note = (moved && choice == Some(KnownFolderSource::OneDrive))
-        .then(|| super::scheduler::not_local_count(key))
-        .flatten()
-        .filter(|count| *count > 0)
-        .map(not_local_note);
-    FolderView {
-        reads_default: source_path.is_some() && source_path == paths.default,
-        source_path,
-        moved: MovedFolder {
-            moved_path: moved
-                .then(|| paths.current.as_ref().map(|p| p.to_string_lossy().into_owned()))
-                .flatten(),
-            moved_by_onedrive: moved && by_onedrive,
-            source_choice: moved.then_some(choice).flatten(),
-            question,
-            note,
-        },
-    }
-}
-
 /// Whether `current` lies in one of OneDrive's folders (`%OneDrive%`, `%OneDriveConsumer%`, `%OneDriveCommercial%`):
 /// Known Folder Move. A folder moved anywhere else was moved by the person or a policy, and the words say so (review
 /// 2026-11-07); the question is the same.
@@ -162,14 +105,6 @@ pub fn question(display_name: &str, default: &Path, moved: &Path, by_onedrive: b
             moved.display(),
             default.display()
         )
-    }
-}
-
-/// The follow-up note once OneDrive's folder is backed up and some of it is only in OneDrive.
-pub fn not_local_note(count: u64) -> String {
-    match count {
-        1 => "1 file is online-only in OneDrive and wasn't backed up.".to_string(),
-        n => format!("{n} files are online-only in OneDrive and weren't backed up."),
     }
 }
 
