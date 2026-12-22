@@ -170,6 +170,25 @@ pub struct TransferLoopOutcome {
     /// Task 2054 (drive-complete-100): uploads the server refused with `409 region_unavailable_strict` this pass. Each
     /// file stays queued and is tried again on the normal backoff; the person is told the country.
     pub storage_country_refusals: Vec<StorageCountryRefusal>,
+    /// The server refused the account for longer than a pause (a ban, or a wait above a minute): the step starts
+    /// nothing more.
+    pub refused_for_now: bool,
+}
+
+impl TransferLoopOutcome {
+    /// Take in what one change of the step came to.
+    pub(super) fn absorb(&mut self, one: Self) {
+        self.completed_op_ids.extend(one.completed_op_ids);
+        self.retried_op_ids.extend(one.retried_op_ids);
+        self.paused_op_ids.extend(one.paused_op_ids);
+        self.invalidated_item_ids.extend(one.invalidated_item_ids);
+        self.post_complete_errors.extend(one.post_complete_errors);
+        self.link_failed |= one.link_failed;
+        self.session_refused |= one.session_refused;
+        self.account_refused |= one.account_refused;
+        self.storage_country_refusals.extend(one.storage_country_refusals);
+        self.refused_for_now |= one.refused_for_now;
+    }
 }
 
 /// One queued upload refused because the person's storage country cannot take new files now.
@@ -271,75 +290,6 @@ pub(super) enum ThumbnailWait {
 impl ThumbnailWait {
     pub(super) fn is_waiting(self) -> bool {
         matches!(self, ThumbnailWait::Waiting)
-    }
-}
-
-/// The due work of one pass, in due order. It lists again only after a folder create of the pass landed (D7, at most
-/// `DUE_LISTINGS_PER_PASS` listings in all) or after an upload of the pass landed (at most `DUE_LISTINGS_AFTER_UPLOAD`),
-/// and an op listed earlier in the pass is not run again in it.
-pub(super) struct DueOperations {
-    pub(super) queue: VecDeque<PendingOperation>,
-    pub(super) listed: HashSet<String>,
-    pub(super) listings: usize,
-    pub(super) folder_landed: bool,
-    pub(super) upload_landed: bool,
-    /// When the pass began: a later listing asks at the time it is made ([`Self::present`]).
-    pub(super) began: std::time::Instant,
-}
-
-impl DueOperations {
-    pub(super) fn new(operations: Vec<PendingOperation>) -> Self {
-        Self {
-            listed: operations.iter().map(|op| op.op_id.clone()).collect(),
-            queue: operations.into(),
-            listings: 1,
-            folder_landed: false,
-            upload_landed: false,
-            began: std::time::Instant::now(),
-        }
-    }
-
-    /// A folder create of this pass landed: the changes that waited for it may be due now.
-    pub(super) fn folder_landed(&mut self) {
-        self.folder_landed = true;
-    }
-
-    /// An upload of this pass landed. A save of the same file queued behind it while it was sent (it was not in this
-    /// pass's list, or it was and could only wait) is due from this landing on: without another listing it waited
-    /// for the next tick, half a minute for a second Ctrl+S (drive-complete win-04).
-    pub(super) fn upload_landed(&mut self) {
-        self.upload_landed = true;
-    }
-
-    fn lists_again(&self) -> bool {
-        (self.folder_landed && self.listings < DUE_LISTINGS_PER_PASS)
-            || (self.upload_landed && self.listings < DUE_LISTINGS_AFTER_UPLOAD)
-    }
-
-    /// The time a later listing of the pass asks at: `now` is the second the pass began in, and a pass that sends
-    /// an upload takes seconds. A save queued meanwhile is due from its own, later, second: asked at `now` it was
-    /// not listed, and waited for the next tick, half a minute (drive-complete win-04, the Windows test machine: the save typed a
-    /// second after the one before it landed 33 s late). So: `now`, moved on by what the pass took, and one second
-    /// more for the part of its second that `now` left out (never behind the present; a retry time may be met up to
-    /// a second early).
-    fn present(&self, now: i64) -> i64 {
-        let took = i64::try_from(self.began.elapsed().as_secs()).unwrap_or(i64::MAX);
-        now.saturating_add(took).saturating_add(1)
-    }
-
-    pub(super) fn next(&mut self, db: &StateDb, now: i64) -> Result<Option<PendingOperation>, EngineError> {
-        while self.queue.is_empty() && self.lists_again() {
-            (self.folder_landed, self.upload_landed) = (false, false);
-            self.listings += 1;
-            let present = self.present(now);
-            let listed = &mut self.listed;
-            self.queue = db
-                .list_due_operations(present)?
-                .into_iter()
-                .filter(|op| listed.insert(op.op_id.clone()))
-                .collect();
-        }
-        Ok(self.queue.pop_front())
     }
 }
 
@@ -1007,53 +957,6 @@ pub(super) enum RowSource {
     /// op rows are always applied. Re-applying an op after a crash before the
     /// cursor persisted is idempotent: ops replay in order to the same state.
     Op,
-}
-
-#[cfg(test)]
-mod due_operations_tests {
-    use super::*;
-
-    fn upload(op_id: &str, queued_at: i64) -> PendingOperation {
-        PendingOperation {
-            op_id: op_id.into(),
-            kind: OperationKind::UploadVersion,
-            file_id: Some("04d0e000-0000-4000-8000-000000000001".into()),
-            parent_id: None,
-            target_path: None,
-            metadata_json: None,
-            payload_path: None,
-            base_version: None,
-            base_object_version_id: None,
-            attempts: 0,
-            max_attempts: 5,
-            next_retry_at: queued_at,
-            last_error: None,
-            backup_source_key: None,
-            created_at: queued_at,
-            updated_at: queued_at,
-        }
-    }
-
-    /// Drive-complete win-04: a save queued while the pass sent the save before it is listed when that one lands,
-    /// though its second is later than the one the pass began in; a change whose retry time is still ahead is not.
-    #[test]
-    fn due_operations_list_a_save_queued_while_the_pass_sent_the_one_before_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = StateDb::open(dir.path().join("state.db")).unwrap();
-        let now = 1_000;
-        db.enqueue_operation(&upload("first", now)).unwrap();
-        let mut due = DueOperations::new(db.list_due_operations(now).unwrap());
-        assert_eq!(due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(), Some("first"));
-        // The pass sent "first" for three seconds; meanwhile a second save was queued, and a failed change waits.
-        due.began -= std::time::Duration::from_secs(3);
-        db.enqueue_operation(&upload("second", now + 2)).unwrap();
-        db.enqueue_operation(&upload("waits", now + 60)).unwrap();
-        // Nothing landed: the pass does not list again.
-        assert!(due.next(&db, now).unwrap().is_none());
-        due.upload_landed();
-        assert_eq!(due.next(&db, now).unwrap().map(|op| op.op_id).as_deref(), Some("second"));
-        assert!(due.next(&db, now).unwrap().is_none(), "a retry time that is ahead is not due");
-    }
 }
 
 #[cfg(test)]

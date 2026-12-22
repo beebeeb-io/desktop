@@ -128,6 +128,14 @@ impl ApiClient {
         }
     }
 
+    /// Whether `error` is a policy refusal (a ban, or a wait above a minute): no pause of this client covers it, so a
+    /// caller with more to send stops.
+    pub(crate) fn is_refused_for_now(error: &DesktopApiError) -> bool {
+        matches!(error, DesktopApiError::HttpStatus { status, snippet, .. }
+            if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && is_policy_refusal(body_retry_after(snippet), snippet))
+    }
+
     /// Tests: this client with a shorter 429 pause (`floor` doubling up to `cap`) so a refusal does not cost seconds.
     #[cfg(test)]
     pub(crate) fn with_rate_limits(mut self, floor: Duration, cap: Duration) -> Self {

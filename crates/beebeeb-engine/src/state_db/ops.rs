@@ -40,6 +40,33 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// The id of every queued op, due or not.
+    pub fn operation_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT op_id FROM operation_queue")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+    /// The ops queued since `known` was read, oldest first. A new row always gets a rowid above every row there is, so
+    /// the rows are read from the newest back to the first known one: the cost is the new rows, not the queue, and a
+    /// rowid used a second time (the newest row went) hides nothing.
+    pub fn operations_queued_since(&self, known: &HashSet<String>) -> Result<Vec<PendingOperation>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue ORDER BY rowid DESC"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut new = Vec::new();
+        while let Some(row) = rows.next()? {
+            let op = pending_operation_from_row(row)?;
+            if known.contains(&op.op_id) {
+                break;
+            }
+            new.push(op);
+        }
+        new.reverse();
+        Ok(new)
+    }
     /// Return operations that need user-visible review. This is broader
     /// than the retry worker's "due now" view: terminal failures whose
     /// attempts hit max_attempts must still appear in the conflict/version

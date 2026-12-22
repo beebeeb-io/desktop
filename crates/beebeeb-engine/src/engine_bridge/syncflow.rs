@@ -2,20 +2,6 @@
 
 use super::*;
 
-/// How many times one pass of `process_due_operations` may list its due work. Spec D7 (tasks 1888, 2226): on Windows
-/// and Linux a change in a folder made here is not due until that folder's create landed, so a pass that lands a
-/// folder create lists again for what the landing made due; a new tree up to this many levels deep goes up in one
-/// pass. macOS has no gate and lists once, as before.
-#[cfg(target_os = "macos")]
-pub(super) const DUE_LISTINGS_PER_PASS: usize = 1;
-
-#[cfg(not(target_os = "macos"))]
-pub(super) const DUE_LISTINGS_PER_PASS: usize = 16;
-
-/// How many times one pass may list its due work when uploads of the pass landed (every platform): a save queued
-/// behind an upload of its own file is due the moment that upload lands, and is sent by the pass that landed it.
-pub(super) const DUE_LISTINGS_AFTER_UPLOAD: usize = 16;
-
 pub fn sync_folder_content(
     db: &StateDb,
     file_id: &str,
