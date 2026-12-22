@@ -203,8 +203,8 @@ const CONTROL_ACK_WAIT: Duration = Duration::from_secs(3);
 /// not answering. Longer than [`CONTROL_ACK_WAIT`], so a "busy" arrives as such.
 const CONTROL_SEND_WAIT: Duration = Duration::from_secs(5);
 
-/// Whom the control channel hands a request to: the window thread, or, before it exists, the list it is handed when
-/// it comes (`run`).
+/// Whom the control channel hands a request to: the window thread, or, before it runs, the list it takes over with its
+/// first turn (`run`).
 #[derive(Default)]
 struct ControlTarget {
     main: Option<rune::AppHandle<State>>,
@@ -233,10 +233,10 @@ fn control_handler(
             let mut target = target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &target.main {
                 Some(main) => main.clone(),
-                // The installer waits for the process to end: it asks again.
-                None if request == control::Request::QuitForUpdate => return Reply::Busy,
                 None => {
-                    if target.waiting.len() < CONTROL_WAITING_MOST && !target.waiting.contains(&request) {
+                    // An installer asks once to quit, then only waits for the process to end: always kept.
+                    let room = target.waiting.len() < CONTROL_WAITING_MOST || request == control::Request::QuitForUpdate;
+                    if room && !target.waiting.contains(&request) {
                         target.waiting.push(request);
                     }
                     drop(target);
@@ -604,12 +604,19 @@ pub fn run() {
             s.shell.start_tray();
             s.shell.start_sync();
         });
-        // From here a later launch's request reaches the window thread; the ones that came before it go first.
-        let mut target = control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for request in std::mem::take(&mut target.waiting) {
-            main.update(move |s, tx| host::on_control(s, request, tx));
-        }
-        target.main = Some(main.clone());
+        // The window thread takes over a later launch's requests itself, in its first turn: until then they wait in the
+        // list and are answered at once, however long the first window takes. The ones that waited go first.
+        let handle = main.clone();
+        main.update(move |s, tx| {
+            let waiting = {
+                let mut target = control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                target.main = Some(handle);
+                std::mem::take(&mut target.waiting)
+            };
+            for request in waiting {
+                host::on_control(s, request, tx);
+            }
+        });
     }
 
     rune::run_windows(move |displays| {
