@@ -124,10 +124,12 @@ mod hydrate;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
+pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
+#[cfg(target_os = "windows")]
+pub(crate) use trashed_place::restore_in_place;
 mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
-pub(crate) use trashed_place::{ParentFolder, trash_landing};
 mod operations;
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.
@@ -320,6 +322,7 @@ mod tests {
     mod upgrade_from_0_8_25;
     // Task 2407 (core 2404): each sync-folder site takes its conflict path on an 8.3 alias (stubbed check; Windows: real names).
     mod name_alias_2407;
+    mod trashed_entries;
     #[cfg(windows)]
     mod name_alias_2407_windows;
     // Task 2530: the ways out of a parked upload beyond the stale base.

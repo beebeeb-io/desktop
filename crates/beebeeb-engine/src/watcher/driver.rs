@@ -14,13 +14,19 @@ pub enum NotifyEvent {
     /// A file/dir was deleted (`NOTIFY_DELETE_COMPLETION`). Point-in-time — the
     /// op already happened, so no debounce: dispatched immediately.
     /// `by_this_process`: the engine made it (LD-0113: never put back as a protected change).
-    Delete { path: PathBuf, by_this_process: bool },
+    /// `file_id`: the item the placeholder named (0.9.3: a trashed item's leftover can hold a live item's path).
+    Delete {
+        path: PathBuf,
+        file_id: Option<String>,
+        by_this_process: bool,
+    },
     /// A file/dir was renamed or moved (`NOTIFY_RENAME_COMPLETION`). `source`
     /// is the old absolute path, `target` the new absolute path. Point-in-time,
     /// dispatched immediately.
     Rename {
         source: PathBuf,
         target: PathBuf,
+        file_id: Option<String>,
         by_this_process: bool,
     },
 }
@@ -111,7 +117,7 @@ pub(super) async fn debounce_loop(
                         // Debounce: record/refresh the settle timer for this path.
                         pending.insert(path, Instant::now());
                     }
-                    Some(NotifyEvent::Delete { path, by_this_process }) => {
+                    Some(NotifyEvent::Delete { path, file_id, by_this_process }) => {
                         // The file is already gone — handle immediately. Drop any
                         // pending close-completion for the same path so a stale
                         // settle doesn't try to upload a now-deleted file.
@@ -124,15 +130,17 @@ pub(super) async fn debounce_loop(
                         if take_engine_delete_suppressed(&path) {
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
-                            handle_delete_with(&bridge, &sync_root, &path, None, ProtectionCheck::unless(by_this_process)).await;
+                            let check = ProtectionCheck::unless(by_this_process);
+                            handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check).await;
                         }
                     }
-                    Some(NotifyEvent::Rename { source, target, by_this_process }) => {
+                    Some(NotifyEvent::Rename { source, target, file_id, by_this_process }) => {
                         // A rename invalidates a pending close-completion for the
                         // OLD path; the NEW path's close (if any) will arrive on
                         // its own event.
                         pending.remove(&source);
-                        handle_rename_with(&bridge, &sync_root, &source, &target, None, ProtectionCheck::unless(by_this_process)).await;
+                        let check = ProtectionCheck::unless(by_this_process);
+                        handle_rename_with(&bridge, &sync_root, &source, &target, file_id.as_deref(), check).await;
                     }
                     // Sender dropped (handle gone) — exit.
                     None => break,

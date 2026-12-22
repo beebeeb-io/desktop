@@ -1608,6 +1608,7 @@ fn apply_snapshot_rows(
     }
 
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    bridge.db().trash_list_applied()?;
     Ok(applied)
 }
 
@@ -1870,6 +1871,7 @@ pub(super) fn apply_sync_op(
                 // no duplicate change rows) — otherwise prune_absent's
                 // immediate-parent protection cannot cover grandchildren and
                 // they drop out of the trash view.
+                let _landing = trash_landing();
                 let marked = bridge.db().mark_subtree_trashing(id)?;
                 remove_pruned_placeholders(bridge.db(), sync_root, &marked);
                 applied.extend(marked.iter().map(|row| row.file_id.clone()));
@@ -1879,6 +1881,7 @@ pub(super) fn apply_sync_op(
                 // on-disk placeholders exactly as the delete path did (the
                 // item is hidden locally — that part of 0802 stands), and
                 // report the ids so the working-set signal fires.
+                let _landing = trash_landing();
                 let marked = bridge.db().mark_subtree_trashing(id)?;
                 remove_pruned_placeholders(bridge.db(), sync_root, &marked);
                 applied.push(id.to_string());
@@ -1906,6 +1909,7 @@ pub(super) fn apply_sync_op(
                 // The item is GONE server-side (irreversible): drop the row —
                 // Trashing rows leave the trash view, live rows leave the tree
                 // (unchanged 0806 behavior for a live row).
+                let _landing = trash_landing();
                 let removed = bridge.db().delete_file_subtree(id)?;
                 remove_pruned_placeholders(bridge.db(), sync_root, &removed);
                 applied.push(id.to_string());
@@ -1945,6 +1949,7 @@ pub(super) fn apply_sync_op(
                 // design, so it can never repair the descendants (they would
                 // linger in the Trash view; direct children even become
                 // top-level trash entries after the parent leaves).
+                let _landing = trash_landing();
                 let flipped = bridge.db().untrash_subtree(id)?;
                 remove_pruned_placeholders(bridge.db(), sync_root, &flipped);
                 applied.extend(flipped.iter().map(|r| r.file_id.clone()));
