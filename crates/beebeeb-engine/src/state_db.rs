@@ -680,6 +680,9 @@ mod backup_scan_stats;
 // LD-142: "Back this up anyway" overrides, kept across restarts.
 mod backup_skip_overrides;
 pub use backup_scan_stats::BackupScanRow;
+// M12: the change time and digest a backup record holds.
+mod backup_change_time;
+pub use backup_change_time::{BACKUP_FOUND_CHANGED_MS, BackupChangeNote, BackupChangeRow, BackupContentSeen};
 mod test_hooks;
 // Task 2409: the changes "Not sent" counts, one row each.
 mod unsent;

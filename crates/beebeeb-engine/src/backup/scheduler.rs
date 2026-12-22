@@ -127,6 +127,9 @@ pub struct BackupScheduler {
     /// fd-25: the last pass ended with work left (its budget cut it), so the next pass is due at once, not after
     /// [`FULL_PASS_EVERY`]. Cleared when a pass ends with nothing left, and by a pause.
     backlog: bool,
+    /// M12: files changed with their size and date kept.
+    #[cfg(target_os = "windows")]
+    changes: super::change_check::ChangeCheck,
 }
 
 /// fd-25: whether the passes of one tick left work for the next pass: a pass that queued or moved something and
@@ -163,6 +166,8 @@ impl BackupScheduler {
             reconciled: false,
             digests: Arc::default(),
             backlog: false,
+            #[cfg(target_os = "windows")]
+            changes: Default::default(),
         }
     }
 
@@ -170,6 +175,8 @@ impl BackupScheduler {
     /// next pass comes at the normal cadence.
     pub fn pause(&mut self) {
         self.backlog = false;
+        #[cfg(target_os = "windows")]
+        self.changes.stop();
     }
 
     /// fd-25: record what a tick's passes left, so [`BackupScheduler::due`] chains the next pass at once.
@@ -262,7 +269,14 @@ impl BackupScheduler {
         if sources.is_empty() {
             // Nothing is on: a "Back up now" has nothing to run and is not kept for a folder switched on later.
             RUN_NOW.store(0, Ordering::SeqCst);
+            #[cfg(target_os = "windows")]
+            self.changes.stop();
             return None;
+        }
+        // M12: after this run's first pass, on its own thread; a file it finds changed makes a pass due.
+        #[cfg(target_os = "windows")]
+        if self.last_full.is_some() {
+            self.backlog |= self.changes.tick(bridge, sync_root, &sources, now);
         }
         if !self.due(now) {
             return None;
