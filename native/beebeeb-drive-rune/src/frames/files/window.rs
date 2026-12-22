@@ -291,13 +291,13 @@ fn empty_folder(root: bool, t: &Theme) -> El {
         // The board's two sentences: a new account's Files (DW-0114), an empty folder (DW-1106).
         if root {
             concat!(
-                "Add files or photos. They're encrypted on ",
+                "Add files. They're encrypted on ",
                 beebeeb_engine::device_word!(),
                 " before they upload."
             )
         } else {
             concat!(
-                "Add files or photos, and they're encrypted on ",
+                "Add files, and they're encrypted on ",
                 beebeeb_engine::device_word!(),
                 " before they upload."
             )

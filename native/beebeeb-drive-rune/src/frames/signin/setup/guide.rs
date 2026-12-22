@@ -51,7 +51,7 @@ pub const TRAY_TEXT: &str = "Windows puts a new icon under ^ at first. Drag the 
 
 /// The words of the five tips (DW-0301 to DW-0305).
 pub const TIPS: [&str; 5] = [
-    concat!("Add files and photos here. They're encrypted before they upload. You can also drop files from ", beebeeb_engine::file_manager!(), "."),
+    concat!("Add files here. They're encrypted before they upload. You can also drop files from ", beebeeb_engine::file_manager!(), "."),
     concat!("Right-click a file to share it, move it or keep it on ", beebeeb_engine::device_word!(), "."),
     "Files and folders you've shared, or that others shared with you.",
     "Photos your iPhone and iPad backed up. New ones arrive on their own.",

@@ -65,7 +65,7 @@ pub fn detail_pane(item: Option<&DriveItem>, t: &Theme) -> El {
                         .mt(2.0),
                 ),
         )
-        .child(encrypted_badge(t))
+        .child(encrypted_badge(is_picture(&item.name), t))
         // The board's sample facts for the selected file.
         .child(
             col()
@@ -148,8 +148,13 @@ pub fn page_preview(t: &Theme) -> El {
     page
 }
 
-/// The encryption mark (`.mk-enc`): one of the two Amber things in the window.
-pub fn encrypted_badge(t: &Theme) -> El {
+/// Whether a name says a picture: the words about one speak of its file, no wider.
+pub fn is_picture(name: &str) -> bool {
+    beebeeb_engine::drive_v2::model::mime_for_name(name).is_some_and(|mime| mime.starts_with("image/"))
+}
+
+/// The encryption mark (`.mk-enc`): one of the two Amber things in the window. `picture`: see [`is_picture`].
+pub fn encrypted_badge(picture: bool, t: &Theme) -> El {
     row()
         .key("encrypted-badge")
         .self_start()
@@ -163,7 +168,11 @@ pub fn encrypted_badge(t: &Theme) -> El {
         .child(kit::glyph("lock-icon", &icons::LOCK, 13.0, t.accent_deep))
         .child(kit::label(
             "encrypted-text",
-            "End-to-end encrypted",
+            if picture {
+                "File end-to-end encrypted"
+            } else {
+                "End-to-end encrypted"
+            },
             type_::BODY_SEMI.lh(16.0),
             t.accent_deep,
         ))
