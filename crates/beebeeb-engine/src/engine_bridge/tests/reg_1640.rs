@@ -1450,7 +1450,7 @@ async fn regression_1640_dehydrating_or_moving_a_file_keeps_what_it_held() {
         db.record_local_baseline(id, 2, "agreed").unwrap();
     }
     db.set_status("by-status", FileStatus::CloudOnly).unwrap();
-    db.mark_cloud_only_after_dehydrate(&["by-free-up".to_string()], 5)
+    db.mark_cloud_only_after_dehydrate(&["by-free-up".to_string()])
         .unwrap();
     for id in ["by-status", "by-free-up"] {
         let contract = db.get_file_contract_state(id).unwrap().unwrap();

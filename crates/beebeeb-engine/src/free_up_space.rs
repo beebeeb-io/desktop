@@ -615,8 +615,7 @@ fn dehydrate_these(
     }
 
     // Mark cloud_only ONLY for the files we actually dehydrated.
-    let now = now_unix_seconds();
-    if let Err(e) = db.mark_cloud_only_after_dehydrate(&dehydrated_ids, now) {
+    if let Err(e) = db.mark_cloud_only_after_dehydrate(&dehydrated_ids) {
         tracing::warn!(error = %e, "free_up_space: could not mark dehydrated files cloud_only");
     }
 

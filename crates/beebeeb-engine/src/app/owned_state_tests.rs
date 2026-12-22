@@ -531,7 +531,7 @@ fn frees<'a>(db: &'a StateDb, these: &'a [&'a str]) -> impl FnOnce(Vec<(String, 
             .map(|(id, _, _)| id)
             .filter(|id| these.contains(&id.as_str()))
             .collect();
-        db.mark_cloud_only_after_dehydrate(&freed, 2).unwrap();
+        db.mark_cloud_only_after_dehydrate(&freed).unwrap();
     }
 }
 
