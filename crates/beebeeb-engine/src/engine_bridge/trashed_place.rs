@@ -297,6 +297,13 @@ impl EngineBridge {
         let [file_id] = deleted[..] else {
             return Ok(None);
         };
+        // A delete that was tried and failed can be hours old (no connection): other bytes written there since are a new
+        // file, the same ones are the file put back.
+        if self.db.trash_was_tried(file_id)?
+            && !matches!(sync_folder_content(&self.db, file_id, path, None)?, SyncFolderContent::Agreed)
+        {
+            return Ok(None);
+        }
         if !self.can_be_its_edit(file_id, path)? || !self.db.undo_unsent_trash(file_id, &HashSet::from([file_id.to_string()]))? {
             return Ok(None);
         }
@@ -315,7 +322,8 @@ impl EngineBridge {
     }
 
     /// 0.9.4: the placeholder at `path` (or a folder that was none yet, by its file id) is an item that was deleted here,
-    /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a folder's with what went with it. `true`: it is.
+    /// and its trash still waits: Ctrl+Z, or a restore from the Recycle Bin. The delete is taken back, a
+    /// folder's with what went with it. `true`: it is.
     pub(crate) fn undo_delete_at(&self, sync_root: &Path, path: &Path) -> bool {
         let (named, plain) = match entry_identity_at(path) {
             EntryIdentity::Names(named) => (named, None),

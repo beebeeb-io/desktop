@@ -16,7 +16,8 @@ const HELD_TRASH_SQL: &str =
     "kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL AND paused_reason IS NULL AND next_retry_at > ?1";
 
 /// The trash `op` was queued in this transaction. When it is a folder's, the trashes of what is in it leave the queue:
-/// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the restores that wait. Found by `parent_id`,
+/// their rows stay in the Trash with the folder. Only those never sent, tried, claimed or paused; and the
+/// restores that wait. Found by `parent_id`,
 /// never by path (another folder can have the same path, backlog 1898). Kept, with all that is in it: an item whose
 /// move to another folder was not sent, because the server still has it where it was, outside this folder perhaps. And
 /// a trash whose item has another operation on its way: that one's landing asks for it. Windows only: elsewhere the
@@ -298,6 +299,16 @@ impl StateDb {
     /// The rows [`Self::undo_unsent_trash`] would bring back; `None`: it would do nothing.
     pub fn rows_of_unsent_trash(&self, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
         rows_to_take_back_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)
+    }
+
+    /// Whether the trash of `file_id` in the queue was tried before.
+    pub fn trash_was_tried(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file' AND attempts != 0)",
+            params![file_id],
+            |row| row.get(0),
+        )
     }
 
     /// The person took the delete of `file_id` back before its trash was sent: the trash leaves the queue and the item
