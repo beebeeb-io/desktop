@@ -838,9 +838,8 @@ impl<C: CredentialStores> Engine<C> {
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
                     note_landed(saves, file_id, &queued, version);
-                    state
-                        .with(|db| retire_overtaken(db, saves, file_id, &queued))
-                        .map_err(|_| EditRefused::NotSignedIn)?;
+                    // Best effort: the save landed, whatever becomes of the earlier ones' rows.
+                    let _ = state.with(|db| retire_overtaken(db, saves, file_id, &queued));
                     keep_saved_copy(session, file_id, version, bytes);
                     let landed_ms = began.elapsed().as_millis() as u64;
                     tracing::info!(landed_after_ms = landed_ms, "viewer save landed");
