@@ -355,8 +355,8 @@ impl<C: CredentialStores> Engine<C> {
             for (invite, item, row) in folders {
                 match known_shared_folder_name(&db, item) {
                     KnownFolderName::Named(name) => drop(names.insert(invite.to_string(), name)),
-                    KnownFolderName::Unreadable => drop(names.insert(invite.to_string(), ENCRYPTED_ITEM.to_string())),
-                    KnownFolderName::NotRead => unread.push((invite, row)),
+                    // Unreadable too: the sync side says so as well when it could not fetch the keys for a moment.
+                    KnownFolderName::Unreadable | KnownFolderName::NotRead => unread.push((invite, row)),
                 }
             }
             if unread.is_empty() {
@@ -371,11 +371,13 @@ impl<C: CredentialStores> Engine<C> {
                     .buffer_unordered(FOLDER_NAMES_AT_ONCE);
                 let all = async {
                     while let Some((invite, name)) = opened.next().await {
-                        // One that did not open here (Beebeeb not reached, for one) is left as not read: the sync
-                        // side's next pass says whether it can be read at all.
-                        if let Some(name) = name {
-                            names.insert(invite.to_string(), name);
-                        }
+                        let name = match name {
+                            KnownFolderName::Named(name) => name,
+                            KnownFolderName::Unreadable => ENCRYPTED_ITEM.to_string(),
+                            // Beebeeb was not reached: still opening, and asked again at the next read.
+                            KnownFolderName::NotRead => continue,
+                        };
+                        names.insert(invite.to_string(), name);
                     }
                 };
                 let _ = tokio::time::timeout(FOLDER_NAMES_WAIT, all).await;

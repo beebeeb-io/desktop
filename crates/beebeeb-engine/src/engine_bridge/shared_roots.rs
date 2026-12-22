@@ -7,7 +7,7 @@ use super::*;
 pub(crate) enum KnownFolderName {
     /// The sync side opened it.
     Named(String),
-    /// The sync side had the folder's key material and it did not open.
+    /// The sync side has no name for it: its keys did not open it, or could not be fetched at that moment.
     Unreadable,
     /// The sync side has not read this folder since it was approved.
     NotRead,
@@ -43,13 +43,27 @@ pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFold
 impl EngineBridge {
     /// The name of an approved incoming folder, from its row of the incoming list: the folder's key is in
     /// `encrypted_folder_key`, and it opens the key the name is sealed with. The same steps as
-    /// [`Self::refresh_shared_roots`]; asks Beebeeb twice. `None`: not an approved folder, or it did not open.
-    pub(crate) async fn incoming_folder_name(&self, invite: &serde_json::Value) -> Option<String> {
-        let root = shared_root_from_invite(invite).filter(|root| root.is_folder && !root.claimed)?;
-        let (folder_key, folder_keys) = self.shared_folder_material(&root).await.ok()?;
+    /// [`Self::refresh_shared_roots`]; asks Beebeeb twice. [`KnownFolderName::Unreadable`]: Beebeeb answered and it did
+    /// not open; [`KnownFolderName::NotRead`]: not an approved folder, or its keys could not be fetched now.
+    pub(crate) async fn incoming_folder_name(&self, invite: &serde_json::Value) -> KnownFolderName {
+        let Some(root) = shared_root_from_invite(invite).filter(|root| root.is_folder && !root.claimed) else {
+            return KnownFolderName::NotRead;
+        };
+        let (folder_key, folder_keys) = match self.shared_folder_material(&root).await {
+            Ok(material) => material,
+            Err(error) => {
+                let not_fetched = anyhow::Error::from(error).chain().any(|cause| {
+                    cause.is::<crate::api_client::DesktopApiError>()
+                        || cause.is::<reqwest::Error>()
+                        || cause.is::<rusqlite::Error>()
+                });
+                return if not_fetched { KnownFolderName::NotRead } else { KnownFolderName::Unreadable };
+            }
+        };
         self.decrypted_folder_root_name(&root, &folder_key, &folder_keys)
             .as_deref()
             .and_then(safe_shared_leaf_name)
+            .map_or(KnownFolderName::Unreadable, KnownFolderName::Named)
     }
 
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
