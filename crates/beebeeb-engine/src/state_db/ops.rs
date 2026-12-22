@@ -385,10 +385,14 @@ impl StateDb {
         // rename lands last; a trash of the file waits for its earlier Windows rename the same way.
         // 0.9.4 (not on a Mac): it waits for an earlier rename or move of the item, and for the create of a folder, too:
         // one that failed and is tried again must not put its older name over the newest.
+        // Nor (0.9.4) does a trash wait for a rename that itself waits behind an edit the account cannot take now: the
+        // delete may be what makes room.
         if matches!(
             op.kind,
             OperationKind::RenameFile | OperationKind::MoveFile | OperationKind::TrashFile
         ) {
+            // [`EARLIER_IN_QUEUE_SQL`] of the refused upload and the rename behind it.
+            let refused_before_it = EARLIER_IN_QUEUE_SQL.replace("earlier.", "refused.").replace("this.", "earlier.");
             let earlier: bool = tx.query_row(
                 &format!(
                     "SELECT EXISTS(
@@ -407,12 +411,23 @@ impl StateDb {
                             OR (this.kind = 'trash_file'
                                 AND earlier.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(earlier.metadata_json)
-                                    THEN json_extract(earlier.metadata_json, '$.local_rename') END = 1)))"
+                                    THEN json_extract(earlier.metadata_json, '$.local_rename') END = 1
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM operation_queue AS refused
+                                    WHERE refused.file_id = this.file_id AND refused.write_id IS NULL
+                                      AND refused.kind IN ('upload_version', 'upload_file')
+                                      AND refused.{WAITS_FOR_THE_ACCOUNT_SQL} AND refused.claim_id IS NULL
+                                      AND ({refused_before_it})))))"
                 ),
                 params![op_id, cfg!(not(target_os = "macos"))],
                 |row| row.get(0),
             )?;
             if earlier || super::trash_fold::trash_waits_for_its_create_conn(&tx, &op)? {
+                // 0.9.4: also when it waits for a rename: that one waits for the same create.
+                if super::trash_fold::drop_never_sent_conn(&tx, &op)? {
+                    tx.commit()?;
+                    return Ok(ClaimOutcome::Gone);
+                }
                 return Ok(ClaimOutcome::Wait);
             }
         }
