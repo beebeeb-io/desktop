@@ -404,16 +404,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     /// after a create fetch an identifier the server never knew (a 404).
     ///
     /// - Queued with an item: the item, as the app describes it.
-    /// - Ignored (a temporary Finder item the app does not sync): no item.
-    ///   Unchanged behaviour; nothing was queued, so there is nothing to fetch.
+    /// - Ignored (a name the app never sends), never without an error: a nil item and no
+    ///   error means "delete it from disk", a folder with everything in it.
+    ///   A create (`creates`) is `excludedFromSync`: the system keeps the file or folder
+    ///   on disk, tells us once that it is deleted (an identifier the app does not know,
+    ///   which is a success), and creates it again when its metadata changes, so a rename
+    ///   to an ordinary name syncs it (NSFileProviderError.h, ExcludedFromSync).
+    ///   A modify is never excluded: that same delete would then name the account's item.
+    ///   The app takes every name for an item it has; one from another build that answers
+    ///   ignored gets the definitive `cannotSynchronize`: the item and its change stay on
+    ///   disk, and the system asks again when it changes or the extension is updated.
     /// - Queued but no item (an app from another build, or the app could not
     ///   read the row back): the transient `serverUnreachable` error, never a
     ///   nil item. For a modify, Apple treats a nil item as "delete the item on
     ///   disk" (REPL.h:629-634); with the error the system keeps the file and
     ///   retries (REPL.h:731-736). Spec 2026-10-09 §7.3.
-    static func queuedWriteCompletion(_ result: WriteQueueResult) -> QueuedWriteCompletion {
+    static func queuedWriteCompletion(_ result: WriteQueueResult, creates: Bool = false) -> QueuedWriteCompletion {
         if result.ignored {
-            return QueuedWriteCompletion(item: nil, shouldFetchContent: false, error: nil)
+            let error: Error = creates
+                ? NSFileProviderError(.excludedFromSync)
+                : BeebeebIPCError.daemonRejected("Beebeeb does not sync a name like this. Your change is still on this Mac.")
+            return QueuedWriteCompletion(item: nil, shouldFetchContent: false, error: error)
         }
         if let model = result.item {
             return QueuedWriteCompletion(item: FileProviderItem(model: model), shouldFetchContent: false, error: nil)
@@ -502,7 +513,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 itemTemplate, contents: url, options: options, kind: kind, contentType: contentType
             )
             completionHandler(completion.item, [], completion.shouldFetchContent, completion.error)
-            if let error = completion.error {
+            // An ignored create carries an error for the system, but the app did answer.
+            if let error = completion.error, outcome != .ignored {
                 // Transient: noted like every other, so the next success lifts the throttle.
                 noteFailure(error)
             } else {
@@ -568,7 +580,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 templateIdentifier: deletionConflicted ? itemTemplate.itemIdentifier.rawValue : nil,
                 templateContentVersion: deletionConflicted ? itemTemplate.itemVersion.flatMap { Self.versionIdentifier($0) } : nil
             )
-            return (Self.queuedWriteCompletion(result), result.ignored ? .ignored : .queued)
+            return (Self.queuedWriteCompletion(result, creates: true), result.ignored ? .ignored : .queued)
         } catch {
             return (QueuedWriteCompletion(item: nil, shouldFetchContent: false, error: error), .error)
         }

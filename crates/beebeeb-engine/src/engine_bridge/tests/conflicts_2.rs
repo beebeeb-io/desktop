@@ -50,6 +50,37 @@ async fn a_deletion_conflicted_create_of_the_provisional_id_modifies_the_server_
     );
 }
 
+/// An item of the account keeps every name it gets, also one that a new item is not sent under: an answer without an item
+/// makes the system delete it on disk.
+#[tokio::test]
+async fn a_rename_and_an_edit_under_a_name_that_is_never_sent_are_queued() {
+    let (dir, sync_root, server, bridge) = rule3_setup([93u8; 32]);
+    let (p, s, token) = landed_create(&bridge, &server, dir.path(), &sync_root, "notes.txt").await;
+    let contents = dir.path().join("edited");
+    std::fs::write(&contents, b"edited").unwrap();
+    for (name, contents) in [("notes.txt~", None), ("~$notes.docx", Some(&contents)), ("notes.tmp", None)] {
+        let write = bridge
+            .queue_file_provider_modify(FinderWriteTarget {
+                file_id: Some(p.clone()),
+                parent_id: None,
+                filename: name.into(),
+                rel_path: None,
+                kind: FinderWriteItemKind::File,
+                contents_path: contents.map(|path: &std::path::PathBuf| path.to_string_lossy().into_owned()),
+                content_type: None,
+                base_version_identifier: Some(token.clone()),
+            })
+            .unwrap();
+        assert!(
+            matches!(&write.outcome, FinderWriteOutcome::Queued { file_id: Some(id), ignored: false, .. } if *id == s),
+            "{name}: {:?}",
+            write.outcome
+        );
+    }
+    let ops = bridge.db.list_operations_for_file(&s).unwrap();
+    assert_eq!(ops.len(), 3, "a rename, an edit, a rename");
+}
+
 /// T54: every request kind under P reaches S (one case per kind).
 #[cfg(unix)] // names `crate::ipc_socket::file_status_response`
 #[tokio::test]
