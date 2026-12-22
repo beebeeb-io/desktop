@@ -45,7 +45,8 @@ pub struct UnsentChange {
     /// A backup of a folder on this computer (LD-0113), not a change in the sync folder.
     pub backup: bool,
     /// Why it is not sent, as the summary groups it: `waiting`, `waiting_for_folder`, `gave_up`, `folder_in_trash`
-    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `not_marked_synced`,
+    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `renamed_elsewhere`
+    /// (not sent: the item was renamed or moved elsewhere since; Try again sends it), `not_marked_synced`,
     /// `account_refused` (the account takes no changes now; tried again), or the pause reason (`PAUSE_REASON_LABELS`,
     /// anything else as `other`). `quota` is also a change that waits for space and is tried again.
     pub group: String,
@@ -168,6 +169,8 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                     CASE WHEN q.paused_reason IS NOT NULL THEN 'paused:' || q.paused_reason
                          WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_PARENT_TRASHED}'
                              THEN 'folder_in_trash'
+                         WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_RENAMED_ELSEWHERE}'
+                             THEN 'renamed_elsewhere'
                          WHEN q.attempts >= q.max_attempts THEN 'gave_up'
                          {held_folder_case}
                          WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
@@ -268,7 +271,7 @@ impl StateDb {
                     let waits = !paused && matches!(group.as_str(), "waiting" | "quota" | WAITS_FOR_ACCOUNT);
                     let backing_off = !parked && waits && attempts > 0 && next_retry_at > now;
                     // As `retry_unsent_change` decides: a claimed row is being sent.
-                    let failed = !claimed && (backing_off || refused || (!parked && group == "gave_up"));
+                    let failed = !claimed && (backing_off || refused || (!parked && matches!(group.as_str(), "gave_up" | "renamed_elsewhere")));
                     Ok(UnsentChange {
                         id: row.get(0)?,
                         file_id: row.get(1)?,

@@ -514,6 +514,12 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
         ))?;
+        // 0.9.4: its `renamed_elsewhere` group, the same way.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_renamed_elsewhere
+                 ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
+                 WHERE last_error = '{STOPPED_RENAMED_ELSEWHERE}';"
+        ))?;
         // 0.9.4: `queue_hold_summary`'s groups of changes the account cannot take now read this alone, as the one above.
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS idx_operation_queue_account_refused

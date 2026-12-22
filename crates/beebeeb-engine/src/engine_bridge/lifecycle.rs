@@ -644,9 +644,9 @@ impl EngineBridge {
                     outcome.retried_op_ids.push(op.op_id);
                 }
                 // A rename 0.8.25 could not send, of an item renamed or moved elsewhere since: it stops, listed, and the
-                // account keeps the newer one.
+                // account keeps the newer one, which comes here with the next full list. The mark goes last: cut before
+                // that, a later Try again asks the account once more.
                 Err(error) if engine_cause::<super::release_refused::ChangedElsewhere>(&error).is_some() => {
-                    self.db.too_old_rename_stopped(&op.op_id)?;
                     if !self.db.record_attempt_claimed(
                         &op.op_id,
                         &claimed.claim_id,
@@ -656,6 +656,12 @@ impl EngineBridge {
                     )? {
                         log_queue_state_moved(&op.op_id, "attempt");
                         continue;
+                    }
+                    self.db.too_old_rename_stopped(&op.op_id)?;
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        self.put_back_a_refused_rename(&op, &mut outcome);
+                        self.db.request_resnapshot()?;
                     }
                     tracing::info!(op_id = %op.op_id, "a queued change stopped: renamed or moved elsewhere since");
                     outcome.retried_op_ids.push(op.op_id);

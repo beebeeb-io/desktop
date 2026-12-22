@@ -257,6 +257,10 @@ pub struct FileChange {
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
+/// 0.9.4: the `last_error` of a rename or move an older version could not send, of an item that was renamed or moved
+/// elsewhere since: it was not sent, and the account keeps the newer name or place.
+pub const STOPPED_RENAMED_ELSEWHERE: &str = "renamed_elsewhere";
+
 /// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is
 /// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
 pub const WAITS_FOR_SPACE: &str = "quota_exceeded";

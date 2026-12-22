@@ -207,6 +207,9 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     Some(match change.group.as_str() {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
+        "renamed_elsewhere" => {
+            concat!("Not sent: this item was renamed or moved somewhere else since. Try again uses the name and place from ", device_word!(), ".")
+        }
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb. Nothing was lost.",
         "account_refused" => {
@@ -288,6 +291,7 @@ pub fn is_problem(change: &UnsentChange) -> bool {
             change.group.as_str(),
             "gave_up"
                 | "folder_in_trash"
+                | "renamed_elsewhere"
                 | "not_marked_synced"
                 | "quota"
                 | "account_refused"

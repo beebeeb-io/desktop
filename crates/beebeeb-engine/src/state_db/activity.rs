@@ -350,25 +350,30 @@ impl StateDb {
             waiting - count
         };
         // 0.9.3: a change that stopped because its folder is in the Trash was never tried: not one of those given up
-        // on. From `idx_operation_queue_folder_in_trash` alone.
-        let gave_up = if gave_up > 0 {
+        // on. 0.9.4: nor is a rename of an item renamed elsewhere since. Each from its own index alone.
+        let mut gave_up = gave_up;
+        for (word, group) in [
+            (STOPPED_PARENT_TRASHED, "folder_in_trash"),
+            (STOPPED_RENAMED_ELSEWHERE, "renamed_elsewhere"),
+        ] {
+            if gave_up <= 0 {
+                break;
+            }
             let (count, oldest_at, newest_at) = conn.query_row(
                 &format!(
                     "SELECT COUNT(*), COALESCE(MIN(created_at), 0), COALESCE(MAX(created_at), 0)
                      FROM operation_queue
-                     WHERE last_error = '{STOPPED_PARENT_TRASHED}' AND paused_reason IS NULL
+                     WHERE last_error = '{word}' AND paused_reason IS NULL
                        AND attempts >= max_attempts AND {UNSENT_KINDS_SQL}"
                 ),
                 [],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
             )?;
             if count > 0 {
-                add("folder_in_trash".to_string(), count, oldest_at, newest_at);
+                add(group.to_string(), count, oldest_at, newest_at);
             }
-            (gave_up - count).max(0)
-        } else {
-            gave_up
-        };
+            gave_up = (gave_up - count).max(0);
+        }
         // 0.9.4: a change the account cannot take now is tried again with a growing wait, and says why it waits. From
         // `idx_operation_queue_account_refused` alone. One was sent, so its folder is there: never one of those above.
         let waiting = if waiting > 0 {

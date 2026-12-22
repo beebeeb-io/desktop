@@ -4,11 +4,15 @@
 //! move the server refused only because that version was too old: it is sent once more, unless the account has a newer
 //! name or place for the item by then ([`EngineBridge::changed_elsewhere`]).
 //!
+//! What was refused only because the app was too old is looked for at every start, not once: an older version may have
+//! run in between. This version is not refused for that, and an edit is released once at most.
+//!
 //! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
 //! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
 //! due, and an edit still goes up over the version it was made on.
 
 use super::*;
+use crate::state_db::OldStops as Stops;
 
 /// How many changes one transaction takes, so the database is never held for a whole long queue.
 const BATCH: usize = 256;
@@ -37,7 +41,7 @@ pub(super) struct ChangedElsewhere;
 
 impl std::fmt::Display for ChangedElsewhere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("not sent: renamed or moved elsewhere since")
+        f.write_str(crate::state_db::STOPPED_RENAMED_ELSEWHERE)
     }
 }
 
@@ -79,13 +83,20 @@ impl EngineBridge {
         Ok(!(named && placed))
     }
 
-    /// Release what an older version stopped. `Some(how many)` the one time it runs to its end; a start that was cut
-    /// goes on with what is left. A change queued under a vault key that was replaced since is held as every other
-    /// such change is, never sent.
+    /// Release what an older version stopped. `Some(how many)` the one time it runs to its end, and at a later start that
+    /// found changes refused because the app was too old; a start that was cut goes on with what is left. A change queued
+    /// under a vault key that was replaced since is held as every other such change is, never sent.
     pub fn release_what_an_older_version_stopped(&self, now: i64) -> Result<Option<usize>, EngineError> {
         let done = self.db.old_stops_released();
         if matches!(done, Ok(true)) {
-            return Ok(None);
+            let mut released = 0;
+            for stops in [Stops::TooOldRenames, Stops::TooOldEdits] {
+                released += self.release_stops(stops, now)?.unwrap_or(0);
+            }
+            if released > 0 {
+                self.resume.pass_wanted.fetch_add(1, Ordering::SeqCst);
+            }
+            return Ok(Some(released).filter(|released| *released > 0));
         }
         // Asked for before anything is released, and whatever comes of it: an earlier start may have released some
         // before it was cut. An empty queue has nothing a pass could stop.
@@ -93,15 +104,24 @@ impl EngineBridge {
             self.resume.pass_wanted.fetch_add(1, Ordering::SeqCst);
         }
         done?;
+        let Some(released) = self.release_stops(Stops::All, now)? else {
+            return Ok(None);
+        };
+        self.db.set_old_stops_released()?;
+        Ok(Some(released))
+    }
+
+    /// `None`: cut, the engine stops.
+    fn release_stops(&self, stops: Stops, now: i64) -> Result<Option<usize>, EngineError> {
         let mut released = 0;
         let mut after = i64::MIN;
         loop {
             if self.is_stopping() {
                 return Ok(None);
             }
-            let batch = self.db.old_stopped_uploads(after, BATCH)?;
+            let batch = self.db.old_stops(stops, after, BATCH)?;
             let Some((last, _)) = batch.last() else {
-                break;
+                return Ok(Some(released));
             };
             after = *last;
             let checked: Vec<(String, bool)> = batch
@@ -113,7 +133,5 @@ impl EngineBridge {
                 .collect();
             released += self.db.release_old_stops(&checked, now)?;
         }
-        self.db.set_old_stops_released()?;
-        Ok(Some(released))
     }
 }

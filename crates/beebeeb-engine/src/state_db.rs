@@ -709,6 +709,7 @@ mod superseded;
 pub use superseded::Superseded;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
+pub use release_refused::OldStops;
 // A refused edit in the sync folder: kept both.
 #[cfg(not(target_os = "macos"))]
 mod keep_both_edit;
@@ -729,7 +730,7 @@ pub use types::{
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
-    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
+    QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, STOPPED_RENAMED_ELSEWHERE, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_SPACE,
     WaitingRow, WriteOrigin,
 };
