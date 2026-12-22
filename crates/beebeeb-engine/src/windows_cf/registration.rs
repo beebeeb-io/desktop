@@ -252,9 +252,17 @@ pub fn shell_sync_root_id_as(sync_root: &std::path::Path, provider_name: &str) -
     // both register + unregister agree.
     // A root reached through a junction, an 8.3 name or another case resolves to one form first
     // (LD-0116); an already-canonical drive path is unchanged, so existing installs keep their Id.
-    let resolved = canonical_root(sync_root);
-    let canonical = resolved.to_string_lossy();
-    format!("{}!{:016x}", provider_name, fnv1a64(canonical.as_bytes()))
+    let id_of = |path: &std::path::Path| {
+        format!("{}!{:016x}", provider_name, fnv1a64(path.to_string_lossy().as_bytes()))
+    };
+    let id = id_of(&canonical_root(sync_root));
+    // 0.8.25 made the id from the path as the settings have it. A root it registered through a junction or in another
+    // case keeps that one registration, also when it is removed: never a second one for the same folder.
+    let written = id_of(sync_root);
+    if written != id && !super::shell_key_exists(&id) && super::shell_key_exists(&written) {
+        return written;
+    }
+    id
 }
 
 /// The root in its one canonical form (junction resolved, 8.3 name expanded, on-disk case, no `\\?\`
