@@ -336,7 +336,7 @@ fn empty_folder(root: bool, t: &Theme) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
 
     // "Nothing here yet · Add files" is for a folder that takes files. One that takes none
     // (Backups, a service folder) shows its headers over no rows.

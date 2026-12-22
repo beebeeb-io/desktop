@@ -773,7 +773,7 @@ pub fn window_live(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: &DocBody, live: 
 }
 
 fn window_with(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: &DocBody, pics: &Pictures) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     // The F6 stops in the order the window reads: the sidebar, then `office::order`'s.
     let side_bar = sidebar::sidebar(s, &t);
     super::order(ui.office.edit.is_some(), true, true, ui.show_details);

@@ -481,6 +481,8 @@ pub fn run() {
         }
     }
     let (main, flyout_handle, tray_tip_handle) = (main_app.handle(), flyout_app.handle(), tray_tip_app.handle());
+    // A change of the Theme setting draws all three windows again (`theme::set_choice`).
+    let themed = (main.clone(), flyout_handle.clone(), tray_tip_handle.clone());
     let tray_tip_main = main.clone();
     let tray_tip_app = tray_tip_app.init(move || tray_tip_window::with_main(tray_tip_main));
 
@@ -520,6 +522,13 @@ pub fn run() {
         });
     }
     let main_app = main_app.init(move || {
+        // On the windows' thread, and before the settings source reads the saved choice.
+        crate::theme::on_change(move || {
+            let (main, flyout, tray_tip) = &themed;
+            main.update(|_, _| {});
+            flyout.update(|_, _| {});
+            tray_tip.update(|_, _| {});
+        });
         let shell = Shell::new(shell_actions, shell_platform, wiring);
         match (source, init_engine) {
             (Some(source), _) => state::init_from(shell, source, None),

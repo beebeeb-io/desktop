@@ -39,7 +39,7 @@ const LOCK_NOTE: &str =
     "Five wrong tries lock an account for 30\u{a0}s to 15\u{a0}min. We email its owner an unlock link.";
 
 pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     // On Windows, Enter presses the focused button or link (and Space does too).
     cx.web_focus();
     let mut k = Keys::new();
@@ -78,7 +78,7 @@ pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
 /// The window with nothing in its column: the state was dropped (signed in) and the shell has
 /// not left this group yet.
 pub fn closed(name: &str, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     au::page(
         name,
         PRODUCT,

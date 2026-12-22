@@ -979,7 +979,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // Keyboard as Windows has it: Tab visits every control, Space and Enter press the focused one.
     cx.web_focus();
-    let t = tokens::theme(s.settings.dark(cx.system_dark()));
+    let t = tokens::theme(crate::theme::dark(cx));
     let devices = source.devices();
     let device = |id: &str| devices.iter().find(|d| d.id == id);
     // Mail Backup's page, while a source answers for it; the section otherwise.

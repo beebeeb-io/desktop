@@ -419,7 +419,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         })
                         .w_full()
                         .grow(1.0)
-                        .fill(scrim(cx.system_dark())),
+                        .fill(scrim(crate::theme::dark(cx))),
                 ),
         )
         .child(

@@ -356,7 +356,8 @@ impl SettingsUi {
         }
     }
 
-    /// The theme the window draws in: the person's choice, or the system's.
+    /// The theme the source holds: the person's choice, or the system's. Views ask `theme::dark`.
+    #[cfg(test)]
     pub fn dark(&self, system_dark: bool) -> bool {
         match self.source.theme() {
             ThemeChoice::System => system_dark,
@@ -428,6 +429,8 @@ impl SettingsUi {
             MenuKind::Theme => {
                 if let Some(theme) = ThemeChoice::ALL.get(index) {
                     self.source.set_theme(*theme);
+                    // Also for a source that keeps its choice to itself (the board's).
+                    crate::theme::set_choice(self.source.theme());
                 }
             }
             MenuKind::Channel => {
@@ -1003,7 +1006,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Keyboard as Windows has it: Tab visits every control, Space and Enter press the focused
     // one (Rune's default leaves Enter on a button to the default button, as macOS does).
     cx.web_focus();
-    let t = tokens::theme(ui.dark(cx.system_dark()));
+    let t = tokens::theme(crate::theme::dark(cx));
     let (pane_el, overlay) = match pane {
         Pane::General => general::pane(ui, &t),
         Pane::About => about::pane(ui, &t),

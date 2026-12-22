@@ -214,7 +214,7 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let Some(leave) = s.viewer.leave.as_ref() else {
         return behind;
     };
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let words = if leave.refused {
         format!("The changes were not saved. {}", leave.then.nothing_done())
     } else {
