@@ -241,8 +241,8 @@ impl<C: CredentialStores> Engine<C> {
             if slot.as_ref().is_some_and(|runner| runner.is_running()) {
                 return Err(LostFolderRefused::Running);
             }
-            // S13: an older version's folder backups get their owner from this list while it still says whose it is; the
-            // next start's fresh list cannot tell. Best effort: what is not settled here goes off there. The list is
+            // S13: an older version's folder backups get their owner from this list while it still says whose it is;
+            // the next start's fresh list cannot tell. Best effort: what is not settled here goes off there. The list is
             // closed again before it is moved.
             if crate::state_paths::state_db_path_from_state_dir(&self.config.state_dir).exists()
                 && let Ok(session) = self.session_identity()

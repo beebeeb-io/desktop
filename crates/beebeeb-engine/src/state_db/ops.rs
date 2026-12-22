@@ -107,7 +107,6 @@ impl StateDb {
         tx.execute("DELETE FROM upload_resume WHERE op_id=?1", params![pending.op_id])?;
         tx.commit()
     }
-    #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn upload_finalizations(&self) -> Result<Vec<UploadFinalization>> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(

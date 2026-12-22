@@ -130,7 +130,8 @@ pub enum CancelDone {
     NotMoved,
 }
 
-/// Whether the entry at `place` (the row's path `rel`) is the copy of `file_id`'s own upload. `None`: it cannot be told.
+/// Whether the entry at `place` (the row's path `rel`) is the copy of `file_id`'s own upload. `None`: it cannot be
+/// told.
 fn holds_the_copy(conn: &Connection, rel: &str, file_id: &str, place: &Path) -> Result<Option<bool>> {
     use crate::unknown_check::{EntryIdentity, entry_identity_at};
     if std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
