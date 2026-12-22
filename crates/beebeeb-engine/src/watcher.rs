@@ -855,7 +855,7 @@ fn event_row(
         if let Some(file) = files.pop().filter(|_| files.is_empty())
             && !file.is_dir()
         {
-            return Ok(Some(file));
+            return from_its_place(file);
         }
     }
     let Some(row) = named.filter(live) else {
