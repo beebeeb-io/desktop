@@ -24,9 +24,9 @@ const DOC: &str = "b0000000-0000-4000-8000-000000000b01";
 const USER: &str = "an-invented-superseded-user";
 const EMAIL: &str = "superseded@example.eu";
 
-/// A stored zip with one `word/` part, `fill` telling one version's bytes from another's.
+/// A stored zip a Word document's save accepts, one part named `fill` telling one version's bytes from another's.
 fn package(fill: &str) -> Zeroizing<Vec<u8>> {
-    let names = ["[Content_Types].xml".to_string(), format!("word/{fill}.xml")];
+    let names = ["[Content_Types].xml".to_string(), "word/document.xml".to_string(), format!("word/{fill}.xml")];
     let mut out = Vec::new();
     let mut dir = Vec::new();
     for name in &names {
@@ -55,8 +55,8 @@ fn package(fill: &str) -> Zeroizing<Vec<u8>> {
     out.extend_from_slice(&dir);
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(names.len() as u16).to_le_bytes());
     out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
     out.extend_from_slice(&dir_at.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -262,9 +262,13 @@ fn a_save_that_is_being_sent_is_left_alone_and_goes_once_the_later_one_landed() 
         .test_execute(&format!("UPDATE operation_queue SET claim_id = 'c1' WHERE op_id = '{first}'"))
         .unwrap();
     let new = save(&rig, "typed", 5);
-    assert_eq!(op_ids(&rig), vec![first.clone(), new]);
+    assert_eq!(op_ids(&rig), vec![first.clone(), new.clone()]);
+    // The earlier one's send ended refused; the later one landed, and its op left the queue with that.
     rig.db
         .test_execute(&format!("UPDATE operation_queue SET claim_id = NULL WHERE op_id = '{first}'"))
+        .unwrap();
+    rig.db
+        .test_execute(&format!("DELETE FROM operation_queue WHERE op_id = '{new}'"))
         .unwrap();
     let earlier = [first.clone()];
     let released = rig

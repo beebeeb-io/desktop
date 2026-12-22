@@ -237,12 +237,12 @@ fn engine_start_lines_log_counts_and_error_categories_only() {
             .find("// The token's buffer MOVES into the client")
             .expect("the end of the start steps");
     let steps = &body[from..to];
-    assert_eq!(steps.matches("Err(e)").count(), 4, "four steps can fail:\n{steps}");
+    assert_eq!(steps.matches("Err(e)").count(), 5, "five steps can fail:\n{steps}");
     assert_eq!(
         steps
             .matches("reason = crate::engine_bridge::error_category(&e)")
             .count(),
-        4,
+        5,
         "each failure logs its category:\n{steps}"
     );
     for raw in ["error = %e", "%e,", "error = ?e", "{e}"] {
