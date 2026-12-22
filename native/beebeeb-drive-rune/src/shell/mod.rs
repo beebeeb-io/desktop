@@ -573,9 +573,13 @@ pub fn run() {
             let handle = main.clone();
             main.update(move |_, _| macos_quit::install(handle));
         }
-        main.update(|s, _| {
+        let update_refused = launch.update_refused.is_some();
+        main.update(move |s, _| {
             s.shell.start_tray();
             s.shell.start_sync();
+            if update_refused {
+                host::show_refused_update(s);
+            }
         });
         // From here a later launch's request reaches the window thread.
         *control_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(main.clone());

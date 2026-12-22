@@ -180,6 +180,22 @@ fn general_draws_no_row_to_release_notes_that_do_not_open() {
     assert!(rt.state.settings.intents.is_empty(), "{:?}", rt.state.settings.intents);
 }
 
+/// A refused update while no newer version is known: the reason is said above the page, and the row does not say "up to
+/// date". With a newer version on offer its card says it, once.
+#[test]
+fn a_refused_update_is_said_also_without_a_version_on_offer() {
+    let words = "The update did not install and could not be put back.";
+    let rt = general_on(BoardSettings::new().with_update_refused(words));
+    assert_eq!(text(&rt, "general-update-refused-text"), words);
+    assert_eq!(text(&rt, "row-general-check-desc"), "Version 0.9.1");
+
+    let offered = BoardSettings::new().with_update_refused(words).with_update_press(Press::DownloadPage, Some(words));
+    let rt = general_on(offered);
+    assert!(element(&rt, "general-update-refused").is_none(), "the card says it");
+    assert_eq!(text(&rt, "summary-update-line"), words);
+    assert_eq!(text(&rt, "row-general-check-desc"), "Version 0.9.1 · update available");
+}
+
 /// A test or local build has no updater: General still draws the update rows, disabled, with the one plain line.
 /// Check now takes no press and the Release channel row opens no menu.
 #[test]

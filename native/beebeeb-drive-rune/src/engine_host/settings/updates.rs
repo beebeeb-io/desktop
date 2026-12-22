@@ -111,7 +111,12 @@ pub const STOPPED_DOWNLOAD: &str = "The download stopped before it was complete.
 /// resume, so these words are a download's alone).
 pub const NOT_SENT: &str = "The release server did not send the update. Nothing was installed. Try again in a moment.";
 pub const OFFER_CHANGED: &str = "The version on offer changed. Nothing was installed.";
-pub const NO_DISK: &str = concat!("The update could not be saved on ", beebeeb_engine::device_word!(), ". Nothing was installed.");
+/// Any write of the download that failed; a full disk is the usual one.
+pub const NO_DISK: &str = concat!(
+    "The update could not be saved on ",
+    beebeeb_engine::device_word!(),
+    ". Check that there is enough free space, then try again. Nothing was installed."
+);
 /// The hand-off's stop was not confirmed. On Windows this is also a stop whose task ended while File Explorer's
 /// connection did not let go (the engine says `Unconfirmed` for both): so these words never say that sync runs, nor
 /// that it stopped, only what is known. A new start of sync needs a restart of Beebeeb in both cases.
@@ -1110,7 +1115,7 @@ impl UpdatesPart {
         }
         // Why a Mac did not install, also before the launch check after a refused update has answered.
         if let Some(words) = self.presence.said() {
-            return UpdateCheck::Checked(words.into());
+            return UpdateCheck::Said(words.into());
         }
         if self.asked.is_some() || self.saving.is_some() {
             return UpdateCheck::Checking;

@@ -40,8 +40,9 @@ pub const NO_SPACE: &str = concat!(
     beebeeb_engine::device_word!(),
     " to install the update. Free up space, then press Try again."
 );
-/// The new version did not start and the old one could not be put back in its place.
-pub const STUCK: &str = "The update did not install and could not be put back. Download Beebeeb from beebeeb.io/download and put it in Applications.";
+/// The new version did not start and the old one could not be put back in its place. Quit comes first: a copy opened
+/// while this one runs only brings this one forward.
+pub const STUCK: &str = "The update did not install and could not be put back. Quit Beebeeb, download it from beebeeb.io/download, put it in Applications and open it there.";
 /// The board's own line for a failed update.
 pub const NOT_INSTALLED: &str = "The update didn't install. Beebeeb still works as before.";
 pub const NO_SERVICE: &str = "The update could not start. Press Try again, or download it from beebeeb.io/download.";

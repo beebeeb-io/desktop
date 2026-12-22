@@ -632,6 +632,12 @@ pub fn request(s: &mut State, intent: Intent) -> Outcome {
     request_as(s, intent, false)
 }
 
+/// This start follows an update that was not installed (`--update-refused`): Settings, General says why. While the gate
+/// is closed it waits, as every ask from outside does.
+pub(crate) fn show_refused_update(s: &mut State) {
+    dispatch(s, Event::Request(Intent::Settings(SettingsPane::General)));
+}
+
 /// [`request`] for a `beebeeb://` link (`link`): held under the wake cover the same way, but kept across a lock of the
 /// same account (`intents::after_the_cover`: a link only opens a view).
 fn request_as(s: &mut State, intent: Intent, link: bool) -> Outcome {

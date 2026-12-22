@@ -218,6 +218,8 @@ pub enum UpdateCheck {
     Checking,
     /// The update's press is being worked on: the step it is at, in the row's words. Check now waits.
     Working(String),
+    /// Why an update was not installed, in fixed words. It stands until the next check or press.
+    Said(String),
     /// The last check did not get an answer.
     Failed,
 }
@@ -227,7 +229,7 @@ impl UpdateCheck {
     /// (`src/macSettingsModel.ts`, `updateRow`), which the board's rule cites.
     pub fn says(&self) -> &str {
         match self {
-            Self::Checked(words) | Self::Working(words) => words,
+            Self::Checked(words) | Self::Working(words) | Self::Said(words) => words,
             Self::Checking => "Checking…",
             Self::Failed => "Couldn’t check for updates. Try again in a moment.",
         }
@@ -564,6 +566,13 @@ impl BoardSettings {
     #[cfg(test)]
     pub fn with_check_failed(mut self) -> Self {
         self.about.check = UpdateCheck::Failed;
+        self
+    }
+
+    /// An update was refused, and no newer version is known (yet).
+    #[cfg(test)]
+    pub fn with_update_refused(mut self, words: &str) -> Self {
+        self.about.check = UpdateCheck::Said(words.into());
         self
     }
 

@@ -61,8 +61,10 @@ fn check_says(ui: &SettingsUi, version: &str) -> String {
         UpdateCheck::Checking => "Checking…".into(),
         UpdateCheck::Failed => "Couldn't check for updates. Try again in a moment".into(),
         UpdateCheck::Working(words) => words.clone(),
-        UpdateCheck::Checked(_) => match ui.source.general().update {
+        check => match ui.source.general().update {
             Update::Available { .. } => format!("Version {version} · update available"),
+            // The notice above the page says the rest ([`refused_notice`]).
+            Update::Current if matches!(check, UpdateCheck::Said(_)) => format!("Version {version}"),
             Update::Current => format!("Version {version} · up to date"),
         },
     }
@@ -255,6 +257,8 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     let mut body = Vec::new();
     if let Update::Available { version, press, says } = &g.update {
         body.push(update_card(version, *press, says.as_deref(), t));
+    } else if let UpdateCheck::Said(words) = &a.check {
+        body.push(refused_notice(words, t));
     }
     body.extend([appearance, updates, help]);
 
@@ -266,6 +270,17 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     };
     let header = Header::new("General").description("How Beebeeb looks, starts and updates, and where to get help.");
     (grid_kit::page(header, body, t), overlay)
+}
+
+/// Why an update was not installed while no newer version is known (offline, or the launch check has not answered): the
+/// update card says it otherwise. A row's line is cut at one line, so it is not said there.
+fn refused_notice(words: &str, t: &Theme) -> El {
+    let notice = grid_kit::Notice {
+        tone: grid_kit::NoticeTone::Error,
+        text: words.into(),
+        action: None,
+    };
+    grid_kit::notice("general-update-refused", notice, t)
 }
 
 /// The update card: the one primary action of this view, Amber. One press, Restart to update: download, check,

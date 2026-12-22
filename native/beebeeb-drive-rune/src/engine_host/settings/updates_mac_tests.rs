@@ -440,6 +440,19 @@ fn a_refused_update_shows_the_failed_card_with_its_reason_after_the_restart() {
     assert_eq!(card(&rig.part), (Press::Restart, None), "a new check starts afresh");
 }
 
+/// Before the launch check has answered there is no version and no card: the reason itself is what the check says.
+#[test]
+fn a_refused_update_is_said_before_any_check_has_answered() {
+    let rig = rig(Options {
+        started: after_update_of(None, Some("stuck")),
+        ..Options::default()
+    });
+    let mut about = build_about();
+    rig.part.fill(&mut about);
+    assert_eq!(about.check, UpdateCheck::Said(STUCK.into()));
+    assert_eq!(rig.part.update(), Update::Current);
+}
+
 #[test]
 fn an_installed_update_shows_the_new_version() {
     let mut rig = rig(Options {
