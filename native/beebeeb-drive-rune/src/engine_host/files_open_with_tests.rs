@@ -491,3 +491,75 @@ fn on_a_mac_old_open_copies_are_removed_at_start() {
     assert!(!temp.path().join(OPEN_COPIES).exists());
     remove_open_copies(temp.path());
 }
+
+// The viewer's "Show in File Explorer" and "Open with…" (a beta must-fix: both always failed there, while the
+// list's worked). The same file, the same account-bound checks; the chooser and Explorer are recording stand-ins.
+#[cfg(not(target_os = "macos"))]
+mod from_the_viewer {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::engine_host::viewer::{LiveViewerEngine, ViewerEngine};
+    use crate::frames::viewers::source::Elsewhere;
+
+    static CHOSEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static SHOWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn choose(path: &Path, still: Box<dyn Fn() -> bool + Send>) -> Result<(), ActionError> {
+        assert!(still(), "the press's session still holds");
+        CHOSEN.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn reveal(path: &Path, _: &dyn Fn() -> bool) -> Result<(), ActionError> {
+        SHOWN.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn viewer(set: &Set) -> LiveViewerEngine<MemoryCredentials> {
+        let mut engine = LiveViewerEngine::new(set.engine.clone());
+        engine.choose = choose;
+        engine.reveal = reveal;
+        engine
+    }
+
+    fn shown(below: &Path) -> Vec<PathBuf> {
+        SHOWN.lock().unwrap().iter().filter(|p| p.starts_with(below)).cloned().collect()
+    }
+
+    /// One test: the stand-ins record into statics.
+    #[test]
+    fn the_viewer_shows_and_chooses_as_the_list_does() {
+        // No sync: both say so, and nothing is asked.
+        let no_sync = set("v1-sync", true, true);
+        assert_eq!(viewer(&no_sync).choose_elsewhere(NOTES), Elsewhere::NeedsSync);
+        assert_eq!(viewer(&no_sync).reveal_elsewhere(NOTES), Elsewhere::NeedsSync);
+        // Another account's local state: refused.
+        let other = set("v1-other", true, false);
+        let _other = hold_running(&other.engine);
+        assert_eq!(viewer(&other).choose_elsewhere(NOTES), Elsewhere::Refused);
+        assert_eq!(viewer(&other).reveal_elsewhere(NOTES), Elsewhere::Refused);
+        assert!(CHOSEN.lock().unwrap().is_empty() && SHOWN.lock().unwrap().is_empty());
+
+        let set = set("v1", true, true);
+        let _running = hold_running(&set.engine);
+        let root = set.engine.sync_root().expect("a sync folder");
+        let viewer = viewer(&set);
+        assert_eq!(viewer.choose_elsewhere(NOTES), Elsewhere::Opened);
+        assert_eq!(*CHOSEN.lock().unwrap(), [root.join("Invented notes.txt")]);
+        // A kind that is not opened for safety never reaches the chooser; showing it runs nothing, as in the list.
+        assert_eq!(viewer.choose_elsewhere(TOOL), Elsewhere::Refused);
+        assert_eq!(CHOSEN.lock().unwrap().len(), 1);
+        // A file that is not downloaded is handed over too (Cloud Files fetches it), as from the list.
+        assert_eq!(viewer.reveal_elsewhere(DOWNLOAD), Elsewhere::Opened);
+        assert_eq!(viewer.reveal_elsewhere(TOOL), Elsewhere::Opened);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while shown(&root).len() < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(shown(&root), [root.join("Invented download.txt"), root.join("invented tool.exe")]);
+        // Not a file of this list: refused.
+        assert_eq!(viewer.reveal_elsewhere("no-such-file"), Elsewhere::Refused);
+    }
+}

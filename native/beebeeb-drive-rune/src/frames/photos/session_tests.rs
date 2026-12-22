@@ -27,6 +27,8 @@ struct Script {
     loaded: Loaded,
     /// No video's length is known (an engine that has no copy on this PC).
     no_length: bool,
+    /// This PC plays videos (`can_play_video`).
+    can_play: bool,
     /// These left the library some other way: the next pump no longer lists them.
     leaves: Vec<PhotoId>,
     /// The next pump says the library changed.
@@ -66,6 +68,13 @@ impl Later {
 impl PhotosSource for Later {
     fn answers_later(&self) -> bool {
         true
+    }
+    fn can_play_video(&self, _id: PhotoId) -> bool {
+        self.script.lock().unwrap().can_play
+    }
+    fn play_video(&mut self, id: PhotoId) -> Option<crate::media::player::PlayerHandle> {
+        self.script.lock().unwrap().asked.push(("play", vec![id]));
+        None
     }
     fn loaded(&self) -> Loaded {
         self.script.lock().unwrap().loaded
@@ -1037,4 +1046,35 @@ fn a_failed_library_shows_why_and_try_again_asks_again() {
     let before = script.lock().unwrap().refreshed;
     click(&mut rt, "ph-not-here-retry");
     assert!(script.lock().unwrap().refreshed > before, "Try again reads the library again");
+}
+
+/// A video this PC can play has the drawn play button, which is Space's press, and nothing says it cannot play.
+#[test]
+fn a_video_this_pc_can_play_has_a_play_button_and_no_word_that_it_cannot() {
+    let (mut rt, script) = window();
+    script.lock().unwrap().can_play = true;
+    let video = id(board::VIDEO);
+    rt.state.photos.open(video);
+    redraw(&mut rt, &script);
+    let words: Vec<String> = rt.elements().iter().filter(|e| !e.exiting).filter_map(|e| e.text.clone()).collect();
+    assert!(!words.iter().any(|t| t.contains("not available")), "{words:?}");
+    assert!(words.iter().any(|t| t.starts_with("Streaming")), "{words:?}");
+    assert!(has(&rt, "ph-player-icon"), "the play button");
+    // The board's own note on its drawing is not said over a real video.
+    assert!(!words.iter().any(|t| t.contains("draws the player controls")), "{words:?}");
+    click(&mut rt, "ph-player-icon");
+    assert_eq!(asked(&script), [("play", vec![video])]);
+}
+
+/// A video this PC cannot play keeps the sentence and has no button.
+#[test]
+fn a_video_this_pc_cannot_play_has_no_play_button() {
+    let (mut rt, script) = window();
+    rt.state.photos.open(id(board::VIDEO));
+    redraw(&mut rt, &script);
+    assert!(!has(&rt, "ph-player-icon"));
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|e| e.text.as_deref().is_some_and(|t| t.contains("playing it here is not available"))));
 }
