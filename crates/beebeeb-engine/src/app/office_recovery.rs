@@ -1,6 +1,7 @@
-//! Encrypted recovery blobs for open Office documents, on this PC: one blob per open document under the account's
+//! Encrypted recovery blobs for open documents, on this PC: one blob per open document under the account's
 //! own folder in the app-data dir (`<state dir>/office-recovery/<account>/`), so the work in a document that was
-//! never saved survives a crash or a power cut.
+//! never saved survives a crash or a power cut. An Office document's blob holds its package; a text's holds the text
+//! behind a mark ([`mark_text`]), so one is never read as the other ([`text_of`]).
 //!
 //! - The engine calls core: every blob is sealed by `beebeeb_core::local_seal` under the account's key, bound to the
 //!   file id (a blob of another account or another file id does not open). No crypto is written here.
@@ -81,9 +82,30 @@ fn hashed(parts: &[&str]) -> String {
     hex(&h.finalize())
 }
 
+/// Marks a blob's plaintext as a text of the text editor, UTF-8 after the mark. A package starts with a zip signature,
+/// so a blob of an Office document never carries it.
+const TEXT_MARK: &[u8; 8] = b"BBRC-TXT";
+
+/// The plaintext of a text's blob.
+pub fn mark_text(text: &str) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(TEXT_MARK.len() + text.len()));
+    out.extend_from_slice(TEXT_MARK);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// The text a blob's plaintext holds, with or without a content id before it. `None`: an Office document's blob.
+pub fn text_of(plain: &[u8]) -> Option<&str> {
+    let text = split_content_id(plain).1.strip_prefix(TEXT_MARK.as_slice())?;
+    std::str::from_utf8(text).ok()
+}
+
 /// The kind a snapshot records (1 docx, 2 xlsx, 3 pptx), by the part names in the package's directory (the end of
-/// the file).
+/// the file). Core knows these three alone: a text is recorded as 1, and its mark says what it is.
 fn kind_of(package: &[u8]) -> Option<u8> {
+    if text_of(package).is_some() {
+        return Some(1);
+    }
     let tail = &package[package.len().saturating_sub(8 * 1024 * 1024)..];
     let has = |needle: &[u8]| tail.windows(needle.len()).any(|w| w == needle);
     if has(b"word/document.xml") {
@@ -473,6 +495,26 @@ mod office_recovery_tests {
             let data = fs::read(&p).unwrap();
             assert!(!data.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()));
             assert!(!data.windows(F1.len()).any(|w| w == F1.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn a_texts_blob_is_told_from_a_documents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = key(1);
+        let s = Store::new(tmp.path(), "acct", &k);
+        // Also when the text names a part of a package.
+        let typed = "notes on word/document.xml\n";
+        s.put(F1, 3, &stamp_content_id(7, &mark_text(typed))).unwrap();
+        s.put(F2, 3, &stamp_content_id(7, &package(MARKER))).unwrap();
+        assert_eq!(text_of(&s.take(F1).unwrap()), Some(typed));
+        assert_eq!(text_of(&s.take(F2).unwrap()), None);
+        // An empty text is a text.
+        s.put(F1, 3, &mark_text("")).unwrap();
+        assert_eq!(text_of(&s.take(F1).unwrap()), Some(""));
+        for file in files(tmp.path()) {
+            let data = fs::read(&file).unwrap();
+            assert!(!data.windows(8).any(|w| w == TEXT_MARK), "sealed, the mark with it");
         }
     }
 

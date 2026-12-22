@@ -1349,6 +1349,9 @@ fn a_text_save_still_in_flight_keeps_the_quit_question_waiting() {
     edit_and_type(&mut rt);
     assert!(ask(&mut rt.state, Then::Quit));
     calls.borrow_mut().push("saving".into());
+    assert_eq!(save_state(&rt.state), Some(false), "another change of the file is not the text's save");
+    let editor = rt.state.viewer.ui.as_mut().and_then(|ui| ui.editor.as_mut()).expect("the editor");
+    editor.sent = Some(zeroize::Zeroizing::new(editor.edit.text.clone()));
     assert_eq!(save_state(&rt.state), None);
 }
 

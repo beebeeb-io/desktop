@@ -1419,7 +1419,13 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
             }
         }
         // `taskkill` without /F, Restart Manager: quit cleanly instead of ignoring it.
-        TrayEvent::CloseRequested => quit_now(tx),
+        // It asks as every quit does; who asked may not wait for the answer, so what is unsaved is sealed first.
+        TrayEvent::CloseRequested => {
+            seal_drafts(s);
+            if !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+                quit_now(tx);
+            }
+        }
         // Windows locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
             let shell = &mut s.shell;
@@ -1503,6 +1509,10 @@ const QUIT_HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// window leaves the b running"); with no b to come back through, closing quits.
 pub fn on_close(s: &mut State, tx: &mut Tx) {
     s.shell.save_window_place();
+    // A window that hides keeps its editor: the last letters are the draft's to keep too.
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
+    }
     // Closing the window over a Mac quit's question is its Cancel: else the quit waits with nothing on screen.
     if super::macos_quit::answer(false) {
         s.viewer.leave = None;
@@ -1552,9 +1562,9 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
         ui.end_print();
     }
     super::platform::windows_hello::take_away_for_quit(QUIT_HELLO_WAIT);
-    // mac-256: an edited office document's draft is sealed first. The process may end the moment this hook is done
+    // mac-256: an edited document's draft (a text's, an office document's) is sealed first. The process may end the moment this hook is done
     // (below), and no teardown after it writes one: a skipped flush is lost work.
-    flush_office_drafts();
+    seal_drafts(s);
     // An edit the person just dropped is not offered again at the next start.
     crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
     s.shell.actions.stop_for_quit();
@@ -1581,11 +1591,15 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     }
 }
 
-/// The durable steps every quit finishes, in one place for the Windows path: an edited office document's draft.
-fn flush_office_drafts() {
+/// The durable steps every quit finishes, in one place for the Windows path: what is unsaved in an open editor is sealed
+/// as its draft, on the disk when this returns.
+fn seal_drafts(s: &State) {
+    if let Some(ui) = &s.viewer.ui {
+        ui.note_draft();
+    }
     #[cfg(test)]
     QUIT_STEPS.with(|steps| steps.borrow_mut().push("flush"));
-    crate::engine_host::office_host::on_session_end(beebeeb_engine::app::office_session_end::SessionEnding::Lock);
+    crate::engine_host::viewer::viewer_office::text_draft::seal_for_quit();
 }
 
 /// mac-256: the quit's clock. `QUIT_EVENT` is the first moment this shell saw (the b's Quit, the installer's

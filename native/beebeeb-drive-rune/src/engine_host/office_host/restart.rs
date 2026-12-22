@@ -124,6 +124,7 @@ impl<S: Starter> Worker<S> {
         let now = Instant::now();
         self.rs.edit_seq += 1;
         self.rs.unsaved = true;
+        self.shared.sealed.store(false, std::sync::atomic::Ordering::SeqCst);
         self.shared.unsaved.store(true, std::sync::atomic::Ordering::SeqCst);
         if !self.rs.dirty {
             self.rs.dirty = true;
@@ -169,7 +170,10 @@ impl<S: Starter> Worker<S> {
             return;
         }
         if let (Some(sink), Some(copy)) = (self.shared.flush_sink(), self.held.as_ref().and_then(Held::snapshot_copy)) {
-            sink(&copy, None);
+            // The held copy holds every edit only when none came after it.
+            if sink(&copy, None) && !self.rs.dirty {
+                self.shared.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         self.flush_complete();
     }

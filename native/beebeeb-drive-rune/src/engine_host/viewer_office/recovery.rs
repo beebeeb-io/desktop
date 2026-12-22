@@ -17,7 +17,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused, split_content_id, stamp_content_id};
+use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused, split_content_id, stamp_content_id, text_of};
 use beebeeb_engine::app::{CredentialStores, Engine};
 
 use super::*;
@@ -148,9 +148,8 @@ impl Tap {
         let gate = self.gate.clone();
         Arc::new(move |bytes, content| {
             let muted = gate.lock();
-            if !*muted {
-                inner(bytes, content);
-            }
+            // Nothing to keep of what the person dropped.
+            *muted || inner(bytes, content)
         })
     }
 
@@ -175,6 +174,17 @@ impl Tap {
     /// (The answer of an edit sent BEFORE a Discard does not unmute: it is the same text the person discarded.)
     pub(crate) fn edit_sent(&mut self) {
         *self.gate.lock() = false;
+    }
+
+    /// The edits go on from version `base` (a save of an earlier state of them was stored).
+    pub(crate) fn based_on(&mut self, base: i64) {
+        self.base = base;
+    }
+
+    /// The draft on this PC is what the editor holds, at content id `content`: this session's own from now on.
+    pub(crate) fn took_over(&mut self, content: u64) {
+        self.kept = true;
+        self.last = Some(content);
     }
 
     /// The session's document is the restored draft: no content id of it is a saved one.
@@ -202,20 +212,21 @@ impl Tap {
 
     /// Keep `bytes` as the blob. A refusal only means the safety net is missing; the document goes on. Nothing is
     /// kept while the editor's content is the saved one (a late snapshot of an earlier state is not a draft).
-    pub(crate) fn keep(&mut self, bytes: &Zeroizing<Vec<u8>>) {
+    /// `false`: refused, so nothing on disk holds these bytes.
+    pub(crate) fn keep(&mut self, bytes: &Zeroizing<Vec<u8>>) -> bool {
         if self.is_clean() {
-            return;
+            return true;
         }
         // The content id stamps the draft only while the session's document is the opened version's (a restored
         // draft's ids mean nothing against a saved version).
         let content = self.clean.and(self.last);
         let muted = self.gate.lock();
         if *muted {
-            return;
+            return true;
         }
-        if self.recovery.keep_at(&self.file_id, self.base, content, bytes) {
-            self.kept = true;
-        }
+        let kept = self.recovery.keep_at(&self.file_id, self.base, content, bytes);
+        self.kept |= kept;
+        kept
     }
 
     /// The editor answered content id `content`: back at the saved one, the draft is dropped.
@@ -283,6 +294,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             .unwrap_or_default()
     }
 
+    /// Whether what is typed in `file_id` and not saved is sealed on this PC as it is now (asked while the app is
+    /// locked: a quit then may go on). A text editor answers with its own draft, an Office editor with its worker.
+    pub(in crate::engine_host::viewer) fn draft_is_safe(&self, file_id: &str) -> bool {
+        match &self.draft {
+            Some(draft) => draft.safe(),
+            None => {
+                let shown = self.office.shown.as_ref().filter(|shown| shown.file_id == file_id);
+                shown.and_then(|shown| shown.view.as_ref()).is_some_and(OfficeView::draft_sealed)
+            }
+        }
+    }
+
     /// Drop the kept editing of `file_id`. The open editor of the file goes first: its draft door is muted and the
     /// draft deleted under one lock (`Tap::discarded`), so no write of it (a snapshot on its way, the flush a lock or a
     /// quit asks for) can come after the delete. Then the store is asked once more, for a draft this editor did not
@@ -296,6 +319,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             .and_then(|shown| shown.view.as_mut())
         {
             view.recovery_discarded();
+        }
+        if let Some(draft) = &self.draft {
+            draft.discard();
         }
         if let Some(store) = self.office_recovery_store() {
             store.discard(file_id);
@@ -360,6 +386,27 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 }
 
+/// A text the editor's draft holds.
+pub(crate) struct KeptText {
+    pub(crate) text: Zeroizing<String>,
+    /// The version it was typed on.
+    pub(crate) base: i64,
+    /// The draft's time of day, "14:32".
+    pub(crate) at: String,
+}
+
+/// Seal at the end of a session or of the process: a refusal can be the engine's lock held for a moment by another
+/// call, so it is asked again for a short while.
+pub(super) fn seal_soon(mut seal: impl FnMut() -> bool) -> bool {
+    for _ in 0..10 {
+        if seal() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 /// A file with a blob, as the notice after unlock names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
@@ -420,7 +467,7 @@ impl Recovery {
             return false;
         };
         let (content, package) = split_content_id(&plain);
-        if content.is_none() && package == opened {
+        if content.is_none() && package == opened && text_of(&plain).is_none() {
             self.discard(file_id);
             return true;
         }
@@ -437,7 +484,7 @@ impl Recovery {
         };
         let file_id = file_id.to_string();
         Arc::new(move |bytes, content| {
-            recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes);
+            seal_soon(|| recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes))
         })
     }
 
@@ -459,9 +506,14 @@ impl Recovery {
     pub(crate) fn offer_against(&self, file_id: &str, opened: Option<(i64, u64)>) -> Option<RecoveryOffer> {
         let entries = self.blobs.list(self.session()).ok()?;
         let entry = entries.iter().find(|entry| entry.file_id == file_id)?;
+        let kept = self.blobs.take(self.session(), file_id).ok();
+        // A text's draft (the file was a text when it was typed) is not this editor's to open or to drop.
+        if kept.as_ref().is_some_and(|plain| text_of(plain).is_some()) {
+            return None;
+        }
         if let Some((base, content)) = opened
             && entry.base == base
-            && self.content_of(file_id) == Some(content)
+            && kept.and_then(|plain| split_content_id(&plain).0) == Some(content)
         {
             self.discard(file_id);
             return None;
@@ -471,10 +523,23 @@ impl Recovery {
         })
     }
 
-    /// The editor content id the file's blob was taken at (`None`: an old blob, or none).
-    fn content_of(&self, file_id: &str) -> Option<u64> {
-        let plain = self.blobs.take(self.session(), file_id).ok()?;
-        split_content_id(&plain).0
+    /// The text the file's blob holds, when it is from and the version it was typed on. `Ok(None)`: no blob, or a
+    /// document's. `Err`: the store could not be asked now.
+    pub(crate) fn text(&self, file_id: &str) -> Result<Option<KeptText>, RecoveryRefused> {
+        let entries = self.blobs.list(self.session())?;
+        let Some(entry) = entries.iter().find(|entry| entry.file_id == file_id) else {
+            return Ok(None);
+        };
+        let plain = match self.blobs.take(self.session(), file_id) {
+            Ok(plain) => plain,
+            Err(RecoveryRefused::NotFound) => return Ok(None),
+            Err(refused) => return Err(refused),
+        };
+        Ok(text_of(&plain).map(|text| KeptText {
+            text: Zeroizing::new(text.to_string()),
+            base: entry.base,
+            at: clock(entry.saved_at),
+        }))
     }
 
     /// The version the file's blob was edited from.
@@ -489,6 +554,9 @@ impl Recovery {
     /// The bytes of the file's blob. The blob stays until [`Recovery::saved`] or [`Recovery::discard`].
     pub(crate) fn restore(&self, file_id: &str) -> Option<Zeroizing<Vec<u8>>> {
         let plain = self.blobs.take(self.session(), file_id).ok()?;
+        if text_of(&plain).is_some() {
+            return None;
+        }
         match split_content_id(&plain) {
             (None, _) => Some(plain),
             (Some(_), package) => Some(Zeroizing::new(package.to_vec())),

@@ -759,9 +759,9 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn office_install_session_end_hook(&self) {
         self.engine
-            .set_office_session_end_hook(std::sync::Arc::new(crate::engine_host::office_host::on_session_end));
+            .set_office_session_end_hook(std::sync::Arc::new(viewer_office::text_draft::on_session_end));
         self.engine
-            .set_office_unsaved_probe(std::sync::Arc::new(crate::engine_host::office_host::unsaved_count));
+            .set_office_unsaved_probe(std::sync::Arc::new(viewer_office::text_draft::unsaved_count));
     }
 
     fn recovery_put(
@@ -886,6 +886,8 @@ pub struct EngineViewerSource<E: ViewerEngine> {
     media: viewer_media::Media,
     /// The Office file on screen: its switches, its read and its renderer (`viewer_office`).
     office: viewer_office::Office,
+    /// The text editor's draft, while the text editor is open (`viewer_office/text_draft.rs`).
+    draft: Option<viewer_office::text_draft::TextDraft>,
 }
 
 impl<C: CredentialStores + 'static> EngineViewerSource<LiveViewerEngine<C>> {
@@ -1172,6 +1174,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             changes: change::Changes::default(),
             media: viewer_media::Media::default(),
             office: viewer_office::Office::default(),
+            draft: None,
         }
     }
 
@@ -1803,6 +1806,39 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn discard_refused(&mut self, file_id: &str) {
         self.drop_refused_of_open(file_id)
+    }
+
+    fn draft_begin(&mut self, file_id: &str, saved: &str, text: &str, base: u32, restored: bool) {
+        self.text_draft_begin(file_id, saved, text, base, restored)
+    }
+
+    fn draft_note(&self, text: &str, unsaved: bool) {
+        self.text_draft_note(text, unsaved)
+    }
+
+    fn draft_saved(&mut self, sent: &str, base: u32) {
+        if let Some(draft) = &self.draft {
+            draft.saved(sent, i64::from(base));
+        }
+    }
+
+    fn draft_end(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            draft.discard();
+        }
+    }
+
+    fn draft_safe(&self, file_id: &str) -> bool {
+        self.draft_is_safe(file_id)
+    }
+
+    fn kept_text(&self, file_id: &str, opened: &str) -> Result<Option<crate::frames::viewers::source::KeptText>, ()> {
+        let kept = self.text_draft_kept(file_id, opened).map_err(|_| ())?;
+        Ok(kept.map(|kept| crate::frames::viewers::source::KeptText {
+            text: kept.text,
+            base: u32::try_from(kept.base).unwrap_or(0),
+            at: kept.at,
+        }))
     }
 
     fn recovery_pending(&self) -> Vec<(String, String)> {
