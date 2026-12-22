@@ -309,8 +309,8 @@ impl Drop for TempCopy {
 pub(crate) enum Stop {
     /// The read for the temp copy stopped (the engine's own reasons).
     Open(OpenFileError),
-    /// The system refused to download Finder's copy: its domain and code.
-    Refused(String),
+    /// The system refused to download Finder's copy.
+    Refused,
     /// Finder's download stopped moving: how far it was.
     Stalled { done: u64, total: u64 },
 }
@@ -469,7 +469,7 @@ impl<E: ViewerEngine> Job<E> {
         };
         materialise::arrive(&*self.finder, &self.file_id, place, &wait).map_err(|stop| match stop {
             materialise::Stop::Left => Stop::Open(OpenFileError::Cancelled),
-            materialise::Stop::Refused(why) => Stop::Refused(why),
+            materialise::Stop::Refused(_) => Stop::Refused,
             materialise::Stop::Stalled { done, total } => Stop::Stalled { done, total },
         })
     }
@@ -797,7 +797,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 self.media.mac.end();
                 return Some(match stop {
                     // Dm-75: both land on the file's page (dm-73's), with the reason on it and the other ways out.
-                    Stop::Refused(_) => {
+                    Stop::Refused => {
                         // The system's own text is not logged: it can name the file (win-24).
                         log("viewer: the system refused to download a file to Finder; the page says so");
                         unsupported::set_note(file_id, Some(Note::Failed(NOT_DOWNLOADED.to_string())));

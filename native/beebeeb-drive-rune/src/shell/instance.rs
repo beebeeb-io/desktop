@@ -37,6 +37,11 @@ pub const OPEN_LINK_FLAG: &str = "--open-link";
 pub const EXPLORER_VERB_FLAG: &str = "--explorer-verb=";
 /// Development only: show the files of that `state.db` (read-only) instead of the fixture.
 pub const DB_FLAG: &str = "--db";
+/// The Mac install service's start of the new version: `--updated-from <version>`
+/// (`beebeeb_update_install::UPDATED_FROM`).
+pub const UPDATED_FROM_FLAG: &str = "--updated-from";
+/// Its start of the old version again: `--update-refused <code>` (`beebeeb_update_install::UPDATE_REFUSED`).
+pub const UPDATE_REFUSED_FLAG: &str = "--update-refused";
 /// The API base URL (`engine_host::open::api_base`): read by a dev build and by the test build
 ///, never by the real app in a build that ships. Set BEFORE any engine thread
 /// exists (it goes into `EngineConfig.api_base`).
@@ -89,6 +94,10 @@ pub struct Launch {
     /// `--feedback-dir <path>` (dev builds with the `feedback` feature only).
     #[cfg(feature = "feedback")]
     pub feedback_dir: Option<PathBuf>,
+    /// `--updated-from <version>`: only a word that reads as a version.
+    pub updated_from: Option<String>,
+    /// `--update-refused <code>`: only a word that reads as a refusal's code. It picks fixed words, nothing more.
+    pub update_refused: Option<String>,
     /// What Rune may read (`App::args`): empty unless this is a dev build without a link.
     pub rune_args: Vec<String>,
 }
@@ -187,6 +196,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, dev: bool, api_base: 
             launch.autostart = true;
         } else if arg == QUIT_FOR_UPDATE_FLAG {
             launch.quit_for_update = true;
+        } else if arg == UPDATED_FROM_FLAG {
+            launch.updated_from = args.next_if(|word| is_version_word(word));
+        } else if arg == UPDATE_REFUSED_FLAG {
+            launch.update_refused = args.next_if(|word| is_code_word(word));
         } else if api_base && arg == API_BASE_FLAG {
             // Without a value it is an empty one, which the check refuses: never the default in
             // its place. A flag after it stays a flag.
@@ -230,6 +243,16 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, dev: bool, api_base: 
         launch.autostart |= login_launch(read_login_item_flag());
     }
     launch
+}
+
+fn is_version_word(word: &str) -> bool {
+    (1..=64).contains(&word.len())
+        && word.starts_with(|c: char| c.is_ascii_digit())
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+}
+
+fn is_code_word(word: &str) -> bool {
+    (1..=32).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// Menu-bar only, no window, only when the launch event SAYS it was a login item. Not readable

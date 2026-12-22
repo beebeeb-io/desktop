@@ -418,7 +418,7 @@ fn section_view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         // The source knows no Backups folder (this account has none yet, or it has not been read): an honest empty
         // state in the shell's own window, never the dev card and never a sample.
-        let t = crate::theme::tokens::theme(cx.system_dark());
+        let t = crate::theme::tokens::theme(crate::theme::dark(cx));
         crate::shell::placeholder::around(s, cx, no_backups(&t))
     }
 }

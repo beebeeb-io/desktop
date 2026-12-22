@@ -1,15 +1,19 @@
 //! The one unsaved-changes question for every path that ends an open editor: the sign-outs (Security's, all
-//! apps, the no-plan gate's) and the quit (the b's menu, a close with no b, the sync-off dialog's Quit).
+//! apps, the no-plan gate's), the update's press, and the quit (the b's menu, a close with no b, the sync-off dialog's
+//! Quit, an installer's `quit-for-update`, a started update).
 //! Save (then goes on), Discard and continue (the only way the edits are dropped), Cancel (Enter presses Save).
 //!
 //! The sign-out of this app is asked by the engine (it refuses with `UnsavedEdits`) and drawn by Security's
 //! confirm; both use [`question`] and [`save_open_editor`], so the words, the buttons and the Save are one.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{Cx, El, Tx};
 
 use crate::State;
 use crate::theme::tokens::{self, Theme};
 use crate::ui::account_set::{self as set, Look, Size};
+use crate::ui::skin;
 
 /// What goes on once the question is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +22,8 @@ pub(crate) enum Then {
     Quit,
     /// The no-plan screen's sign-out.
     GateSignOut,
+    /// "Restart to update" was pressed: the update goes on.
+    Update,
 }
 
 impl Then {
@@ -25,18 +31,21 @@ impl Then {
         match self {
             Then::Quit => "Quit",
             Then::GateSignOut => "Sign out",
+            Then::Update => "Update",
         }
     }
     fn discard(self) -> &'static str {
         match self {
             Then::Quit => "Discard and quit",
             Then::GateSignOut => "Discard and sign out",
+            Then::Update => "Discard and continue",
         }
     }
     fn nothing_done(self) -> &'static str {
         match self {
             Then::Quit => "Nothing was closed.",
             Then::GateSignOut => "Nothing was signed out.",
+            Then::Update => "Nothing was installed.",
         }
     }
 }
@@ -67,6 +76,18 @@ pub(crate) fn holds(s: &State) -> bool {
     })
 }
 
+/// What [`holds`] last said on the window's thread, for the update's gate on its worker.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn publish(s: &State) {
+    HELD.store(holds(s), Ordering::Relaxed);
+}
+
+#[cfg_attr(any(test, not(any(windows, target_os = "macos"))), allow(dead_code))] // the gate is the real app's
+pub(crate) fn window_holds() -> bool {
+    HELD.load(Ordering::Relaxed)
+}
+
 /// The open document's name for the question.
 pub(crate) fn name(s: &State) -> String {
     s.viewer
@@ -85,18 +106,27 @@ pub(crate) fn save_open_editor(s: &mut State) -> bool {
             ui.save();
             true
         } else {
+            // Only the newer-version question stops a save. Whatever else sits over the document (the command search,
+            // About, Back's own question) goes, or nothing would be sent.
+            if !matches!(ui.office.over, Some(super::office_over::Over::Conflict(_))) {
+                ui.office.over = None;
+            }
             ui.office_save();
             ui.office.edit.is_some()
         }
     })
 }
 
+/// A save of the open editor is on its way.
+fn saving(s: &State) -> bool {
+    s.viewer.ui.as_ref().is_some_and(|ui| {
+        (ui.editor.is_some() && ui.source.saving()) || ui.office.edit.as_ref().is_some_and(|e| e.saving)
+    })
+}
+
 /// While Save waits for the editor. `Some(true)`: it landed, go on; `Some(false)`: it did not; `None`: still going.
 pub(crate) fn save_state(s: &State) -> Option<bool> {
-    let saving = s.viewer.ui.as_ref().is_some_and(|ui| {
-        ui.source.saving() || ui.office.edit.as_ref().is_some_and(|e| e.saving)
-    });
-    if saving {
+    if saving(s) {
         return None;
     }
     Some(!holds(s))
@@ -117,18 +147,21 @@ pub(crate) fn question(
     let mut save_b = set::button("btn-1", "Save", None, Look::Primary, Size::Medium, saving, t);
     let mut discard_b = set::button("btn-2", discard, None, Look::Danger, Size::Medium, saving, t)
         .label(format!("{discard}, destructive"));
-    let mut cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, saving, t);
+    // Cancel stays on while a save runs: it ends the question, not the save, so a save that never answers cannot hold
+    // the app open.
+    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
     if !saving {
         save_b = save_b.on_press_tx(on_save);
         discard_b = discard_b.on_press_tx(on_discard);
-        cancel_b = cancel_b.on_press_tx(on_cancel);
     }
-    let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];
-    set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, Some(0), t).modal_tx(false, move |s: &mut State, tx: &mut Tx| {
-        if !saving {
-            on_cancel(s, tx);
-        }
-    })
+    // Enter presses Save in both orders.
+    let card = if skin::current() == skin::Skin::Mac {
+        set::sheet_enter(title, 440.0, title, words, vec![cancel_b, discard_b, save_b], Some(2), t)
+    } else {
+        let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];
+        set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, Some(0), t)
+    };
+    card.modal_tx(false, move |s: &mut State, tx: &mut Tx| on_cancel(s, tx))
 }
 
 /// What the question says.
@@ -149,13 +182,19 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if let Some(ui) = s.viewer.ui.as_mut() {
         ui.note_refusal_seen();
     }
-    if s.viewer.leave.is_none() {
+    // A quit takes another question's place: its answer must quit, not start an update or sign out.
+    if s.viewer.leave.as_ref().is_none_or(|l| l.then == Then::Update || (then == Then::Quit && l.then != Then::Quit)) {
         s.viewer.leave = Some(Leave {
             then,
             name: name(s),
-            saving: false,
+            // A save already on its way is followed to its end, and then this goes on.
+            saving: saving(s),
             refused: false,
         });
+    }
+    // An open dialog would be drawn over the question.
+    if s.shell.app.dialog().is_some() {
+        crate::shell::host::dispatch(s, crate::shell::app::Event::Escape);
     }
     s.shell.open_main();
     true
@@ -165,8 +204,18 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
 fn proceed(s: &mut State, tx: &mut Tx, then: Then, discard: bool) {
     s.viewer.leave = None;
     match then {
-        Then::Quit => tx.quit(),
+        Then::Quit => {
+            // A quit the Mac waits for is answered; any other is asked here.
+            if !crate::shell::macos_quit::answer(true) {
+                tx.quit();
+            }
+        }
         Then::GateSignOut => crate::frames::signin::before_files::sign_out_now(s, discard),
+        Then::Update => {
+            // The gate on the updater's worker reads this at once: not what the last poll saw.
+            publish(s);
+            s.settings.press_update(crate::frames::settings::source::Press::Restart);
+        }
     }
 }
 
@@ -175,20 +224,45 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
     if let Some(leave) = s.viewer.leave.as_mut() {
         if asked {
             leave.saving = true;
+            leave.refused = false;
         } else {
             leave.refused = true;
         }
     }
 }
 
+/// The update goes on in this app, so what is dropped leaves the editor now: the text's edit ends, an office
+/// document's kept draft is deleted and the document closes.
+fn drop_edits(s: &mut State) {
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        // A refused save the person saw goes as on a quit; `discard` and `discard_changes` below take it with them.
+        if ui.dirty() {
+            ui.discard();
+        } else if ui.office.edit.is_none() {
+            ui.discard_refused();
+        }
+    }
+    if s.viewer.ui.as_ref().is_some_and(|ui| ui.office.edit.is_some()) {
+        super::office_over::discard_changes(s);
+    }
+}
+
 fn on_discard(s: &mut State, tx: &mut Tx) {
     if let Some(then) = s.viewer.leave.as_ref().map(|l| l.then) {
+        if then == Then::Update {
+            drop_edits(s);
+            // The update ends this process: what was dropped is out of the queue before.
+            crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
+            proceed(s, tx, then, true);
+            return;
+        }
         // What the person drops is dropped for good. The quit's own flush (`shell::host::on_quit`) seals every open
         // editor's unsaved work as a draft: it would put back, after this answer, the very draft that was discarded, and
         // the next start would offer it. The draft goes first and the editor's draft door is shut (mac-268).
         let how = match then {
             Then::Quit => "quit prompt",
             Then::GateSignOut => "sign-out prompt",
+            Then::Update => "prompt",
         };
         if let Some(ui) = s.viewer.ui.as_mut() {
             ui.office_discard_draft(how);
@@ -202,6 +276,7 @@ fn on_discard(s: &mut State, tx: &mut Tx) {
 
 fn on_cancel(s: &mut State, _tx: &mut Tx) {
     s.viewer.leave = None;
+    crate::shell::macos_quit::answer(false);
 }
 
 /// Where the keyboard goes as the question closes, when what opened it (the b's menu row, the tray, a sign-out
@@ -220,11 +295,13 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let Some(leave) = s.viewer.leave.as_ref() else {
         return behind;
     };
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let words = if leave.refused {
         format!("The changes were not saved. {}", leave.then.nothing_done())
     } else {
-        words(&leave.name, leave.saving)
+        // A locked app names no file.
+        let locked = s.shell.app.gate() == crate::shell::app::GateState::Locked || crate::shell::registry::covered(s);
+        words(if locked { "an open document" } else { &leave.name }, leave.saving)
     };
     let card = question(
         leave.then.title(),
@@ -237,12 +314,14 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         &t,
     )
     .focus_return(back_key(s));
+    // A Mac's sheet hangs under the 32 pt title bar.
+    let top = if skin::current() == skin::Skin::Mac { 32.0 } else { 0.0 };
     rune::el()
         .key("window-with-unsaved")
         .w_full()
         .h_full()
         .child(behind)
-        .child(rune::el().key("dialog-unsaved").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(card))
+        .child(rune::el().key("dialog-unsaved").pin(Some(0.0), Some(top), Some(0.0), Some(0.0)).child(card))
 }
 
 /// The poll: the question goes with its editor; while Save waits, the ending follows the save.
@@ -253,6 +332,8 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if !leave.saving {
         if !holds(s) {
             s.viewer.leave = None;
+            // A quit the Mac waits for goes on: nothing is unsaved any more.
+            crate::shell::macos_quit::answer(true);
             return true;
         }
         return false;
@@ -267,9 +348,11 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
             true
         }
         Some(false) => {
+            // Saved, with newer typing left: the question is back as it was, not "not saved".
+            let typed = s.viewer.ui.as_ref().is_some_and(|ui| ui.editor.as_ref().is_some_and(|e| e.typed_since));
             if let Some(l) = s.viewer.leave.as_mut() {
                 l.saving = false;
-                l.refused = true;
+                l.refused = !typed;
             }
             true
         }

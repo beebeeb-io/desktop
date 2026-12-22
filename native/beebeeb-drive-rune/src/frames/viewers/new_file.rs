@@ -737,7 +737,7 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     let Some(nf) = s.viewer.new_file.as_ref() else {
         return window;
     };
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let card = match nf.step {
         Step::Pick => pick(nf, &t),
         Step::Name => name(nf, &t),

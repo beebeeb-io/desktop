@@ -17,7 +17,7 @@
 //! and the hand-off runs only while both are as they were. A password change queued the same way is not counted: the
 //! person is there and their session goes on (wave 2, D-4).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::lock_api::LockState;
@@ -46,7 +46,18 @@ pub(crate) struct Presence {
     /// The last press's hand-off was refused right before the installer, because the person or the session was no
     /// longer the one of the press: the row says the update waits for them. A new press clears it.
     refused_at_launch: AtomicBool,
+    /// A Mac: asked before anything is stopped whether an update can be installed now (`updates_mac::refusal_now`).
+    gate: OnceLock<Gate>,
+    /// A Mac: the gate's refusals that do not depend on an open editor.
+    before_asking: OnceLock<Gate>,
+    /// Both systems: whether a document holds unsaved edits.
+    unsaved: OnceLock<fn() -> bool>,
+    /// Why the last press, or the update before this start, did not install: the row says it, with "Try again".
+    said: Mutex<Option<&'static str>>,
 }
+
+/// `Some`: why nothing may be installed now.
+type Gate = Box<dyn Fn() -> Option<&'static str> + Send + Sync>;
 
 impl Presence {
     /// On this app's engine. (Tests build theirs with `from_fns`, without the process-wide Windows fence: win-30.)
@@ -64,6 +75,10 @@ impl Presence {
             unconfirmed: Box::new(move || any_stop_unconfirmed(&stops)),
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
+            gate: OnceLock::new(),
+            before_asking: OnceLock::new(),
+            unsaved: OnceLock::new(),
+            said: Mutex::new(None),
         })
     }
 
@@ -74,6 +89,10 @@ impl Presence {
             unconfirmed: Box::new(|| false),
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
+            gate: OnceLock::new(),
+            before_asking: OnceLock::new(),
+            unsaved: OnceLock::new(),
+            said: Mutex::new(None),
         })
     }
 
@@ -99,6 +118,10 @@ impl Presence {
             unconfirmed: Box::new(unconfirmed),
             pressed: Mutex::new(None),
             refused_at_launch: AtomicBool::new(false),
+            gate: OnceLock::new(),
+            before_asking: OnceLock::new(),
+            unsaved: OnceLock::new(),
+            said: Mutex::new(None),
         })
     }
 
@@ -114,6 +137,7 @@ impl Presence {
         let taken = turn.filter(|_| open).map(|turn| Pressed { turn, steps });
         *self.pressed.lock().unwrap_or_else(|p| p.into_inner()) = taken;
         if taken.is_some() {
+            self.unsay();
             self.refused_at_launch.store(false, Ordering::SeqCst);
         }
         taken.is_some()
@@ -136,6 +160,77 @@ impl Presence {
     /// The last press's hand-off was refused right before the installer, and no press was taken since.
     pub(crate) fn waited(&self) -> bool {
         self.refused_at_launch.load(Ordering::SeqCst)
+    }
+
+    /// Sets the question asked before anything is stopped (once, before the first press).
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn guard(&self, gate: impl Fn() -> Option<&'static str> + Send + Sync + 'static) {
+        let _ = self.gate.set(Box::new(gate));
+    }
+
+    /// Sets the question about unsaved edits (once, before the first press).
+    #[cfg(any(windows, target_os = "macos", test))]
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn guard_unsaved(&self, unsaved: fn() -> bool) {
+        let _ = self.unsaved.set(unsaved);
+    }
+
+    /// No document holds unsaved edits; otherwise that is said. Asked alone right before the installer, when sync
+    /// is already stopped and the rest of the gate has nothing true to answer.
+    pub(crate) fn nothing_unsaved(&self) -> bool {
+        if !self.unsaved.get().is_some_and(|unsaved| unsaved()) {
+            return true;
+        }
+        log("settings: a document has unsaved changes; the update waits");
+        self.say(UNSAVED);
+        false
+    }
+
+    #[cfg_attr(not(all(target_os = "macos", not(test))), allow(dead_code))]
+    pub(crate) fn guard_before_asking(&self, gate: impl Fn() -> Option<&'static str> + Send + Sync + 'static) {
+        let _ = self.before_asking.set(Box::new(gate));
+    }
+
+    /// Before a person is asked to drop what they typed: `true` when the update cannot be installed anyway, and that
+    /// is said. The window's thread calls this, so it waits a moment only; no answer in time asks as before.
+    pub(crate) fn refused_before_asking(self: &Arc<Self>) -> bool {
+        if self.before_asking.get().is_none() {
+            return false;
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let me = Arc::clone(self);
+        let started = std::thread::Builder::new().name("update-precheck".into()).spawn(move || {
+            let _ = tell.send(me.before_asking.get().and_then(|gate| gate()));
+        });
+        match started.ok().and_then(|_| told.recv_timeout(std::time::Duration::from_millis(300)).ok()) {
+            Some(Some(words)) => {
+                self.say(words);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Nothing keeps an update from being installed now; otherwise the reason is said.
+    pub(crate) fn clear_to_go(&self) -> bool {
+        let Some(words) = self.gate.get().and_then(|gate| gate()) else {
+            return self.nothing_unsaved();
+        };
+        log("settings: the update waits; nothing was stopped");
+        self.say(words);
+        false
+    }
+
+    pub(crate) fn say(&self, words: &'static str) {
+        *self.said.lock().unwrap_or_else(|p| p.into_inner()) = Some(words);
+    }
+
+    pub(crate) fn unsay(&self) {
+        *self.said.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    pub(crate) fn said(&self) -> Option<&'static str> {
+        *self.said.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A stop of sync was not confirmed in this process: no installer can start until Beebeeb restarts.

@@ -210,6 +210,27 @@ jobs:
           fi
           echo "tarball sha256 matches the dispatched hash: $actual"
 
+      - name: Refuse a test build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/scan
+          tar -xzf "work/mac/Beebeeb_${VER}_aarch64.app.tar.gz" -C work/scan
+          app=work/scan/Beebeeb.app
+          test -f "$app/Contents/MacOS/beebeeb-drive"
+          test -f "$app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
+          rc=0
+          grep -r -a -q -F -- 'beebeeb-updater-test-key' "$app" || rc=$?
+          if [[ $rc -eq 0 ]]; then
+            echo "::error::the tarball holds beebeeb-updater-test-key: it is a test build. Refusing to sign."
+            exit 1
+          fi
+          if [[ $rc -ne 1 ]]; then
+            echo "::error::grep exited $rc while reading the tarball's app. Refusing to sign."
+            exit 1
+          fi
+          rm -rf work/scan
+
       # This step runs the signer and nothing else: the key reaches it through the environment only.
       - name: Sign the tarball with the updater key
         working-directory: desktop-src

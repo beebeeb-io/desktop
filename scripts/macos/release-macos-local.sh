@@ -15,6 +15,8 @@
 #   BB_RELEASE_REPO [beebeeb-io/desktop], BB_WORKFLOW_REF [the current branch], BB_MACOS_PUBLISH_WORKFLOW [release-native-macos.yml]
 #   BB_POLL_INTERVAL [15], BB_WORKFLOW_TIMEOUT [1800]
 # The updater signing key is a CI-only secret: it is unset for the build and never read here.
+# A test build trusts a test updater key (BEEBEEB_UPDATER_TEST_PUBKEY) and is never released: step 1 stops when that is
+# set, and no built app or install service that holds its mark is taken further.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -55,6 +57,9 @@ DMG="$WORK/Beebeeb_${VERSION}_aarch64.dmg"
 TARBALL="$WORK/Beebeeb.app.tar.gz"
 APPZIP="$WORK/Beebeeb.app.zip"
 BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/native/beebeeb-drive-rune/target}/release/beebeeb-drive"
+APP_BINS=("$APP/Contents/MacOS/beebeeb-drive"
+  "$APP/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install")
+TEST_KEY_MARK="beebeeb-updater-test-key"
 
 STEP=0 UPLOADED=0
 fail() {
@@ -75,8 +80,19 @@ capture() { local v="$1" o=""; shift; show "$@"; RC=0; if ((DRY)); then printf -
 need_cmd() { if ((DRY)); then say "would require command: $1"; else command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"; fi; }
 need_file() { if ((DRY)); then say "would require $2: $1"; else [[ -e "$1" ]] || fail "$2 not found: $1"; fi; }
 
+refuse_test_build() { # <binary>...
+  local file rc
+  for file in "$@"; do
+    [[ -f "$file" ]] || fail "binary not found: $file"
+    rc=0; grep -a -q -F -- "$TEST_KEY_MARK" "$file" || rc=$?
+    ((rc != 0)) || fail "refused: $file holds $TEST_KEY_MARK (a test build); rebuild from step 2"
+    ((rc == 1)) || fail "cannot read $file (grep exit $rc)"
+  done
+}
+
 step_1() {
   local t head refs tag_sha flat blockers rc=0 notes_bad
+  [[ -z "${BEEBEEB_UPDATER_TEST_PUBKEY+set}" ]] || fail "refused: BEEBEEB_UPDATER_TEST_PUBKEY is set; unset it, no release is built with a test key"
   for t in git gh jq xcrun codesign spctl hdiutil ditto plutil security tar cargo; do need_cmd "$t"; done
   if ((DRY)); then say "would require Darwin arm64 (Apple Silicon only)"
   else [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail "this must run on an Apple Silicon Mac ($(uname -s) $(uname -m))"; fi
@@ -107,6 +123,7 @@ $(head -20 <<<"$t" | sed 's/^/      /')"
     if ((FROM > 2)); then
       [[ -f "$STAMP" ]] || fail "--from-step $FROM reuses the artefacts of step 2, but $STAMP does not exist"
       [[ "$(<"$STAMP")" == "$head" ]] || fail "the artefacts under $WORK were built from $(<"$STAMP"), HEAD is $head; rebuild from step 2"
+      refuse_test_build "${APP_BINS[@]}"
     fi
   fi
 
@@ -135,30 +152,32 @@ $(sed 's/^/      /' <<<"$blockers")"
 
 step_2() {
   run rm -f "$STAMP"
-  run rm -rf "$OUT"
+  run rm -rf "$OUT" "$DMG" "$TARBALL"
   run mkdir -p "$OUT"
   # The updater key and Apple credentials never reach the build; the identity, version, channel and the updater's
   # not-before mark (the commit time) are set for it only. Without the mark the app has no updater (NotARelease).
   local mark; mark="$(git log -1 --format=%ct HEAD)"
   [[ "$mark" =~ ^[0-9]+$ ]] || fail "cannot read the commit time of HEAD"
-  show env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
+  show env -u BEEBEEB_UPDATER_TEST_PUBKEY -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
     "BEEBEEB_APP_IDENTIFIER=io.beebeeb.app" "BEEBEEB_RELEASE_VERSION=$VERSION" "BEEBEEB_RELEASE_CHANNEL=$CHANNEL" "BEEBEEB_BUILD_NOT_BEFORE=$mark" \
     cargo build --release --locked --manifest-path native/beebeeb-drive-rune/Cargo.toml
   if ! ((DRY)); then
-    env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
+    env -u BEEBEEB_UPDATER_TEST_PUBKEY -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
       -u BB_NOTARY_KEY_PATH BEEBEEB_APP_IDENTIFIER=io.beebeeb.app BEEBEEB_RELEASE_VERSION="$VERSION" \
       BEEBEEB_RELEASE_CHANNEL="$CHANNEL" BEEBEEB_BUILD_NOT_BEFORE="$mark" \
       cargo build --release --locked --manifest-path native/beebeeb-drive-rune/Cargo.toml || fail "release build failed"
+    refuse_test_build "$BIN"
     local marks; marks="$(grep -a -o 'beebeeb-updater-not-before=[0-9a-z]*;' "$BIN" | sort -u || true)"
     [[ "$marks" == "beebeeb-updater-not-before=${mark};" ]] || fail "the binary must carry exactly 'beebeeb-updater-not-before=${mark};', found: ${marks:-nothing}"
   else say "would check that $BIN carries beebeeb-updater-not-before=$mark;"; fi
-  show env BEEBEEB_RELEASE_VERSION="$VERSION" BEEBEEB_MACOS_HARDENED_RUNTIME=1 scripts/macos/bundle-app.sh --identity real --binary "$BIN" --out "$OUT" --sign
+  show env -u BEEBEEB_UPDATER_TEST_PUBKEY BEEBEEB_RELEASE_VERSION="$VERSION" BEEBEEB_MACOS_HARDENED_RUNTIME=1 scripts/macos/bundle-app.sh --identity real --binary "$BIN" --out "$OUT" --sign
   if ! ((DRY)); then
-    env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
+    env -u BEEBEEB_UPDATER_TEST_PUBKEY -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
       BEEBEEB_RELEASE_VERSION="$VERSION" BEEBEEB_MACOS_HARDENED_RUNTIME=1 APPLE_SIGNING_IDENTITY="$IDENTITY" \
       scripts/macos/bundle-app.sh --identity real --binary "$BIN" --out "$OUT" --sign || fail "bundle/sign failed"
     local got; got="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")"
     [[ "$got" == "$VERSION" ]] || fail "the bundle reports version '$got', expected '$VERSION'"
+    refuse_test_build "${APP_BINS[@]}"
     git rev-parse HEAD >"$STAMP"
   else say "would record the build commit in $STAMP"; fi
 }

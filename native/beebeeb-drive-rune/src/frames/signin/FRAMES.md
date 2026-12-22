@@ -219,7 +219,10 @@ of `FrameGroup::SignIn`, which is excluded from capture as a whole (`shell/host_
   a screen reader reads "Word 1" to "Word 12" without the words until the owner rules on it.
 - Decision (lane, 2026-11-12): Copy builds the one `String` of the phrase at its final size and moves it to
   Rune's secret clipboard (zeroizing, kept out of clipboard histories), cleared after 60 seconds or when
-  sign-up ends. Save as file and Print are `Intent`s that carry no word; the shell does not act on them yet.
+  sign-up ends. Save as file and Print are `Intent`s that carry no word; the shell asks the screen for the words itself.
+- Print (mac-093-08): on a Mac the system's print panel opens as a sheet with a one-page key sheet
+  (`shell/platform/macos_key_sheet.rs`); a lock or the end of the attempt closes it and wipes the words. It never
+  ticks "saved". Windows draws the button and only logs the press until its dialog is built.
 - Decision (lane, 2026-11-12): Back from the terms goes to the email step, as "Use a different email" does,
   because the board names no target and a verified code is spent.
 - Decision (lane, 2026-11-12): "the other apps can continue as Anna" takes the name from the part of the

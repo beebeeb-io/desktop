@@ -193,7 +193,7 @@ pub(super) fn release_notes(ui: &SettingsUi, t: &Theme) -> El {
     } else {
         action.default_button().on_press(move |s: &mut State| {
             s.settings.dialog = None;
-            s.settings.press_update(press);
+            super::press_update_asking(s, press);
         })
     };
     let foot = vec![

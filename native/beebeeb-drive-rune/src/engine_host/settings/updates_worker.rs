@@ -145,6 +145,10 @@ fn one_press(
     presence: &Presence,
     to: &Reports,
 ) -> Option<State> {
+    // A Mac: what keeps it from installing is said before anything is fetched or stopped.
+    if !presence.clear_to_go() {
+        return to.send(updater, serial, &state, true).then_some(state);
+    }
     if !to_download(&state, version) {
         let check = Event::Check {
             channel,
@@ -155,10 +159,11 @@ fn one_press(
     if to_download(&state, version) {
         state = run(updater, serial, Event::Download, false, to)?;
         if verified(&state, version) {
-            if presence.holds() {
-                state = run(updater, serial, Event::Apply, false, to)?;
-            } else {
+            if !presence.holds() {
                 log("settings: Beebeeb was locked or the session changed since the press; the update waits");
+            } else if presence.clear_to_go() {
+                // Asked again: the download takes long enough for an upload or an edit to have started.
+                state = run(updater, serial, Event::Apply, false, to)?;
             }
         }
     }

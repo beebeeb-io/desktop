@@ -68,8 +68,8 @@ pub fn windows_trust_built_at(not_before: u64) -> Result<crate::policy::Trust, N
 pub const DARWIN_TARGET: &str = "darwin-aarch64";
 
 /// The trust a released native Mac build ships with: the same key, host and floor as Windows, the `darwin-aarch64`
-/// target. A Mac only downloads updates ([`crate::machine::INSTALL_UNSUPPORTED`]); the trust is what makes its check
-/// pick the Mac entry of a manifest and no other platform's.
+/// target. The trust is what makes a Mac's check pick the Mac entry of a manifest and no other platform's. What may be
+/// installed from it is decided by [`crate::mac_bundle`].
 pub fn darwin_release_trust() -> Result<crate::policy::Trust, NotAReleaseBuild> {
     std::hint::black_box(BUILD_MARK);
     darwin_trust_built_at(BUILD_NOT_BEFORE.unwrap_or(0))
