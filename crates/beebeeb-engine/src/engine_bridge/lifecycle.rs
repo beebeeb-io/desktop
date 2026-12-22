@@ -440,8 +440,9 @@ impl EngineBridge {
             if !backups && op.backup_source_key.is_some() {
                 continue;
             }
-            // 0.9.4: the account refused one upload after another: the others ask again in a moment.
-            if self.refusal_brake.holds(&op.kind) {
+            // 0.9.4: the account refused one upload after another: those that failed before ask again in a moment. One
+            // that was never sent asks once, so a small change that still fits is not held behind the others.
+            if op.attempts > 0 && self.refusal_brake.holds(&op.kind) {
                 continue;
             }
             // w36: another step is sending this op; that attempt records its outcome.
