@@ -327,6 +327,7 @@ mod windows_cf {
     /// A placeholder pass that read the rows before the answer makes the placeholder after it: the put-back waits for
     /// the pass, so nothing is left at the new name.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // The queue step only tries the lock, and nothing else runs on this runtime.
     async fn a_put_back_waits_for_a_running_placeholder_pass() {
         let rig = Rig::new();
         let place = rig.root.join("say hi.txt");
