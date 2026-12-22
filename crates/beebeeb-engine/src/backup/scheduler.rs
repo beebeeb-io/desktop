@@ -116,7 +116,7 @@ pub struct TickReport {
 pub struct BackupScheduler {
     debounce: Duration,
     last_full: Option<Instant>,
-    /// The notices could not be asked for: when a pass is tried again.
+    /// Beebeeb could not be asked for the notices or the layout: when a pass is tried again.
     retry_at: Option<Instant>,
     /// When a watched source last changed, until a pass takes it.
     changed: Arc<Mutex<Option<Instant>>>,
@@ -290,8 +290,8 @@ impl BackupScheduler {
         if let Ok(mut at) = self.changed.lock() {
             *at = None;
         }
-        // A layout that cannot be resolved now is tried again at the next 10-minute pass or after the next change,
-        // never on every tick.
+        // A layout that cannot be resolved now is tried again after a minute or after the next change, never on every
+        // tick.
         self.last_full = Some(now);
         self.retry_at = None;
         self.backlog = false;
@@ -320,6 +320,8 @@ impl BackupScheduler {
                     Ok(layout) => layout,
                     Err(error) => {
                         tracing::warn!(%error, "backup: the Backups layout could not be resolved; no pass");
+                        // Beebeeb could not be asked: a first backup goes on soon after the connection is back too.
+                        self.retry_at = Some(now + CHECK_RETRY);
                         not_run();
                         return None;
                     }

@@ -36,7 +36,8 @@ use crate::state_db::StateDb;
 static UNANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The switched-on folders that are not backed up until the person says which one to read (a folder can be moved months
-/// after it was switched on, so the window says it outside the Backups page too). Never waits. Says something only while sync runs.
+/// after it was switched on, so the window says it outside the Backups page too). Never waits. Counts only while sync
+/// runs.
 pub fn unanswered_folders() -> u32 {
     UNANSWERED.load(std::sync::atomic::Ordering::Relaxed)
 }
