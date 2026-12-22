@@ -116,8 +116,9 @@ impl EngineBridge {
     fn classify_entry(&self, sync_root: &Path, path: &Path, not_sent: &mut Option<NotSentHere>) -> LocalPathVerdict {
         // The file may have been deleted/renamed during a debounce window — if
         // it is no longer a regular file there is nothing to upload.
-        match std::fs::symlink_metadata(path) {
-            Ok(m) if m.is_file() => {}
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+        let len = match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => m.len(),
             Ok(m) => {
                 let file_type = m.file_type();
                 tracing::debug!(
@@ -134,7 +135,7 @@ impl EngineBridge {
                 );
                 return LocalPathVerdict::Skip;
             }
-        }
+        };
 
         // Filter 1 — engine-internal paths + OS junk.
         if path_is_engine_internal(sync_root, path) {
@@ -185,10 +186,12 @@ impl EngineBridge {
             }
         };
         // The one live row of a file that is not wholly on this PC: none of its bytes can be sent, so whose entry it is
-        // is not asked (an open per online-only file). Asked all the same until one whole walk knows every place.
+        // is not asked (an open per online-only file). Asked all the same until one whole walk knows every place, and
+        // when it is not as long as the row's file: two files may have changed places while the app was closed.
         #[cfg(target_os = "windows")]
         if let [row] = rows.as_slice()
             && row.status != FileStatus::Trashing
+            && i64::try_from(len) == Ok(row.size_bytes)
             && !crate::windows_cf::placeholders::fully_on_disk(path)
             && self.db.places_known().unwrap_or(false)
         {
@@ -296,7 +299,7 @@ impl EngineBridge {
     }
 
     /// The path a new item called `name` in the folder `parent_id` (`None`: the top level) gets in the account.
-    pub(super) fn row_path_of_new(&self, parent_id: Option<&str>, name: &str) -> Option<String> {
+    pub(crate) fn row_path_of_new(&self, parent_id: Option<&str>, name: &str) -> Option<String> {
         let Some(parent_id) = parent_id else {
             return Some(name.to_string());
         };
@@ -387,11 +390,45 @@ impl EngineBridge {
     /// 0.9.4: the entries walks found renamed or moved on this PC with no event since the last call: where each is now,
     /// and its item, folders before what is in them. Whoever takes them sends them (R5d), after looking again: only
     /// while [`entry_found`] still says so.
-    #[allow(dead_code)]
     pub(crate) fn take_renamed_here(&self) -> Vec<(PathBuf, String)> {
         std::mem::take(&mut *self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
             .into_iter()
             .collect()
+    }
+
+    /// 0.9.4 (R17): the live item `file_id` has no entry at its own place, and where it is instead is not certain.
+    /// `last_seen`: where the last event took it (a delete there is then its delete). Nothing is concluded before one
+    /// full walk went by.
+    pub(crate) fn note_without_entry(&self, file_id: &str, last_seen: Option<&str>) {
+        self.without_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(file_id.to_string(), last_seen.map(str::to_string));
+    }
+
+    /// The entry of `file_id` is known again.
+    pub(crate) fn has_entry_again(&self, file_id: &str) {
+        self.without_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(file_id);
+    }
+
+    pub(crate) fn any_without_entry(&self) -> bool {
+        !self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+    }
+
+    pub(crate) fn take_without_entry(&self) -> HashMap<String, Option<String>> {
+        std::mem::take(&mut *self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Whether the last event about `file_id` took its entry to `rel` (on disk).
+    pub(crate) fn last_seen_at(&self, file_id: &str, rel: &str) -> bool {
+        self.without_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(file_id)
+            .is_some_and(|seen| seen.as_deref().is_some_and(|seen| same_place(seen, rel)))
     }
 
     /// Task 2190 (the lead's condition on E3; the Windows test machine's constraints from #167's scan memo): the ONE

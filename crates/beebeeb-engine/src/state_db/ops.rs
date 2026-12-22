@@ -383,6 +383,8 @@ impl StateDb {
         // Task 2204 S0 (review-155 R1, P2): a Windows rename waits for the file's earlier
         // sync-folder uploads that can still run, so their queue-time name lands first and the
         // rename lands last; a trash of the file waits for its earlier Windows rename the same way.
+        // 0.9.4 (not on a Mac): it waits for an earlier rename or move of the item, and for the create of a folder, too:
+        // one that failed and is tried again must not put its older name over the newest.
         if matches!(
             op.kind,
             OperationKind::RenameFile | OperationKind::MoveFile | OperationKind::TrashFile
@@ -400,13 +402,14 @@ impl StateDb {
                           AND ((this.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(this.metadata_json)
                                     THEN json_extract(this.metadata_json, '$.local_rename') END = 1
-                                AND earlier.kind IN ('upload_version', 'upload_file'))
+                                AND (earlier.kind IN ('upload_version', 'upload_file')
+                                     OR (?2 AND earlier.kind IN ('create_folder', 'rename_file', 'move_file'))))
                             OR (this.kind = 'trash_file'
                                 AND earlier.kind IN ('rename_file', 'move_file')
                                 AND CASE WHEN json_valid(earlier.metadata_json)
                                     THEN json_extract(earlier.metadata_json, '$.local_rename') END = 1)))"
                 ),
-                params![op_id],
+                params![op_id, cfg!(not(target_os = "macos"))],
                 |row| row.get(0),
             )?;
             if earlier {

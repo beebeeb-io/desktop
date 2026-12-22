@@ -137,10 +137,10 @@ impl StateDb {
         Ok(rearmed)
     }
 
-    /// `op` moved a file into a folder that went to the Trash before the server had the move, and the file's row went
-    /// with it: on the server the file is still where it was. The row goes back there (its placeholder is made again)
-    /// and the move is dropped. `false`: not such a move, or the file's own trash waits, or its old folder is not live;
-    /// nothing is written.
+    /// `op` moved an item into a folder that went to the Trash before the server had the move, and the item's row went
+    /// with it: on the server the item is still where it was. The row goes back there (its placeholder is made again; a
+    /// folder's with everything in it) and the move is dropped. `false`: not such a move, or the item's own trash waits,
+    /// or its old folder is not live; nothing is written.
     pub fn take_back_unsent_move(&self, op: &PendingOperation, now: i64) -> Result<bool> {
         let metadata = op
             .metadata_json
@@ -157,9 +157,18 @@ impl StateDb {
         let folder = metadata["vacated_parent_id"].as_str();
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let moved: Option<(String, bool)> = tx
+            .prepare_cached("SELECT path, item_kind = 'folder' FROM files WHERE file_id = ?1")?
+            .query_row(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((was_at, is_dir)) = moved else {
+            return Ok(false);
+        };
+        // A folder and what is in it leave the Trash below, once their paths are the old ones again.
         let taken_back = tx.execute(
-            "UPDATE files SET path = ?3, parent_id = ?4, status = 'cloud_only'
-             WHERE file_id = ?1 AND parent_id = ?2 AND status = 'trashing' AND item_kind != 'folder'
+            "UPDATE files SET path = CASE WHEN item_kind = 'folder' THEN path ELSE ?3 END, parent_id = ?4,
+                              status = CASE WHEN item_kind = 'folder' THEN status ELSE 'cloud_only' END
+             WHERE file_id = ?1 AND parent_id = ?2 AND status = 'trashing'
                AND (?4 IS NULL OR EXISTS (SELECT 1 FROM files f WHERE f.file_id = ?4 AND f.status != 'trashing'))
                AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = ?1 AND q.kind = 'trash_file')
                AND EXISTS (SELECT 1 FROM operation_queue q WHERE q.op_id = ?5 AND q.claim_id IS NULL)",
@@ -167,6 +176,10 @@ impl StateDb {
         )?;
         if taken_back != 1 {
             return Ok(false);
+        }
+        if is_dir {
+            move_row_with_entry_conn(&tx, file_id, &was_at, path, folder)?;
+            super::removals::untrash_folder_conn(&tx, file_id)?;
         }
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op.op_id])?;
         // Its entry went with the trashed folder: a new one is made at the row's place.

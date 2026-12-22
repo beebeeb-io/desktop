@@ -208,6 +208,14 @@ pub(crate) fn entry_found(
     if same_place(&own, &rel) {
         return Ok(EntryFound::InPlace(row));
     }
+    // In its own folder under its own name: that folder was renamed here and is not sent yet, so the row is behind.
+    if line.is_none()
+        && row_path.rsplit('/').next() == rel.rsplit('/').next()
+        && let (Some(folder), Some(dir)) = (row.parent_id.as_deref(), path.parent())
+        && matches!(folder_at(db, sync_root, dir), ParentFolder::Live(id) if id == folder)
+    {
+        return Ok(EntryFound::InPlace(row));
+    }
     // A program puts the document under a name like this while it saves; that is nobody's rename.
     if path.file_name().and_then(|name| name.to_str()).is_none_or(is_ignored_finder_name) {
         return Ok(EntryFound::Later);
@@ -238,13 +246,19 @@ pub(crate) fn entry_found(
             return Ok(EntryFound::RenamedHere(row));
         }
     }
-    put_line(db, sync_root, path, &rel, &id)?;
+    entry_is_at(db, sync_root, path, &rel, &id)?;
     Ok(EntryFound::Followed(row))
 }
 
 /// The entry of `id` is at `path`: its line says so, by the folder it is in when that one is known and is where the
 /// state DB has it, else by its whole path.
-fn put_line(db: &StateDb, sync_root: &Path, path: &Path, rel: &str, id: &str) -> Result<(), rusqlite::Error> {
+pub(crate) fn entry_is_at(
+    db: &StateDb,
+    sync_root: &Path,
+    path: &Path,
+    rel: &str,
+    id: &str,
+) -> Result<(), rusqlite::Error> {
     if let Some((above, leaf)) = rel.rsplit_once('/')
         && let Some(ParentFolder::Live(folder)) = path.parent().map(|dir| folder_at(db, sync_root, dir))
         && folder != id

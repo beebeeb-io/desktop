@@ -112,6 +112,58 @@ pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Re
     Ok(marked)
 }
 
+/// `row` is live again, with its change-log row. `false`: it was not `Trashing`.
+fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
+    // Flip only Trashing rows: the restore must not touch live rows
+    // that happen to sit in the subtree (e.g. a child the local
+    // flow never parked), and a no-op must not mint a change row.
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM files WHERE file_id = ?1",
+            params![row.file_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    if status != FileStatus::Trashing.as_str() {
+        return Ok(false);
+    }
+    // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
+    conn.execute(
+        "UPDATE files SET status = CASE
+             WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
+                  AND EXISTS (SELECT 1 FROM operation_queue o
+                              WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
+                                AND o.write_id IS NULL AND o.origin != 'backup')
+             THEN ?3 ELSE ?1 END
+         WHERE file_id = ?2",
+        params![
+            FileStatus::CloudOnly.as_str(),
+            row.file_id,
+            FileStatus::Uploading.as_str()
+        ],
+    )?;
+    record_file_change_conn(conn, &row.file_id, FpChangeKind::Modified, None)?;
+    Ok(true)
+}
+
+/// 0.9.4: the folder `file_id` did not go to the Trash after all: it and what went with it are live again, but for what
+/// has a trash of its own waiting.
+pub(super) fn untrash_folder_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let Some(root) = pruned_row_conn(conn, file_id)? else {
+        return Ok(());
+    };
+    let mut own_trash = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file')",
+    )?;
+    for row in subtree_conn(conn, &root, true)?.iter().chain(std::iter::once(&root)) {
+        if !own_trash.query_row(params![row.file_id], |r| r.get::<_, bool>(0))? {
+            flip_out_of_trash_conn(conn, row)?;
+        }
+    }
+    Ok(())
+}
+
 impl StateDb {
     /// The runner deletes rows only inside a transaction (`delete_file_conn`, the landing);
     /// tests set up states with this.
@@ -184,43 +236,10 @@ impl StateDb {
         };
 
         let mut flipped: Vec<PrunedRow> = Vec::new();
-        let flip = |tx: &rusqlite::Connection, row: &PrunedRow| -> Result<bool> {
-            // Flip only Trashing rows: the restore must not touch live rows
-            // that happen to sit in the subtree (e.g. a child the local
-            // flow never parked), and a no-op must not mint a change row.
-            let status: String = tx
-                .query_row(
-                    "SELECT status FROM files WHERE file_id = ?1",
-                    params![row.file_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
-            if status != FileStatus::Trashing.as_str() {
-                return Ok(false);
-            }
-            // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
-            tx.execute(
-                "UPDATE files SET status = CASE
-                     WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
-                          AND EXISTS (SELECT 1 FROM operation_queue o
-                                      WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
-                                        AND o.write_id IS NULL AND o.origin != 'backup')
-                     THEN ?3 ELSE ?1 END
-                 WHERE file_id = ?2",
-                params![
-                    FileStatus::CloudOnly.as_str(),
-                    row.file_id,
-                    FileStatus::Uploading.as_str()
-                ],
-            )?;
-            record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
-            Ok(true)
-        };
 
         if root.is_dir {
             for d in subtree_conn(&tx, &root, true)? {
-                if flip(&tx, &d)? {
+                if flip_out_of_trash_conn(&tx, &d)? {
                     flipped.push(d);
                 }
             }
@@ -247,7 +266,7 @@ impl StateDb {
             }
             tx.execute("UPDATE files SET parent_id = NULL WHERE file_id = ?1", params![root.file_id])?;
         }
-        if flip(&tx, &root)? {
+        if flip_out_of_trash_conn(&tx, &root)? {
             flipped.push(root);
         }
         if out_of_a_trashed_folder {

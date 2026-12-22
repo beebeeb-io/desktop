@@ -51,6 +51,7 @@ alac
 alias
 all
 allow
+allowed
 alone
 already
 already-tracked
@@ -227,6 +228,7 @@ codec
 coinitializeex
 column
 com
+come
 comes
 commit
 commits
@@ -631,6 +633,7 @@ lifetime
 limit
 limited
 limits
+line
 lines
 link
 linux
@@ -1047,6 +1050,7 @@ removing
 ren
 rename
 renamed
+renames
 render_ms
 reopened
 repair

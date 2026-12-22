@@ -495,8 +495,8 @@ pub(super) fn apply_metadata_file_row(
     // path and parent are where the file is on disk; the server's are still the old ones.
     // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
     // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
-    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back. A
-    // Windows folder rename queues no such op (its row is re-keyed by the pull), so for it nothing is held.
+    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back.
+    // 0.9.4: a folder renamed on Windows is held the same way, and what is in it is written under its held path.
     let held = match existing.as_ref() {
         // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)

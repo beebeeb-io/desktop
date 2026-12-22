@@ -96,7 +96,7 @@ impl StateDb {
     /// [`Self::upsert_file_with_contract`], with the rename hold decided in the same
     /// transaction: while a `local_rename` op of the item (a file or a folder) is queued, the row keeps its current
     /// path and parent whatever `entry` and `update` say (fix-all 2, item 17: a folder too, as the Mac window's
-    /// `enqueue_app_rename` moves one; a Windows folder queues no such op). Returns the path written.
+    /// `enqueue_app_rename` and, from 0.9.4, a rename on Windows moves one). Returns the path written.
     pub fn upsert_server_file_row(
         &self,
         entry: &FileEntry,

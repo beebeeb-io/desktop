@@ -38,6 +38,7 @@ impl EngineBridge {
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
             newly_held: Default::default(),
             renamed_here: Default::default(),
+            without_entry: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
@@ -826,9 +827,8 @@ impl EngineBridge {
 
     /// LD-0113 §6.3: after the server refused `op` as a change of a protected folder. A trash put the
     /// row in `Trashing` (the local delete): it is live again, and on Windows its placeholder comes back
-    /// now. A rename or move of the root (always a folder) left its row at the server's path (a folder
-    /// row is re-keyed only by the pull), where the placeholder is minted again; on macOS the item's
-    /// signal makes Finder read the server's name back.
+    /// now. A rename or move moved its row: on Windows it goes back here, and the entry follows it
+    /// (`follow_places`); on macOS the item's signal makes Finder read the server's name back.
     fn restore_after_protected_refusal(
         &self,
         op: &PendingOperation,
@@ -840,6 +840,12 @@ impl EngineBridge {
             && let Err(e) = self.db.untrash_subtree(file_id)
         {
             tracing::warn!(error = %e, file_id = %file_id, "protected folder: could not put the row back");
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile)
+            && let Err(e) = self.db.revert_app_rename(op)
+        {
+            tracing::warn!(error = %e, "protected folder: a refused rename could not be put back");
         }
         #[cfg(target_os = "windows")]
         {

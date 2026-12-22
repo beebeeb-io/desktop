@@ -849,7 +849,8 @@ impl StateDb {
     /// Task 2204 S0.1: a Windows rename or move of a file, or (0.9.4) of a folder with everything below it, queued
     /// with its row moved to `new_path` (and `new_parent_id`) in the same transaction, so no path-keyed decision sees
     /// the old path for it again. `op` carries `metadata.local_rename`, which holds the row
-    /// against stale landings and pulls until it is sent.
+    /// against stale landings and pulls until it is sent. What was written down with a path in the folder (the place a
+    /// waiting rename in it left, an entry that is not at its row's place) goes with it.
     pub fn enqueue_local_rename(
         &self,
         op: &PendingOperation,
@@ -865,7 +866,22 @@ impl StateDb {
         insert_operation_conn(&tx, op)?;
         // Read here, not by the caller: what is in a folder follows from where its row is now.
         if let Some(row) = get_file_conn(&tx, file_id)? {
+            let was_at = super::moved_places::disk_path_conn(&tx, file_id, &row.path)?;
             move_row_with_entry_conn(&tx, file_id, &row.path, new_path, new_parent_id)?;
+            if row.is_dir() {
+                tx.execute(
+                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
+                         ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
+                     WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+                       AND CASE WHEN json_valid(metadata_json)
+                                THEN json_extract(metadata_json, '$.local_rename') = 1
+                                     AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
+                                         = ?1 || '/' END",
+                    params![row.path.trim_matches('/'), new_path.trim_matches('/'), op.op_id],
+                )?;
+                let is_at = super::moved_places::disk_path_conn(&tx, file_id, new_path)?;
+                super::moved_places::move_whole_paths_conn(&tx, &was_at, &is_at)?;
+            }
         }
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
@@ -919,9 +935,12 @@ impl StateDb {
     /// for the words the window already has for a change that was not sent. The row goes back only while it is still
     /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
     /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
-    /// `true`: the row was put back. A Windows rename is never put back by this (its file is renamed on disk); the
-    /// caller is the Mac's.
-    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    /// `true`: the row was put back. On Windows only for a change the server refuses as protected: the entry then has a
+    /// line, and is moved back to its row's place.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test, feature = "test-support")),
+        allow(dead_code)
+    )]
     pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
         let Some(file_id) = op.file_id.as_deref() else {
             return Ok(false);

@@ -129,6 +129,9 @@ pub use scan::{DiskStamp, ScanMemo, scan_tick};
 pub(crate) mod change_feed;
 pub use change_feed::{ChangeFeed, Changes, Gathered, NoFeed, changes_pending};
 
+mod renames;
+use renames::*;
+
 mod suppression;
 use suppression::*;
 pub use suppression::{cancel_engine_delete_suppression, suppress_engine_delete};
@@ -176,9 +179,15 @@ pub(crate) fn run_scan(
         memo.owe_full = false;
         memo.retry.clear();
     }
+    // Items with no entry at their place that were noted before this walk looks everywhere (R17).
+    let without_entry = if only.is_none() { bridge.take_without_entry() } else { HashMap::new() };
     memo.classified = 0;
     memo.skipped = 0;
     let visited = std::cell::Cell::new(0usize);
+    // 0.9.4: which folder each placeholder folder is, asked once; renames sent and folders that could not be read.
+    let folders = std::cell::RefCell::new(std::mem::take(&mut memo.folders));
+    let renames_sent = std::cell::Cell::new(0usize);
+    let unread = std::cell::Cell::new(false);
     let owe_full = std::cell::Cell::new(false);
     let mut dispatched = 0usize;
     tracing::debug!(sync_root = %sync_root.display(), "enumeration scan: starting pass");
@@ -206,7 +215,6 @@ pub(crate) fn run_scan(
     // 0.9.3: folders left as they are while a trash of their name waits: asked again next pass, no change names them.
     let ask_again = std::cell::RefCell::new(Vec::<PathBuf>::new());
 
-    let places_known = bridge.db().places_known().unwrap_or(false);
     let mut on_dir =
         // on_dir (PRE-ORDER, parents before children): scaffold a server vault
         // folder for every directory that has no row yet, so a nested file
@@ -223,19 +231,31 @@ pub(crate) fn run_scan(
             let rel = crate::engine_bridge::relative_db_path(sync_root, dir_path);
             // 0.9.4: the row whose entry is here; a row of this path whose entry is somewhere else is not it.
             let row = rel.as_deref().and_then(|rel| bridge.db().get_file_by_disk_path(rel).ok().flatten());
-            // A placeholder at a place no row's entry is at is asked which folder it is, and its line is written or it
-            // is noted as renamed here (R6). Until one whole walk knows every place, every placeholder is asked.
-            if (row.is_none() || !places_known) && is_placeholder_dir(dir_path, stamp) {
-                note_folder_found(bridge, sync_root, dir_path);
-            }
-            let row = match row {
-                Some(row) => Some(row),
-                None => rel.as_deref().and_then(|rel| bridge.db().get_file_by_disk_path(rel).ok().flatten()),
+            // A placeholder is asked which folder it is once a start, and again when another folder is listed here or
+            // another row has the place: its line is written, or it was renamed here and is sent before anything in it
+            // is looked at (R6).
+            let asked = row.as_ref().zip(stamp.entry_id()).is_some_and(|(row, id)| {
+                folders.borrow().get(dir_path).is_some_and(|(seen, file_id)| *seen == id && *file_id == row.file_id)
+            });
+            let row = if asked {
+                row
+            } else {
+                let placeholder = is_placeholder_dir(dir_path, stamp);
+                let settled = !placeholder || folder_found(bridge, sync_root, dir_path, &renames_sent, &unread);
+                let row = if placeholder {
+                    rel.as_deref().and_then(|rel| bridge.db().get_file_by_disk_path(rel).ok().flatten())
+                } else {
+                    row
+                };
+                if settled && let Some((row, id)) = row.as_ref().zip(stamp.entry_id()) {
+                    folders.borrow_mut().insert(dir_path.to_path_buf(), (id, row.file_id.clone()));
+                }
+                if row.is_none() && placeholder {
+                    tracing::debug!("enumeration scan: a folder from the server (placeholder); not created again");
+                    return;
+                }
+                row
             };
-            if row.is_none() && is_placeholder_dir(dir_path, stamp) {
-                tracing::debug!("enumeration scan: a folder from the server (placeholder); not created again");
-                return;
-            }
             // Don't scaffold (enqueue CreateFolder for) a disabled backup folder's
             // subtree — same disable-race gate as files.
             if backup_disabled(dir_path) {
@@ -348,11 +368,16 @@ pub(crate) fn run_scan(
             }
         }
     };
-    match only {
+    let saw_everything = match only {
         None => walk_dir(sync_root, sync_root, 0, &mut on_dir, &mut on_file),
-        Some(paths) => visit_paths(sync_root, paths, &mut on_dir, &mut on_file),
-    }
+        Some(paths) => {
+            visit_paths(sync_root, paths, &mut on_dir, &mut on_file);
+            false
+        }
+    };
     memo.visited = visited.get();
+    memo.folders = folders.into_inner();
+    memo.renames_left = send_found_renames(bridge, sync_root, renames_sent.get());
     memo.retry.extend(ask_again.into_inner());
     memo.owe_full |= owe_full.get();
 
@@ -375,8 +400,18 @@ pub(crate) fn run_scan(
         skipped = memo.skipped,
         "enumeration scan: pass done"
     );
-    // 0.9.4: the walk saw every folder and left nothing for a next one: an entry it did not find is not there.
-    if only.is_none()
+    if !without_entry.is_empty() {
+        // Files this pass did not get to are looked at by the full one that follows.
+        if memo.owe_full || bridge.is_stopping() {
+            without_entry.iter().for_each(|(id, seen)| bridge.note_without_entry(id, seen.as_deref()));
+        } else {
+            settle_without_entry(bridge, sync_root, without_entry.into_keys().collect());
+        }
+    }
+    // 0.9.4: the walk saw every folder and left nothing for a next one: an entry it did not find is not there. One it
+    // could not list, or a folder it could not read, may hold it.
+    if saw_everything
+        && !unread.get()
         && !memo.owe_full
         && !bridge.is_stopping()
         && sync_root.is_dir()
@@ -454,18 +489,6 @@ fn row_stamp_at(db: &crate::state_db::StateDb, rel: &str) -> Option<u64> {
     }
     let row = db.get_file_by_disk_path(rel).ok().flatten()?;
     db.file_row_stamp_by_path(&row.path).ok().flatten()
-}
-
-/// R6 for the placeholder folder a walk found at `path` ([`entry_found`](crate::engine_bridge::entry_found)), before
-/// anything in it is looked at.
-fn note_folder_found(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) {
-    use crate::engine_bridge::{EntryFound, entry_found};
-    let identity = crate::unknown_check::entry_identity_at(path);
-    match entry_found(bridge.db(), sync_root, path, &identity) {
-        Ok(EntryFound::RenamedHere(row)) => bridge.note_renamed_here(path, &row.file_id),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "enumeration scan: which folder an entry is could not be read"),
-    }
 }
 
 /// Win-32: whether only rows of trashed items are at `file_path`.
@@ -625,8 +648,12 @@ pub(crate) async fn handle_delete_with(
     let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
         Ok(Some(entry)) => entry,
         // An untracked local file removed, or a leftover of an item that is in the Trash or elsewhere already:
-        // nothing to propagate.
-        Ok(None) => return,
+        // nothing to propagate. A live item that has no entry left by it (a program's temporary name, R17) comes back
+        // online only once a full walk has not found one either.
+        Ok(None) => {
+            note_named_without_entry(bridge, sync_root, identity);
+            return;
+        }
         Err(e) => {
             tracing::warn!(error = %e, "upload driver: delete DB lookup failed; skipping");
             return;
@@ -637,7 +664,8 @@ pub(crate) async fn handle_delete_with(
     // to the vacated path and the new bytes there are an edit of the original. A file that was
     // only renamed then deleted (nothing at the vacated path), or a vacated path another tracked
     // file holds (a manual swap), is a delete as before.
-    if let Ok(Some(vacated)) = bridge.db().pending_local_rename_vacated(&entry.file_id)
+    if !entry.is_dir()
+        && let Ok(Some(vacated)) = bridge.db().pending_local_rename_vacated(&entry.file_id)
         // The rename holds the row's path; the new bytes are where that is on disk.
         && let Ok(vacated_at) = bridge.db().disk_path_at(&vacated)
         && let Ok(vacated_on_disk) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &vacated_at)
@@ -692,8 +720,9 @@ pub(crate) async fn handle_delete_with(
     }
 }
 
-/// 0.9.3: the same save in a folder renamed here and not pulled yet. The rows still have the folder's old path, so the
-/// rename moved no row and nothing folds back: whether `entry`, deleted at `path`, is an original that a program renamed
+/// 0.9.3: the same save in a folder renamed here and not pulled yet. The rows still had the folder's old path, so the
+/// rename moved no row and nothing folds back (only for renames an older version queued: from 0.9.4 a folder's rows
+/// move at once): whether `entry`, deleted at `path`, is an original that a program renamed
 /// away, with a file that is new here under the name it had. The original is kept then, and that rename is not sent.
 fn original_of_a_save(bridge: &EngineBridge, path: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
     use crate::unknown_check::EntryIdentity;
@@ -829,7 +858,9 @@ fn event_row(
     let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) {
         renamed_to.is_some_and(|to| left_a_name_never_sent(bridge, sync_root, &row, to))
     } else {
-        moved_here_to(db, &row, rel)? && !names_it(entry_place(db, sync_root, &row.file_id, &row.path))
+        // Or where the last event about it took it: renamed, and changed again before that was handled.
+        (moved_here_to(db, &row, rel)? || bridge.last_seen_at(&row.file_id, rel))
+            && !names_it(entry_place(db, sync_root, &row.file_id, &row.path))
     };
     if !is_the_item {
         tracing::debug!("upload driver: a change of a leftover entry; its item is at another place already");
@@ -877,12 +908,8 @@ fn left_a_name_never_sent(
     }
 }
 
-/// A local rename/move fired. Resolve the SOURCE path to a known server file and
-/// enqueue a metadata update describing its new name + new parent. The
-/// `queue_finder_modify` metadata path reads a parent that differs from the row's
-/// (the root included) as a move → MoveFile, and the row's own parent as a rename
-/// → RenameFile (spec 2026-10-09 §7.2), so we hand it the new filename and the new
-/// parent, and pass the row's own parent when the new one cannot be resolved.
+/// A local rename/move of a file or folder fired: which item it is about is [`event_row`]'s answer, and its new name
+/// and folder are sent by [`send_rename`], as for one that a walk finds.
 pub async fn handle_rename(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
@@ -910,17 +937,29 @@ pub async fn handle_rename_with(
     }
 
     let Some(source_rel) = crate::engine_bridge::relative_db_path(sync_root, source) else {
+        if crate::engine_bridge::relative_db_path(sync_root, target).is_some() {
+            came_from_outside(bridge, sync_root, target);
+        }
         return;
     };
+    let target_rel = crate::engine_bridge::relative_db_path(sync_root, target);
     // LD-0113 §6.3, Amendment 6 (refused after the fact): a rename or move of an item in the Backups
-    // tree, or a move of an item into it, that got through is not sent; the item goes back.
+    // tree, or a move of an item into it, that got through is not sent; the item goes back. The rule is about the
+    // paths the account has.
+    let row_side = |rel: &str| bridge.db().row_path_at_disk(rel).unwrap_or_else(|_| rel.to_string());
+    let source_row_side = row_side(&source_rel);
+    let target_row_side = target_rel.as_deref().map(|rel| match rel.rsplit_once('/') {
+        Some((above, name)) => format!("{}/{name}", row_side(above)),
+        None => rel.to_string(),
+    });
+    let mutation = crate::backup_protect::rename_mutation(source, target);
     if check == ProtectionCheck::Check
         && let Some(words) = crate::backup_protect::move_refusal(
             bridge.db(),
             &crate::backup_protect::own_backups(),
-            &source_rel,
-            crate::backup_protect::rename_mutation(source, target),
-            crate::engine_bridge::relative_db_path(sync_root, target).as_deref(),
+            &source_row_side,
+            mutation,
+            target_row_side.as_deref(),
         )
     {
         let moved_back = !source.exists()
@@ -932,7 +971,7 @@ pub async fn handle_rename_with(
                 })
                 .is_ok();
         if moved_back || !target.exists() {
-            restore_protected(bridge, sync_root, &source_rel, &words);
+            restore_protected(bridge, sync_root, &source_row_side, &words);
             return;
         }
         // The item, bytes and all, stays where it was put and cannot go back: it is sent as made, so the
@@ -940,13 +979,27 @@ pub async fn handle_rename_with(
         // to be uploaded as a new item (self-review, 2026-11-06).
         tracing::warn!("protected item: it could not be put back; the change is sent as made");
     }
+    // Explorer's delete is a move into the Recycle Bin. Windows reports it as a delete too: the second one finds the
+    // item in the Trash already.
+    if target_rel.is_none() && mutation == beebeeb_core::backup::Mutation::Trash {
+        handle_delete_with(bridge, sync_root, source, identity, ProtectionCheck::Skip).await;
+        return;
+    }
     let existing = match event_row(bridge, sync_root, &source_rel, identity, Some(target), check) {
         Ok(Some(entry)) => entry,
         // Source not tracked. The rename may have brought an untracked local
         // file to a new name — classify the TARGET as a possible new upload
         // instead (it will no-op if it is engine-owned / already tracked).
         Ok(None) => {
-            handle_settled_path(bridge, sync_root, target);
+            if target_rel.is_some() {
+                handle_settled_path(bridge, sync_root, target);
+            }
+            // Not a program's temporary name: what it does with the item is seen by the events that follow.
+            if target.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                !crate::engine_bridge::is_ignored_finder_name(name)
+            }) {
+                note_named_without_entry(bridge, sync_root, identity);
+            }
             return;
         }
         Err(e) => {
@@ -954,73 +1007,16 @@ pub async fn handle_rename_with(
             return;
         }
     };
-
-    let Some(new_name) = target.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+    let Some(target_rel) = target_rel else {
+        left_the_folder(bridge, sync_root, &existing);
         return;
     };
-    if crate::engine_bridge::is_ignored_finder_name(&new_name) {
-        return;
-    }
-
-    // 0.9.3: moved into a folder that only a trashed one has the name of: that folder is a new one.
-    if bridge.parent_folder_of(sync_root, target) == crate::engine_bridge::ParentFolder::Trashed {
-        bridge.make_folders_above(sync_root, target, &|dir| may_make_folder(bridge, sync_root, dir));
-    }
-
-    // Resolve the NEW parent folder id from the target's parent directory. The
-    // classifier's parent resolver is reused so move-into-subfolder gets the
-    // right server parent. Spec §7.2 (final review): "the root" and "not found"
-    // are different answers. The new parent is the root (`None`) only when the
-    // target's directory IS the sync root. A lookup that misses (no folder row yet,
-    // a path left stale by a folder rename, a database error) keeps the row's own
-    // parent, so the op is a rename and sends no parent; read as the root, the
-    // miss would move the file to the top level on every device.
-    let resolved_parent = if target.parent() == Some(sync_root) {
-        Some(None)
-    } else {
-        bridge.resolve_parent_id_for(sync_root, target).map(Some)
-    };
-    let new_parent_id = resolved_parent.clone().unwrap_or_else(|| existing.parent_id.clone());
-    // Task 2204 S0.1: a FILE whose new parent resolved, renamed onto a path no other row holds,
-    // has its row moved in the transaction that queues the op, so a new file at the old name is
-    // a new file. A folder (its descendants would move too), a replace, and an unresolved
-    // parent keep the old behaviour: the row is re-keyed by the pull after the op lands.
-    let rekey_to = crate::engine_bridge::relative_db_path(sync_root, target).filter(|target_rel| {
-        !existing.is_dir()
-            && resolved_parent.is_some()
-            // A trashed item's name is free.
-            && matches!(bridge.db().get_file_by_path(target_rel),
-                Ok(row) if row.as_ref().is_none_or(|row| row.status == crate::state_db::FileStatus::Trashing))
-    });
-
-    let modify = crate::engine_bridge::FinderWriteTarget {
-        file_id: Some(existing.file_id.clone()),
-        parent_id: new_parent_id,
-        filename: new_name,
-        // A metadata-only move/rename: the server path is derived from
-        // parent_id + name. The row is re-keyed by `queue_local_rename` (task 2204 S0.1), else
-        // by the pull after the op lands. No new-file path key to carry here.
-        rel_path: None,
-        kind: crate::engine_bridge::FinderWriteItemKind::File,
-        // No new bytes — this is a metadata-only move/rename.
-        contents_path: None,
-        content_type: None,
-        base_version_identifier: None,
-    };
-
-    let queued = match rekey_to.as_deref() {
-        // The drive rule was applied above (skipped for the engine's own change, or sent as made).
-        Some(target_rel) => bridge.queue_local_rename_decided(modify, target_rel),
-        None => bridge.queue_finder_modify_decided(modify),
-    };
-    match queued {
-        Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
-            tracing::info!(op_id = %op_id, "upload driver: queued server rename/move for locally-renamed file");
-        }
-        Ok(FinderWriteOutcome::Ignored { .. }) => {}
-        Err(e) => {
-            tracing::warn!(error = %e, "upload driver: failed to queue server rename/move");
-        }
+    // The drive rule was applied above (skipped for the engine's own change, or sent as made).
+    match send_rename(bridge, sync_root, target, &existing.file_id, identity, ProtectionCheck::Skip) {
+        Rename::Sent | Rename::Known => {}
+        // Renamed again or deleted since: the next event tells, and this is where it will say the entry was.
+        Rename::Stale => note_without_entry(bridge, sync_root, &existing, Some(&target_rel)),
+        Rename::Later => bridge.note_renamed_here(target, &existing.file_id),
     }
 }
 

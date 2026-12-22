@@ -25,9 +25,11 @@
 //!   the old parent's path is the one it names: no line.
 //! - `rehome_kept_row_conn` (its folder is gone): a line. `take_back_unsent_move`, `untrash` of the root: the row is in
 //!   the Trash as it is written, and nothing of it is on disk: none.
-//! - `enqueue_local_rename`, `fold_local_rename`: the entry is at the new place already, so they have to call
-//!   [`forget_place_conn`]; a line left there ends at the next look, which finds the entry at its row's place.
-//! - `enqueue_app_rename`, `revert_app_rename` (Mac; Windows only for names it allows no file): a line, as for a pull.
+//! - `enqueue_local_rename` (a file, or a folder with what is in it), `fold_local_rename`: the entry is at the new
+//!   place already, so they have to call [`forget_place_conn`]; a line left there ends at the next look, which finds
+//!   the entry at its row's place.
+//! - `enqueue_app_rename` (Mac; Windows only for names it allows no file), `revert_app_rename` (Mac; Windows when the
+//!   server refuses a change as protected): a line, as for a pull.
 //!
 //! Only Windows has entries that can be cut off this way, so only Windows (and test builds) has the trigger: elsewhere
 //! the table stays empty and every question here gives back the path it was asked with, after one lookup.
@@ -182,6 +184,16 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
 pub(super) fn forget_place_conn(conn: &Connection, file_id: &str) -> Result<()> {
     conn.prepare_cached("DELETE FROM moved_places WHERE file_id = ?1")?
         .execute(params![file_id])?;
+    Ok(())
+}
+
+/// A folder renamed here went from `was_at` to `is_at` on disk: the lines that hold a whole path in it follow.
+pub(super) fn move_whole_paths_conn(conn: &Connection, was_at: &str, is_at: &str) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE moved_places SET name = ?2 || substr(name, length(?1) + 1)
+         WHERE parent_id IS NULL AND substr(name, 1, length(?1) + 1) = ?1 || '/'",
+    )?
+    .execute(params![was_at.trim_matches('/'), is_at.trim_matches('/')])?;
     Ok(())
 }
 
@@ -588,6 +600,11 @@ impl StateDb {
         *first_walk() = owed.then(Instant::now);
         PLACES_FREED.store(false, Ordering::SeqCst);
     }
+}
+
+/// Rows became online only outside a tick: the placeholder pass is due.
+pub fn note_places_freed() {
+    PLACES_FREED.store(true, Ordering::SeqCst);
 }
 
 fn first_walk() -> std::sync::MutexGuard<'static, Option<Instant>> {

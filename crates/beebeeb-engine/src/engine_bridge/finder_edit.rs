@@ -125,22 +125,9 @@ impl EngineBridge {
         target: FinderWriteTarget,
         contents: Option<&std::fs::File>,
     ) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_finder_modify_guarded(target, contents, crate::backup_protect::DriveGuard::Check)
-    }
-
-    /// [`Self::queue_finder_modify`] for a caller that applied the drive rule itself (the Windows
-    /// watcher, `DriveGuard::Decided`).
-    pub fn queue_finder_modify_decided(&self, target: FinderWriteTarget) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_finder_modify_guarded(target, None, crate::backup_protect::DriveGuard::Decided)
-    }
-
-    fn queue_finder_modify_guarded(
-        &self,
-        target: FinderWriteTarget,
-        contents: Option<&std::fs::File>,
-        guard: crate::backup_protect::DriveGuard,
-    ) -> anyhow::Result<FinderWriteOutcome> {
-        let Some((file_id, item_contract)) = self.start_finder_modify(&target, guard)? else {
+        let Some((file_id, item_contract)) =
+            self.start_finder_modify(&target, crate::backup_protect::DriveGuard::Check)?
+        else {
             return Ok(ignored_finder_item(&target.filename));
         };
 
@@ -253,7 +240,7 @@ impl EngineBridge {
         Ok((kind, payload))
     }
 
-    /// Task 2204 S0.1: a Windows rename or move of a tracked FILE, queued with its row moved to
+    /// Task 2204 S0.1: a Windows rename or move of a tracked file or (0.9.4) folder, queued with its row moved to
     /// `new_path` in the same transaction (`StateDb::enqueue_local_rename`). The op is marked
     /// `local_rename`, which holds the row against stale landings and pulls until it is sent.
     /// The checked entry point (`DriveGuard::Check`); the Windows watcher calls
