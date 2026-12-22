@@ -7,6 +7,13 @@ use super::office_over::Over;
 use super::{Dialog, Ui};
 use crate::frames::office::edit::save::Seen;
 
+/// A copy was made, or the other version kept, while newer typing stayed in the editor.
+const STILL_HERE: &str = "Your text is still here: you typed after that choice";
+
+/// A save met a newer version and its editor is closed: nothing is asked. With the save kept on this PC, where it is.
+const NOT_SAVED_BEHIND: &str = "Not saved: another version came first";
+const NOT_SAVED_BEHIND_KEPT: &str = "Not saved: another version came first. Your save is kept in Sync history.";
+
 impl Ui {
     /// What a save, a keep or its answer came to, applied.
     pub(super) fn outcome(&mut self, outcome: SaveOutcome) {
@@ -71,8 +78,26 @@ impl Ui {
             file.wipe();
             // What the answer saved is not the file under the editor: its time is not this version's.
             self.saved_at = None;
-            self.toast = Some("Your text is still here: you typed after that choice".to_string());
+            self.toast = Some(STILL_HERE.to_string());
         }
+    }
+
+    /// Keep both of an Office document made the copy `id`, and something was typed after the bytes were taken: the first
+    /// document stays open, unsaved, with its draft. `true`: it did, and the copy is only said.
+    fn stays_after_a_copy(&mut self, id: &str) -> bool {
+        let sent = self.office.save.as_ref().filter(|sent| sent.id != id).map(|sent| sent.content);
+        let Some(edit) = self.office.edit.as_mut() else { return false };
+        if sent.is_none_or(|sent| sent == edit.content) {
+            return false;
+        }
+        edit.saving = false;
+        self.office.save = None;
+        // The question that was answered goes; Back's own stays the person's to answer.
+        if matches!(self.office.over, Some(Over::Conflict(_))) {
+            self.office.over = None;
+        }
+        self.toast = Some(STILL_HERE.to_string());
+        true
     }
 
     /// The save on its way is over with nothing written that the window can name: it can be asked again.
@@ -103,6 +128,11 @@ impl Ui {
                 version,
                 at,
             } => {
+                if self.stays_after_a_copy(&id) {
+                    let mut body = body;
+                    body.wipe();
+                    return;
+                }
                 let file = OpenFile {
                     id,
                     name,
@@ -164,6 +194,11 @@ impl Ui {
                     edit.saved_content = u64::MAX;
                 }
                 self.office.over = Some(Over::Conflict(other));
+            }
+            // Its editor was closed meanwhile (the edit was dropped): no answer could do anything with it.
+            Settled::Conflict(other) if self.editor.is_none() && self.office.save.is_none() => {
+                let words = if other.refused.is_some() { NOT_SAVED_BEHIND_KEPT } else { NOT_SAVED_BEHIND };
+                self.toast = Some(words.to_string());
             }
             Settled::Conflict(other) => {
                 self.end_save();
@@ -320,6 +355,47 @@ mod tests {
             assert!(asked.borrow().is_empty(), "nothing is noted before the question is answered");
             ui.office_close_over();
             assert_eq!(asked.borrow().first().cloned(), refused);
+        }
+    }
+
+    /// A Keep both whose copy is ready after more typing leaves the first document open and unsaved.
+    #[test]
+    fn typing_after_keep_both_keeps_the_first_document_open() {
+        let (mut ui, settled) = live();
+        ui.office_save();
+        let (id, name) = (ui.file.id.clone(), ui.file.name.clone());
+        ui.office.edit.as_mut().expect("edit").content = 3;
+        settled.borrow_mut().push_back(Settled::SavedRevision(SavedAt { revision: 1, content: 1 }));
+        settled.borrow_mut().push_back(Settled::Saved {
+            id: "the-copy".into(),
+            name: "The copy.docx".into(),
+            body: ui.file.body.clone(),
+            version: 1,
+            at: "09:41".into(),
+        });
+        assert!(ui.pump() && ui.pump());
+        assert!(!ui.office_settle_save(), "that save is over");
+        assert_eq!((&ui.file.id, &ui.file.name), (&id, &name));
+        let edit = ui.office.edit.as_ref().expect("the editor stays");
+        assert!(edit.unsaved() && !edit.saving);
+        assert_eq!(ui.toast.as_deref(), Some(STILL_HERE));
+    }
+
+    /// A conflict whose editor is closed asks nothing: it is said, with where the refused save is.
+    #[test]
+    fn a_conflict_with_no_editor_is_said_and_asks_nothing() {
+        let (mut ui, settled) = live();
+        ui.office.edit = None;
+        for (refused, words) in [(None, NOT_SAVED_BEHIND), (Some("op".to_string()), NOT_SAVED_BEHIND_KEPT)] {
+            settled.borrow_mut().push_back(Settled::Conflict(Conflict {
+                from: String::new(),
+                at: "09:14".into(),
+                version: 8,
+                refused,
+            }));
+            assert!(ui.pump());
+            assert!(ui.dialog.is_none() && ui.office.over.is_none());
+            assert_eq!(ui.toast.as_deref(), Some(words));
         }
     }
 

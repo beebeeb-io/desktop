@@ -685,6 +685,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
             };
             match end.0 {
+                // A copy is another file: this one's blob goes when the window moves to the copy (it may have been
+                // typed in since).
+                Settled::Saved { .. } if how == How::Both => {}
                 // The server confirmed it: the file's recovery blob is not needed any more.
                 Settled::Saved { .. } => {
                     let _ = engine.recovery_discard(session, &id);
@@ -910,7 +913,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let landed = matches!(settled, Settled::Saved { .. } | Settled::Queued { .. } | Settled::Uploading { .. });
         let revision = self.office.work.revision.take();
         // The answer of a save whose bytes the view handed over: only now may its recovery draft go (review #515).
-        if let Some(saved) = &revision {
+        let copied = matches!(&settled, Settled::Saved { id, .. } if id != file_id);
+        if let Some(saved) = revision.as_ref().filter(|_| !copied) {
             let answer = match settled {
                 Settled::Saved { .. } => SaveAnswer::Landed,
                 Settled::Queued { .. } | Settled::Uploading { .. } => SaveAnswer::Queued,
