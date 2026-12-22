@@ -211,7 +211,19 @@ impl EngineBridge {
             EntryIdentity::Nameless | EntryIdentity::NotPlaceholder => {}
         }
         match self.row_judging_bytes_at(sync_root, &rel, path, rows) {
-            Ok(RowAtPath::One(existing)) => return self.classify_tracked_edit(path, existing, os_in_sync),
+            Ok(RowAtPath::One(existing)) => {
+                // An ordinary file where an online-only item's line has its entry is that item's newest save, never
+                // settled as "nothing here". The tick's look at the disk makes the row `Local` (`decode_os_state`);
+                // asked again until then, and the file is sent or held as any edit after it.
+                if identity == EntryIdentity::NotPlaceholder
+                    && existing.status == FileStatus::CloudOnly
+                    && !existing.is_dir()
+                    && self.db.moved_place(&existing.file_id).map_or(true, |line| line.is_some())
+                {
+                    return LocalPathVerdict::Skip;
+                }
+                return self.classify_tracked_edit(path, existing, os_in_sync);
+            }
             Ok(RowAtPath::Ambiguous { file_ids, rows }) => {
                 // file ids and the row count, never the path.
                 tracing::warn!(
@@ -340,6 +352,17 @@ impl EngineBridge {
             // A copy that was left behind: what the item's own entry holds is what counts. Its bytes are never sent as
             // the item's next version; changed ones are listed.
             EntryFound::LeftBehind(row) => {
+                // The item's own place has an ordinary file, its newest save: the bytes here are in the account only as
+                // an older version, so they are listed whatever they are (a rename made while the app was closed, with a
+                // new file under the old name).
+                let saved_over = whole
+                    && entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|own| {
+                        crate::unknown_check::entry_identity_at(&own) == EntryIdentity::NotPlaceholder && own.is_file()
+                    });
+                if saved_over {
+                    *not_sent = Some(NotSentHere::LeftBehind);
+                    return LocalPathVerdict::Settled;
+                }
                 if os_in_sync == Some(true) {
                     return LocalPathVerdict::Settled;
                 }
