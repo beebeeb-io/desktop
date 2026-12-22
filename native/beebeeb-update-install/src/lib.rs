@@ -2,8 +2,9 @@
 //!
 //! Bundled as the app's XPC service `Contents/XPCServices/<app id>.update-install.xpc`, without sandbox and without
 //! entitlements. The app calls [`client::install`]; the service's `main` calls [`serve`] with the check that decides
-//! whether an update may be trusted. This crate makes no trust decision of its own, and what ships today is given
-//! [`RefuseAll`].
+//! whether an update may be trusted. This crate makes no trust decision of its own: what ships is given
+//! [`shipped_check`], the updater crate's rules (`beebeeb_updater::mac_bundle`) with the key built into the service.
+//! The service asks them itself, whatever the app checked before.
 //!
 //! What happens, and who does it:
 //!
@@ -25,16 +26,17 @@ mod archive;
 pub mod finish;
 #[cfg(target_os = "macos")]
 mod mac;
-mod refusal;
 pub mod stage;
 mod sys;
 
 #[cfg(target_os = "macos")]
 pub use mac::{client, serve};
-pub use refusal::MacRefusal;
+pub use beebeeb_updater::MacRefusal;
 
 use std::fs::File;
 use std::path::Path;
+
+use beebeeb_updater::{PublicKey, Version, check_archive, check_bundle};
 
 /// Our Apple Developer team: the only one whose app the service answers, and whose service the app asks.
 pub const TEAM_ID: &str = "R8352WDJJR";
@@ -73,22 +75,25 @@ pub trait Check: Send + Sync {
     fn bundle(&self, app: &Path, installed: &str, offered: &str) -> Result<(), MacRefusal>;
 }
 
-/// Refuses every update.
-#[derive(Debug, Clone, Copy)]
-pub struct RefuseAll;
-
-impl Check for RefuseAll {
-    fn archive(&self, _: &mut File, _: &str, _: &str) -> Result<(), MacRefusal> {
-        Err(MacRefusal::ServiceUnavailable)
-    }
-    fn bundle(&self, _: &Path, _: &str, _: &str) -> Result<(), MacRefusal> {
-        Err(MacRefusal::ServiceUnavailable)
-    }
+/// The check of the binary that ships.
+pub fn shipped_check() -> impl Check + 'static {
+    UpdaterRules
 }
 
-/// The check of the binary that ships. Task 06 puts the updater crate's rules here; until then, nothing passes.
-pub fn shipped_check() -> impl Check + 'static {
-    RefuseAll
+/// The updater crate's rules, in the order it gives them.
+struct UpdaterRules;
+
+impl Check for UpdaterRules {
+    fn archive(&self, archive: &mut File, signature: &str, _: &str) -> Result<(), MacRefusal> {
+        // The signature does not name the version: `bundle` holds the unpacked app to the offered one.
+        let key = PublicKey::updater_v2().map_err(|_| MacRefusal::ServiceUnavailable)?;
+        check_archive(archive, signature, &key)
+    }
+    fn bundle(&self, app: &Path, installed: &str, offered: &str) -> Result<(), MacRefusal> {
+        let installed = Version::parse(installed).ok_or(MacRefusal::ServiceUnavailable)?;
+        let offered = Version::parse(offered).ok_or(MacRefusal::BadArchive)?;
+        check_bundle(app, installed)?.as_offered(offered).map(drop)
+    }
 }
 
 /// A version as it may stand in a launch argument and a message: nothing but the characters a version has.

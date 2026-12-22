@@ -92,8 +92,8 @@ impl EngineStopped {
     }
 }
 
-/// The staged installer, verified, and held so that nothing can write, replace, rename or delete it while this
-/// value lives. Only the machine makes one, at `Event::Apply`, after the file passed its length and signature
+/// The staged installer, verified. On Windows it is also held so that nothing can write, replace, rename or delete it
+/// while this value lives; elsewhere the open handle keeps no one from writing. Only the machine makes one, at `Event::Apply`, after the file passed its length and signature
 /// through this very handle: there is no way to start an installer the machine has not just verified.
 pub struct VerifiedInstaller {
     path: PathBuf,
