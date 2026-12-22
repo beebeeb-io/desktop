@@ -17,6 +17,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, IUnknown};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowExW, GetWindowThreadProcessId, IsIconic, MSG, PM_REMOVE, PeekMessageW, SW_RESTORE,
     SetForegroundWindow, ShowWindow, TranslateMessage,
@@ -36,6 +37,10 @@ fn stands() -> std::sync::MutexGuard<'static, Option<Vec<u16>>> {
 }
 
 pub(super) fn run(title: &str, words: [&str; 2], work: Box<dyn FnOnce() + Send>) {
+    // The event loop says this too, but Windows takes it only before the process has its first window: said later, every
+    // window of the app would be blurry on a scaled screen.
+    // SAFETY: a constant by value. A Windows that refuses it leaves it to the event loop.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // Nothing is ever sent: the channel ends when the work does, also when it panics.
     let (running, ended) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
