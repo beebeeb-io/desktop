@@ -71,10 +71,11 @@ impl EngineBridge {
             content_type.as_deref(),
         )?;
 
-        let local_path = local_file_path_under_sync_root(sync_root, &entry.path)?;
+        let local_path = try_entry_place(&self.db, sync_root, file_id, &entry.path)?;
         // Task 2407 (core 2404): through a name that reaches a different file (a Windows 8.3 short name), "mine" is
         // that other file: its bytes are never uploaded as this file's version. The row stays in conflict.
         crate::name_alias::refuse_conflict_below(sync_root, &local_path)?;
+        self.refuse_another_items(&local_path, file_id)?;
         let staged =
             crate::staged_payload::StagedPayload::copy(self.db.clone(), &local_path, self.finder_staging_root()?)?;
         let staged_path = staged.path().to_string();
@@ -142,6 +143,21 @@ impl EngineBridge {
         Ok(())
     }
 
+    /// 0.9.4 (R4): `place` is read, replaced or renamed as `file_id`'s only while its entry is that item's.
+    pub(super) fn refuse_another_items(&self, place: &Path, file_id: &str) -> Result<(), EngineError> {
+        if is_items_own(&self.db, place, file_id) {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!("the entry at this file's place is another item's, or could not be read").into())
+    }
+
+    /// Where `file_id`'s entry is, while that entry is its own.
+    fn own_entry_place(&self, sync_root: &Path, file_id: &str, row_path: &str) -> Result<PathBuf, EngineError> {
+        let place = try_entry_place(&self.db, sync_root, file_id, row_path)?;
+        self.refuse_another_items(&place, file_id)?;
+        Ok(place)
+    }
+
     /// Apply a "Keep Theirs" resolution: download the remote version
     /// and overwrite the local file at `<sync_root>/<entry.path>`.
     /// Status ends in `Local`; `remote_updated_at` is anchored to
@@ -158,7 +174,7 @@ impl EngineBridge {
             .db
             .get_file(file_id)?
             .ok_or_else(|| anyhow::anyhow!("no state.db row for {file_id}"))?;
-        let dest = local_file_path_under_sync_root(sync_root, &entry.path)?;
+        let dest = try_entry_place(&self.db, sync_root, file_id, &entry.path)?;
         // hydrate_file flips Conflict → Downloading → Local on success
         // (or Error on failure). We don't care about the intermediate
         // state for this path.
@@ -194,10 +210,11 @@ impl EngineBridge {
     /// `sync_root` is supplied by the caller because the bridge
     /// itself doesn't know it (the runner owns that).
     pub async fn auto_resolve_keep_both(&self, sync_root: &Path, entry: &FileEntry) -> anyhow::Result<String> {
-        let original = local_file_path_under_sync_root(sync_root, &entry.path)?;
+        let original = try_entry_place(&self.db, sync_root, &entry.file_id, &entry.path)?;
         // Task 2407 (core 2404): through a name that reaches a different entry (a Windows 8.3 short name), "the local
         // copy" is another file: it is never renamed or written over, and the row stays in conflict.
         crate::name_alias::refuse_conflict_below(sync_root, &original)?;
+        self.refuse_another_items(&original, &entry.file_id)?;
 
         // If the local file no longer exists on disk (user deleted it
         // outside the daemon), Keep Both collapses to Keep Remote.
@@ -279,7 +296,7 @@ impl EngineBridge {
             .ok_or_else(|| anyhow::anyhow!("no state.db row for {file_id}"))?;
         let kind = ContentKind::from_flag(is_text_file(&entry.path));
 
-        let local = self.local_content_preview(sync_root, &entry.path, kind);
+        let local = self.local_content_preview(sync_root, self.own_entry_place(sync_root, file_id, &entry.path), kind);
         let (remote, _) = self.remote_content_preview(file_id, kind).await;
 
         Ok(ConflictContentPreview {
@@ -312,7 +329,9 @@ impl EngineBridge {
                 .ok_or_else(|| anyhow::anyhow!("the write has no staged copy"))?,
         );
         let local = match (payload.parent(), payload.file_name().and_then(|name| name.to_str())) {
-            (Some(dir), Some(name)) => self.local_content_preview(dir, name, kind),
+            (Some(dir), Some(name)) => {
+                self.local_content_preview(dir, local_file_path_under_sync_root(dir, name), kind)
+            },
             _ => ConflictContentSide {
                 size_bytes: None,
                 text: None,
@@ -476,8 +495,13 @@ impl EngineBridge {
     /// result to "too large," never load an oversized buffer. Conflict
     /// windows open automatically, so a multi-gigabyte local file must never
     /// be pulled fully into memory just to report its size.
-    fn local_content_preview(&self, sync_root: &Path, entry_path: &str, kind: ContentKind) -> ConflictContentSide {
-        let local_path = match local_file_path_under_sync_root(sync_root, entry_path) {
+    fn local_content_preview(
+        &self,
+        sync_root: &Path,
+        place: Result<PathBuf, EngineError>,
+        kind: ContentKind,
+    ) -> ConflictContentSide {
+        let local_path = match place {
             Ok(p) => p,
             Err(e) => {
                 return ConflictContentSide {

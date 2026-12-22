@@ -96,7 +96,8 @@ fn unknown_paths(db: &StateDb) -> anyhow::Result<HashMap<String, crate::unknown_
         paths.insert(path_key(&path), ExpectedAt::OrphanCandidate);
     }
     for row in db.list_guarded()? {
-        paths.insert(path_key(&row.path), ExpectedAt::Guarded(row.file_id));
+        let on_disk = db.disk_path_of(&row.file_id, &row.path)?;
+        paths.insert(path_key(&on_disk), ExpectedAt::Guarded(row.file_id));
     }
     Ok(paths)
 }
@@ -161,9 +162,12 @@ pub fn purge(
             let mut kept: Vec<Kept> = Vec::new();
             let unknown_set = unknown_paths(db)?;
             if let Some(root) = root {
-                let known: HashMap<_, _> = rows
+                // By where each entry is on disk (`state_db::moved_places`); its identity is checked before it goes.
+                let placed =
+                    crate::engine_bridge::rows_where_they_are(db, rows.iter().map(|r| (r.clone(), false)).collect())?;
+                let known: HashMap<_, _> = placed
                     .iter()
-                    .map(|r| (r.path.trim_start_matches('/').replace('/', "\\"), r))
+                    .map(|(r, _)| (r.path.trim_start_matches('/').replace('/', "\\"), r))
                     .collect();
                 anyhow::ensure!(
                     root.is_dir(),
@@ -533,9 +537,13 @@ fn prepare_unknown(
     // path goes through the ordinary rules, which refuse unsent changes.
     let (placeholder, identity) = super::placeholders::handle_identity(&file);
     let owner = match identity.as_deref() {
-        Some(id) => db
-            .get_file(id)?
-            .map(|row| (row.path, db.has_agreed_content(id).unwrap_or(true))),
+        Some(id) => match db.get_file(id)? {
+            Some(row) => Some((
+                db.disk_path_of(id, &row.path)?,
+                db.has_agreed_content(id).unwrap_or(true),
+            )),
+            None => None,
+        },
         None => None,
     };
     let rel_db = relative.replace('\\', "/");

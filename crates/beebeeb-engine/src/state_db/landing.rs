@@ -1130,6 +1130,8 @@ impl StateDb {
             "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
             params![file_id, vacated, vacated_parent_id],
         )?;
+        // The new bytes are at that path: no line for the entry that is gone.
+        super::moved_places::forget_place_conn(&tx, file_id)?;
         tx.execute(
             "UPDATE operation_queue SET target_path = ?2
              WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL",

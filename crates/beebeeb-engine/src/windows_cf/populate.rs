@@ -733,7 +733,7 @@ fn names_row(db: &crate::state_db::StateDb, path: &std::path::Path, entry: &crat
     matches!(
         placeholders::entry_identity(path),
         crate::unknown_check::EntryIdentity::Names(identity)
-            if crate::watcher::item_id_of(db, &identity).is_ok_and(|id| id == entry.file_id)
+            if crate::engine_bridge::item_id_of(db, &identity).is_ok_and(|id| id == entry.file_id)
     )
 }
 

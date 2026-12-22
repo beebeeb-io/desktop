@@ -628,10 +628,12 @@ pub(super) fn apply_metadata_file_row(
     // places are recorded for the tick's retry (Windows), which keeps one only when the identity
     // there names a file of unknown content living elsewhere (`unknown_check::verify_orphan`).
     if moved && cfg!(any(target_os = "windows", any(test, feature = "test-support"))) && is_file {
+        // 0.9.4: as places on disk. Its own entry is where its line says (its old place), which the retry finds to be no
+        // orphan; at the new path another file's may still be.
         if let Some(previous) = existing.as_ref() {
-            db.put_unknown_orphan(&previous.path, file_id, true)?;
+            db.put_unknown_orphan(&db.disk_path_of(file_id, &previous.path)?, file_id, true)?;
         }
-        db.put_unknown_orphan(&entry.path, file_id, true)?;
+        db.put_unknown_orphan(&db.disk_path_at(&entry.path)?, file_id, true)?;
     }
     Ok(Some(entry))
 }

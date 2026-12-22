@@ -14,16 +14,28 @@ fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
         local_hash: row.get(3)?,
         fetched_hash: row.get(4)?,
         was_trashing: row.get(5)?,
+        disk: None,
     })
 }
 
+/// 0.9.4: say of each of `rows`, not deleted or marked yet, where its entry is ([`PrunedRow::disk`]).
+fn with_places_conn(conn: &Connection, mut rows: Vec<PrunedRow>) -> rusqlite::Result<Vec<PrunedRow>> {
+    for row in &mut rows {
+        let disk = super::moved_places::disk_path_conn(conn, &row.file_id, &row.path)?;
+        row.disk = Some(disk).filter(|disk| disk.trim_matches('/') != row.path.trim_matches('/'));
+    }
+    Ok(rows)
+}
+
 fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<PrunedRow>> {
-    conn.query_row(
-        &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
-        params![file_id],
-        pruned_row,
-    )
-    .optional()
+    let row = conn
+        .query_row(
+            &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
+            params![file_id],
+            pruned_row,
+        )
+        .optional()?;
+    Ok(with_places_conn(conn, row.into_iter().collect())?.pop())
 }
 
 /// Everything in the folder `root`, deepest path first (children before parents), without `root` itself.
@@ -59,8 +71,10 @@ fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite
                           AND trim(o.path, '/') = ?1)))
          ORDER BY length(path) DESC, path DESC"
     ))?;
-    stmt.query_map(params![root_path, root.file_id, own_tree], pruned_row)?
-        .collect()
+    let rows = stmt
+        .query_map(params![root_path, root.file_id, own_tree], pruned_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    with_places_conn(conn, rows)
 }
 
 /// Mark the row `file_id` `Trashing`, with its change-log row. `false`: it is already, or there is no such row. A no-op
@@ -259,7 +273,8 @@ impl StateDb {
                AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)
              ORDER BY length(path) DESC, path DESC"
         ))?;
-        stmt.query_map([], pruned_row)?.collect()
+        let rows = stmt.query_map([], pruned_row)?.collect::<Result<Vec<_>>>()?;
+        with_places_conn(&conn, rows)
     }
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -504,7 +519,7 @@ impl StateDb {
             let mut stmt =
                 tx.prepare(&format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE parent_id = ?1 AND status != 'trashing'"))?;
             let rows = stmt.query_map(params![folder_id], pruned_row)?;
-            rows.collect::<Result<Vec<_>>>()?
+            with_places_conn(&tx, rows.collect::<Result<Vec<_>>>()?)?
         };
 
         if direct_children.is_empty() {
@@ -668,10 +683,8 @@ impl StateDb {
         let mut removed_ids: HashSet<String> = HashSet::new();
         let mut pruned: Vec<PrunedRow> = Vec::new();
 
-        for row in candidates {
-            if seen_file_ids.contains(&row.file_id) {
-                continue;
-            }
+        let absent = candidates.into_iter().filter(|row| !seen_file_ids.contains(&row.file_id)).collect();
+        for row in with_places_conn(&tx, absent)? {
             if !removed_ids.insert(row.file_id.clone()) {
                 continue; // already removed as a descendant of an earlier folder
             }

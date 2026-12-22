@@ -1041,7 +1041,7 @@ impl EngineBridge {
         // P3-8 (data loss): a free DB row is not enough. A file on disk that the
         // scan has not seen yet must never be overwritten by the copy.
         for n in 2.. {
-            let candidate = local_file_path_under_sync_root(sync_root, &rel)?;
+            let candidate = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
             // P3-7: `exists()` follows a symlink, so a dangling link at the
             // candidate looked free and the copy was written through it. Only a
             // path with no name at all on disk is free; anything present —
@@ -1059,12 +1059,13 @@ impl EngineBridge {
             None => {
                 // Task 2407 (core 2404): the row's own file only, never a different one its name reaches (a Windows
                 // 8.3 short name), whose bytes would be copied and uploaded.
-                let source = local_file_path_under_sync_root(sync_root, &entry.path)?;
+                let source = try_entry_place(&self.db, sync_root, request_id, &entry.path)?;
                 crate::name_alias::refuse_conflict_below(sync_root, &source)?;
+                self.refuse_another_items(&source, request_id)?;
                 source
             }
         };
-        let dest = local_file_path_under_sync_root(sync_root, &rel)?;
+        let dest = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
         // Task 2407 (core 2404): the copy goes beside the request row, never into a different folder that a folder's
         // name reaches (a Windows 8.3 short name). It is written to an exclusive temp sibling, then published without
         // replacing anything that appeared at its name meanwhile (core's `TempSibling`).

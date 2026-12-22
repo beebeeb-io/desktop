@@ -381,7 +381,7 @@ impl Pass<'_> {
     fn is_item(&self, there: &Seen, row: &FileEntry, at: &str) -> rusqlite::Result<bool> {
         match there {
             Seen::Names(identity) => {
-                let id = crate::watcher::item_id_of(self.db, identity)?;
+                let id = crate::engine_bridge::item_id_of(self.db, identity)?;
                 if id == row.file_id {
                     return Ok(true);
                 }
@@ -420,7 +420,7 @@ impl Pass<'_> {
     /// is told to the person.
     fn name_taken(&self, seen: &MovedPlace, there: &Seen, to: &str) -> rusqlite::Result<Step> {
         let other = match there {
-            Seen::Names(identity) => self.db.get_file(&crate::watcher::item_id_of(self.db, identity)?)?,
+            Seen::Names(identity) => self.db.get_file(&crate::engine_bridge::item_id_of(self.db, identity)?)?,
             _ => self.other_row_at(to, &seen.file_id)?,
         };
         if let Some(other) = other {

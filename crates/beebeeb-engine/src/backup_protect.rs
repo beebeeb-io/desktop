@@ -274,9 +274,9 @@ pub fn mark_missing_cloud_only(db: &StateDb, sync_root: &Path, rel: &str) -> usi
     });
     rows.into_iter()
         // A row may be stored `/Backups/…`; the on-disk lookup takes the slash-free form.
-        .filter(|(_, path)| {
-            crate::engine_bridge::local_file_path_under_sync_root(sync_root, path.trim_start_matches('/'))
-                .is_ok_and(|on_disk| !on_disk.exists())
+        .filter(|(file_id, path)| {
+            crate::engine_bridge::entry_place(db, sync_root, file_id, path.trim_start_matches('/'))
+                .is_some_and(|on_disk| !on_disk.exists())
         })
         .filter(
             |(file_id, _)| match db.set_status(file_id, crate::state_db::FileStatus::CloudOnly) {
@@ -372,8 +372,10 @@ pub fn apply_tree_read_only(db: &StateDb, sync_root: &Path, root_rel: &str, flag
 #[cfg(target_os = "windows")]
 fn tree_on_disk(db: &StateDb, sync_root: &Path, root_rel: &str) -> (PathBuf, Vec<PathBuf>) {
     let root_rel = root_rel.trim_matches('/');
-    let on_disk =
-        |rel: &str| crate::engine_bridge::local_file_path_under_sync_root(sync_root, rel.trim_matches('/')).ok();
+    let on_disk = |rel: &str| {
+        let rel = db.disk_path_at(rel.trim_matches('/')).ok()?;
+        crate::engine_bridge::local_file_path_under_sync_root(sync_root, &rel).ok()
+    };
     let root = on_disk(root_rel).unwrap_or_else(|| sync_root.join(root_rel));
     let rows = db.paths_at_or_under(root_rel).unwrap_or_else(|error| {
         tracing::warn!(%error, "backup protection: the Backups tree's rows could not be read");

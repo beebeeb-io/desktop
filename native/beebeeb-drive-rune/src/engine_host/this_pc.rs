@@ -616,6 +616,8 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
     // Task 2524: a held sync-folder edit is not in the queue; it is a problem all the same (never looks synced).
     let held = db.held_edit_overview(QUEUE_LIMIT).map_err(|_| "held")?;
     found.extend(status::held_edit_problems(&held));
+    let here = beebeeb_engine::engine_bridge::files_not_sent(QUEUE_LIMIT as usize);
+    found.extend(status::not_sent_here_problems(&here));
     let retryable = found.iter().filter(|p| p.retryable).map(|p| p.id.clone()).collect();
     let settles = found
         .iter()
