@@ -303,7 +303,7 @@ impl StateDb {
     /// written, for `account_owner` only while that is still this database's owner (R10). The record is upserted by
     /// key and any other record of the category naming the same remote file goes, so one remote file never has two
     /// keys (`BackupHost::put_record`'s rule, spec Amendment 5 item 4). `false`: nothing was written, because the op
-    /// moved since the claim or the owner is no longer `account_owner`.
+    /// moved since the claim or the owner is no longer `account_owner`. `seen`: what the upload saw of the file (M12).
     pub fn complete_backup_upload_claimed(
         &self,
         op_id: &str,
@@ -311,6 +311,7 @@ impl StateDb {
         account_owner: &str,
         category: &str,
         record: &BackupRecord,
+        seen: &BackupContentSeen,
     ) -> Result<bool> {
         let claim = ClaimId::parse(claim_id).map_err(StateDbError::into_sql)?;
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -331,14 +332,17 @@ impl StateDb {
             params![account_owner, category, record.remote_id.to_string(), record.key],
         )?;
         tx.execute(
-            "INSERT INTO backup_records (account_owner, category, key, size, modified_ms, remote_id, uploaded_at_ms, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO backup_records (account_owner, category, key, size, modified_ms, remote_id, uploaded_at_ms, state,
+                change_time, content_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(account_owner, category, key) DO UPDATE SET
                 size = excluded.size,
                 modified_ms = excluded.modified_ms,
                 remote_id = excluded.remote_id,
                 uploaded_at_ms = excluded.uploaded_at_ms,
-                state = excluded.state",
+                state = excluded.state,
+                change_time = excluded.change_time,
+                content_digest = excluded.content_digest",
             params![
                 account_owner,
                 category,
@@ -348,6 +352,8 @@ impl StateDb {
                 record.remote_id.to_string(),
                 record.uploaded_at_ms,
                 record_state_str(record.state),
+                seen.change_time,
+                seen.digest.as_ref().map(|digest| digest.as_slice()),
             ],
         )?;
         tx.commit()?;
@@ -866,15 +872,17 @@ fn put_record_in(
     record: &BackupRecord,
 ) -> Result<bool> {
     let expected_remote = expected.remote_id.to_string();
-    let at_expected: Option<(i64, i64, i64)> = tx
+    // M12: the change time and digest go along, so a file rewritten as it moved is still compared with what was sent.
+    type Stored = (i64, i64, i64, Option<i64>, Option<Vec<u8>>);
+    let at_expected: Option<Stored> = tx
         .query_row(
-            "SELECT size, modified_ms, uploaded_at_ms FROM backup_records
+            "SELECT size, modified_ms, uploaded_at_ms, change_time, content_digest FROM backup_records
                  WHERE account_owner = ?1 AND category = ?2 AND key = ?3 AND remote_id = ?4",
             params![owner, category, expected.key, expected_remote],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let (size, modified_ms, uploaded_at_ms) = match at_expected {
+    let (size, modified_ms, uploaded_at_ms, change_time, digest) = match at_expected {
         Some(stored) => stored,
         None => {
             let named: bool = tx.query_row(
@@ -890,6 +898,8 @@ fn put_record_in(
                 i64::try_from(record.size).unwrap_or(i64::MAX),
                 record.modified_ms,
                 record.uploaded_at_ms,
+                None,
+                None,
             )
         }
     };
@@ -904,11 +914,13 @@ fn put_record_in(
         )?;
     }
     tx.execute(
-        "INSERT INTO backup_records (account_owner, category, key, size, modified_ms, remote_id, uploaded_at_ms, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'backed_up')
+        "INSERT INTO backup_records (account_owner, category, key, size, modified_ms, remote_id, uploaded_at_ms, state,
+                change_time, content_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'backed_up', ?8, ?9)
              ON CONFLICT(account_owner, category, key) DO UPDATE SET size = excluded.size,
                 modified_ms = excluded.modified_ms, remote_id = excluded.remote_id,
-                uploaded_at_ms = excluded.uploaded_at_ms, state = excluded.state",
+                uploaded_at_ms = excluded.uploaded_at_ms, state = excluded.state,
+                change_time = excluded.change_time, content_digest = excluded.content_digest",
         params![
             owner,
             category,
@@ -916,7 +928,9 @@ fn put_record_in(
             size,
             modified_ms,
             record.remote_id.to_string(),
-            uploaded_at_ms
+            uploaded_at_ms,
+            change_time,
+            digest
         ],
     )?;
     Ok(true)

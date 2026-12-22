@@ -114,7 +114,7 @@ mod upload;
 mod upload_v2;
 // LD-0113: the backup uploader (a file read in place from a backed-up folder).
 mod backup_tree;
-mod backup_upload;
+pub(crate) mod backup_upload;
 // LD-0113: the Backups root, the merge's moves and the device manifest.
 mod backup_root;
 mod chunk_frames;

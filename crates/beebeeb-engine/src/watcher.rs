@@ -123,6 +123,8 @@ pub use driver::{NotifyEvent, spawn};
 mod scan;
 use scan::*;
 pub use scan::{DiskStamp, ScanMemo, scan_tick};
+#[cfg(target_os = "windows")]
+pub(crate) use scan::{BackupListed, change_time_of, list_for_backup};
 
 pub(crate) mod change_feed;
 pub use change_feed::{ChangeFeed, Changes, Gathered, NoFeed, changes_pending};
