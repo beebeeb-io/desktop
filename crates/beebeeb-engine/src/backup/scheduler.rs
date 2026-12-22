@@ -553,7 +553,8 @@ pub async fn run_passes_with_digests(
         tracing::info!(category = %category.key(), skipped_folders = scan.skips.len(), "backup: default skips");
         let left_out = exclude.clone();
         let exclude: Vec<PathBuf> = left_out.iter().chain(&scan.skips).cloned().collect();
-        let began_at_ms = chrono::Utc::now().timestamp_millis();
+        // In whole seconds, as the queue notes an upload that gives up: one that did so since is never taken for gone.
+        let began_at_ms = chrono::Utc::now().timestamp() * 1000;
         if let Err(error) = rebuild_records_if_empty(&host, &source.path, &exclude, &category, &tree, clock).await {
             tracing::warn!(category = %category.key(), %error, "backup: records not rebuilt; the pass plans without them");
         }
@@ -615,8 +616,11 @@ async fn scan_of(
     left_out: &[PathBuf],
 ) -> Option<(super::skips::SourceScan, bool)> {
     let key = category.key();
-    let (scan_bridge, scan_key, source, left_out) =
-        (Arc::clone(bridge), key.clone(), root.to_path_buf(), left_out.to_vec());
+    // Kept per account: what has a copy in the backup is that account's.
+    let whose = bridge.db().backup_owner_key().ok().flatten().unwrap_or_default();
+    let kept_as = format!("{whose}/{key}");
+    let (scan_bridge, scan_key, kept_key, source, left_out) =
+        (Arc::clone(bridge), key.clone(), kept_as.clone(), root.to_path_buf(), left_out.to_vec());
     let scanned = tokio::task::spawn_blocking(move || {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         // Read only once something is not on this device: the keys of what is backed up (a folder's: what is in it).
@@ -630,7 +634,7 @@ async fn scan_of(
             let below = format!("{key}/");
             copies.contains(&key) || copies.range(below.clone()..).next().is_some_and(|next| next.starts_with(&below))
         };
-        super::skips::scan_for_pass(&scan_key, &source, home.as_deref(), &left_out, &has_copy)
+        super::skips::scan_for_pass(&kept_key, &source, home.as_deref(), &left_out, &has_copy)
     })
     .await;
     match scanned {
@@ -643,7 +647,7 @@ async fn scan_of(
             Some((scan, fresh))
         }
         Err(_) => {
-            let (scan, _) = super::skips::skips_for_pass(&key, None).filter(|(scan, _)| scan.is_of(root))?;
+            let (scan, _) = super::skips::skips_for_pass(&kept_as, None).filter(|(scan, _)| scan.is_of(root))?;
             Some((scan, false))
         }
     }

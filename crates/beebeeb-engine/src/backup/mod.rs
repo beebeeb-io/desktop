@@ -31,11 +31,12 @@ pub mod tree_cache;
 use crate::backup_protect::{OwnBackupFolder, OwnBackups};
 use crate::state_db::StateDb;
 
-/// How many moved folders waited for the person's answer at the runner's last read.
+/// How many moved folders waited for the person's answer at the last read of the settings: the runner's, and the one
+/// after a switch or an answer (a paused runner reads nothing).
 static UNANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The switched-on folders that are not backed up until the person says which one to read (a folder can be moved months
-/// after it was switched on, so the window says it outside the Backups page too). Never waits. 0 while sync is stopped.
+/// after it was switched on, so the window says it outside the Backups page too). Never waits. Says something only while sync runs.
 pub fn unanswered_folders() -> u32 {
     UNANSWERED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -71,9 +72,7 @@ pub(crate) fn sources_for_database(
     let keys = cfg.backup_keys_for(owner.as_ref());
     let answers = cfg.backup_sources_chosen_for(owner.as_ref());
     let read = sources::backup_sources_with(questions, &keys, &answers, paths);
-    if questions.is_some() {
-        UNANSWERED.store(read.waiting, std::sync::atomic::Ordering::Relaxed);
-    }
+    UNANSWERED.store(read.waiting, std::sync::atomic::Ordering::Relaxed);
     let mut on = read.sources;
     on.extend(sources::chosen_sources(
         &crate::app::bindings::backup_folders::runner_chosen(db, cfg),

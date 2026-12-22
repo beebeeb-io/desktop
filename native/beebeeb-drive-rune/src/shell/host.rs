@@ -142,9 +142,14 @@ impl Shell {
         self.tray_inputs.engine != EngineState::NotRunning
     }
 
-    /// The main window is on screen, not closed to the notification area. Without a window (tests, tooling): yes.
+    /// The main window is on screen, not closed to the notification area and not minimized. Without a window (tests,
+    /// tooling): yes.
     pub fn main_is_visible(&self) -> bool {
-        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible)
+        let minimized = || {
+            let placement = unpoisoned(&self.wiring.window).as_ref().and_then(WindowHandle::placement);
+            placement.is_some_and(|placement| placement.minimized)
+        };
+        self.wiring.main.as_ref().is_none_or(AppHandle::is_visible) && !minimized()
     }
 
     pub fn new(actions: Arc<dyn ShellActions>, platform: Arc<dyn Platform>, wiring: Wiring) -> Shell {

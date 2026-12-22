@@ -217,12 +217,11 @@ pub fn recent_scan(key: &str) -> Option<(SourceScan, Vec<SkippedFolder>)> {
 }
 
 /// The next pass walks `key`'s folder again, whatever is kept ("Try again": what could not be read may be readable now).
+/// A scan is kept as `<account>/<key>`: every account's goes.
 pub fn forget_scan(key: &str) {
     if let Ok(mut last) = LAST.lock() {
         // Never dropped: a scan that fails falls back to the last known skips.
-        if let Some(kept) = last.get_mut(key) {
-            kept.at = None;
-        }
+        last.iter_mut().filter(|(kept_as, _)| kept_as.ends_with(key)).for_each(|(_, kept)| kept.at = None);
     }
 }
 
@@ -351,7 +350,12 @@ fn scan(dir: &Path, rules: &Rules<'_>, depth: usize, out: &mut SourceScan) {
         let not_here = skipped_by_core == Some(beebeeb_core::backup::SkipReason::NotLocal);
         if attrs.not_local || not_here {
             let path = entry.path();
+            // A folder a rule leaves out by its name is not missing. Its content is never asked: that could fetch it.
+            let by_rule = attrs.is_dir
+                && SKIPPED_NAMES.contains(&name.to_string_lossy().as_ref())
+                && !rules.allowed.contains(&path);
             if not_here
+                && !by_rule
                 && !rules.left_out.contains(&path)
                 && !path.strip_prefix(&out.source).is_ok_and(|inside| (rules.has_copy)(inside))
             {
