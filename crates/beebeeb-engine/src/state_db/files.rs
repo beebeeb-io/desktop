@@ -239,6 +239,18 @@ impl StateDb {
         tx.commit()?;
         Ok(entry.path)
     }
+    /// Whether the create of `file_id` is still queued, as the kinds a sync folder queues it with.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn has_unsent_create(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1
+               AND (kind = 'create_folder' OR (kind IN ('upload_version', 'upload_file')
+                    AND CASE WHEN json_valid(metadata_json)
+                        THEN json_extract(metadata_json, '$.operation') END = 'create_file')))",
+        )?
+        .query_row(params![file_id], |r| r.get(0))
+    }
     /// Whether a queued `local_rename` of `file_id` holds its folder against the server's (`server_parent`) as well as its
     /// name, as [`Self::upsert_server_file_row`] decides it.
     pub fn rename_holds_folder(&self, file_id: &str, server_parent: Option<&str>) -> Result<bool> {

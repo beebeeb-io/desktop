@@ -935,8 +935,7 @@ impl StateDb {
     /// for the words the window already has for a change that was not sent. The row goes back only while it is still
     /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
     /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
-    /// `true`: the row was put back. On Windows only for a change the server refuses as protected: the entry then has a
-    /// line, and is moved back to its row's place.
+    /// `true`: the row was put back. On Windows the entry then has a line, and is moved back to its row's place.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "windows", test, feature = "test-support")),
         allow(dead_code)
