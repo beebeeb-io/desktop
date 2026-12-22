@@ -129,6 +129,7 @@ pub(crate) fn roots_to_tear_down(
 }
 
 /// Step 1 for one root: make every placeholder wholly on disk plain, remove every file placeholder that is not.
+/// One that is not wholly on disk but was changed here is left as it is and counted as a failure.
 /// Children first, the root itself last. Counts into `report`.
 pub(crate) fn keep_downloaded(root: &Path, report: &mut TeardownReport) {
     walk(root, report);
@@ -165,6 +166,15 @@ fn walk(path: &Path, report: &mut TeardownReport) {
             }
         },
         EntryAction::RemoveCloudOnly => {
+            use crate::engine_bridge::LocalEntry;
+            // Changed here before all of it was downloaded, or not readable: what is here may be nowhere else. It stays.
+            if !matches!(
+                super::placeholders::placeholder_local_entry(path),
+                LocalEntry::InSync | LocalEntry::NothingLocal
+            ) {
+                report.failures += 1;
+                return;
+            }
             let _writable = super::read_only::Lifted::new(path);
             match std::fs::remove_file(path) {
                 Ok(()) => report.cloud_only_removed += 1,
