@@ -598,12 +598,20 @@ pub(crate) async fn handle_delete_with(
         // Review-155 P1-B: only onto a row that can take the new bytes as an edit (a synced file
         // with a known base); a file synced before task 1640 (unknown content) or not on this PC
         // keeps the delete, and its new bytes upload as a new file once the rename is sent.
-        && entry.status == crate::state_db::FileStatus::Local
-        && matches!(
-            crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
-            Ok(crate::engine_bridge::SyncFolderContent::Agreed
-                | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
-        )
+        // 0.9.3: or one whose upload is still queued (a second save, offline): its landing gives the
+        // base, and the new bytes are looked at again then.
+        && match entry.status {
+            crate::state_db::FileStatus::Local => matches!(
+                crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
+                Ok(crate::engine_bridge::SyncFolderContent::Agreed
+                    | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
+            ),
+            // `Error`: an attempt failed and the upload waits for the next one.
+            crate::state_db::FileStatus::Uploading | crate::state_db::FileStatus::Error => {
+                bridge.db().has_waiting_upload(&entry.file_id).unwrap_or(false)
+            }
+            _ => false,
+        }
         && bridge.db().fold_local_rename(&entry.file_id, &vacated).unwrap_or(false)
     {
         tracing::info!("upload driver: a safe save kept the file (rename folded back)");

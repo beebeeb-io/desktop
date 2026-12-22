@@ -294,6 +294,18 @@ impl StateDb {
             |row| row.get(0),
         )
     }
+    /// 0.9.3: whether a sync-folder upload of `file_id` will still be sent by itself, as [`Self::has_waiting_trash`] says
+    /// it of a trash.
+    pub fn has_waiting_upload(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+                           WHERE file_id = ?1 AND write_id IS NULL AND kind IN ('upload_version', 'upload_file')
+                             AND attempts < max_attempts AND (paused_reason IS NULL OR paused_reason = 'auth'))",
+            params![file_id],
+            |row| row.get(0),
+        )
+    }
     /// One queued operation as it is now, or `None` once it is gone.
     pub fn get_operation(&self, op_id: &str) -> Result<Option<PendingOperation>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
