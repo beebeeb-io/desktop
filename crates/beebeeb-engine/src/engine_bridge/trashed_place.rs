@@ -16,10 +16,26 @@ pub(crate) fn trash_landing() -> MutexGuard<'static, ()> {
 
 /// The app moved `file_id` to the Trash (the server has it): its rows are marked and, on Windows, what it left in the
 /// sync folder is removed as for a trash made elsewhere (a file with changes that were not sent is kept as a copy).
+///
+/// A new file in the folder that was still waiting to upload goes with it and is not copied out: the queue has its bytes
+/// (the staged copy), so it stays in the list of changes that are not sent, and [`put_back_unsent`] brings it back with
+/// the folder. Only while the file on disk holds exactly those bytes; any other is kept as a copy.
 pub(crate) fn trash_in_place(db: &StateDb, sync_root: &Path, file_id: &str) {
     let _landing = trash_landing();
     match db.mark_subtree_trashing(file_id) {
-        Ok(marked) => remove_pruned_placeholders(db, sync_root, &marked),
+        Ok(mut marked) => {
+            if cfg!(target_os = "windows") {
+                for row in marked.iter_mut().filter(|row| !row.is_dir && row.file_id != file_id) {
+                    if row.local_hash.is_none()
+                        && row.fetched_hash.is_none()
+                        && let Ok(Some(staged)) = db.staged_copy_of_new_file(&row.file_id)
+                    {
+                        row.local_hash = sha256_file_hex(Path::new(&staged)).ok();
+                    }
+                }
+            }
+            remove_pruned_placeholders(db, sync_root, &marked);
+        }
         Err(e) => tracing::warn!(error = %e, "a trash made in the app could not be taken into the local state"),
     }
 }
@@ -30,9 +46,105 @@ pub(crate) fn trash_in_place(db: &StateDb, sync_root: &Path, file_id: &str) {
 pub(crate) fn restore_in_place(db: &StateDb, sync_root: &Path, file_id: &str) {
     let _landing = trash_landing();
     match db.untrash_restored(file_id) {
-        Ok(back) => remove_pruned_placeholders(db, sync_root, &back),
+        Ok(back) => {
+            remove_pruned_placeholders(db, sync_root, &back);
+            put_back_unsent(db, sync_root, &back);
+        }
         Err(e) => tracing::warn!(error = %e, "a restore made in the app could not be taken into the local state"),
     }
+}
+
+/// The new files among `back` (rows a restore made live) whose upload still waits: each is put back at its place from the
+/// queue's staged copy, as it was before the trash. Only in its own folder and under a free name; else it is only
+/// uploaded.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn put_back_unsent(db: &StateDb, sync_root: &Path, back: &[crate::state_db::PrunedRow]) {
+    for row in back.iter().filter(|row| !row.is_dir) {
+        let (Ok(Some(staged)), Ok(Some(now))) = (db.staged_copy_of_new_file(&row.file_id), db.get_file(&row.file_id))
+        else {
+            continue;
+        };
+        let rel = now.path.trim_matches('/');
+        let Some(path) = EngineBridge::placeholder_path_under(sync_root, rel) else {
+            continue;
+        };
+        // The one live item at `rel` is `id`.
+        let only = |rel: &str, id: &str| {
+            db.file_rows_at_path(rel).is_ok_and(|rows| {
+                let mut live = rows.iter().filter(|at| at.status != FileStatus::Trashing).peekable();
+                live.peek().is_some() && live.all(|at| at.file_id == id)
+            })
+        };
+        let in_its_folder = match (rel.rsplit_once('/'), now.parent_id.as_deref()) {
+            (None, None) => true,
+            (Some((folder, _)), Some(id)) => only(folder, id),
+            _ => false,
+        };
+        if !in_its_folder || !only(rel, &row.file_id) || std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        let Some(dir) = path.parent().filter(|_| matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None)))
+        else {
+            continue;
+        };
+        let put = std::fs::create_dir_all(dir).and_then(|()| copy_back(Path::new(&staged), &path));
+        if let Err(e) = put {
+            tracing::warn!(kind = ?e.kind(), "a restored file that was not sent could not be put back; it is only uploaded");
+        }
+    }
+}
+
+/// A folder on disk this much newer than its trashed row is not that row's: a folder made on this PC is always older than
+/// its row, but for a clock that is off.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const MADE_LATER_SECS: i64 = 86_400;
+
+/// What a trash made in the app under an older version left in the sync folder (it marked the rows only), removed once:
+/// after the list that says which items are still in the Trash (`settle_trash_once`), never for an item it lists
+/// (`listed`). A file goes only when its placeholder names that item; one changed since is kept as a copy, as for a
+/// trash made elsewhere, and one on this PC whose content was never recorded stays. An ordinary folder goes only when it
+/// is empty and not newer than the item.
+#[cfg(target_os = "windows")]
+pub(super) fn remove_older_leftovers(
+    db: &StateDb,
+    sync_root: &Path,
+    listed: &HashSet<String>,
+) -> Result<(), EngineError> {
+    let _landing = trash_landing();
+    let mut rows = db.settled_trashed_rows()?;
+    rows.retain_mut(|row| {
+        let Some(path) = EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+            return false;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if listed.contains(&row.file_id) || meta.is_dir() != row.is_dir {
+            return false;
+        }
+        if row.is_dir {
+            if entry_identity_at(&path) != EntryIdentity::NotPlaceholder {
+                return true;
+            }
+            // A folder made on this PC has no identity on disk.
+            row.was_trashing = false;
+            let made = meta.created().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+            let known = db.get_file(&row.file_id).ok().flatten().map(|entry| entry.modified_at);
+            return match (made, known) {
+                (Some(made), Some(known)) if known > 0 => made.as_secs() as i64 <= known + MADE_LATER_SECS,
+                _ => false,
+            };
+        }
+        row.local_hash.is_some()
+            || row.fetched_hash.is_some()
+            || crate::windows_cf::placeholders::placeholder_local_entry_trusting(&path, false)
+                == LocalEntry::NothingLocal
+    });
+    if !rows.is_empty() {
+        tracing::info!(items = rows.len(), "what an older version left of trashed items is removed");
+    }
+    remove_pruned_placeholders(db, sync_root, &rows);
+    Ok(())
 }
 
 /// The folder an entry of the sync folder is in, as the state DB knows it.
@@ -198,7 +310,10 @@ impl EngineBridge {
             }
         };
         let empty = || std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
-        if !wanted && !(!placeholder && empty()) && !self.holds_something_new(sync_root, dir, 0) {
+        // Not while the list that settles an older version's trashed rows is owed: an empty folder may be the leftover of
+        // the trashed one ([`remove_older_leftovers`]).
+        let new_and_empty = !placeholder && !self.db.trash_list_owed().unwrap_or(true) && empty();
+        if !wanted && !new_and_empty && !self.holds_something_new(sync_root, dir, 0) {
             return None;
         }
         // The folder is a new one from here on: it must not keep the trashed folder's identity, or a later delete or

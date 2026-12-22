@@ -753,34 +753,9 @@ pub(super) fn remove_office_owner_files(sync_root: &Path, original: &Path) {
 /// upload driver never sees a partial copy. Returns the copy and the SHA-256 of what it holds.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
 pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, String)> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str());
-    let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));
-    let written = (|| -> std::io::Result<String> {
-        let mut source = std::fs::File::open(path)?;
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let read = source.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            out.write_all(&buffer[..read])?;
-        }
-        out.sync_all()?;
-        Ok(format!("{:x}", hasher.finalize()))
-    })();
-    let hash = match written {
-        Ok(hash) => hash,
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e);
-        }
-    };
+    let (temp, hash) = copy_to_temp(path, dir, stem)?;
     for n in 1..=99 {
         let suffix = if n == 1 {
             concat!(" (", device_word!(), ")").to_string()
@@ -806,6 +781,50 @@ pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, Str
         std::io::ErrorKind::AlreadyExists,
         "no free name for the copy",
     ))
+}
+
+/// The bytes of `path`, flushed, under an ignored temporary name in `dir`, and their SHA-256. Nothing is left when it
+/// fails.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
+fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| -> std::io::Result<String> {
+        let mut source = std::fs::File::open(path)?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            out.write_all(&buffer[..read])?;
+        }
+        out.sync_all()?;
+        Ok(format!("{:x}", hasher.finalize()))
+    })();
+    match written {
+        Ok(hash) => Ok((temp, hash)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
+        }
+    }
+}
+
+/// 0.9.3: the staged copy `staged` of a file that was not sent yet, back at the file's place `path`; never over an
+/// entry that is there.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn copy_back(staged: &Path, path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let (temp, _) = copy_to_temp(staged, dir, stem)?;
+    move_no_replace(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 /// Task 1640 (review N3): where a copy of `path` can upload from: its folder, or the nearest
