@@ -12,7 +12,7 @@ use objc2_foundation::{NSArray, NSDate, NSError, NSRunLoop, NSString, NSURL};
 
 use super::note;
 use crate::finish::{Host, QUIT_BOUND, Started};
-use crate::sys;
+use crate::{Check, MacRefusal, sys};
 
 /// How long the system may take to say whether the app started. 11 s was measured on a busy Mac.
 const START_BOUND: Duration = Duration::from_secs(90);
@@ -88,11 +88,16 @@ impl Exit {
     }
 }
 
-pub(super) struct MacHost {
+pub(super) struct MacHost<'a> {
     pub(super) exit: Exit,
+    pub(super) check: &'a dyn Check,
 }
 
-impl Host for MacHost {
+impl Host for MacHost<'_> {
+    fn check(&self, app: &Path, installed: &str, offered: &str) -> Result<(), MacRefusal> {
+        self.check.bundle(app, installed, offered)
+    }
+
     fn wait_for_quit(&self) -> bool {
         self.exit.within(QUIT_BOUND)
     }

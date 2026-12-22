@@ -254,6 +254,9 @@ impl Fake {
 }
 
 impl Host for Fake {
+    fn check(&self, _: &Path, _: &str, _: &str) -> Result<(), MacRefusal> {
+        Ok(())
+    }
     fn wait_for_quit(&self) -> bool {
         self.quits
     }
@@ -290,6 +293,7 @@ fn carry_out(place: &Place, host: &Fake) -> (Outcome, bool) {
         folder: folder.into(),
         unpacked: unpacked.into(),
         from: "1.0.0".into(),
+        to: "1.0.1".into(),
     };
     let ours = place.root.path().join("Applications").join(folder);
     stage.hand_over();

@@ -21,11 +21,16 @@ pub struct Plan {
     pub unpacked: String,
     /// The version that is replaced.
     pub from: String,
+    /// The version that replaces it.
+    pub to: String,
 }
 
 impl Plan {
     pub fn encode(&self) -> String {
-        format!("{}\n{}\n{}\n{}\n", self.caller, self.folder, self.unpacked, self.from)
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            self.caller, self.folder, self.unpacked, self.from, self.to
+        )
     }
 
     pub fn decode(text: &str) -> Option<Self> {
@@ -35,6 +40,7 @@ impl Plan {
             folder: lines.next()?.to_owned(),
             unpacked: lines.next()?.to_owned(),
             from: lines.next().filter(|version| is_version(version))?.to_owned(),
+            to: lines.next().filter(|version| is_version(version))?.to_owned(),
         };
         lines.next().is_none().then_some(plan)
     }
@@ -56,6 +62,8 @@ pub trait Host {
     /// Exchanges the two apps in one step.
     fn swap(&self, staged: &Path, installed: &Path) -> io::Result<()>;
     fn start(&self, app: &Path, arguments: [&str; 2]) -> Started;
+    /// Whether what is at `app` may still run as version `offered` in the place of `installed`.
+    fn check(&self, app: &Path, installed: &str, offered: &str) -> Result<(), MacRefusal>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +90,8 @@ pub fn finish(app: &Path, plan: &Plan, host: &dyn Host) -> Outcome {
     let clean_up = || {
         let _ = fs::remove_dir_all(&folder);
     };
-    let start_old = || {
-        host.start(app, [UPDATE_REFUSED, MacRefusal::SwapFailed.code()]);
+    let start_old = |why: MacRefusal| {
+        host.start(app, [UPDATE_REFUSED, why.code()]);
         Outcome::KeptOld
     };
     if !host.wait_for_quit() {
@@ -92,7 +100,15 @@ pub fn finish(app: &Path, plan: &Plan, host: &dyn Host) -> Outcome {
     }
     if host.swap(&staged, app).is_err() {
         clean_up();
-        return start_old();
+        return start_old(MacRefusal::SwapFailed);
+    }
+    // Checked again where it now is: the app had time to quit since the first check.
+    if let Err(refusal) = host.check(app, &plan.from, &plan.to) {
+        if host.swap(&staged, app).is_err() {
+            return Outcome::Stuck;
+        }
+        clean_up();
+        return start_old(refusal);
     }
     match host.start(app, [UPDATED_FROM, &plan.from]) {
         Started::Yes => {
@@ -102,7 +118,7 @@ pub fn finish(app: &Path, plan: &Plan, host: &dyn Host) -> Outcome {
         Started::Unknown => Outcome::Unconfirmed,
         Started::No if host.swap(&staged, app).is_ok() => {
             clean_up();
-            start_old()
+            start_old(MacRefusal::SwapFailed)
         }
         Started::No => Outcome::Stuck,
     }
