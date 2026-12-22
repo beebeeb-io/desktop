@@ -47,11 +47,13 @@ pub enum Refused {
     /// M11: the folder is gone and its unsent changes could not be copied, so it was not let go of.
     LostFolderNotKept,
     /// M11, no refusal: the lost folder was let go of. The files that were kept (`SyncOff::folder` names the folder
-    /// they are in), the changes there was nothing to keep of, and the documents that stay sealed.
+    /// they are in), the changes there was nothing to keep of, the documents that stay sealed, and whether they are
+    /// not known to be the signed-in account's own.
     LostFolderKept {
         files: usize,
         others: usize,
         sealed: usize,
+        of_another_account: bool,
     },
     IdentityUnknown,
     StopUnconfirmed,
@@ -79,6 +81,7 @@ impl Refused {
             files: 3,
             others: 2,
             sealed: 1,
+            of_another_account: false,
         },
         Refused::IdentityUnknown,
         Refused::StopUnconfirmed,
@@ -243,12 +246,12 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         Refused::FilesFoundInFolder => (
             "The sync folder already has files in it".to_string(),
             format!(
-                "There are files in {folder} that {product} didn\u{2019}t sync here, so it didn\u{2019}t start. \
-                 Nothing was uploaded or deleted."
+                "There are already files in {folder}, and {product} can\u{2019}t tell whose they are, so it \
+                 didn\u{2019}t start. Nothing was uploaded or deleted."
             ),
             "Keep them aside: they move to a new folder in \u{201c}Beebeeb - not uploaded\u{201d}, next to the sync \
-             folder, and sync starts. If you want them in your account, move them back into the sync folder after \
-             that. Or choose another folder."
+             folder, and sync starts. If you want them in your account, move them back once sync is up to date. If \
+             files stay behind, another program may have them open: close it and try again. Or choose another folder."
                 .to_string(),
             FOUND,
         ),
@@ -263,7 +266,15 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
                 .to_string(),
             LOST,
         ),
-        Refused::LostFolderKept { files, others, sealed } => lost_folder_kept(files, others, sealed, &folder),
+        Refused::LostFolderKept {
+            files,
+            others,
+            sealed,
+            of_another_account: false,
+        } => lost_folder_kept(files, others, sealed, &folder),
+        Refused::LostFolderKept { files, others, sealed, .. } => {
+            another_accounts_lost_folder_kept(files, others, sealed, &folder)
+        }
         Refused::IdentityUnknown => (
             "Sync can\u{2019}t confirm your account".to_string(),
             format!(
@@ -315,6 +326,15 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
     }
 }
 
+/// One sentence for a count, never a zero.
+fn some(n: usize, one: &str, more: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(one.to_string()),
+        n => Some(more.replace("{n}", &n.to_string())),
+    }
+}
+
 /// M11: what became of a lost sync folder's changes: what was kept and where, and what could not be, never a zero.
 fn lost_folder_kept(
     files: usize,
@@ -322,11 +342,6 @@ fn lost_folder_kept(
     sealed: usize,
     folder: &str,
 ) -> (String, String, String, &'static [Action]) {
-    let some = |n: usize, one: &str, more: &str| match n {
-        0 => None,
-        1 => Some(one.to_string()),
-        n => Some(more.replace("{n}", &n.to_string())),
-    };
     let happened = [
         some(
             files,
@@ -340,8 +355,8 @@ fn lost_folder_kept(
         ),
         some(
             others,
-            "1 other change, such as a rename or a delete, wasn\u{2019}t sent.",
-            "{n} other changes, such as a rename or a delete, weren\u{2019}t sent.",
+            "1 other change, such as an edit, a rename or a delete, wasn\u{2019}t sent.",
+            "{n} other changes, such as an edit, a rename or a delete, weren\u{2019}t sent.",
         ),
     ];
     let mut fix = Vec::new();
@@ -358,6 +373,40 @@ fn lost_folder_kept(
         "Changes that were never sent".to_string(),
         happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
         fix.join(" "),
+        if files > 0 { KEPT } else { NO_FIX },
+    )
+}
+
+/// [`lost_folder_kept`] when the changes are not known to be the signed-in account's own: what there was and where it
+/// is, and no advice to put it in this account.
+fn another_accounts_lost_folder_kept(
+    files: usize,
+    others: usize,
+    sealed: usize,
+    folder: &str,
+) -> (String, String, String, &'static [Action]) {
+    let happened = [
+        Some("The account that was signed in before had changes that were never sent.".to_string()),
+        some(
+            files,
+            &format!("1 file is now in a new folder in {folder}."),
+            &format!("{{n}} files are now in a new folder in {folder}."),
+        ),
+        some(
+            sealed,
+            "1 document is still encrypted and couldn\u{2019}t be opened. It stays on this PC.",
+            "{n} documents are still encrypted and couldn\u{2019}t be opened. They stay on this PC.",
+        ),
+        some(
+            others,
+            "1 other change, such as an edit, a rename or a delete, wasn\u{2019}t sent.",
+            "{n} other changes, such as an edit, a rename or a delete, weren\u{2019}t sent.",
+        ),
+    ];
+    (
+        "Another account\u{2019}s changes were never sent".to_string(),
+        happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
+        "Nothing was changed in your account.".to_string(),
         if files > 0 { KEPT } else { NO_FIX },
     )
 }

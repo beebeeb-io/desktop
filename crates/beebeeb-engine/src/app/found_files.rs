@@ -6,7 +6,7 @@
 //!
 //! - "Keep them aside" ([`Engine::keep_aside_and_switch`]): what was made here moves into a new, dated folder in
 //!   `Beebeeb - not uploaded` beside the sync folder, and sync starts. Someone who wants the files in the account
-//!   moves them back afterwards: that is a new save like any other.
+//!   moves them back once sync is up to date: that is a new save like any other.
 //! - "Choose another folder" ([`Engine::let_go_of_folder_with_found_files`]).
 //!
 //! What counts is an ordinary file the scan would send as new (`SyncRootPort::made_here`). A Cloud Files placeholder,
@@ -28,7 +28,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::account_switch::{copy_new, same_bytes};
+use super::account_switch::{copy_new, discard_offered_on_this_os, same_bytes};
 use super::setup_api::SetupRefused;
 use super::{CredentialStores, Engine, LocalState, SyncStartRefused};
 use crate::account_binding::{DiscardRefused, Identity, same_account};
@@ -39,7 +39,8 @@ use crate::state_db::StateDb;
 use crate::sync_root_port::SyncRootPort;
 
 impl<C: CredentialStores> Engine<C> {
-    /// Step 7's part, before the binding: refuses when a new install's folder already holds files.
+    /// Step 7's part, before the binding: refuses when a new install's folder already holds files. An OS that cannot
+    /// say what was made here (`SyncRootPort::made_here`) never asks, so nothing is read there.
     pub(super) fn refuse_found_files(
         &self,
         data: &LocalState,
@@ -47,8 +48,11 @@ impl<C: CredentialStores> Engine<C> {
         sync_root: &Path,
         port: &dyn SyncRootPort,
     ) -> Result<(), SyncStartRefused> {
+        if !discard_offered_on_this_os() {
+            return Ok(());
+        }
         if !self
-            .never_had_a_list(&data.db, session)
+            .never_had_a_list(&data.db, session, sync_root)
             .map_err(|_| SyncStartRefused::Other)?
         {
             return Ok(());
@@ -64,11 +68,14 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// Whether `db` never held an account's list and no rebuild explains that. An owner alone, the session's own, says
-    /// a start got past the question already (its first list has not landed yet).
-    fn never_had_a_list(&self, db: &StateDb, session: &Identity) -> rusqlite::Result<bool> {
+    /// a start got past the question already (its first list has not landed yet), but only for the folder the settings
+    /// name: they name one once a start in it worked. A start that failed after the owner was recorded (Windows refused
+    /// the folder) says nothing about the folder chosen next.
+    fn never_had_a_list(&self, db: &StateDb, session: &Identity, sync_root: &Path) -> rusqlite::Result<bool> {
         // The owner first: every later start ends here, with no table counted.
-        let owner = db.owner()?;
-        if owner.is_some_and(|owner| same_account(&owner, session) == Some(true)) || db.has_account_data()? {
+        let past_it = db.owner()?.is_some_and(|owner| same_account(&owner, session) == Some(true))
+            && matches!(self.settings_sync_root(), Ok(Some(named)) if named == sync_root);
+        if past_it || db.has_account_data()? {
             return Ok(false);
         }
         Ok(!matches!(RebuiltCheck::read(&self.config.state_dir), Ok(Some(_))))
@@ -99,7 +106,7 @@ impl<C: CredentialStores> Engine<C> {
             }
             let db = StateDb::open(&path).map_err(|_| DiscardRefused::Unreadable)?;
             if !self
-                .never_had_a_list(&db, &session)
+                .never_had_a_list(&db, &session, sync_root)
                 .map_err(|_| DiscardRefused::Unreadable)?
                 || !a_file_made_here(sync_root, port).map_err(|_| DiscardRefused::Unreadable)?
             {
@@ -308,8 +315,9 @@ impl Mover<'_> {
                 // A folder made here goes along by name, and is taken away only when that emptied it.
                 let named = made_here && std::fs::create_dir_all(&target).is_ok();
                 self.move_items(&path, &target);
-                if named {
-                    let _ = std::fs::remove_dir(&path);
+                // While the folder stays, its new one goes again when nothing moved into it.
+                if !(named && std::fs::remove_dir(&path).is_ok()) {
+                    let _ = std::fs::remove_dir(&target);
                 }
             } else if made_here {
                 let gone = match renamed(&path, &target) {

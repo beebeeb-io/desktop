@@ -182,6 +182,7 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 files: kept.files,
                 others: kept.others,
                 sealed: kept.sealed,
+                of_another_account: kept.of_another_account,
             },
             // The dated folder is in a folder whose name a person can look for.
             folder: kept

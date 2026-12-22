@@ -10,7 +10,10 @@
 //! it is a document they can open.
 //!
 //! Changes with no bytes here (a rename, a delete, a new folder, an edit that was held in the lost folder, a save
-//! whose staged copy is gone) are only counted.
+//! whose staged copy is gone) are only counted. So is a save whose staged copy cannot be read, or no longer holds what
+//! was staged (M13): that copy stays where it is.
+//!
+//! Another account can be the one that signed in since: what is told then says that the changes are not its own.
 //!
 //! Must not: log a name or a path, remove a staged copy before the database is set aside.
 
@@ -19,6 +22,7 @@ use std::path::{Path, PathBuf};
 use super::account_switch::{copy_new, same_bytes};
 use super::found_files::new_kept_folder;
 use super::{CredentialStores, Engine};
+use crate::account_binding::same_account;
 use crate::sign_out::kept_names::{KeptRole, event_folder_name, kept_relative_path, with_suffix};
 use crate::sign_out::waiting::{WaitingChanges, WriteState};
 use crate::state_db::StateDb;
@@ -42,6 +46,8 @@ pub struct KeptFromLostFolder {
     pub sealed: usize,
     /// The dated folder the files are in; `None` when there were none.
     pub folder: Option<PathBuf>,
+    /// The changes are not proven to be the signed-in account's own.
+    pub of_another_account: bool,
 }
 
 /// A keep that was made and can still be taken back.
@@ -108,6 +114,7 @@ impl<C: CredentialStores> Engine<C> {
             Err(_) => return Err("the local list could not be read"),
         };
         let mut keeping = Keeping::default();
+        keeping.kept.of_another_account = !self.is_the_sessions_own(&db);
         match self.keep_all(&db, root, sealed_to, &mut keeping) {
             Ok(()) => Ok(keeping),
             Err(why) => {
@@ -115,6 +122,15 @@ impl<C: CredentialStores> Engine<C> {
                 Err(why)
             }
         }
+    }
+
+    /// Whether `db` is proven to be the signed-in account's.
+    fn is_the_sessions_own(&self, db: &StateDb) -> bool {
+        let Ok((_keys, session)) = crate::signin::start::keys_for_engine_start(&self.acct) else {
+            return false;
+        };
+        let session = self.with_recorded_user_id(session);
+        matches!(db.owner(), Ok(Some(owner)) if same_account(&owner, &session) == Some(true))
     }
 
     fn keep_all(
@@ -127,7 +143,8 @@ impl<C: CredentialStores> Engine<C> {
         const UNREADABLE: &str = "the local list could not be read";
         let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
         let held = db.list_held_edits().map_err(|_| UNREADABLE)?;
-        let held = held.iter().filter(|(_, _, reason, _)| reason == "base_unknown").count();
+        // Every reason but this one is a change the person made.
+        let held = held.iter().filter(|(_, _, reason, _)| reason != "content_unknown").count();
         keeping.kept.others = waiting.others.len() + held;
         for file in &waiting.files {
             let mut earlier = 0;
@@ -147,6 +164,12 @@ impl<C: CredentialStores> Engine<C> {
                     && !staged.starts_with(root)
                     && !crate::is_disposable_cache_path(self.identity, staged)
                 {
+                    continue;
+                }
+                // Before a folder is made for it: a copy that cannot be read, or is damaged, is nothing to hand over.
+                let recorded = db.staged_payload_hash(&staged.to_string_lossy()).map_err(|_| UNREADABLE)?;
+                if hash_of_staged(staged).is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash)) {
+                    keeping.kept.others += 1;
                     continue;
                 }
                 let role = if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) };
@@ -249,6 +272,17 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
     }
+}
+
+/// The hash of a staged copy; `None` when it cannot be read. Tried a few times: a virus scanner can hold it a moment.
+fn hash_of_staged(staged: &Path) -> Option<String> {
+    for wait in [200, 200, 200, 200, 0] {
+        if let Ok(hash) = crate::engine_bridge::sha256_file_hex(staged) {
+            return Some(hash);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+    }
+    None
 }
 
 fn is_sealed(metadata: Option<&str>) -> bool {

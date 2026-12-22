@@ -677,7 +677,7 @@ fn refusal_kind(why: &DiscardRefused) -> &'static str {
 
 /// Only where the OS can remove another account's synced items (`SyncRootPort::remove_synced_items`) can a switch
 /// finish: elsewhere taking the files out would change nothing about the refusal.
-fn discard_offered_on_this_os() -> bool {
+pub(super) fn discard_offered_on_this_os() -> bool {
     cfg!(any(target_os = "windows", test, feature = "test-support"))
 }
 

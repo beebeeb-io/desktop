@@ -253,7 +253,7 @@ impl std::fmt::Display for SyncStartRefused {
                 "The account that was signed in before left files in the sync folder. Nothing was uploaded or deleted.",
             ),
             Self::FilesFoundInFolder => {
-                f.write_str("The sync folder already has files or folders in it. Nothing was uploaded or deleted.")
+                f.write_str("The sync folder already has files in it. Nothing was uploaded or deleted.")
             }
             Self::IdentityUnknown => f.write_str(account_binding::IDENTITY_UNKNOWN),
             Self::StopUnconfirmed => f.write_str(account_binding::ENGINE_STOP_UNCONFIRMED),
