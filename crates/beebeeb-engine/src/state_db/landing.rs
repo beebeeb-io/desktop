@@ -1138,6 +1138,7 @@ impl StateDb {
     /// entry was at `disk` in the sync folder (`vacated_line` in the op).
     pub fn is_old_place_vacated_by_pending_rename(&self, disk: &str) -> Result<bool> {
         let disk = disk.trim_matches('/');
+        // The name can have more than one part (the folder it was in is purged): the end of `disk`, compared whole below.
         let places: Vec<(Option<String>, String)> = {
             let conn = self.0.lock().expect("state_db mutex poisoned");
             conn.prepare_cached(&format!(
@@ -1145,9 +1146,11 @@ impl StateDb {
                         json_extract(metadata_json, '$.vacated_line.name')
                  FROM operation_queue WHERE {PENDING_LOCAL_RENAME_SQL}
                    AND CASE WHEN json_valid(metadata_json)
-                            THEN json_extract(metadata_json, '$.vacated_line.name') END IN (?1, ?2)"
+                            THEN json_extract(metadata_json, '$.vacated_line.name') = ?1
+                              OR substr(?1, -(length(json_extract(metadata_json, '$.vacated_line.name')) + 1))
+                                 = '/' || json_extract(metadata_json, '$.vacated_line.name') END"
             ))?
-            .query_map(params![disk, path_leaf(disk)], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![disk], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?
         };
         for (folder, name) in places {
