@@ -35,14 +35,15 @@ pub(super) fn drop_trashes_inside_conn(tx: &Connection, op: &PendingOperation) -
                 AND (m.kind = 'move_file'
                      OR CASE WHEN json_valid(m.metadata_json)
                          THEN json_extract(m.metadata_json, '$.parent_changed') END = 1))";
+    // `CROSS JOIN` and `+` fix the plan: by `parent_id`, never all rows of the account once per item in the folder.
     tx.execute(
         &format!(
             "WITH RECURSIVE inside(file_id) AS (
                  SELECT f.file_id FROM files f
-                  WHERE f.parent_id = ?1 AND f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                  WHERE f.parent_id = ?1 AND +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
                  UNION
-                 SELECT f.file_id FROM inside JOIN files f ON f.parent_id = inside.file_id
-                  WHERE f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
+                 SELECT f.file_id FROM inside CROSS JOIN files f ON f.parent_id = inside.file_id
+                  WHERE +f.namespace = 'my_files' AND NOT {MOVE_UNSENT}
              )
              DELETE FROM operation_queue
               WHERE kind = 'trash_file' AND op_id != ?2 AND file_id != ?1

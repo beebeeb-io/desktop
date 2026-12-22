@@ -48,9 +48,10 @@ impl StateDb {
     /// The person's own files that are on this PC by their rows, `limit` at a time, after `after` (a [`LocalFile::rowid`]).
     pub fn local_files_after(&self, after: i64, limit: usize) -> Result<Vec<LocalFile>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
+        // `+`: through `idx_status`, which gives the rowids in order; the namespace's index would read every row.
         conn.prepare_cached(
             "SELECT rowid, file_id, path, size_bytes FROM files
-              WHERE status = 'local' AND rowid > ?1 AND item_kind = 'file' AND namespace = 'my_files'
+              WHERE status = 'local' AND rowid > ?1 AND item_kind = 'file' AND +namespace = 'my_files'
               ORDER BY rowid LIMIT ?2",
         )?
         .query_map(params![after, limit as i64], |row| {
