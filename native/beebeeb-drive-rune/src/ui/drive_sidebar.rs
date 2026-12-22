@@ -164,7 +164,7 @@ pub fn drive_sidebar(s: &State, lit: Lit, standing: Standing, t: &Theme) -> El {
         };
         let words = match count {
             Some(Count::Pill(n)) => Some(format!("{n} waiting")),
-            Some(Count::Plain(n)) => Some(format!("{n} items")),
+            Some(Count::Plain(n)) => Some(crate::source::count_items(i64::from(n))),
             None => None,
         };
         let item = tree_item(
@@ -248,7 +248,8 @@ pub fn drive_sidebar(s: &State, lit: Lit, standing: Standing, t: &Theme) -> El {
     let offline = tree_item(
         offline,
         "Available offline",
-        c.available_offline.map(|n| format!("{n} items")),
+        c.available_offline
+            .map(|n| crate::source::count_items(i64::from(n))),
         offline_on,
     );
     let (history, offline) = if open {

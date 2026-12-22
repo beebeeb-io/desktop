@@ -249,6 +249,13 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn begin_opening(&self, _session: SessionGeneration, _file_id: &str) -> u64 {
         0
     }
+    /// [`Engine::viewer_opening_continues`]: the opening `opening` goes on from `earlier` with the person's edit still
+    /// in the window, so the saves of `earlier` are its own to replace. Never for a fresh open or Show theirs.
+    fn carry_saves(&self, _file_id: &str, _earlier: u64, _opening: u64) {}
+    /// [`Engine::viewer_discard_saves`]: Keep theirs, the refused saves of the opening `opening` go.
+    fn discard_saves(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Result<(), EditRefused> {
+        Ok(())
+    }
     /// [`Engine::save_office_for`], under the engine's opening `opening`. A worker's.
     fn save_office(
         &self,
@@ -260,7 +267,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<SaveEnd, EditRefused> {
         Err(EditRefused::Failed)
     }
-    /// [`Engine::save_office_copy_for`]. A worker's.
+    /// [`Engine::save_office_copy_for`], for the opening `opening` that answers. A worker's.
     fn save_office_copy(
         &self,
         _session: SessionGeneration,
@@ -268,6 +275,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _bytes: &zeroize::Zeroizing<Vec<u8>>,
         _device: &str,
         _hhmm: &str,
+        _opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
@@ -328,7 +336,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
         Err(beebeeb_engine::app::office_recovery::RecoveryRefused::NotSignedIn)
     }
-    /// [`Engine::save_text_copy_for`]. A worker's.
+    /// [`Engine::save_text_copy_for`], for the opening `opening` that answers. A worker's.
     fn save_copy(
         &self,
         _session: SessionGeneration,
@@ -336,6 +344,7 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _text: &str,
         _device: &str,
         _hhmm: &str,
+        _opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
@@ -664,12 +673,21 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         text: &str,
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
-        self.engine.save_text_copy_for(session, file_id, text, device, hhmm)
+        self.engine.save_text_copy_for(session, file_id, text, device, hhmm, opening)
     }
 
     fn begin_opening(&self, session: SessionGeneration, file_id: &str) -> u64 {
         self.engine.viewer_opening(session, file_id)
+    }
+
+    fn carry_saves(&self, file_id: &str, earlier: u64, opening: u64) {
+        self.engine.viewer_opening_continues(file_id, earlier, opening);
+    }
+
+    fn discard_saves(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Result<(), EditRefused> {
+        self.engine.viewer_discard_saves(session, file_id, opening)
     }
 
     fn save_office(
@@ -690,8 +708,9 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         bytes: &zeroize::Zeroizing<Vec<u8>>,
         device: &str,
         hhmm: &str,
+        opening: u64,
     ) -> Result<NewCopy, EditRefused> {
-        self.engine.save_office_copy_for(session, file_id, bytes, device, hhmm)
+        self.engine.save_office_copy_for(session, file_id, bytes, device, hhmm, opening)
     }
 
     fn create_office(
@@ -1742,6 +1761,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn discard_unsaved(&mut self, file_id: &str, how: &str) {
         self.office_discard_unsaved(file_id, how)
+    }
+
+    fn discard_refused(&mut self, file_id: &str) {
+        self.drop_refused_of_open(file_id)
     }
 
     fn recovery_pending(&self) -> Vec<(String, String)> {

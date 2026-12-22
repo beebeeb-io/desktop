@@ -44,6 +44,11 @@ impl StateDb {
     /// back: every row is as it was and the change is still queued. No claim can come between the decision and the
     /// move, since a claim waits for this transaction and then finds the change gone.
     ///
+    /// 0.9.3: a file that went to the Trash with its folder is not at its row's path any more (what is there may be
+    /// another file): its staged copy, the only one, goes to the Recycle Bin instead. So does that of a file whose
+    /// folder was restored and that was not put back at its place. When what is at the place cannot be told, nothing is
+    /// moved ([`CancelDone::NotMoved`]).
+    ///
     /// `recycle` runs while the write lock is held: it must be one move of one file, and must not touch this
     /// database. A commit that fails after the move leaves the change queued for a file in the Recycle Bin (the
     /// upload then stops on a missing file; nothing is lost).
@@ -59,14 +64,13 @@ impl StateDb {
             CancelNew::Ready { file_id } => file_id,
             left => return Ok(CancelDone::Left(left)),
         };
-        let rel: Option<String> = tx
-            .query_row("SELECT path FROM files WHERE file_id = ?1", params![file_id], |row| {
-                row.get(0)
-            })
+        let row: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT path, status = 'trashing' FROM files WHERE file_id = ?1",
+                params![file_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
-        let Some(path) = rel.as_deref().and_then(path_of) else {
-            return Ok(CancelDone::NoPath);
-        };
         let payload: Option<String> = tx
             .query_row(
                 "SELECT payload_path FROM operation_queue WHERE op_id = ?1",
@@ -75,6 +79,24 @@ impl StateDb {
             )
             .optional()?
             .flatten();
+        let copy = match row {
+            Some((_, true)) => payload.as_deref().map(PathBuf::from),
+            Some((rel, false)) => {
+                let staged = payload.as_deref().map(PathBuf::from).filter(|staged| staged.is_file());
+                match (path_of(&rel), staged) {
+                    (Some(place), Some(staged)) => match holds_the_copy(&tx, &rel, &file_id, &place)? {
+                        Some(true) => Some(place),
+                        Some(false) => Some(staged),
+                        None => return Ok(CancelDone::NotMoved),
+                    },
+                    (place, _) => place,
+                }
+            }
+            None => None,
+        };
+        let Some(path) = copy else {
+            return Ok(CancelDone::NoPath);
+        };
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
         tx.execute("DELETE FROM upload_resume WHERE op_id = ?1", params![op_id])?;
         if let Some(path) = payload {
@@ -104,8 +126,36 @@ pub enum CancelDone {
     Left(CancelNew),
     /// The file's row names no path that can be moved: nothing was changed.
     NoPath,
-    /// The move was refused: rolled back, every row is as it was.
+    /// The move was refused, or it cannot be told whose file is at the place: every row is as it was.
     NotMoved,
+}
+
+/// Whether the entry at `place` (the row's path `rel`) is the copy of `file_id`'s own upload. `None`: it cannot be
+/// told.
+fn holds_the_copy(conn: &Connection, rel: &str, file_id: &str, place: &Path) -> Result<Option<bool>> {
+    use crate::unknown_check::{EntryIdentity, entry_identity_at};
+    if std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(Some(false));
+    }
+    match entry_identity_at(place) {
+        EntryIdentity::Names(id) => Ok(Some(id == file_id)),
+        EntryIdentity::Unreadable => Ok(None),
+        EntryIdentity::NotPlaceholder | EntryIdentity::Nameless => {
+            // It names no item: it is this row's only while no other live item has the place or the folder's.
+            let rel = rel.trim_matches('/');
+            let folder = rel.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let shared: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files
+                                WHERE path IN (?1, '/' || ?1) AND file_id <> ?2 AND status <> 'trashing')
+                     OR (SELECT COUNT(*) FROM files
+                          WHERE ?3 <> '' AND path IN (?3, '/' || ?3) AND item_kind = 'folder'
+                            AND status <> 'trashing') > 1",
+                params![rel, file_id, folder],
+                |row| row.get(0),
+            )?;
+            Ok(if shared { None } else { Some(true) })
+        }
+    }
 }
 
 fn decide_conn(conn: &Connection, op_id: &str) -> Result<CancelNew> {

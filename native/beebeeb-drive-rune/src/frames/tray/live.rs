@@ -77,6 +77,9 @@ pub struct Local {
     pub conflicts: u32,
     /// Changes Beebeeb stopped retrying (out of attempts).
     pub gave_up: u32,
+    /// Saves refused because someone else saved first, waiting for the person's choice in Sync history. Not in
+    /// `gave_up`.
+    pub undecided: u32,
     /// Changes on this PC that are not sent yet.
     pub unsent: u32,
     /// Changes held back because the account is full.
@@ -214,6 +217,9 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
     }
     if local.gave_up > 0 || facts.report == Report::Failed {
         return Status::Stopped { files: local.gave_up };
+    }
+    if local.undecided > 0 {
+        return Status::NeedsChoice { files: local.undecided };
     }
     if local.conflicts > 0 {
         return Status::NeedsDecision { files: local.conflicts };

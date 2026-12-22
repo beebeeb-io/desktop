@@ -194,23 +194,15 @@ pub(crate) fn run_scan(
     let enabled_backup_keys: Option<std::collections::HashSet<String>> =
         crate::config::DesktopConfig::load_for(bridge.identity)
             .ok()
-            .map(|cfg| cfg.known_folder_backup.iter().cloned().collect());
+            .map(|cfg| cfg.backup_keys_of(bridge.db()).into_iter().collect());
     memo.backup_keys = enabled_backup_keys.clone();
 
     // `true` if `rel`-derived path belongs to a backup folder that is currently
     // DISABLED (so its mirrored-but-orphaned files must not be (re)enqueued).
-    let backup_disabled = |path: &std::path::Path| -> bool {
-        let Some(keys) = enabled_backup_keys.as_ref() else {
-            return false; // config unreadable → fail-open
-        };
-        match crate::engine_bridge::relative_db_path(sync_root, path)
-            .as_deref()
-            .and_then(crate::known_folder::backup_source_key_for_this_device)
-        {
-            Some(key) => !keys.contains(&key),
-            None => false, // not a backup path → never gated
-        }
-    };
+    let backup_disabled =
+        |path: &std::path::Path| -> bool { in_disabled_backup(enabled_backup_keys.as_ref(), sync_root, path) };
+    // 0.9.3: folders left as they are while a trash of their name waits: asked again next pass, no change names them.
+    let ask_again = std::cell::RefCell::new(Vec::<PathBuf>::new());
 
     let mut on_dir =
         // on_dir (PRE-ORDER, parents before children): scaffold a server vault
@@ -225,9 +217,9 @@ pub(crate) fn run_scan(
             // folder was minted by the engine from a server row, so it is never a new local folder, even while no
             // row is found at its path (the first pull still writing, a remote rename or a prune not reconciled
             // yet, a name that differs only in case). Only a plain folder, one made on this PC, is created.
-            let has_row = crate::engine_bridge::relative_db_path(sync_root, dir_path)
-                .is_some_and(|rel| matches!(bridge.db().get_file_by_path(&rel), Ok(Some(_))));
-            if !has_row && is_placeholder_dir(dir_path, stamp) {
+            let rel = crate::engine_bridge::relative_db_path(sync_root, dir_path);
+            let row = rel.as_deref().and_then(|rel| bridge.db().get_file_by_path(rel).ok().flatten());
+            if row.is_none() && is_placeholder_dir(dir_path, stamp) {
                 tracing::debug!("enumeration scan: a folder from the server (placeholder); not created again");
                 return;
             }
@@ -244,6 +236,16 @@ pub(crate) fn run_scan(
             if matches!(bridge.db().get_sync_cursor(), Ok(None)) {
                 // dc-166: a pass the feed does not ask for must come back for it.
                 owe_full.set(true);
+                return;
+            }
+            // 0.9.3: only a trashed folder has this name: a new folder is made, a leftover of the trashed one is not.
+            if row.is_some_and(|row| row.status == crate::state_db::FileStatus::Trashing) {
+                if bridge.folder_over_trashed(sync_root, dir_path, false).is_none()
+                    && (bridge.db().trash_list_owed().unwrap_or(false)
+                        || rel.is_some_and(|rel| bridge.trash_waits_at(&rel)))
+                {
+                    ask_again.borrow_mut().push(dir_path.to_path_buf());
+                }
                 return;
             }
             bridge.ensure_local_folder(sync_root, dir_path);
@@ -338,6 +340,7 @@ pub(crate) fn run_scan(
         Some(paths) => visit_paths(sync_root, paths, &mut on_dir, &mut on_file),
     }
     memo.visited = visited.get();
+    memo.retry.extend(ask_again.into_inner());
     memo.owe_full |= owe_full.get();
 
     if dispatched > 0 {
@@ -359,6 +362,32 @@ pub(crate) fn run_scan(
         skipped = memo.skipped,
         "enumeration scan: pass done"
     );
+}
+
+/// Whether `path` is in a backup folder that is not enabled now (`enabled`: the enabled ones; `None`: the settings
+/// could not be read, and nothing is taken as disabled).
+fn in_disabled_backup(
+    enabled: Option<&std::collections::HashSet<String>>,
+    sync_root: &std::path::Path,
+    path: &std::path::Path,
+) -> bool {
+    let Some(enabled) = enabled else {
+        return false; // config unreadable → fail-open
+    };
+    crate::engine_bridge::relative_db_path(sync_root, path)
+        .as_deref()
+        .and_then(crate::known_folder::backup_source_key_for_this_device)
+        // Not a backup path: never gated.
+        .is_some_and(|key| !enabled.contains(&key))
+}
+
+/// 0.9.3: whether a folder may be made at `path` for something new in it, outside a scan pass (which has read the
+/// enabled backup folders already).
+pub(crate) fn may_make_folder(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) -> bool {
+    let enabled = crate::config::DesktopConfig::load_for(bridge.identity)
+        .ok()
+        .map(|cfg| cfg.backup_keys_of(bridge.db()).into_iter().collect());
+    !in_disabled_backup(enabled.as_ref(), sync_root, path)
 }
 
 /// Classify a settled create/modify path through the one shared, parent-aware
@@ -396,11 +425,16 @@ pub enum ScanDispatch {
     NotQueued,
 }
 
-/// Win-32: whether a row at `file_path` is one deleted here that waits for the server's trash.
+/// Win-32: whether only rows of trashed items are at `file_path`.
 fn trashing_at(bridge: &EngineBridge, sync_root: &std::path::Path, file_path: &std::path::Path) -> bool {
     crate::engine_bridge::relative_db_path(sync_root, file_path)
         .and_then(|rel| bridge.db().file_rows_at_path(&rel).ok())
-        .is_some_and(|rows| rows.iter().any(|row| row.status == crate::state_db::FileStatus::Trashing))
+        .is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| row.status == crate::state_db::FileStatus::Trashing)
+        })
 }
 
 /// Classify `path` and, if it survives the feedback filters (a genuinely-new
@@ -423,7 +457,14 @@ pub fn dispatch_local_create_verdict(
     path: &std::path::Path,
     source: &'static str,
 ) -> ScanDispatch {
-    let target = match bridge.classify_local_path_verdict(sync_root, path) {
+    let mut verdict = bridge.classify_local_path_verdict(sync_root, path);
+    // 0.9.3: a new file in a folder that only a trashed one has the name of: its folder first.
+    if matches!(verdict, LocalPathVerdict::Skip)
+        && bridge.make_folders_for_new_file(sync_root, path, &|dir| may_make_folder(bridge, sync_root, dir))
+    {
+        verdict = bridge.classify_local_path_verdict(sync_root, path);
+    }
+    let target = match verdict {
         LocalPathVerdict::Write(target) => target,
         LocalPathVerdict::Settled => return ScanDispatch::Settled,
         LocalPathVerdict::Skip => return ScanDispatch::NotQueued,
@@ -497,7 +538,7 @@ pub fn dispatch_local_create_verdict(
 /// to propagate.
 #[cfg(test)]
 pub(crate) async fn handle_delete(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) {
-    handle_delete_with(bridge, sync_root, path, ProtectionCheck::Check).await;
+    handle_delete_with(bridge, sync_root, path, None, ProtectionCheck::Check).await;
 }
 
 /// LD-0113: whether a delete or rename that already happened is checked against the protection rule.
@@ -519,6 +560,7 @@ pub(crate) async fn handle_delete_with(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
     path: &std::path::Path,
+    identity: Option<&str>,
     check: ProtectionCheck,
 ) {
     // Engine-internal deletes (state.db churn, lock file) must never propagate.
@@ -536,58 +578,245 @@ pub(crate) async fn handle_delete_with(
         restore_protected(bridge, sync_root, &rel, &words);
         return;
     }
+    let entry = match event_row(bridge, sync_root, &rel, identity, None, check) {
+        Ok(Some(entry)) => entry,
+        // An untracked local file removed, or a leftover of an item that is in the Trash or elsewhere already:
+        // nothing to propagate.
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "upload driver: delete DB lookup failed; skipping");
+            return;
+        }
+    };
     // Task 2204 S0.4: a safe save renamed the original away, put the new bytes at its name and
     // now deletes the renamed file. While that rename is unsent, it folds back: the row returns
     // to the vacated path and the new bytes there are an edit of the original. A file that was
     // only renamed then deleted (nothing at the vacated path), or a vacated path another tracked
     // file holds (a manual swap), is a delete as before.
-    if let Ok(Some(entry)) = bridge.db().get_file_by_path(&rel)
-        && let Ok(Some(vacated)) = bridge.db().pending_local_rename_vacated(&entry.file_id)
+    if let Ok(Some(vacated)) = bridge.db().pending_local_rename_vacated(&entry.file_id)
         && let Ok(vacated_on_disk) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &vacated)
         && vacated_on_disk.is_file()
         // Review-155 P1-B: only onto a row that can take the new bytes as an edit (a synced file
         // with a known base); a file synced before task 1640 (unknown content) or not on this PC
         // keeps the delete, and its new bytes upload as a new file once the rename is sent.
-        && entry.status == crate::state_db::FileStatus::Local
-        && matches!(
-            crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
-            Ok(crate::engine_bridge::SyncFolderContent::Agreed
-                | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
-        )
+        // 0.9.3: or one whose upload is still queued (a second save, offline): its landing gives the
+        // base, and the new bytes are looked at again then.
+        && match entry.status {
+            crate::state_db::FileStatus::Local => matches!(
+                crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
+                Ok(crate::engine_bridge::SyncFolderContent::Agreed
+                    | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
+            ),
+            // `Error`: an attempt failed and the upload waits for the next one.
+            crate::state_db::FileStatus::Uploading | crate::state_db::FileStatus::Error => {
+                bridge.db().has_waiting_upload(&entry.file_id).unwrap_or(false)
+            }
+            _ => false,
+        }
         && bridge.db().fold_local_rename(&entry.file_id, &vacated).unwrap_or(false)
     {
         tracing::info!("upload driver: a safe save kept the file (rename folded back)");
         handle_settled_path(bridge, sync_root, &vacated_on_disk);
         return;
     }
-    match bridge.db().get_file_by_path(&rel) {
-        // The drive rule was applied above (or skipped on purpose for the engine's own change).
-        Ok(Some(entry)) => match bridge.queue_finder_delete_decided(&entry.file_id) {
-            Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
-                // CRITICAL (task 0802): mark the row `Trashing` so the Windows
-                // placeholder seeder (`populate_placeholders`, which only mints
-                // for `CloudOnly`) does NOT re-create the on-disk placeholder
-                // the user just deleted before the queued TrashFile op
-                // round-trips. The TrashFile op deletes this row on success; a
-                // permanent trash failure leaves it `Trashing` (recoverable —
-                // the file still exists on the server) rather than reappearing.
-                if let Err(e) = bridge
-                    .db()
-                    .set_status(&entry.file_id, crate::state_db::FileStatus::Trashing)
-                {
-                    tracing::warn!(error = %e, "upload driver: could not mark row trashing after local delete");
-                }
-                tracing::info!(op_id = %op_id, "upload driver: queued server delete for locally-removed file");
+    if original_of_a_save(bridge, path, &entry) {
+        tracing::info!("upload driver: a safe save kept the file (its rename is not sent)");
+        return;
+    }
+    // The drive rule was applied above (or skipped on purpose for the engine's own change).
+    match bridge.queue_finder_delete_decided(&entry.file_id) {
+        Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
+            // CRITICAL (task 0802): mark the row `Trashing` so the Windows
+            // placeholder seeder (`populate_placeholders`, which only mints
+            // for `CloudOnly`) does NOT re-create the on-disk placeholder
+            // the user just deleted before the queued TrashFile op
+            // round-trips. The row stays `Trashing` while the item is in the
+            // Trash; a permanent trash failure leaves it so too (recoverable —
+            // the file still exists on the server) rather than reappearing.
+            // 0.9.3: with everything in it, as the server's trash takes it: a
+            // child left live here would answer for a file of a new folder of
+            // this name.
+            if let Err(e) = bridge.db().mark_subtree_trashing(&entry.file_id) {
+                tracing::warn!(error = %e, "upload driver: could not mark row trashing after local delete");
             }
-            Ok(FinderWriteOutcome::Ignored { .. }) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "upload driver: failed to queue server delete");
-            }
-        },
-        Ok(None) => { /* untracked local file removed — nothing to propagate */ }
-        Err(e) => {
-            tracing::warn!(error = %e, "upload driver: delete DB lookup failed; skipping");
+            tracing::info!(op_id = %op_id, "upload driver: queued server delete for locally-removed file");
         }
+        Ok(FinderWriteOutcome::Ignored { .. }) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "upload driver: failed to queue server delete");
+        }
+    }
+}
+
+/// 0.9.3: the same save in a folder renamed here and not pulled yet. The rows still have the folder's old path, so the
+/// rename moved no row and nothing folds back: whether `entry`, deleted at `path`, is an original that a program renamed
+/// away, with a file that is new here under the name it had. The original is kept then, and that rename is not sent.
+fn original_of_a_save(bridge: &EngineBridge, path: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+    use crate::unknown_check::EntryIdentity;
+    let db = bridge.db();
+    let (Some(dir), Some(gone), Ok(renames)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+        db.queued_plain_renames(&entry.file_id),
+    ) else {
+        return false;
+    };
+    let Some(((op_id, _), earlier)) = renames.split_last().filter(|((_, name), _)| name == gone) else {
+        return false;
+    };
+    let before = match earlier.last() {
+        Some((_, name)) => name.as_str(),
+        None => entry.path.trim_matches('/').rsplit('/').next().unwrap_or_default(),
+    };
+    let new_bytes = dir.join(before);
+    if entry.is_dir() || !new_bytes.is_file() {
+        return false;
+    }
+    let is_new = match crate::unknown_check::entry_identity_at(&new_bytes) {
+        EntryIdentity::NotPlaceholder => true,
+        // Queued as a new file already. Another item of the account there is a swap of two names: a delete.
+        EntryIdentity::Names(id) => matches!(db.get_file(&id), Ok(Some(row)) if row.remote_updated_at <= 0),
+        EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
+    };
+    is_new && db.drop_unsent_rename(op_id).is_ok()
+}
+
+/// 0.9.3: the row a delete or a rename of the entry that was at `rel` is about. `identity` is the file id the entry's
+/// placeholder names, as the event carried it; `renamed_to` where a rename put it (`None`: a delete). `None`: no item of
+/// the account, or it is not certain which one; nothing is sent then.
+///
+/// Without an identity (a plain file or folder) it is the live row at `rel`. With one it is that item, and never
+/// another one at the same path: an item in the Trash is not trashed or renamed again. An entry that was not where its
+/// item's row says is the item only when this PC moved it there and the server does not know yet ([`moved_here_to`]);
+/// else it was left behind when the item was moved elsewhere, and is nobody's. A name that is never sent (Word's
+/// `~WRL0001.tmp`) is where a program puts the original while it saves: see [`left_a_name_never_sent`].
+fn event_row(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    rel: &str,
+    identity: Option<&str>,
+    renamed_to: Option<&std::path::Path>,
+    check: ProtectionCheck,
+) -> Result<Option<crate::state_db::FileEntry>, rusqlite::Error> {
+    use crate::state_db::FileStatus;
+    use crate::unknown_check::EntryIdentity;
+    let db = bridge.db();
+    let live = |row: &crate::state_db::FileEntry| row.status != FileStatus::Trashing;
+    let live_at_rel = || -> Result<Vec<_>, rusqlite::Error> {
+        Ok(db.file_rows_at_path(rel)?.into_iter().filter(live).collect::<Vec<_>>())
+    };
+    let Some(identity) = identity else {
+        let mut rows = live_at_rel()?;
+        if rows.len() > 1 {
+            // The entry of an item that is only online is a placeholder that names it.
+            rows.retain(|row| row.status != FileStatus::CloudOnly);
+        }
+        return Ok(rows.pop().filter(|_| rows.is_empty()));
+    };
+    let id = item_id_of(db, identity)?;
+    let named = db.get_file(&id)?;
+    // An id that nothing here knows: up to 0.8.20 a file sent from this PC could keep a throwaway id. The one live file at
+    // its path is the item then, as up to 0.9.2, also when only its placeholder is left here. An item in the Trash has its row, and one known under another
+    // id has that id; neither gets here. Nor does the original of a kept copy: its item is gone.
+    if named.is_none() && id == identity && !db.is_kept_original(rel)? {
+        let mut files = live_at_rel()?;
+        if let Some(file) = files.pop().filter(|_| files.is_empty())
+            && !file.is_dir()
+        {
+            return Ok(Some(file));
+        }
+    }
+    let Some(row) = named.filter(live) else {
+        // A folder can keep a trashed folder's identity while a live one has its place (populate.rs finds the name
+        // taken; a failed revert). Once something of the live folder was put in it on this PC, or the app renames it,
+        // it is the live one. Never for a file: its bytes are the trashed item's.
+        let mut folders = live_at_rel()?;
+        folders.retain(|row| row.is_dir());
+        if let Some(folder) = folders.pop().filter(|_| folders.is_empty())
+            && ((renamed_to.is_some() && check == ProtectionCheck::Skip) || db.has_items_put_in(&folder.file_id)?)
+        {
+            return Ok(Some(folder));
+        }
+        tracing::debug!("upload driver: a change of a leftover entry; its item is in the Trash or gone");
+        return Ok(None);
+    };
+    if same_place(&row.path, rel) {
+        return Ok(Some(row));
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) {
+        renamed_to.is_some_and(|to| left_a_name_never_sent(bridge, sync_root, &row, to))
+    } else {
+        moved_here_to(db, &row, rel)?
+            && !EngineBridge::placeholder_path_under(sync_root, &row.path).is_some_and(|place| {
+                matches!(crate::unknown_check::entry_identity_at(&place), EntryIdentity::Names(id) if id == identity)
+            })
+    };
+    if !is_the_item {
+        tracing::debug!("upload driver: a change of a leftover entry; its item is at another place already");
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// The file id the identity of a placeholder stands for now: itself, or the server's id of an upload that landed while
+/// the placeholder still names the id it was queued under.
+fn item_id_of(db: &crate::state_db::StateDb, identity: &str) -> Result<String, rusqlite::Error> {
+    if let Some(server_id) = db.resolve_alias(identity)? {
+        return Ok(server_id);
+    }
+    if db.get_file(identity)?.is_none()
+        && let Some(landed) = db.upload_finalizations()?.into_iter().find(|landed| landed.local_file_id == identity)
+    {
+        return Ok(landed.server_file_id);
+    }
+    Ok(identity.to_string())
+}
+
+/// Whether two stored paths are one place in the sync folder (Windows reads names whatever their case).
+fn same_place(a: &str, b: &str) -> bool {
+    a.trim_matches('/').to_lowercase() == b.trim_matches('/').to_lowercase()
+}
+
+/// Whether a rename or move made here, still in the queue, of `row`'s item or of a folder it is in is what brought it
+/// to `rel`: the row follows once that is sent and pulled.
+fn moved_here_to(
+    db: &crate::state_db::StateDb,
+    row: &crate::state_db::FileEntry,
+    rel: &str,
+) -> Result<bool, rusqlite::Error> {
+    let (was, now) = (row.path.trim_matches('/').to_lowercase(), rel.trim_matches('/').to_lowercase());
+    Ok(db.queued_moves_at_or_above(&row.file_id)?.iter().any(|(path, new_name)| {
+        // What is below the moved item keeps its place in it.
+        was.strip_prefix(path.trim_matches('/').to_lowercase().as_str())
+            .filter(|below| below.is_empty() || below.starts_with('/'))
+            .and_then(|below| now.strip_suffix(below))
+            .is_some_and(|moved| moved.rsplit('/').next() == Some(new_name.to_lowercase().as_str()))
+    }))
+}
+
+/// `row`'s entry had a name that is never sent, and is renamed to `to`: whether the item takes that name. Not when it
+/// goes back to its own name, and not while something else is at its place: that is a program's save, and those bytes
+/// are an edit of the item. Another item's placeholder there is a swap of two names.
+fn left_a_name_never_sent(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    row: &crate::state_db::FileEntry,
+    to: &std::path::Path,
+) -> bool {
+    use crate::unknown_check::EntryIdentity;
+    if crate::engine_bridge::relative_db_path(sync_root, to).is_some_and(|to| same_place(&row.path, &to)) {
+        return false;
+    }
+    let Some(place) = EngineBridge::placeholder_path_under(sync_root, &row.path) else {
+        return false;
+    };
+    match std::fs::symlink_metadata(&place) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(_) => match crate::unknown_check::entry_identity_at(&place) {
+            EntryIdentity::Names(other) => item_id_of(bridge.db(), &other).is_ok_and(|other| other != row.file_id),
+            _ => false,
+        },
     }
 }
 
@@ -603,7 +832,7 @@ pub async fn handle_rename(
     source: &std::path::Path,
     target: &std::path::Path,
 ) {
-    handle_rename_with(bridge, sync_root, source, target, ProtectionCheck::Check).await;
+    handle_rename_with(bridge, sync_root, source, target, None, ProtectionCheck::Check).await;
 }
 
 /// [`handle_rename`], with the LD-0113 check as told.
@@ -612,6 +841,7 @@ pub async fn handle_rename_with(
     sync_root: &std::path::Path,
     source: &std::path::Path,
     target: &std::path::Path,
+    identity: Option<&str>,
     check: ProtectionCheck,
 ) {
     // A rename whose target is engine-internal (or whose source was) is not a
@@ -653,7 +883,7 @@ pub async fn handle_rename_with(
         // to be uploaded as a new item (self-review, 2026-11-06).
         tracing::warn!("protected item: it could not be put back; the change is sent as made");
     }
-    let existing = match bridge.db().get_file_by_path(&source_rel) {
+    let existing = match event_row(bridge, sync_root, &source_rel, identity, Some(target), check) {
         Ok(Some(entry)) => entry,
         // Source not tracked. The rename may have brought an untracked local
         // file to a new name — classify the TARGET as a possible new upload
@@ -675,6 +905,11 @@ pub async fn handle_rename_with(
         return;
     }
 
+    // 0.9.3: moved into a folder that only a trashed one has the name of: that folder is a new one.
+    if bridge.parent_folder_of(sync_root, target) == crate::engine_bridge::ParentFolder::Trashed {
+        bridge.make_folders_above(sync_root, target, &|dir| may_make_folder(bridge, sync_root, dir));
+    }
+
     // Resolve the NEW parent folder id from the target's parent directory. The
     // classifier's parent resolver is reused so move-into-subfolder gets the
     // right server parent. Spec §7.2 (final review): "the root" and "not found"
@@ -694,7 +929,11 @@ pub async fn handle_rename_with(
     // a new file. A folder (its descendants would move too), a replace, and an unresolved
     // parent keep the old behaviour: the row is re-keyed by the pull after the op lands.
     let rekey_to = crate::engine_bridge::relative_db_path(sync_root, target).filter(|target_rel| {
-        !existing.is_dir() && resolved_parent.is_some() && matches!(bridge.db().get_file_by_path(target_rel), Ok(None))
+        !existing.is_dir()
+            && resolved_parent.is_some()
+            // A trashed item's name is free.
+            && matches!(bridge.db().get_file_by_path(target_rel),
+                Ok(row) if row.as_ref().is_none_or(|row| row.status == crate::state_db::FileStatus::Trashing))
     });
 
     let modify = crate::engine_bridge::FinderWriteTarget {
@@ -778,5 +1017,6 @@ mod tests {
 
     mod scan;
     mod suppression;
+    mod trashed_names;
     mod walk;
 }

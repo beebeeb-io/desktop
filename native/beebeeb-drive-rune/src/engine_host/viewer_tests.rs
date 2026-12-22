@@ -420,6 +420,7 @@ impl ViewerEngine for Fake {
         text: &str,
         _: &str,
         _: &str,
+        _: u64,
     ) -> Result<NewCopy, EditRefused> {
         self.hold();
         let mut s = self.s();

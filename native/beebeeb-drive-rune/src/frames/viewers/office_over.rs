@@ -372,6 +372,7 @@ impl Ui {
     /// the page's caret, the sheet's current cell, the slide (RC2-11), never the ribbon's search. The About card
     /// hands it back to the status line's About itself (its `focus_return`).
     pub fn office_close_over(&mut self) {
+        self.note_refusal_seen();
         let was = self.office.over.take();
         if !matches!(was, Some(Over::Licence)) {
             self.office_focus_document();
@@ -717,6 +718,7 @@ pub(super) fn discard_changes(s: &mut State) {
         && ui.office.edit.is_some()
     {
         ui.office_discard_draft("prompt");
+        ui.discard_refused();
         if let Some(edit) = ui.office.edit.as_mut() {
             save::dropped(edit);
         }

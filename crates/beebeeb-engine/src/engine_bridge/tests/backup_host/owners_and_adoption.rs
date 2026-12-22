@@ -83,6 +83,7 @@ async fn a_stop_of_every_backup_turns_off_the_bound_accounts_switches_alone() {
                 ["custom:Recipes", "custom:Drafts"],
                 "only the owner's switches turned off"
             );
+            assert!(switched().is_empty(), "the owner's own, Pictures included, are all off");
             let stopped: Vec<String> = stops(&fx.bridge).into_iter().map(|(key, _)| key).collect();
             assert_eq!(stopped, ["custom:Letters", "pictures"]);
         })
@@ -117,9 +118,10 @@ async fn the_reconcile_turns_off_the_bound_accounts_stopped_switches_alone() {
             assert_eq!(stopped, keys, "the owner's stop rows, read as they are");
             assert_eq!(
                 settings().known_folder_backup,
-                ["pictures", "custom:Recipes", "custom:Drafts"],
+                ["custom:Recipes", "custom:Drafts"],
                 "the owner's stopped switch turned off, the other account's kept"
             );
+            assert_eq!(switched(), ["pictures"], "the owner's switch with no stop stays");
         })
         .await;
 }

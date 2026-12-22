@@ -40,6 +40,7 @@ impl EngineBridge {
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
+            superseded: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             seams: Seams::default(),
         }
@@ -133,6 +134,28 @@ impl EngineBridge {
     pub(crate) fn with_chain_after(mut self, chain: crate::write_token::ChainAfter) -> Self {
         self.chain_after = chain;
         self
+    }
+
+    /// The content write this bridge queues next replaces these saves of `file_id`, the window's own
+    /// ([`crate::state_db::Superseded`]); for a copy made next to the file, `file_id` is the original.
+    pub(crate) fn with_superseded(mut self, file_id: &str, op_ids: Vec<String>) -> Self {
+        self.superseded = (file_id.to_string(), op_ids);
+        self
+    }
+
+    /// What [`Self::with_superseded`] named, as the accept takes it.
+    pub(super) fn superseded(&self) -> crate::state_db::Superseded<'_> {
+        crate::state_db::Superseded {
+            file_id: &self.superseded.0,
+            op_ids: &self.superseded.1,
+        }
+    }
+
+    /// Unlink the staged copies an accept released (they are already marked in the journal).
+    pub(super) fn unlink_released(&self, released: &[String]) {
+        for path in released {
+            crate::staged_payload::remove_or_log(&self.db, std::path::Path::new(path));
+        }
     }
 
     /// Share the account's resume and pass requests (spec D11; review P2). [`crate::runner`]'s `run` passes the same
@@ -354,6 +377,48 @@ impl EngineBridge {
         })
     }
 
+    /// A save of `file_id` was refused because the file moved on. The pull passes over a file with a queued write, so
+    /// the version that refused it is asked for here: the person's choices need it. `false`: the server gave no answer.
+    async fn learn_refusing_version(&self, file_id: &str) -> bool {
+        let Ok(meta) = self.api.get_file(file_id).await else {
+            return false;
+        };
+        if let Some(version) = meta["download_version"]["version_number"].as_i64() {
+            let size = meta["size_bytes"].as_i64().unwrap_or(0);
+            match self.db.apply_snapshot_version(file_id, version, size, false) {
+                // Finder shows the new state with the next signal.
+                #[cfg(target_os = "macos")]
+                Ok(crate::state_db::SnapshotVersion::Raised { .. }) => {
+                    crate::runner::owe_working_set_signal(&[file_id.to_string()]);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "a refused save: the newer version could not be recorded"),
+            }
+        }
+        true
+    }
+
+    /// [`Self::learn_refusing_version`] for the refused saves still without it: parked by an earlier build, or the
+    /// request failed. Stops when the server does not answer a few times.
+    pub(crate) async fn learn_refusing_versions(&self) {
+        let files = match self.db.refused_saves_without_newer_version() {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(%error, "a refused save: the list could not be read");
+                return;
+            }
+        };
+        let mut unanswered = 0;
+        for file_id in files {
+            if self.is_stopping() || unanswered == 3 {
+                return;
+            }
+            if !self.learn_refusing_version(&file_id).await {
+                unanswered += 1;
+            }
+        }
+    }
+
     async fn process_due(&self, sync_root: &Path, now: i64, backups: bool) -> anyhow::Result<TransferLoopOutcome> {
         let mut outcome = TransferLoopOutcome {
             completed_op_ids: Vec::new(),
@@ -534,6 +599,11 @@ impl EngineBridge {
                         crate::api_client::InitConflictClass::StaleBase,
                         true,
                     );
+                    if claimed.write.is_some()
+                        && let Some(file_id) = op.file_id.as_deref()
+                    {
+                        self.learn_refusing_version(file_id).await;
+                    }
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
@@ -552,6 +622,24 @@ impl EngineBridge {
                         continue;
                     }
                     tracing::warn!(op_id = %op.op_id, "backup: the server refused a backup write as protected; dropped");
+                    outcome.retried_op_ids.push(op.op_id);
+                }
+                // 0.9.3: its folder is in the Trash, so it was not sent: no attempt is of use until that changes. It
+                // stops as given up; `repair_ops_under_trashed` makes it due again.
+                Err(error) if engine_cause::<FolderInTrash>(&error).is_some() => {
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.max_attempts,
+                        now,
+                        Some(&error.to_string()),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    self.abandon_upload_after_give_up(&op).await;
+                    tracing::info!(op_id = %op.op_id, "a queued change stopped: its folder is in the Trash");
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
@@ -653,12 +741,17 @@ impl EngineBridge {
                                 log_refused_upload(&op, attempts, class, false);
                             }
                             let next_retry_at = now.saturating_add(retry_delay_seconds(attempts));
+                            let why = if engine_cause::<crate::api_client::ParentTrashed>(&error).is_some() {
+                                "the server refused it (409): the folder is in the Trash".to_string()
+                            } else {
+                                error.to_string()
+                            };
                             if !self.db.record_attempt_claimed(
                                 &op.op_id,
                                 &claimed.claim_id,
                                 attempts,
                                 next_retry_at,
-                                Some(&error.to_string()),
+                                Some(&why),
                             )? {
                                 log_queue_state_moved(&op.op_id, "attempt");
                                 continue;
@@ -790,6 +883,9 @@ impl EngineBridge {
         // LD-0113: a backup op runs the backup uploader only (`backup_upload.rs`).
         if claimed.origin == crate::state_db::OpOrigin::Backup {
             return self.upload_backup(claimed, post_complete_errors).await;
+        }
+        if claimed.write.is_none() && self.stops_under_trashed(op)? {
+            return Err(anyhow::Error::new(FolderInTrash).into());
         }
         match op.kind {
             OperationKind::PinTree => Ok(OpDone::Remove { release: None }),

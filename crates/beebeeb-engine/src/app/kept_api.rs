@@ -142,6 +142,8 @@ pub const SHARED_PLACE: &str = "another item here has the same name on this comp
 /// The entry at the item's place on this computer is another item's whose name differs only by letter case, on a
 /// volume that compares names without case (`drive_v2::case_place`).
 pub const SHARED_PLACE_BUT_CASE: &str = "another item here has the same name but for capital letters on this computer";
+/// This system allows no file with the item's name (`drive_v2::case_place`): nothing of it can be kept.
+pub const NAME_NOT_ALLOWED: &str = "this computer does not allow a file with this name";
 /// The pin change was refused or failed.
 const NOT_CHANGED: &str = "could not change what is kept on this computer";
 
@@ -163,6 +165,7 @@ fn pin(
             Ok(None) => {}
             Ok(Some(Clash::SameName)) => return Err(SHARED_PLACE.to_string()),
             Ok(Some(Clash::Case)) => return Err(SHARED_PLACE_BUT_CASE.to_string()),
+            Ok(Some(Clash::NotAllowed)) => return Err(NAME_NOT_ALLOWED.to_string()),
             // Whose the entry is could not be read: nothing is changed.
             Err(_) => return Err(NOT_CHANGED.to_string()),
         }

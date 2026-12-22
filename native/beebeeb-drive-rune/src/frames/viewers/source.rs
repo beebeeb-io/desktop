@@ -846,6 +846,9 @@ pub trait ViewerSource {
     fn discard_unsaved(&mut self, file_id: &str, _how: &str) {
         self.discard_recovery(file_id);
     }
+    /// The person saw that a save of this file was refused (someone else saved first) and chose to drop the edit: the
+    /// refused saves of this opening are not kept for another answer.
+    fn discard_refused(&mut self, _file_id: &str) {}
     /// The account's files with a kept editing, newest first: the file's id and the editing's time ("14:32"). For the
     /// notice after unlock.
     fn recovery_pending(&self) -> Vec<(String, String)> {

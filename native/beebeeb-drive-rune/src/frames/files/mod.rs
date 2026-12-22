@@ -240,6 +240,10 @@ impl Toast {
                 concat!(" Another item here has the same name except for capital letters. Rename one on the web to use it on \
                  ", beebeeb_engine::device_word!(), ".")
             }
+            ActionError::NameNotAllowed => {
+                concat!(" Windows doesn't allow this name, or the name of a folder it is in. Rename that one to use it on \
+                 ", beebeeb_engine::device_word!(), ".")
+            }
             _ => "",
         };
         format!("Couldn't {}.{fix}", action.words())

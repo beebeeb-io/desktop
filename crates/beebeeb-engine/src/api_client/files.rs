@@ -280,7 +280,7 @@ impl ApiClient {
     pub async fn trash_file(&self, file_id: &str) -> anyhow::Result<serde_json::Value> {
         let url = self.file_url(FileId::new(file_id));
         let resp = self.send_paced(&self.client, || self.client.delete(&url)).await?;
-        let resp = protected_folder_response(resp).await?;
+        let resp = typed_refusal_response(resp).await?;
         Ok(resp.json().await?)
     }
 
@@ -290,7 +290,7 @@ impl ApiClient {
     pub async fn trash_file_sent(&self, file_id: &str) -> anyhow::Result<()> {
         let url = self.file_url(FileId::new(file_id));
         let resp = self.send_paced(&self.client, || self.client.delete(&url)).await?;
-        protected_folder_response(resp).await?;
+        typed_refusal_response(resp).await?;
         Ok(())
     }
 
@@ -384,7 +384,7 @@ impl ApiClient {
             })
             .await?;
         // LD-0113: a rename or move of the Backups root is a [`ProtectedFolderRefused`].
-        let resp = protected_folder_response(resp).await?;
+        let resp = typed_refusal_response(resp).await?;
         Ok(resp.json().await?)
     }
 
@@ -404,8 +404,7 @@ impl ApiClient {
         let url = self.url("/api/v1/files/folder");
         let resp = self
             .send_paced(&self.client, || self.client.post(&url).json(&body))
-            .await?
-            .error_for_status()?;
-        Ok(resp.json().await?)
+            .await?;
+        Ok(typed_refusal_response(resp).await?.json().await?)
     }
 }

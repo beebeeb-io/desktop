@@ -99,6 +99,9 @@ pub struct EngineBridge {
     /// Which queued write of a file a content modify may be queued after ([`Self::chained_after`]): any, unless the
     /// caller says otherwise (the viewer's save: its own opening's only).
     chain_after: crate::write_token::ChainAfter,
+    /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
+    /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
+    superseded: (String, Vec<String>),
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }
@@ -123,6 +126,15 @@ pub(crate) use finder_edit::is_sealed_office;
 mod hydrate;
 mod local_classify;
 mod local_layout;
+mod trashed_place;
+pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
+#[cfg(target_os = "windows")]
+pub(crate) use trashed_place::restore_in_place;
+#[cfg(target_os = "windows")]
+use trashed_place::{put_back_unsent, remove_older_leftovers};
+mod parent_trashed;
+use parent_trashed::FolderInTrash;
+pub use parent_trashed::StrandedOps;
 mod operations;
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.
@@ -315,12 +327,14 @@ mod tests {
     mod upgrade_from_0_8_25;
     // Task 2407 (core 2404): each sync-folder site takes its conflict path on an 8.3 alias (stubbed check; Windows: real names).
     mod name_alias_2407;
+    mod trashed_entries;
     #[cfg(windows)]
     mod name_alias_2407_windows;
     // Task 2530: the ways out of a parked upload beyond the stale base.
     mod parked_exit;
     // Task 2409: Try again on a change that failed.
     mod unsent_retry;
+    mod parent_trashed;
     // Chunk lanes: a chunk that fails twice is sent again by its lane; the session completes whole.
     mod chunk_lanes;
 

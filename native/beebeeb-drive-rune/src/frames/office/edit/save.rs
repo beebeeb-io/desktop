@@ -60,6 +60,7 @@ pub fn landed(edit: &mut EditUi, sent: &Sent) {
     edit.saving = false;
     edit.queued = None;
     edit.uploading = false;
+    edit.refusal_seen = false;
 }
 
 /// The save of `sent` is kept on this PC only: nothing is unsaved, but it is not a version yet.
@@ -92,6 +93,7 @@ pub fn dropped(edit: &mut EditUi) {
     edit.saved_revision = edit.revision;
     edit.saved_content = edit.content;
     edit.saving = false;
+    edit.refusal_seen = false;
 }
 
 /// What became of `sent`: the engine's answer if it came ([`Sent::answer`]), else a moved version (or another

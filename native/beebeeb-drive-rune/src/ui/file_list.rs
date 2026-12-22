@@ -305,8 +305,13 @@ pub fn file_row(i: usize, item: &DriveItem, selected: bool, fit: Fit, t: &Theme)
 
     let size_text = if item.is_folder {
         // The protected Backups root lists devices, not items (board: "4 devices").
-        let unit = if item.is_protected { "devices" } else { "items" };
-        item.child_count.map(|c| format!("{c} {unit}")).unwrap_or_default()
+        item.child_count
+            .map(|n| match (item.is_protected, n) {
+                (true, 1) => "1 device".to_string(),
+                (true, n) => format!("{n} devices"),
+                (false, n) => crate::source::count_items(n),
+            })
+            .unwrap_or_default()
     } else {
         item.size.map(crate::source::format_size).unwrap_or_default()
     };

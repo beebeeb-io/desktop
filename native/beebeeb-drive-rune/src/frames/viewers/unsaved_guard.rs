@@ -173,6 +173,9 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if !holds(s) {
         return false;
     }
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        ui.note_refusal_seen();
+    }
     // A quit takes another question's place: its answer must quit, not start an update or sign out.
     if s.viewer.leave.as_ref().is_none_or(|l| l.then == Then::Update || (then == Then::Quit && l.then != Then::Quit)) {
         s.viewer.leave = Some(Leave {
@@ -225,10 +228,13 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
 /// The update goes on in this app, so what is dropped leaves the editor now: the text's edit ends, an office
 /// document's kept draft is deleted and the document closes.
 fn drop_edits(s: &mut State) {
-    if let Some(ui) = s.viewer.ui.as_mut()
-        && ui.dirty()
-    {
-        ui.discard();
+    if let Some(ui) = s.viewer.ui.as_mut() {
+        // A refused save the person saw goes as on a quit; `discard` and `discard_changes` below take it with them.
+        if ui.dirty() {
+            ui.discard();
+        } else if ui.office.edit.is_none() {
+            ui.discard_refused();
+        }
     }
     if s.viewer.ui.as_ref().is_some_and(|ui| ui.office.edit.is_some()) {
         super::office_over::discard_changes(s);
@@ -239,6 +245,8 @@ fn on_discard(s: &mut State, tx: &mut Tx) {
     if let Some(then) = s.viewer.leave.as_ref().map(|l| l.then) {
         if then == Then::Update {
             drop_edits(s);
+            // The update ends this process: what was dropped is out of the queue before.
+            crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
             proceed(s, tx, then, true);
             return;
         }
@@ -252,7 +260,10 @@ fn on_discard(s: &mut State, tx: &mut Tx) {
         };
         if let Some(ui) = s.viewer.ui.as_mut() {
             ui.office_discard_draft(how);
+            ui.discard_refused();
         }
+        // Before the session or the process ends.
+        crate::engine_host::viewer::viewer_office::wait_for_dropped_saves();
         proceed(s, tx, then, true);
     }
 }

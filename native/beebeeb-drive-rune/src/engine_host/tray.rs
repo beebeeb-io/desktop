@@ -21,7 +21,7 @@ use beebeeb_engine::backup_protect::BackupsTree;
 use beebeeb_engine::drive_v2::model as drive_model;
 use beebeeb_engine::engine_status::{EngineStatusView, REASON_AUTH, REASON_ENGINE_ERROR};
 use beebeeb_engine::signin::gate::GateState as EngineGate;
-use beebeeb_engine::state_db::{FileStatus, LocalActivityKind, StateDb};
+use beebeeb_engine::state_db::{FileStatus, LocalActivityKind, ParkExit, StateDb};
 use beebeeb_engine::sync_view::Start;
 
 use super::{EngineDriveSource, EngineFilesSource, LiveEngine, log};
@@ -321,7 +321,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     let counts = drive_model::sync_counts(db);
     let hold = db.queue_hold_summary().ok();
     let count = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
-    let gave_up = hold.as_ref().map_or(0, |hold| count(hold.gave_up));
+    let mut gave_up = hold.as_ref().map_or(0, |hold| count(hold.gave_up));
     let backups = BackupsTree::read(db);
     let listed = |path: &str| !backups.is_hidden(path);
     let read = MAX_ROWS + HIDDEN_SLACK;
@@ -347,11 +347,19 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
     }
     // Given up: what Beebeeb stopped retrying, newest first. A backup's file is on this PC outside the
     // sync folder (LD-0113): the status counts it, the list leaves it out.
+    let mut undecided = 0;
     if gave_up > 0 {
-        let unsent = db
+        let mut unsent = db
             .unsent_changes(0, u32::try_from(read).unwrap_or(u32::MAX), now)
             .map(|page| page.items)
             .unwrap_or_default();
+        // Someone else saved first: a choice, not a failure. What the page does not hold stays counted as given up.
+        let read_rows = unsent.len();
+        unsent.retain(|change| {
+            !(change.group == "gave_up" && change.parked && change.exits.contains(&ParkExit::KeepThisPcs))
+        });
+        undecided = u32::try_from(read_rows - unsent.len()).unwrap_or(u32::MAX);
+        gave_up = gave_up.saturating_sub(undecided);
         let mut failed: Vec<Row> = unsent
             .into_iter()
             .filter(|change| change.group == "gave_up" && !change.backup && listed(&change.path))
@@ -408,6 +416,7 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
         files: None,
         conflicts: counts.conflicts,
         gave_up,
+        undecided,
         unsent: hold.as_ref().map_or(0, |hold| count(hold.waiting)),
         held_for_quota: hold.as_ref().map_or(0, |hold| {
             hold.held

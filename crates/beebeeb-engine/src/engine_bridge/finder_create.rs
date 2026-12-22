@@ -281,7 +281,7 @@ impl EngineBridge {
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&prepared.rel_path);
         self.seam("accept:before_tx");
-        let accepted = self.db.accept_finder_write(
+        let (accepted, replaced) = self.db.accept_finder_write_superseding(
             &crate::state_db::FinderAccept {
                 retire_parked: retire,
                 op_id: &op_id,
@@ -298,7 +298,10 @@ impl EngineBridge {
                 now: now_secs(),
             },
             &|entry, contract| legacy_item_identifiers(entry, contract).to_vec(),
+            &crate::write_token::ChainAfter::Any,
+            Some(&self.superseded()),
         )?;
+        self.unlink_released(&replaced);
         let (token, released) = match accepted {
             crate::state_db::AcceptOutcome::Queued { token, .. } => (token, None),
             crate::state_db::AcceptOutcome::QueuedRetiring { token, released } => (token, released),

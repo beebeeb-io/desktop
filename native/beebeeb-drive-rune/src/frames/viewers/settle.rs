@@ -51,6 +51,8 @@ impl Ui {
         };
         let sent = editor.sent.take();
         editor.typed_since = true;
+        // This answer ended the refusal the person saw: a later one is theirs to see before Discard may drop it.
+        editor.refusal_seen = false;
         // Leaving was asked while the save ran: that question is still the person's to answer.
         if !matches!(self.dialog, Some(Dialog::Unsaved)) {
             self.dialog = None;
@@ -156,6 +158,8 @@ impl Ui {
                     // The upload that was on its way came back as this conflict: no longer "uploading".
                     edit.queued = None;
                     edit.uploading = false;
+                    // That save became no version: what is on screen is unsaved, whatever it was compared with.
+                    edit.saved_content = u64::MAX;
                 }
                 self.office.over = Some(Over::Conflict(other));
             }

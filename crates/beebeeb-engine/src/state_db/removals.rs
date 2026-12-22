@@ -2,6 +2,67 @@
 
 use super::*;
 
+/// A `files` row as a [`PrunedRow`]: these columns, through [`pruned_row`].
+const PRUNED_ROW_COLUMNS: &str = "file_id, path, item_kind, local_hash,
+     CASE WHEN fetched_min_version > 0 THEN fetched_hash END, status = 'trashing'";
+
+fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
+    Ok(PrunedRow {
+        file_id: row.get(0)?,
+        path: row.get(1)?,
+        is_dir: ItemKind::from_str(&row.get::<_, String>(2)?) == ItemKind::Folder,
+        local_hash: row.get(3)?,
+        fetched_hash: row.get(4)?,
+        was_trashing: row.get(5)?,
+    })
+}
+
+fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<PrunedRow>> {
+    conn.query_row(
+        &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
+        params![file_id],
+        pruned_row,
+    )
+    .optional()
+}
+
+/// Everything in the folder `root`, deepest path first (children before parents), without `root` itself.
+///
+/// Backlog 1898: found by walking `parent_id` from the root's id, never by path alone. After a rename/move race, or
+/// once a trashed folder's name is used again (0.9.3), another folder can carry the same path; a path-prefix sweep
+/// would take its files too. A row with no `parent_id` (older rows) still falls back to the path prefix, but only
+/// while no other folder row holds the root's path: with two, a parentless row cannot be placed. Both ends of a path
+/// are trimmed: a folder row can be stored leading-slash-first (`/docs`) on the degraded-decrypt path while its
+/// children are stored leading-slash-free (task 0806 review, high).
+///
+/// `own_tree`: only rows of the person's own files (`namespace = 'my_files'`).
+fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite::Result<Vec<PrunedRow>> {
+    let root_path = root.path.trim_matches('/');
+    if root_path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "WITH RECURSIVE sub(file_id) AS (
+             SELECT file_id FROM files WHERE parent_id = ?2
+             UNION
+             SELECT f.file_id FROM files f JOIN sub ON f.parent_id = sub.file_id
+         )
+         SELECT {PRUNED_ROW_COLUMNS} FROM files
+         WHERE file_id != ?2
+           AND (?3 = 0 OR namespace = 'my_files')
+           AND (file_id IN (SELECT file_id FROM sub)
+                OR ((parent_id IS NULL OR parent_id = '')
+                    AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM files o
+                        WHERE o.file_id != ?2 AND o.item_kind = 'folder'
+                          AND trim(o.path, '/') = ?1)))
+         ORDER BY length(path) DESC, path DESC"
+    ))?;
+    stmt.query_map(params![root_path, root.file_id, own_tree], pruned_row)?
+        .collect()
+}
+
 impl StateDb {
     /// The runner deletes rows only inside a transaction (`delete_file_conn`, the landing);
     /// tests set up states with this.
@@ -26,7 +87,7 @@ impl StateDb {
     /// simply removes the single row. Returns an empty vec if the id is unknown.
     /// One transaction so a concurrent reader never sees a half-pruned subtree.
     /// Task 1698 (trash ruling — full sync): mark `file_id` and, for a folder,
-    /// its whole path-prefix subtree as `Trashing` — the local mirror of the
+    /// everything in it (`subtree_conn`) as `Trashing` — the local mirror of the
     /// server's trash (`DELETE /files/{id}` sets `is_trashed=TRUE`; the
     /// server trash is the ONE trash model). Every flipped row records a
     /// `Modified` change so the replica moves it into the trash container
@@ -36,29 +97,12 @@ impl StateDb {
     /// remove on-disk placeholders the way the delete path did.
     pub fn mark_subtree_trashing(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        // Same shape as `delete_file_subtree`: the row itself, plus (for a
-        // folder) every descendant matched by PATH PREFIX — children always
-        // stored leading-slash-free, the folder possibly leading-slash-first
-        // (task 0806). Deepest-first ordering keeps the returned rows in the
+        // The row itself, plus (for a folder) everything in it (`subtree_conn`).
+        // Deepest-first ordering keeps the returned rows in the
         // children-before-parent order the placeholder remover expects.
-        let root: Option<PrunedRow> = {
-            let mut stmt = tx.prepare("SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files WHERE file_id = ?1")?;
-            let mut rows = stmt.query(params![file_id])?;
-            if let Some(row) = rows.next()? {
-                Some(PrunedRow {
-                    file_id: row.get(0)?,
-                    path: row.get(1)?,
-                    is_dir: ItemKind::from_str(&row.get::<_, String>(2)?) == ItemKind::Folder,
-                    local_hash: row.get(3)?,
-                    fetched_hash: row.get(4)?,
-                })
-            } else {
-                None
-            }
-        };
-        let Some(root) = root else {
+        let Some(root) = pruned_row_conn(&tx, file_id)? else {
             tx.rollback()?;
             return Ok(Vec::new());
         };
@@ -87,30 +131,9 @@ impl StateDb {
         };
 
         if root.is_dir {
-            let root_path = root.path.trim_matches('/').to_string();
-            if !root_path.is_empty() {
-                let descendants: Vec<PrunedRow> = {
-                    let mut dstmt = tx.prepare(
-                        "SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files
-                         WHERE namespace = 'my_files'
-                           AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
-                         ORDER BY length(path) DESC, path DESC",
-                    )?;
-                    let drows = dstmt.query_map(params![root_path], |r| {
-                        Ok(PrunedRow {
-                            file_id: r.get(0)?,
-                            path: r.get(1)?,
-                            is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
-                            local_hash: r.get(3)?,
-                            fetched_hash: r.get(4)?,
-                        })
-                    })?;
-                    drows.collect::<Result<Vec<_>>>()?
-                };
-                for d in descendants {
-                    if mark(&tx, &d)? {
-                        marked.push(d);
-                    }
+            for d in subtree_conn(&tx, &root, true)? {
+                if mark(&tx, &d)? {
+                    marked.push(d);
                 }
             }
         }
@@ -125,8 +148,8 @@ impl StateDb {
     /// whole held subtree out of the trash view, not just the root row (the
     /// authoritative re-snapshot preserves `Trashing` rows by design, so it
     /// can never repair the descendants). Flips every `Trashing` row in the
-    /// subtree (the row itself plus, for a folder, every descendant matched
-    /// by PATH PREFIX — same shape as `mark_subtree_trashing`) to `CloudOnly`,
+    /// subtree (the row itself plus, for a folder, everything in it, found by
+    /// `subtree_conn` as `mark_subtree_trashing` does) to `CloudOnly`,
     /// records a `Modified` change per actual flip, and returns the flipped
     /// rows deepest-first (children before parent). Rows not in `Trashing`
     /// are left untouched; a no-op flip records no change row. Same subtree
@@ -135,25 +158,19 @@ impl StateDb {
     /// 0806), and the same caller contract: the caller removes on-disk
     /// placeholders and reports the returned ids for the working-set signal.
     pub fn untrash_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
+        self.untrash(file_id, false)
+    }
+    /// 0.9.3: [`Self::untrash_subtree`] for a restore the server just accepted: an item whose own folder is in the Trash
+    /// here comes back at the top level, where the server puts it, with everything in it. The rows returned say where
+    /// each item was, for the entries it may have left there.
+    pub fn untrash_restored(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
+        self.untrash(file_id, true)
+    }
+    fn untrash(&self, file_id: &str, out_of_a_trashed_folder: bool) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let root: Option<PrunedRow> = {
-            let mut stmt = tx.prepare("SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files WHERE file_id = ?1")?;
-            let mut rows = stmt.query(params![file_id])?;
-            if let Some(row) = rows.next()? {
-                Some(PrunedRow {
-                    file_id: row.get(0)?,
-                    path: row.get(1)?,
-                    is_dir: ItemKind::from_str(&row.get::<_, String>(2)?) == ItemKind::Folder,
-                    local_hash: row.get(3)?,
-                    fetched_hash: row.get(4)?,
-                })
-            } else {
-                None
-            }
-        };
-        let Some(root) = root else {
+        let Some(root) = pruned_row_conn(&tx, file_id)? else {
             tx.rollback()?;
             return Ok(Vec::new());
         };
@@ -174,69 +191,90 @@ impl StateDb {
             if status != FileStatus::Trashing.as_str() {
                 return Ok(false);
             }
+            // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
             tx.execute(
-                "UPDATE files SET status = ?1 WHERE file_id = ?2",
-                params![FileStatus::CloudOnly.as_str(), row.file_id],
+                "UPDATE files SET status = CASE
+                     WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
+                          AND EXISTS (SELECT 1 FROM operation_queue o
+                                      WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
+                                        AND o.write_id IS NULL AND o.origin != 'backup')
+                     THEN ?3 ELSE ?1 END
+                 WHERE file_id = ?2",
+                params![
+                    FileStatus::CloudOnly.as_str(),
+                    row.file_id,
+                    FileStatus::Uploading.as_str()
+                ],
             )?;
+            // Moved to the Trash again it is a new trash, not one of an older version.
+            tx.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
             record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
             Ok(true)
         };
 
         if root.is_dir {
-            let root_path = root.path.trim_matches('/').to_string();
-            if !root_path.is_empty() {
-                let descendants: Vec<PrunedRow> = {
-                    let mut dstmt = tx.prepare(
-                        "SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files
-                         WHERE namespace = 'my_files'
-                           AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
-                         ORDER BY length(path) DESC, path DESC",
-                    )?;
-                    let drows = dstmt.query_map(params![root_path], |r| {
-                        Ok(PrunedRow {
-                            file_id: r.get(0)?,
-                            path: r.get(1)?,
-                            is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
-                            local_hash: r.get(3)?,
-                            fetched_hash: r.get(4)?,
-                        })
-                    })?;
-                    drows.collect::<Result<Vec<_>>>()?
-                };
-                for d in descendants {
-                    if flip(&tx, &d)? {
-                        flipped.push(d);
-                    }
+            for d in subtree_conn(&tx, &root, true)? {
+                if flip(&tx, &d)? {
+                    flipped.push(d);
                 }
             }
+        }
+        let folder_is_trashed: bool = out_of_a_trashed_folder
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files f JOIN files p ON p.file_id = f.parent_id
+                               WHERE f.file_id = ?1 AND p.status = 'trashing')",
+                params![root.file_id],
+                |row| row.get(0),
+            )?;
+        if folder_is_trashed {
+            // The leading part of each path goes; the rows keep their own slash form, as a rename's do.
+            let old = root.path.trim_matches('/');
+            let leaf = old.rsplit('/').next().unwrap_or(old);
+            for row in flipped.iter().chain(std::iter::once(&root)) {
+                tx.execute(
+                    "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
+                                             || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
+                     WHERE file_id = ?1
+                       AND (TRIM(path, '/') = ?2 OR substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/')",
+                    params![row.file_id, old, leaf],
+                )?;
+            }
+            tx.execute("UPDATE files SET parent_id = NULL WHERE file_id = ?1", params![root.file_id])?;
         }
         if flip(&tx, &root)? {
             flipped.push(root);
         }
+        if out_of_a_trashed_folder {
+            // A restore made here: a list asked for before it does not know it (`prune_absent`'s freshness cutoff). A
+            // row the server never had keeps its 0.
+            for row in &flipped {
+                tx.execute(
+                    "UPDATE files SET remote_updated_at = MAX(remote_updated_at, CAST(strftime('%s', 'now') AS INTEGER))
+                     WHERE file_id = ?1 AND remote_updated_at > 0",
+                    params![row.file_id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(flipped)
     }
+    /// 0.9.3: the person's items that are in the Trash with no change of theirs queued, deepest path first.
+    pub fn settled_trashed_rows(&self) -> Result<Vec<PrunedRow>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PRUNED_ROW_COLUMNS} FROM files
+             WHERE status = 'trashing' AND namespace = 'my_files'
+               AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)
+             ORDER BY length(path) DESC, path DESC"
+        ))?;
+        stmt.query_map([], pruned_row)?.collect()
+    }
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Look up the row to delete (its path + kind drives the subtree prune).
-        let root: Option<PrunedRow> = {
-            let mut stmt = tx.prepare("SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files WHERE file_id = ?1")?;
-            let mut rows = stmt.query(params![file_id])?;
-            if let Some(row) = rows.next()? {
-                Some(PrunedRow {
-                    file_id: row.get(0)?,
-                    path: row.get(1)?,
-                    is_dir: ItemKind::from_str(&row.get::<_, String>(2)?) == ItemKind::Folder,
-                    local_hash: row.get(3)?,
-                    fetched_hash: row.get(4)?,
-                })
-            } else {
-                None
-            }
-        };
-        let Some(root) = root else {
+        let Some(root) = pruned_row_conn(&tx, file_id)? else {
             tx.rollback()?;
             return Ok(Vec::new());
         };
@@ -268,63 +306,17 @@ impl StateDb {
             Ok(())
         };
         if root.is_dir {
-            // Normalize BOTH ends (`trim_matches`), matching `placeholder_path_under`
-            // / `safe_join_under_root`: a folder row can be stored leading-slash-
-            // first (`/docs`) on the degraded-decrypt path while its children are
-            // ALWAYS stored leading-slash-free (`docs/a.txt`). Trimming only the
-            // trailing slash would make the prefix `/docs/` miss `docs/a.txt` and
-            // orphan the children (task 0806 review, high). The descendant match
-            // also `ltrim`s the stored path so a mixed-form child in either shape
-            // is caught.
-            let root_path = root.path.trim_matches('/').to_string();
-            if !root_path.is_empty() {
-                let descendants: Vec<PrunedRow> = {
-                    // Backlog 1898: descendants are found by walking `parent_id` from the
-                    // root's id, never by path alone. After a rename/move race a LIVE folder
-                    // elsewhere can carry the same path ("Work"); a path-prefix sweep would
-                    // delete its files too. A row with no `parent_id` (older rows) still
-                    // falls back to the path prefix, but only while no other folder row
-                    // holds the root's path: with two, a parentless row cannot be placed.
-                    let mut dstmt = tx.prepare(
-                        "WITH RECURSIVE sub(file_id) AS (
-                             SELECT file_id FROM files WHERE parent_id = ?2
-                             UNION
-                             SELECT f.file_id FROM files f JOIN sub ON f.parent_id = sub.file_id
-                         )
-                         SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files
-                         WHERE file_id != ?2
-                           AND (file_id IN (SELECT file_id FROM sub)
-                                OR ((parent_id IS NULL OR parent_id = '')
-                                    AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
-                                    AND NOT EXISTS (
-                                        SELECT 1 FROM files o
-                                        WHERE o.file_id != ?2 AND o.item_kind = 'folder'
-                                          AND trim(o.path, '/') = ?1)))
-                         ORDER BY length(path) DESC, path DESC",
-                    )?;
-                    let drows = dstmt.query_map(params![root_path, root.file_id], |r| {
-                        Ok(PrunedRow {
-                            file_id: r.get(0)?,
-                            path: r.get(1)?,
-                            is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
-                            local_hash: r.get(3)?,
-                            fetched_hash: r.get(4)?,
-                        })
-                    })?;
-                    drows.collect::<Result<Vec<_>>>()?
-                };
-                for d in descendants {
-                    // Spec §7.2 (final review): a row with a queued or parked Finder write is
-                    // kept; it is re-homed below only if its own folder is gone.
-                    if has_finder_write_conn(&tx, &d.file_id)? {
-                        continue;
-                    }
-                    let old_parent = old_parent_of(&tx, &d.file_id);
-                    tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
-                    drop_ops(&tx, &d.file_id)?;
-                    record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
-                    removed.push(d);
+            for d in subtree_conn(&tx, &root, false)? {
+                // Spec §7.2 (final review): a row with a queued or parked Finder write is
+                // kept; it is re-homed below only if its own folder is gone.
+                if has_finder_write_conn(&tx, &d.file_id)? {
+                    continue;
                 }
+                let old_parent = old_parent_of(&tx, &d.file_id);
+                tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+                drop_ops(&tx, &d.file_id)?;
+                record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
+                removed.push(d);
             }
         }
 
@@ -518,16 +510,8 @@ impl StateDb {
         // into the trash view); deleting them would erase trash-view rows.
         let direct_children: Vec<PrunedRow> = {
             let mut stmt =
-                tx.prepare("SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files WHERE parent_id = ?1 AND status != 'trashing'")?;
-            let rows = stmt.query_map(params![folder_id], |r| {
-                Ok(PrunedRow {
-                    file_id: r.get(0)?,
-                    path: r.get(1)?,
-                    is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
-                    local_hash: r.get(3)?,
-                    fetched_hash: r.get(4)?,
-                })
-            })?;
+                tx.prepare(&format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE parent_id = ?1 AND status != 'trashing'"))?;
+            let rows = stmt.query_map(params![folder_id], pruned_row)?;
             rows.collect::<Result<Vec<_>>>()?
         };
 
@@ -544,35 +528,14 @@ impl StateDb {
         for child in &direct_children {
             if child.is_dir {
                 // Remove the folder's descendants first (children-before-parent
-                // ordering within this subtree).  Mirror the path-prefix sweep
-                // in `delete_file_subtree`.
-                let child_path = child.path.trim_matches('/').to_string();
-                if !child_path.is_empty() {
-                    let descendants: Vec<PrunedRow> = {
-                        let mut dstmt = tx.prepare(
-                            "SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files
-                             WHERE substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
-                             ORDER BY length(path) DESC, path DESC",
-                        )?;
-                        let drows = dstmt.query_map(params![child_path], |r| {
-                            Ok(PrunedRow {
-                                file_id: r.get(0)?,
-                                path: r.get(1)?,
-                                is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
-                                local_hash: r.get(3)?,
-                                fetched_hash: r.get(4)?,
-                            })
-                        })?;
-                        drows.collect::<Result<Vec<_>>>()?
-                    };
-                    for d in descendants {
-                        // Spec §7.2 (final review): kept, as in the other sweeps.
-                        if has_finder_write_conn(&tx, &d.file_id)? {
-                            continue;
-                        }
-                        tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
-                        removed.push(d);
+                // ordering within this subtree), as `delete_file_subtree` finds them.
+                for d in subtree_conn(&tx, child, false)? {
+                    // Spec §7.2 (final review): kept, as in the other sweeps.
+                    if has_finder_write_conn(&tx, &d.file_id)? {
+                        continue;
                     }
+                    tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+                    removed.push(d);
                 }
             }
         }
@@ -678,8 +641,8 @@ impl StateDb {
         // and are equally protected. Removal converges through the server's
         // `file_delete` (permanent) / `file_restore` ops instead.
         let candidates: Vec<PrunedRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {PRUNED_ROW_COLUMNS} FROM files
                  WHERE namespace = 'my_files'
                    AND status != 'uploading'
                    AND status != 'trashing'
@@ -688,17 +651,9 @@ impl StateDb {
                         (SELECT file_id FROM files WHERE status = 'trashing'))
                    AND file_id NOT IN (
                        SELECT file_id FROM operation_queue WHERE file_id IS NOT NULL
-                   )",
-            )?;
-            let rows = stmt.query_map(params![snapshot_fetched_at], |row| {
-                Ok(PrunedRow {
-                    file_id: row.get(0)?,
-                    path: row.get(1)?,
-                    is_dir: ItemKind::from_str(&row.get::<_, String>(2)?) == ItemKind::Folder,
-                    local_hash: row.get(3)?,
-                    fetched_hash: row.get(4)?,
-                })
-            })?;
+                   )"
+            ))?;
+            let rows = stmt.query_map(params![snapshot_fetched_at], pruned_row)?;
             rows.collect::<Result<Vec<_>>>()?
         };
 
@@ -735,69 +690,38 @@ impl StateDb {
             // FIRST (children-before-parent) and emit them ahead of the folder so
             // the Windows caller removes leaf placeholders before the directory.
             if row.is_dir {
-                // `trim_matches` (both ends), matching `placeholder_path_under`:
-                // a folder stored leading-slash-first (`/docs`, degraded-decrypt
-                // path) has children stored leading-slash-free (`docs/a.txt`), so
-                // trimming only the trailing slash would orphan them (task 0806
-                // review, high). The match `ltrim`s the stored path so a child in
-                // either shape is caught.
-                let root_path = row.path.trim_matches('/').to_string();
-                if !root_path.is_empty() {
-                    let descendants: Vec<PrunedRow> = {
-                        // Strict descendants: `substr(ltrim(path,'/'),1,len(R)+1)
-                        // = R || '/'` — metacharacter-safe prefix equality (NOT
-                        // `LIKE`), the same machinery as `cloud_only_file_descendants`.
-                        // Excludes the root row itself. Deepest-first so children
-                        // precede their parent dirs in the returned order. Descendants
-                        // with a pending op / mid-upload are NOT excluded here: their
-                        // parent is gone server-side, so the orphan must go too —
-                        // any stale queued op against it is moot. Spec §7.2 (final
-                        // review): except a queued or parked Finder write, whose bytes
-                        // are the person's: its row is kept, and re-homed at the top
-                        // level after the deletes when its own folder is gone. Task 1698:
-                        // `Trashing` descendants are NOT excluded here by a pending
-                        // op, but ARE excluded by STATUS — they are the server
-                        // trash's content (recoverable), not dead rows; deleting
-                        // them would erase the trash view's folder contents.
-                        let mut dstmt = tx.prepare(
-                            "SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END FROM files
-                             WHERE namespace = 'my_files'
-                               AND status != 'trashing'
-                               AND substr(ltrim(path, '/'), 1, length(?1) + 1) = ?1 || '/'
-                             ORDER BY length(path) DESC, path DESC",
-                        )?;
-                        let drows = dstmt.query_map(params![root_path], |r| {
-                            Ok(PrunedRow {
-                                file_id: r.get(0)?,
-                                path: r.get(1)?,
-                                is_dir: ItemKind::from_str(&r.get::<_, String>(2)?) == ItemKind::Folder,
-                                local_hash: r.get(3)?,
-                                fetched_hash: r.get(4)?,
-                            })
-                        })?;
-                        drows.collect::<Result<Vec<_>>>()?
-                    };
-                    for d in descendants {
-                        // Spec §7.2 (final review): kept; re-homed below only if its own
-                        // folder is gone.
-                        if has_finder_write_conn(&tx, &d.file_id)? {
-                            continue;
-                        }
-                        if removed_ids.insert(d.file_id.clone()) {
-                            let old_parent = tx
-                                .query_row(
-                                    "SELECT parent_id FROM files WHERE file_id = ?1",
-                                    params![d.file_id],
-                                    |row| row.get::<_, Option<String>>(0),
-                                )
-                                .optional()
-                                .ok()
-                                .flatten()
-                                .flatten();
-                            tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
-                            record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
-                            pruned.push(d);
-                        }
+                // Descendants with a pending op / mid-upload are NOT excluded here: their
+                // parent is gone server-side, so the orphan must go too — any stale
+                // queued op against it is moot. Spec §7.2 (final review): except a queued
+                // or parked Finder write, whose bytes are the person's: its row is kept,
+                // and re-homed at the top level after the deletes when its own folder is
+                // gone. Task 1698: `Trashing` descendants are excluded by STATUS — they are
+                // the server trash's content (recoverable), not dead rows; deleting them
+                // would erase the trash view's folder contents. 0.9.3: found by their parent
+                // (`subtree_conn`), so another folder at the same path keeps what is in it.
+                for d in subtree_conn(&tx, &row, true)? {
+                    if d.was_trashing {
+                        continue;
+                    }
+                    // Spec §7.2 (final review): kept; re-homed below only if its own
+                    // folder is gone.
+                    if has_finder_write_conn(&tx, &d.file_id)? {
+                        continue;
+                    }
+                    if removed_ids.insert(d.file_id.clone()) {
+                        let old_parent = tx
+                            .query_row(
+                                "SELECT parent_id FROM files WHERE file_id = ?1",
+                                params![d.file_id],
+                                |row| row.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .flatten();
+                        tx.execute("DELETE FROM files WHERE file_id = ?1", params![d.file_id])?;
+                        record_file_change_conn(&tx, &d.file_id, FpChangeKind::Deleted, old_parent)?;
+                        pruned.push(d);
                     }
                 }
             }

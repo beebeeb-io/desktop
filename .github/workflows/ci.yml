@@ -422,7 +422,9 @@ jobs:
         run: |
           mkdir -p "$TMPDIR"
           cargo_exit=0
-          CARGO_TERM_COLOR=never cargo test --locked > "$RUNNER_TEMP/engine-test.log" 2>&1 || cargo_exit=$?
+          # --no-fail-fast: a flaky library test that the retry below accepts must not stop cargo before the
+          # integration binaries run; the count guard then finds every binary it names in this log.
+          CARGO_TERM_COLOR=never cargo test --locked --no-fail-fast > "$RUNNER_TEMP/engine-test.log" 2>&1 || cargo_exit=$?
           cat "$RUNNER_TEMP/engine-test.log"
           echo "$cargo_exit" > "$RUNNER_TEMP/engine-test.exit"
           if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi

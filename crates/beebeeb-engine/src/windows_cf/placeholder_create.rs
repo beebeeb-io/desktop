@@ -212,11 +212,17 @@ pub(in crate::windows_cf) fn mint(
             if e.code() == ALREADY_EXISTS {
                 return Ok(false);
             }
+            if e.code() == INVALID_NAME {
+                return Err(NameRefused.into());
+            }
             return Err(anyhow::anyhow!("CfCreatePlaceholders: {e}"));
         }
         // The entry's own result decides, not only the call's.
         if entries[0].Result == ALREADY_EXISTS {
             return Ok(false);
+        }
+        if entries[0].Result == INVALID_NAME {
+            return Err(NameRefused.into());
         }
         if entries[0].Result.is_err() {
             return Err(anyhow::anyhow!("CfCreatePlaceholders entry: {:?}", entries[0].Result));
@@ -229,6 +235,22 @@ pub(in crate::windows_cf) fn mint(
     tracing::debug!(file_id = %file_id, is_dir, "cloud placeholder created");
     Ok(true)
 }
+
+/// Windows refuses this name (`ERROR_INVALID_NAME`): asking again gives the same answer, and every asking keeps one
+/// Process handle, as "already exists" does. The caller leaves the row alone until its path changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::windows_cf) struct NameRefused;
+
+impl std::fmt::Display for NameRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows does not allow this name")
+    }
+}
+
+impl std::error::Error for NameRefused {}
+
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_NAME)`.
+const INVALID_NAME: windows::core::HRESULT = windows::core::HRESULT(0x8007007Bu32 as i32);
 
 /// dc-164: one placeholder of a [`mint_batch`] call.
 pub(in crate::windows_cf) struct MintSpec<'a> {
@@ -311,6 +333,7 @@ pub(in crate::windows_cf) fn mint_batch(parent_dir: &std::path::Path, specs: &[M
                 Err(e) => anyhow::anyhow!("CfCreatePlaceholders: {e}"),
                 Ok(()) => anyhow::anyhow!("CfCreatePlaceholders: entry not reached"),
             }),
+            INVALID_NAME => Err(NameRefused.into()),
             r if r.is_err() => Err(anyhow::anyhow!("CfCreatePlaceholders entry: {r:?}")),
             _ => {
                 // Zero-knowledge: the file id and kind only, never the plaintext name or path.

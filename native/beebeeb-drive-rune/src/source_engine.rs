@@ -95,6 +95,8 @@ pub(crate) fn crumb(crumb: dto::Crumb) -> Crumb {
 pub const NAME_SHARED: &str = "name_shared";
 /// `pc_status` of a row whose place on this PC is another item's whose name differs only by capital letters.
 pub const NAME_SHARED_BUT_CASE: &str = "name_shared_but_case";
+/// `pc_status` of a row whose name this system allows no file to have.
+pub const NAME_NOT_ALLOWED: &str = "name_not_allowed";
 
 /// Dm-75: on a Mac a file's mark is Finder's real state (dataless or not, by the system's list of materialised
 /// items: `engine_host::macos_downloaded::finder_state`), not the engine's own record of a copy. Elsewhere, for a
@@ -118,6 +120,7 @@ pub(crate) fn item(item: dto::DriveItem) -> DriveItem {
         // Its place on this PC is another item's (`case_place`): marked, its presses on disk refused.
         dto::LocalState::NameShared => Some(NAME_SHARED.to_string()),
         dto::LocalState::NameSharedButCase => Some(NAME_SHARED_BUT_CASE.to_string()),
+        dto::LocalState::NameNotAllowed => Some(NAME_NOT_ALLOWED.to_string()),
         // Syncing and failed have no mark in this column yet.
         dto::LocalState::Syncing | dto::LocalState::Failed => None,
     }));

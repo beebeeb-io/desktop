@@ -195,6 +195,8 @@ pub struct Editor {
     /// Why the last save was refused behind an earlier change to the file on this PC (the engine's words), while it
     /// is the last answer: its banner offers Save a copy (task 2530, item 1). It goes with the edit.
     refused: Option<String>,
+    /// The person saw that a save of this edit was refused (DW-1526): dropping the edit drops that save too.
+    refusal_seen: bool,
 }
 
 impl Editor {
@@ -492,6 +494,7 @@ impl Ui {
             typed_since: false,
             base: text,
             refused: None,
+            refusal_seen: false,
         });
         self.toast = None;
         self.focus = Some(EDITOR_KEY);
@@ -560,6 +563,7 @@ impl Ui {
 
     /// DW-1525's Discard changes: the edit is dropped, the saved version stays (DW-1513).
     pub fn discard(&mut self) {
+        self.discard_refused();
         self.editor = None;
         self.dialog = None;
         self.focus = Some("tb-btn-0");
@@ -567,14 +571,40 @@ impl Ui {
 
     /// Keep editing / Cancel / Esc: back to the edit, still not saved.
     pub fn keep_editing(&mut self) {
+        self.note_refusal_seen();
         self.dialog = None;
         if self.editor.is_some() {
             self.focus = Some(EDITOR_KEY);
         }
     }
 
+    /// The question about a refused save is up, so the person knows of it. Asked before that question closes, or
+    /// another goes over it. A save refused without the person seeing it is never dropped with the edit.
+    pub(crate) fn note_refusal_seen(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Conflict(_)))
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.refusal_seen = true;
+        }
+        if matches!(self.office.over, Some(office_over::Over::Conflict(_)))
+            && let Some(edit) = self.office.edit.as_mut()
+        {
+            edit.refusal_seen = true;
+        }
+    }
+
+    /// The person drops the edit: a save of it they saw refused goes too, so it is not asked about again.
+    pub(crate) fn discard_refused(&mut self) {
+        let seen = self.editor.as_ref().is_some_and(|editor| editor.refusal_seen)
+            || self.office.edit.as_ref().is_some_and(|edit| edit.refusal_seen);
+        if seen {
+            self.source.discard_refused(&self.file.id);
+        }
+    }
+
     /// DW-1526: which side stays. Either way the other version stays in version history.
     pub fn resolve(&mut self, keep: Keep) {
+        self.note_refusal_seen();
         let Some(editor) = &self.editor else { return };
         let outcome = self.source.resolve(&self.file.id, &editor.edit.text, keep);
         self.note_sent(&outcome);

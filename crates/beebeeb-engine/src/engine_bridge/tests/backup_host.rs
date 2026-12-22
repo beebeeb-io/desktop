@@ -470,9 +470,9 @@ async fn host_turns_off_when_the_folder_was_deleted_elsewhere() {
     crate::config::CONFIG_DIR_OVERRIDE
         .scope(config_dir.path().to_path_buf(), async {
             crate::config::DesktopConfig::update_for(&crate::identity::REAL, |cfg| {
-                cfg.set_known_folder("pictures", true);
-                cfg.set_known_folder("documents", true);
-                cfg.set_known_folder("music", true);
+                cfg.set_backup_for(Some(&bound()), "pictures", true);
+                cfg.set_backup_for(Some(&bound()), "documents", true);
+                cfg.set_backup_for(Some(&bound()), "music", true);
                 (true, ())
             })
             .unwrap();
@@ -505,7 +505,7 @@ async fn host_turns_off_when_the_folder_was_deleted_elsewhere() {
             assert_eq!(fx.bridge.db.backup_category_folder("pictures").unwrap(), None);
             let cfg = settings();
             assert_eq!(
-                cfg.known_folder_backup,
+                cfg.backup_keys_for(Some(&bound())),
                 ["documents", "music"],
                 "only Pictures is switched off"
             );
@@ -516,7 +516,7 @@ async fn host_turns_off_when_the_folder_was_deleted_elsewhere() {
                 .unwrap();
             assert_eq!(report.turned_off, Some(FolderPresence::DeviceDeleted));
             assert!(
-                settings().known_folder_backup.is_empty(),
+                switched().is_empty(),
                 "a deleted device folder turns Music off too, though its pass never ran"
             );
             assert_eq!(
@@ -878,6 +878,16 @@ fn notice_row(kind: &str, data: serde_json::Value, created_at_ms: i64) -> serde_
     })
 }
 
+/// The fixture's account: the local data's owner, whose switches these are (S13).
+fn bound() -> crate::account_binding::Identity {
+    crate::account_binding::Identity::new(Some("u-a"), Some("a@beebeeb.io"))
+}
+
+/// The keys the fixture's account has switched on.
+fn switched() -> Vec<String> {
+    settings().backup_keys_for(Some(&bound()))
+}
+
 /// A source folder with `files` files of 5 bytes.
 fn source_with(files: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -890,7 +900,7 @@ fn source_with(files: usize) -> tempfile::TempDir {
 fn switch_on(keys: &[&str]) {
     crate::config::DesktopConfig::update_for(&crate::identity::REAL, |cfg| {
         for key in keys {
-            cfg.set_known_folder(key, true);
+            cfg.set_backup_for(Some(&bound()), key, true);
         }
         (true, ())
     })
@@ -955,7 +965,7 @@ async fn a_files_removed_notice_turns_every_backup_off_with_cores_words() {
                 [("documents", "erase_request"), ("pictures", "erase_request")]
                     .map(|(c, r)| (c.to_string(), r.to_string()))
             );
-            assert!(settings().known_folder_backup.is_empty());
+            assert!(switched().is_empty());
             let all_stops = fx.bridge.db.backup_stops().unwrap();
             let view = crate::backup::stop::stop_view(&all_stops, "documents", "Documents", false);
             assert_eq!(
@@ -1544,7 +1554,7 @@ async fn a_crash_between_the_gate_and_its_write_neither_loses_nor_repeats_the_st
                     let marks = (crashed.last_pass_at_ms, crashed.acknowledged);
                     assert_eq!(marks, (Some(last), Vec::new()), "{table}: {key}");
                 }
-                let on = settings().known_folder_backup;
+                let on = switched();
                 assert_eq!(on.len(), 2, "{table}: both switches stay on: {on:?}");
                 assert_eq!(count_backup_ops(&fx.bridge), 0, "{table}: nothing uploaded");
 
@@ -1636,7 +1646,7 @@ async fn a_listing_past_the_page_cap_fails_the_check() {
 // ── LD-0139, the lead's review of #234 (2026-11-08): coverage and stopped backups ───────────────────────────────
 
 fn switched_on(key: &str) -> bool {
-    settings().known_folder_enabled(key)
+    settings().backup_enabled_for(Some(&bound()), key)
 }
 
 /// Stops Pictures the way a pass does (an erase notice a minute old: its stop row, its last pass moved to the

@@ -22,11 +22,14 @@ param(
   [ValidateSet('installed', 'uninstalled')][string]$Phase = 'installed',
   # Test hooks (verify-install.tests.ps1): check another folder, read another installer script.
   [string]$InstallDir = '',
-  [string]$InstallerScript = (Join-Path $PSScriptRoot 'installer.nsi')
+  [string]$InstallerScript = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Not a parameter default: under `powershell -File` $PSScriptRoot is still empty when the defaults are read.
+if (!$InstallerScript) { $InstallerScript = Join-Path $PSScriptRoot 'installer.nsi' }
 
 if ($Mode -eq 'release') { $product = 'Beebeeb'; $bundleId = 'io.beebeeb.app'; $binary = 'beebeeb-desktop.exe' }
 else { $product = 'Beebeeb Test'; $bundleId = 'io.beebeeb.app.test'; $binary = 'beebeeb-desktop-test.exe' }

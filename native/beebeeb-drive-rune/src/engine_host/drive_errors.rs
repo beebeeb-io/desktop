@@ -14,6 +14,7 @@ pub(super) fn map_drive_err(e: DriveError) -> ActionError {
         DriveError::Conflict => ActionError::Failed,
         DriveError::SharedPlace(Clash::SameName) => ActionError::NameShared,
         DriveError::SharedPlace(Clash::Case) => ActionError::NameSharedButCase,
+        DriveError::SharedPlace(Clash::NotAllowed) => ActionError::NameNotAllowed,
         _ => ActionError::Failed,
     }
 }

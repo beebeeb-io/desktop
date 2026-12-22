@@ -243,7 +243,8 @@ impl StateDb {
         Ok(marked)
     }
     /// Task 2191: the guarded rows whose mark is still to be made, at most `limit`, oldest first.
-    /// A flag left on a row that is no longer guarded is cleared here.
+    /// A flag left on a row that is no longer guarded is cleared here. `CROSS JOIN` keeps the pending marks as the outer
+    /// loop: with `idx_files_unknown` SQLite would walk every file of unknown content on each tick instead.
     pub fn list_mark_pending(&self, limit: usize) -> Result<Vec<GuardedRow>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
@@ -260,7 +261,7 @@ impl StateDb {
         )?;
         let mut stmt = conn.prepare(&format!(
             "SELECT f.file_id, f.path, f.status, f.fetched_min_version
-             FROM unknown_checks AS u JOIN files AS f ON f.file_id = u.file_id
+             FROM unknown_checks AS u CROSS JOIN files AS f ON f.file_id = u.file_id
              WHERE u.mark_pending = 1 AND {}
              ORDER BY u.updated_at, u.file_id LIMIT ?1",
             GUARDED_SQL
@@ -345,17 +346,25 @@ impl StateDb {
     /// re-upload it. To stay robust to that shape mismatch we try the path as
     /// given first, then the leading-slash-toggled variant. This is a read-only
     /// defense-in-depth lookup — it never mutates state.
+    ///
+    /// 0.9.3: an item in the Trash keeps its row and its old path, so its row answers only when no other row holds
+    /// the path in either slash shape: a caller that finds a `Trashing` row knows the name is free.
     pub fn get_file_by_path(&self, path: &str) -> Result<Option<FileEntry>> {
         // One lock and one prepared statement for both slash shapes; the path as given wins.
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(FILE_BY_PATH_SQL)?;
+        let mut trashed = None;
         for candidate in [path.to_string(), toggled_slash(path)] {
             let mut rows = stmt.query(params![candidate])?;
-            if let Some(row) = rows.next()? {
-                return Ok(Some(file_entry_from_path_row(row)?));
+            while let Some(row) = rows.next()? {
+                let entry = file_entry_from_path_row(row)?;
+                if entry.status != FileStatus::Trashing {
+                    return Ok(Some(entry));
+                }
+                trashed.get_or_insert(entry);
             }
         }
-        Ok(None)
+        Ok(trashed)
     }
     /// The rows of `ids`, by id, in as few queries as the variable limit allows (rows that are not there are absent).
     pub fn get_files_by_ids(&self, ids: &[&str]) -> Result<std::collections::HashMap<String, FileEntry>> {
@@ -380,17 +389,23 @@ impl StateDb {
     /// so any write to any of them changes it; `None` without a row. Valid within this process only.
     /// Task 2271: every row, not only the first: when several share a path the scan may judge the
     /// bytes by another one.
+    /// 0.9.3: of both slash shapes, as [`Self::file_rows_at_path`] reads them: a live row in one hides nothing in it, and
+    /// with trashed rows only, every one counts.
     pub fn file_row_stamp_by_path(&self, path: &str) -> Result<Option<u64>> {
         use rusqlite::types::ValueRef;
         use std::hash::{Hash, Hasher};
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(FILE_ROW_BY_PATH_SQL)?;
+        let status_at = stmt.column_index("status")?;
+        let mut trashed = std::collections::hash_map::DefaultHasher::new();
+        let mut found_trashed = false;
         for candidate in [path.to_string(), toggled_slash(path)] {
             let mut rows = stmt.query(params![candidate])?;
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            let mut found = false;
+            let (mut found, mut live) = (false, false);
             while let Some(row) = rows.next()? {
                 found = true;
+                live |= row.get_ref(status_at)?.as_str().ok() != Some(FileStatus::Trashing.as_str());
                 for column in 0..row.as_ref().column_count() {
                     match row.get_ref(column)? {
                         ValueRef::Null => 0u8.hash(&mut hasher),
@@ -401,11 +416,15 @@ impl StateDb {
                     }
                 }
             }
-            if found {
+            if live {
                 return Ok(Some(hasher.finish()));
             }
+            if found {
+                found_trashed = true;
+                hasher.finish().hash(&mut trashed);
+            }
         }
-        Ok(None)
+        Ok(found_trashed.then(|| trashed.finish()))
     }
     /// The places (path without its outer slashes, and whether it is a folder) that more than one live row holds, in one
     /// read: a row at any other place cannot share its exact path (`case_place::shares_its_exact_path`), so a listing
@@ -421,19 +440,24 @@ impl StateDb {
             .collect()
     }
     /// Task 2271: every row at `path`, in the order [`Self::get_file_by_path`] meets them (its first
-    /// is that one), in the stored slash shape it finds; empty without a row.
+    /// is that one), in the stored slash shape it finds; empty without a row. 0.9.3: the live rows come before the
+    /// trashed ones, and a shape that holds trashed rows only hides no live row in the other.
     pub fn file_rows_at_path(&self, path: &str) -> Result<Vec<FileEntry>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(FILE_BY_PATH_SQL)?;
+        let mut trashed = Vec::new();
         for candidate in [path.to_string(), toggled_slash(path)] {
-            let entries = stmt
+            let mut entries = stmt
                 .query_map(params![candidate], file_entry_from_path_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !entries.is_empty() {
+            // Stable: the order within each half is the table's.
+            entries.sort_by_key(|entry| entry.status == FileStatus::Trashing);
+            if entries.first().is_some_and(|first| first.status != FileStatus::Trashing) {
                 return Ok(entries);
             }
+            trashed.append(&mut entries);
         }
-        Ok(Vec::new())
+        Ok(trashed)
     }
     /// Update just the `status` column for a known file. No-op if
     /// `file_id` doesn't exist; callers should pair with `upsert_file`
@@ -793,10 +817,11 @@ impl StateDb {
     }
     /// Task 2190 (plan §3.3, D4): the leaf names of the rows in `parent_id`'s folder (the root when
     /// `None`), lowercased: a Mac compares names case-insensitively. A create that has not landed
-    /// has its row already (the accept inserts it), so it counts.
+    /// has its row already (the accept inserts it), so it counts. 0.9.3: an item in the Trash keeps its row, and its
+    /// name is free.
     pub fn child_names_lowercase(&self, parent_id: Option<&str>) -> Result<std::collections::HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare("SELECT path FROM files WHERE parent_id IS ?1")?;
+        let mut stmt = conn.prepare("SELECT path FROM files WHERE parent_id IS ?1 AND status != 'trashing'")?;
         let names = stmt
             .query_map(params![parent_id], |row| row.get::<_, String>(0))?
             .filter_map(|path| path.ok())

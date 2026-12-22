@@ -37,20 +37,14 @@ impl EngineBridge {
     /// state DB stores, then looked up via [`StateDb::get_file_by_path`]; a hit
     /// that is a folder yields its `file_id`.
     ///
+    /// 0.9.3: a folder in the Trash is never the parent ([`Self::parent_folder_of`]).
+    ///
     /// `pub` so the upload driver's rename handler can resolve the NEW
     /// parent of a moved file through the exact same logic.
     pub fn resolve_parent_id_for(&self, sync_root: &Path, path: &Path) -> Option<String> {
-        let parent_dir = path.parent()?;
-        // Root-level file: parent IS the sync root → no server parent.
-        if parent_dir == sync_root {
-            return None;
-        }
-        let parent_rel = relative_db_path(sync_root, parent_dir)?;
-        match self.db.get_file_by_path(&parent_rel) {
-            Ok(Some(entry)) if entry.is_dir() => Some(entry.file_id),
-            // No row, or a row that is somehow a file (shouldn't happen for a
-            // directory path) → upload at the root rather than mis-parent.
-            _ => None,
+        match self.parent_folder_of(sync_root, path) {
+            ParentFolder::Live(folder_id) => Some(folder_id),
+            ParentFolder::Root | ParentFolder::Unknown | ParentFolder::Trashed => None,
         }
     }
 
@@ -67,6 +61,8 @@ impl EngineBridge {
     /// Idempotent + parent-aware:
     /// - If a DB row already exists for this directory's relative key, returns its
     ///   `file_id` (a folder row, or `None` if it is somehow a file row).
+    /// - 0.9.3: a row in the Trash does not count: the folder is a new one. The caller decides first whether what is on
+    ///   disk is a leftover of the trashed folder ([`Self::folder_over_trashed`]).
     /// - Otherwise mints a client folder id, writes a local `Folder` row + contract
     ///   IMMEDIATELY (so a child file dispatched later in the SAME scan resolves
     ///   this parent without waiting for a server round-trip), and enqueues a
@@ -96,8 +92,13 @@ impl EngineBridge {
         }
         let rel = relative_db_path(sync_root, path)?;
 
+        // The scan and a change event may both come for one folder: looked up and made by one of them.
+        static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _making = MAKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
         // Already known? Return the existing folder id (idempotent across scans).
         match self.db.get_file_by_path(&rel) {
+            Ok(Some(entry)) if entry.status == FileStatus::Trashing => { /* its name is free: mint below */ }
             Ok(Some(entry)) if entry.is_dir() => return Some(entry.file_id),
             Ok(Some(_)) => return None, // a file row at a dir path — never mis-parent
             Ok(None) => { /* mint below */ }
@@ -131,7 +132,12 @@ impl EngineBridge {
 
         // Parent linkage: resolve THIS directory's parent dir to its folder id
         // (None at the Backup root level — a top-level folder under the vault).
-        let parent_id = self.resolve_parent_id_for(sync_root, path);
+        let parent_id = match self.parent_folder_of(sync_root, path) {
+            ParentFolder::Live(folder_id) => Some(folder_id),
+            ParentFolder::Root | ParentFolder::Unknown => None,
+            // Never at the top level instead: it is made once its own parent is.
+            ParentFolder::Trashed => return None,
+        };
         let folder_id = uuid::Uuid::new_v4().to_string();
 
         // Delegate the row write + contract + CreateFolder enqueue to the one

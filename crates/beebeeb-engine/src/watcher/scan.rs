@@ -443,7 +443,7 @@ pub fn scan_tick(
 fn backup_keys_changed(bridge: &EngineBridge, memo: &ScanMemo) -> bool {
     let now: Option<std::collections::HashSet<String>> = crate::config::DesktopConfig::load_for(bridge.identity)
         .ok()
-        .map(|cfg| cfg.known_folder_backup.iter().cloned().collect());
+        .map(|cfg| cfg.backup_keys_of(bridge.db()).into_iter().collect());
     now != memo.backup_keys
 }
 
