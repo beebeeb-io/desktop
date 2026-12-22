@@ -263,9 +263,12 @@ fn folder_of_conn(conn: &Connection, file_id: &str, folder: &str) -> Result<Opti
 /// counts though another row has the same path. The folders above are followed by id while the rows know it, so an item
 /// in one of two folders with one name is looked for in its own.
 fn disk_rel_conn(conn: &Connection, rel: &str, own: Option<&str>, depth: usize) -> Result<String> {
+    if depth >= MAX_DEPTH {
+        return Ok(rel.to_string());
+    }
     let mut end = rel.len();
     let mut item = own.map(str::to_string);
-    while depth < MAX_DEPTH {
+    loop {
         let at = &rel[..end];
         if item.is_none() {
             item = row_at_conn(conn, at, None)?.map(|(id, _)| id);
