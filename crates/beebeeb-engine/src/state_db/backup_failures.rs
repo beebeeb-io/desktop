@@ -12,6 +12,7 @@
 //!
 //! Must not: log a key; touch a file; decide when a pass runs.
 
+use super::backup::owner_key_conn;
 use super::*;
 
 /// Pause reasons nothing ends by itself: the file is not backed up until the person does something. (`auth` ends at
