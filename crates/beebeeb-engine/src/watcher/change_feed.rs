@@ -390,7 +390,7 @@ mod usn {
             let change = if reason & USN_REASON_FILE_DELETE != 0 {
                 self.last_rename = None;
                 if let Some(at) = self.unplaced.remove(&folder)
-                    && let Some(renamed) = self.folders.changes.get_mut(at)
+                    && let Some(renamed) = self.folders.changes.get_mut(at).filter(|renamed| renamed.0 == folder)
                 {
                     renamed.1 = FolderChange::Gone;
                     return;
@@ -401,6 +401,7 @@ mod usn {
                     return;
                 }
                 self.last_rename = Some((folder, parent));
+                self.unplaced.remove(&folder);
                 if self.parent_path(parent).is_some() {
                     FolderChange::Moved
                 } else {
