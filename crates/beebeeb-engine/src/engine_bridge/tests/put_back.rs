@@ -88,6 +88,43 @@ fn a_change_still_queued_for_what_is_under_the_folder_is_seen() {
     assert!(bridge.db().app_rename_rows(&op("Second")).unwrap().unwrap().busy);
 }
 
+/// Only the window's own renames that are refused for good or given up wait for a put-back, until it is done.
+#[test]
+fn the_renames_that_wait_for_a_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = test_bridge(&dir.path().join("state.db"));
+    let db = bridge.db();
+    let id = "a1700000-0000-4000-8000-0000000000d3";
+    seed_bridge_row(&bridge, id, "a.txt", None, FileStatus::CloudOnly, 0);
+    let target = |name: &str| FinderWriteTarget {
+        file_id: Some(id.into()),
+        parent_id: None,
+        filename: name.into(),
+        rel_path: None,
+        kind: FinderWriteItemKind::File,
+        contents_path: None,
+        content_type: None,
+        base_version_identifier: None,
+    };
+    let waiting = || -> Vec<String> {
+        let ops = db.refused_app_renames().unwrap();
+        ops.into_iter().filter_map(|op| op.target_path).collect()
+    };
+    bridge.queue_app_rename(target("app.txt"), "a.txt", "app.txt").unwrap();
+    bridge.queue_local_rename(target("explorer.txt"), "explorer.txt").unwrap();
+    assert!(waiting().is_empty(), "still to be sent");
+    for op in db.list_due_operations(i64::MAX / 2).unwrap() {
+        let ClaimOutcome::Claimed(claimed) = db.claim_operation(&op.op_id, i64::MAX / 2).unwrap() else {
+            panic!("claimed")
+        };
+        assert!(db.record_attempt_claimed(&op.op_id, &claimed.claim_id, op.max_attempts, 0, Some("no")).unwrap());
+    }
+    assert_eq!(waiting(), ["app.txt"]);
+    let op = db.refused_app_renames().unwrap().remove(0);
+    db.revert_app_rename(&op).unwrap();
+    assert!(waiting().is_empty(), "nothing holds the row any more");
+}
+
 #[cfg(windows)]
 mod windows_cf {
     use super::*;
@@ -139,7 +176,10 @@ mod windows_cf {
         }
 
         async fn send(&self) {
-            self.bridge.process_due_operations(&self.root, now_secs() + 3600).await.unwrap();
+            // Twice: a test beside this one may hold the placeholder pass's lock for a moment.
+            for _ in 0..2 {
+                self.bridge.process_due_operations(&self.root, now_secs() + 3600).await.unwrap();
+            }
         }
 
         fn path(&self, id: &str) -> String {
@@ -219,6 +259,55 @@ mod windows_cf {
         rig.send().await;
         assert_eq!(rig.path(TOP), "mine.txt");
         assert!(rig.root.join("mine.txt").exists());
+        rig.nothing_is_trashed();
+    }
+
+    /// The file is open in a program when the answer comes: its new name stays, and goes once it is closed.
+    #[tokio::test]
+    async fn a_file_open_in_a_program_is_put_back_once_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let rig = Rig::new();
+        rig.downloaded(TOP, "say hi.txt", b"the server's bytes", true);
+        // FILE_SHARE_READ: no deletes while it is open.
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(rig.root.join("say hi.txt")).unwrap();
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "say hi.txt");
+        assert!(rig.bridge.db().list_kept_copies().unwrap().is_empty(), "nothing says it was deleted elsewhere");
+        drop(open);
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "say \"hi\".txt");
+        assert!(!rig.root.join("say hi.txt").exists());
+        rig.nothing_is_trashed();
+    }
+
+    /// A placeholder pass that read the rows before the answer makes the placeholder after it: the put-back waits for
+    /// the pass, so nothing is left at the new name.
+    #[tokio::test]
+    async fn a_put_back_waits_for_a_running_placeholder_pass() {
+        let rig = Rig::new();
+        let place = rig.root.join("say hi.txt");
+        std::fs::remove_file(&place).unwrap();
+        let pass = loop {
+            // Another test of this process may hold it for a moment.
+            if let Some(pass) = crate::windows_cf::between_placeholder_passes() {
+                break pass;
+            }
+            std::thread::yield_now();
+        };
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "say hi.txt", "a pass is running");
+        crate::windows_cf::placeholders::create_placeholder(&rig.root, TOP, "say hi.txt", 5, 1_700_000_000, false)
+            .unwrap();
+        drop(pass);
+        for _ in 0..50 {
+            rig.send().await;
+            if rig.path(TOP) != "say hi.txt" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(rig.path(TOP), "say \"hi\".txt");
+        assert!(!place.exists(), "no placeholder is left at the new name");
         rig.nothing_is_trashed();
     }
 }

@@ -952,6 +952,21 @@ impl StateDb {
         tx.commit()?;
         Ok(true)
     }
+    /// The window's own renames and moves the server refused for good (paused for permission) or that were given up,
+    /// and that still hold their row at the new name: a put-back that had to wait.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn refused_app_renames(&self) -> Result<Vec<PendingOperation>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue
+             WHERE kind IN ('rename_file', 'move_file') AND claim_id IS NULL
+               AND (paused_reason = 'permission' OR (paused_reason IS NULL AND attempts >= max_attempts))
+               AND {MADE_IN_APP_SQL} AND json_extract(metadata_json, '$.local_rename') = 1
+             ORDER BY rowid"
+        ))?;
+        let rows = stmt.query_map([], pending_operation_from_row)?;
+        rows.collect()
+    }
     /// The rows a put-back of `op` takes back ([`Self::revert_app_rename`]): the item and, for a folder, everything
     /// under it, at their places now, children before parents. `None`: the item is no longer where `op` put it.
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]

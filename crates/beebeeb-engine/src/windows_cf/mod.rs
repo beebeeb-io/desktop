@@ -1414,11 +1414,19 @@ pub fn refresh_placeholders(sync_root: &std::path::Path) -> populate::PopulateSt
 
 /// w36: the tick's memo of placed rows ([`populate::PlacedMemo`]); it resets itself for another sync root.
 fn placed_memo() -> std::sync::MutexGuard<'static, populate::PlacedMemo> {
-    static PLACED: OnceLock<std::sync::Mutex<populate::PlacedMemo>> = OnceLock::new();
-    PLACED
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    PLACED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+static PLACED: std::sync::LazyLock<std::sync::Mutex<populate::PlacedMemo>> = std::sync::LazyLock::new(Default::default);
+
+/// No placeholder pass runs until the guard drops (a pass holds the memo from its read of the rows to its last create
+/// call), or `None`: one is running. For a change of rows AND placeholders a pass with older rows would undo.
+pub(crate) fn between_placeholder_passes() -> Option<std::sync::MutexGuard<'static, populate::PlacedMemo>> {
+    match PLACED.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Per-tick reconcile of on-disk Cloud Files placeholder state back into the
