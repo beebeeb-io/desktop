@@ -1,9 +1,14 @@
-//! 0.9.4: the rows of `engine_bridge/release_refused.rs`: which uploads and new folders an older version stopped, and
-//! their release, once per database.
+//! 0.9.4: the rows of `engine_bridge/release_refused.rs`: which uploads and new folders an older version stopped
+//! (and the renames and moves the server refused because that version was too old), and their release, once per database.
 
 use super::*;
 
 const KEY: &str = "old_stops_released";
+
+/// A rename or move the server refused only because the app was too old (0.8.25), in the words that version kept
+/// (reqwest's own: "HTTP status client error (426 Upgrade Required) for url (...)"), given up or still tried.
+const TOO_OLD_RENAME_SQL: &str = "kind IN ('rename_file', 'move_file') AND paused_reason IS NULL
+     AND last_error_class IS NULL AND COALESCE(last_error, '') LIKE '%426 Upgrade Required%'";
 
 /// The changes an older version stopped that are sent again: paused for a reason waiting or the person cures, or out of
 /// tries. Never a park (its class is recorded and the bytes wait for a decision), a change held for the person, the
@@ -11,7 +16,7 @@ const KEY: &str = "old_stops_released";
 /// next pass; a paused one held its file for good.
 fn stopped_sql() -> String {
     format!(
-        "kind IN ('upload_version', 'upload_file', 'create_folder')
+        "({TOO_OLD_RENAME_SQL}) OR kind IN ('upload_version', 'upload_file', 'create_folder')
          AND (paused_reason IN {REFUSAL_PAUSES_SQL}
               OR (paused_reason IS NULL AND last_error_class IS NULL AND attempts >= max_attempts
                   AND origin != 'backup' AND COALESCE(last_error, '') != '{STOPPED_PARENT_TRASHED}'))"
@@ -42,7 +47,7 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT {PENDING_OPERATION_COLUMNS}, rowid AS queue_row FROM operation_queue
-             WHERE rowid > ?1 AND {} ORDER BY rowid LIMIT ?2",
+             WHERE rowid > ?1 AND ({}) ORDER BY rowid LIMIT ?2",
             stopped_sql()
         ))?;
         let rows = stmt.query_map(params![after, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
@@ -63,6 +68,12 @@ impl StateDb {
             }
             if *opens {
                 released += usize::from(send_again_conn(&tx, op_id, now)?);
+                // Checked against the account's name and place when it is sent.
+                tx.execute(
+                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.too_old_rename', json('true'))
+                     WHERE op_id = ?1 AND kind IN ('rename_file', 'move_file') AND json_valid(metadata_json)",
+                    params![op_id],
+                )?;
             } else {
                 tx.execute(
                     "UPDATE operation_queue SET paused_reason = ?2, updated_at = ?3 WHERE op_id = ?1",
@@ -72,6 +83,18 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(released)
+    }
+
+    /// A released rename or move was not sent: the account has a newer name or place. From here on it is as any other
+    /// that stopped: Try again is the person's word, and sends it.
+    pub fn too_old_rename_stopped(&self, op_id: &str) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE operation_queue SET metadata_json = json_remove(metadata_json, '$.too_old_rename')
+             WHERE op_id = ?1 AND json_valid(metadata_json)",
+            params![op_id],
+        )?;
+        Ok(())
     }
 }
 
@@ -92,7 +115,7 @@ fn may_be_sent_conn(conn: &Connection, op_id: &str) -> Result<bool> {
                         (SELECT f.status FROM files f WHERE f.file_id = operation_queue.file_id),
                         COALESCE((SELECT f.current_version > 0 OR f.remote_updated_at > 0 FROM files f
                                    WHERE f.file_id = operation_queue.file_id), 0)
-                 FROM operation_queue WHERE op_id = ?1 AND {}",
+                 FROM operation_queue WHERE op_id = ?1 AND ({})",
                 stopped_sql()
             ),
             params![op_id],
@@ -118,7 +141,7 @@ fn may_be_sent_conn(conn: &Connection, op_id: &str) -> Result<bool> {
     let Some(status) = status.filter(|status| status != FileStatus::Trashing.as_str()) else {
         return Ok(false);
     };
-    let is_edit = kind != "create_folder" && !creates_file;
+    let is_edit = kind.starts_with("upload_") && !creates_file;
     if is_edit && server_known && !has_base {
         return Ok(false);
     }

@@ -643,6 +643,23 @@ impl EngineBridge {
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }
+                // A rename 0.8.25 could not send, of an item renamed or moved elsewhere since: it stops, listed, and the
+                // account keeps the newer one.
+                Err(error) if engine_cause::<super::release_refused::ChangedElsewhere>(&error).is_some() => {
+                    self.db.too_old_rename_stopped(&op.op_id)?;
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.max_attempts,
+                        now,
+                        Some(&error.to_string()),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    tracing::info!(op_id = %op.op_id, "a queued change stopped: renamed or moved elsewhere since");
+                    outcome.retried_op_ids.push(op.op_id);
+                }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
                     if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
                         log_queue_state_moved(&op.op_id, "protected");
@@ -1020,6 +1037,9 @@ impl EngineBridge {
                 // rename already moved the row, so reading it would see the
                 // destination (P1-2).
                 let metadata = operation_metadata(op)?;
+                if self.changed_elsewhere(op, &metadata).await? {
+                    return Err(anyhow::Error::new(super::release_refused::ChangedElsewhere).into());
+                }
                 if op.kind == OperationKind::MoveFile {
                     self.adopt_foreign_subtree(
                         file_id,

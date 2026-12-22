@@ -1,6 +1,8 @@
 //! 0.9.4, at the engine's start, once per database: the uploads and new folders an older version stopped for good (a
 //! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
-//! what the person wanted then may not be what they want now, so those stay listed under "Not sent".
+//! what the person wanted then may not be what they want now, so those stay listed under "Not sent". Except a rename or
+//! move the server refused only because that version was too old: it is sent once more, unless the account has a newer
+//! name or place for the item by then ([`EngineBridge::changed_elsewhere`]).
 //!
 //! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
 //! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
@@ -29,7 +31,54 @@ pub(super) fn queued_name_opens(master_key: &[u8; 32], op: &PendingOperation) ->
     (!shared).then(|| name_opens(master_key, file_id, sealed))
 }
 
+/// A released rename or move that is not sent: the item was renamed or moved elsewhere since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChangedElsewhere;
+
+impl std::fmt::Display for ChangedElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not sent: renamed or moved elsewhere since")
+    }
+}
+
+impl std::error::Error for ChangedElsewhere {}
+
+/// The name a path ends in.
+fn leaf(path: &str) -> &str {
+    path.trim_matches('/').rsplit('/').next().unwrap_or_default()
+}
+
 impl EngineBridge {
+    /// Whether the account's name (or, for a move, folder) of this released rename's item is neither what this PC
+    /// renamed it from nor what it renamed it to. A name that does not open, or a change that does not say where the
+    /// item was, counts as changed. Any other rename or move answers `false` without asking.
+    pub(super) async fn changed_elsewhere(
+        &self,
+        op: &PendingOperation,
+        metadata: &serde_json::Value,
+    ) -> Result<bool, EngineError> {
+        if metadata["too_old_rename"] != serde_json::Value::Bool(true) {
+            return Ok(false);
+        }
+        let (Some(file_id), Some(from), Some(to)) =
+            (op.file_id.as_deref(), metadata["vacated_path"].as_str(), op.target_path.as_deref())
+        else {
+            return Ok(true);
+        };
+        let row = self.api.get_file(file_id).await?;
+        let (key, _, _) = owned_material(&self.db, self.api.master_key(), file_id)?;
+        let name = row["name_encrypted"]
+            .as_str()
+            .and_then(|sealed| beebeeb_core::encrypt::decrypt_file_metadata_with_key(&key, sealed).ok())
+            .map(|opened| opened.name);
+        let named = name.is_some_and(|name| name == leaf(from) || name == leaf(to));
+        let parent = row["parent_id"].as_str();
+        let placed = op.kind != OperationKind::MoveFile
+            || parent == metadata["vacated_parent_id"].as_str()
+            || parent == op.parent_id.as_deref();
+        Ok(!(named && placed))
+    }
+
     /// Release what an older version stopped. `Some(how many)` the one time it runs to its end; a start that was cut
     /// goes on with what is left. A change queued under a vault key that was replaced since is held as every other
     /// such change is, never sent.
