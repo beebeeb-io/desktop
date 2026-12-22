@@ -247,22 +247,29 @@ impl EngineBridge {
     /// [`Self::queue_local_rename_decided`].
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub fn queue_local_rename(&self, target: FinderWriteTarget, new_path: &str) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_local_rename_guarded(target, new_path, crate::backup_protect::DriveGuard::Check)
+        self.queue_local_rename_guarded(target, new_path, None, None, crate::backup_protect::DriveGuard::Check)
     }
 
     /// [`Self::queue_local_rename`] for the Windows watcher, which applied the drive rule itself.
+    /// `was_at`: where the entry was, for an item whose entry was not at its row's place; `entry_at`: where it is now,
+    /// when that is not `new_path`. Both as a line has it: the folder and the name in it, or no folder and the whole path.
     pub fn queue_local_rename_decided(
         &self,
         target: FinderWriteTarget,
         new_path: &str,
+        was_at: Option<&(Option<String>, String)>,
+        entry_at: Option<&(Option<String>, String)>,
     ) -> anyhow::Result<FinderWriteOutcome> {
-        self.queue_local_rename_guarded(target, new_path, crate::backup_protect::DriveGuard::Decided)
+        let decided = crate::backup_protect::DriveGuard::Decided;
+        self.queue_local_rename_guarded(target, new_path, was_at, entry_at, decided)
     }
 
     fn queue_local_rename_guarded(
         &self,
         target: FinderWriteTarget,
         new_path: &str,
+        was_at: Option<&(Option<String>, String)>,
+        entry_at: Option<&(Option<String>, String)>,
         guard: crate::backup_protect::DriveGuard,
     ) -> anyhow::Result<FinderWriteOutcome> {
         let Some((file_id, item_contract)) = self.start_finder_modify(&target, guard)? else {
@@ -274,6 +281,10 @@ impl EngineBridge {
         // S0.4: where the file was, so a safe save can fold back onto it.
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
         payload["vacated_parent_id"] = row.and_then(|row| row.parent_id).into();
+        // 0.9.4: and where its entry was, when that was not the row's place.
+        if let Some((folder, name)) = was_at {
+            payload["vacated_line"] = serde_json::json!({ "parent_id": folder, "name": name });
+        }
         let mut op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
@@ -291,7 +302,7 @@ impl EngineBridge {
         // owner-only copy (it may be foreign or already wrapped).
         match self
             .db
-            .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref())?
+            .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref(), entry_at)?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
             crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {

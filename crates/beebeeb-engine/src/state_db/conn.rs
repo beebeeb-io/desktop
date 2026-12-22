@@ -381,9 +381,10 @@ pub(super) fn own_place_unsent_conn(conn: &Connection, file_id: &str) -> Result<
     )
 }
 
-/// The row of `file_id` goes where its entry went on this PC: to `new_path` in `new_parent_id`, a folder with
-/// everything below it. Queued fetches write there, and no line says the entry is somewhere else
-/// ([`moved_places`](super::moved_places)). `old_path` is where the row was.
+/// The row of `file_id` goes to `new_path` in `new_parent_id`, a folder with everything below it, for a change made on
+/// this PC. Queued fetches write there. `old_path` is where the row was. Where the entry is, the caller says in the same
+/// transaction: it went along ([`forget_place_conn`](super::moved_places::forget_place_conn)), it is at another place
+/// ([`entry_is_at_conn`]), or it did not move, and then the line the trigger wrote or left is right.
 pub(super) fn move_row_with_entry_conn(
     conn: &Connection,
     file_id: &str,
@@ -419,7 +420,25 @@ pub(super) fn move_row_with_entry_conn(
                          AND (f.file_id = ?1 OR substr(TRIM(f.path, '/'), 1, length(?2) + 1) = ?2 || '/'))",
         params![file_id, new_trim],
     )?;
-    super::moved_places::forget_place_conn(conn, file_id)
+    Ok(())
+}
+
+/// The entry of `file_id` is at `name` in the folder `folder` (`None`: `name` is its whole path), which is not its row's
+/// place: its line says so, whatever it said. It is moved from `due` (Unix seconds) on.
+pub(super) fn entry_is_at_conn(
+    conn: &Connection,
+    file_id: &str,
+    folder: Option<&str>,
+    name: &str,
+    due: i64,
+) -> Result<()> {
+    super::moved_places::forget_place_conn(conn, file_id)?;
+    conn.execute(
+        "INSERT INTO moved_places(file_id, parent_id, name, retry_at, since)
+         VALUES (?1, ?2, ?3, ?4, CAST(strftime('%s', 'now') AS INTEGER))",
+        params![file_id, folder, name, due],
+    )?;
+    Ok(())
 }
 
 /// The name and parent a File Provider save was made under, applied in its accept (spec §7.2).

@@ -660,38 +660,7 @@ pub(crate) async fn handle_delete_with(
             return;
         }
     };
-    // Task 2204 S0.4: a safe save renamed the original away, put the new bytes at its name and
-    // now deletes the renamed file. While that rename is unsent, it folds back: the row returns
-    // to the vacated path and the new bytes there are an edit of the original. A file that was
-    // only renamed then deleted (nothing at the vacated path), or a vacated path another tracked
-    // file holds (a manual swap), is a delete as before.
-    if !entry.is_dir()
-        && let Ok(Some(vacated)) = bridge.db().pending_local_rename_vacated(&entry.file_id)
-        // The rename holds the row's path; the new bytes are where that is on disk.
-        && let Ok(vacated_at) = bridge.db().disk_path_at(&vacated)
-        && let Ok(vacated_on_disk) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &vacated_at)
-        && vacated_on_disk.is_file()
-        // Review-155 P1-B: only onto a row that can take the new bytes as an edit (a synced file
-        // with a known base); a file synced before task 1640 (unknown content) or not on this PC
-        // keeps the delete, and its new bytes upload as a new file once the rename is sent.
-        // 0.9.3: or one whose upload is still queued (a second save, offline): its landing gives the
-        // base, and the new bytes are looked at again then.
-        && match entry.status {
-            crate::state_db::FileStatus::Local => matches!(
-                crate::engine_bridge::sync_folder_content(bridge.db(), &entry.file_id, &vacated_on_disk, None),
-                Ok(crate::engine_bridge::SyncFolderContent::Agreed
-                    | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
-            ),
-            // `Error`: an attempt failed and the upload waits for the next one.
-            crate::state_db::FileStatus::Uploading | crate::state_db::FileStatus::Error => {
-                bridge.db().has_waiting_upload(&entry.file_id).unwrap_or(false)
-            }
-            _ => false,
-        }
-        && bridge.db().fold_local_rename(&entry.file_id, &vacated).unwrap_or(false)
-    {
-        tracing::info!("upload driver: a safe save kept the file (rename folded back)");
-        handle_settled_path(bridge, sync_root, &vacated_on_disk);
+    if fold_a_safe_save(bridge, sync_root, &entry, false) {
         return;
     }
     if original_of_a_save(bridge, path, &entry) {
@@ -719,6 +688,70 @@ pub(crate) async fn handle_delete_with(
             tracing::warn!(error = %e, "upload driver: failed to queue server delete");
         }
     }
+}
+
+/// Task 2204 S0.4: a safe save renamed the original away, put the new bytes at its name and
+/// now deletes the renamed file (`entry`). While that rename is unsent, it folds back: the row returns
+/// to the vacated path and the new bytes there are an edit of the original. A file that was
+/// only renamed then deleted (nothing at the vacated path), or a vacated path another tracked
+/// file holds (a manual swap), is a delete as before.
+///
+/// 0.9.4: the new bytes are where the entry was on disk. `at_old_place`: the deleted entry was not where the account has
+/// the item. Its delete trashes nothing, so the save folds back whatever is known of its content: what cannot be sent is
+/// held and listed.
+fn fold_a_safe_save(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    entry: &crate::state_db::FileEntry,
+    at_old_place: bool,
+) -> bool {
+    use crate::state_db::FileStatus;
+    let db = bridge.db();
+    if entry.is_dir() {
+        return false;
+    }
+    let Ok(Some(vacated)) = db.pending_local_rename_vacated(&entry.file_id) else {
+        return false;
+    };
+    let Ok(new_bytes) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &vacated.on_disk) else {
+        return false;
+    };
+    if !new_bytes.is_file() {
+        return false;
+    }
+    // Another row may have the item's path in the account, but not its entry's place here.
+    if vacated.had_line
+        && (crate::unknown_check::entry_identity_at(&new_bytes) != crate::unknown_check::EntryIdentity::NotPlaceholder
+            || !db.file_rows_at_disk(&vacated.on_disk).is_ok_and(|rows| {
+                rows.iter().all(|row| row.file_id == entry.file_id || row.status == FileStatus::Trashing)
+            }))
+    {
+        return false;
+    }
+    // Review-155 P1-B: only onto a row that can take the new bytes as an edit (a synced file
+    // with a known base); a file synced before task 1640 (unknown content) or not on this PC
+    // keeps the delete, and its new bytes upload as a new file once the rename is sent.
+    // 0.9.3: or one whose upload is still queued (a second save, offline): its landing gives the
+    // base, and the new bytes are looked at again then.
+    let takes_the_bytes = match entry.status {
+        FileStatus::Trashing => false,
+        FileStatus::CloudOnly => at_old_place && vacated.had_line,
+        _ if at_old_place => true,
+        FileStatus::Local => matches!(
+            crate::engine_bridge::sync_folder_content(db, &entry.file_id, &new_bytes, None),
+            Ok(crate::engine_bridge::SyncFolderContent::Agreed
+                | crate::engine_bridge::SyncFolderContent::Changed { base: Some(_) })
+        ),
+        // `Error`: an attempt failed and the upload waits for the next one.
+        FileStatus::Uploading | FileStatus::Error => db.has_waiting_upload(&entry.file_id).unwrap_or(false),
+        _ => false,
+    };
+    if !takes_the_bytes || !db.fold_local_rename(&entry.file_id, &vacated.path).unwrap_or(false) {
+        return false;
+    }
+    tracing::info!("upload driver: a safe save kept the file (rename folded back)");
+    handle_settled_path(bridge, sync_root, &new_bytes);
+    true
 }
 
 /// 0.9.3: the same save in a folder renamed here and not pulled yet. The rows still had the folder's old path, so the
@@ -767,7 +800,7 @@ fn original_of_a_save(bridge: &EngineBridge, path: &std::path::Path, entry: &cra
 /// 0.9.4: an entry can also be where its item's line has it: the item (or a folder it is in) was renamed elsewhere and
 /// that is not done here yet. A rename of it is the person's newest wish, unless it only takes it to its row's place. A
 /// delete there threw away a place, not the item: nothing is sent, and the item comes back at its new place, online
-/// only ([`came_from_an_old_place`]). A name that is never sent (Word's
+/// only ([`came_from_an_old_place`]); unless a program's save put its newest bytes there. A name that is never sent (Word's
 /// `~WRL0001.tmp`) is where a program puts the original while it saves: see [`left_a_name_never_sent`].
 fn event_row(
     bridge: &EngineBridge,
@@ -794,7 +827,9 @@ fn event_row(
                 !crate::engine_bridge::relative_db_path(sync_root, to).is_some_and(|to| same_place(&row.path, &to))
             }),
             None => {
-                came_from_an_old_place(db, &row)?;
+                if !fold_a_safe_save(bridge, sync_root, &row, true) && !a_save_is_at(sync_root, rel, &row) {
+                    came_from_an_old_place(bridge, sync_root, &row)?;
+                }
                 None
             }
         })
@@ -856,6 +891,17 @@ fn event_row(
         return from_its_place(row);
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
+    // A walk was here first, and the line says already where this rename took the entry. Not by this process, so it is
+    // the person's all the same; a program that puts its document back from a temporary name changed nothing.
+    if check == ProtectionCheck::Check
+        && !crate::engine_bridge::is_ignored_finder_name(name)
+        && let Some(to) = renamed_to.and_then(|to| crate::engine_bridge::relative_db_path(sync_root, to))
+        && same_place(&own_place, &to)
+        && !same_place(&row.path, &to)
+        && db.moved_place(&row.file_id)?.is_some()
+    {
+        return Ok(Some(row));
+    }
     let is_the_item = if crate::engine_bridge::is_ignored_finder_name(name) {
         renamed_to.is_some_and(|to| left_a_name_never_sent(bridge, sync_root, &row, to))
     } else {
@@ -870,16 +916,41 @@ fn event_row(
     Ok(Some(row))
 }
 
+/// Whether an ordinary file is at `rel` on disk, where the entry of `row` was deleted: a program saved by delete and
+/// write, and that is the item's newest save. Its line stays, and the file is looked at as an edit of it. One that cannot
+/// be read now may be that too.
+fn a_save_is_at(sync_root: &std::path::Path, rel: &str, row: &crate::state_db::FileEntry) -> bool {
+    use crate::unknown_check::{EntryIdentity, entry_identity_at};
+    !row.is_dir()
+        && EngineBridge::placeholder_path_under(sync_root, rel).is_some_and(|place| match std::fs::symlink_metadata(&place) {
+            Ok(meta) => match entry_identity_at(&place) {
+                EntryIdentity::NotPlaceholder => meta.is_file(),
+                EntryIdentity::Unreadable => true,
+                EntryIdentity::Names(_) | EntryIdentity::Nameless => false,
+            },
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
+}
+
 /// The person deleted the entry of `row` at a place the account does not have it any more. Its line goes and it is only
-/// online, so the placeholder pass makes it at its row's place. An upload of it that still waits keeps its own copy.
+/// online, a folder with everything in it, so the placeholder pass makes it at its row's place. An upload of it that
+/// still waits keeps its own copy.
 fn came_from_an_old_place(
-    db: &crate::state_db::StateDb,
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
     row: &crate::state_db::FileEntry,
 ) -> Result<(), rusqlite::Error> {
     use crate::state_db::FileStatus;
-    // The status first: a stop between the two leaves the line, whose entry the mover then finds missing.
+    let db = bridge.db();
+    note_gone_from_old_place(bridge, row);
+    // The rows first, while the line still says where the entries were: a stop in between leaves the line, whose entry
+    // the mover then finds missing.
+    if row.is_dir() {
+        crate::backup_protect::mark_missing_cloud_only(db, sync_root, &row.path);
+    }
     db.set_status_if(&row.file_id, FileStatus::Local, FileStatus::CloudOnly)?;
     db.forget_moved_place(&row.file_id)?;
+    crate::state_db::note_places_freed();
     tracing::info!("upload driver: an entry was deleted at a place its item left; the item is not in the Trash");
     Ok(())
 }
@@ -949,9 +1020,16 @@ pub async fn handle_rename_with(
     // paths the account has.
     let row_side = |rel: &str| bridge.db().row_path_at_disk(rel).unwrap_or_else(|_| rel.to_string());
     let source_row_side = row_side(&source_rel);
-    let target_row_side = target_rel.as_deref().map(|rel| match rel.rsplit_once('/') {
-        Some((above, name)) => format!("{}/{name}", row_side(above)),
-        None => rel.to_string(),
+    let above = |path: &str| path.rsplit_once('/').map_or("", |(above, _)| above).to_string();
+    let target_row_side = target_rel.as_deref().map(|rel| {
+        // Another name in the folder it is in: the item stays in the folder the account has it in.
+        let folder = match above(rel) {
+            folder if folder == above(&source_rel) => above(source_row_side.trim_matches('/')),
+            folder if folder.is_empty() => folder,
+            folder => row_side(&folder),
+        };
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
     });
     let mutation = crate::backup_protect::rename_mutation(source, target);
     if check == ProtectionCheck::Check
@@ -1013,7 +1091,8 @@ pub async fn handle_rename_with(
         return;
     };
     // The drive rule was applied above (skipped for the engine's own change, or sent as made).
-    match send_rename(bridge, sync_root, target, &existing.file_id, identity, ProtectionCheck::Skip) {
+    let event = RenameEvent { source, by_this_process: check == ProtectionCheck::Skip };
+    match send_rename(bridge, sync_root, target, &existing.file_id, identity, Some(event), ProtectionCheck::Skip) {
         Rename::Sent | Rename::Known => {}
         // Renamed again or deleted since: the next event tells, and this is where it will say the entry was.
         Rename::Stale => note_without_entry(bridge, sync_root, &existing, Some(&target_rel)),

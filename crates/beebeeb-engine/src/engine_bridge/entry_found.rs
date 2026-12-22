@@ -259,15 +259,27 @@ pub(crate) fn entry_is_at(
     rel: &str,
     id: &str,
 ) -> Result<(), rusqlite::Error> {
+    let (folder, name) = place_as_line(db, sync_root, path, rel, id)?;
+    db.set_moved_place(id, folder.as_deref(), &name)
+}
+
+/// What the line of `id` says when its entry is at `path`: the folder and the name in it, or no folder and the whole path.
+pub(crate) fn place_as_line(
+    db: &StateDb,
+    sync_root: &Path,
+    path: &Path,
+    rel: &str,
+    id: &str,
+) -> Result<(Option<String>, String), rusqlite::Error> {
     if let Some((above, leaf)) = rel.rsplit_once('/')
         && let Some(ParentFolder::Live(folder)) = path.parent().map(|dir| folder_at(db, sync_root, dir))
         && folder != id
         && let Some(row) = db.get_file(&folder)?
         && same_place(&db.disk_path_of(&folder, &row.path)?, above)
     {
-        return db.set_moved_place(id, Some(&folder), leaf);
+        return Ok((Some(folder), leaf.to_string()));
     }
-    db.set_moved_place(id, None, rel)
+    Ok((None, rel.to_string()))
 }
 
 /// Whether a rename or move made here, still in the queue, of `row`'s item or of a folder it is in is what brought it

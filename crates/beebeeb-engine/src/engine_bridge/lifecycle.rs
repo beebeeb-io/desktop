@@ -39,6 +39,7 @@ impl EngineBridge {
             newly_held: Default::default(),
             renamed_here: Default::default(),
             without_entry: Default::default(),
+            gone_from_old_place: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
