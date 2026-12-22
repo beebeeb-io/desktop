@@ -110,6 +110,7 @@ pub fn scene(s: &mut State, frame: &'static str) {
 /// What arrived since the last frame (the speed test's steps). The shell calls it at the start
 /// of every frame; while a test runs it asks for another frame, so the steps show without a press.
 pub fn poll(s: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
+    s.settings.drive.window_shown(s.shell.main_is_shown());
     let (changed, more) = s.settings.drive.pump(seconds);
     if more {
         tx.wake_after(std::time::Duration::from_millis(100));

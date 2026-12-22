@@ -112,6 +112,19 @@ pub(super) fn read_local_with<E: DriveEngine>(
     }
 }
 
+/// The figures of [`read_local`] alone, without the folder tree, which reads every row. Not readable: what is held stays.
+pub(super) fn read_sizes<E: DriveEngine>(engine: &E, account: &str, send: &dyn Fn(Answer)) {
+    if !still_for(engine, account) {
+        return send(Answer::OnThisPc(None));
+    }
+    let system_copies = crate::engine_host::macos_downloaded::system()
+        .and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
+    match owned(engine.local_state(|db| on_this_pc(engine, db, system_copies.as_deref()))) {
+        Ok(on_pc) => send(Answer::OnThisPc(on_pc)),
+        Err(_) => log("drive settings: the local state could not be read"),
+    }
+}
+
 /// Task 2488: a local state that is not this account's reads as nothing (`None`); so does one read across a lock or a
 /// sign-out. Anything else that is not handed out could not be read.
 fn owned<T>(read: Result<Result<T, String>, LocalStateRefused>) -> Result<Option<T>, String> {

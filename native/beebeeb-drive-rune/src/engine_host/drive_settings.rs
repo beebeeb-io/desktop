@@ -52,9 +52,10 @@
 //! When it reads (P2-3): the figures worked out from the file list (Insights, the local sizes, the folder tree) read every
 //! row of the account, so only for the pane that is shown: when it opens and what is held is older than
 //! [`INSIGHTS_FRESH_FOR`] or from before a sync that ended, and again when a sync ends while it is shown. What is held
-//! stays drawn until the new figures land. With Settings closed a sync only marks them old. The use, Open at login and
-//! the preview store's figures are small and are read at a sign-in and an unlock. Not at launch, no periodic timer. A
-//! lock, a sign-out or another account drops them all.
+//! stays drawn until the new figures land. With Settings closed, or the window closed to the tray, a sync only marks them
+//! old; the open pane is read when the window shows again. A sync that ends during a read has it done once more. The use,
+//! Open at login and the preview store's figures are small and are read at a sign-in and an unlock. Not at launch, no
+//! periodic timer. A lock, a sign-out or another account drops them all.
 //!
 //! Must not: log a name, a path or an id; keep a name in memory while the vault is locked or no one is signed in;
 //! draw a value it has not read.
@@ -563,6 +564,8 @@ struct OnThisPc {
 enum Ask {
     /// The local sizes, the settings, Open at login and the folder tree.
     Read,
+    /// The local sizes and the last change, without the folder tree: Bandwidth shows nothing else of this PC.
+    Sizes,
     /// The account's use and its quota alone: Storage's bar, ahead of the insights' walk of the file list.
     Usage,
     Insights,
@@ -700,6 +703,9 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     os: Os,
     /// The pane last opened: read again for the new account after a change of gate or account.
     open: Option<Pane>,
+    /// The window is on screen (not closed to the tray), and what the open pane shows is asked when it is again.
+    shown: bool,
+    shown_due: bool,
     /// Diagnostics > App activity: sampled only while that pane is shown (`app_activity`).
     activity: app_activity::AppActivity,
     /// When the local sizes and the folder tree were last answered, and whether that read is out.
@@ -835,6 +841,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             bundle: Bundle::None,
             os: Os::real(),
             open: None,
+            shown: true,
+            shown_due: false,
             activity: app_activity::AppActivity::new(),
             local_at: None,
             local_reading: false,
@@ -1008,10 +1016,24 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
                 self.ask_insights();
             }
         }
-        // The local sizes, the last change and the folder tree: Sync and Storage show them, Bandwidth's status line says
-        // the last change. After the insights on Storage: the rows by type do not wait for the tree.
-        if matches!(pane, Pane::Sync | Pane::Storage | Pane::Bandwidth) {
+        // Bandwidth's status line says the last change, and nothing else of this PC.
+        if pane == Pane::Bandwidth {
+            self.send(Ask::Sizes);
+        }
+        // The local sizes, the last change and the folder tree: Sync and Storage show them. After the
+        // insights on Storage: the rows by type do not wait for the tree.
+        if matches!(pane, Pane::Sync | Pane::Storage) {
             self.ask_local();
+        }
+    }
+
+    /// [`Self::ask_shown`] for the open pane, now or (the window is closed to the tray) when it is on screen again.
+    fn ask_open_pane(&mut self) {
+        self.shown_due = !self.shown;
+        if self.shown
+            && let Some(pane) = self.open
+        {
+            self.ask_shown(pane);
         }
     }
 
@@ -1181,7 +1203,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
     let refuse = |words| send(Answer::Refused(words));
     let reads = matches!(
         ask,
-        Ask::Read | Ask::Usage | Ask::Insights | Ask::Trash | Ask::AtLogin | Ask::Bandwidth | Ask::Previews
+        Ask::Read | Ask::Sizes | Ask::Usage | Ask::Insights | Ask::Trash | Ask::AtLogin | Ask::Bandwidth | Ask::Previews
     );
     if !reads && !still_for(engine, &account) {
         // The account that asked has left, or the vault is locked: nothing is changed for whoever is here now.
@@ -1193,6 +1215,11 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
             let started = Instant::now();
             read_local(engine, platform, &account, &send);
             took("the local sizes and the folder tree", waited, started);
+        }
+        Ask::Sizes => {
+            let started = Instant::now();
+            reads::read_sizes(engine, &account, &send);
+            took("the local sizes", waited, started);
         }
         Ask::Usage => {
             let started = Instant::now();
@@ -1409,6 +1436,12 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         }
     }
 
+    fn window_shown(&mut self, shown: bool) {
+        // A read that ended while the window was closed left what it could not do again: done when it shows.
+        self.shown_due |= shown && !self.shown && (self.insights_old || self.local_old);
+        self.shown = shown;
+    }
+
     /// The gate or the account changed: what the window held goes now, a new generation starts, and an open vault
     /// is read again. Only then the worker's answers: one counts when it was asked in this generation and is for
     /// the account the window sees.
@@ -1453,9 +1486,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 }
                 self.send(Ask::AtLogin);
                 self.send(Ask::Previews);
-                if let Some(pane) = self.open {
-                    self.ask_shown(pane);
-                }
+                self.ask_open_pane();
                 if self.open == Some(Pane::Bandwidth) {
                     self.send(Ask::Bandwidth);
                 }
@@ -1472,10 +1503,11 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             if ended && self.mine() {
                 self.insights_old = true;
                 self.local_old = true;
-                if let Some(pane) = self.open {
-                    self.ask_shown(pane);
-                }
+                self.ask_open_pane();
             }
+        }
+        if self.shown && self.shown_due {
+            self.ask_open_pane();
         }
         while let Ok(Tagged {
             generation,
@@ -1500,6 +1532,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                         if usage.is_some() {
                             self.usage = usage;
                         }
+                        // A sync ended while it was worked out: read once more.
+                        if self.insights_old && self.shown && matches!(self.open, Some(Pane::Insights | Pane::Storage)) {
+                            self.ask_insights();
+                        }
                     } else {
                         // The account left while it was worked out: nothing of it is kept; Try again asks anew.
                         self.insights = Insights::Failed(INSIGHTS_FAILED.into());
@@ -1511,6 +1547,9 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                     if mine {
                         self.local_at = Some(Instant::now());
                         self.keep = keep;
+                        if self.local_old && self.shown && matches!(self.open, Some(Pane::Sync | Pane::Storage)) {
+                            self.read_local_again();
+                        }
                     }
                 }
                 _ if !mine => {}
@@ -1564,6 +1603,7 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
     /// A pane of Drive's settings opened: insights reads again when what it holds is old (P2-3).
     fn opened(&mut self, pane: Pane) {
         self.open = Some(pane);
+        self.shown_due = false;
         if pane == Pane::Diagnostics {
             self.activity.show();
         } else {
