@@ -5,6 +5,10 @@
 //! An update still has to download when it is answered: its Discard is kept as a [`Consent`], and the edits go only
 //! when the app quits for the update ([`holds_restart`]).
 //!
+//! Locked, nothing can be saved and nobody may drop the edits: a quit goes on when the lock sealed them as a draft
+//! (offered when the file opens again), and else says to unlock first. An editor that stopped under the question is
+//! said, and the person still chooses.
+//!
 //! The sign-out of this app is asked by the engine (it refuses with `UnsavedEdits`) and drawn by Security's
 //! confirm; both use [`question`] and [`save_open_editor`], so the words, the buttons and the Save are one.
 
@@ -71,6 +75,9 @@ pub(crate) struct Leave {
     /// The question goes by itself then, and nothing is dropped: an answer after it would quit for an update that is
     /// no longer waiting.
     pub until: Option<Instant>,
+    /// The editor stopped while the question was up: nothing can be saved any more. Until when this PC kept its
+    /// changes ("14:32"), when it did.
+    pub stopped: Option<Option<String>>,
 }
 
 /// "Discard and continue" on an update: exactly what was unsaved at the answer may go when the app quits for the
@@ -144,7 +151,8 @@ pub(crate) fn holds(s: &State) -> bool {
                 .office
                 .edit
                 .as_ref()
-                .is_some_and(|e| !e.stopped && e.unsaved())
+                // A lock or a sign-out closed the document: its unsaved work was sealed, and nothing of it is open.
+                .is_some_and(|e| !e.stopped && e.unsaved() && !matches!(ui.file.body, super::Body::Stopped(_)))
     })
 }
 
@@ -227,7 +235,9 @@ pub(crate) fn save_open_editor(s: &mut State) -> bool {
 /// A save of the open editor is on its way.
 fn saving(s: &State) -> bool {
     s.viewer.ui.as_ref().is_some_and(|ui| {
-        (ui.editor.is_some() && ui.source.saving()) || ui.office.edit.as_ref().is_some_and(|e| e.saving)
+        // The text's own save: another change of the file under way (Available offline) is not it.
+        (ui.editor.as_ref().is_some_and(|e| e.sent.is_some()) && ui.source.saving())
+            || ui.office.edit.as_ref().is_some_and(|e| e.saving)
     })
 }
 
@@ -237,6 +247,64 @@ pub(crate) fn save_state(s: &State) -> Option<bool> {
         return None;
     }
     Some(!holds(s))
+}
+
+/// The app is locked, or the away lock covers it.
+fn locked(s: &State) -> bool {
+    s.shell.app.gate() == crate::shell::app::GateState::Locked || crate::shell::registry::covered(s)
+}
+
+/// Every unsaved change is sealed on this PC as it is now: a quit loses nothing.
+fn kept_as_draft(s: &State) -> bool {
+    !holds(s) || s.viewer.ui.as_ref().is_some_and(super::Ui::draft_safe)
+}
+
+/// The Office editor stopped with changes no save has landed.
+fn stopped(s: &State) -> bool {
+    let edit = s.viewer.ui.as_ref().and_then(|ui| ui.office.edit.as_ref());
+    edit.is_some_and(|edit| edit.stopped && edit.unsaved())
+}
+
+/// What a question that has nothing to save says, and whether the ending may go on from it.
+fn no_save_words(s: &State, leave: &Leave) -> Option<(String, bool)> {
+    let device = beebeeb_engine::device_word!();
+    if leave.then == Then::Quit && locked(s) && !leave.saving {
+        return Some(if kept_as_draft(s) {
+            (format!("Your unsaved changes are kept on {device}. Open the file again to restore them."), true)
+        } else {
+            ("Unlock Beebeeb to save your changes. Nothing was closed.".to_string(), false)
+        });
+    }
+    Some(match (leave.stopped.as_ref()?, leave.then) {
+        // A sign-out deletes what this PC kept.
+        (Some(at), Then::Quit | Then::Update | Then::FinishUpdate) => {
+            let kept = format!("Your changes up to {at} are kept on {device}. Open the file again to restore them.");
+            (format!("The editor stopped. {kept}"), true)
+        }
+        _ => ("The editor stopped, and your last changes were not saved.".to_string(), true),
+    })
+}
+
+/// The question with nothing to save: `go` (Quit, Sign out, Update) when the ending may go on, and Cancel.
+fn no_save_question(title: &str, words: &str, go: bool, t: &Theme) -> El {
+    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
+    let go_b = set::button("btn-1", title, None, Look::Primary, Size::Medium, false, t).on_press_tx(on_go);
+    let card = if skin::current() == skin::Skin::Mac {
+        let buttons = if go { vec![cancel_b, go_b] } else { vec![cancel_b] };
+        set::sheet_enter(title, 440.0, title, words, buttons, go.then_some(1), t)
+    } else {
+        let foot = if go { vec![(go_b, false), (cancel_b, true)] } else { vec![(cancel_b, true)] };
+        set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, go.then_some(0), t)
+    };
+    card.modal_tx(false, move |s: &mut State, tx: &mut Tx| on_cancel(s, tx))
+}
+
+/// The ending goes on from [`no_save_question`]: asked again here, what a lock kept may not hold any more.
+fn on_go(s: &mut State, tx: &mut Tx) {
+    let Some(leave) = s.viewer.leave.clone() else { return };
+    if no_save_words(s, &leave).is_some_and(|(_, go)| go) {
+        proceed(s, tx, leave.then, true);
+    }
 }
 
 /// The question: "You have unsaved changes in <name>." with Save, `discard` and Cancel.
@@ -286,6 +354,19 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if !holds(s) {
         return false;
     }
+    if then == Then::Quit && locked(s) {
+        // The lock seals in the background: a quit right after it waits for that, for a moment.
+        use crate::engine_host::viewer::viewer_office::text_draft;
+        text_draft::wait_for_lock_seals();
+        if !kept_as_draft(s) {
+            // The window can be covered before the engine is locked, and a disk that was full may have room again.
+            text_draft::seal_for_quit();
+        }
+        if kept_as_draft(s) {
+            s.viewer.leave = None;
+            return false;
+        }
+    }
     if let Some(ui) = s.viewer.ui.as_mut() {
         ui.note_refusal_seen();
     }
@@ -300,6 +381,7 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
             saving: saving(s),
             refused: false,
             until: None,
+            stopped: None,
         });
     }
     // An open dialog would be drawn over the question.
@@ -383,6 +465,7 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
 fn drop_for_good(s: &mut State, how: &str) {
     if let Some(ui) = s.viewer.ui.as_mut() {
         ui.office_discard_draft(how);
+        ui.text_discard_draft(how);
         ui.discard_refused();
     }
     // Before the session or the process ends.
@@ -437,22 +520,27 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         return behind;
     };
     let t = tokens::theme(crate::theme::dark(cx));
-    let words = if leave.refused {
+    let words = if no_save_words(s, leave).is_some() {
+        String::new()
+    } else if leave.refused {
         format!("The changes were not saved. {}", leave.then.nothing_done())
     } else {
         // A locked app names no file.
         words(if locked(s) { "an open document" } else { &leave.name }, leave.saving)
     };
-    let card = question(
-        leave.then.title(),
-        &words,
-        leave.saving,
-        leave.then.discard(),
-        on_save,
-        on_discard,
-        on_cancel,
-        &t,
-    )
+    let card = match no_save_words(s, leave) {
+        Some((words, go)) => no_save_question(leave.then.title(), &words, go, &t),
+        None => question(
+            leave.then.title(),
+            &words,
+            leave.saving,
+            leave.then.discard(),
+            on_save,
+            on_discard,
+            on_cancel,
+            &t,
+        ),
+    }
     .focus_return(back_key(s));
     // A Mac's sheet hangs under the 32 pt title bar.
     let top = if skin::current() == skin::Skin::Mac { 32.0 } else { 0.0 };
@@ -464,7 +552,20 @@ pub(crate) fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
         .child(rune::el().key("dialog-unsaved").pin(Some(0.0), Some(top), Some(0.0), Some(0.0)).child(card))
 }
 
-/// The poll: the question goes with its editor; while Save waits, the ending follows the save.
+/// The editor stopped under the question: it says so from now on, and the person still answers.
+fn say_stopped(s: &mut State) -> bool {
+    let kept = s.viewer.ui.as_ref().and_then(|ui| ui.source.recovery(&ui.file.id)).map(|kept| kept.at);
+    match s.viewer.leave.as_mut() {
+        Some(leave) if leave.stopped.is_none() => {
+            leave.saving = false;
+            leave.stopped = Some(kept);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The poll: with nothing unsaved any more the ending goes on; while Save waits, it follows the save.
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if locked(s) {
         end_consent(s);
@@ -479,19 +580,22 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
     }
     if !leave.saving {
-        if !holds(s) {
-            s.viewer.leave = None;
-            // A quit the Mac waits for goes on: nothing is unsaved any more.
-            crate::shell::macos_quit::answer(true);
-            return true;
+        if holds(s) || (leave.then == Then::Quit && locked(s)) {
+            return false;
         }
-        return false;
+        if stopped(s) {
+            return say_stopped(s);
+        }
+        proceed(s, tx, leave.then, false);
+        return true;
     }
     match save_state(s) {
         None => {
             tx.wake_after(std::time::Duration::from_millis(100));
             false
         }
+        // Nothing landed: the editor that was to save it stopped.
+        Some(true) if stopped(s) => say_stopped(s),
         Some(true) => {
             proceed(s, tx, leave.then, false);
             true

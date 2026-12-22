@@ -58,8 +58,10 @@ impl Ui {
             self.dialog = None;
         }
         if landed {
+            editor.from = None;
             if let Some(mut sent) = sent {
                 use zeroize::Zeroize;
+                self.source.draft_saved(&sent, file.version);
                 editor.base.zeroize();
                 editor.base = std::mem::take(&mut *sent);
             }
