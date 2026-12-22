@@ -24,7 +24,7 @@ mod window_tests;
 use rune::Tx;
 
 use crate::State;
-use crate::shell::update_notice::{Stage, UpdateNotice};
+use crate::shell::update_notice::UpdateNotice;
 use crate::ui::banner::Run;
 use crate::ui::gate::Scene;
 pub use grid::grid_body;
@@ -260,11 +260,7 @@ impl Ui {
             },
             BannerKind::Update => status.update.as_ref().is_some_and(|update| {
                 self.update_dismissed.as_deref() == Some(update.version.as_str())
-                    && match update.stage {
-                        Stage::Working => false,
-                        Stage::Failed => self.failure_dismissed.is_some() && self.failure_dismissed == update.says,
-                        Stage::Available | Stage::Downloaded => true,
-                    }
+                    && (update.quiet() || (self.failure_dismissed.is_some() && self.failure_dismissed == update.says))
             }),
             _ => false,
         }
@@ -319,7 +315,8 @@ impl Ui {
             }
             BannerKind::Update => match status.update {
                 Some(update) if update.dismissible() => {
-                    self.failure_dismissed = update.says.filter(|_| update.stage == Stage::Failed);
+                    let quiet = update.quiet();
+                    self.failure_dismissed = update.says.filter(|_| !quiet);
                     self.update_dismissed = Some(update.version);
                 }
                 _ => return false,

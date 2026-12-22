@@ -61,9 +61,11 @@ impl UpdateNotice {
         matches!(self.stage, Stage::Available | Stage::Downloaded)
     }
 
-    /// Its line may be closed: not while a press is worked on.
+    /// Its line may be closed: not while a press is worked on. The words that stand until Beebeeb restarts may be too:
+    /// nothing is worked on then.
     pub fn dismissible(&self) -> bool {
-        self.stage != Stage::Working
+        use crate::engine_host::settings::updates::{HELD_BACK, SYNC_UNCONFIRMED};
+        self.stage != Stage::Working || matches!(self.says.as_deref(), Some(HELD_BACK | SYNC_UNCONFIRMED))
     }
 
     /// The button's words; `None` while the press is worked on.
