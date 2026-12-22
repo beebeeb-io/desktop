@@ -612,7 +612,7 @@ pub(super) fn shell_scrolling(name: &str, width: f32, title: &str, sub: Option<&
         },
         t,
     );
-    layered(name, dialog::scrim(32.0, card, t).py(24.0))
+    layered(name, dialog::scrim(32.0, card, t).py(scale::space::S24))
 }
 
 /// The scrim and its card as the window's modal layer.
