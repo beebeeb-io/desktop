@@ -95,7 +95,7 @@ pub enum ActionError {
     /// holds one entry for the two: the press would reach the other item's file, so nothing was done.
     NameSharedButCase,
     /// Windows allows no file with its name (a `"` or `:` from a Mac or the web), so this PC holds nothing of it.
-    /// Asking again changes nothing; renaming it on the web does.
+    /// Asking again changes nothing; renaming it does.
     NameNotAllowed,
     /// Pin to sidebar left it: the sidebar already holds as many pins as web allows. Nothing was changed.
     PinLimit,
