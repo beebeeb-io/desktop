@@ -59,6 +59,7 @@ pub(super) enum Refused {
 }
 
 /// The fate of `queued`, saved from `base`, with the refused save retired ([`Refused::Retire`]).
+#[cfg(test)]
 pub(super) fn look(db: &StateDb, file_id: &str, queued: &QueuedSave, base: i64) -> Result<Fate, rusqlite::Error> {
     look_as(db, file_id, queued, base, Refused::Retire)
 }
