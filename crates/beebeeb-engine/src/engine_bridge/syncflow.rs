@@ -264,9 +264,7 @@ fn name_heal_is_due(db: &StateDb, now_secs: i64) -> Result<bool, EngineError> {
 /// dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause the client already
 /// waited out (Retry-After) is on top of that. The request stays, and the ops and the queue run in between.
 fn hold_the_next_snapshot(db: &StateDb, error: &anyhow::Error) -> Result<(), EngineError> {
-    let retry_after = error
-        .downcast_ref::<crate::api_client::DesktopApiError>()
-        .and_then(|e| e.snapshot_retry_after());
+    let retry_after = crate::first_list_retry::retry_after_of(error);
     let wait = db.note_snapshot_failed(unix_now_secs(), retry_after)?;
     tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
     Ok(())
@@ -835,7 +833,7 @@ async fn sync_tick_pull(
     };
     // dm-110: a failed snapshot's back-off holds every snapshot, whoever asked, until it runs out.
     // (Not the first list on Windows and Linux: `first_list_retry`.)
-    let snapshot_held = bridge.db().snapshot_backoff_until()? > unix_now_secs();
+    let snapshot_held = bridge.db().snapshot_is_held(unix_now_secs())?;
     let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
     let heal_due = heal_due && !snapshot_held;
     let only_the_heal = heal_due && !needs_resnapshot;

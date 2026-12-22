@@ -438,6 +438,12 @@ impl StateDb {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(Self::sync_state_i64(&conn, "snapshot_backoff_until")?.unwrap_or(0))
     }
+    /// dm-110: does a failed snapshot's back-off hold the next one at `now`? An end further ahead than the longest wait
+    /// was written by a clock that has since been set back: it is not believed.
+    pub fn snapshot_is_held(&self, now: i64) -> Result<bool> {
+        let until = self.snapshot_backoff_until()?;
+        Ok(until > now && until <= now.saturating_add(Self::SNAPSHOT_BACKOFF_MAX_SECS))
+    }
     /// dm-110: a snapshot failed at `now`: back off (doubling, from `retry_after` at least).
     /// Returns the seconds the next one waits.
     pub fn note_snapshot_failed(&self, now: i64, retry_after_secs: Option<i64>) -> Result<i64> {

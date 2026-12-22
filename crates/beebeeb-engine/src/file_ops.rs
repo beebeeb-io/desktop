@@ -97,6 +97,14 @@ pub fn full_path(sync_root: &Path, rel: &str) -> Result<PathBuf, DriveError> {
     }
 }
 
+/// [`full_path`] of an item that is already there: when that place is another entry's, no new name is the one taken.
+fn source_path(sync_root: &Path, rel: &str) -> Result<PathBuf, DriveError> {
+    full_path(sync_root, rel).map_err(|refused| match refused {
+        DriveError::NameTaken => DriveError::Failed("name check"),
+        other => other,
+    })
+}
+
 /// Whether a child named `name` exists in `parent_rel`, as Windows and macOS compare names
 /// (case-insensitively): on disk, or in the mirror (a cloud-only item has no bytes but has a name).
 pub fn name_taken(db: &StateDb, sync_root: &Path, parent_id: Option<&str>, parent_rel: &str, name: &str) -> bool {
@@ -177,16 +185,17 @@ pub fn rename(db: &StateDb, sync_root: &Path, entry: &FileEntry, name: &str) -> 
     }
     refuse_if_shared_read_only(db, Some(entry))?;
     refuse_if_protected(db, &old_rel, Mutation::Rename)?;
+    // The entry at the row's place is renamed: never one that is another row's (`case_place`).
+    case_place::refuse_shared_place(db, sync_root, Some(entry))?;
+    let from = source_path(sync_root, &old_rel)?;
     // A change of case only is the same name to Windows: no clash with itself.
     let same_but_case =
         vault_tree::folder_leaf_name(&old_rel).is_some_and(|old| old.to_lowercase() == name.to_lowercase());
     if !same_but_case && name_taken(db, sync_root, entry.parent_id.as_deref(), &parent_rel, &name) {
         return Err(DriveError::NameTaken);
     }
-    // The entry at the row's place is renamed: never one that is another row's (`case_place`).
-    case_place::refuse_shared_place(db, sync_root, Some(entry))?;
     let new_rel = join_rel(&parent_rel, &name);
-    std::fs::rename(full_path(sync_root, &old_rel)?, full_path(sync_root, &new_rel)?).map_err(DriveError::io)?;
+    std::fs::rename(from, full_path(sync_root, &new_rel)?).map_err(DriveError::io)?;
     Ok(new_rel)
 }
 
@@ -225,7 +234,7 @@ pub fn move_items(
             return Err(DriveError::NameTaken);
         }
         case_place::refuse_shared_place(db, sync_root, Some(entry))?;
-        plan.push((full_path(sync_root, &old_rel)?, full_path(sync_root, &new_rel)?));
+        plan.push((source_path(sync_root, &old_rel)?, full_path(sync_root, &new_rel)?));
     }
     for (from, to) in plan {
         std::fs::rename(from, to).map_err(DriveError::io)?;
@@ -284,13 +293,14 @@ pub fn duplicate(db: &StateDb, sync_root: &Path, entry: &FileEntry) -> Result<St
     }
     // The copy is made from the entry at the row's place: never from another row's bytes.
     case_place::refuse_shared_place(db, sync_root, Some(entry))?;
+    let from = source_path(sync_root, &old_rel)?;
     for attempt in 1..1000 {
         let candidate = copy_name(&name, attempt);
         if name_taken(db, sync_root, entry.parent_id.as_deref(), &parent_rel, &candidate) {
             continue;
         }
         let new_rel = join_rel(&parent_rel, &candidate);
-        copy_recursive(&full_path(sync_root, &old_rel)?, &full_path(sync_root, &new_rel)?).map_err(DriveError::io)?;
+        copy_recursive(&from, &full_path(sync_root, &new_rel)?).map_err(DriveError::io)?;
         return Ok(new_rel);
     }
     Err(DriveError::NameTaken)

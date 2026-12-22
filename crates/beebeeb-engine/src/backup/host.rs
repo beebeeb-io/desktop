@@ -278,7 +278,7 @@ where
     if let Some(read) = memo.as_ref() {
         return read.clone();
     }
-    if db.snapshot_backoff_until().unwrap_or(0) > now {
+    if db.snapshot_is_held(now).unwrap_or(false) {
         return None;
     }
     let read = match fetch().await {
