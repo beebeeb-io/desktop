@@ -1501,7 +1501,15 @@ pub fn reconcile_placeholder_state_with(
     let plan = crate::os_state_reconcile::plan_reconcile(
         rows,
         cursor.load(Ordering::Relaxed),
-        |parent| placeholders::list_dir_attributes(&native(parent)),
+        // A folder whose name Windows refuses is never on disk: nothing to list, not a folder that failed to list
+        // (that asked for another full pass, every time and for good).
+        |parent| {
+            if crate::drive_v2::case_place::windows_allows(parent) {
+                placeholders::list_dir_attributes(&native(parent))
+            } else {
+                Ok(Default::default())
+            }
+        },
         |rel| placeholders::read_os_placeholder_state(&native(rel)),
     );
     cursor.store(plan.next_cursor, Ordering::Relaxed);
