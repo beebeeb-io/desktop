@@ -15,6 +15,7 @@ use crate::api_client::ApiClient;
 use crate::drive_v2::DriveError;
 use crate::engine_bridge::EngineBridge;
 use crate::file_ops::{self, queued};
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
 use crate::file_provider_port::{FinderTell, containers_of, tell_finder};
 
 /// The most bytes of one file a Duplicate holds in memory (the viewer's limit).
@@ -31,25 +32,28 @@ impl<C: CredentialStores> Engine<C> {
             .edit_credentials(state.session())
             .map_err(|_| DriveError::SignedOut)?;
         // The ids queued before an error are told to Finder too: their rows are in the list and their ops are due.
-        let (answer, ids, containers) = state
+        let (answer, ids) = state
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
                 // What the edit logs for the working set is read from here on: the folders a move left are in it.
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
                 let tip = db.fp_change_tip().unwrap_or(0);
                 let mut ids = Vec::new();
                 let answer = queue(&EngineBridge::new(self.identity, db.clone(), api), &mut ids);
-                let containers = containers_of(&db, &ids, tip);
-                (answer, ids, containers)
+                // At once, from a thread of its own: the rows and the log are written, so the extension's next read has
+                // the change. A working set that could not be told is owed to the next tick (`tell_finder`).
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+                if !ids.is_empty() {
+                    tell_finder(FinderTell {
+                        working_set: true,
+                        ids: ids.clone(),
+                        containers: containers_of(&db, &ids, tip),
+                    });
+                }
+                (answer, ids)
             })
             .map_err(|_| DriveError::SignedOut)?;
         if !ids.is_empty() {
-            // At once, from a thread of its own: the rows and the log are written, so the extension's next read has the
-            // change. A working set that could not be told is owed to the next tick (`tell_finder`).
-            tell_finder(FinderTell {
-                working_set: true,
-                ids,
-                containers,
-            });
             self.nudge_runner();
         }
         answer
