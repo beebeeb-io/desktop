@@ -10,12 +10,33 @@
 //! - A rename made on this PC moves the row to where its entry is and removes the line in the same transaction
 //!   ([`forget_place_conn`]).
 //!
+//! How a line ends: the entry is at its row's place (`follow_places` moved it, or found it there); the row came back to
+//! the line's place (the trigger); the row is gone (the trigger); the item is in the Trash and nothing of it is at the
+//! line's place; or the entry is nowhere (`wait` = missing, [`StateDb::forget_missing_places`] or a second look).
+//!
+//! Every writer of `files.path` or `files.parent_id`, and what the trigger makes of it:
+//! - `upsert_file_conn` then `set_file_contract_state_conn` (the pull, a folder's descendants after its rename, shared
+//!   rows, a landing, a create here): one transaction, the path first and the parent second. A new row gets its parent
+//!   while its path stays: no line. A rename: a line from the first write. A move: a line from the second, whose old
+//!   parent is another folder than the one its path names. Below a renamed folder only the leading part changes: none.
+//!   A shared row was made in the folder like any other, so its rename is followed.
+//! - A first name after an unreadable one: the old path is empty, nothing was on disk, no line.
+//! - `rehome_op`, the reconcile's remap and `ResolveParent`: another parent id for the same folder. The path stays and
+//!   the old parent's path is the one it names: no line.
+//! - `rehome_kept_row_conn` (its folder is gone): a line. `take_back_unsent_move`, `untrash` of the root: the row is in
+//!   the Trash as it is written, and nothing of it is on disk: none.
+//! - `enqueue_local_rename`, `fold_local_rename`: the entry is at the new place already, so they have to call
+//!   [`forget_place_conn`]; a line left there ends at the next look, which finds the entry at its row's place.
+//! - `enqueue_app_rename`, `revert_app_rename` (Mac; Windows only for names it allows no file): a line, as for a pull.
+//!
 //! Only Windows has entries that can be cut off this way, so only Windows (and test builds) has the trigger: elsewhere
 //! the table stays empty and every question here gives back the path it was asked with, after one lookup.
 
 use super::*;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Whether this build follows the entries of moved items (the trigger exists).
 pub const FOLLOWS_PLACES: bool = cfg!(any(target_os = "windows", test, feature = "test-support"));
@@ -27,8 +48,16 @@ const MAX_DEPTH: usize = 64;
 /// place than its row's, without a line, was renamed on this PC.
 const PLACES_KNOWN_KEY: &str = "places_known";
 
-/// This run's first full walk of the sync folder is still owed (a library synced by an earlier run only).
-static FIRST_WALK_OWED: AtomicBool = AtomicBool::new(false);
+/// Since when this run's first full walk of the sync folder is owed (a library synced by an earlier run only).
+static FIRST_WALK_OWED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The walk may never end (a folder that keeps taking in new files, a disk that fails): new items are not kept out of
+/// the sync folder for longer than this. An entry the walk has not found by then gets a second one at its row's place;
+/// the older one is then a leftover, which nothing deletes.
+const FIRST_WALK_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Something the placeholder pass was waiting for ended outside a tick ([`take_places_freed`]).
+static PLACES_FREED: AtomicBool = AtomicBool::new(false);
 
 /// Why an entry is still at its old place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +110,11 @@ fn leaf_sql(path: &str) -> String {
     format!("substr({path}, length(rtrim({path}, replace({path}, '/', ''))) + 1)")
 }
 
+/// The folder part of `path`, in SQL ('' at the top level).
+fn folder_sql(path: &str) -> String {
+    format!("rtrim(rtrim({path}, replace({path}, '/', '')), '/')")
+}
+
 pub(super) fn create_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS moved_places (
@@ -99,26 +133,47 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
     }
     let (old, new) = ("TRIM(OLD.path, '/')", "TRIM(NEW.path, '/')");
     let (old_leaf, new_leaf) = (leaf_sql(old), leaf_sql(new));
+    let (old_folder, new_folder) = (folder_sql(old), folder_sql(new));
     // A path that changed only because a folder above it did is no new place (its parent id and its name stay). A row
-    // that never learned its parent is placed by its whole path. A parent that becomes unknown while the path stays
-    // in a folder is lost knowledge, not a move.
+    // that never learned its parent is placed by its whole path; when the folder of that path is gone and the new one
+    // is there, the folder was renamed, not the row. Another parent id for the folder the path names already is no
+    // move, and a parent that becomes unknown while the path stays in a folder is lost knowledge.
+    // A changed row is worth another look at once. One that is back at the line's own place needs no line.
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS files_moved_place_follows_change
          AFTER UPDATE OF path, parent_id ON files
          WHEN OLD.status != 'trashing' AND {old} != '' AND {new} != ''
-          AND ({old_leaf} IS NOT {new_leaf}
-               OR (OLD.parent_id IS NULL AND {old} IS NOT {new})
-               OR (OLD.parent_id IS NOT NULL AND OLD.parent_id IS NOT NEW.parent_id
-                   AND (NEW.parent_id IS NOT NULL OR instr({new}, '/') = 0)))
+          AND ({old} IS NOT {new} OR OLD.parent_id IS NOT NEW.parent_id)
          BEGIN
-             INSERT OR IGNORE INTO moved_places(file_id, parent_id, name, since)
-             VALUES (NEW.file_id, OLD.parent_id, CASE WHEN OLD.parent_id IS NULL THEN {old} ELSE {old_leaf} END,
-                     CAST(strftime('%s', 'now') AS INTEGER));
+             UPDATE moved_places SET wait = NULL, attempts = 0, retry_at = 0
+             WHERE file_id = NEW.file_id AND (wait IS NOT NULL OR attempts != 0 OR retry_at != 0);
+             INSERT INTO moved_places(file_id, parent_id, name, since)
+             SELECT NEW.file_id, OLD.parent_id, CASE WHEN OLD.parent_id IS NULL THEN {old} ELSE {old_leaf} END,
+                    CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE NOT EXISTS (SELECT 1 FROM moved_places WHERE file_id = NEW.file_id)
+               AND ({old_leaf} IS NOT {new_leaf}
+                    OR (OLD.parent_id IS NULL AND {old} IS NOT {new}
+                        AND NOT ({old_folder} != '' AND {new_folder} != ''
+                                 AND NOT EXISTS (SELECT 1 FROM files AS was
+                                                 WHERE was.path IN ({old_folder}, '/' || {old_folder})
+                                                   AND was.status != 'trashing')
+                                 AND EXISTS (SELECT 1 FROM files AS now_at
+                                             WHERE now_at.path IN ({new_folder}, '/' || {new_folder})
+                                               AND now_at.item_kind = 'folder')))
+                    OR (OLD.parent_id IS NOT NULL AND OLD.parent_id IS NOT NEW.parent_id
+                        AND (NEW.parent_id IS NOT NULL OR instr({new}, '/') = 0)
+                        AND NOT EXISTS (SELECT 1 FROM files AS was
+                                        WHERE was.file_id = OLD.parent_id AND TRIM(was.path, '/') = {new_folder})));
+             DELETE FROM moved_places
+             WHERE file_id = NEW.file_id AND parent_id IS NEW.parent_id
+               AND name = CASE WHEN parent_id IS NULL THEN {new} ELSE {new_leaf} END;
          END;
          CREATE TRIGGER IF NOT EXISTS files_moved_place_follows_delete
          AFTER DELETE ON files
          BEGIN
              DELETE FROM moved_places WHERE file_id = OLD.file_id;
+             UPDATE moved_places SET parent_id = NULL, name = TRIM(OLD.path, '/') || '/' || name
+             WHERE parent_id = OLD.file_id AND TRIM(OLD.path, '/') != '';
          END;"
     ))
 }
@@ -143,9 +198,20 @@ pub(super) fn move_place_id_conn(conn: &Connection, provisional: &str, server: &
     Ok(())
 }
 
+/// `read`, or `empty` when this database has no such table: one opened for reading only that no 0.9.4 has opened yet
+/// (such an open migrates nothing). Every other error stays one.
+fn or_empty<T>(conn: &Connection, read: Result<T>, empty: T) -> Result<T> {
+    match read {
+        Err(_) if !conn.table_exists(None, "moved_places")? => Ok(empty),
+        read => read,
+    }
+}
+
 fn any_conn(conn: &Connection) -> Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM moved_places)")?
-        .query_row([], |r| r.get(0))
+    let any = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM moved_places)")
+        .and_then(|mut any| any.query_row([], |r| r.get(0)));
+    or_empty(conn, any, false)
 }
 
 fn place_from_row(row: &rusqlite::Row<'_>) -> Result<MovedPlace> {
@@ -159,36 +225,52 @@ fn place_from_row(row: &rusqlite::Row<'_>) -> Result<MovedPlace> {
     })
 }
 
+/// A line (`m`, its row `f`) a person is told about.
+const SHOWN_WAIT_SQL: &str = "m.wait IN ('name_refused', 'name_taken', 'in_use') AND f.status != 'trashing'";
+
 const PLACE_COLUMNS: &str = "m.file_id, m.parent_id, m.name, m.wait, m.attempts, m.retry_at";
 
 fn place_conn(conn: &Connection, file_id: &str) -> Result<Option<MovedPlace>> {
-    conn.prepare_cached(&format!("SELECT {PLACE_COLUMNS} FROM moved_places AS m WHERE m.file_id = ?1"))?
-        .query_row(params![file_id], place_from_row)
-        .optional()
+    let place = conn
+        .prepare_cached(&format!("SELECT {PLACE_COLUMNS} FROM moved_places AS m WHERE m.file_id = ?1"))
+        .and_then(|mut place| place.query_row(params![file_id], place_from_row).optional());
+    or_empty(conn, place, None)
 }
 
-/// The live row at `rel` (row side): its id and whether it has a line. One without a line comes first.
-fn row_at_conn(conn: &Connection, rel: &str) -> Result<Option<(String, bool)>> {
+/// The live row at `rel` (row side): its id and whether it has a line. One without a line comes first, then one in the
+/// folder `parent` (two folders may have one name).
+fn row_at_conn(conn: &Connection, rel: &str, parent: Option<&str>) -> Result<Option<(String, bool)>> {
     conn.prepare_cached(
         "SELECT f.file_id, EXISTS(SELECT 1 FROM moved_places AS m WHERE m.file_id = f.file_id) AS moved
-         FROM files AS f WHERE f.path IN (?1, ?2) AND f.status != 'trashing' ORDER BY moved, f.file_id LIMIT 1",
+         FROM files AS f WHERE f.path IN (?1, ?2) AND f.status != 'trashing'
+         ORDER BY moved, f.parent_id IS NOT ?3, f.file_id LIMIT 1",
     )?
-    .query_row(params![rel, toggled_slash(rel)], |r| Ok((r.get(0)?, r.get(1)?)))
+    .query_row(params![rel, toggled_slash(rel), parent], |r| Ok((r.get(0)?, r.get(1)?)))
+    .optional()
+}
+
+/// The folder the row `file_id` is in, by id, while its path is still `folder` (what the row's own path says).
+fn folder_of_conn(conn: &Connection, file_id: &str, folder: &str) -> Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT up.file_id FROM files AS f JOIN files AS up ON up.file_id = f.parent_id
+         WHERE f.file_id = ?1 AND TRIM(up.path, '/') = ?2",
+    )?
+    .query_row(params![file_id, folder], |r| r.get(0))
     .optional()
 }
 
 /// Where the entry of `rel` (a path as rows store it, trimmed) is on disk. `own`: the item asked about, whose line
-/// counts though another row has the same path.
+/// counts though another row has the same path. The folders above are followed by id while the rows know it, so an item
+/// in one of two folders with one name is looked for in its own.
 fn disk_rel_conn(conn: &Connection, rel: &str, own: Option<&str>, depth: usize) -> Result<String> {
     let mut end = rel.len();
-    let mut own = own;
+    let mut item = own.map(str::to_string);
     while depth < MAX_DEPTH {
         let at = &rel[..end];
-        let id = match own.take() {
-            Some(id) => Some(id.to_string()),
-            None => row_at_conn(conn, at)?.and_then(|(id, moved)| moved.then_some(id)),
-        };
-        if let Some(place) = id.map(|id| place_conn(conn, &id)).transpose()?.flatten() {
+        if item.is_none() {
+            item = row_at_conn(conn, at, None)?.map(|(id, _)| id);
+        }
+        if let Some(place) = item.as_deref().map(|id| place_conn(conn, id)).transpose()?.flatten() {
             let above = match &place.parent_id {
                 None => None,
                 Some(parent) => {
@@ -206,10 +288,12 @@ fn disk_rel_conn(conn: &Connection, rel: &str, own: Option<&str>, depth: usize) 
             let here = above.map_or(place.name.clone(), |above| format!("{above}/{}", place.name));
             return Ok(format!("{here}{}", &rel[end..]));
         }
-        match at.rfind('/') {
-            Some(up) => end = up,
-            None => break,
-        }
+        let Some(up) = at.rfind('/') else { break };
+        item = match item {
+            Some(id) => folder_of_conn(conn, &id, &at[..up])?,
+            None => None,
+        };
+        end = up;
     }
     Ok(rel.to_string())
 }
@@ -237,7 +321,7 @@ fn row_side_conn(conn: &Connection, disk: &str) -> Result<(String, Option<String
             row_side.push('/');
         }
         row_side.push_str(part);
-        id = row_at_conn(conn, &row_side)?.and_then(|(id, moved)| (!moved).then_some(id));
+        id = row_at_conn(conn, &row_side, id.as_deref())?.and_then(|(id, moved)| (!moved).then_some(id));
     }
     Ok((row_side, id))
 }
@@ -337,6 +421,33 @@ impl StateDb {
             params![seen.file_id, seen.parent_id, seen.name],
         )? > 0)
     }
+    /// The entry of `row` was put where `row.path` says, by the line `seen`: the line goes. When the row was changed
+    /// meanwhile, that place is the old one now, so the line takes it instead: `false`.
+    pub fn moved_place_followed(&self, seen: &MovedPlace, row: &FileEntry) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let still_there: bool = tx
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND path = ?2 AND parent_id IS ?3)")?
+            .query_row(params![row.file_id, row.path, row.parent_id], |r| r.get(0))?;
+        if still_there {
+            tx.execute(
+                "DELETE FROM moved_places WHERE file_id = ?1 AND parent_id IS ?2 AND name = ?3",
+                params![seen.file_id, seen.parent_id, seen.name],
+            )?;
+        } else {
+            let path = row.path.trim_matches('/');
+            let name = match row.parent_id {
+                Some(_) => path.rsplit('/').next().unwrap_or(path),
+                None => path,
+            };
+            tx.execute(
+                "UPDATE moved_places SET parent_id = ?2, name = ?3, wait = NULL, attempts = 0, retry_at = 0 WHERE file_id = ?1",
+                params![row.file_id, row.parent_id, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(still_there)
+    }
     /// The entry of `file_id` was found (or put) at `name` in `parent_id` (`None`: `name` is the whole path), which is
     /// not its row's place. It is due at once.
     pub fn set_moved_place(&self, file_id: &str, parent_id: Option<&str>, name: &str) -> Result<()> {
@@ -350,15 +461,26 @@ impl StateDb {
         )?;
         Ok(())
     }
-    /// The entry of `file_id` stays where it is for now: why, and when it is tried again.
-    pub fn moved_place_waits(&self, file_id: &str, wait: PlaceWait, retry_at: i64) -> Result<()> {
+    /// The entry of `file_id` stays where it is for now: why, and when it is tried again. `None`: it waits for something
+    /// of our own (its new folder is not made yet, another entry goes first), which nobody has to know.
+    pub fn moved_place_waits(&self, file_id: &str, wait: Option<PlaceWait>, retry_at: i64) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
             "UPDATE moved_places SET attempts = CASE WHEN wait IS ?2 THEN attempts + 1 ELSE 1 END, wait = ?2, retry_at = ?3
              WHERE file_id = ?1",
-            params![file_id, wait.as_str(), retry_at],
+            params![file_id, wait.map(PlaceWait::as_str), retry_at],
         )?;
         Ok(())
+    }
+    /// "Try again" on one waiting entry: it is due at the next tick. `false`: it waits for nothing any more.
+    pub fn try_moved_place_now(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.execute("UPDATE moved_places SET retry_at = 0 WHERE file_id = ?1", params![file_id])? > 0)
+    }
+    /// Entries were moved: the ones that wait for something of our own are looked at again at the next tick.
+    pub fn wake_quiet_places(&self) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("UPDATE moved_places SET retry_at = 0 WHERE wait IS NULL AND retry_at != 0", [])
     }
     /// The entry of `file_id` is gone, or its row is where it is: no line.
     pub fn forget_moved_place(&self, file_id: &str) -> Result<()> {
@@ -374,28 +496,60 @@ impl StateDb {
     /// them needs [`Self::disk_path_of`].
     pub fn moved_row_paths(&self) -> Result<HashSet<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
-            "SELECT TRIM(f.path, '/') FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect()
+        let paths = conn
+            .prepare_cached("SELECT TRIM(f.path, '/') FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id")
+            .and_then(|mut paths| paths.query_map([], |r| r.get(0))?.collect());
+        or_empty(&conn, paths, HashSet::new())
+    }
+    /// Every item with a line, for a pass over many rows: `(file_id, row path, where its entry is)`, both trimmed.
+    pub fn moved_entries(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let rows: Vec<(String, String)> = conn
+            .prepare_cached(
+                "SELECT m.file_id, TRIM(f.path, '/') FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        rows.into_iter()
+            .map(|(id, path)| {
+                let disk = disk_rel_conn(&conn, &path, Some(&id), 0)?;
+                Ok((id, path, disk))
+            })
+            .collect()
     }
     /// The entries that wait for something a person can see: `(file_id, row path, why, since)`, oldest first.
     pub fn waiting_places(&self, limit: u32) -> Result<Vec<(String, String, PlaceWait, i64)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let rows = conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT m.file_id, f.path, m.wait, m.since FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id
-                 WHERE m.wait IN ('name_refused', 'name_taken', 'in_use') AND f.status != 'trashing'
-                 ORDER BY m.since, m.file_id LIMIT ?1",
-            )?
-            .query_map(params![limit], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?))
-            })?
-            .collect::<Result<Vec<(String, String, String, i64)>>>()?;
-        Ok(rows
+                 WHERE {SHOWN_WAIT_SQL} ORDER BY m.since, m.file_id LIMIT ?1"
+            ))
+            .and_then(|mut rows| {
+                rows.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<(String, String, String, i64)>>>()
+            });
+        Ok(or_empty(&conn, rows, Vec::new())?
             .into_iter()
             .filter_map(|(id, path, wait, since)| Some((id, path, PlaceWait::from_str(&wait)?, since)))
+            .collect())
+    }
+    /// How many entries wait for something a person can see, per reason (the ones [`Self::waiting_places`] lists).
+    pub fn waiting_place_counts(&self) -> Result<Vec<(PlaceWait, u64)>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let counts = conn
+            .prepare_cached(&format!(
+                "SELECT m.wait, COUNT(*) FROM moved_places AS m JOIN files AS f ON f.file_id = m.file_id
+                 WHERE {SHOWN_WAIT_SQL} GROUP BY m.wait ORDER BY m.wait"
+            ))
+            .and_then(|mut counts| {
+                counts
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<(String, i64)>>>()
+            });
+        Ok(or_empty(&conn, counts, Vec::new())?
+            .into_iter()
+            .filter_map(|(wait, n)| Some((PlaceWait::from_str(&wait)?, u64::try_from(n).ok()?)))
             .collect())
     }
     /// Whether an entry at another place than its row's, without a line, was renamed on this PC. Not before the first
@@ -407,6 +561,9 @@ impl StateDb {
     }
     /// A full walk of the sync folder ended, reading what it needed to.
     pub fn full_walk_ended(&self) -> Result<()> {
+        if !FOLLOWS_PLACES {
+            return Ok(());
+        }
         {
             let conn = self.0.lock().expect("state_db mutex poisoned");
             conn.execute(
@@ -414,19 +571,42 @@ impl StateDb {
                 params![PLACES_KNOWN_KEY],
             )?;
         }
-        self.forget_missing_places()?;
-        FIRST_WALK_OWED.store(false, Ordering::SeqCst);
+        let missing = self.forget_missing_places()?;
+        let was_owed = first_walk().take().is_some();
+        if missing > 0 || was_owed {
+            PLACES_FREED.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
     /// A run of the engine starts on this database: a library synced before is walked once before anything is placed.
+    /// One that was never synced has nothing to find, so its first population waits for nothing.
     pub fn places_run_starts(&self) {
         let owed = FOLLOWS_PLACES && matches!(self.get_sync_cursor(), Ok(Some(_)) | Err(_));
-        FIRST_WALK_OWED.store(owed, Ordering::SeqCst);
+        *first_walk() = owed.then(Instant::now);
+        PLACES_FREED.store(false, Ordering::SeqCst);
     }
 }
 
+fn first_walk() -> std::sync::MutexGuard<'static, Option<Instant>> {
+    FIRST_WALK_OWED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Whether this run's first full walk is still owed: until it ends, an item that is not at its place may be somewhere
-/// else in the sync folder, so no entry is made for it.
+/// else in the sync folder, so no entry is made for it. At most [`FIRST_WALK_WAIT`].
 pub fn first_walk_owed() -> bool {
-    FIRST_WALK_OWED.load(Ordering::SeqCst)
+    first_walk().is_some_and(|since| since.elapsed() < FIRST_WALK_WAIT)
+}
+
+/// Whether, since the last call, the first walk ended (or its time was up), or a walk gave up on missing entries: rows
+/// that were held back may have an entry made now, though nothing on disk or in the account changed.
+pub fn take_places_freed() -> bool {
+    let time_is_up = {
+        let mut owed = first_walk();
+        let up = owed.is_some_and(|since| since.elapsed() >= FIRST_WALK_WAIT);
+        if up {
+            *owed = None;
+        }
+        up
+    };
+    PLACES_FREED.swap(false, Ordering::SeqCst) || time_is_up
 }
