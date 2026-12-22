@@ -116,7 +116,13 @@ pub fn poll(s: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
     if more {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
-    changed && matches!(s.shell.app.screen(), crate::shell::app::Screen::Settings(_))
+    let shows = matches!(s.shell.app.screen(), crate::shell::app::Screen::Settings(_));
+    // "last change 2 min ago" on Sync and Bandwidth is made from the clock while drawing: words that moved on are a change.
+    let line = (shows && matches!(s.settings.pane, super::Pane::Sync | super::Pane::Bandwidth))
+        .then(|| s.settings.drive.sync().status);
+    let moved = line.is_some() && line != s.settings.pages.bandwidth.line;
+    s.settings.pages.bandwidth.line = line;
+    (changed && shows) || moved
 }
 
 /// The index of a direction's limit among the presets. `None`: a limit an older version saved that is not a
@@ -620,4 +626,7 @@ fn limit_menu(ui: &SettingsUi, direction: Direction, t: &Theme) -> Option<El> {
 
 /// This page's own state (set-01's slot: a page task keeps what it holds open here).
 #[derive(Default)]
-pub struct Local;
+pub struct Local {
+    /// Where sync stood at the last poll, in the words of its line; `None` while neither Sync nor Bandwidth is open.
+    line: Option<super::drive::SyncStatus>,
+}
