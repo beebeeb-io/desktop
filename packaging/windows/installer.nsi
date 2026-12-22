@@ -508,6 +508,24 @@ FunctionEnd
 Function un.ConfirmLeave
   SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
   SendMessage $KeepFilesCheckbox ${BM_GETCHECK} 0 0 $KeepFilesCheckboxState
+  ; Beebeeb: unticked deletes the folder. Ask the app whether every file in it is uploaded (uninstall_hook.rs: 0 yes,
+  ; 3 some may not be, anything else not known) and say so when not. No ticks the box again and stays on this page.
+  ${If} $KeepFilesCheckboxState <> ${BST_CHECKED}
+    StrCpy $0 "missing"
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" --uninstall-check'
+      Pop $0
+    ${EndIf}
+    ${If} $0 != "0"
+      StrCpy $1 "$(deleteFolderNotKnown)"
+      ${IfThen} $0 == "3" ${|} StrCpy $1 "$(deleteFolderNotUploaded)" ${|}
+      ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$1$\n$\n$(deleteFolderAnyway)" IDNO`
+        SendMessage $KeepFilesCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+        StrCpy $KeepFilesCheckboxState ${BST_CHECKED}
+        Abort
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
 !insertmacro MUI_UNPAGE_CONFIRM

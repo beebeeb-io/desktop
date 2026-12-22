@@ -4,11 +4,17 @@
 //! window, no tray, no engine. RC2-7: with `forget-sign-in` (passed only when "delete … the saved sign-in" is ticked)
 //! it also deletes every Credential Manager entry of THIS build's identity (`beebeeb_engine::keychain::forget_sign_in`).
 //! Exit code 0 when nothing was left, 1 when something was, 2 for a wrong argument.
+//!
+//! `--uninstall-check`, run when the person unticks "Keep downloaded files" (`installer.nsi`, `un.ConfirmLeave`):
+//! changes nothing, and says whether deleting the folder loses a file. 0: every file is uploaded; 3: some may not be;
+//! 1: not known.
 
-/// The exit code when the arguments ask for the uninstall teardown; `None` for any other start.
+/// The exit code when the arguments ask for the uninstall teardown or its check; `None` for any other start.
 pub fn run(mut args: impl Iterator<Item = String>) -> Option<i32> {
-    if args.next().as_deref() != Some("--uninstall-sync-folder") {
-        return None;
+    match args.next().as_deref() {
+        Some("--uninstall-sync-folder") => {}
+        Some("--uninstall-check") => return Some(check()),
+        _ => return None,
     }
     #[cfg(windows)]
     {
@@ -41,5 +47,46 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Option<i32> {
     {
         let _ = args;
         Some(2)
+    }
+}
+
+/// `--uninstall-check`: the exit code for what the engine found.
+#[cfg(windows)]
+fn check() -> i32 {
+    use beebeeb_engine::windows_cf::registration_teardown::{Uploads, uploads};
+    let identity = crate::shell::identity::AppIdentity::CURRENT;
+    let Some(dirs) = rune::dirs::AppDirs::new(identity.state_dir_id()) else {
+        return 1;
+    };
+    let engine = crate::shell::identity::engine_identity();
+    let state_dir = engine.state_dir_in(&crate::shell::local_data_of(&dirs, std::env::consts::OS));
+    match uploads(engine, &state_dir) {
+        Uploads::AllUploaded => 0,
+        Uploads::MayNotBeUploaded => 3,
+        Uploads::NotKnown => 1,
+    }
+}
+
+#[cfg(not(windows))]
+fn check() -> i32 {
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    fn args(words: &[&str]) -> impl Iterator<Item = String> {
+        words.iter().map(|word| word.to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    /// Any other start opens the app; a word that is not one of the two is never an uninstall. (The two themselves read
+    /// this PC's own folders, so no test runs them.)
+    #[test]
+    fn only_the_uninstallers_own_words_are_answered() {
+        for words in [&[][..], &["--autostart"], &["--uninstall"], &["keep", "--uninstall-sync-folder"]] {
+            assert_eq!(run(args(words)), None, "{words:?}");
+        }
+        assert_eq!(run(args(&["--uninstall-sync-folder", "everything"])), Some(2));
     }
 }
