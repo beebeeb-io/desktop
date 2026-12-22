@@ -276,7 +276,7 @@ impl Pass<'_> {
             for (row, made) in chunk.iter().zip(made) {
                 let listed = std::ffi::OsString::from(&row.name);
                 if self.settle(row, made, listed) {
-                    fresh.push((row.entry.file_id.as_str(), row.entry.size_bytes));
+                    fresh.push(row.entry);
                 }
             }
             self.mark_fresh(&fresh);
@@ -284,7 +284,7 @@ impl Pass<'_> {
         for row in after {
             let (made, listed) = self.mint_one(&row);
             if self.settle(&row, made, listed) {
-                self.mark_fresh(&[(row.entry.file_id.as_str(), row.entry.size_bytes)]);
+                self.mark_fresh(&[row.entry]);
             }
         }
     }
@@ -515,13 +515,13 @@ impl Pass<'_> {
         }
     }
 
-    /// The two marks of the file placeholders one call created, in one transaction (dc-164: they were two commits
+    /// The marks of the file placeholders one call created, in one transaction (dc-164: they were two commits
     /// per row). Task 1640 (review F1): created where nothing was, so no fetched bytes are on disk: a first fetch
     /// starts the file's candidate. Only a row never fetched into is marked (a fetch on the new placeholder records
     /// first), so none is forgotten. Task 2180 / LD-0105 S3: the version the listing shows now is the placeholder's
     /// identity. Without a record its bytes are never trusted, so a failure only costs a later refetch, never mixed
-    /// versions.
-    fn mark_fresh(&mut self, files: &[(&str, i64)]) {
+    /// versions. W4: that version's number, only here, where the placeholder shows that version.
+    fn mark_fresh(&mut self, files: &[&crate::state_db::FileEntry]) {
         if files.is_empty() {
             return;
         }
@@ -533,11 +533,15 @@ impl Pass<'_> {
                 None
             }
         };
-        for &(file_id, size) in files {
+        for &entry in files {
+            let file_id = entry.file_id.as_str();
             if let Err(e) = self.db.mark_no_fetched_content(file_id) {
                 tracing::debug!(error = %e, file_id = %file_id, "could not mark the new placeholder empty");
             }
-            if let Err(e) = self.db.record_minted_version(file_id, size) {
+            if let Err(e) = self.db.record_minted_version(file_id, entry.size_bytes) {
+                tracing::debug!(error = %e, file_id = %file_id, "could not record the placeholder's version");
+            }
+            if let Err(e) = self.db.record_minted_number(entry) {
                 tracing::debug!(error = %e, file_id = %file_id, "could not record the placeholder's version");
             }
         }

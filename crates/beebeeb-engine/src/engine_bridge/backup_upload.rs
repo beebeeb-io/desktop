@@ -306,8 +306,17 @@ impl EngineBridge {
 
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes());
         let (progress, completion_name, seen) = match stored_completion_name {
-            // Every chunk is on the server: nothing is read or sent again, so nothing is known of what was sent.
-            Some(name) => (None, name, BackupContentSeen::default()),
+            // Every chunk is on the server: nothing is read or sent again. A file not changed since it was queued is the
+            // one that was sent. Any other gets a change time no file has (0), so the next check sends it once more.
+            Some(name) => {
+                /// 100 ns ticks between 1601 and 1970.
+                const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+                let change_time = change_time.map(|ticks| {
+                    let secs = (ticks - UNIX_EPOCH_TICKS) / 10_000_000;
+                    if secs < claimed.op.created_at { ticks } else { 0 }
+                });
+                (None, name, BackupContentSeen { change_time, digest: None })
+            }
             None => match self.send_backup_chunks(&op, &session, file_key, record, source).await {
                 Ok((progress, name, digest)) => (Some(progress), name, BackupContentSeen { change_time, digest }),
                 Err(error) => {
