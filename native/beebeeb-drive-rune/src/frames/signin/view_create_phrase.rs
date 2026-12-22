@@ -107,7 +107,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             k,
             Tone::Red,
             &icons::INFO,
-            Some("We can't show it again or reset it"),
+            Some("We can't reset it"),
             Some("Anyone with these 12 words can open your account. Write them on paper. Don't screenshot them or send them."),
             false,
             t,
@@ -282,7 +282,7 @@ pub fn ready(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             Tone::Amber,
             &icons::LOCK,
             Some(concat!("Encrypted on ", beebeeb_engine::device_word!())),
-            Some("Your master key was shown once and can't be shown again. It is the way back in if you lose your password and have no other signed-in device."),
+            Some("Keep your 12 words safe. They are the way back in if you lose your password and have no other signed-in device."),
             false,
             t,
         ))

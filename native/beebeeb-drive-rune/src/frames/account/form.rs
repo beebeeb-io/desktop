@@ -91,6 +91,8 @@ pub struct Form {
     pub waiting_serial: u64,
     /// The first code was wrong and the key it belonged to was replaced: the page says to scan again.
     pub key_replaced: bool,
+    /// The Master key pages: the words shown or typed.
+    pub(super) key: super::master_key::Held,
 }
 
 pub(super) fn secure() -> TextEdit {
@@ -129,6 +131,7 @@ impl Default for Form {
             waiting: None,
             waiting_serial: 0,
             key_replaced: false,
+            key: Default::default(),
         }
     }
 }
@@ -228,10 +231,11 @@ pub fn arrive(ui: &mut AccountUi) {
     }
     f.code = code_edit();
     f.sink = secure();
+    f.key.arrive(ui.pane);
     if let Some(dialog) = &ui.dialog {
         if matches!(
             dialog,
-            Dialog::Code(super::CodeFor::StopActivity) | Dialog::LockPassword { .. } | Dialog::DeletionPassword(_)
+            Dialog::Code(super::CodeFor::StopActivity) | Dialog::LockPassword { .. } | Dialog::DeletionPassword(_) | Dialog::ConfirmKey
         ) {
             // Stopping the recording asks the password (owner ruling 2026-11-14; the board's DW-A78), and so do App
             // lock's change Windows Hello did not confirm (D-2) and a cancel and an undo of a deletion (D-P40-11).

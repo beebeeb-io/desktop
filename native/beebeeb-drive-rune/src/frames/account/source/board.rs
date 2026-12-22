@@ -49,6 +49,8 @@ pub struct BoardAccount {
     marks: Vec<(CallKind, u64)>,
     /// A sign-out that answered `Pending`: all apps or this one, and the polls until its answer.
     signing_out: Option<(bool, u32)>,
+    /// The fixture's answer to the Master key's last ask.
+    key_answer: Option<super::KeyAnswer>,
 }
 
 /// How the fixture answers a sign-out of this app.
@@ -68,6 +70,9 @@ pub enum SignOutMode {
 
 /// What the fixture says when it refuses a sign-out.
 pub const BOARD_SIGN_OUT_REFUSED: &str = "Some changes are not sent yet. Nothing was signed out.";
+
+/// The design frames' sample words.
+const BOARD_WORDS: &str = "harbor maple quiet lantern orbit copper meadow ribbon atlas velvet thunder pebble";
 
 /// The password the fixture's account has.
 pub const BOARD_PASSWORD: &str = "correct horse battery staple";
@@ -138,6 +143,7 @@ impl BoardAccount {
             this_device: this,
         };
         Self {
+            key_answer: None,
             #[cfg(test)]
             held: None,
             plan_unknown: false,
@@ -564,6 +570,34 @@ impl BoardAccount {
 }
 
 impl AccountSource for BoardAccount {
+    fn key_state(&self) -> Option<super::KeyState> {
+        Some(super::KeyState::Stored)
+    }
+    fn key_ask(&mut self, ask: super::KeyAsk) -> bool {
+        use super::{KeyAnswer, KeyAsk, KeyProblem, Words};
+        let shown = || KeyAnswer::Words(Words::new(zeroize::Zeroizing::new(BOARD_WORDS.to_string())));
+        self.key_answer = match ask {
+            KeyAsk::Check => None,
+            KeyAsk::Password(typed) if typed.as_str() != BOARD_PASSWORD => {
+                Some(KeyAnswer::Refused(KeyProblem::WrongPassword))
+            }
+            KeyAsk::Password(_) | KeyAsk::Device => Some(shown()),
+            KeyAsk::Add(words) if words.as_str() != BOARD_WORDS => {
+                Some(KeyAnswer::Refused(KeyProblem::WordsDoNotMatch))
+            }
+            KeyAsk::Add(_) => Some(KeyAnswer::Added),
+        };
+        true
+    }
+    fn key_answer(&mut self) -> Option<super::KeyAnswer> {
+        self.key_answer.take()
+    }
+    fn key_drop(&mut self) {
+        self.key_answer = None;
+    }
+    fn key_device(&self) -> bool {
+        true
+    }
     fn pane_state(&self, pane: super::super::Pane) -> PaneState {
         use super::super::Pane;
         if self.sections_only && !matches!(pane, Pane::Account | Pane::Security | Pane::Sessions) {

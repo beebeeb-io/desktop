@@ -26,6 +26,7 @@ mod form;
 mod forms;
 pub mod icons;
 pub mod late;
+mod master_key;
 mod overview;
 mod passkeys;
 mod plan;
@@ -72,6 +73,10 @@ pub enum Pane {
     Sessions,
     /// Account › Name (DW-A64).
     Name,
+    /// Account › Master key: the 12 words, shown.
+    MasterKey,
+    /// Account › Master key: taking the 12 words.
+    AddKey,
     /// Account › Change email (DW-A65), and its code (DW-A66).
     Email,
     EmailCode,
@@ -104,6 +109,8 @@ impl Pane {
         match self {
             Pane::Account
             | Pane::Name
+            | Pane::MasterKey
+            | Pane::AddKey
             | Pane::Email
             | Pane::EmailCode
             | Pane::Delete
@@ -129,6 +136,8 @@ impl Pane {
     /// compile error (exhaustive match).
     pub fn shows_secret(self) -> bool {
         match self {
+            // The 12 words, shown or typed.
+            Pane::MasterKey | Pane::AddKey => true,
             // DW-A65: change email asks for the password.
             Pane::Email => true,
             // DW-A67, DW-A68: change password (current + new).
@@ -165,7 +174,7 @@ impl Pane {
         match self {
             Pane::Account | Pane::Security | Pane::Sessions => None,
             // The delete steps are under Account (their sidebar page lights Account), not under Sign-in and security.
-            Pane::Name | Pane::Email | Pane::Delete | Pane::DeleteLink | Pane::DeleteScheduled => Some("DW-A51"),
+            Pane::Name | Pane::MasterKey | Pane::AddKey | Pane::Email | Pane::Delete | Pane::DeleteLink | Pane::DeleteScheduled => Some("DW-A51"),
             Pane::EmailCode => Some("DW-A65"),
             Pane::BackupCodes => Some("DW-A71"),
             Pane::DeleteFactor => Some("DW-A58"),
@@ -225,6 +234,8 @@ pub enum Dialog {
     /// The account password, asked over DW-A81 (Cancel deletion) and DW-A82 (Undo deletion) before the signed-in
     /// cancel: core and the server require the step-up (D-P40-11; the board draws no password there).
     DeletionPassword(delete::DeletionAsk),
+    /// "Confirm it's you", before the 12 words are shown.
+    ConfirmKey,
 }
 
 // By hand: which confirm it is, never the id it holds.
@@ -249,6 +260,7 @@ impl std::fmt::Debug for Dialog {
             Dialog::ApproveExpired { handled } => write!(f, "ApproveExpired {{ handled: {handled} }}"),
             Dialog::ApproveUnsure { denying } => write!(f, "ApproveUnsure {{ denying: {denying} }}"),
             Dialog::ApproveTooLate => f.write_str("ApproveTooLate"),
+            Dialog::ConfirmKey => f.write_str("ConfirmKey"),
             Dialog::DeletionPassword(ask) => write!(f, "DeletionPassword({ask:?})"),
         }
     }
@@ -264,7 +276,7 @@ impl Dialog {
             // DW-A13, DW-A14: the approval code is typed and shown.
             Dialog::ApproveReview | Dialog::ApproveHello => true,
             // Over DW-A81, DW-A82: takes the account password.
-            Dialog::DeletionPassword(_) => true,
+            Dialog::DeletionPassword(_) | Dialog::ConfirmKey => true,
             // DW-A15 to DW-A17: results; the code is wiped before they show.
             Dialog::ApproveApproved
             | Dialog::ApproveDenied
@@ -417,6 +429,11 @@ pub fn end_flows(s: &mut State) {
     ui.show(Pane::root(ui.pane.section()).unwrap_or(Pane::Account));
 }
 
+/// The window is hidden or closing: the Master key pages and their step end, and what they held is wiped.
+pub fn window_hidden(s: &mut State) {
+    master_key::hide(&mut s.account);
+}
+
 /// Backup codes a page held go back to the source when the page ends ([`AccountSource::keep_codes`]).
 fn hand_back_codes(ui: &mut AccountUi) {
     if let Some(codes) = ui.form.codes.take()
@@ -519,6 +536,14 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     if let Some(frame) = named {
         go(s, frame);
+        return true;
+    }
+    let (key_changed, frame) = master_key::follow(&mut s.account);
+    if let Some(frame) = frame {
+        go(s, frame);
+        return true;
+    }
+    if key_changed {
         return true;
     }
     // Last: everything taken from the source above is settled first.
@@ -695,6 +720,9 @@ fn local(frame: &str) -> Option<(Pane, Option<Dialog>)> {
         "DW-A84" | "DW-A84a" => (Pane::Security, None),
         "DW-A55" => (Pane::Sessions, None),
         "DW-A64" => (Pane::Name, None),
+        "DW-K01" => (Pane::AddKey, None),
+        "DW-K02" => (Pane::MasterKey, None),
+        "DW-K03" => (Pane::Account, Some(Dialog::ConfirmKey)),
         "DW-A65" => (Pane::Email, None),
         "DW-A66" => (Pane::EmailCode, None),
         "DW-A67" | "DW-A68" => (Pane::Password, None),
@@ -1055,7 +1083,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Nothing answers for it: said inside the settings shell, where the sidebar leads back.
         _ if state == source::PaneState::Unwired => (unbuilt_pane(pane, &t), None),
         _ if state != source::PaneState::Ready => (state_page(pane, state, source, form, &t), None),
-        Pane::Account => overview::page(source, dialog, &ui.signing_out, &ui.unsaved_name, &ui.pages.overview, &t),
+        Pane::Account => {
+            let (page, over) = overview::page(source, dialog, &ui.signing_out, &ui.unsaved_name, &ui.pages.overview, &t);
+            (page, over.or_else(|| master_key::confirm(source, form, dialog, &t)))
+        }
+        Pane::MasterKey => (master_key::shown(form, s.shell.platform().can_print_key_sheet(), &t), None),
+        Pane::AddKey => (master_key::add(form, &t), None),
         Pane::Security => {
             let (page, over) = security_overview::pane(source, dialog, &ui.signing_out, &ui.unsaved_name, s.shell.hide_from_capture(), &t);
             (page, over.or_else(|| app_lock_password::over(source, form, dialog, &t)))

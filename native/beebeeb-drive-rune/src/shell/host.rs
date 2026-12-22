@@ -693,6 +693,10 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
+    // A hidden window keeps no master key on a page.
+    if s.shell.wiring.main.as_ref().is_some_and(|main| !main.is_visible()) {
+        crate::frames::account::window_hidden(s);
+    }
     changed |= crate::frames::account::poll(s, tx);
     // Trash: a gate or account change drops its names; the section opening reads the list; answers come in.
     changed |= crate::frames::trash::poll(s, tx);
@@ -993,6 +997,11 @@ fn save_phrase(s: &mut State) {
     let Some(text) = s.signin.as_ref().and_then(crate::frames::signin::Ui::phrase_text) else {
         return;
     };
+    save_words(s, text);
+}
+
+/// The save of the twelve words, for sign-up and for Settings' Master key page.
+pub(crate) fn save_words(s: &mut State, text: zeroize::Zeroizing<String>) {
     let platform = s.shell.platform();
     // The save panel BLOCKS until it is closed: on a worker of its own, as the viewer's save does
     // (`viewer_save`), never on the window's thread.
@@ -1029,6 +1038,12 @@ fn print_phrase(s: &mut State) {
     let Some(job) = s.signin.as_mut().and_then(crate::frames::signin::Ui::begin_print) else {
         return;
     };
+    print_words(s, job);
+}
+
+/// The platform's print panel with the key sheet, on a worker of its own (the call blocks until it closed).
+pub(crate) fn print_words(s: &mut State, job: Arc<super::platform::PrintJob>) {
+    let platform = s.shell.platform();
     let window = unpoisoned(&s.shell.wiring.window).clone();
     let main = s.shell.wiring.main.clone();
     let shown = job.clone();
@@ -1512,6 +1527,7 @@ pub fn on_close(s: &mut State, tx: &mut Tx) {
     }
     // The window went to the tray: nothing typed into sign-in waits in it, nor a half-done step's proof.
     crate::frames::signin::wipe::on_window_closed(s);
+    crate::frames::account::window_hidden(s);
     // The person left Beebeeb ("Locks again after: Immediately" locks).
     let shell = &mut s.shell;
     shell

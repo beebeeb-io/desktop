@@ -60,7 +60,7 @@ use super::{app_lock::AppLockPart, log};
 use crate::frames::account::Pane;
 use crate::frames::account::approve::{Approval, Denial, Lookup, SignInRequest};
 use crate::frames::account::source::{
-    AccountSource, Answered, CallKind, CodeRefused, Count, Deletion, DeletionRefused, Event, Identity, NameAnswer,
+    AccountSource, Answered, CallKind, KeyAnswer, KeyAsk, KeyState, CodeRefused, Count, Deletion, DeletionRefused, Event, Identity, NameAnswer,
     PaneState, Passkey, Password, Plan, PlanDetails, ProductKind, ProductState, Pumped, Purpose, Refused, Secret,
     SecurityFacts, Session, SignOutAnswer, StepUp, Strength, TwoFactor,
 };
@@ -74,6 +74,8 @@ mod activity;
 mod account_approve;
 #[path = "account_deletion.rs"]
 mod account_deletion;
+#[path = "account_master_key.rs"]
+mod master_key;
 #[path = "account_email.rs"]
 mod email;
 #[path = "account_password.rs"]
@@ -260,6 +262,8 @@ pub struct EngineAccountSource<C: CredentialStores> {
     account_approve: account_approve::ApproveCalls,
     /// `account_deletion.rs`: what it keeps between a press and its answer. Empty until it binds.
     account_deletion: account_deletion::DeletionCalls,
+    /// `account_master_key.rs`: the Master key row and its pages.
+    master_key: master_key::KeyCalls,
 }
 
 impl<C: CredentialStores + 'static> EngineAccountSource<C> {
@@ -302,6 +306,7 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             calls: twofactor::Calls::new(),
             account_approve: Default::default(),
             account_deletion: Default::default(),
+            master_key: Default::default(),
         }
     }
 
@@ -733,6 +738,9 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         if let Some(state) = self.account_deletion_pane_state(pane) {
             return state;
         }
+        if matches!(pane, Pane::MasterKey | Pane::AddKey) {
+            return self.password.pane_state(self.refused());
+        }
         if pane == Pane::Passkeys {
             return self.passkeys.pane_state();
         }
@@ -775,6 +783,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         self.passkeys.opened(pane);
         self.security.opened(pane);
         self.app_lock.opened(pane);
+        self.key_opened(pane);
         self.showing = Kind::of(pane);
         self.counting_devices = pane == Pane::Security;
         let Some(kind) = self.showing else {
@@ -825,6 +834,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         self.passkeys.closed();
         self.security.closed();
         self.app_lock.closed();
+        self.master_key.on_account = false;
         self.showing = None;
         self.counting_devices = false;
         self.calls.drop_held();
@@ -871,6 +881,7 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             changed = true;
         }
         changed |= self.give_up_on_stuck_reads();
+        changed |= self.key_take_in();
         let turn = self.engine.session_turn();
         let refused = self.refused();
         if refused != self.was_refused {
@@ -1201,6 +1212,21 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
     }
     fn can_send_again_deletion(&self) -> bool {
         false
+    }
+    fn key_state(&self) -> Option<KeyState> {
+        Some(self.key_shown_state())
+    }
+    fn key_ask(&mut self, ask: KeyAsk) -> bool {
+        self.key_start(ask)
+    }
+    fn key_answer(&mut self) -> Option<KeyAnswer> {
+        self.key_taken()
+    }
+    fn key_drop(&mut self) {
+        self.key_forget();
+    }
+    fn key_device(&self) -> bool {
+        crate::shell::biometrics::available()
     }
     fn password_strength(&self, candidate: &Password<'_>) -> Strength {
         self.password.strength(candidate)

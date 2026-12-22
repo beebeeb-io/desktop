@@ -266,7 +266,9 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
     /// The source with the main window's Windows Hello prompt for approvals, with its own line
     /// ([`APPROVE_REASON`]).
     pub fn with_approval_window(self, window: Arc<Mutex<Option<rune::WindowHandle>>>) -> Self {
-        self.with_approval_hello(Box::new(WindowHello::for_reason(window, APPROVE_REASON)))
+        let mut this = self.with_approval_hello(Box::new(WindowHello::for_reason(window.clone(), APPROVE_REASON)));
+        this.master_key.hello = Box::new(WindowHello::for_reason(window, super::master_key::SHOW_REASON));
+        this
     }
 
     /// The approval's two pages answer while a session is open (`pane_state` asks this first).

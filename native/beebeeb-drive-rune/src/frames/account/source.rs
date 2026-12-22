@@ -656,7 +656,88 @@ pub struct Pumped {
     pub wake_in: Option<std::time::Duration>,
 }
 
+/// Whether the account's 12 words are stored, for the Master key row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyState {
+    Loading,
+    Stored,
+    Missing,
+    /// Travel mode hides them.
+    Hidden,
+    Offline,
+    Failed,
+}
+
+/// The 12 words, separated by spaces. Wiped on drop; its `Debug` never holds one.
+pub struct Words(zeroize::Zeroizing<String>);
+
+impl Words {
+    pub fn new(text: zeroize::Zeroizing<String>) -> Self {
+        Words(text)
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Words {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Words(hidden)")
+    }
+}
+
+/// What the Master key row and its pages ask for. No `Debug`: two of them hold a secret.
+pub enum KeyAsk {
+    /// Whether the words are stored.
+    Check,
+    /// Show them, proven by the account password.
+    Password(zeroize::Zeroizing<String>),
+    /// Show them, proven by Touch ID or Windows Hello.
+    Device,
+    /// Store the typed words.
+    Add(zeroize::Zeroizing<String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyProblem {
+    WrongPassword,
+    /// A wait after wrong tries.
+    Wait,
+    /// Touch ID or Windows Hello did not confirm.
+    Unconfirmed,
+    Offline,
+    NeedsAPlan,
+    WordsDoNotMatch,
+    NotStored,
+    Failed,
+}
+
+#[derive(Debug)]
+pub enum KeyAnswer {
+    Words(Words),
+    Added,
+    Refused(KeyProblem),
+}
+
 pub trait AccountSource {
+    /// `None`: nothing can say (the row then has no control).
+    fn key_state(&self) -> Option<KeyState> {
+        None
+    }
+    /// Starts `ask`; its answer comes from [`Self::key_answer`] (`Check` answers through [`Self::key_state`]).
+    /// `false`: nothing was started.
+    fn key_ask(&mut self, _ask: KeyAsk) -> bool {
+        false
+    }
+    fn key_answer(&mut self) -> Option<KeyAnswer> {
+        None
+    }
+    /// The step that asked is gone: its answer is not wanted, and a prompt that is up goes.
+    fn key_drop(&mut self) {}
+    /// Whether Touch ID or Windows Hello can be offered.
+    fn key_device(&self) -> bool {
+        false
+    }
     /// Where `pane` stands. Anything but `Ready`: the pane's own accessors are not asked; the view draws the
     /// state instead (`frames::account::state_pane`, or `unbuilt_pane` for `Unwired`).
     fn pane_state(&self, _pane: super::Pane) -> PaneState {

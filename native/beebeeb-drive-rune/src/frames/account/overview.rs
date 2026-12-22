@@ -23,7 +23,7 @@ use crate::State;
 use rune::{el, row as hrow, El};
 
 use super::sign_out::{self, SigningOut};
-use super::source::{AccountSource, Deletion, PaneState, Plan, ProductKind, ProductState};
+use super::source::{AccountSource, Deletion, KeyAsk, KeyState, PaneState, Plan, ProductKind, ProductState};
 use super::{plan, Dialog, Pane};
 
 /// What Account says of itself: its notices and states are these words, nowhere else.
@@ -160,17 +160,45 @@ fn details(source: &dyn AccountSource, t: &Theme) -> El {
                 Pane::Email,
                 "DW-A65",
             ),
-            // The master key was shown once, at sign-up, and never again: this row only says so. No reveal, no
-            // re-authentication, no regenerate.
-            row(
-                "row-account-master-key",
-                Row::new(&ic::KEY, "Master key", End::Value("Shown once at sign-up".into())),
-                t,
-            ),
+            key_row(source.key_state(), t),
         ],
-        Some("We can't show your master key again. Keep your 12 words on paper or in a password manager."),
+        Some(key_note(source.key_state())),
         t,
     )
+}
+
+const KEEP_A_COPY: &str = "Keep your 12 words on paper or in a password manager.";
+
+/// The line under Your details: nothing is promised about showing the words until they are known to be stored.
+fn key_note(state: Option<KeyState>) -> &'static str {
+    match state {
+        Some(KeyState::Stored) => "Your 12 words are stored encrypted in your account, and Beebeeb can't read them. Keep a copy outside Beebeeb too: you need them if you forget your password.",
+        Some(KeyState::Missing) => "Your 12 words aren't stored in your account yet. Add them once, and you can see them here later.",
+        Some(KeyState::Offline) => "You need a connection to see your 12 words here. Keep your 12 words on paper or in a password manager.",
+        Some(KeyState::Failed) => "Couldn't check whether your master key is stored. Keep your 12 words on paper or in a password manager.",
+        Some(KeyState::Loading | KeyState::Hidden) | None => KEEP_A_COPY,
+    }
+}
+
+/// The Master key row: one control where there is something to do, else words.
+fn key_row(state: Option<KeyState>, t: &Theme) -> El {
+    let draw = |end: End| row("row-account-master-key", Row::new(&ic::KEY, "Master key", end), t);
+    let button = |label: &str, asks: bool| draw(End::Button { label: label.into(), asks });
+    match state {
+        Some(KeyState::Stored) => button("Show", true).on_press(|s: &mut State| super::go(s, "DW-K03")),
+        Some(KeyState::Missing) => {
+            button("Add your 12 words", false).on_press(|s: &mut State| super::go(s, "DW-K01"))
+        }
+        Some(KeyState::Failed) => button("Try again", false).on_press(|s: &mut State| {
+            if let Some(source) = s.account.source.as_mut() {
+                source.key_ask(KeyAsk::Check);
+            }
+        }),
+        Some(KeyState::Loading) => draw(End::Value("Loading\u{2026}".into())),
+        Some(KeyState::Offline) => draw(End::Value("Offline".into())),
+        Some(KeyState::Hidden) => draw(End::Value("Hidden".into())),
+        None => draw(End::None),
+    }
 }
 
 fn apps(products: &[(ProductKind, ProductState)], t: &Theme) -> El {
