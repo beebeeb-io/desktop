@@ -121,10 +121,10 @@ pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
             let last = db.last_search_change()?;
             // Read after the changes: a root that moves from here on leaves a change of its own.
             let backups = BackupsTree::read(db);
-            let mut after = Some(0);
+            let mut after = Some(String::new());
             while let Some(from) = after {
                 let page = SearchPage::Walk {
-                    after: from,
+                    after: &from,
                     limit: PAGE,
                 };
                 let (names, next) = db.update_search_names(page, |source| make(&buckets, &backups, source))?;
@@ -165,7 +165,7 @@ pub(super) fn digests(db: &StateDb) -> anyhow::Result<BucketDigests> {
 /// name of a file whose own record is in the bucket, and of any other only its tokens there: core makes no page of the
 /// rest, and a word half the library has would otherwise bring half the library's names.
 pub(super) fn add_bucket(db: &StateDb, bucket: u32, into: &mut SearchIndex) -> anyhow::Result<()> {
-    db.scan_search_names(1 << bucket, |row, paths| {
+    db.scan_search_names(Some(1 << bucket), |row, paths| {
         if into.shard_for_file(row.file_id) != bucket {
             let here: Vec<&str> = tokens_of(row)
                 .into_iter()
@@ -188,7 +188,7 @@ pub(super) fn add_bucket(db: &StateDb, bucket: u32, into: &mut SearchIndex) -> a
 /// Every file of the index whose own record is in `bucket`, with its name.
 pub(super) fn each_file_of(db: &StateDb, bucket: u32, mut each: impl FnMut(&str, &str)) -> anyhow::Result<()> {
     let buckets = bucketing();
-    db.scan_search_names(1 << bucket, |row, paths| {
+    db.scan_search_names(Some(1 << bucket), |row, paths| {
         if buckets.shard_for_file(row.file_id) == bucket
             && let Some(path) = paths.path(row.file_id)?
         {
@@ -209,6 +209,8 @@ struct Asked {
     /// The whole query, for a match anywhere in the name.
     needle: String,
     tokens: Vec<AskedToken>,
+    /// The query is one word: a name it is not in has no token that starts with it either.
+    one_word: bool,
 }
 
 struct AskedToken {
@@ -218,11 +220,20 @@ struct AskedToken {
     is: String,
 }
 
+/// Where `needle` is in `text`, from `from` on. Names are short: `str::find` spends more on getting ready than this does
+/// on looking, and quick search asks it of every name of the library.
+fn find(text: &str, needle: &str, from: usize) -> Option<usize> {
+    let (text, needle) = (text.as_bytes(), needle.as_bytes());
+    let (first, last) = (*needle.first()?, text.len().checked_sub(needle.len())?);
+    (from..=last).find(|&at| text[at] == first && text[at..].starts_with(needle))
+}
+
 impl Asked {
     fn new(query: &str) -> Option<Self> {
         let parsed = try_tokenize(query).ok()?;
         let needle = parsed.normalized.trim().to_string();
         (!needle.is_empty()).then(|| Self {
+            one_word: matches!(parsed.tokens.as_slice(), [token] if *token == needle),
             needle,
             tokens: parsed
                 .tokens
@@ -239,11 +250,11 @@ impl Asked {
     /// Whether a token of the row starts with `asked`, and whether one is it.
     fn token_match(asked: &AskedToken, row: &SearchRow<'_>) -> (bool, bool) {
         if let Some(stored) = row.tokens {
-            let starts = stored.contains(&asked.starts);
-            return (starts, starts && stored.contains(&asked.is));
+            let starts = find(stored, &asked.starts, 0).is_some();
+            return (starts, starts && find(stored, &asked.is, 0).is_some());
         }
-        let mut starts = false;
-        for (at, _) in row.normalized.match_indices(&asked.token) {
+        let (mut starts, mut from) = (false, 0);
+        while let Some(at) = find(row.normalized, &asked.token, from) {
             if row.normalized[..at].chars().next_back().is_none_or(is_separator) {
                 starts = true;
                 let after = &row.normalized[at + asked.token.len()..];
@@ -251,6 +262,7 @@ impl Asked {
                     return (true, true);
                 }
             }
+            from = at + 1;
         }
         (starts, false)
     }
@@ -258,7 +270,7 @@ impl Asked {
     /// How well the row answers, best first; `None` when it does not. A file matches when a token of the query starts
     /// one of its tokens, or the whole query is somewhere in its name (core's `SearchIndex::query`).
     fn rank(&self, row: &SearchRow<'_>) -> Option<u8> {
-        let inside = row.normalized.contains(&self.needle);
+        let inside = find(row.normalized, &self.needle, 0).is_some();
         if inside {
             if row.normalized.trim() == self.needle {
                 return Some(0);
@@ -266,6 +278,9 @@ impl Asked {
             if row.normalized.starts_with(&self.needle) {
                 return Some(1);
             }
+        }
+        if !inside && self.one_word && row.tokens.is_none() {
+            return None;
         }
         let mut starts = false;
         for asked in &self.tokens {
@@ -304,10 +319,14 @@ pub fn search_local(
         tracing::debug!(error = %error, "quick search: the index was not brought up to date");
     }
     let mut best: BinaryHeap<Candidate> = BinaryHeap::new();
+    // Counted on the way: a count of its own reads the whole table once more.
+    let mut files = None;
     if limit > 0
         && let Some(asked) = Asked::new(query.trim())
     {
-        db.scan_search_names(!0, |row, paths| {
+        let mut seen = 0;
+        db.scan_search_names(None, |row, paths| {
+            seen += 1;
             if exclude_shared && row.shared_with_me {
                 return Ok(());
             }
@@ -338,6 +357,7 @@ pub fn search_local(
             }
             Ok(())
         })?;
+        files = Some(seen);
     }
     let mut results = Vec::with_capacity(best.len());
     for found in best.into_sorted_vec() {
@@ -357,7 +377,10 @@ pub fn search_local(
     Ok(DesktopSearchResponse {
         query: query.to_string(),
         index_state: DesktopSearchIndexState::Ready,
-        indexed_file_count: db.search_name_count()?,
+        indexed_file_count: match files {
+            Some(files) => files,
+            None => db.search_name_count()?,
+        },
         results,
     })
 }

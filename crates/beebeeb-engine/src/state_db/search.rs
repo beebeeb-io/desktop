@@ -159,17 +159,27 @@ pub(crate) struct SearchChanges {
 pub(crate) enum SearchPage<'a> {
     /// These ids, then the changes up to `last` are done.
     Changed { ids: &'a [String], last: i64 },
-    /// At most `limit` rows of `files` after the row number `after`.
-    Walk { after: i64, limit: usize },
+    /// At most `limit` rows of `files` after the id `after`, in id order: `search_names` is laid out in that order, so
+    /// a walk that fills it writes its pages one after another.
+    Walk { after: &'a str, limit: usize },
 }
 
-/// Every row with an item in one of `buckets`, in id order. `!0` is every row: each has its own bucket.
-fn scan_conn(conn: &Connection, buckets: u64, mut each: impl FnMut(&SearchRow<'_>) -> Result<()>) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT file_id, normalized, tokens, lower, shared FROM search_names WHERE (buckets & ?1) != 0",
-    )?;
-    // The mask is an `i64` of the same bits.
-    let mut rows = stmt.query(params![buckets as i64])?;
+/// Every row with an item in one of `buckets` (`None`: every row), in id order.
+fn scan_conn(
+    conn: &Connection,
+    buckets: Option<u64>,
+    mut each: impl FnMut(&SearchRow<'_>) -> Result<()>,
+) -> Result<()> {
+    let all = "SELECT file_id, normalized, tokens, lower, shared FROM search_names";
+    let mut stmt = match buckets {
+        None => conn.prepare_cached(all)?,
+        Some(_) => conn.prepare_cached(&format!("{all} WHERE (buckets & ?1) != 0"))?,
+    };
+    let mut rows = match buckets {
+        None => stmt.query([])?,
+        // The mask is an `i64` of the same bits.
+        Some(mask) => stmt.query(params![mask as i64])?,
+    };
     let optional = |value: ValueRef<'_>| matches!(value, ValueRef::Null);
     while let Some(row) = rows.next()? {
         let (tokens, lower) = (row.get_ref(2)?, row.get_ref(3)?);
@@ -248,40 +258,39 @@ impl StateDb {
     }
 
     /// WRITES: `page`'s rows of `search_names` are what `make` says of their `files` rows now, in one transaction.
-    /// Answers how many names were added, renamed or removed, and for a walk the row number to go on from (`None`: it
-    /// is over).
+    /// Answers how many names were added, renamed or removed, and for a walk the id to go on from (`None`: it is over).
     pub(crate) fn update_search_names(
         &self,
         page: SearchPage<'_>,
         make: impl Fn(&SearchSource) -> Option<SearchName>,
-    ) -> Result<(usize, Option<i64>)> {
+    ) -> Result<(usize, Option<String>)> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = 0;
         let mut next = None;
         {
-            let read = |row: &rusqlite::Row<'_>| -> Result<(i64, SearchSource, Option<SearchName>)> {
+            let read = |row: &rusqlite::Row<'_>| -> Result<(SearchSource, Option<SearchName>)> {
                 let source = SearchSource {
-                    file_id: row.get(1)?,
-                    path: row.get(2)?,
-                    is_folder: ItemKind::from_str(row.get_ref(3)?.as_str()?) == ItemKind::Folder,
-                    shared_with_me: Namespace::from_str(row.get_ref(4)?.as_str()?) == Namespace::SharedWithMe,
-                    blocked: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
+                    file_id: row.get(0)?,
+                    path: row.get(1)?,
+                    is_folder: ItemKind::from_str(row.get_ref(2)?.as_str()?) == ItemKind::Folder,
+                    shared_with_me: Namespace::from_str(row.get_ref(3)?.as_str()?) == Namespace::SharedWithMe,
+                    blocked: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
                 };
-                let stored = match row.get::<_, Option<String>>(6)? {
+                let stored = match row.get::<_, Option<String>>(5)? {
                     None => None,
                     Some(normalized) => Some(SearchName {
                         normalized,
-                        tokens: row.get(7)?,
-                        lower: row.get(8)?,
-                        buckets: row.get::<_, i64>(9)? as u64,
-                        shared_with_me: row.get(10)?,
+                        tokens: row.get(6)?,
+                        lower: row.get(7)?,
+                        buckets: row.get::<_, i64>(8)? as u64,
+                        shared_with_me: row.get(9)?,
                     }),
                 };
-                Ok((row.get(0)?, source, stored))
+                Ok((source, stored))
             };
             let select = format!(
-                "SELECT f.rowid, f.file_id, f.path, f.item_kind, f.namespace, {},
+                "SELECT f.file_id, f.path, f.item_kind, f.namespace, {},
                         s.normalized, s.tokens, s.lower, s.buckets, s.shared
                  FROM files f
                  LEFT JOIN owned_key_records k ON k.file_id = f.file_id
@@ -303,12 +312,12 @@ impl StateDb {
                 }
                 SearchPage::Walk { after, limit } => {
                     let mut stmt =
-                        tx.prepare_cached(&format!("{select} WHERE f.rowid > ?1 ORDER BY f.rowid LIMIT ?2"))?;
+                        tx.prepare_cached(&format!("{select} WHERE f.file_id > ?1 ORDER BY f.file_id LIMIT ?2"))?;
                     for row in stmt.query_map(params![after, *limit as i64], read)? {
                         rows.push(row?);
                     }
                     if rows.len() == *limit {
-                        next = rows.last().map(|(number, ..)| *number);
+                        next = rows.last().map(|(source, _)| source.file_id.clone());
                     }
                 }
             }
@@ -318,7 +327,7 @@ impl StateDb {
             )?;
             let mut remove = tx.prepare_cached("DELETE FROM search_names WHERE file_id = ?1")?;
             let mut forget = tx.prepare_cached("DELETE FROM search_buckets WHERE (?1 >> bucket) & 1")?;
-            for (_, source, stored) in rows {
+            for (source, stored) in rows {
                 let wanted = make(&source);
                 if wanted == stored {
                     continue;
@@ -350,11 +359,11 @@ impl StateDb {
         Ok((changed, next))
     }
 
-    /// Every row of `search_names` with an item in one of `buckets` (`!0`: every row), in id order. `each` runs with
+    /// Every row of `search_names` with an item in one of `buckets` (`None`: every row), in id order. `each` runs with
     /// the connection taken: it must not call this `StateDb`; the live paths are its second argument.
     pub(crate) fn scan_search_names(
         &self,
-        buckets: u64,
+        buckets: Option<u64>,
         mut each: impl FnMut(&SearchRow<'_>, &SearchPaths<'_>) -> Result<()>,
     ) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -392,7 +401,7 @@ impl StateDb {
             .fold(0u64, |mask, bucket| mask | (1 << bucket));
         let mut made = vec![0u128; count as usize];
         if missing != 0 {
-            scan_conn(&tx, missing, |row| {
+            scan_conn(&tx, Some(missing), |row| {
                 add(row, missing, &mut made);
                 Ok(())
             })?;
