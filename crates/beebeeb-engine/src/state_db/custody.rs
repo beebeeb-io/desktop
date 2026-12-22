@@ -296,13 +296,14 @@ impl StateDb {
     }
     /// Task 2445: whether any owned_key_records are blocked or any files have
     /// empty paths (the symptom the null-envelope bug left). Used to decide
-    /// whether a re-snapshot is needed.
+    /// whether a re-snapshot is needed. A damaged record is not one of them and does not end the tick
+    /// (as [`Self::has_pending_owner_wrap`]).
     pub fn has_blocked_or_nameless_rows(&self) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let has: bool = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM owned_key_records
-                WHERE json_extract(record, '$.blocked_fingerprint') IS NOT NULL
+                WHERE CASE WHEN json_valid(record) THEN json_extract(record, '$.blocked_fingerprint') END IS NOT NULL
             ) OR EXISTS(
                 SELECT 1 FROM files WHERE path = '' AND status != 'trashing'
             )",
