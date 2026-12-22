@@ -199,7 +199,7 @@ pub(crate) fn free_up_space_of(
             .unpinned_local_files_for_dehydration()
             .map_err(|e| format!("list dehydration candidates: {e}"))?;
         Ok(free_selection(db, ids, candidates, |wanted| {
-            dehydrate_these(identity, db, sync_root, wanted, go_on);
+            dehydrate_these(identity, db, sync_root, wanted, go_on, &mut Default::default());
         }))
     }
     #[cfg(not(target_os = "windows"))]
@@ -419,7 +419,7 @@ pub(crate) fn free_up_space_windows_while(
     let candidates = db
         .unpinned_local_files_for_dehydration()
         .map_err(|e| format!("list dehydration candidates: {e}"))?;
-    Ok(dehydrate_these(identity, db, sync_root, candidates, go_on).0)
+    Ok(dehydrate_these(identity, db, sync_root, candidates, go_on, &mut Default::default()).0)
 }
 
 /// Win-16: why [`dehydrate_these`] left a file on this PC. One log line per file, the counts in one line, and the
@@ -557,7 +557,8 @@ impl LeftCounts {
 
 /// The reclaim of `candidates` (rows of `StateDb::unpinned_local_files_for_dehydration`, all of them or the ones a
 /// selection names): the bytes freed and the files left here with their reasons, and the ids of the files that are
-/// online only now. Every guard is here, once, for every caller (also the downloaded limit, [`free_over_limit_now`]).
+/// online only now. The ids of the files with nothing on disk are added to `nothing_here`. Every guard is here, once,
+/// for every caller (also the downloaded limit, [`free_over_limit_now`]).
 #[cfg(target_os = "windows")]
 fn dehydrate_these(
     identity: &crate::identity::EngineIdentity,
@@ -565,6 +566,7 @@ fn dehydrate_these(
     sync_root: &std::path::Path,
     candidates: Vec<(String, String, i64)>,
     go_on: &dyn Fn() -> bool,
+    nothing_here: &mut std::collections::HashSet<String>,
 ) -> (FreeUpSpaceResult, Vec<String>) {
     // Reclaim targets are the UNPINNED, LOCAL files — addressed by their
     // server-relative path, NOT by `cache_path`. On Windows CF the bytes live
@@ -601,6 +603,9 @@ fn dehydrate_these(
             Err(left) => {
                 left.log(&file_id);
                 counts.add(left);
+                if matches!(left, Left::Missing) {
+                    nothing_here.insert(file_id.clone());
+                }
                 if let Some(reason) = left.words() {
                     not_freed.push(NotFreed { file_id, reason });
                 }
@@ -747,7 +752,7 @@ pub(crate) const LIMIT_SPARES_OPENED_SECS: i64 = 30;
 /// really leave the disk, and every guard of Free up space holds (a kept file, an unsent change, a file open in
 /// another program, a file of unknown content until its check says it is agreed). A file that could not go is passed
 /// over for [`LIMIT_ASKS_AGAIN_AFTER`], and the next oldest are asked instead: the same few, tried on every tick, kept
-/// the limit exceeded.
+/// the limit exceeded. When the files passed over are over the limit by themselves, nothing else is asked.
 #[cfg(target_os = "windows")]
 pub(crate) fn free_over_limit_now(
     identity: &crate::identity::EngineIdentity,
@@ -757,10 +762,10 @@ pub(crate) fn free_over_limit_now(
     now: i64,
     go_on: &dyn Fn() -> bool,
 ) -> Result<(FreeUpSpaceResult, Vec<String>), String> {
-    let mut passed_over: std::collections::HashSet<String> = {
+    let mut passed_over: std::collections::HashMap<String, bool> = {
         let mut left = LIMIT_LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        left.retain(|_, at| at.elapsed() < LIMIT_ASKS_AGAIN_AFTER);
-        left.keys().cloned().collect()
+        left.retain(|_, (at, _)| at.elapsed() < LIMIT_ASKS_AGAIN_AFTER);
+        left.iter().map(|(file_id, (_, on_disk))| (file_id.clone(), *on_disk)).collect()
     };
     let mut result = FreeUpSpaceResult {
         bytes_freed: 0,
@@ -780,7 +785,9 @@ pub(crate) fn free_over_limit_now(
             break;
         }
         let asked: Vec<String> = over.iter().map(|(file_id, ..)| file_id.clone()).collect();
-        let (round, gone) = dehydrate_these(identity, db, sync_root, over, go_on);
+        let mut nothing_here = std::collections::HashSet::new();
+        let (round, gone) = dehydrate_these(identity, db, sync_root, over, go_on, &mut nothing_here);
+        let on_disk = |file_id: &String| !nothing_here.contains(file_id);
         result.bytes_freed = result.bytes_freed.saturating_add(round.bytes_freed);
         result.not_freed.extend(round.not_freed);
         // A round that was stopped did not ask every one of them.
@@ -788,10 +795,16 @@ pub(crate) fn free_over_limit_now(
             let gone: std::collections::HashSet<&String> = gone.iter().collect();
             let at = std::time::Instant::now();
             LIMIT_LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(
-                asked.iter().filter(|file_id| !gone.contains(file_id)).map(|file_id| (file_id.clone(), at)),
+                asked
+                    .iter()
+                    .filter(|file_id| !gone.contains(file_id))
+                    .map(|file_id| (file_id.clone(), (at, on_disk(file_id)))),
             );
         }
-        passed_over.extend(asked);
+        passed_over.extend(asked.into_iter().map(|file_id| {
+            let on_disk = on_disk(&file_id);
+            (file_id, on_disk)
+        }));
         freed.extend(gone);
     }
     Ok((result, freed))
@@ -801,10 +814,12 @@ pub(crate) fn free_over_limit_now(
 #[cfg(target_os = "windows")]
 const LIMIT_ASKS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// The files the limit could not make online only, and when it asked (ids only, in memory).
+/// The files the limit could not make online only, when it asked, and whether they have bytes on disk (ids only, in
+/// memory).
 #[cfg(target_os = "windows")]
-static LIMIT_LEFT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
-    std::sync::LazyLock::new(Default::default);
+static LIMIT_LEFT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// One limit pass at a time ([`free_over_limit`]).
 #[cfg(target_os = "windows")]
