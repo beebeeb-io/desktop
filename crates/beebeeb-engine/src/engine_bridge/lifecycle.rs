@@ -377,6 +377,44 @@ impl EngineBridge {
         })
     }
 
+    /// A save of `file_id` was refused because the file moved on. The pull passes over a file with a queued write, so
+    /// the version that refused it is asked for here: the person's choices need it. `false`: the server gave no answer.
+    #[cfg(not(target_os = "macos"))]
+    async fn learn_refusing_version(&self, file_id: &str) -> bool {
+        let Ok(meta) = self.api.get_file(file_id).await else {
+            return false;
+        };
+        if let Some(version) = meta["download_version"]["version_number"].as_i64() {
+            let size = meta["size_bytes"].as_i64().unwrap_or(0);
+            if let Err(error) = self.db.apply_snapshot_version(file_id, version, size, false) {
+                tracing::warn!(%error, "a refused save: the newer version could not be recorded");
+            }
+        }
+        true
+    }
+
+    /// [`Self::learn_refusing_version`] for the refused saves still without it: parked by an earlier build, or the
+    /// request failed. Stops when the server does not answer a few times.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) async fn learn_refusing_versions(&self) {
+        let files = match self.db.refused_saves_without_newer_version() {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(%error, "a refused save: the list could not be read");
+                return;
+            }
+        };
+        let mut unanswered = 0;
+        for file_id in files {
+            if self.is_stopping() || unanswered == 3 {
+                return;
+            }
+            if !self.learn_refusing_version(&file_id).await {
+                unanswered += 1;
+            }
+        }
+    }
+
     async fn process_due(&self, sync_root: &Path, now: i64, backups: bool) -> anyhow::Result<TransferLoopOutcome> {
         let mut outcome = TransferLoopOutcome {
             completed_op_ids: Vec::new(),
@@ -557,6 +595,12 @@ impl EngineBridge {
                         crate::api_client::InitConflictClass::StaleBase,
                         true,
                     );
+                    #[cfg(not(target_os = "macos"))]
+                    if claimed.write.is_some()
+                        && let Some(file_id) = op.file_id.as_deref()
+                    {
+                        self.learn_refusing_version(file_id).await;
+                    }
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                     outcome.retried_op_ids.push(op.op_id);
                 }

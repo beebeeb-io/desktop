@@ -53,6 +53,7 @@ use crate::frames::viewers::source::{Body, EditAnswer, Stopped};
 mod cells;
 #[path = "viewer_office/edit.rs"]
 mod edit;
+pub(crate) use edit::wait_for_dropped_saves;
 #[path = "viewer_office/glue.rs"]
 mod glue;
 #[path = "viewer_office/recovery.rs"]

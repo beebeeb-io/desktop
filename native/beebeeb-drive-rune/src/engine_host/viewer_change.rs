@@ -373,13 +373,20 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     return (Settled::Failed, None);
                 }
                 match content_of(shows, &bytes, &cancel).body.take() {
-                    Some(body) => (
-                        Settled::Opened {
+                    Some(body) => {
+                        let opened = Settled::Opened {
                             body,
                             version: u32::try_from(now.version).unwrap_or(0),
-                        },
-                        Some(now.version),
-                    ),
+                        };
+                        // Only once the other version is here: with the refused save gone the file is no longer
+                        // unsettled, and a read could take the copy in the sync folder. Not dropped: the edit stays
+                        // open, and the question can be answered again.
+                        if engine.discard_saves(session, &id, epoch).is_err() {
+                            wipe(opened);
+                            return (Settled::Failed, None);
+                        }
+                        (opened, Some(now.version))
+                    }
                     None => (Settled::Failed, None),
                 }
             }

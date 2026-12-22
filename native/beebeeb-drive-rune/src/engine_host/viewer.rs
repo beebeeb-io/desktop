@@ -1763,6 +1763,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_discard_unsaved(file_id, how)
     }
 
+    fn discard_refused(&mut self, file_id: &str) {
+        self.drop_refused_of_open(file_id)
+    }
+
     fn recovery_pending(&self) -> Vec<(String, String)> {
         let pending = self.office_recovery_pending();
         pending.into_iter().map(|kept| (kept.file_id, kept.at)).collect()

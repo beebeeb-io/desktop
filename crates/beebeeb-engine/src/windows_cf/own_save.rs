@@ -23,7 +23,8 @@
 //! 4. A save that left the queue without landing (refused as stale and settled by the person or the editor) leaves a
 //!    record no upload carries: [`sweep`], every tick, puts the place back to the row's version by the same step.
 //!    The save's bytes are the editor's (or were kept by the decision that dropped it); bytes changed on top of them
-//!    are a change and stay.
+//!    are a change and stay. While the row still has that save's size and time and the file list is asked for again,
+//!    the place waits for it.
 //!
 //! 5. What the engine placed it reads back ([`verify`]): right after its own fetch, after the landing, and every tick
 //!    until it could. With the save's record the engine keeps the size and write time it left on the placeholder
@@ -666,7 +667,17 @@ pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
             return refetch;
         }
     };
+    // An unreadable answer counts as asked: the place waits.
+    let list_asked = !matches!(db.peek_resnapshot_request(), Ok(None));
     for dead in dead {
+        // The row still has the dropped save's size and time and the list that corrects them is asked for: an emptied
+        // place would get the wrong size, and its first open would fail. It waits for that list.
+        if list_asked
+            && dead.current_size_bytes == dead.write.size_bytes
+            && dead.current_modified_at == dead.write.modified_at
+        {
+            continue;
+        }
         let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &dead.path) else {
             continue;
         };
