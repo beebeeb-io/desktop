@@ -505,6 +505,9 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
         ))?;
+        // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
+        // with the database locked, on 341,000 rows).
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;
         // Tasks 1888, 2226 (spec D7): `queue_hold_summary`'s `waiting_for_folder` group reads these two alone, so the
         // tray's poll stays inside task 2243's budget. The first holds only the folder creates; the second finds the
         // changes in a folder, and with `idx_files_parent_id` serves the reconcile pass's remaps (`REMAP_FILES_SQL`,
@@ -513,8 +516,7 @@ impl StateDb {
         // the summary's group leaves the downloads out (`UNSENT_KINDS_SQL`); it replaces `idx_operation_queue_parent`.
         #[cfg(not(target_os = "macos"))]
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);
-             CREATE INDEX IF NOT EXISTS idx_operation_queue_create_folder
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_create_folder
                  ON operation_queue(parent_id, file_id, paused_reason, attempts, max_attempts)
                  WHERE kind = 'create_folder';
              DROP INDEX IF EXISTS idx_operation_queue_parent;
