@@ -5,7 +5,7 @@ use crate::source::DriveItem;
 use crate::theme::icons;
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
-use crate::ui::detail_pane::{action_button, encrypted_badge, is_picture, meta_row, pane, preview};
+use crate::ui::detail_pane::{FILES_ENCRYPTED, action_button, encrypted_badge, meta_row, pane, preview};
 use crate::ui::{button, kit};
 use crate::State;
 use rune::{col, el, row, Color, El, Icon, Span, TextStyle, Tx};
@@ -209,7 +209,7 @@ pub fn panel(items: &[&DriveItem], t: &Theme) -> El {
                         .mt(2.0)
                 }),
         )
-        .child(encrypted_badge(items.iter().any(|i| is_picture(&i.name)), t))
+        .child(encrypted_badge(FILES_ENCRYPTED, t))
         .child(
             col()
                 .key("detail-meta")

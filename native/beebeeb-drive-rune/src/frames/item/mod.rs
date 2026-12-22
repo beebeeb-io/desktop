@@ -97,10 +97,13 @@ pub struct Found {
     pub facts: Vec<(&'static str, Fact)>,
 }
 
-/// Every item's file is encrypted end to end. A picture's line speaks of the file (`detail_pane::is_picture`).
-fn encrypted(name: &str) -> Fact {
+/// Every item's file is encrypted end to end. A picture's line speaks of the file (`detail_pane::is_picture`), and
+/// a folder's of the files in it, which may be pictures.
+fn encrypted(name: &str, is_folder: bool) -> Fact {
     Fact::Words(
-        if crate::ui::detail_pane::is_picture(name) {
+        if is_folder {
+            "The files in it, end to end"
+        } else if crate::ui::detail_pane::is_picture(name) {
             "The file, end to end"
         } else {
             "Yes, end to end"
@@ -181,7 +184,7 @@ fn found_in_row(row: &Row, origin: Origin) -> Found {
             }
         }
     }
-    facts.push(("Encrypted", encrypted(&row.name)));
+    facts.push(("Encrypted", encrypted(&row.name, is_folder)));
     Found {
         item,
         kind,
@@ -231,7 +234,7 @@ pub fn found(s: &State, origin: Origin, id: &str) -> Option<Found> {
             if let Some(fact) = on_this_pc(hit.pc) {
                 facts.push((concat!("On ", beebeeb_engine::device_word!()), fact));
             }
-            facts.push(("Encrypted", encrypted(&hit.name)));
+            facts.push(("Encrypted", encrypted(&hit.name, is_folder)));
             Some(Found {
                 item,
                 kind,

@@ -25,7 +25,7 @@ use crate::theme::file_icons::icon_for;
 use crate::ui::field::advance;
 use crate::theme::tokens::{self, Theme, radius, type_};
 use crate::theme::{icons, icons_settings};
-use crate::ui::detail_pane::{action_button, encrypted_badge, is_picture, meta_row, page_preview, pane, preview};
+use crate::ui::detail_pane::{action_button, encrypted_badge, encrypted_words, meta_row, page_preview, pane, preview};
 use crate::ui::file_list::{self, pc_glyph};
 use crate::ui::keys::SEARCH_KEY;
 use crate::ui::file_row::{self, Column, RowLook, Width};
@@ -697,7 +697,7 @@ fn details_pane(hit: &Hit, d: &Details, t: &Theme) -> El {
                         .mt(2.0),
                 ),
         )
-        .child(encrypted_badge(is_picture(&hit.name), t))
+        .child(encrypted_badge(encrypted_words(&hit.name, hit.kind == Kind::Folder), t))
         .child(facts)
         .child(offline_card(&id, d, t))
         .child(
