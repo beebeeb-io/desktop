@@ -102,6 +102,7 @@ pub mod source_pin;
 pub mod staged_payload;
 pub mod state_db;
 pub mod state_paths;
+pub mod stored_path;
 pub mod surfaces;
 pub mod sync_activity;
 pub mod sync_folder_rule;

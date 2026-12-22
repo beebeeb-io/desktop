@@ -306,8 +306,10 @@ impl Pass<'_> {
             return None;
         }
         // Before anything touches the disk by this path: a `:` would open an alternate data stream, and a refused
-        // folder name fails for every row below it.
-        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| at == rel) || !case_place::windows_allows(rel) {
+        // folder name fails for every row below it. A row placed at this path before had its name checked then.
+        let has_place =
+            self.earlier.get(&entry.file_id).is_some_and(|(at, _)| at == rel) || case_place::has_place_on_windows(rel);
+        if self.earlier_refused.get(&entry.file_id).is_some_and(|at| at == rel) || !has_place {
             self.refuse(entry, rel);
             return None;
         }
@@ -350,7 +352,7 @@ impl Pass<'_> {
         match self.dirs.check(&parent_dir) {
             Ok(None) => {}
             Ok(Some(_)) => {
-                tracing::warn!(file_id = %entry.file_id, "placeholder skipped: a folder on its path reaches a different folder (8.3 alias)");
+                tracing::warn!(file_id = %entry.file_id, "placeholder skipped: a folder on its path reaches a different folder (8.3 alias or link)");
                 self.stats.name_conflicts += 1;
                 return None;
             }

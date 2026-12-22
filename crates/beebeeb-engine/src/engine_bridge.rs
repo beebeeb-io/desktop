@@ -85,6 +85,9 @@ pub struct EngineBridge {
     /// [`FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS`] on, a failed one no longer ends the tick.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     failed_snapshots: std::sync::atomic::AtomicU32,
+    /// Task 2413: rows the last snapshot, or an op since, left out because their folder has no place here (its name
+    /// cannot be read). Empty after a start: the first op on such a row then asks for one snapshot, which fills it.
+    not_placed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Task 2244: edits newly held since the scan last logged its count ([`Self::take_newly_held`]), by
     /// reason: content unknown, then base unknown. A hold made between passes (a file's close) is counted
     /// in the next pass's line.

@@ -75,6 +75,9 @@ pub fn full_path(sync_root: &Path, rel: &str) -> Result<PathBuf, DriveError> {
         return Ok(sync_root.to_path_buf());
     }
     path_safety::reject_unsafe_rel_path(rel).map_err(|_| DriveError::NotFound)?;
+    if cfg!(target_os = "windows") && !crate::stored_path::has_place_on_windows(rel) {
+        return Err(DriveError::NotFound);
+    }
     let full = sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     // Not on disk yet (a new name, or a folder the engine has not placed): the nearest ancestor that
     // is must be inside the root; the segments below it passed the string checks.

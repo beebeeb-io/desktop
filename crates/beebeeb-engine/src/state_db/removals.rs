@@ -269,7 +269,7 @@ impl StateDb {
         };
         if root.is_dir {
             // Normalize BOTH ends (`trim_matches`), matching `placeholder_path_under`
-            // / `safe_join_under_root`: a folder row can be stored leading-slash-
+            // / `stored_path::path_under`: a folder row can be stored leading-slash-
             // first (`/docs`) on the degraded-decrypt path while its children are
             // ALWAYS stored leading-slash-free (`docs/a.txt`). Trimming only the
             // trailing slash would make the prefix `/docs/` miss `docs/a.txt` and

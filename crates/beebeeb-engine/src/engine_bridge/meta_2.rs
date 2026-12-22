@@ -309,7 +309,7 @@ pub(super) fn shared_placeholder_name(item_kind: &ItemKind) -> &'static str {
 
 pub(super) fn safe_shared_leaf_name(name: &str) -> Option<String> {
     let leaf = name.trim();
-    if crate::reject_unsafe_rel_path(leaf).is_err() || leaf.contains('/') || leaf.contains('\\') {
+    if crate::reject_unsafe_rel_path(leaf).is_err() || leaf.contains(['/', '\\', '\0']) {
         return None;
     }
     if leaf.is_empty() {
@@ -454,6 +454,7 @@ pub(super) fn apply_metadata_file_row(
     // leaf stays empty, so the row keeps its last good path below, and the row is marked.
     // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
     let mut name_unreadable = false;
+    let mut from_a_listing = false;
     let leaf = match stored {
         crate::owner_keys::StoredName::Blocked => String::new(),
         crate::owner_keys::StoredName::Name(name) => name,
@@ -463,8 +464,24 @@ pub(super) fn apply_metadata_file_row(
                 name_unreadable = true;
                 String::new()
             }
-            ServerName::Absent => resolve_relative_path(f, file_id, master_key),
+            ServerName::Absent => {
+                from_a_listing = true;
+                resolve_relative_path(f, file_id, master_key)
+            }
         },
+    };
+    // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
+    // as one whose name could not be read. (An old listing's plaintext `path` may be several names: each is one.)
+    let one_name = if from_a_listing {
+        crate::stored_path::check_path(&leaf)
+    } else {
+        crate::stored_path::check_name(&leaf)
+    };
+    let leaf = if leaf.is_empty() || one_name.is_ok() {
+        leaf
+    } else {
+        name_unreadable = true;
+        String::new()
     };
     // Compose the nested path. An empty leaf means the name didn't decrypt;
     // keep it empty so the placeholder seeder skips the row (and retries next
@@ -519,6 +536,13 @@ pub(super) fn apply_metadata_file_row(
         })
     } else {
         path
+    };
+    // Task 2413: the same for the path as a whole: one an earlier build stored is not kept when it breaks the rule.
+    let path = if path.is_empty() || crate::stored_path::check_path(&path).is_ok() {
+        path
+    } else {
+        name_unreadable = true;
+        String::new()
     };
     let status = existing
         .as_ref()

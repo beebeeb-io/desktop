@@ -204,6 +204,10 @@ pub(super) fn upload_parent_change<'a>(
 pub fn local_file_path_under_sync_root(sync_root: &Path, rel_path: &str) -> Result<PathBuf, EngineError> {
     crate::reject_unsafe_rel_path(rel_path)
         .map_err(|e| anyhow::anyhow!("local path must stay under the sync root: {e}"))?;
+    // Task 2413: a name Windows holds no entry for is never opened, made or removed by its path.
+    if cfg!(target_os = "windows") && !crate::stored_path::has_place_on_windows(rel_path) {
+        return Err(anyhow::anyhow!("the item's name has no place on this PC").into());
+    }
     Ok(sync_root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)))
 }
 
@@ -240,6 +244,21 @@ fn unix_now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Task 2446: whether this tick takes the snapshot that reads names again. Done at once when no row needs it. Once one
+/// was begun and did not succeed it stays owed whatever the rows say (its first step lifts the blocks it is for), and
+/// it is due when its wait is over: until then nothing is read here but the mark.
+fn name_heal_is_due(db: &StateDb, now_secs: i64) -> Result<bool, EngineError> {
+    if let Some(retry) = db.name_heal_retry()? {
+        return Ok(retry.is_due(now_secs));
+    }
+    if db.has_blocked_or_nameless_rows()? {
+        tracing::info!("sync_tick: rows without a name; one snapshot reads them again");
+        return Ok(true);
+    }
+    db.mark_envelope_heal_done()?;
+    Ok(false)
 }
 
 pub(super) fn after_failed_snapshot(
@@ -785,19 +804,12 @@ async fn sync_tick_pull(
     // P2-A: do NOT clear blocked_fingerprint (that would lift legitimate blocks
     // from malformed envelopes and lost adoption races). prepare_owned_rows
     // already resets blocked_fingerprint on every pass.
-    // P1-B: mark done only AFTER the snapshot succeeds (see below); requesting
-    // here and marking after bootstrap prevents a lost heal on network failure.
-    let needs_envelope_heal = if bridge.db().envelope_heal_done()? {
-        false
-    } else if bridge.db().has_blocked_or_nameless_rows()? {
-        tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
-        bridge.db().request_resnapshot()?;
-        true
-    } else {
-        // (b) Healthy DB: mark done so the json_extract scan does not run every tick.
-        bridge.db().mark_envelope_heal_done()?;
-        false
-    };
+    // P1-B: mark done only AFTER a snapshot succeeded (see below).
+    // Task 2446: the repair asks through no stored request, and a snapshot only it asked for never ends the tick when
+    // it fails: the ops pull and the queue go on, and the repair is asked for again after a wait that doubles
+    // (`NameHealRetry`, in the state database).
+    let heal_owed = !bridge.db().envelope_heal_done()?;
+    let heal_due = heal_owed && name_heal_is_due(bridge.db(), now_secs)?;
 
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
@@ -821,8 +833,12 @@ async fn sync_tick_pull(
     let snapshot_held = bridge.db().snapshot_backoff_until()? > unix_now_secs();
     #[cfg(target_os = "macos")]
     let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
+    #[cfg(target_os = "macos")]
+    let heal_due = heal_due && !snapshot_held;
     #[cfg(not(target_os = "macos"))]
     let needs_resnapshot = bridge.db().take_needs_resnapshot()?;
+    let only_the_heal = heal_due && !needs_resnapshot;
+    let needs_resnapshot = needs_resnapshot || heal_due;
     // mac-265: the stderr lines say held, running, listing, applying and failing apart. A first listing that no
     // request asked for writes none.
     #[cfg(target_os = "macos")]
@@ -875,8 +891,8 @@ async fn sync_tick_pull(
                 }
             }
             crate::resnapshot_stage::finished(needs_resnapshot, resnap_started);
-            // P1-B: mark the heal done only after a successful bootstrap.
-            if needs_envelope_heal {
+            // P1-B: every row was read again, whoever asked for it.
+            if heal_owed {
                 bridge.db().mark_envelope_heal_done()?;
             }
             applied_item_ids.extend(applied);
@@ -891,12 +907,22 @@ async fn sync_tick_pull(
         Some(c) if needs_resnapshot => {
             // mac-250: name who asked (a call site, kept with the request across restarts) and which cursor it
             // overrides, so a snapshot at every launch can be traced to its cause.
-            let asked_by = bridge.db().resnapshot_reason().ok().flatten();
+            let asked_by = if only_the_heal {
+                Some("the name repair".to_string())
+            } else {
+                bridge.db().resnapshot_reason().ok().flatten()
+            };
             tracing::info!(
                 cursor = c,
                 asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
                 "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
             );
+            // Counted before it runs: a pass cut short (a quit, a crash) stays owed and waits like a failed one.
+            let heal = if heal_due {
+                Some(bridge.db().note_name_heal_begun(now_secs)?)
+            } else {
+                None
+            };
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
@@ -907,8 +933,8 @@ async fn sync_tick_pull(
                         }
                     }
                     crate::resnapshot_stage::finished(true, resnap_started);
-                    // P1-B: mark the heal done only after a successful bootstrap.
-                    if needs_envelope_heal {
+                    // P1-B: every row was read again, whoever asked for it.
+                    if heal_owed {
                         bridge.db().mark_envelope_heal_done()?;
                     }
                     applied_item_ids.extend(applied);
@@ -922,7 +948,30 @@ async fn sync_tick_pull(
                 }
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
-                    after_failed_snapshot(bridge, c, e.into())?
+                    if let Some(heal) = heal {
+                        tracing::warn!(
+                            failures = heal.failures,
+                            wait_secs = heal.next_at.saturating_sub(now_secs),
+                            reason = error_category(&e),
+                            "sync_tick: the snapshot that reads names again failed; asked again after the wait"
+                        );
+                    }
+                    if only_the_heal {
+                        // Another account's session still ends the tick here, as at every other step.
+                        bridge.owner_key_scope().check()?;
+                        // dm-110: a failed snapshot backs the next one off, whoever asked for it.
+                        #[cfg(target_os = "macos")]
+                        {
+                            let error: anyhow::Error = e.into();
+                            let retry_after = error
+                                .downcast_ref::<crate::api_client::DesktopApiError>()
+                                .and_then(|e| e.snapshot_retry_after());
+                            bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
+                        }
+                        c
+                    } else {
+                        after_failed_snapshot(bridge, c, e.into())?
+                    }
                 }
             }
         }
@@ -1488,6 +1537,8 @@ fn apply_snapshot_rows(
     // P2-2 (task 2445, restored from main): nodes not placed in the mirror.
     // Their children are skipped instead of being placed at the root.
     let mut unplaced: HashSet<String> = HashSet::new();
+    // Task 2413: of those, the ones left out for their folder. An op on one asks for no snapshot: it is left out again.
+    let mut under_unplaced: HashSet<String> = HashSet::new();
 
     // dc-163: the rows commit PULL_BATCH_ROWS at a time (they committed one by one: 2.1 M write calls
     // at 41,510 rows); dc-170: or every BATCH_MAX_TIME (250 ms), whichever comes first. Each batch holds whole rows only; a failure or a crash mid-pull leaves the
@@ -1519,6 +1570,7 @@ fn apply_snapshot_rows(
                 "sync_tick: snapshot node under a folder not placed; not placed either"
             );
             unplaced.insert(file_id.to_string());
+            under_unplaced.insert(file_id.to_string());
             continue;
         }
         // Parent's resolved path ("" at the vault root, or when the parent
@@ -1608,6 +1660,7 @@ fn apply_snapshot_rows(
     }
 
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
+    bridge.set_not_placed(under_unplaced);
     Ok(applied)
 }
 
@@ -1813,7 +1866,9 @@ pub(super) fn order_snapshot_nodes(nodes: &[serde_json::Value]) -> Vec<&serde_js
 /// placeholder seeder (`populate_placeholders`) derives the on-disk location
 /// purely from the row's stored `path`, NOT from `parent_id`, and there is no
 /// periodic snapshot to fix a mis-prefixed row later. When a parent isn't locally
-/// known yet, the op requests a re-snapshot so nesting converges next tick.
+/// known yet, the op places nothing and requests a re-snapshot, which places it. An op
+/// other than a create on a row this PC does not hold does the same (task 2413): the op
+/// names no parent (a rename) or no name (a move), so the row would land at the top level.
 pub(super) fn apply_sync_op(
     bridge: &EngineBridge,
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] sync_root: &Path,
@@ -1843,6 +1898,8 @@ pub(super) fn apply_sync_op(
         }
     }
 
+    // The row as it is held before the op (the arms that place one).
+    let held = bridge.db().get_file(id)?;
     match op.op_type.as_str() {
         // the two server-side deletion
         // kinds now mean different things locally.
@@ -1960,10 +2017,15 @@ pub(super) fn apply_sync_op(
             // `resolve_relative_path` re-derives the plaintext leaf. We keep the
             // existing row's parent path by reading its current path's parent.
             let new_name = payload["new_name_encrypted"].as_str();
-            let row = synthesize_op_row(bridge, id, op, new_name);
-            let parent_rel = existing_parent_rel_path(bridge, id);
-            if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
-                applied.push(id.to_string());
+            let parent = match &held {
+                Some(held) => kept_parent_path(bridge, held)?,
+                None => op_on_a_row_not_held(bridge, id)?,
+            };
+            if let ParentPath::At(parent_rel) = parent {
+                let row = synthesize_op_row(bridge, id, op, new_name);
+                if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
+                    applied.push(id.to_string());
+                }
             }
         }
         "file_move" | "folder_move" => {
@@ -1980,12 +2042,27 @@ pub(super) fn apply_sync_op(
             // Spec §7.2 (final review): with no `new_parent_id` key the op names no
             // new parent, so the row keeps its path's folders as it keeps its parent
             // (`synthesize_op_row`); a key decides both, `null` meaning the top level.
-            let parent_rel = if payload.get("new_parent_id").is_some() {
-                parent_rel_path_by_id(bridge, payload["new_parent_id"].as_str())
-            } else {
-                existing_parent_rel_path(bridge, id)
+            // Task 2413: under a folder that is not placed or not held yet, a held row stays where it is.
+            let names_a_parent = payload.get("new_parent_id").is_some();
+            let parent = match &held {
+                Some(_) if names_a_parent => parent_rel_path_by_id(bridge, payload["new_parent_id"].as_str())?,
+                Some(held) => kept_parent_path(bridge, held)?,
+                None => {
+                    // A row that was left out for its folder may have its place now.
+                    if names_a_parent
+                        && !matches!(
+                            parent_rel_path_by_id(bridge, payload["new_parent_id"].as_str())?,
+                            ParentPath::NotPlaced
+                        )
+                    {
+                        bridge.db().request_resnapshot()?;
+                    }
+                    op_on_a_row_not_held(bridge, id)?
+                }
             };
-            if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
+            if let ParentPath::At(parent_rel) = parent
+                && process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some()
+            {
                 applied.push(id.to_string());
             }
         }
@@ -2003,7 +2080,7 @@ pub(super) fn apply_sync_op(
             #[cfg(target_os = "macos")]
             let versionless = content && payload["version_number"].as_i64().is_none();
             #[cfg(target_os = "macos")]
-            let touches_existing_row = content && bridge.db().get_file(id)?.is_some();
+            let touches_existing_row = content && held.is_some();
             let row = synthesize_op_row(bridge, id, op, payload["name_encrypted"].as_str());
             // For a CREATE there is no existing local row, so the parent path must
             // come from the op's `parent_id` resolved against the local mirror —
@@ -2013,13 +2090,19 @@ pub(super) fn apply_sync_op(
             // path prefix MUST be correct here; there is no periodic snapshot to
             // fix it later. For an UPDATE the row already exists, so keep its
             // current parent prefix (`existing_parent_rel_path`).
-            let parent_rel = if op.op_type == "file_update" {
-                existing_parent_rel_path(bridge, id)
-            } else {
-                parent_rel_path_by_id(bridge, payload["parent_id"].as_str())
+            let parent = match &held {
+                _ if op.op_type != "file_update" => parent_rel_path_by_id(bridge, payload["parent_id"].as_str())?,
+                Some(held) => kept_parent_path(bridge, held)?,
+                None => op_on_a_row_not_held(bridge, id)?,
             };
-            if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
-                applied.push(id.to_string());
+            match parent {
+                ParentPath::At(parent_rel) => {
+                    if process_metadata_row(bridge, &row, &parent_rel, now_secs, RowSource::Op, conflicts)?.is_some() {
+                        applied.push(id.to_string());
+                    }
+                }
+                ParentPath::NotPlaced if held.is_none() => bridge.note_not_placed(id),
+                ParentPath::NotPlaced | ParentPath::Unknown => {}
             }
             // dc-168: after the row's version is written, so the flag is stored at the version it speaks of. A
             // thumbnail-flag op (`{id, has_thumbnail}`) changes no row field and is stored all the same.
@@ -2064,11 +2147,45 @@ pub(super) fn apply_sync_op(
         op.op_type.as_str(),
         "folder_rename" | "folder_move" | "file_rename" | "file_move"
     ) && applied.iter().any(|changed| changed == id)
-        && bridge.db().get_file(id)?.is_some_and(|row| row.is_dir())
+        && let Some(row) = bridge.db().get_file(id)?.filter(FileEntry::is_dir)
     {
+        // Task 2413: the folder has a place for the first time. What is under it was left out until now; the snapshot
+        // brings it.
+        if !row.path.is_empty() && held.is_some_and(|held| held.path.is_empty()) {
+            bridge.db().request_resnapshot()?;
+        }
         rebase_folder_descendants(bridge, id, now_secs, &mut applied)?;
     }
     Ok(applied)
+}
+
+impl EngineBridge {
+    fn not_placed(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.not_placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `id` was left out because its folder has no place here.
+    pub(super) fn is_not_placed(&self, id: &str) -> bool {
+        self.not_placed().contains(id)
+    }
+
+    fn note_not_placed(&self, id: &str) {
+        self.not_placed().insert(id.to_string());
+    }
+
+    fn set_not_placed(&self, ids: HashSet<String>) {
+        *self.not_placed() = ids;
+    }
+}
+
+/// Task 2413: an op, other than a create, on a row this PC does not hold places nothing. A re-snapshot is requested,
+/// unless the row was left out for its folder: the snapshot would leave it out again.
+fn op_on_a_row_not_held(bridge: &EngineBridge, id: &str) -> Result<ParentPath, EngineError> {
+    if bridge.is_not_placed(id) {
+        return Ok(ParentPath::NotPlaced);
+    }
+    bridge.db().request_resnapshot()?;
+    Ok(ParentPath::Unknown)
 }
 
 /// dc-168: a server row's or op's `has_thumbnail` into `files.has_thumbnail`, at the row's current version. A row or

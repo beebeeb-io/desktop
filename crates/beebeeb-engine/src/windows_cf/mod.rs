@@ -1497,20 +1497,23 @@ pub fn reconcile_placeholder_state_with(
     let db_ms = started.elapsed().as_millis() as u64;
 
     // Relative '/'-joined keys map onto the sync root the SAME way `populate_placeholders` does.
-    let native = |rel: &str| sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // The top level is the folder itself; `None`: no place on this PC (`stored_path::path_under`).
+    let native = |rel: &str| {
+        if rel.trim_matches('/').is_empty() {
+            Some(sync_root.to_path_buf())
+        } else {
+            crate::stored_path::path_under(sync_root, rel)
+        }
+    };
     let plan = crate::os_state_reconcile::plan_reconcile(
         rows,
         cursor.load(Ordering::Relaxed),
         // A folder whose name Windows refuses is never on disk: nothing to list, not a folder that failed to list
         // (that asked for another full pass, every time and for good).
         |parent| {
-            if crate::drive_v2::case_place::windows_allows(parent) {
-                placeholders::list_dir_attributes(&native(parent))
-            } else {
-                Ok(Default::default())
-            }
+            native(parent).map_or_else(|| Ok(Default::default()), |dir| placeholders::list_dir_attributes(&dir))
         },
-        |rel| placeholders::read_os_placeholder_state(&native(rel)),
+        |rel| native(rel).and_then(|path| placeholders::read_os_placeholder_state(&path)),
     );
     cursor.store(plan.next_cursor, Ordering::Relaxed);
 
@@ -1759,7 +1762,9 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         if rel.is_empty() {
             continue;
         }
-        let local_path = sync_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Some(local_path) = crate::stored_path::path_under(sync_root, rel) else {
+            continue;
+        };
         // Skip placeholders that don't exist on disk yet. They will be
         // minted by `refresh_placeholders` (which runs before this pass) and
         // will be stamped on the next tick once they appear.

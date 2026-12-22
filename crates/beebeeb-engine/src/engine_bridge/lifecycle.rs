@@ -36,6 +36,7 @@ impl EngineBridge {
             request_rows: std::sync::Mutex::new(HashSet::new()),
             request_keys: std::sync::Mutex::new(None),
             failed_snapshots: std::sync::atomic::AtomicU32::new(0),
+            not_placed: std::sync::Mutex::default(),
             newly_held: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
             backup_api: std::sync::OnceLock::new(),
@@ -242,7 +243,8 @@ impl EngineBridge {
         };
         let now = now_secs();
         let counts = self.db.reconcile_held_queue(&opts, now, &|rel| {
-            crate::state_db::tree_holds_a_file(&sync_root.join(rel))
+            crate::stored_path::path_under(sync_root, rel)
+                .is_some_and(|dir| crate::state_db::tree_holds_a_file(&dir))
         })?;
         remove_scaffold_dirs(sync_root, &counts.scaffold_dirs);
         tracing::info!(

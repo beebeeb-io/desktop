@@ -648,8 +648,10 @@ fn in_the_way(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Result
     let mut files: Vec<String> = guarded
         .into_iter()
         .filter(|path| {
-            let there = item_at(sync_root, path).symlink_metadata();
-            there.is_ok_and(|item| item.is_file()) && port.may_hold_bytes(sync_root, path)
+            // Task 2413: only an entry this row's own path reaches, never one behind a link.
+            let own = crate::name_alias::reclaim_place(sync_root, path);
+            let there = own.and_then(|own| own.symlink_metadata().ok());
+            there.is_some_and(|item| item.is_file()) && port.may_hold_bytes(sync_root, path)
         })
         .collect();
     let listed = |files: &[String], path: &str| files.iter().any(|unsent| unsent.trim_start_matches('/') == path);
@@ -691,7 +693,16 @@ fn its_changes(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Resul
         if path.is_empty() {
             continue;
         }
-        match item_at(sync_root, &path).symlink_metadata() {
+        // Task 2413: a path with no place on this PC has no item; one that goes through a link, or that cannot be told,
+        // keeps the switch out like a link itself.
+        let Some(place) = crate::stored_path::path_under(sync_root, &path) else {
+            changes.gone.push(path);
+            continue;
+        };
+        if !matches!(crate::name_alias::conflict_below(sync_root, &place), Ok(None)) {
+            return Ok(None);
+        }
+        match place.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => changes.gone.push(path),
             Err(_) => return Err(DiscardRefused::Unreadable),
             Ok(item) if item.is_dir() => changes.folders.push(path),

@@ -3,16 +3,12 @@
 #[cfg(not(target_os = "macos"))]
 use super::*;
 
-/// Off macOS the heal asks for a snapshot on every tick until one succeeds, and a failed re-snapshot ends the tick
-/// with an error (`after_failed_snapshot` lets the tick go on only on macOS). The runner runs its queue step only
-/// after a tick that returned `Ok`, so a snapshot that keeps failing for a reason waiting does not cure (an
-/// endpoint that times out on a large tree, a local database error) stops every upload, download and delete on
-/// this PC for as long as a blocked or nameless row exists. The rule this pins: a pending heal must not keep the
-/// tick from reaching the ops pull. Within five ticks whose snapshot fails, at least one returns `Ok` and has
-/// pulled the ops from the kept cursor; the heal stays pending (it is marked done only after a good snapshot).
+/// A snapshot that keeps failing for a reason waiting does not cure (an endpoint that times out on a large tree) must
+/// not stop every upload, download and delete while a blocked or nameless row exists: the runner runs its queue step
+/// only after a tick that returned `Ok`. So a pending heal does not keep the tick from the ops pull. Within five ticks
+/// whose snapshot fails, at least one returns `Ok` and has pulled the ops from the kept cursor; the heal stays pending
+/// (it is marked done only after a good snapshot).
 #[cfg(not(target_os = "macos"))]
-#[ignore = "known red (task 2446 heal): a failing forced re-snapshot ends every tick off macOS. A later task fixes it \
-            on hotfix/0.8.25-prep (desktop PR #289); port that change and its tests here, then drop this ignore"]
 #[tokio::test]
 async fn a_heal_whose_snapshot_keeps_failing_does_not_keep_the_tick_from_the_ops_pull() {
     let dir = tempfile::tempdir().unwrap();
