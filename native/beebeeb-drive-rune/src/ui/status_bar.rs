@@ -62,7 +62,8 @@ pub fn dot_for(state: &str) -> Dot {
     }
 }
 
-/// The bar alone, around the caller's children: key `status-bar`, role `status`.
+/// The bar alone, around the caller's children: key `status-bar`, role `status`. What it says lands in one frame: a
+/// word of another width would otherwise slide what stands around it, some forty draws of the whole window.
 pub fn frame(children: Vec<El>, t: &Theme) -> El {
     row()
         .key("status-bar")
@@ -75,6 +76,7 @@ pub fn frame(children: Vec<El>, t: &Theme) -> El {
         .px(16.0)
         .gap(7.0)
         .center_y()
+        .instant_changes()
         .children(children)
 }
 
@@ -92,7 +94,7 @@ pub fn bar(dot: Option<Dot>, state: Option<&str>, details: &str, t: &Theme) -> E
                     .size(7.0, 7.0)
                     .radius(3.5)
                     .fill(dot.color(t))
-                    // A state the engine reports is shown at once: a fade here is a run of draws of the whole window.
+                    // `instant_changes` leaves colours their fade; the dot's lands at once too.
                     .motion(Spring::NONE)
                     .box_shadow(rune::Shadow {
                         x: 0.0,
@@ -104,7 +106,7 @@ pub fn bar(dot: Option<Dot>, state: Option<&str>, details: &str, t: &Theme) -> E
                     }),
             );
         }
-        left = left.child(kit::label("status-text", state, type_::STATUS_STRONG, t.text_secondary).motion(Spring::NONE));
+        left = left.child(kit::label("status-text", state, type_::STATUS_STRONG, t.text_secondary));
         if state == PAUSED {
             left = left.child(super::sync::resume_item(t));
         }
@@ -113,7 +115,7 @@ pub fn bar(dot: Option<Dot>, state: Option<&str>, details: &str, t: &Theme) -> E
         vec![
             left,
             el().key("status-spacer").grow(1.0),
-            kit::label("status-details", details, type_::STATUS, t.text_tertiary).motion(Spring::NONE),
+            kit::label("status-details", details, type_::STATUS, t.text_tertiary),
         ],
         t,
     )
