@@ -297,6 +297,21 @@ fn settle(source: &mut Source) -> Vec<Answered> {
     }
 }
 
+/// [`settle`], saying whether any poll on the way asked for a redraw.
+fn settle_changed(source: &mut Source) -> bool {
+    let deadline = Instant::now() + WAIT;
+    let mut changed = false;
+    loop {
+        let pumped = source.pump();
+        changed |= pumped.changed;
+        if !pumped.busy {
+            return changed;
+        }
+        assert!(Instant::now() < deadline, "it never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The numbers of what shows, day by day.
 fn shown(source: &Source) -> Vec<Vec<PhotoId>> {
     source
@@ -681,6 +696,72 @@ fn a_change_elsewhere_reads_the_library_again_only_once_someone_looked_at_it() {
     assert!(source.pump().busy, "a read is on its way");
     settle(&mut source);
     assert_eq!(source.days(None)[0].len, 3);
+}
+
+/// A redraw of the whole window is dear: a library that says what is shown already asks for none.
+#[test]
+fn a_library_that_is_the_same_asks_no_redraw_and_a_changed_one_does() {
+    let fake = fake("same");
+    let (engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    settle(&mut source);
+    let before = shown(&source);
+
+    source.refresh();
+    assert!(!settle_changed(&mut source), "the same photos");
+    assert_eq!(shown(&source), before);
+
+    // One photo's row changed: the same days, another photo to draw.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    row(&db, HARBOUR, "Trip/Invented harbour.jpg", noon(0, 0) + 30, false);
+    row(&db, OLD, "Invented old.png", noon(10, 0), false);
+    db.set_owner(&Identity::new(Some(&fake.first.user_id), Some(&fake.first.email)))
+        .unwrap();
+    drop(db);
+    engine.use_local_state_for_test(path);
+    source.refresh();
+    assert!(settle_changed(&mut source));
+    assert_eq!(source.days(None)[0].len, 1);
+}
+
+/// The days' titles are words of a date: the same photos on a later day are drawn anew.
+#[test]
+fn the_same_library_on_another_date_and_a_line_that_moved_ask_for_a_redraw() {
+    let fake = fake("same-later");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    settle(&mut source);
+
+    let library = source.library.as_mut().expect("a library");
+    library.day = library.day.pred_opt().expect("a day before");
+    source.refresh();
+    assert!(settle_changed(&mut source));
+
+    // The window drew another folder list than the one held now (a read landed since).
+    let held = source.folders();
+    source.lines.lock().unwrap().folders = Some(vec![Folder {
+        name: "Invented".into(),
+        detail: String::new(),
+        shown: true,
+    }]);
+    assert!(source.pump().changed);
+    assert_eq!(source.folders(), held);
+}
+
+/// A folder change the engine refuses reads the same library again; the window is still told.
+#[test]
+fn a_folder_change_asks_for_a_redraw_also_when_the_photos_are_the_same() {
+    let fake = fake("same-folder");
+    let (_engine, mut source, _store, _dir) = signed_in(&fake);
+    open(&mut source);
+    settle(&mut source);
+    // The dialog is open: a refusal is told under the session and account the list was asked for.
+    let _ = source.folders();
+    assert!(source.add_folder(HARBOUR), "asked");
+    assert!(settle_changed(&mut source));
+    assert!(source.folder_refused(), "a file is no folder");
 }
 
 #[test]

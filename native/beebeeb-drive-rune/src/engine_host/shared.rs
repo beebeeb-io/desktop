@@ -268,11 +268,18 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         false
     }
 
-    fn take_in(&mut self, answer: Answer) {
-        self.rev += 1;
+    /// `true`: something the view draws may differ now. A read that says what is held already is no change (a redraw
+    /// of the whole window is dear on a PC without a graphics card).
+    fn take_in(&mut self, answer: Answer) -> bool {
+        // The lists' revision: a read moves it only when the lists differ.
+        if !matches!(answer, Answer::Read(..)) {
+            self.rev += 1;
+        }
         let now = self.engine.session_turn();
         match answer {
             Answer::Read(number, result, kept) => {
+                let drawn = (self.loaded(), self.unmade);
+                let mut moved = false;
                 if self.reading == Some(number) {
                     self.reading = None;
                 }
@@ -286,6 +293,8 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     Ok(overview) => {
                         let mut held = held_of(overview, Local::now());
                         mark_kept(&mut held, &kept);
+                        // The date words are part of the lists: a day that moved counts as different.
+                        moved = self.held.as_ref() != Some(&held);
                         self.held = Some(held);
                         self.unmade = false;
                         self.loaded = Loaded::Ready;
@@ -298,11 +307,11 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                         let have = self.current().is_some();
                         match kind {
                             AccountCallError::NotSignedIn => {
-                                self.held = None;
+                                moved = self.held.take().is_some();
                                 self.loaded = Loaded::SignedOut;
                             }
                             AccountCallError::SessionEnded => {
-                                self.held = None;
+                                moved = self.held.take().is_some();
                                 self.loaded = Loaded::SessionEnded;
                             }
                             // Lists are shown: they stay, and the view says they may be old.
@@ -320,14 +329,19 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                         }
                     }
                 }
+                if moved {
+                    self.rev += 1;
+                }
                 if again && self.engine.has_session() {
                     self.read();
                 }
+                // A notice is the poll's to report (`pump`).
+                return moved || drawn != (self.loaded(), self.unmade);
             }
             Answer::Changed(id, session, done) => {
                 self.changing.remove(&id);
                 if session != now {
-                    return;
+                    return true;
                 }
                 match done {
                     // Beebeeb made this change: an earlier refusal is no longer what a failed read is about.
@@ -349,7 +363,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 self.inviting.remove(&share);
                 // Sent under another session or account: dropped, nothing opens and nothing is read for it.
                 if asked != stamp(&self.engine) {
-                    return;
+                    return true;
                 }
                 let result = invite_result(&answer);
                 if let InviteAnswer::PeerKeyChanged { invite_id } = &answer {
@@ -369,6 +383,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 self.invite_answers.push_back((share, result));
             }
         }
+        true
     }
 
     /// The member `person` of `share` in the current lists, when it is a person and not the owner.
@@ -683,8 +698,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             changed = true;
         }
         while let Ok(answer) = self.inbox.try_recv() {
-            self.take_in(answer);
-            changed = true;
+            changed |= self.take_in(answer);
         }
         changed |= self.shared_safety_pump();
         let notice = self.notice.take();
