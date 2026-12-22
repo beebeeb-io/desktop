@@ -15,13 +15,32 @@ const KEY: &str = "trashed_rows_settled";
 const OWED: &str = "list_owed";
 const GIVEN_UP: &str = "given_up";
 
-/// How often the owed list was asked for, counted before each request, so a process that dies of the list counts too.
+/// The second the marks were made. What an older version left on disk was there before it.
+const SETTLED_AT: &str = "trashed_rows_settled_at";
+/// How often the owed list was asked for, counted before each request, so a process that dies of the list counts too. A
+/// try the server had no part in is taken back.
 const TRIES: &str = "trashed_rows_list_tries";
+/// As [`TRIES`], but never taken back: how long the next wait is.
+const ASKS: &str = "trashed_rows_list_asks";
 /// The second before which the owed list is not asked for again.
 const NEXT_AT: &str = "trashed_rows_list_next_at";
-/// The wait after each try. After the try that follows the last wait it is given up.
+/// The same two for the list of the envelope heal (task 2445).
+const HEAL_ASKS: &str = "envelope_heal_2445_asks";
+const HEAL_NEXT_AT: &str = "envelope_heal_2445_next_at";
+/// The wait after each try; the last one from there on. After [`MAX_TRIES`] the owed list is given up.
 const WAITS_SECS: [i64; 4] = [60, 300, 900, 1800];
 const MAX_TRIES: i64 = WAITS_SECS.len() as i64 + 1;
+
+/// The wait after the `asks`-th request.
+fn wait_after(asks: i64) -> i64 {
+    WAITS_SECS[usize::try_from(asks - 1).unwrap_or(0).min(WAITS_SECS.len() - 1)]
+}
+
+/// Whether the wait stored at `key` still runs. One longer than the longest: the clock was set back.
+fn waits_conn(conn: &Connection, key: &str, now: i64) -> Result<bool> {
+    let wait = StateDb::sync_state_i64(conn, key)?.unwrap_or(0).saturating_sub(now);
+    Ok(wait > 0 && wait <= WAITS_SECS[WAITS_SECS.len() - 1])
+}
 
 impl StateDb {
     /// The first of the two, at a start of the engine. `Some(marked)`: it ran now, and the server's list is asked for.
@@ -68,6 +87,10 @@ impl StateDb {
             record_file_change_conn(&tx, id, FpChangeKind::Modified, None)?;
         }
         set_conn(&tx, OWED)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, strftime('%s', 'now'))",
+            params![SETTLED_AT],
+        )?;
         Self::request_resnapshot_conn(&tx)?;
         tx.commit()?;
         Ok(Some(live.len()))
@@ -98,37 +121,70 @@ impl StateDb {
             tracing::warn!(tries, "the list that settles trashed items did not come whole; given up, the rows stay");
             return Ok(());
         }
-        // A wait longer than the longest one: the clock was set back.
-        let wait = Self::sync_state_i64(&tx, NEXT_AT)?.unwrap_or(0).saturating_sub(now);
-        let waits = wait > 0 && wait <= WAITS_SECS[WAITS_SECS.len() - 1];
-        if !waits && Self::sync_state_i64(&tx, Self::NEEDS_RESNAPSHOT_KEY)?.is_none() {
+        if !waits_conn(&tx, NEXT_AT, now)? && Self::sync_state_i64(&tx, Self::NEEDS_RESNAPSHOT_KEY)?.is_none() {
             Self::request_resnapshot_conn(&tx)?;
         }
         tx.commit()
     }
 
-    /// A list is about to be asked for: a try of the owed one, whoever asked.
-    pub fn count_trash_list_try(&self, now: i64) -> Result<()> {
-        self.note_trash_list_try(now, 1)
-    }
-
-    /// The try just counted ended without a whole list: its wait starts now. `reached`: the server had a part in it. A PC
-    /// that is offline or signed out gives nothing up.
-    pub fn trash_list_try_failed(&self, now: i64, reached: bool) -> Result<()> {
-        self.note_trash_list_try(now, if reached { 0 } else { -1 })
-    }
-
-    fn note_trash_list_try(&self, now: i64, more: i64) -> Result<()> {
+    /// A list is about to be asked for. `true`: it counts as a try of the owed one. Not inside the wait: a list someone
+    /// else asked for then uses up no try, but settles the rows when it comes whole. On a Mac every list counts: there
+    /// the request outlives a process that dies of it, and failures have their own back-off.
+    pub fn count_trash_list_try(&self, now: i64) -> Result<bool> {
         if !self.trash_list_owed()? {
-            return Ok(());
+            return Ok(false);
         }
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let tries = Self::sync_state_i64(&tx, TRIES)?.unwrap_or(0).saturating_add(more).max(0);
-        let wait = WAITS_SECS[usize::try_from(tries - 1).unwrap_or(0).min(WAITS_SECS.len() - 1)];
+        if !cfg!(target_os = "macos") && waits_conn(&tx, NEXT_AT, now)? {
+            return Ok(false);
+        }
+        let tries = Self::sync_state_i64(&tx, TRIES)?.unwrap_or(0).saturating_add(1);
+        let asks = Self::sync_state_i64(&tx, ASKS)?.unwrap_or(0).saturating_add(1);
         Self::set_sync_state_i64(&tx, TRIES, tries)?;
-        Self::set_sync_state_i64(&tx, NEXT_AT, now.saturating_add(wait))?;
+        Self::set_sync_state_i64(&tx, ASKS, asks)?;
+        Self::set_sync_state_i64(&tx, NEXT_AT, now.saturating_add(wait_after(asks)))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The try just counted ended without a whole list: its wait starts now. `reached`: the server answers otherwise. A
+    /// PC that is offline or signed out, and a server that is down, give nothing up; the wait grows all the same.
+    pub fn trash_list_try_failed(&self, now: i64, reached: bool) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !reached {
+            let tries = Self::sync_state_i64(&tx, TRIES)?.unwrap_or(0);
+            Self::set_sync_state_i64(&tx, TRIES, (tries - 1).max(0))?;
+        }
+        let asks = Self::sync_state_i64(&tx, ASKS)?.unwrap_or(0);
+        Self::set_sync_state_i64(&tx, NEXT_AT, now.saturating_add(wait_after(asks)))?;
         tx.commit()
+    }
+
+    /// Whether the envelope heal (task 2445) asks for its list now; its next wait is written first, so a process that
+    /// dies of the list waits too. Never while the owed list waits: that one serves the heal as well.
+    #[cfg(not(target_os = "macos"))]
+    pub fn envelope_heal_list_due(&self, now: i64) -> Result<bool> {
+        if self.trash_list_owed()? {
+            return Ok(false);
+        }
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if waits_conn(&tx, HEAL_NEXT_AT, now)? {
+            return Ok(false);
+        }
+        let asks = Self::sync_state_i64(&tx, HEAL_ASKS)?.unwrap_or(0).saturating_add(1);
+        Self::set_sync_state_i64(&tx, HEAL_ASKS, asks)?;
+        Self::set_sync_state_i64(&tx, HEAL_NEXT_AT, now.saturating_add(wait_after(asks)))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The second [`Self::settle_trash_once`] made its marks. `None`: it made none.
+    pub fn trash_settled_at(&self) -> Result<Option<i64>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::sync_state_i64(&conn, SETTLED_AT)
     }
 
     /// Whether the list being applied is the one [`Self::settle_trash_once`] asked for: an item in the Trash here that

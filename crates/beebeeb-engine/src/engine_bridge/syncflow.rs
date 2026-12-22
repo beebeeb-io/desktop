@@ -242,6 +242,9 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// How long the small question after a failed list may take: does the server answer this session at all.
+const SERVER_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(super) fn after_failed_snapshot(
     bridge: &EngineBridge,
     cursor: i64,
@@ -790,8 +793,15 @@ async fn sync_tick_pull(
     let needs_envelope_heal = if bridge.db().envelope_heal_done()? {
         false
     } else if bridge.db().has_blocked_or_nameless_rows()? {
-        tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
-        bridge.db().request_resnapshot()?;
+        // 0.9.3: with a growing wait between two requests (on a Mac a failed list has its own back-off).
+        #[cfg(target_os = "macos")]
+        let due = true;
+        #[cfg(not(target_os = "macos"))]
+        let due = bridge.db().envelope_heal_list_due(now_secs)?;
+        if due {
+            tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
+            bridge.db().request_resnapshot()?;
+        }
         true
     } else {
         // (b) Healthy DB: mark done so the json_extract scan does not run every tick.
@@ -900,7 +910,7 @@ async fn sync_tick_pull(
                 asked_by = asked_by.as_deref().unwrap_or("unknown (asked before the reason was kept)"),
                 "sync_tick: re-snapshot requested (gap recovery); bootstrapping"
             );
-            bridge.db().count_trash_list_try(unix_now_secs())?;
+            let settling_try = bridge.db().count_trash_list_try(unix_now_secs())?;
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
@@ -928,11 +938,13 @@ async fn sync_tick_pull(
                     crate::resnapshot_stage::failed(error_category(&e));
                     let e: anyhow::Error = e.into();
                     // 0.9.3: the list that settles an older version's trashed rows is asked again after a wait
-                    // (`ask_owed_trash_list`); the ticks until then pull and send as always.
-                    let offline = crate::link_health::classify_error(&e)
-                        .is_some_and(|failure| failure.kind == crate::link_health::LinkFailureKind::Offline);
-                    let reached = !offline && crate::engine_bridge::error_http_status(&e) != Some(401);
-                    bridge.db().trash_list_try_failed(unix_now_secs(), reached)?;
+                    // (`ask_owed_trash_list`); the ticks until then pull and send as always. The try stands only when
+                    // the server answers this session now: a dead network looks like a slow list (both time out), and
+                    // a server that is down refuses everything.
+                    if settling_try {
+                        let check = tokio::time::timeout(SERVER_ANSWERS_WITHIN, bridge.api().session_check()).await;
+                        bridge.db().trash_list_try_failed(unix_now_secs(), matches!(check, Ok(Ok(()))))?;
+                    }
                     after_failed_snapshot(bridge, c, e)?
                 }
             }
