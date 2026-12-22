@@ -9,6 +9,7 @@ Plain `makensis`, no Tauri CLI. Spec: `docs/superpowers/specs/2026-11-11-native-
 | `build-installer.ps1` | Builds the installer; refuses a script that still handles WebView2, and an exe that needs the Visual C++ runtime. `-Mode test` ("Beebeeb Test", `io.beebeeb.app.test`, unsigned) or `-Mode release` (signed, fails closed). |
 | `verify-install.ps1` | Read-only checks of an installed or uninstalled state; ends with a count line. The install-folder check reads the file list from the `Delete` lines of `installer.nsi`'s uninstall section (binary, both helpers, licence notice, `uninstall.exe`). |
 | `verify-install.tests.ps1` | Self test of that file check on fake folders in `$env:TEMP` (plain PowerShell, no Pester): `powershell -NoProfile -File verify-install.tests.ps1`. |
+| `keep-copies.nsh`, `keep-copies.tests.ps1` | "Delete the application data" keeps "Changes not sent" and "Replaced on this PC", and its self test on made-up folders (needs NSIS): `powershell -NoProfile -File keep-copies.tests.ps1`. |
 | `pe-imports.ps1`, `pe-imports.tests.ps1` | Reads which libraries an exe needs to start, and its self test: `powershell -NoProfile -File pe-imports.tests.ps1`. |
 | `rehearsal/serve.ts`, `rehearsal/db-fingerprint.ts` | Helpers for the upgrade rehearsal below. |
 
@@ -59,7 +60,7 @@ $env:CARGO_TARGET_DIR = 'C:\bb-win\native\target'
 Set-Location C:\bb-win\native\desktop\native\beebeeb-drive-rune
 $env:BEEBEEB_APP_IDENTIFIER = 'io.beebeeb.app.test'     # the test identity is compiled in (also the default); the packager checks the binary's mark
 # The Visual C++ runtime goes inside the app and both helpers: a clean PC does not have it, and the packager refuses an
-# exe that needs it. Cargo does not add this up with a RUSTFLAGS variable, so leave that one unset.
+# exe that needs it. A RUSTFLAGS variable would replace this one: leave that unset.
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
@@ -135,10 +136,10 @@ uninstaller leaves `HKCU\Software\beebeeb\Beebeeb` the same way); that start mad
 a signed-in session, also: the state folder `%LOCALAPPDATA%\io.beebeeb.app.test`, the scratch and cache folders
 `%TEMP%\beebeeb-test` and `%LOCALAPPDATA%\beebeeb-test`, the rest of `%APPDATA%\beebeeb-test` (for example
 `Changes not sent`, where a sign-out keeps unsent changes), the `io.beebeeb.app.test/…` credentials and the
-Explorer sync root (spec §5). "Delete the application data" removes only `%APPDATA%\io.beebeeb.app.test` and
-`%LOCALAPPDATA%\io.beebeeb.app.test`. After it, a test build that was signed in does not start again (one line on
-stderr and the start-refusal box, exit 2): its stored credentials are left with no local data to say which server
-they were made for, so no server gets them. It starts once those `io.beebeeb.app.test/…` credentials are removed too.
+Explorer sync root (spec §5). "Delete the application data" removes `%APPDATA%\io.beebeeb.app.test`,
+`%LOCALAPPDATA%\io.beebeeb.app.test`, both `beebeeb-test` folders and those credentials. It never deletes a person's own
+copies: `Changes not sent` (in `%APPDATA%\beebeeb-test`, and in the state folder) and `Replaced on this PC` (in the state
+folder) stay, and the uninstaller says where.
 
 No step changed anything of the real Beebeeb (`%LOCALAPPDATA%\Beebeeb`, `%LOCALAPPDATA%\io.beebeeb.app`,
 `%APPDATA%\beebeeb`, `%APPDATA%\io.beebeeb.app`, its registry keys, shortcuts and `io.beebeeb.app/…` credentials),

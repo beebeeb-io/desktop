@@ -59,9 +59,13 @@
 ; Only THIS identity's: the test build never touches the real app's, nor the other way round.
 !if "${BUNDLEID}" == "io.beebeeb.app"
   !define BB_FOLDER "beebeeb"
+  !define BB_STATE_FOLDER "$LOCALAPPDATA\${BUNDLEID}"
 !else
   !define BB_FOLDER "beebeeb-test"
+  !define BB_STATE_FOLDER "$LOCALAPPDATA\${BUNDLEID}\${BB_FOLDER}" ; engine identity.rs, state_dir_in
 !endif
+!include "keep-copies.nsh"
+!insertmacro BB_DELETE_EXCEPT_COPIES "un."
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
@@ -69,7 +73,8 @@
     ${If} $DeleteAppDataCheckboxState = 1
       SetShellVarContext current
       ; settings (desktop.toml) and plaintext staging copies, under the data, cache and temp folders
-      RMDir /r "$APPDATA\${BB_FOLDER}"
+      Push "$APPDATA\${BB_FOLDER}"
+      Call un.BbDeleteExceptCopies
       RMDir /r "$LOCALAPPDATA\${BB_FOLDER}"
       ; the real app's temp copies sit directly in %TEMP% and cannot be told apart from other programs' files: only the
       ; test build has a folder of its own there
@@ -80,6 +85,14 @@
       RMDir /r "$INSTDIR\finder-writes"
       RMDir "$INSTDIR"
       ; the saved sign-in went earlier, while the app was still here (BB_UNINSTALL_SYNC_FOLDER ... forget-sign-in)
+      ; copies of the person's own files stay (keep-copies.nsh): say where they are
+      StrCpy $R0 ""
+      !insertmacro BB_LIST_IF_THERE $R0 "$APPDATA\${BB_FOLDER}\${BB_COPIES_NOT_SENT}"
+      !insertmacro BB_LIST_IF_THERE $R0 "${BB_STATE_FOLDER}\${BB_COPIES_NOT_SENT}"
+      !insertmacro BB_LIST_IF_THERE $R0 "${BB_STATE_FOLDER}\${BB_COPIES_REPLACED}"
+      ${If} $R0 != ""
+        MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "$(uninstallKeepsCopies)$\n$R0" /SD IDOK
+      ${EndIf}
     ${Else}
       ; not ticked: say exactly what stays (silent uninstall shows nothing and never deletes data)
       MessageBox MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND "$(uninstallKeepsData)" /SD IDOK

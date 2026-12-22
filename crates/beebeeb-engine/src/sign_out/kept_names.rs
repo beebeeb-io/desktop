@@ -277,6 +277,23 @@ mod tests {
         assert_eq!(dir[1], "a.txt");
     }
 
+    /// "Delete the application data" in the Windows uninstaller keeps these two folders by name, so a new name here
+    /// without one there would delete what can be the only copy of a file.
+    #[test]
+    fn the_uninstaller_keeps_the_folders_the_engine_keeps_copies_in() {
+        const KEEP: &str = include_str!("../../../../packaging/windows/keep-copies.nsh");
+        let replaced = format!("Replaced on {}", "this PC");
+        #[cfg(windows)]
+        assert_eq!(crate::app::conflicts_api::REPLACED_FOLDER, replaced);
+        for name in [KEPT_FOLDER_NAME, replaced.as_str()] {
+            assert!(
+                KEEP.lines()
+                    .any(|line| line.starts_with("!define BB_COPIES_") && line.ends_with(&format!(" \"{name}\""))),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn the_event_folder_reads_like_a_screenshot() {
         use chrono::TimeZone;

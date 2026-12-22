@@ -7,7 +7,8 @@
 ;   1. the identity values are passed in by the build script or fixed below, instead of being generated;
 ;   2. the WebView2 section is gone;
 ;   3. the file-association include is gone (Beebeeb registers none);
-;   4. the hooks are Beebeeb's own (hooks.nsh).
+;   4. the hooks are Beebeeb's own (hooks.nsh), and deleting the app data keeps copies of a person's files
+;      (keep-copies.nsh).
 ; Everything else is kept line for line on purpose: 0.8.x's updater starts this installer with `/P /R /UPDATE /ARGS`
 ; and expects what the old one did (close the running app, replace it in the same folder, start it again), and an
 ; install over 0.8.x must find the old install by the same registry keys. Do not "tidy" it.
@@ -839,7 +840,13 @@ Section Uninstall
 
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
-    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; Beebeeb: never the copies of a person's own files in it (keep-copies.nsh).
+    !if "${BB_STATE_FOLDER}" != "$LOCALAPPDATA\${BUNDLEID}"
+      Push "${BB_STATE_FOLDER}"
+      Call un.BbDeleteExceptCopies
+    !endif
+    Push "$LOCALAPPDATA\${BUNDLEID}"
+    Call un.BbDeleteExceptCopies
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

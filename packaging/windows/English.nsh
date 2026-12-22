@@ -19,6 +19,7 @@ LangString needsBridgeFirst ${LANG_ENGLISH} "This version of ${PRODUCTNAME} can 
 ; Honest about what each choice does. Ticked: everything of THIS app on this PC is removed (settings, the plaintext copies
 ; kept while files are open or being saved, the saved sign-in). Not ticked: the uninstaller lists what stays.
 ; The Beebeeb folder is its own choice (drive-complete-006b): its Explorer entry and sync registration always go.
-LangString deleteAppData ${LANG_ENGLISH} "Delete the application data on this PC: settings, temporary copies of opened files, and the saved sign-in (session and key)."
+LangString deleteAppData ${LANG_ENGLISH} "Delete the application data on this PC: settings, temporary copies of opened files, and the saved sign-in (session and key). Changes that were not sent, and versions that were replaced, stay."
+LangString uninstallKeepsCopies ${LANG_ENGLISH} "${PRODUCTNAME} has been uninstalled and its data is deleted.$\n$\nCopies of your own files are still on this PC: changes that were not sent, or versions that were replaced. Move or delete them yourself:"
 LangString keepDownloadedFiles ${LANG_ENGLISH} "Keep downloaded files: files already on this PC stay in the ${PRODUCTNAME} folder as ordinary files; files only in the cloud are removed from it. Untick to delete the ${PRODUCTNAME} folder."
-LangString uninstallKeepsData ${LANG_ENGLISH} "${PRODUCTNAME} has been uninstalled. These stay on this PC: your settings and sync state, any temporary copies of opened files and the saved sign-in (session and key). Uninstall again with 'Delete the application data' ticked to remove the settings, copies and sign-in."
+LangString uninstallKeepsData ${LANG_ENGLISH} "${PRODUCTNAME} has been uninstalled. These stay on this PC: your settings and sync state, any temporary copies of opened files and the saved sign-in (session and key). To remove these too, install ${PRODUCTNAME} again and uninstall it with 'Delete the application data' ticked."
