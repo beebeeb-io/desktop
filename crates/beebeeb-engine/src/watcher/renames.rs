@@ -6,7 +6,7 @@
 //! than its row's with no line, which the next walk finds (R6); after it, the op, the row and the entry agree.
 
 use super::*;
-use crate::engine_bridge::{EntryFound, FinderWriteItemKind, FinderWriteTarget, ParentFolder, entry_found, entry_is_at};
+use crate::engine_bridge::{EntryFound, FinderWriteItemKind, FinderWriteTarget, ParentFolder, entry_found, entry_is_at, place_as_line};
 use crate::state_db::{FileEntry, FileStatus, StateDb};
 use crate::unknown_check::{EntryIdentity, entry_identity_at};
 
@@ -70,18 +70,119 @@ fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(above, _)| above)
 }
 
+fn name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn in_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
+}
+
+/// What Windows reported about a rename; a walk has nothing of the kind.
+#[derive(Clone, Copy)]
+pub(super) struct RenameEvent<'a> {
+    /// Where the entry was.
+    pub source: &'a Path,
+    /// The mover, or the app's own window.
+    pub by_this_process: bool,
+}
+
+/// Where an entry was on disk before a rename took it to its target.
+enum Was {
+    /// No line: at its row's place.
+    AtItsRow,
+    /// Somewhere else than its row: the path in the sync folder, and the same as a line has it.
+    At(String, (Option<String>, String)),
+    /// At the target already, by its line: found there by a walk, or put there by this PC.
+    There,
+}
+
+/// Where the entry of `row`, which is at `target_rel` now, was before. The line knows; when a walk was here before the
+/// event and the line says the target already, the event does, unless it is our own or a program put its document back
+/// from a temporary name.
+fn was_at(
+    db: &StateDb,
+    sync_root: &Path,
+    row: &FileEntry,
+    target_rel: &str,
+    event: Option<RenameEvent<'_>>,
+) -> Result<Was, rusqlite::Error> {
+    let Some(line) = db.moved_place(&row.file_id)? else {
+        return Ok(Was::AtItsRow);
+    };
+    let at = db.disk_path_of(&row.file_id, &row.path)?.trim_matches('/').to_string();
+    if at != target_rel {
+        return Ok(Was::At(at, (line.parent_id, line.name)));
+    }
+    let source = event.filter(|event| !event.by_this_process).and_then(|event| {
+        let rel = crate::engine_bridge::relative_db_path(sync_root, event.source)?;
+        (rel != target_rel && !crate::engine_bridge::is_ignored_finder_name(name_of(&rel))).then_some((event.source, rel))
+    });
+    Ok(match source {
+        Some((path, rel)) => {
+            let line = place_as_line(db, sync_root, path, &rel, &row.file_id)?;
+            Was::At(rel, line)
+        }
+        None => Was::There,
+    })
+}
+
+/// Whether the entry of a row at `path` in `parent_id` belongs at `target_rel` on disk now.
+fn is_its_place(db: &StateDb, parent_id: Option<&str>, path: &str, target_rel: &str) -> Result<bool, rusqlite::Error> {
+    let folder = folder_of(path);
+    let on_disk = match parent_id.map(|id| db.get_file(id)).transpose()?.flatten() {
+        _ if folder.is_empty() => String::new(),
+        Some(parent) if parent.path.trim_matches('/') == folder => db.disk_path_of(&parent.file_id, &parent.path)?,
+        _ => db.disk_path_at(folder)?,
+    };
+    Ok(in_folder(on_disk.trim_matches('/'), name_of(path)) == target_rel)
+}
+
+/// A rename that only takes back the one before it, which is not sent yet and began at a place the item's line had: that
+/// one is dropped, with its row and line as they were, and nothing is sent. `None`: it is no such rename.
+fn taken_back(
+    bridge: &EngineBridge,
+    row: &FileEntry,
+    target_rel: &str,
+    from: &str,
+) -> Result<Option<Rename>, rusqlite::Error> {
+    // In its folder, or under its name: one that changes both is a new wish.
+    if (folder_of(from) == folder_of(target_rel)) == (name_of(from) == name_of(target_rel)) {
+        return Ok(None);
+    }
+    let db = bridge.db();
+    let Some(vacated) = db.pending_local_rename_vacated(&row.file_id)? else {
+        return Ok(None);
+    };
+    if !vacated.had_line
+        || vacated.on_disk.trim_matches('/') != target_rel
+        || !db.fold_local_rename(&row.file_id, &vacated.path)?
+    {
+        return Ok(None);
+    }
+    bridge.has_entry_again(&row.file_id);
+    tracing::info!("upload driver: a rename was taken back before it was sent");
+    Ok(Some(Rename::Known))
+}
+
 /// The entry of `file_id` is at `target` now: the account gets its new name and folder (R5). One transaction queues the
 /// change, moves the row (a folder with everything in it) and ends its line. `check`: whether the Backups rule still
 /// has to be asked (a walk); a refused change gets a line, and the entry is moved back to its row's place.
 ///
 /// Another live item that has the new path keeps its row: it is never trashed on a guess. Both are in the account then,
 /// under one name, and the placeholders say which is which.
+///
+/// An item with a line was renamed or moved elsewhere, and that is not done here yet. Only what the person changed is
+/// sent then: another name in the same folder is a rename of the item in the folder the account has it in, and another
+/// folder under the same name keeps the account's name. The entry is where neither has it, so the line says where, and
+/// the mover does the other half.
 pub(super) fn send_rename(
     bridge: &EngineBridge,
     sync_root: &Path,
     target: &Path,
     file_id: &str,
     identity: Option<&str>,
+    event: Option<RenameEvent<'_>>,
     check: ProtectionCheck,
 ) -> Rename {
     let db = bridge.db();
@@ -100,12 +201,20 @@ pub(super) fn send_rename(
         Ok(None) => Err(Rename::Known),
         Err(_) => Err(Rename::Later),
     };
-    if let Err(not) = there() {
-        return not;
-    }
+    let Some(target_rel) = crate::engine_bridge::relative_db_path(sync_root, target) else {
+        return Rename::Later;
+    };
+    let folder_stays = |was: &Was| match was {
+        Was::At(from, _) => same_place(folder_of(from), folder_of(&target_rel)),
+        _ => false,
+    };
+    let stays = match there() {
+        Ok(row) => was_at(db, sync_root, &row, &target_rel, event).is_ok_and(|was| folder_stays(&was)),
+        Err(not) => return not,
+    };
     // Moved into a folder made a moment ago, or into one that only a trashed one has the name of: that folder first.
     // Not under the lock below, which the making takes itself.
-    if matches!(bridge.parent_folder_of(sync_root, target), ParentFolder::Unknown | ParentFolder::Trashed) {
+    if !stays && matches!(bridge.parent_folder_of(sync_root, target), ParentFolder::Unknown | ParentFolder::Trashed) {
         bridge.make_folders_above(sync_root, target, &|dir| may_make_folder(bridge, sync_root, dir));
     }
     let _landing = crate::engine_bridge::trash_landing();
@@ -113,39 +222,81 @@ pub(super) fn send_rename(
         Ok(row) => row,
         Err(not) => return not,
     };
-    let parent_id = match bridge.parent_folder_of(sync_root, target) {
-        ParentFolder::Root => None,
-        ParentFolder::Live(id) => Some(id),
-        // Never the top level and never the old folder instead (R11).
-        ParentFolder::Unknown | ParentFolder::Trashed => return Rename::Later,
+    let old_path = row.path.trim_matches('/');
+    // A name this PC could not read yet: the name on disk is not sent over it.
+    if old_path.is_empty() {
+        return Rename::Later;
+    }
+    let was = match was_at(db, sync_root, &row, &target_rel, event) {
+        Ok(was) => was,
+        Err(_) => return Rename::Later,
+    };
+    let from = event
+        .and_then(|event| crate::engine_bridge::relative_db_path(sync_root, event.source))
+        .map_or_else(|| db.disk_path_of(file_id, &row.path), Ok);
+    match from.and_then(|from| taken_back(bridge, &row, &target_rel, from.trim_matches('/'))) {
+        Ok(Some(done)) => return done,
+        Ok(None) => {}
+        Err(_) => return Rename::Later,
+    }
+    let name = match &was {
+        Was::At(from, _) if name_of(from) == name => name_of(old_path),
+        _ => name,
+    };
+    let folder_stays = folder_stays(&was);
+    let parent_id = if folder_stays {
+        row.parent_id.clone()
+    } else {
+        match bridge.parent_folder_of(sync_root, target) {
+            ParentFolder::Root => None,
+            ParentFolder::Live(id) => Some(id),
+            // Never the top level and never the old folder instead (R11).
+            ParentFolder::Unknown | ParentFolder::Trashed => return Rename::Later,
+        }
     };
     if is_in(db, parent_id.as_deref(), file_id) {
         return Rename::Later;
     }
-    let (Some(new_path), Some(target_rel)) = (
-        bridge.row_path_of_new(parent_id.as_deref(), name),
-        crate::engine_bridge::relative_db_path(sync_root, target),
-    ) else {
+    let new_path = if folder_stays {
+        Some(in_folder(folder_of(old_path), name))
+    } else {
+        bridge.row_path_of_new(parent_id.as_deref(), name)
+    };
+    let Some(new_path) = new_path else {
         return Rename::Later;
     };
-    let old_path = row.path.trim_matches('/');
     let same_folder = same_place(folder_of(old_path), folder_of(&new_path));
     // A row whose folder has no row here (a shared item) stays in it while its path says so: a rename, not a move.
     let folder_unknown = row.parent_id.as_deref().is_none_or(|id| matches!(db.get_file(id), Ok(None)));
     let parent_id = if same_folder && folder_unknown { row.parent_id.clone() } else { parent_id };
+    // Where the entry is, when half of what moved it is still to be done here.
+    let entry_at = match &was {
+        Was::At(..) => match is_its_place(db, parent_id.as_deref(), &new_path, &target_rel) {
+            Ok(true) => None,
+            Ok(false) => match place_as_line(db, sync_root, target, &target_rel, file_id) {
+                Ok(place) => Some(place),
+                Err(_) => return Rename::Later,
+            },
+            Err(_) => return Rename::Later,
+        },
+        _ => None,
+    };
     if new_path == old_path && parent_id == row.parent_id {
-        if let Err(e) = db.forget_moved_place(file_id) {
+        let ended = match &entry_at {
+            Some((folder, name)) => db.set_moved_place(file_id, folder.as_deref(), name),
+            None => db.forget_moved_place(file_id),
+        };
+        if let Err(e) = ended {
             tracing::debug!(error = %e, "upload driver: the line of an entry at its place could not be ended");
         }
         return Rename::Known;
     }
-    // Where its line has it: the entry was only found there, or put there by this PC.
-    match (db.moved_place(file_id), db.disk_path_of(file_id, &row.path)) {
-        (Ok(None), _) => {}
-        (Ok(Some(_)), Ok(at)) if at.trim_matches('/') != target_rel => {}
-        (Ok(Some(_)), Ok(_)) => return Rename::Known,
-        _ => return Rename::Later,
-    }
+    let vacated = match &was {
+        // Where its line has it: the entry was only found there, or put there by this PC.
+        Was::There => return Rename::Known,
+        Was::At(_, line) => Some(line),
+        Was::AtItsRow => None,
+    };
     let refused = (check == ProtectionCheck::Check)
         .then(|| {
             let mutation = if same_folder {
@@ -188,10 +339,11 @@ pub(super) fn send_rename(
         content_type: None,
         base_version_identifier: None,
     };
-    match bridge.queue_local_rename_decided(modify, &new_path) {
+    match bridge.queue_local_rename_decided(modify, &new_path, vacated, entry_at.as_ref()) {
         Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
             tracing::info!(op_id = %op_id, "upload driver: queued server rename/move for locally-renamed file");
             bridge.has_entry_again(file_id);
+            bridge.gone_from_old_place.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(file_id);
             for other in replaced {
                 note_without_entry(bridge, sync_root, &other, None);
             }
@@ -207,10 +359,14 @@ pub(super) fn send_rename(
 
 /// The entry a walk found at `path`, asked again (R6): sent when it is still a rename made here.
 fn send_found(bridge: &EngineBridge, sync_root: &Path, path: &Path) -> Rename {
+    // A delete taken back a moment ago, before its event is handled.
+    if back_at_old_place(bridge, sync_root, path).is_err() {
+        return Rename::Later;
+    }
     let identity = entry_identity_at(path);
     match (entry_found(bridge.db(), sync_root, path, &identity), &identity) {
         (Ok(EntryFound::RenamedHere(row)), EntryIdentity::Names(named)) => {
-            send_rename(bridge, sync_root, path, &row.file_id, Some(named), ProtectionCheck::Check)
+            send_rename(bridge, sync_root, path, &row.file_id, Some(named), None, ProtectionCheck::Check)
         }
         (Ok(EntryFound::Later) | Err(_), _) => Rename::Later,
         _ => Rename::Known,
@@ -350,6 +506,7 @@ pub(super) fn settle_without_entry(bridge: &EngineBridge, sync_root: &Path, note
 /// back at its place, online only.
 pub(super) fn left_the_folder(bridge: &EngineBridge, sync_root: &Path, row: &FileEntry) {
     let db = bridge.db();
+    note_gone_from_old_place(bridge, row);
     // The rows first: a stop in between leaves a line whose entry is found missing.
     let online_only = crate::backup_protect::mark_missing_cloud_only(db, sync_root, &row.path);
     if let Err(e) = db.forget_moved_place(&row.file_id) {
@@ -359,8 +516,49 @@ pub(super) fn left_the_folder(bridge: &EngineBridge, sync_root: &Path, row: &Fil
     tracing::info!(online_only, "upload driver: an item was moved out of the sync folder; it stays in the account");
 }
 
-/// An entry was moved into the sync folder from outside (Ctrl+Z of a move out): what it is, a walk's rule says (R6).
+/// The entry of `row` is thrown away, or moved out of the sync folder, where its line has it: that place is kept for
+/// [`came_from_outside`] before the line goes.
+pub(super) fn note_gone_from_old_place(bridge: &EngineBridge, row: &FileEntry) {
+    let db = bridge.db();
+    if let (Ok(Some(_)), Ok(at)) = (db.moved_place(&row.file_id), db.disk_path_of(&row.file_id, &row.path)) {
+        bridge
+            .gone_from_old_place
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(row.file_id.clone(), at);
+    }
+}
+
+/// Whether the entry at `target` is back at the place it was thrown away from, where the account did not have it any
+/// more: its line says so again, and the mover brings it to its row's place. Nothing is sent.
+fn back_at_old_place(bridge: &EngineBridge, sync_root: &Path, target: &Path) -> Result<(), rusqlite::Error> {
+    let db = bridge.db();
+    let identity = entry_identity_at(target);
+    let (EntryIdentity::Names(named), Some(rel)) =
+        (&identity, crate::engine_bridge::relative_db_path(sync_root, target))
+    else {
+        return Ok(());
+    };
+    let id = item_id_of(db, named)?;
+    let gone_from = bridge
+        .gone_from_old_place
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+    if gone_from.is_some_and(|at| same_place(&at, &rel))
+        && let EntryFound::RenamedHere(row) = entry_found(db, sync_root, target, &identity)?
+    {
+        entry_is_at(db, sync_root, target, &rel, &row.file_id)?;
+    }
+    Ok(())
+}
+
+/// An entry was moved into the sync folder from outside (Ctrl+Z of a move out): what it is, a walk's rule says (R6),
+/// unless it is back where it was thrown away.
 pub(super) fn came_from_outside(bridge: &EngineBridge, sync_root: &Path, target: &Path) {
+    if let Err(e) = back_at_old_place(bridge, sync_root, target) {
+        tracing::debug!(error = %e, "upload driver: whether an entry is back at its old place could not be read");
+    }
     #[cfg(target_os = "windows")]
     if let Ok(EntryFound::InPlace(row) | EntryFound::RenamedHere(row)) =
         entry_found(bridge.db(), sync_root, target, &entry_identity_at(target))

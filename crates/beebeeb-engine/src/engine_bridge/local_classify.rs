@@ -170,9 +170,12 @@ impl EngineBridge {
             return LocalPathVerdict::Skip;
         }
         // Task 2204 S0.4: a file at the path a Windows rename vacated waits until that rename is
-        // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path.
+        // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path,
+        // and where the entry was when that was another place.
         let vacated = self.db.is_vacated_by_pending_rename(&rel).and_then(|vacated| {
-            Ok(vacated || self.db.is_vacated_by_pending_rename(&self.db.row_path_at_disk(&rel)?)?)
+            Ok(vacated
+                || self.db.is_vacated_by_pending_rename(&self.db.row_path_at_disk(&rel)?)?
+                || self.db.is_old_place_vacated_by_pending_rename(&rel)?)
         });
         if vacated.unwrap_or(true) {
             tracing::debug!("classify_local_path: the path a pending rename vacated; skipped this pass");

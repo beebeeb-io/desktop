@@ -11,7 +11,8 @@
 //! The checks are `file_ops`' own, read from the state alone (nothing under the sync root is looked at): the name rules,
 //! a read-only share, the Backups tree (`backup_protect`), and a taken name in the folder (case-insensitive). The 8.3
 //! short-name check (`name_alias::conflict_below`) guards a name on a disk folder; here there is none.
-//! Windows queues one of these too: the rename of an item whose name it allows no file for. That one does look at the
+//! Windows queues these too when nothing on disk would change: the rename of an item whose name it allows no file for,
+//! and a rename or move to where the entry still is (`has_the_name_on_disk`). That rename does look at the
 //! disk, at the new name ([`refuse_anothers_place`], [`online_only_where_nothing_is`]).
 //! The bridge itself refuses a read-only share and the Backups tree again for a rename and a move, as for Finder's.
 
@@ -24,7 +25,7 @@ use super::{
 };
 use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::{
-    entry_place, is_ignored_finder_name, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
+    entry_place, is_ignored_finder_name, same_place, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget,
 };
 use crate::state_db::{FileEntry, FileStatus, StateDb};
 use crate::unknown_check::{entry_identity_at, ownership, EntryIdentity, Ownership};
@@ -253,7 +254,14 @@ fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &st
     let identity = entry_identity_at(&place);
     let own = match &identity {
         // A folder made on this PC stays a plain folder: it may be this one's own, left at its old name.
-        EntryIdentity::NotPlaceholder => entry.is_dir() && meta.is_dir(),
+        // An ordinary file where the item's entry is: its newest save.
+        EntryIdentity::NotPlaceholder => {
+            (entry.is_dir() && meta.is_dir())
+                || (!entry.is_dir()
+                    && meta.is_file()
+                    && db.moved_place(&entry.file_id).map_err(DriveError::db)?.is_some()
+                    && same_place(&db.disk_path_of(&entry.file_id, &entry.path).map_err(DriveError::db)?, &on_disk))
+        }
         EntryIdentity::Names(_) => ownership(db, &identity, &entry.file_id, &on_disk) == Ownership::Own,
         EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
     };
@@ -274,7 +282,7 @@ fn anothers_entry_at(db: &StateDb, sync_root: &Path, entry: &FileEntry, rel: &st
 
 /// Windows, after the queued [`rename`] of an item whose name it allowed no file for: a file of it that was downloaded
 /// under an older name has nothing at its new place, so it is online only there and the placeholder pass makes its
-/// entry. What is left at the older name stays on disk as it is.
+/// entry. One whose entry is still at its old place, as its line says, has it there: the mover brings it over.
 pub fn online_only_where_nothing_is(db: &StateDb, sync_root: &Path, id: &str) -> Result<(), DriveError> {
     let Some(entry) = db.get_file(id).map_err(DriveError::db)? else {
         return Ok(());

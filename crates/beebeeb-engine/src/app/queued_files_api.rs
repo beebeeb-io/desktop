@@ -83,7 +83,8 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
-    /// Rename the item `id`. On Windows only an item whose name it allows no file for: any other is renamed on disk.
+    /// Rename the item `id`. On Windows only an item whose name it allows no file for, or one whose entry still has the
+    /// new name: any other is renamed on disk.
     pub fn queued_rename(&self, id: &str, name: &str) -> Result<(), DriveError> {
         let sync_root = if cfg!(target_os = "windows") {
             Some(self.sync_root().map_err(|_| DriveError::Failed("sync root"))?)
@@ -94,7 +95,9 @@ impl<C: CredentialStores> Engine<C> {
             let entry = file_ops::resolve(bridge.db(), id)?;
             if let Some(sync_root) = &sync_root {
                 // Renamed elsewhere since the caller looked: its entry may be on disk now.
-                if case_place::windows_allows(&entry.path) {
+                if case_place::windows_allows(&entry.path)
+                    && !file_ops::has_the_name_on_disk(bridge.db(), &entry, name)?
+                {
                     return Err(DriveError::Conflict);
                 }
                 queued::refuse_anothers_place(bridge.db(), sync_root, &entry, name)?;

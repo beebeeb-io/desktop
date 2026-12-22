@@ -94,6 +94,9 @@ pub struct EngineBridge {
     /// 0.9.4: items an event left without an entry at their own place, each with where the event took it
     /// ([`Self::note_without_entry`]).
     without_entry: std::sync::Mutex<HashMap<String, Option<String>>>,
+    /// 0.9.4: items the person deleted or moved out of the sync folder at a place the account does not have them any
+    /// more, each with that place on disk: undone, the entry is back there, and that is no move (`watcher::renames`).
+    pub(crate) gone_from_old_place: std::sync::Mutex<HashMap<String, String>>,
     /// Spec D11 (task 1888, review P2): the account's resume and pass requests, shared with the runner. A one-shot
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).
@@ -132,7 +135,8 @@ mod hydrate;
 // 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
 mod entry_found;
 pub(crate) use entry_found::{
-    EntryFound, entry_found, entry_is_at, folder_at, item_id_of, moved_here_to, names_another, rows_where_they_are, same_place,
+    EntryFound, entry_found, entry_is_at, folder_at, item_id_of, moved_here_to, names_another, place_as_line,
+    rows_where_they_are, same_place,
 };
 pub use entry_found::{entry_place, is_items_own, try_entry_place};
 mod not_sent_here;
