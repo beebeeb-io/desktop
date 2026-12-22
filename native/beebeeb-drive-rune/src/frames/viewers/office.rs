@@ -424,6 +424,10 @@ pub(crate) fn tabs_row(ui: &Ui, unsaved: bool, t: &Theme) -> El {
         .into_iter()
         .enumerate()
     {
+        // A text document's editor has nothing under Layout (nothing answers "Page layout"): no empty tab.
+        if tab == Tab::Layout && ui.office.edit.as_ref().is_some_and(|e| e.kind == beebeeb_office_protocol::office::EditKind::Docx) {
+            continue;
+        }
         let on = ui.office.tab == tab;
         let mut cell = el()
             .key(format!("rib-tab-{i}-cell"))

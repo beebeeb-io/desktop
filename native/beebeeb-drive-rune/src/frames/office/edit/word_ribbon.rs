@@ -339,17 +339,6 @@ fn worded(
         )
 }
 
-/// What the web editor has under Layout: Page layout.
-fn layout_tools(t: &Theme) -> Vec<El> {
-    vec![worded(
-        "rt-0",
-        "Page layout\u{2026}",
-        &ico::TABLE,
-        vo::ask("Page layout\u{2026}"),
-        t,
-    )]
-}
-
 /// What the web editor has under Review: Word count.
 fn review_tools(t: &Theme) -> Vec<El> {
     vec![worded("rt-0", "Word count\u{2026}", &ico::LIST_NUMBERS, word_count, t)]
@@ -413,10 +402,9 @@ pub fn ribbon(ui: &Ui, unsaved: bool, t: &Theme) -> El {
                 tools
             }
         }
-        Tab::Layout => layout_tools(t),
         Tab::Review => review_tools(t),
-        // A workbook's tabs: never on a text document's row.
-        Tab::Data | Tab::Formulas => Vec::new(),
+        // Not on a text document's row: a workbook's tabs, and Layout (the web editor's Page layout is not built here).
+        Tab::Layout | Tab::Data | Tab::Formulas => Vec::new(),
     };
     let mut rib = vo::ribbon_of(ui, unsaved, tool_group(tools), t);
     let pops = &ui.office.ribbon;
