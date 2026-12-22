@@ -321,13 +321,9 @@ pub(super) fn note_named_without_entry(bridge: &EngineBridge, sync_root: &Path, 
 }
 
 /// R17: a full walk went by since `noted` was noted. An item that still has no entry is only online from now on, and
-/// the placeholder pass makes it one. It is never trashed: what took the entry away is not known for certain.
+/// the placeholder pass makes it one. It is never trashed: what took the entry away is not known for certain. Only after
+/// a walk that counts as complete, with no found rename left to send ([`run_scan`]).
 pub(super) fn settle_without_entry(bridge: &EngineBridge, sync_root: &Path, noted: Vec<String>) {
-    // A rename that was found and cannot be sent yet: the entry of a noted item may be that one, or in that folder.
-    // Nothing is done with these then; their rows stay as they are.
-    if bridge.any_renamed_here() {
-        return;
-    }
     let db = bridge.db();
     let mut online_only = 0usize;
     for file_id in noted {

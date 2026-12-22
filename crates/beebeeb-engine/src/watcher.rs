@@ -179,6 +179,9 @@ pub(crate) fn run_scan(
         memo.owe_full = false;
         memo.retry.clear();
     }
+    // 0.9.4: whether the account's list was in as this pass began. Until then no entry on disk has a row to be judged by,
+    // so a walk that began before it says nothing of where the entries are.
+    let listed = matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     // Items with no entry at their place that were noted before this walk looks everywhere (R17).
     let without_entry = if only.is_none() { bridge.take_without_entry() } else { HashMap::new() };
     memo.classified = 0;
@@ -401,25 +404,53 @@ pub(crate) fn run_scan(
         skipped = memo.skipped,
         "enumeration scan: pass done"
     );
+    let complete = only.is_none() && walk_is_complete(bridge, sync_root, memo, listed, saw_everything && !unread.get());
     if !without_entry.is_empty() {
-        // Files this pass did not get to are looked at by the full one that follows.
-        if memo.owe_full || bridge.is_stopping() {
+        // Files this pass did not get to are looked at by the full one that follows. With a rename that was found and
+        // cannot be sent yet, the entry of a noted item may be that one, or in that folder.
+        if !complete || bridge.any_renamed_here() {
             without_entry.iter().for_each(|(id, seen)| bridge.note_without_entry(id, seen.as_deref()));
         } else {
             settle_without_entry(bridge, sync_root, without_entry.into_keys().collect());
         }
     }
-    // 0.9.4: the walk saw every folder and left nothing for a next one: an entry it did not find is not there. One it
-    // could not list, or a folder it could not read, may hold it.
-    if saw_everything
-        && !unread.get()
-        && !memo.owe_full
-        && !bridge.is_stopping()
-        && sync_root.is_dir()
-        && let Err(e) = bridge.db().full_walk_ended()
-    {
+    if complete && let Err(e) = bridge.db().full_walk_ended() {
         tracing::debug!(error = %e, "enumeration scan: its end could not be recorded");
     }
+}
+
+/// 0.9.4: whether a full walk that ended says where every entry is: it left nothing for a next one, so what it did not
+/// find is not there. `listed`: the account's list was in as it began; else the walk is made again. `read_all`: it read
+/// every folder.
+///
+/// One it could not read may hold an entry, so the walk is made again, [`UNREAD_WALKS_AGAIN`] times at most. After that
+/// it counts, or one folder this user may not open would keep new items out of Explorer for a quarter of an hour at
+/// every start, and renames made while the app was closed would never be sent. The risk: an item whose only entry is in
+/// that folder, but not at its row's place, gets a second one there, and once the folder can be read the first is a copy
+/// that was left behind (listed when it holds changes, never deleted). And when an item in it was renamed elsewhere
+/// under an older version, and its row's place has no entry then, it is taken for renamed here: its old name is sent.
+fn walk_is_complete(
+    bridge: &EngineBridge,
+    sync_root: &std::path::Path,
+    memo: &mut ScanMemo,
+    listed: bool,
+    read_all: bool,
+) -> bool {
+    memo.owe_full |= !listed;
+    if memo.owe_full || bridge.is_stopping() || !sync_root.is_dir() {
+        return false;
+    }
+    if read_all {
+        memo.unread_walks = 0;
+        return true;
+    }
+    memo.unread_walks = memo.unread_walks.saturating_add(1);
+    if memo.unread_walks <= UNREAD_WALKS_AGAIN {
+        memo.owe_full = true;
+        return false;
+    }
+    tracing::info!(attempts = memo.unread_walks, "enumeration scan: a folder could not be read; the walk ended without it");
+    true
 }
 
 /// Whether `path` is in a backup folder that is not enabled now (`enabled`: the enabled ones; `None`: the settings

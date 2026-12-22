@@ -302,6 +302,8 @@ pub struct ScanMemo {
     pub(super) folders: HashMap<PathBuf, (u64, String)>,
     /// 0.9.4: more renames were found than one pass sends.
     pub(super) renames_left: bool,
+    /// 0.9.4: full walks in a row that could not read every folder.
+    pub(super) unread_walks: u32,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -436,10 +438,11 @@ pub fn scan_tick(
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
-    // An item with no entry waits for one full walk (R17).
+    // An item with no entry waits for one full walk (R17). Not while a rename that was found cannot be sent yet: that walk
+    // would settle nothing, and the wait can be long.
     let full = backstop
         || memo.owe_full
-        || bridge.any_without_entry()
+        || (bridge.any_without_entry() && !bridge.any_renamed_here())
         || changes == Changes::Unknown
         || backup_keys_changed(bridge, memo);
     if full {
