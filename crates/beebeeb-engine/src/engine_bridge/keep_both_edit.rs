@@ -270,7 +270,7 @@ impl EngineBridge {
                 None
             }
         };
-        let mut made = None;
+        let mut beside = None;
         if let Some(keep) = look.keep.as_ref().filter(|_| !arrived) {
             let mut staged;
             let source = match (&look.place, held.as_mut()) {
@@ -281,9 +281,7 @@ impl EngineBridge {
                     &mut staged
                 }
             };
-            let (copy, new) = self.copy_beside(edit, &place, source, &keep.hash)?;
-            self.note_kept_copy(sync_root, edit, &copy);
-            made = new.then_some((copy, keep.hash.clone()));
+            beside = Some((self.copy_beside(edit, &place, source, &keep.hash)?, keep.hash.as_str()));
         }
         let holds = match &look.place {
             Place::Edited(hash) if arrived => PlaceHolds::Current(hash),
@@ -300,10 +298,15 @@ impl EngineBridge {
         };
         // An error leaves the copy: the next try finds it by its name and bytes.
         match self.db.retire_refused_edit(edit, holds, &version).map_err(|_| "database")? {
-            Some(released) => Ok(released),
+            Some(released) => {
+                if let Some(((copy, _), _)) = &beside {
+                    self.note_kept_copy(sync_root, edit, copy);
+                }
+                Ok(released)
+            }
             None => {
                 // The edit goes another way now, with its bytes where they were: the copy made for it goes again.
-                if let Some((copy, hash)) = made
+                if let Some(((copy, true), hash)) = beside
                     && sha256_file_hex(&copy).is_ok_and(|now| now == hash)
                 {
                     let _ = std::fs::remove_file(&copy);
