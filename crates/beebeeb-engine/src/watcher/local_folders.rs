@@ -180,7 +180,9 @@ pub(super) fn as_delete(bridge: &EngineBridge, sync_root: &Path, event: NotifyEv
             && crate::engine_bridge::relative_db_path(sync_root, &source)
                 .is_some_and(|rel| protected(bridge, &rel, beebeeb_core::backup::Mutation::Trash).is_none()) =>
         {
-            Some(NotifyEvent::Delete {
+            // Put back since, or something new is at its name: then it is no delete.
+            let gone = std::fs::symlink_metadata(&source).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            gone.then_some(NotifyEvent::Delete {
                 path: source,
                 file_id: Some(file_id),
                 by_this_process: false,
