@@ -188,6 +188,7 @@ fn notice_words(notice: Notice) -> &'static str {
     match notice {
         Notice::NotAvailable => "Not available yet in this version. Nothing was changed.",
         Notice::ChangeRefused => "Couldn\u{2019}t make that change. Nothing was changed.",
+        Notice::ChangedPartly => "Not every link to this item was changed. Try again.",
         Notice::AlreadyAccepted => "Already accepted.",
         Notice::RequestStillOpen => "Close the request first.",
         Notice::NotOnThisPc => concat!("This isn\u{2019}t on ", beebeeb_engine::device_word!(), ". Make it available offline to show it in ", beebeeb_engine::file_manager!(), "."),

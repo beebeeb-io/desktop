@@ -114,17 +114,49 @@ pub struct ShareMember {
     pub accepted: bool,
 }
 
-/// A live (not revoked) link of the account's. Its token and keys stay in the engine.
+/// The live (not revoked) links to one item of the account's. Their tokens and keys stay in the engine. What the row
+/// says holds for ALL of them that still open: it never says more protection than the weakest one has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedLink {
     /// The first live link's id: what the row is named by (never the item's id, which a share with people also has).
     pub share_id: String,
-    /// Every live link of the item (what taking the row off revokes), `share_id` first.
-    pub share_ids: Vec<String>,
+    /// Every live link of the item (what taking the row off revokes), `share_id` first, past their expiry too.
+    pub links: Vec<OneLink>,
     pub item_id: String,
     pub name: String,
+    /// When the last of the links that still open ends; `None`: one of them never does. Every link past its expiry:
+    /// the last of those dates.
+    pub expires_at: Option<String>,
+    /// Every link that still opens asks for a password. Every link past its expiry: what `share_id` asks.
+    pub has_password: bool,
+}
+
+/// One link of an [`OwnedLink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneLink {
+    pub share_id: String,
     pub expires_at: Option<String>,
     pub has_password: bool,
+}
+
+impl OwnedLink {
+    /// Works the row out over its links (see the fields).
+    fn settle(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let ends = |link: &OneLink| {
+            let at = link.expires_at.as_deref()?;
+            chrono::DateTime::parse_from_rfc3339(at).ok()
+        };
+        let open: Vec<&OneLink> = self.links.iter().filter(|link| ends(link).is_none_or(|at| at > now)).collect();
+        self.has_password = match open.is_empty() {
+            true => self.links.first().is_some_and(|link| link.has_password),
+            false => open.iter().all(|link| link.has_password),
+        };
+        let counted = if open.is_empty() { self.links.iter().collect() } else { open };
+        self.expires_at = match counted.iter().any(|link| ends(link).is_none()) {
+            true => None,
+            false => counted.iter().max_by_key(|link| ends(link)).and_then(|link| link.expires_at.clone()),
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +234,8 @@ pub enum ShareChangeError {
     AlreadyAccepted,
     /// A file request that is still open cannot be taken off the list (409): close it first.
     RequestOpen,
+    /// A change to several links reached some of them only.
+    Partly,
 }
 
 impl ShareChangeError {
@@ -214,6 +248,7 @@ impl ShareChangeError {
             Self::Refused => "refused",
             Self::AlreadyAccepted => "already accepted",
             Self::RequestOpen => "request open",
+            Self::Partly => "partly",
         }
     }
 }
@@ -677,24 +712,31 @@ fn owned_links(mine: &Value, by_me: &[SentShare], master_key: &[u8; 32]) -> Vec<
         if flag(share, "revoked") {
             continue;
         }
-        // One row per item; its other live links are revoked with it, or they would show again.
+        let one = OneLink {
+            share_id: id.to_string(),
+            expires_at: text(share, "expires_at").map(str::to_string),
+            has_password: flag(share, "has_passphrase"),
+        };
+        // One row per item; its other live links are changed and revoked with it, or they would still open it.
         if let Some(link) = out.iter_mut().find(|link| link.item_id == item) {
-            link.share_ids.push(id.to_string());
+            link.links.push(one);
             continue;
         }
         out.push(OwnedLink {
             share_id: id.to_string(),
-            share_ids: vec![id.to_string()],
+            links: vec![one],
             item_id: item.to_string(),
             // The invite names it; else the link row's own sealed name (`file`); else the fixed words.
             name: by_me.iter().find(|s| s.item_id == item).map_or_else(
                 || link_name(share, item, master_key),
                 |s| s.name.clone(),
             ),
-            expires_at: text(share, "expires_at").map(str::to_string),
-            has_password: flag(share, "has_passphrase"),
+            expires_at: None,
+            has_password: false,
         });
     }
+    let now = chrono::Utc::now();
+    out.iter_mut().for_each(|link| link.settle(now));
     out
 }
 

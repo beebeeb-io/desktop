@@ -188,6 +188,8 @@ pub enum Notice {
     NotAvailable,
     /// Beebeeb refused or could not be reached: the change was not made.
     ChangeRefused,
+    /// A change to an item's links reached some of them only.
+    ChangedPartly,
     /// Newer lists could not be read; what is shown may be out of date.
     RefreshFailed,
     /// Decline met an invitation that had been accepted already.

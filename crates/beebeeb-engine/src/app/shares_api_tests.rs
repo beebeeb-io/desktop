@@ -209,7 +209,8 @@ fn the_overview_is_the_servers_rows_with_names_opened_here_and_no_key_material()
         .collect();
     assert_eq!(
         links,
-        [(TRIP, "Invented trip", true, true), (THEIRS, "Linked only.txt", false, false)]
+        // The item's second link never ends and asks for no password: neither does the row say so.
+        [(TRIP, "Invented trip", false, false), (THEIRS, "Linked only.txt", false, false)]
     );
 
     assert_eq!(overview.requests.len(), 2);
@@ -401,7 +402,7 @@ fn ending_a_share_is_the_requests_core_builds_one_per_item_and_an_unlisted_one_i
     let ids: Vec<_> = overview
         .links
         .iter()
-        .map(|l| (l.share_id.as_str(), l.share_ids.len()))
+        .map(|l| (l.share_id.as_str(), l.links.len()))
         .collect();
     assert_eq!(ids, [(INV_OVER, 2), (INV_A, 1)]);
 }

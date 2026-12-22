@@ -49,7 +49,9 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::share_invite_api::{InviteAnswer, InviteRefused};
-use beebeeb_engine::app::shares_api::{ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview};
+use beebeeb_engine::app::shares_api::{
+    OneLink, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
+};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::drive_v2::model::mime_for_name;
 use chrono::{DateTime, Local};
@@ -111,8 +113,8 @@ pub struct EngineSharedSource<C: CredentialStores> {
     changing: HashSet<String>,
     notice: Option<Notice>,
     /// The last change answered was refused and no read has answered since: a failed read keeps saying the change
-    /// was not made. A change Beebeeb made clears it.
-    unmade: bool,
+    /// was not made (or not everywhere). A change Beebeeb made clears it.
+    unmade: Option<Notice>,
     /// Something changed outside an answer: the next pump says so.
     dirty: bool,
     /// Changes with every change to the lists held (`SharedSource::rev`).
@@ -140,8 +142,9 @@ pub(crate) struct Held {
     pub(crate) people: Vec<PeopleShare>,
     pub(crate) members: HashMap<String, Vec<Member>>,
     pub(crate) links: Vec<LinkShare>,
-    /// A link row's id to every live link behind it (what Stop sharing revokes).
-    pub(crate) link_shares: HashMap<String, Vec<String>>,
+    /// A link row's id to every live link behind it (what Stop sharing revokes and a change goes to), each with when
+    /// it ends.
+    pub(crate) link_shares: HashMap<String, Vec<(String, Option<i64>)>>,
     /// A link row's id to the item it is a link to (OwnedLink.item_id).
     pub(crate) link_items: HashMap<String, String>,
     pub(crate) requests: Vec<Request>,
@@ -179,7 +182,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             asked: false,
             changing: HashSet::new(),
             notice: None,
-            unmade: false,
+            unmade: None,
             dirty: false,
             rev: 0,
             inviting: HashSet::new(),
@@ -312,7 +315,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                         let mut held = held_of(overview, Local::now());
                         mark_kept(&mut held, &kept);
                         self.held = Some(held);
-                        self.unmade = false;
+                        self.unmade = None;
                         self.loaded = Loaded::Ready;
                         self.shared_safety_after_read();
                     }
@@ -333,12 +336,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                             // Lists are shown: they stay, and the view says they may be old.
                             // A change Beebeeb refused keeps its own words.
                             _ if have => {
-                                let words = if self.unmade {
-                                    Notice::ChangeRefused
-                                } else {
-                                    Notice::RefreshFailed
-                                };
-                                self.notice.get_or_insert(words);
+                                self.notice.get_or_insert(self.unmade.unwrap_or(Notice::RefreshFailed));
                             }
                             AccountCallError::Offline => self.loaded = Loaded::Offline,
                             _ => self.loaded = Loaded::Failed,
@@ -356,15 +354,19 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 }
                 match done {
                     // Beebeeb made this change: an earlier refusal is no longer what a failed read is about.
-                    Ok(()) => self.unmade = false,
+                    Ok(()) => self.unmade = None,
                     Err(kind) => {
                         log(format!("shared: a change was not made ({kind})"));
                         self.notice = Some(match kind {
                             ShareChangeError::AlreadyAccepted => Notice::AlreadyAccepted,
                             ShareChangeError::RequestOpen => Notice::RequestStillOpen,
+                            ShareChangeError::Partly => Notice::ChangedPartly,
                             _ => Notice::ChangeRefused,
                         });
-                        self.unmade = true;
+                        self.unmade = Some(match kind {
+                            ShareChangeError::Partly => Notice::ChangedPartly,
+                            _ => Notice::ChangeRefused,
+                        });
                     }
                 }
                 // Nothing was drawn ahead of the answer: the lists change when Beebeeb's are read again.
@@ -559,7 +561,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
             ShareChange::CancelInvites { invite_ids }
         } else if let Some(share_ids) = held.link_shares.get(id) {
             ShareChange::RevokeLinks {
-                share_ids: share_ids.clone(),
+                share_ids: share_ids.iter().map(|(id, _)| id.clone()).collect(),
             }
         } else {
             return false;
@@ -743,7 +745,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.changing.clear();
         self.inviting.clear();
         self.invite_answers.clear();
-        self.unmade = false;
+        self.unmade = None;
         self.read_at = None;
         self.notice = None;
         self.loaded = Loaded::Loading;
@@ -846,7 +848,8 @@ pub(crate) fn held_of(overview: SharesOverview, now: DateTime<Local>) -> Held {
         .links
         .into_iter()
         .map(|link| {
-            link_shares.insert(link.share_id.clone(), link.share_ids.clone());
+            let ends = |one: OneLink| (one.share_id, one.expires_at.as_deref().and_then(seconds_of));
+            link_shares.insert(link.share_id.clone(), link.links.into_iter().map(ends).collect());
             link_items.insert(link.share_id.clone(), link.item_id.clone());
             let expiry = link.expires_at.as_deref().and_then(seconds_of);
             let expired = expiry.is_some_and(|at| at <= now.timestamp());

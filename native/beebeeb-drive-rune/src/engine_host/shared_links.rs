@@ -8,8 +8,9 @@
 //!   takes it with [`EngineSharedSource::shared_links_take_link`] and puts it on the clipboard through a `Tx`; a link
 //!   of a session that is gone is dropped there. The answer rides the adapter's change channel (`Answer::Changed`),
 //!   so a refusal is the view's "change was not made" and the lists are read again.
-//! - Change expiry / Password on a link: [`Engine::share_link_change_for`] on a worker for the row's share id; the
-//!   password is a `Zeroizing` that moves into the worker and is wiped there.
+//! - Change expiry / Password on a link: [`Engine::share_link_change_for`] on a worker for every link of the row's item
+//!   that has not ended (one that has would open again); when all have, for the row's own. Done only when each was
+//!   changed. The password is a `Zeroizing` that moves into the worker and is wiped there.
 //! - Change expiry on a request: `ShareChange::RequestExpiry` through the adapter's `change`.
 //!
 //! Must not: log a link, a password, a name or an id.
@@ -84,13 +85,16 @@ impl<C: CredentialStores> EngineSharedSource<C> {
 
     /// Sent once per press, for a link row of the current session's lists.
     pub(super) fn shared_links_change_link(&mut self, share_id: &str, edit: LinkEdit) -> bool {
-        let Some(session) = self
-            .current()
-            .filter(|held| held.links.iter().any(|l| l.id == share_id))
-            .map(|held| held.session)
-        else {
+        let now = Local::now().timestamp();
+        let Some((session, mut open)) = self.current().and_then(|held| {
+            let open = held.link_shares.get(share_id)?.iter().filter(|(_, ends)| ends.is_none_or(|at| at > now));
+            Some((held.session, open.map(|(id, _)| id.clone()).collect::<Vec<_>>()))
+        }) else {
             return false;
         };
+        if open.is_empty() {
+            open.push(share_id.to_string());
+        }
         if self.changing.contains(share_id) {
             return false;
         }
@@ -107,11 +111,20 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         let (engine, answers, sent_for) = (self.engine.clone(), self.answers.clone(), share_id.to_string());
         let started = std::thread::Builder::new().name("shared-link-change".into()).spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                engine.share_link_change_for(session, &sent_for, &change)
+                let (mut made, mut refused) = (false, None);
+                for id in &open {
+                    match engine.share_link_change_for(session, id, &change) {
+                        Ok(()) => made = true,
+                        Err(why) => drop(refused.get_or_insert(why)),
+                    }
+                }
+                refused.map_or(Ok(()), |why| Err((made, why)))
             }))
-            .unwrap_or(Err(ShareLinkError::Refused));
+            // Some may have been changed before it broke: never "nothing was changed".
+            .unwrap_or(Err((true, ShareLinkError::Refused)));
             drop(change);
-            let done = done.map_err(|why| match why {
+            let done = done.map_err(|(made, why)| match why {
+                _ if made => ShareChangeError::Partly,
                 ShareLinkError::NotSignedIn => ShareChangeError::NotSignedIn,
                 ShareLinkError::Offline => ShareChangeError::Offline,
                 ShareLinkError::SessionEnded => ShareChangeError::SessionEnded,
