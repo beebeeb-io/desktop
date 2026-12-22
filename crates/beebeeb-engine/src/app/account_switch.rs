@@ -649,9 +649,12 @@ fn in_the_way(db: &StateDb, sync_root: &Path, port: &dyn SyncRootPort) -> Result
         .into_iter()
         .filter(|path| {
             // Task 2413: only an entry this row's own path reaches, never one behind a link.
-            let own = crate::name_alias::reclaim_place(sync_root, path);
-            let there = own.and_then(|own| own.symlink_metadata().ok());
-            there.is_some_and(|item| item.is_file()) && port.may_hold_bytes(sync_root, path)
+            // The cheap looks first: this asks every file of the folder.
+            crate::stored_path::path_under(sync_root, path).is_some_and(|own| {
+                own.symlink_metadata().is_ok_and(|item| item.is_file())
+                    && port.may_hold_bytes(sync_root, path)
+                    && matches!(crate::name_alias::conflict_below(sync_root, &own), Ok(None))
+            })
         })
         .collect();
     let listed = |files: &[String], path: &str| files.iter().any(|unsent| unsent.trim_start_matches('/') == path);

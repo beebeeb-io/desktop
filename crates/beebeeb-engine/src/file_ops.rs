@@ -68,7 +68,8 @@ pub fn folder_rel(folder: Option<&FileEntry>) -> String {
     folder.map(|f| f.path.trim_matches('/').to_string()).unwrap_or_default()
 }
 
-/// `sync_root` + a state DB path, refused when it could leave the root.
+/// `sync_root` + a state DB path, refused when it could leave the root or reaches another entry than the one it names
+/// (`name_alias::conflict_below`: an 8.3 short name, a link).
 pub fn full_path(sync_root: &Path, rel: &str) -> Result<PathBuf, DriveError> {
     let rel = rel.trim_matches('/');
     if rel.is_empty() {
@@ -89,7 +90,11 @@ pub fn full_path(sync_root: &Path, rel: &str) -> Result<PathBuf, DriveError> {
     if !path_safety::is_contained(sync_root, &anchor) {
         return Err(DriveError::NotFound);
     }
-    Ok(full)
+    match crate::name_alias::conflict_below(sync_root, &full) {
+        Ok(None) => Ok(full),
+        Ok(Some(_)) => Err(DriveError::NameTaken),
+        Err(_) => Err(DriveError::Failed("name check")),
+    }
 }
 
 /// Whether a child named `name` exists in `parent_rel`, as Windows and macOS compare names
@@ -153,11 +158,11 @@ pub fn create_folder(
     if backup_protect::protected_destination(db, &rel).is_some() {
         return Err(DriveError::ReadOnly);
     }
+    // Into a folder whose place on disk is another row's, the new folder would land in that row's folder.
+    case_place::refuse_shared_place(db, sync_root, parent)?;
     if name_taken(db, sync_root, parent.map(|p| p.file_id.as_str()), &parent_rel, &name) {
         return Err(DriveError::NameTaken);
     }
-    // Into a folder whose place on disk is another row's, the new folder would land in that row's folder.
-    case_place::refuse_shared_place(db, sync_root, parent)?;
     std::fs::create_dir(full_path(sync_root, &rel)?).map_err(DriveError::io)?;
     Ok(rel)
 }
@@ -392,9 +397,8 @@ pub fn resolve_folder(db: &StateDb, id: Option<&str>) -> Result<Option<FileEntry
 /// another row's (`drive_v2::case_place`: two items whose names differ only by case, or two with one name). That entry
 /// is never handed over as this one. There is no way to the path without the local state.
 pub fn item_path_for(db: &StateDb, sync_root: &Path, entry: &FileEntry) -> Result<PathBuf, DriveError> {
-    let path = full_path(sync_root, &entry.path)?;
     case_place::refuse_shared_place(db, sync_root, Some(entry))?;
-    Ok(path)
+    full_path(sync_root, &entry.path)
 }
 
 /// Whether the file has an extension the old shell refused to launch via "Open"

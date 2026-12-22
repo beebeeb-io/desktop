@@ -515,7 +515,6 @@ has
 hash
 have
 head
-heal
 hear
 heartbeat
 heic
@@ -774,7 +773,6 @@ nsposixerrordomain
 nsurlerrordomain
 nsworkspace
 null
-null-envelope
 object
 of
 off
@@ -1058,7 +1056,6 @@ requested
 requester
 requester_image
 requester_pid
-requesting
 requests
 required_length
 required_offset

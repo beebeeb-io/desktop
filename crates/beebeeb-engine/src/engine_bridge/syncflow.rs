@@ -261,21 +261,26 @@ fn name_heal_is_due(db: &StateDb, now_secs: i64) -> Result<bool, EngineError> {
     Ok(false)
 }
 
+/// dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause the client already
+/// waited out (Retry-After) is on top of that. The request stays, and the ops and the queue run in between.
+fn hold_the_next_snapshot(db: &StateDb, error: &anyhow::Error) -> Result<(), EngineError> {
+    let retry_after = error
+        .downcast_ref::<crate::api_client::DesktopApiError>()
+        .and_then(|e| e.snapshot_retry_after());
+    let wait = db.note_snapshot_failed(unix_now_secs(), retry_after)?;
+    tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
+    Ok(())
+}
+
 pub(super) fn after_failed_snapshot(
     bridge: &EngineBridge,
     cursor: i64,
     error: anyhow::Error,
 ) -> Result<i64, EngineError> {
+    hold_the_next_snapshot(bridge.db(), &error)?;
     #[cfg(target_os = "macos")]
     {
         let failures = bridge.failed_snapshots.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        // dm-110: a failed snapshot backs the next one off (1 min doubling to 30 min); the 429/503 pause
-        // the client already waited out (Retry-After) is on top of that.
-        let retry_after = error
-            .downcast_ref::<crate::api_client::DesktopApiError>()
-            .and_then(|e| e.snapshot_retry_after());
-        let wait = bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
-        tracing::info!(wait_secs = wait, "sync_tick: the next re-snapshot waits");
         if failures >= FAILED_SNAPSHOTS_BEFORE_THE_QUEUE_RUNS {
             tracing::warn!(
                 failures,
@@ -286,7 +291,7 @@ pub(super) fn after_failed_snapshot(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (bridge, cursor);
+    let _ = cursor;
     Err(error.into())
 }
 
@@ -813,30 +818,26 @@ async fn sync_tick_pull(
 
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
-    // tick regardless of the cursor. On macOS the request is read here and cleared
+    // tick regardless of the cursor. The request is read here and cleared
     // only after the bootstrap succeeded (spec §6.3.2, I-2(b)): a failed snapshot
     // keeps it, and a request made while the snapshot ran survives the clear.
-    // Elsewhere the flag is taken here, once.
+    // Task 2413: on every system, as an op that could not be placed is brought by nothing else.
     crate::resnapshot_stage::begin_tick(bridge.db());
     let resnap_started = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
     let resnapshot_request = {
         // §6.3.2 / dm-110: an upload waiting for its base asks for a snapshot at most once per 10 minutes;
         // in between it waits for its ops (the ops pull below runs every tick).
+        #[cfg(target_os = "macos")]
         if bridge.db().has_base_pending_uploads()? && bridge.db().base_pending_snapshot_due(unix_now_secs())? {
             bridge.db().request_resnapshot()?;
         }
         bridge.db().peek_resnapshot_request()?
     };
     // dm-110: a failed snapshot's back-off holds every snapshot, whoever asked, until it runs out.
-    #[cfg(target_os = "macos")]
+    // (Not the first list on Windows and Linux: `first_list_retry`.)
     let snapshot_held = bridge.db().snapshot_backoff_until()? > unix_now_secs();
-    #[cfg(target_os = "macos")]
     let needs_resnapshot = resnapshot_request.is_some() && !snapshot_held;
-    #[cfg(target_os = "macos")]
     let heal_due = heal_due && !snapshot_held;
-    #[cfg(not(target_os = "macos"))]
-    let needs_resnapshot = bridge.db().take_needs_resnapshot()?;
     let only_the_heal = heal_due && !needs_resnapshot;
     let needs_resnapshot = needs_resnapshot || heal_due;
     // mac-265: the stderr lines say held, running, listing, applying and failing apart. A first listing that no
@@ -884,11 +885,9 @@ async fn sync_tick_pull(
                 }
             };
             #[cfg(target_os = "macos")]
-            {
-                bridge.failed_snapshots.store(0, Ordering::SeqCst);
-                if let Some(seen) = resnapshot_request {
-                    bridge.db().clear_resnapshot_request(seen)?;
-                }
+            bridge.failed_snapshots.store(0, Ordering::SeqCst);
+            if let Some(seen) = resnapshot_request {
+                bridge.db().clear_resnapshot_request(seen)?;
             }
             crate::resnapshot_stage::finished(needs_resnapshot, resnap_started);
             // P1-B: every row was read again, whoever asked for it.
@@ -926,11 +925,9 @@ async fn sync_tick_pull(
             match bootstrap_from_snapshot(bridge, sync_root, now_secs, &mut conflicts).await {
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
-                    {
-                        bridge.failed_snapshots.store(0, Ordering::SeqCst);
-                        if let Some(seen) = resnapshot_request {
-                            bridge.db().clear_resnapshot_request(seen)?;
-                        }
+                    bridge.failed_snapshots.store(0, Ordering::SeqCst);
+                    if let Some(seen) = resnapshot_request {
+                        bridge.db().clear_resnapshot_request(seen)?;
                     }
                     crate::resnapshot_stage::finished(true, resnap_started);
                     // P1-B: every row was read again, whoever asked for it.
@@ -960,14 +957,7 @@ async fn sync_tick_pull(
                         // Another account's session still ends the tick here, as at every other step.
                         bridge.owner_key_scope().check()?;
                         // dm-110: a failed snapshot backs the next one off, whoever asked for it.
-                        #[cfg(target_os = "macos")]
-                        {
-                            let error: anyhow::Error = e.into();
-                            let retry_after = error
-                                .downcast_ref::<crate::api_client::DesktopApiError>()
-                                .and_then(|e| e.snapshot_retry_after());
-                            bridge.db().note_snapshot_failed(unix_now_secs(), retry_after)?;
-                        }
+                        hold_the_next_snapshot(bridge.db(), &e.into())?;
                         c
                     } else {
                         after_failed_snapshot(bridge, c, e.into())?
@@ -1363,39 +1353,23 @@ pub(super) async fn bootstrap_from_snapshot(
     let mut progress = ListingProgress::start(bridge.transfers().clone(), snapshot.nodes.len() as u64);
     // RE3-e: a request made while this list was on its way (64-71 s for 42k rows on a slow line: the first
     // reconcile pass's name retry, an accepted share) is served by it: its decrypt pass runs now, with the keys
-    // in memory now, and a server change after the list's `seq_id` comes through the ops path. It is given back
-    // when the decrypt or the apply fails. macOS keeps its own counted request (spec §6.3.2).
-    #[cfg(not(target_os = "macos"))]
-    let asked_meanwhile = bridge.db().take_needs_resnapshot()?;
-    #[cfg(not(target_os = "macos"))]
-    if asked_meanwhile {
-        tracing::info!("a re-snapshot asked for while the list was on its way is served by this list");
-    }
-    // dm-52: macOS gets the same rule with its counted request: the value seen now (after the fetch, before the
+    // in memory now, and a server change after the list's `seq_id` comes through the ops path.
+    // dm-52: the request is counted: the value seen now (after the fetch, before the
     // ingest) is served by this list and cleared once it is applied; a request made during the apply raises the
     // counter past it and survives, as does everything when the ingest fails.
-    #[cfg(target_os = "macos")]
     let served_meanwhile = bridge.db().peek_resnapshot_request()?;
-    #[cfg(target_os = "macos")]
     if served_meanwhile.is_some() {
         tracing::info!("a re-snapshot asked for while the list was on its way is served by this list");
     }
     let ingested = ingest_snapshot(bridge, sync_root, snapshot, now_secs, conflicts, &mut progress).await;
     if crate::resnapshot_stage::take_cut() {
-        // mac-257: a staged cut. Not marked done: the request stays (elsewhere the take-once flag is given
-        // back), the stop flag is set as a quit sets it, and the tick waits for the quit.
-        #[cfg(not(target_os = "macos"))]
-        bridge.db().request_resnapshot()?;
+        // mac-257: a staged cut. Not marked done: the request stays, the stop flag is set as a quit sets it, and
+        // the tick waits for the quit.
         bridge.stopping.store(true, Ordering::SeqCst);
         std::future::pending::<()>().await;
     }
-    #[cfg(target_os = "macos")]
     if let (Some(seen), Ok(_)) = (served_meanwhile, &ingested) {
         bridge.db().clear_resnapshot_request(seen)?;
-    }
-    #[cfg(not(target_os = "macos"))]
-    if asked_meanwhile && ingested.is_err() {
-        bridge.db().request_resnapshot()?;
     }
     if ingested.is_ok() {
         bridge.db().note_snapshot_ok(unix_now_secs())?;
@@ -2151,10 +2125,12 @@ pub(super) fn apply_sync_op(
     {
         // Task 2413: the folder has a place for the first time. What is under it was left out until now; the snapshot
         // brings it.
-        if !row.path.is_empty() && held.is_some_and(|held| held.path.is_empty()) {
-            bridge.db().request_resnapshot()?;
+        if !row.path.is_empty() {
+            if held.is_some_and(|held| held.path.is_empty()) {
+                bridge.db().request_resnapshot()?;
+            }
+            rebase_folder_descendants(bridge, id, now_secs, &mut applied)?;
         }
-        rebase_folder_descendants(bridge, id, now_secs, &mut applied)?;
     }
     Ok(applied)
 }

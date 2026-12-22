@@ -454,6 +454,8 @@ pub(super) fn apply_metadata_file_row(
     // leaf stays empty, so the row keeps its last good path below, and the row is marked.
     // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
     let mut name_unreadable = false;
+    // Task 2413: of those, a name that did not decrypt: only that one may read better from a fresh list.
+    let mut undecryptable = false;
     let mut from_a_listing = false;
     let leaf = match stored {
         crate::owner_keys::StoredName::Blocked => String::new(),
@@ -462,6 +464,7 @@ pub(super) fn apply_metadata_file_row(
             ServerName::Readable(name) => name,
             ServerName::Unreadable => {
                 name_unreadable = true;
+                undecryptable = true;
                 String::new()
             }
             ServerName::Absent => {
@@ -473,11 +476,11 @@ pub(super) fn apply_metadata_file_row(
     // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
     // as one whose name could not be read. (An old listing's plaintext `path` may be several names: each is one.)
     let one_name = if from_a_listing {
-        crate::stored_path::check_path(&leaf)
+        crate::stored_path::is_a_path(&leaf)
     } else {
-        crate::stored_path::check_name(&leaf)
+        crate::stored_path::is_one_name(&leaf)
     };
-    let leaf = if leaf.is_empty() || one_name.is_ok() {
+    let leaf = if leaf.is_empty() || one_name {
         leaf
     } else {
         name_unreadable = true;
@@ -538,7 +541,7 @@ pub(super) fn apply_metadata_file_row(
         path
     };
     // Task 2413: the same for the path as a whole: one an earlier build stored is not kept when it breaks the rule.
-    let path = if path.is_empty() || crate::stored_path::check_path(&path).is_ok() {
+    let path = if path.is_empty() || crate::stored_path::is_a_path(&path) {
         path
     } else {
         name_unreadable = true;
@@ -629,7 +632,7 @@ pub(super) fn apply_metadata_file_row(
         db.record_move_from_the_top(file_id)?;
     }
     apply_system_role_field(db, file_id, f)?;
-    record_name_readability(db, file_id, name_unreadable, &entry.path)?;
+    record_name_readability(db, file_id, name_unreadable, undecryptable, &entry.path)?;
     // Task 1640 (review F1): a move changes no byte, but the candidate is never promoted at the
     // new place: it becomes mixed, its version kept.
     if moved {
@@ -714,16 +717,26 @@ fn read_server_name(
 /// the name) clears the mark. An unchanged mark asks nothing, so a name that stays unreadable is no loop.
 /// dc-136c: when the keys change, `StateDb::retry_unreadable_names` asks for that list again, and
 /// `process_metadata_row` applies a marked row from it whatever its times say.
-fn record_name_readability(db: &StateDb, file_id: &str, unreadable: bool, path: &str) -> Result<(), EngineError> {
+/// Task 2413: a name that decrypts but is not one name (`undecryptable` is `false`) is marked the same and asks for no
+/// list: that would say the same name again.
+fn record_name_readability(
+    db: &StateDb,
+    file_id: &str,
+    unreadable: bool,
+    undecryptable: bool,
+    path: &str,
+) -> Result<(), EngineError> {
     if unreadable {
         if db.set_name_unreadable(file_id, true)? {
             // Zero-knowledge: the id only, never the blob nor the kept name.
             tracing::warn!(
                 file_id = %file_id,
                 category = "name_unreadable",
-                "the server's name for this item could not be decrypted; its last readable name is kept"
+                "the server's name for this item could not be read; its last readable name is kept"
             );
-            db.request_resnapshot()?;
+            if undecryptable {
+                db.request_resnapshot()?;
+            }
         }
     } else if !path.is_empty() && db.set_name_unreadable(file_id, false)? {
         tracing::info!(file_id = %file_id, "the name of this item can be read again");

@@ -2,7 +2,7 @@
 //! the sync folder.
 //!
 //! Two rules, on purpose:
-//! - **Stored** ([`check_name`], [`check_path`]), the same on every system: each segment is ONE name. A name that is
+//! - **Stored** ([`is_one_name`], [`is_a_path`]), the same on every system: each segment is ONE name. A name that is
 //!   not is never stored as a path; its row is kept and marked as one whose name could not be read
 //!   (`engine_bridge::meta_2`).
 //! - **On disk** ([`has_place_on_windows`]): each segment is also a name this Windows holds as exactly one entry. A
@@ -16,38 +16,40 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use beebeeb_core::path_safety::{MAX_COMPONENT_BYTES, UnsafeName, check_component_for};
+use beebeeb_core::path_safety::check_component_for;
+
+use crate::drive_v2::case_place::windows_allows;
 
 /// The most UTF-16 units one name holds on NTFS.
 const MAX_WINDOWS_UNITS: usize = 255;
 
-/// The stored rule for one name: not empty (or only invisible characters), not `.` or `..`, no `/` and no NUL. Its
-/// length is not the state database's business.
-pub(crate) fn check_name(name: &str) -> Result<(), UnsafeName> {
-    check_any_length(name, false)
+/// The stored rule for one name: not empty, not `.` or `..`, no `/` and no NUL. Nothing else about it is the state
+/// database's business: a folder whose name shows as nothing is still one folder.
+pub(crate) fn is_one_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
 }
 
-/// The stored rule for a path: every '/'-separated segment passes [`check_name`]. Outer `/`s are the stored form some
+/// The stored rule for a path: every '/'-separated segment passes [`is_one_name`]. Outer `/`s are the stored form some
 /// older rows have (every reader trims them).
-pub(crate) fn check_path(path: &str) -> Result<(), UnsafeName> {
-    path.trim_matches('/').split('/').try_for_each(check_name)
+pub(crate) fn is_a_path(path: &str) -> bool {
+    path.trim_matches('/').split('/').all(is_one_name)
 }
 
-/// Whether every name on `rel` (a stored path) is one this Windows holds as exactly one entry reached by that name:
-/// core's Windows rules, and at most 255 UTF-16 units. `drive_v2::case_place::windows_allows` is the narrower
-/// question, the characters alone.
+/// Whether every name on `rel` (a stored path) is one this Windows holds as exactly one entry reached by that name: the
+/// characters it allows ([`windows_allows`]), no dot or space at the end (it strips them), at most 255 UTF-16 units and
+/// no device name. Only what Windows itself refuses counts: core's rule for names on every system also refuses
+/// characters people have in their folder (a text direction mark in an exported chat's name).
 ///
 /// Core refuses every device name (`CON`, `aux.c`, `COM1.txt`), as Windows 10 opens a device for them. Windows 11
 /// takes most of them as ordinary files, and people have such files in their folder: where this Windows does, the name
 /// has its place ([`names_a_device`]).
 pub fn has_place_on_windows(rel: &str) -> bool {
     rel.trim_matches('/').split('/').all(|name| {
-        name.encode_utf16().count() <= MAX_WINDOWS_UNITS
-            && match check_any_length(name, true) {
-                Ok(()) => true,
-                // Core looks for a device name last, so the name passed every other check.
-                Err(refused) => refused == device_refusal() && !names_a_device(name),
-            }
+        is_one_name(name)
+            && windows_allows(name)
+            && !name.ends_with(['.', ' '])
+            && name.encode_utf16().count() <= MAX_WINDOWS_UNITS
+            && !(may_name_a_device(name) && names_a_device(name))
     })
 }
 
@@ -56,7 +58,7 @@ pub fn has_place_on_windows(rel: &str) -> bool {
 /// one plain component per segment.
 pub(crate) fn path_under(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = rel.trim_matches('/');
-    if check_path(rel).is_err() || (cfg!(target_os = "windows") && !has_place_on_windows(rel)) {
+    if !is_a_path(rel) || (cfg!(target_os = "windows") && !has_place_on_windows(rel)) {
         return None;
     }
     let path = rel.split('/').fold(root.to_path_buf(), |mut path, name| {
@@ -91,57 +93,12 @@ pub(crate) fn link_below(root: &Path, path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Core's check of one name without its limit of 255 BYTES: Windows and macOS hold 255 UTF-16 units, so 100 CJK
-/// characters (300 bytes) are an ordinary name there. Core refuses a name on that limit only once its earlier checks
-/// passed; the later ones are [`check_past_core_length`].
-fn check_any_length(name: &str, windows: bool) -> Result<(), UnsafeName> {
-    match check_component_for(name, false, windows) {
-        Err(refused) if name.len() > MAX_COMPONENT_BYTES && refused == length_refusal() => {
-            check_past_core_length(name, windows)
-        }
-        other => other,
-    }
-}
-
-/// What core answers for a name whose only fault is its length.
-fn length_refusal() -> UnsafeName {
-    check_component_for(&"a".repeat(MAX_COMPONENT_BYTES + 1), false, false)
-        .expect_err("core refuses a name over its byte limit")
-}
-
-/// What core answers for a device name.
-fn device_refusal() -> UnsafeName {
-    check_component_for("CON", false, true).expect_err("core refuses a device name")
-}
-
-/// Core's checks after its byte limit, in its order (`check_component_for`), for a name core refused on length alone.
-fn check_past_core_length(name: &str, windows: bool) -> Result<(), UnsafeName> {
-    if name.contains('\0') {
-        return Err(UnsafeName("contains a NUL byte"));
-    }
-    if name.contains('/') || (windows && name.contains('\\')) {
-        return Err(UnsafeName("contains a path separator"));
-    }
-    if !windows {
-        return Ok(());
-    }
-    let refused = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
-    };
-    if name.chars().any(refused) {
-        return Err(UnsafeName("contains a character Windows does not allow"));
-    }
-    if name.ends_with(['.', ' ']) {
-        return Err(UnsafeName("ends with a dot or space (Windows strips it)"));
-    }
-    // Core reads the device name from the stem (before the first '.', trailing spaces trimmed).
+/// Whether `name` is spelled like a device's, by core's list. A device is read from the stem: what is before the first
+/// '.', without its trailing spaces.
+fn may_name_a_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
-    if stem.len() <= MAX_COMPONENT_BYTES && check_component_for(stem, false, true) == Err(device_refusal()) {
-        return Err(device_refusal());
-    }
-    Ok(())
+    // Core's answer for a device name, told apart from its other refusals.
+    !stem.is_empty() && check_component_for(stem, false, true) == check_component_for("CON", false, true)
 }
 
 /// Whether this Windows opens a device, not a file, for `name` in a folder. Asked of Windows itself (no disk is read):
@@ -180,23 +137,27 @@ mod tests {
         ("trailing ", true, false),
         ("star*", true, false),
         ("bell\u{7}", true, false),
+        ("chat with \u{202a}+31 6\u{202c}.txt", true, true),
+        ("next\u{85}line.txt", true, true),
+        ("quote\u{92}s.txt", true, true),
+        ("\u{3164}", true, true),
         ("nul", true, false),
     ];
 
     #[test]
     fn task_2413_each_name_class_meets_both_rules() {
         for (name, stored, windows) in NAMES {
-            assert_eq!(check_name(name).is_ok(), *stored, "{name:?} stored");
+            assert_eq!(is_one_name(name), *stored, "{name:?} stored");
             assert_eq!(has_place_on_windows(name), *windows, "{name:?} on Windows");
         }
         for name in ["a/b", "/a", "a/", "../../x"] {
-            assert!(check_name(name).is_err(), "{name:?} is not one name");
+            assert!(!is_one_name(name), "{name:?} is not one name");
         }
         for path in ["../up/a.txt", "docs/../../a.txt", "docs//x/a.txt", ""] {
-            assert!(check_path(path).is_err(), "{path:?}");
+            assert!(!is_a_path(path), "{path:?}");
             assert_eq!(path_under(Path::new("root"), path), None, "{path:?}");
         }
-        assert!(check_path("/docs/a.txt").is_ok(), "an older row's leading slash");
+        assert!(is_a_path("/docs/a.txt"), "an older row's leading slash");
         assert_eq!(
             path_under(Path::new("root"), "/docs/a.txt"),
             Some(Path::new("root").join("docs").join("a.txt"))
@@ -209,11 +170,11 @@ mod tests {
         let han = |n: usize| "漢".repeat(n);
         assert!(has_place_on_windows(&han(255)));
         assert!(!has_place_on_windows(&han(256)));
-        assert!(check_name(&han(256)).is_ok());
+        assert!(is_one_name(&han(256)));
         for name in [format!("{}:x", han(100)), format!("{}.", han(100)), format!("nul  .{}", han(100))] {
-            assert!(check_name(&name).is_ok(), "{name}");
+            assert!(is_one_name(&name), "{name}");
             assert!(!has_place_on_windows(&name) || !names_a_device(&name), "{name}");
         }
-        assert!(check_name(&format!("{}/x", han(100))).is_err());
+        assert!(!is_one_name(&format!("{}/x", han(100))));
     }
 }

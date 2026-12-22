@@ -360,10 +360,11 @@ impl NameHealRetry {
     }
 
     fn parse(stored: &str) -> Option<Self> {
-        let (failures, next_at) = stored.split_once(':')?;
+        // 0.8.25 wrote a third field (rows left) after these two.
+        let mut fields = stored.split(':');
         Some(Self {
-            failures: failures.parse().ok()?,
-            next_at: next_at.parse().ok()?,
+            failures: fields.next()?.parse().ok()?,
+            next_at: fields.next()?.parse().ok()?,
         })
     }
 }

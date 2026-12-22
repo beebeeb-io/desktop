@@ -57,8 +57,8 @@ impl StateDb {
     /// delta path cannot reconcile from the op alone — notably `file_restore`,
     /// whose op payload is only `{ id }`, so the row it un-trashes cannot be
     /// rebuilt without the authoritative snapshot. Persisted so the request
-    /// survives a restart between ticks. On macOS each call increments a request
-    /// counter (spec §6.3.2, I-2(b)); elsewhere it sets a take-once flag.
+    /// survives a restart between ticks. Each call increments a request
+    /// counter (spec §6.3.2, I-2(b)).
     #[track_caller]
     pub fn request_resnapshot(&self) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -82,12 +82,16 @@ impl StateDb {
     /// [`Self::request_resnapshot`] inside the caller's connection or transaction.
     /// The value counts the requests, so a request made while a snapshot runs is
     /// still pending after that snapshot clears the one it read.
-    #[cfg(target_os = "macos")]
     #[track_caller]
     pub(super) fn request_resnapshot_conn(conn: &Connection) -> Result<()> {
-        // RE3-e: who asked, by call site. Info once (when none is pending); debug after: on macOS a waiting
-        // upload asks on every pass.
+        // RE3-e: who asked, by call site (the caller logs why), so a second snapshot is traceable. Info once (when
+        // none is pending); debug after: on macOS a waiting upload asks on every pass.
         let at = std::panic::Location::caller();
+        #[cfg(not(target_os = "macos"))]
+        if SNAPSHOT_APPLY.with(std::cell::Cell::get) {
+            tracing::info!(%at, "re-snapshot not requested: the snapshot being applied is the fresh list");
+            return Ok(());
+        }
         let pending: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key = ?1)",
@@ -104,25 +108,6 @@ impl StateDb {
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, '1')
              ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
-            params![Self::NEEDS_RESNAPSHOT_KEY],
-        )?;
-        Ok(())
-    }
-    /// [`Self::request_resnapshot`] inside the caller's connection or transaction.
-    #[cfg(not(target_os = "macos"))]
-    #[track_caller]
-    pub(super) fn request_resnapshot_conn(conn: &Connection) -> Result<()> {
-        // RE3-e: who asked, by call site (the caller logs why), so a second snapshot is traceable.
-        let at = std::panic::Location::caller();
-        if SNAPSHOT_APPLY.with(std::cell::Cell::get) {
-            tracing::info!(%at, "re-snapshot not requested: the snapshot being applied is the fresh list");
-            return Ok(());
-        }
-        tracing::info!(%at, "re-snapshot requested");
-        Self::note_resnapshot_reason(conn, at)?;
-        conn.execute(
-            "INSERT INTO sync_state (key, value) VALUES (?1, '1')
-             ON CONFLICT(key) DO UPDATE SET value = '1'",
             params![Self::NEEDS_RESNAPSHOT_KEY],
         )?;
         Ok(())
@@ -155,13 +140,9 @@ impl StateDb {
         )
         .optional()
     }
-    /// Atomically read-and-clear the "needs re-snapshot" flag. Returns `true`
-    /// exactly once per [`Self::request_resnapshot`] call, so the bootstrap runs
-    /// on the very next tick and not on every subsequent tick. The DELETE in the
-    /// same locked critical section makes the take-and-clear race-free against a
-    /// concurrent `request_resnapshot`. Not on macOS: there the request is read with
-    /// [`Self::peek_resnapshot_request`] and cleared only after the snapshot succeeded.
-    #[cfg(not(target_os = "macos"))]
+    /// Tests only: atomically read and clear the request. The tick reads it with
+    /// [`Self::peek_resnapshot_request`] and clears it only after the snapshot succeeded.
+    #[cfg(all(test, not(target_os = "macos")))]
     pub fn take_needs_resnapshot(&self) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let present: Option<String> = conn
@@ -181,7 +162,6 @@ impl StateDb {
     }
     /// The pending request's counter, or `None`. Read at the start of a tick; the
     /// request is cleared only after the snapshot succeeded (§6.3.2, I-2(b)).
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn peek_resnapshot_request(&self) -> Result<Option<i64>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.query_row(
@@ -192,7 +172,6 @@ impl StateDb {
         .optional()
     }
     /// Clear the request the tick read; a request made meanwhile survives.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn clear_resnapshot_request(&self, seen: i64) -> Result<bool> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let n = conn.execute(
@@ -455,14 +434,12 @@ impl StateDb {
     /// dm-110: at most one snapshot per this many seconds for uploads waiting on their base.
     pub const BASE_PENDING_SNAPSHOT_EVERY_SECS: i64 = 600;
     /// dm-110: is a snapshot allowed at `now` (no failure back-off running)?
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn snapshot_backoff_until(&self) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         Ok(Self::sync_state_i64(&conn, "snapshot_backoff_until")?.unwrap_or(0))
     }
     /// dm-110: a snapshot failed at `now`: back off (doubling, from `retry_after` at least).
     /// Returns the seconds the next one waits.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn note_snapshot_failed(&self, now: i64, retry_after_secs: Option<i64>) -> Result<i64> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let prev = Self::sync_state_i64(&conn, "snapshot_backoff_step")?.unwrap_or(0);
@@ -500,7 +477,6 @@ impl StateDb {
         Ok(())
     }
     /// dm-110: a snapshot landed at `now`: clears the back-off, stamps the time.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn note_snapshot_ok(&self, now: i64) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(

@@ -372,9 +372,11 @@ pub fn mark_shared_places(db: &StateDb, sync_root: &Path, items: &mut [DriveItem
 }
 
 /// Refuse a press on the place of `entry` (`None`: the account's folder itself, always its own) when it is another
-/// row's ([`place_is_another_rows`]), with why ([`DriveError::SharedPlace`]).
+/// row's ([`place_is_another_rows`]), with why ([`DriveError::SharedPlace`]), or when it has none (its name could not be
+/// read): its empty path would be the account's folder itself.
 pub fn refuse_shared_place(db: &StateDb, sync_root: &Path, entry: Option<&FileEntry>) -> Result<(), DriveError> {
     match entry {
+        Some(entry) if entry.path.trim_matches('/').is_empty() => Err(DriveError::NotFound),
         Some(entry) => match PlaceCheck::new(db, sync_root, CaseRule::host()).clash(entry)? {
             Some(clash) => Err(DriveError::SharedPlace(clash)),
             None => Ok(()),
