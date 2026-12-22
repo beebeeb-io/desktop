@@ -42,11 +42,12 @@ mod os {
     }
 
     /// The highest resident size since [`forget_peak`]: the kernel's own record, with the shared pages (the program
-    /// itself, about 20 MB) in it. Read by hand: `read_to_string` would add several counted reads to every look.
+    /// itself, about 20 MB) in it.
     pub fn peak_now() -> u64 {
-        let mut text = [0u8; 4096];
-        let got = std::fs::File::open("/proc/self/status").and_then(|mut f| std::io::Read::read(&mut f, &mut text));
-        number(&String::from_utf8_lossy(&text[..got.unwrap_or(0)]), "VmHWM:") * 1024
+        number(
+            &std::fs::read_to_string("/proc/self/status").unwrap_or_default(),
+            "VmHWM:",
+        ) * 1024
     }
 
     pub fn read() -> Reading {
@@ -109,7 +110,10 @@ mod os {
 
     fn memory() -> MemoryCounters {
         let size = std::mem::size_of::<MemoryCounters>() as u32;
-        let mut memory = MemoryCounters { size, ..Default::default() };
+        let mut memory = MemoryCounters {
+            size,
+            ..Default::default()
+        };
         // SAFETY: the pseudo-handle of this process; `memory` outlives the call and `size` is its own.
         let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, size) };
         memory
