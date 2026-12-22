@@ -142,3 +142,25 @@ fn task_2243_the_hold_summary_reads_an_index_not_the_held_operations() {
         "the hold summary (the open and its reads) read {reads} pages from disk"
     );
 }
+
+/// The Windows check of files of unknown content lists them every minute. It reads those files alone, never the whole
+/// files table: on an account of 341k files that was every page of a 729 MB database, each minute.
+#[test]
+fn listing_the_files_of_unknown_content_does_not_read_the_whole_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    seeded_state_db(&path, &[("cloud_only", 6000)]);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE files SET fetched_min_version = 0 WHERE file_id NOT IN ('cloud_only-7', 'cloud_only-3000', 'cloud_only-5999')",
+            [],
+        )
+        .unwrap();
+    let db = StateDb::open(&path).unwrap();
+    let before = db.page_reads();
+    let ids: Vec<String> = db.list_guarded().unwrap().into_iter().map(|row| row.file_id).collect();
+    let read = db.page_reads() - before;
+    assert_eq!(ids, ["cloud_only-7", "cloud_only-3000", "cloud_only-5999"], "in the order they were added");
+    assert!(read <= 20, "listing 3 files of 6000 read {read} pages");
+}

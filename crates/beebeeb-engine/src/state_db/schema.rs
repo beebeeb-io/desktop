@@ -492,6 +492,12 @@ impl StateDb {
             );
             ",
         )?;
+        // The guarded set is read every minute on Windows (`list_guarded`): without this index each read went through
+        // the whole files table. `item_kind` leads because the set fixes it, so the rows come out in rowid order.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_files_unknown ON files(item_kind) WHERE {};",
+            GUARDED_SQL
+        ))?;
         // Tasks 1888, 2226 (spec D7): `queue_hold_summary`'s `waiting_for_folder` group reads these two alone, so the
         // tray's poll stays inside task 2243's budget. The first holds only the folder creates; the second finds the
         // changes in a folder, and with `idx_files_parent_id` serves the reconcile pass's remaps (`REMAP_FILES_SQL`,
