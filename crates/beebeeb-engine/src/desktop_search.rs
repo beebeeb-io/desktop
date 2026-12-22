@@ -1,5 +1,8 @@
-//! The local search index and its server sync: build it from `state.db`, rank results for a
+//! The local search index and its server sync: keep it in `state.db` (`names`), rank results for a
 //! query, and push/pull the encrypted shards. Must not touch the UI or decide Finder revealability.
+//!
+//! The index is read by query, never held in memory (drive-mac-093-10). [`build_local_index`] still makes the old one
+//! in memory: the Search window holds it while its session lasts (`engine_host/search.rs` of the native app).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -15,11 +18,15 @@ use crate::api_client::{ApiClient, SearchShardRef};
 use crate::state_db::{Namespace, StateDb};
 
 mod digest;
+mod names;
+#[cfg(test)]
+mod names_tests;
 mod push;
 #[cfg(test)]
 mod push_tests;
 
 use digest::BucketDigests;
+pub use names::search_local;
 use push::sync_local_index_to_store;
 pub use push::{
     CapReached, MAX_REQUESTS_PER_WINDOW, REQUEST_WINDOW, RequestBudget, SearchClock, SearchSyncState, SystemClock,
@@ -168,7 +175,7 @@ pub fn syncing_response(query: String) -> DesktopSearchResponse {
     }
 }
 
-/// Every searchable row of `state.db`, keyed by file id. One read of the key records (the blocked ones), never one
+/// Every searchable row (of the index in memory) of `state.db`, keyed by file id. One read of the key records (the blocked ones), never one
 /// lookup per file.
 fn collect_records(db: &StateDb) -> anyhow::Result<BTreeMap<String, LocalSearchRecord>> {
     let mut records = BTreeMap::new();
@@ -220,14 +227,15 @@ pub fn build_local_index(db: &StateDb) -> anyhow::Result<LocalSearchIndex> {
     })
 }
 
-/// The local index kept between ticks: [`refresh`](Self::refresh) applies only the rows that changed (added, renamed,
-/// removed) to the index instead of building it again.
+/// What the engine knows of the local index between ticks: how many files it has and what each bucket holds, as numbers.
+/// The names are in `state.db`; [`refresh`](Self::refresh) reads only the rows that changed.
 #[derive(Default)]
 pub struct IncrementalLocalIndex {
-    local: Option<LocalSearchIndex>,
+    /// Files in the index; `None` before the first refresh.
+    files: Option<usize>,
     /// Bumped when a name was added, renamed or removed: what the shard sync needs to run for.
     generation: u64,
-    /// What each bucket holds, kept in step with `local` (see [`BucketDigests`]): what the push compares.
+    /// What each bucket holds (see [`BucketDigests`]): what the push compares.
     digests: BucketDigests,
 }
 
@@ -236,60 +244,23 @@ impl IncrementalLocalIndex {
         Self::default()
     }
 
-    /// Bring the index up to date with `state.db`; returns how many names changed (0 = nothing to sync).
+    /// Bring the index up to date with `state.db`; returns how many names changed since anyone last did (0 = nothing
+    /// to sync).
     pub fn refresh(&mut self, db: &StateDb) -> anyhow::Result<usize> {
-        Ok(self.apply(collect_records(db)?))
-    }
-
-    /// The part of [`refresh`](Self::refresh) that needs no database: bring the index to the rows `fresh`.
-    fn apply(&mut self, fresh: BTreeMap<String, LocalSearchRecord>) -> usize {
-        let Some(local) = self.local.as_mut() else {
-            let changed = fresh.len();
-            let pairs: Vec<(String, String)> = fresh.iter().map(|(id, r)| (id.clone(), r.name.clone())).collect();
-            let local = LocalSearchIndex {
-                index: SearchIndex::build(&pairs, DEFAULT_NUM_SHARDS),
-                records: fresh,
-            };
-            self.digests = BucketDigests::scan(&local);
-            self.local = Some(local);
-            self.generation += 1;
-            return changed;
-        };
-        let LocalSearchIndex { index, records } = local;
-        let mut changed = 0usize;
-        let gone: Vec<String> = records.keys().filter(|id| !fresh.contains_key(*id)).cloned().collect();
-        for id in gone {
-            index.remove(&id);
-            if let Some(old) = records.remove(&id) {
-                self.digests.toggle(index, &id, &old.name);
-            }
-            changed += 1;
-        }
-        for (id, record) in fresh {
-            match records.get(&id) {
-                Some(old) if *old == record => {}
-                Some(old) if old.name == record.name => {
-                    records.insert(id, record);
-                }
-                old => {
-                    if let Some(old) = old {
-                        self.digests.toggle(index, &id, &old.name);
-                    }
-                    index.upsert(&id, &record.name);
-                    self.digests.toggle(index, &id, &record.name);
-                    records.insert(id, record);
-                    changed += 1;
-                }
-            }
-        }
-        if changed > 0 {
+        let changed = names::refresh(db)?;
+        let digests = names::digests(db)?;
+        // A quick search may have read the changes first: the numbers then say it.
+        if self.files.is_none() || changed > 0 || digests != self.digests {
+            self.files = Some(db.search_name_count()?);
+            self.digests = digests;
             self.generation += 1;
         }
-        changed
+        Ok(changed)
     }
 
-    pub fn local(&self) -> Option<&LocalSearchIndex> {
-        self.local.as_ref()
+    /// How many files the index has; `None` before the first refresh.
+    pub fn file_count(&self) -> Option<usize> {
+        self.files
     }
 
     pub fn generation(&self) -> u64 {
@@ -372,12 +343,8 @@ async fn load_remote_index_from_store(store: &impl SearchShardStore) -> anyhow::
 
 /// Push the local names once, now, whatever the request cap: the whole index as this device has it, merged with what
 /// other devices put on the server. The engine's own push is [`SearchSyncState`].
-pub async fn sync_local_index_to_remote(
-    db: &StateDb,
-    local: &LocalSearchIndex,
-    api: &ApiClient,
-) -> anyhow::Result<SearchIndexSyncSummary> {
-    sync_local_index_to_store(db, local, api).await
+pub async fn sync_local_index_to_remote(db: &StateDb, api: &ApiClient) -> anyhow::Result<SearchIndexSyncSummary> {
+    sync_local_index_to_store(db, api).await
 }
 
 fn compare_records_for_query(a: &LocalSearchRecord, b: &LocalSearchRecord, query: &str) -> Ordering {
@@ -474,13 +441,14 @@ mod tests {
         db.delete_file("b").expect("delete");
         assert_eq!(cache.refresh(&db).unwrap(), 3, "one added, one renamed, one removed");
         assert_ne!(cache.generation(), first);
-        let local = cache.local().unwrap();
         let fresh = super::build_local_index(&db).unwrap();
-        assert_eq!(local.records, fresh.records);
         for q in ["alpha", "beta", "gamma", "delta"] {
-            assert_eq!(local.index.query(q), fresh.index.query(q), "{q}");
+            assert!(
+                super::search_local(&db, q, 10, false).unwrap() == super::query_local_index(&fresh, q, 10, false),
+                "{q}"
+            );
         }
-        assert_eq!(local.index.file_count(), 2);
+        assert_eq!(cache.file_count(), Some(2));
     }
 
     /// A tenth of LargeAccount::REFERENCE (seeding rows one by one is slow); prints the first-build time, `--nocapture`.
@@ -699,11 +667,7 @@ mod tests {
             .build()
             .expect("runtime");
         let summary = rt
-            .block_on(super::sync_local_index_to_store(
-                &db,
-                &super::build_local_index(&db).unwrap(),
-                &store,
-            ))
+            .block_on(super::sync_local_index_to_store(&db, &store))
             .expect("sync local index");
 
         assert_eq!(summary.indexed_file_count, 2);

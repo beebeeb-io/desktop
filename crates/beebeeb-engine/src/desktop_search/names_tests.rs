@@ -1,0 +1,313 @@
+//! The index in `state.db` (`names`) against the one in memory it replaced: the same answers in the same order, the same
+//! hidden rows, after every kind of change; and the names go when the file or the account goes.
+
+use std::collections::BTreeSet;
+
+use rusqlite::Connection;
+
+use super::names;
+use super::push_tests::{apply, open_db, records, reference_names};
+use super::*;
+use crate::owner_keys::OwnedKeyRecord;
+use crate::state_db::{ItemKind, Namespace, StateDb};
+
+fn library() -> Vec<(String, String)> {
+    let mut names = reference_names(600);
+    let odd = [
+        "myVacationPhoto IMG_2024.JPG",
+        "MyVacationphoto img 2024.jpg",
+        "Café_Münchën.txt",
+        "cafe munchen.txt",
+        "song song.SONG",
+        "ΟΔΟΣ.ΟΔΟΣ",
+        "su\u{FB00}ix ①.txt",
+        "...",
+        "İstanbul Straße.pdf",
+        " report ",
+        "report",
+        "Report",
+        "report-report 000012",
+        "日本語 ファイル.txt",
+        "a_b_a.txt",
+        "aab ab.txt",
+    ];
+    names.extend(
+        odd.iter()
+            .enumerate()
+            .map(|(i, name)| (format!("odd-{i:02}"), (*name).to_string())),
+    );
+    // The same name in many folders: only the path says which comes first.
+    names.extend((0..30).map(|i| (format!("same-{:02}", 29 - i), "index.ts".to_string())));
+    names
+}
+
+const QUERIES: [&str; 34] = [
+    "report",
+    "Report",
+    " report ",
+    "annual report",
+    "report annual",
+    "rep",
+    "ort",
+    "e",
+    "0000",
+    "000012",
+    "pdf",
+    ".pdf",
+    "café",
+    "cafe",
+    "munchen",
+    "vacation photo",
+    "vacationphoto",
+    "photo",
+    "my",
+    "song",
+    "οδος",
+    "ΟΔΟΣ",
+    "suffix",
+    "istanbul",
+    "strasse",
+    "straße",
+    "ファイル",
+    "ab",
+    "a b",
+    "index.ts",
+    "index",
+    "...",
+    "-",
+    "no such name",
+];
+
+/// Every query, with and without shared rows, cut short and not: the old code's answer. Also the numbers of the buckets.
+fn assert_as_in_memory(db: &StateDb, after: &str) {
+    let old = build_local_index(db).unwrap();
+    for query in QUERIES {
+        for exclude_shared in [false, true] {
+            for limit in [0, 1, 7, 50, 5_000] {
+                let got = search_local(db, query, limit, exclude_shared).unwrap();
+                let want = query_local_index(&old, query, limit, exclude_shared);
+                assert!(
+                    got == want,
+                    "{after}: {query:?} limit {limit} exclude_shared {exclude_shared}: {:?} instead of {:?}",
+                    got.results.iter().map(|r| &r.file_id).collect::<Vec<_>>(),
+                    want.results.iter().map(|r| &r.file_id).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    assert!(
+        names::digests(db).unwrap() == BucketDigests::scan(&old),
+        "{after}: the numbers"
+    );
+}
+
+fn change_contract(db: &StateDb, id: &str, change: impl FnOnce(&mut crate::state_db::FileContractState)) {
+    let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
+    change(&mut contract);
+    db.set_file_contract_state(&contract).unwrap();
+}
+
+#[test]
+fn quick_search_answers_what_the_index_in_memory_answers_after_every_change() {
+    let (dir, db) = open_db();
+    let mut index = IncrementalLocalIndex::new();
+    let mut names = library();
+    let placed = |names: &[(String, String)]| {
+        let mut rows = records(names);
+        for (i, row) in rows.values_mut().enumerate() {
+            row.rel_path = format!("Folder {}/{}", (i * 7) % 13, row.name);
+        }
+        rows
+    };
+    assert_eq!(apply(&mut index, &db, placed(&names)), names.len());
+    assert_as_in_memory(&db, "first");
+
+    names.remove(100);
+    names[5].1 = "Renamed myReport 5.pdf".into();
+    names[6].1 = names[6].1.to_uppercase();
+    names.push(("added".into(), "an added report.txt".into()));
+    apply(&mut index, &db, placed(&names));
+    assert_as_in_memory(&db, "renamed, removed, added");
+
+    for id in ["odd-09", "odd-10", "same-03"] {
+        change_contract(&db, id, |contract| contract.namespace = Namespace::SharedWithMe);
+    }
+    assert_as_in_memory(&db, "shared with me");
+    change_contract(&db, "odd-11", |contract| contract.item_kind = ItemKind::Folder);
+    assert_as_in_memory(&db, "a folder");
+
+    let mut record = OwnedKeyRecord {
+        file_id: "odd-12".into(),
+        ..Default::default()
+    };
+    record.blocked_fingerprint = Some(record.fingerprint());
+    db.put_owned_key_record(&record).unwrap();
+    assert_as_in_memory(&db, "a blocked key");
+    assert!(
+        !search_local(&db, "000012", 50, false)
+            .unwrap()
+            .results
+            .iter()
+            .any(|r| r.file_id == "odd-12")
+    );
+    record.blocked_fingerprint = None;
+    db.put_owned_key_record(&record).unwrap();
+    assert_as_in_memory(&db, "the key opens again");
+    assert!(
+        search_local(&db, "000012", 50, false)
+            .unwrap()
+            .results
+            .iter()
+            .any(|r| r.file_id == "odd-12")
+    );
+
+    // A device's manifest is hidden from the moment the server says which folder is the Backups root, and no longer.
+    let mut rows = placed(&names);
+    let manifest = beebeeb_core::backup::MANIFEST_NAME;
+    for (id, path) in [
+        ("root", "Backups".to_string()),
+        ("manifest", format!("Backups/OtherPC/{manifest}")),
+    ] {
+        let mut row = rows["added"].clone();
+        (row.file_id, row.rel_path) = (id.into(), path);
+        rows.insert(id.into(), row);
+    }
+    apply(&mut index, &db, rows);
+    change_contract(&db, "root", |contract| contract.item_kind = ItemKind::Folder);
+    let offered = |db: &StateDb| {
+        search_local(db, "device", 50, false)
+            .unwrap()
+            .results
+            .iter()
+            .any(|r| r.file_id == "manifest")
+    };
+    assert!(offered(&db), "setup: an ordinary folder called Backups hides nothing");
+    db.set_system_role("root", Some(beebeeb_types::backup::SystemRole::BackupsRoot))
+        .unwrap();
+    assert!(!offered(&db));
+    assert_as_in_memory(&db, "a backups root");
+    db.set_system_role("root", None).unwrap();
+    assert!(offered(&db));
+
+    // Another connection's writes and a new id are seen too.
+    Connection::open(dir.path().join("state.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE files SET path = 'Elsewhere/written report.txt' WHERE file_id = 'odd-01';
+             UPDATE files SET file_id = 'landed' WHERE file_id = 'odd-02';
+             DELETE FROM files WHERE file_id = 'odd-03';",
+        )
+        .unwrap();
+    assert_as_in_memory(&db, "written by another connection");
+    assert!(index.refresh(&db).unwrap() == 0, "the searches read every change");
+    let before = index.generation();
+    index.refresh(&db).unwrap();
+    assert_eq!(index.generation(), before, "nothing changed since");
+}
+
+/// How many rows each of the index's tables has.
+fn rows(dir: &tempfile::TempDir) -> [i64; 3] {
+    let conn = Connection::open(dir.path().join("state.db")).unwrap();
+    ["search_names", "search_dirty", "search_buckets"].map(|table| {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .unwrap()
+    })
+}
+
+/// A name leaves with its file, in the same transaction, and every one with the account.
+#[test]
+fn the_names_go_with_the_file_and_with_the_account() {
+    for sign_out in [
+        (|db: &StateDb| db.clear_account_data(false).unwrap()) as fn(&StateDb),
+        |db| db.finish_windows_signout().unwrap(),
+    ] {
+        let (dir, db) = open_db();
+        let mut index = IncrementalLocalIndex::new();
+        apply(&mut index, &db, records(&reference_names(50)));
+        assert_eq!(rows(&dir)[0], 50);
+        db.delete_file(&reference_names(1)[0].0).unwrap();
+        assert_eq!(rows(&dir)[0], 49, "before any refresh");
+        sign_out(&db);
+        assert_eq!(rows(&dir), [0, 0, 0]);
+        assert!(!db.has_account_data().unwrap());
+
+        // The next account finds nothing of it, and its own names are indexed.
+        assert_eq!(index.refresh(&db).unwrap(), 0);
+        assert!(search_local(&db, "report", 50, false).unwrap().results.is_empty());
+        apply(
+            &mut index,
+            &db,
+            records(&[("theirs".into(), "their report.txt".into())]),
+        );
+        assert_eq!(search_local(&db, "report", 50, false).unwrap().results.len(), 1);
+    }
+}
+
+/// A database from before the tables, and one whose names were made by a core that tokenizes another way: every row is
+/// read once, and after that only what changed.
+#[test]
+fn an_older_database_and_an_older_format_are_read_once_whole() {
+    let (dir, db) = open_db();
+    let mut index = IncrementalLocalIndex::new();
+    let names = library();
+    apply(&mut index, &db, records(&names));
+    drop(db);
+    let path = dir.path().join("state.db");
+    let conn = Connection::open(&path).unwrap();
+    let triggers: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND instr(sql, 'search_dirty') > 0")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(triggers.len(), 10);
+    for trigger in triggers {
+        conn.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
+    }
+    conn.execute_batch("DROP TABLE search_names; DROP TABLE search_dirty; DROP TABLE search_buckets;")
+        .unwrap();
+    drop(conn);
+
+    let db = StateDb::open(&path).unwrap();
+    let mut index = IncrementalLocalIndex::new();
+    assert_eq!(index.refresh(&db).unwrap(), names.len());
+    assert_as_in_memory(&db, "an older database");
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE search_names SET normalized = 'as another core said' WHERE file_id < 'b0000004-0025-4000-8000-000000000020';
+             UPDATE search_buckets SET digest = zeroblob(16) WHERE bucket >= 0;
+             UPDATE search_buckets SET digest = x'01' WHERE bucket = -1;",
+        )
+        .unwrap();
+    assert_eq!(index.refresh(&db).unwrap(), 32);
+    assert_as_in_memory(&db, "an older format");
+    assert_eq!(index.refresh(&db).unwrap(), 0);
+}
+
+/// The one name in a bucket's rows that is not in the bucket is not handed to core: a bucket's index holds its files
+/// whole and only the bucket's own words of any other.
+#[test]
+fn a_bucket_is_read_without_the_names_of_the_files_that_only_share_a_word() {
+    let (_dir, db) = open_db();
+    let mut index = IncrementalLocalIndex::new();
+    let names = reference_names(500);
+    apply(&mut index, &db, records(&names));
+    let buckets = names::bucketing();
+    let bucket = buckets.shard_for_token("annual");
+    let mut one = names::bucketing();
+    names::add_bucket(&db, bucket, &mut one).unwrap();
+    let home: BTreeSet<String> = names
+        .iter()
+        .filter(|(id, _)| buckets.shard_for_file(id) == bucket)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let whole = one.query("pdf");
+    assert!(!home.is_empty() && whole.is_subset(&home) || buckets.shard_for_token("pdf") == bucket);
+    assert!(
+        one.query("annual").len() > home.len(),
+        "the word itself, of every file that has it"
+    );
+}

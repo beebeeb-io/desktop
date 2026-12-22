@@ -612,6 +612,7 @@ impl StateDb {
         // Drive-complete win-04: what each write became, and the save whose bytes a place holds.
         super::place_writes::create_tables(conn)?;
         super::folder_digests::create_table(conn)?;
+        super::search::create_tables(conn)?;
         super::backup_digest_cache::create_table(conn)?;
         super::backup_scan_stats::create_table(conn)?;
         super::backup_skip_overrides::create_table(conn)?;

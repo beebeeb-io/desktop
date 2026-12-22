@@ -1,0 +1,363 @@
+//! The local search index as `state.db` keeps it (`state_db::search`): one row per file the search offers, brought up to
+//! date from the rows that changed, and read by query. Nothing here is held in memory between calls: not a name, not an
+//! id. (It was, twice over, until drive-mac-093-10: 18 allocations and 1.3 KB a file.)
+//!
+//! What a row holds is made by core's `try_tokenize` and nothing else, so a query answers what core's `SearchIndex` over
+//! the same names answers, and a bucket's pages are core's own over the same names. `format_mark` notices a core that
+//! tokenizes or buckets another way: every row is then read again.
+//!
+//! Owns: what is offered, the refresh, the match and its order. Must not: talk to the server or log a name.
+
+use std::collections::BinaryHeap;
+
+use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, SearchIndex, tokenize, try_tokenize};
+use beebeeb_types::limits::MAX_SEARCH_INPUT_BYTES;
+use sha2::{Digest, Sha256};
+
+use super::digest::BucketDigests;
+use super::{DesktopSearchIndexState, DesktopSearchResponse, DesktopSearchResult, leaf_name};
+use crate::backup_protect::BackupsTree;
+use crate::state_db::StateDb;
+use crate::state_db::search::{SearchName, SearchPage, SearchRow, SearchSource};
+
+/// Rows read and written in one transaction.
+const PAGE: usize = 1_000;
+
+/// The characters core splits a name at. Only trusted for a name whose tokens were seen to be this split
+/// ([`stored_tokens`]).
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '_' | '-' | '.')
+}
+
+fn split(normalized: &str) -> impl Iterator<Item = &str> {
+    normalized.split(is_separator).filter(|token| !token.is_empty())
+}
+
+/// How `tokens` are stored beside `normalized`: not at all when they are its split (most names), else `\n` before,
+/// between and after them (a `\n` separates, so no token has one).
+fn stored_tokens(normalized: &str, tokens: &[String]) -> Option<String> {
+    if split(normalized).eq(tokens.iter().map(String::as_str)) {
+        None
+    } else {
+        Some(format!("\n{}\n", tokens.join("\n")))
+    }
+}
+
+/// The tokens of a row, as core made them.
+pub(super) fn tokens_of<'a>(row: &SearchRow<'a>) -> Vec<&'a str> {
+    match row.tokens {
+        Some(stored) => stored.split('\n').filter(|token| !token.is_empty()).collect(),
+        None => split(row.normalized).collect(),
+    }
+}
+
+/// The index's row for a `files` row; `None` when the search does not offer it: a folder, a key record that is
+/// blocked, a backup device's manifest (LD-0113), no name, or a name core refuses.
+fn make(buckets: &SearchIndex, backups: &BackupsTree, source: &SearchSource) -> Option<SearchName> {
+    if source.is_folder || source.blocked || backups.is_hidden(&source.path) {
+        return None;
+    }
+    let name = leaf_name(&source.path);
+    if name.trim().is_empty() || source.file_id.len() > MAX_SEARCH_INPUT_BYTES {
+        return None;
+    }
+    let parsed = try_tokenize(&name).ok()?;
+    let lower = name.to_lowercase();
+    Some(SearchName {
+        tokens: stored_tokens(&parsed.normalized, &parsed.tokens),
+        lower: (lower != parsed.normalized).then_some(lower),
+        buckets: parsed
+            .tokens
+            .iter()
+            .fold(1 << buckets.shard_for_file(&source.file_id), |mask, token| {
+                mask | (1 << buckets.shard_for_token(token))
+            }),
+        shared_with_me: source.shared_with_me,
+        normalized: parsed.normalized,
+    })
+}
+
+/// An index of no files: it says which bucket a key falls in.
+pub(super) fn bucketing() -> SearchIndex {
+    SearchIndex::new(DEFAULT_NUM_SHARDS)
+}
+
+/// What core makes of a few names that meet each of its rules, as one hash.
+fn format_mark() -> Vec<u8> {
+    let buckets = bucketing();
+    let mut hasher = Sha256::new();
+    hasher.update(b"search names 1");
+    for name in [
+        "IMG_2024-final.v2.JPG",
+        "Café_Münchën myVacationPhoto",
+        "ΟΔΟΣ.ﬃ Straße İstanbul",
+        "日本語 ファイル①.txt",
+    ] {
+        let parsed = tokenize(name);
+        for part in std::iter::once(&parsed.normalized).chain(&parsed.tokens) {
+            hasher.update((part.len() as u32).to_le_bytes());
+            hasher.update(part);
+            hasher.update(buckets.shard_for_token(part).to_le_bytes());
+            hasher.update(buckets.shard_for_file(part).to_le_bytes());
+        }
+    }
+    hasher.finalize().to_vec()
+}
+
+/// Bring the rows of the index up to date with `files`: the ones that changed, or every one when the index is new, was
+/// made another way or what is hidden may have changed. Answers how many names were added, renamed or removed.
+pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
+    let format = format_mark();
+    let rebuild = db.search_format()?.as_deref() != Some(format.as_slice());
+    if rebuild {
+        db.forget_search_buckets()?;
+    }
+    let buckets = bucketing();
+    let mut walk = rebuild;
+    let mut changed = 0;
+    loop {
+        let due = db.search_changes(PAGE)?;
+        if walk || due.every_row {
+            let last = db.last_search_change()?;
+            // Read after the changes: a root that moves from here on leaves a change of its own.
+            let backups = BackupsTree::read(db);
+            let mut after = Some(0);
+            while let Some(from) = after {
+                let page = SearchPage::Walk {
+                    after: from,
+                    limit: PAGE,
+                };
+                let (names, next) = db.update_search_names(page, |source| make(&buckets, &backups, source))?;
+                changed += names;
+                after = next;
+            }
+            db.search_changes_done(last)?;
+            walk = false;
+        } else if due.last > 0 {
+            let backups = BackupsTree::read(db);
+            let page = SearchPage::Changed {
+                ids: &due.ids,
+                last: due.last,
+            };
+            changed += db
+                .update_search_names(page, |source| make(&buckets, &backups, source))?
+                .0;
+        } else {
+            break;
+        }
+    }
+    if rebuild {
+        db.put_search_format(&format)?;
+    }
+    Ok(changed)
+}
+
+/// What each bucket of the index holds, as one number.
+pub(super) fn digests(db: &StateDb) -> anyhow::Result<BucketDigests> {
+    let buckets = bucketing();
+    let numbers = db.search_bucket_numbers(DEFAULT_NUM_SHARDS, |row, asked, numbers| {
+        super::digest::toggle_row(&buckets, asked, row.file_id, row.normalized, &tokens_of(row), numbers);
+    })?;
+    Ok(BucketDigests::of(numbers))
+}
+
+/// Puts what the index holds of `bucket` in `into`, so that core makes the bucket's pages from it. `into` gets the whole
+/// name of a file whose own record is in the bucket, and of any other only its tokens there: core makes no page of the
+/// rest, and a word half the library has would otherwise bring half the library's names.
+pub(super) fn add_bucket(db: &StateDb, bucket: u32, into: &mut SearchIndex) -> anyhow::Result<()> {
+    db.scan_search_names(1 << bucket, |row, paths| {
+        if into.shard_for_file(row.file_id) != bucket {
+            let here: Vec<&str> = tokens_of(row)
+                .into_iter()
+                .filter(|token| into.shard_for_token(token) == bucket)
+                .collect();
+            let words = here.join(" ");
+            if tokenize(&words).tokens == here {
+                into.upsert(row.file_id, &words);
+                return Ok(());
+            }
+        }
+        if let Some(path) = paths.path(row.file_id)? {
+            into.upsert(row.file_id, &leaf_name(&path));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Every file of the index whose own record is in `bucket`, with its name.
+pub(super) fn each_file_of(db: &StateDb, bucket: u32, mut each: impl FnMut(&str, &str)) -> anyhow::Result<()> {
+    let buckets = bucketing();
+    db.scan_search_names(1 << bucket, |row, paths| {
+        if buckets.shard_for_file(row.file_id) == bucket
+            && let Some(path) = paths.path(row.file_id)?
+        {
+            each(row.file_id, &leaf_name(&path));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// The name of a file of the index, as its row has it now.
+pub(super) fn name_of(db: &StateDb, file_id: &str) -> anyhow::Result<Option<String>> {
+    Ok(db.get_file(file_id)?.map(|entry| leaf_name(&entry.path)))
+}
+
+/// A query as core reads it, ready to be held against many rows.
+struct Asked {
+    /// The whole query, for a match anywhere in the name.
+    needle: String,
+    tokens: Vec<AskedToken>,
+}
+
+struct AskedToken {
+    token: String,
+    /// The start of a stored token, and a whole one, as [`stored_tokens`] writes them.
+    starts: String,
+    is: String,
+}
+
+impl Asked {
+    fn new(query: &str) -> Option<Self> {
+        let parsed = try_tokenize(query).ok()?;
+        let needle = parsed.normalized.trim().to_string();
+        (!needle.is_empty()).then(|| Self {
+            needle,
+            tokens: parsed
+                .tokens
+                .into_iter()
+                .map(|token| AskedToken {
+                    starts: format!("\n{token}"),
+                    is: format!("\n{token}\n"),
+                    token,
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether a token of the row starts with `asked`, and whether one is it.
+    fn token_match(asked: &AskedToken, row: &SearchRow<'_>) -> (bool, bool) {
+        if let Some(stored) = row.tokens {
+            let starts = stored.contains(&asked.starts);
+            return (starts, starts && stored.contains(&asked.is));
+        }
+        let mut starts = false;
+        for (at, _) in row.normalized.match_indices(&asked.token) {
+            if row.normalized[..at].chars().next_back().is_none_or(is_separator) {
+                starts = true;
+                let after = &row.normalized[at + asked.token.len()..];
+                if after.chars().next().is_none_or(is_separator) {
+                    return (true, true);
+                }
+            }
+        }
+        (starts, false)
+    }
+
+    /// How well the row answers, best first; `None` when it does not. A file matches when a token of the query starts
+    /// one of its tokens, or the whole query is somewhere in its name (core's `SearchIndex::query`).
+    fn rank(&self, row: &SearchRow<'_>) -> Option<u8> {
+        let inside = row.normalized.contains(&self.needle);
+        if inside {
+            if row.normalized.trim() == self.needle {
+                return Some(0);
+            }
+            if row.normalized.starts_with(&self.needle) {
+                return Some(1);
+            }
+        }
+        let mut starts = false;
+        for asked in &self.tokens {
+            let (start, is) = Self::token_match(asked, row);
+            if is {
+                return Some(2);
+            }
+            starts |= start;
+        }
+        if starts { Some(3) } else { inside.then_some(4) }
+    }
+}
+
+/// A row among the best so far, in the order the results are shown.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Candidate {
+    rank: u8,
+    lower: String,
+    lower_path: String,
+    file_id: String,
+    shared_with_me: bool,
+}
+
+/// Quick search: the `limit` best files for `query`, read from the index in `state.db`. Holds those and nothing else.
+///
+/// `exclude_shared` drops shared-with-me rows BEFORE the limit (task 1885 fix round 2, n1): see
+/// [`query_local_index`](super::query_local_index), whose answer this is over the same rows.
+pub fn search_local(
+    db: &StateDb,
+    query: &str,
+    limit: usize,
+    exclude_shared: bool,
+) -> anyhow::Result<DesktopSearchResponse> {
+    // What changed since the engine's last tick. A state this handle cannot write is searched as it stands.
+    if let Err(error) = refresh(db) {
+        tracing::debug!(error = %error, "quick search: the index was not brought up to date");
+    }
+    let mut best: BinaryHeap<Candidate> = BinaryHeap::new();
+    if limit > 0
+        && let Some(asked) = Asked::new(query.trim())
+    {
+        db.scan_search_names(!0, |row, paths| {
+            if exclude_shared && row.shared_with_me {
+                return Ok(());
+            }
+            let Some(rank) = asked.rank(row) else {
+                return Ok(());
+            };
+            let lower = row.lower.unwrap_or(row.normalized);
+            let full = best.len() >= limit;
+            if full
+                && best
+                    .peek()
+                    .is_some_and(|worst| (rank, lower) > (worst.rank, worst.lower.as_str()))
+            {
+                return Ok(());
+            }
+            let Some(path) = paths.path(row.file_id)? else {
+                return Ok(());
+            };
+            best.push(Candidate {
+                rank,
+                lower: lower.to_string(),
+                lower_path: path.to_lowercase(),
+                file_id: row.file_id.to_string(),
+                shared_with_me: row.shared_with_me,
+            });
+            if full {
+                best.pop();
+            }
+            Ok(())
+        })?;
+    }
+    let mut results = Vec::with_capacity(best.len());
+    for found in best.into_sorted_vec() {
+        let Some(entry) = db.get_file(&found.file_id)? else {
+            continue;
+        };
+        results.push(DesktopSearchResult {
+            shared_with_me: found.shared_with_me,
+            name: leaf_name(&entry.path),
+            rel_path: entry.path,
+            status: entry.status.as_str().to_string(),
+            size_bytes: entry.size_bytes,
+            modified_at: entry.modified_at,
+            file_id: entry.file_id,
+        });
+    }
+    Ok(DesktopSearchResponse {
+        query: query.to_string(),
+        index_state: DesktopSearchIndexState::Ready,
+        indexed_file_count: db.search_name_count()?,
+        results,
+    })
+}
