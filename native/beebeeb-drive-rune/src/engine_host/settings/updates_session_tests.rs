@@ -118,8 +118,8 @@ fn a_lock_while_the_press_downloads_installs_nothing_and_waits_for_the_person() 
     assert_eq!(rig.did(), ["stop", "launch"]);
 }
 
-/// The press, then a sign-out while the file is on its way: nothing is handed off, and no press is offered while
-/// signed out.
+/// The press, then a sign-out while the file is on its way: nothing is handed off. Signed out, the
+/// verified file is offered again, and that press installs it.
 #[test]
 fn a_sign_out_while_the_press_downloads_installs_nothing() {
     use crate::frames::settings::source::Update;
@@ -130,12 +130,18 @@ fn a_sign_out_while_the_press_downloads_installs_nothing() {
     press_held(&mut rig);
     engine.sign_out_keeping_local_data().expect("signs out");
     nothing_handed_off(&mut rig);
-    assert!(
-        matches!(rig.part.update(), Update::Available { press: Press::Wait, .. }),
-        "no press while signed out"
+    assert_eq!(
+        rig.part.update(),
+        Update::Available {
+            version: "0.9.2".into(),
+            press: Press::Restart,
+            says: Some(format!("Version 0.9.2 is downloaded and verified. {WAITS_FOR_YOU}")),
+        },
+        "offered again, signed out"
     );
     rig.part.restart_to_update();
-    assert!(!rig.part.pump().busy, "the press sends nothing");
+    assert_eq!(settle_counting(&mut rig.part), (1, 0), "the new press installs");
+    assert_eq!(rig.did(), ["stop", "launch"]);
 }
 
 /// What a press whose hand-off ran on the real engine left: the quits and the asks for sync back, whether sync ran at

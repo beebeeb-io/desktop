@@ -24,9 +24,16 @@ use beebeeb_engine::app::lock_api::LockState;
 
 use super::*;
 
-/// The session turn now (`None`: no session to speak of), whether its lock is open, and how many session-ending steps
+/// The session turn now (`None`: no session to speak of), whether a press may be taken in it, and how many session-ending steps
 /// were asked so far.
 type Now = Box<dyn Fn() -> (Option<SessionGeneration>, bool, u64) + Send + Sync>;
+
+/// Whether a press may be taken under this lock: open, or nobody signed in. Signed out, a person can still update (a
+/// build that breaks sign-in is repaired that way), and a sign-in after the press moves the turn, so the hand-off
+/// waits. A locked screen or vault takes none.
+pub(super) fn takes_presses(lock: LockState) -> bool {
+    matches!(lock, LockState::Open | LockState::SignedOut)
+}
 
 /// What a press was taken in: the session turn, and the count of session-ending steps asked at that moment.
 #[derive(Clone, Copy)]
@@ -68,7 +75,7 @@ impl Presence {
             now: Box::new(move || {
                 (
                     Some(engine.session_turn()),
-                    engine.lock_state() == LockState::Open,
+                    takes_presses(engine.lock_state()),
                     engine.session_steps_asked(),
                 )
             }),
@@ -125,7 +132,7 @@ impl Presence {
         })
     }
 
-    /// The lock is open now: a press may be taken (and is offered).
+    /// A press may be taken now (and is offered): see [`takes_presses`].
     pub(crate) fn lock_open(&self) -> bool {
         (self.now)().1
     }

@@ -177,10 +177,9 @@ impl Rig {
 /// "a stop was not confirmed", so the download was never said (win-30). The fence's part of the check is
 /// `unconfirmed_by`'s own test.
 pub(crate) fn presence_of(engine: &Arc<Engine<MemoryCredentials>>) -> Arc<Presence> {
-    use beebeeb_engine::app::lock_api::LockState;
     let (now, steps, stops) = (engine.clone(), engine.clone(), engine.clone());
     Presence::from_fns(
-        move || (Some(now.session_turn()), now.lock_state() == LockState::Open),
+        move || (Some(now.session_turn()), super::presence::takes_presses(now.lock_state())),
         move || steps.session_steps_asked(),
         move || {
             stops.accounts().accounts.lock().map_or(true, |accounts| {
