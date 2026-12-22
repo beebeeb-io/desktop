@@ -46,7 +46,7 @@ pub(super) struct Overview {
     pub(super) two_factor: Option<bool>,
     pub(super) name_from: Part,
     pub(super) plan_from: Part,
-    /// A part is missing because this read found no way to Beebeeb for it.
+    /// A part is missing because Beebeeb did not answer this read for it.
     pub(super) cut_off: bool,
 }
 
@@ -201,9 +201,8 @@ pub(super) const NOT_BOUND: &str = "Signing out is not available here yet. Nothi
 pub(super) fn overview_of(basics: AccountBasics, now: DateTime<Utc>) -> Overview {
     let from = |read: bool| if read { Part::Read } else { Part::Missing };
     let (name_from, plan_from) = (from(basics.display_name.is_ok()), from(basics.subscription.is_ok()));
-    let offline = Some(AccountCallError::Offline);
-    let cut_off =
-        basics.display_name.as_ref().err().copied() == offline || basics.subscription.as_ref().err().copied() == offline;
+    let missed = |failed: Option<&AccountCallError>| failed.is_some_and(|kind| kind.asks_again());
+    let cut_off = missed(basics.display_name.as_ref().err()) || missed(basics.subscription.as_ref().err());
     let two_factor = basics.profile.totp_enabled;
     let email = basics.profile.email;
     let name = basics.display_name.ok().flatten();

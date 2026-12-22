@@ -225,7 +225,7 @@ impl<C: CredentialStores + 'static> StatusPart<C> {
                 continue;
             }
             changed = true;
-            self.unreached = matches!(answer.result, Err(AccountCallError::Offline));
+            self.unreached = answer.result.as_ref().is_err_and(|kind| kind.asks_again());
             match answer.result {
                 Ok(stamped) if stamped.session == answer.made_for.0 => {
                     self.held = Some(Held {

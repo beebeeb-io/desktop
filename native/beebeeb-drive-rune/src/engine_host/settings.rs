@@ -571,7 +571,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                             if kind != AccountCallError::NotSignedIn {
                                 log(format!("settings: the storage location did not load ({kind})"));
                             }
-                            self.unreached = kind == AccountCallError::Offline;
+                            self.unreached = kind.asks_again();
                             // A read that failed is not a read: the next opening asks again.
                             self.forget_region();
                         }

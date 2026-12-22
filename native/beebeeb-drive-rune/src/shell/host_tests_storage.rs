@@ -185,12 +185,12 @@ fn an_answer_stamped_with_another_account_is_not_taken() {
     assert!(app.rt.state.storage_pending.is_none());
 }
 
-/// The engine reports a finished check that reached Beebeeb at `at` (unix seconds).
-fn a_check_finished(app: &mut App, at: i64) {
+/// Beebeeb answered the engine for the `answers`th time (its pull came back; the check it is part of may go on).
+fn beebeeb_answered(app: &mut App, answers: u64) {
     app.engine.set_inputs(TrayInputs {
         signed_in: true,
         engine: EngineState::Idle,
-        last_check: Some(at),
+        server_answers: answers,
         ..TrayInputs::default()
     });
     settle(&mut app.rt);
@@ -228,31 +228,43 @@ fn a_figure_missed_offline_is_read_once_beebeeb_was_reached() {
     assert_eq!(app.reads.load(Ordering::SeqCst), 1, "nothing asks again while nothing was reached");
 
     failing.store(false, Ordering::SeqCst);
-    a_check_finished(&mut app, 1_000);
+    beebeeb_answered(&mut app, 1);
     answered(&mut app.rt);
     assert_eq!(
         (app.rt.state.storage.used_bytes, app.rt.state.storage_known),
         (FIRST_USED, true)
     );
-    a_check_finished(&mut app, 1_030);
+    beebeeb_answered(&mut app, 2);
     assert_eq!(app.reads.load(Ordering::SeqCst), 2, "a figure that is held is not asked for");
 }
 
-/// Every check that finishes finds the figure still missing: the second round waits.
+/// Every answer finds the figure still missing: the second round waits.
 #[test]
-fn checks_close_together_ask_once() {
+fn answers_close_together_ask_once() {
     let (mut app, _failing) = started_without_a_figure(AccountCallError::Offline);
     for i in 0..5 {
-        a_check_finished(&mut app, 1_000 + i);
+        beebeeb_answered(&mut app, 1 + i);
         answered(&mut app.rt);
     }
     assert_eq!(app.reads.load(Ordering::SeqCst), 2, "one round, then the wait");
 }
 
+/// A gateway that says Beebeeb is away is no refusal, nor is a session step that held the session for a moment.
+#[test]
+fn a_figure_missed_behind_a_gateway_is_read_once_beebeeb_was_reached() {
+    for kind in [AccountCallError::Unavailable, AccountCallError::NotSignedIn] {
+        let (mut app, failing) = started_without_a_figure(kind);
+        failing.store(false, Ordering::SeqCst);
+        beebeeb_answered(&mut app, 1);
+        answered(&mut app.rt);
+        assert!(app.rt.state.storage_known, "{kind:?}");
+    }
+}
+
 #[test]
 fn a_figure_beebeeb_refused_is_not_asked_for_again() {
     let (mut app, _failing) = started_without_a_figure(AccountCallError::ServerError);
-    a_check_finished(&mut app, 1_000);
+    beebeeb_answered(&mut app, 1);
     answered(&mut app.rt);
     assert_eq!(app.reads.load(Ordering::SeqCst), 1);
 }

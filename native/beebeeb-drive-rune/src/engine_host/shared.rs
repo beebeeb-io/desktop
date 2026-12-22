@@ -283,7 +283,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 // Only an answer makes the lists fresh: after a failed read they are old, and the next opening reads
                 // again.
                 self.read_at = result.is_ok().then(Instant::now);
-                self.unreached = matches!(result, Err(AccountCallError::Offline));
+                self.unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 match result {
                     // Read for a session that is gone: dropped, never drawn.
                     Ok(overview) if overview.session != now => {}

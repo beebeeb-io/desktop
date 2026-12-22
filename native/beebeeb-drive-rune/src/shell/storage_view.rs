@@ -113,7 +113,7 @@ pub fn poll(s: &mut State) -> bool {
     let figure = match answer {
         Ok(figure) => figure,
         Err(kind) => {
-            s.storage_refused = kind != AccountCallError::Offline;
+            s.storage_refused = !kind.asks_again();
             return false;
         }
     };

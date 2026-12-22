@@ -326,7 +326,7 @@ impl<E: DevicesEngine> DeviceCalls<E> {
     }
 
     fn take_read(&mut self, read: Result<BackupDevices, DevicesRefused>) {
-        self.unreached = matches!(read, Err(DevicesRefused::Call(AccountCallError::Offline)));
+        self.unreached = matches!(&read, Err(DevicesRefused::Call(kind)) if kind.asks_again());
         match read {
             Ok(read) => {
                 let today = chrono::Local::now().date_naive();

@@ -35,6 +35,10 @@ pub enum AccountCallError {
     Offline,
     /// Beebeeb no longer accepts this session (it answered 401).
     SessionEnded,
+    /// Beebeeb was not there to answer, though something in between did: a gateway's 502, 503 or 504
+    /// (`password::is_gateway_down`), or a 429 (too many at once). Said as an error, and asked again
+    /// ([`Self::asks_again`]).
+    Unavailable,
     /// Beebeeb answered with an error.
     ServerError,
     /// Beebeeb's answer did not read as the expected shape.
@@ -48,8 +52,19 @@ impl AccountCallError {
             Self::NotSignedIn => "not signed in",
             Self::Offline => "offline",
             Self::SessionEnded => "the session ended",
+            Self::Unavailable => "the server is not available",
             Self::ServerError => "the server answered with an error",
             Self::Unreadable => "the server's answer could not be read",
+        }
+    }
+
+    /// A read that failed this way got no answer about what it asked: a host asks it again once Beebeeb was reached.
+    /// `NotSignedIn` is one while the session is open (a session step held it for a moment). A session that ended, a
+    /// refusal and an answer that does not read are answers, and are not asked again.
+    pub fn asks_again(self) -> bool {
+        match self {
+            Self::NotSignedIn | Self::Offline | Self::Unavailable => true,
+            Self::SessionEnded | Self::ServerError | Self::Unreadable => false,
         }
     }
 }
@@ -270,8 +285,7 @@ pub(super) fn kind_of(error: &anyhow::Error) -> AccountCallError {
     for cause in error.chain() {
         if let Some(api) = cause.downcast_ref::<DesktopApiError>() {
             return match api {
-                DesktopApiError::HttpStatus { status, .. } if status.as_u16() == 401 => AccountCallError::SessionEnded,
-                DesktopApiError::HttpStatus { .. } => AccountCallError::ServerError,
+                DesktopApiError::HttpStatus { status, .. } => status_kind(status.as_u16()),
                 DesktopApiError::Transport(error) => transport_kind(error),
                 DesktopApiError::InvalidCountResponse => AccountCallError::Unreadable,
                 _ => AccountCallError::ServerError,
@@ -289,9 +303,39 @@ pub(super) fn kind_of(error: &anyhow::Error) -> AccountCallError {
 
 pub(super) fn transport_kind(error: &reqwest::Error) -> AccountCallError {
     match error.status() {
-        Some(status) if status.as_u16() == 401 => AccountCallError::SessionEnded,
-        Some(_) => AccountCallError::ServerError,
-        None if error.is_decode() || error.is_body() => AccountCallError::Unreadable,
+        Some(status) => status_kind(status.as_u16()),
+        // The body came in whole and is not the expected shape. A body cut off on the way is a lost connection.
+        None if std::error::Error::source(error).is_some_and(|why| why.is::<serde_json::Error>()) => {
+            AccountCallError::Unreadable
+        }
         None => AccountCallError::Offline,
+    }
+}
+
+/// The kind of an answer with an error status.
+pub(super) fn status_kind(status: u16) -> AccountCallError {
+    match status {
+        401 => AccountCallError::SessionEnded,
+        429 => AccountCallError::Unavailable,
+        _ if crate::signin::password::is_gateway_down(status) => AccountCallError::Unavailable,
+        _ => AccountCallError::ServerError,
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_question_beebeeb_did_not_answer_is_asked_again() {
+        for status in [429, 502, 503, 504] {
+            assert_eq!(status_kind(status), AccountCallError::Unavailable, "{status}");
+            assert!(status_kind(status).asks_again(), "{status}");
+        }
+        for status in [400, 401, 402, 403, 404, 409, 500] {
+            assert!(!status_kind(status).asks_again(), "{status}");
+        }
+        assert!(AccountCallError::Offline.asks_again());
+        assert!(!AccountCallError::Unreadable.asks_again());
     }
 }

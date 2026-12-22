@@ -120,7 +120,7 @@ pub struct Shell {
     /// `TrayInputs::changes`: a check that changed something, [`TrayInputs::read_again`]): Photos reads its library again, and the Files window the folder it shows
     /// ([`read_again_after_a_check`]).
     check_finished: bool,
-    /// The engine finished a check that reached Beebeeb since the last round of [`super::ask_again`].
+    /// Beebeeb answered the engine since the last round of [`super::ask_again`] (`TrayInputs::server_answers`).
     pub(super) reached: bool,
     /// When that round last asked for something.
     pub(super) asked_again: Option<std::time::Instant>,
@@ -289,6 +289,9 @@ impl Shell {
     pub fn refresh(&mut self) -> bool {
         let changed = self.app.apply(Event::Session(self.actions.session())) == Outcome::Changed;
         let inputs = self.actions.tray_inputs();
+        // Taken by itself: an answer alone moves nothing the b or the flyout shows.
+        let answers = inputs.server_answers;
+        self.reached |= std::mem::replace(&mut self.tray_inputs.server_answers, answers) != answers;
         if inputs != self.tray_inputs {
             // RC2-6b: not every check: on a large idle account the lists read after each one were 16 MB of state.db
             // every 30 s.
@@ -297,7 +300,6 @@ impl Shell {
                 ReadAgain::Folder => self.files_reread_due = true,
                 ReadAgain::Everything => self.check_finished = true,
             }
-            self.reached |= inputs.last_check.is_some() && inputs.last_check != self.tray_inputs.last_check;
             // The flyout reads the inputs themselves (counts), not only what the b shows.
             self.tray_inputs = inputs;
             self.flyout_behind = true;

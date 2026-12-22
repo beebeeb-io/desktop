@@ -261,7 +261,7 @@ impl<C: CredentialStores> EngineTrashSource<C> {
                 }
                 let again = std::mem::take(&mut self.again);
                 self.read_at = Some(Instant::now());
-                self.unreached = matches!(result, Err(AccountCallError::Offline));
+                self.unreached = result.as_ref().is_err_and(|kind| kind.asks_again());
                 match result {
                     // Made for a session that is gone: dropped, never drawn.
                     Ok((session, _)) if session != now => {}

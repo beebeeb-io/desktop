@@ -788,6 +788,9 @@ async fn run(
                         && let Ok(check) = tokio::time::timeout(PAUSED_SESSION_CHECK_TIMEOUT, api.session_check()).await
                     {
                         auth_health.note_api_answer(check.as_ref().err());
+                        if check.is_ok() {
+                            app.wake();
+                        }
                     }
                     continue;
                 }
@@ -899,6 +902,11 @@ async fn run(
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
                         // one; offline or a 5xx leaves it.
                         auth_health.note_tick(&tick);
+                        // The windows hear now that the server was reached (`SyncView::server_answers`), not after the
+                        // queue below, which can take hours.
+                        if tick.reached_server {
+                            app.wake();
+                        }
                         // Task 10 — surface freshly detected conflicts.
                         // The engine bridge already flipped status to
                         // Conflict; we own the UI side: open a window

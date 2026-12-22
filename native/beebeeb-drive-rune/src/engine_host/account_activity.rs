@@ -353,7 +353,10 @@ impl<C: CredentialStores + 'static> ActivityPart<C> {
                             log(format!("account: the activity did not answer ({})", error.words()));
                             self.read_at = None;
                             self.failed_for = Some(made_for.0);
-                            self.unreached = matches!(error, ActionError::Offline);
+                            self.unreached = matches!(
+                                error,
+                                ActionError::NotSignedIn | ActionError::Offline | ActionError::Unavailable
+                            );
                         }
                     }
                 }

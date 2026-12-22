@@ -342,7 +342,9 @@ fn failure(error: anyhow::Error) -> ThumbRefused {
         AccountCallError::SessionEnded => ThumbRefused::SessionEnded,
         AccountCallError::Offline => ThumbRefused::Offline,
         AccountCallError::NotSignedIn => ThumbRefused::NotSignedIn,
-        AccountCallError::ServerError | AccountCallError::Unreadable => ThumbRefused::Failed,
+        AccountCallError::Unavailable | AccountCallError::ServerError | AccountCallError::Unreadable => {
+            ThumbRefused::Failed
+        }
     }
 }
 

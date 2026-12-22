@@ -875,6 +875,12 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         let (GateState::Ready, Some(account)) = self.seen.clone() else {
             return false;
         };
+        // Asked now, whoever asks: the retry round (`ask_again`) does not ask it a second time.
+        match &ask {
+            Ask::Usage => self.usage_unreached = false,
+            Ask::Trash => self.trash_unreached = false,
+            _ => {}
+        }
         if self.jobs.is_none() {
             let (tx, rx) = mpsc::channel::<Job>();
             let (engine, platform, answers, pending, os) = (
@@ -1003,9 +1009,11 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
     }
 }
 
-/// The read found no way to Beebeeb (the engine's word for it), as against an answer that said no.
+/// The read got no answer from Beebeeb (`AccountCallError::asks_again`, by the engine's word for it), as against an
+/// answer that said no.
 fn no_way<T>(read: &Result<T, String>) -> bool {
-    matches!(read, Err(kind) if kind == AccountCallError::Offline.words())
+    use AccountCallError::{NotSignedIn, Offline, Unavailable};
+    matches!(read, Err(said) if [NotSignedIn, Offline, Unavailable].iter().any(|kind| said == kind.words()))
 }
 
 /// The Mac's row for a kind the insights name (`reads::kind_name`): each kind its own glyph and title. Only the true
@@ -1526,10 +1534,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             return false;
         }
         let mut asked = self.previews.ask_again();
-        if std::mem::take(&mut self.usage_unreached) {
+        if self.usage_unreached {
             asked |= self.send(Ask::Usage);
         }
-        if std::mem::take(&mut self.trash_unreached) {
+        if self.trash_unreached {
             asked |= self.send(Ask::Trash);
         }
         if !self.insights_reading && matches!(&self.insights, Insights::Failed(why) if why == INSIGHTS_OFFLINE) {

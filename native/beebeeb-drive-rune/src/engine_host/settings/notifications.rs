@@ -879,7 +879,7 @@ impl<C: CredentialStores + 'static> NotificationsPart<C> {
                             // of date"; only a read the person asked for says it failed too.
                             self.stale = unconfirmed;
                             self.checking = None;
-                            self.unreached = kind == AccountCallError::Offline;
+                            self.unreached = kind.asks_again();
                             if !unconfirmed || self.loud {
                                 *toast = Some(NOT_LOADED);
                             }

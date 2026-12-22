@@ -448,7 +448,7 @@ impl<C: CredentialStores + 'static> PasskeyCalls<C> {
                 if !self.is_now(&pressed) {
                     return;
                 }
-                self.unreached = matches!(result, Err(PasskeyProblem::Offline));
+                self.unreached = matches!(result, Err(PasskeyProblem::Offline | PasskeyProblem::RateLimited));
                 match result {
                     Ok(stamped) if stamped.session == pressed.0 => {
                         self.held = Some(Held {
