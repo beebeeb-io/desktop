@@ -36,8 +36,9 @@ pub struct UnsentChange {
     pub path: String,
     /// A backup of a folder on this computer (LD-0113), not a change in the sync folder.
     pub backup: bool,
-    /// Why it is not sent, as the summary groups it: `waiting`, `waiting_for_folder`, `gave_up`, `not_marked_synced`, or
-    /// the pause reason (`PAUSE_REASON_LABELS`, anything else as `other`).
+    /// Why it is not sent, as the summary groups it: `waiting`, `waiting_for_folder`, `gave_up`, `folder_in_trash`
+    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `not_marked_synced`, or the
+    /// pause reason (`PAUSE_REASON_LABELS`, anything else as `other`).
     pub group: String,
     /// Unix seconds it was queued (for `not_marked_synced`, when it was held for review; 0 = not recorded).
     pub queued_at: i64,
@@ -154,6 +155,8 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
              SELECT q.op_id, q.file_id, q.kind, q.metadata_json, q.origin,
                     COALESCE(q.source_path, f.path, q.target_path, ''),
                     CASE WHEN q.paused_reason IS NOT NULL THEN 'paused:' || q.paused_reason
+                         WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_PARENT_TRASHED}'
+                             THEN 'folder_in_trash'
                          WHEN q.attempts >= q.max_attempts THEN 'gave_up'
                          {held_folder_case}
                          ELSE 'waiting' END,

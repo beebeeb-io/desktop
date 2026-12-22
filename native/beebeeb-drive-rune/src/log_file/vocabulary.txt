@@ -1150,6 +1150,7 @@ session
 session_id
 session_moved
 sessions
+sessions_own
 set
 setting
 settings
@@ -1257,6 +1258,7 @@ sweep
 switch
 switched
 switcher
+switches
 symlink
 sync
 sync-root
