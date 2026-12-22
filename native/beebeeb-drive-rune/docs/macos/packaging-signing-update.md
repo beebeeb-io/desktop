@@ -36,7 +36,7 @@ source `packaging/macos/FileProviderBridge.m` is C3's.
 | artefact | where | notes |
 |---|---|---|
 | entitlements | `packaging/macos/entitlements.plist` | see the table below |
-| app icon | `packaging/macos/icon.icns` | the bundle icon |
+| app icon | `packaging/macos/icon.icns` | the bundle icon; rebuild with `scripts/macos/make-app-icon.sh` from core's `brand/logo-mark.svg` |
 | menu-bar icon | `packaging/macos/tray-template@2x.png` (and the 1× file) | a template image: macOS tints it (`iconAsTemplate: true`) |
 | File Provider extension | `Contents/PlugIns/BeebeebFileProvider.appex` | built by `scripts/build-fileprovider-extension.sh`; bundle id `io.beebeeb.app.FileProvider`; its own entitlements in `BeebeebFileProvider/BeebeebFileProvider.entitlements` |
 | extension control helper | `Contents/MacOS/BeebeebFileProviderCtl` | built by the same script |
