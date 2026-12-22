@@ -65,10 +65,12 @@ pub fn view(ui: &Ui, name: &str, update: Option<&UpdateNotice>, cx: &mut Cx<Stat
         Screen::PasswordChanged => view_recover::password_changed(&mut k, &t),
         Screen::Create(step) => super::view_create::view(ui, *step, &mut k, &t),
     };
-    // M11: signed out, this window is all there is. Only on the screens where nothing is under way, so a restart
-    // loses nothing typed. No frame draws it: the kit's banner and button under the column.
-    let resting = matches!(ui.screen, Screen::Welcome | Screen::SignIn | Screen::ContinueAs(_))
+    // M11: signed out, or with a closed vault, this window is all there is. Only on the screens where nothing is under
+    // way, so a restart breaks off no sign-in. No frame draws it: the kit's banner and button under the column.
+    let closed_vault = ui.screen == Screen::UnlockVault && ui.lock_level() == Some(super::lock::Level::Vault);
+    let resting = (closed_vault || matches!(ui.screen, Screen::Welcome | Screen::SignIn | Screen::ContinueAs(_)))
         && !ui.busy
+        && !ui.unlocking()
         && !ui.passkey_waiting();
     let column = match update.filter(|_| resting) {
         Some(update) => column.child(update_block(update, &mut k, &t)),

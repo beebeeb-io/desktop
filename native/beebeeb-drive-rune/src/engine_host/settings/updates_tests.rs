@@ -179,7 +179,7 @@ impl Rig {
 pub(crate) fn presence_of(engine: &Arc<Engine<MemoryCredentials>>) -> Arc<Presence> {
     let (now, steps, stops) = (engine.clone(), engine.clone(), engine.clone());
     Presence::from_fns(
-        move || (Some(now.session_turn()), super::presence::takes_presses(now.lock_state(), now.view().session_ended)),
+        move || (Some(now.session_turn()), super::presence::takes_presses(now.lock_state())),
         move || steps.session_steps_asked(),
         move || {
             stops.accounts().accounts.lock().map_or(true, |accounts| {

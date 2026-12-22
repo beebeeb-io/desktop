@@ -1,6 +1,6 @@
 //! About's updates: whether the person who pressed "Restart to update" is still the one in front of Beebeeb
 //! ([`Presence`]). The press runs on by itself (download, check, hand-off), and the person may lock Beebeeb, sign out,
-//! or walk away meanwhile: the hand-off only runs for the session the press was taken in, with its lock open.
+//! or walk away meanwhile: the hand-off only runs for the session the press was taken in, never behind a locked screen.
 //!
 //! The mark is the engine's session turn (`Engine::session_turn`, read in the engine at this head): it moves on at a
 //! screen lock (by hand or away), a vault lock, a session the server ended, a sign-out, and every sign-in write
@@ -28,16 +28,12 @@ use super::*;
 /// were asked so far.
 type Now = Box<dyn Fn() -> (Option<SessionGeneration>, bool, u64) + Send + Sync>;
 
-/// Whether a press may be taken under this lock: open, or nobody signed in. Signed out, a person can still update (a
-/// build that breaks sign-in is repaired that way), and a sign-in after the press moves the turn, so the hand-off
-/// waits. A session the server ended (`ended`) closed the vault by itself and only a sign-in opens it: as signed out.
-/// A screen or vault the person locked takes none.
-pub(super) fn takes_presses(lock: LockState, ended: bool) -> bool {
-    match lock {
-        LockState::Open | LockState::SignedOut => true,
-        LockState::VaultClosed => ended,
-        LockState::ScreenLocked => false,
-    }
+/// Whether a press may be taken under this lock. Signed out, a person can still update (a build that breaks sign-in is
+/// repaired that way), and a sign-in after the press moves the turn, so the hand-off waits. A closed vault is the same:
+/// only a password the server accepts opens it, and its screen has no way to Settings or to a sign-out (after a restart
+/// it also no longer says that the server ended the session). A locked screen takes none.
+pub(super) fn takes_presses(lock: LockState) -> bool {
+    lock != LockState::ScreenLocked
 }
 
 /// What a press was taken in: the session turn, and the count of session-ending steps asked at that moment.
@@ -80,7 +76,7 @@ impl Presence {
             now: Box::new(move || {
                 (
                     Some(engine.session_turn()),
-                    takes_presses(engine.lock_state(), engine.view().session_ended),
+                    takes_presses(engine.lock_state()),
                     engine.session_steps_asked(),
                 )
             }),
