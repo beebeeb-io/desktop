@@ -27,6 +27,7 @@ tokio::task_local! {
     pub static CONFIG_DIR_OVERRIDE: PathBuf;
 }
 
+mod backup_accounts;
 mod error;
 mod lock;
 mod paths;
@@ -41,6 +42,7 @@ mod tests;
 #[cfg(test)]
 mod write_pin_tests;
 
+pub use backup_accounts::AccountBackups;
 pub use error::ConfigError;
 pub use lock::{HeldConfig, UpdateError};
 pub use paths::{default_sync_root_suggestion, ensure_directory};

@@ -342,10 +342,10 @@ fn settings_now() -> DesktopConfig {
     DesktopConfig::load_for(&TEST).unwrap()
 }
 
-/// The account's entries in desktop.toml (its chosen backup folders and their switches, its address) go with its data:
-/// B's start leaves nothing of A's there, and every entry of B's own stays.
+/// The account's vault ids and address in desktop.toml go with its data; its chosen backup folders and their switches
+/// stay, tagged as its own (S13: it finds them on again), and every entry of B's own stays.
 #[test]
-fn the_first_accounts_entries_in_the_settings_file_go_with_its_data() {
+fn the_first_accounts_folder_backups_stay_when_its_data_goes() {
     let a = Identity::new(Some("user-w27-settings-a"), Some("w27-settings-a@example.eu"));
     let b = Identity::new(Some("user-w27-settings-b"), Some("w27-settings-b@example.eu"));
     let pc = Pc::new();
@@ -365,10 +365,11 @@ fn the_first_accounts_entries_in_the_settings_file_go_with_its_data() {
 
     let config = settings_now();
     let names: Vec<&str> = config.backup_chosen_folders.iter().map(|f| f.name.as_str()).collect();
-    assert!(!names.contains(&"w27-a-photos"), "A's chosen folder is still in desktop.toml: {names:?}");
+    assert!(names.contains(&"w27-a-photos"), "A's chosen folder stays in desktop.toml: {names:?}");
     assert!(names.contains(&"w27-b-music"), "B's own chosen folder stays: {names:?}");
-    assert!(!config.known_folder_backup.iter().any(|key| key == "custom:w27-a-photos"), "A's switch stays");
-    assert!(config.known_folder_backup.iter().any(|key| key == "custom:w27-b-music"), "B's switch stays");
+    assert!(config.backup_enabled_for(Some(&a), "custom:w27-a-photos"), "A's switch stays");
+    assert!(config.backup_enabled_for(Some(&b), "custom:w27-b-music"), "B's switch stays");
+    assert!(!config.backup_enabled_for(Some(&b), "custom:w27-a-photos"), "A's switch is not B's");
     assert_ne!(config.last_signed_in_email.as_deref(), Some("w27-settings-a@example.eu"), "A's address stays");
 }
 
@@ -535,7 +536,7 @@ mod account_switch_order {
         assert_eq!(pc.engine.vault().vault_key_owner().unwrap(), a.user_id.clone(), "A's key stays");
     }
 
-    /// A clean switch forgets A's settings, A's pins and A's key, and only A's: C's pins stay.
+    /// A clean switch forgets A's pins and A's key, and only A's: C's pins stay. A's folder backups stay.
     #[test]
     fn a_clean_switch_forgets_only_the_first_accounts_rows_and_its_key() {
         let a = Identity::new(Some("user-dc014-clean-a"), Some("dc014-clean-a@example.eu"));
@@ -546,7 +547,7 @@ mod account_switch_order {
         assert_eq!(start_with(&pc, &port), Err(SyncStartRefused::RegistrationFailed { code: Some(CODE) }));
 
         assert_eq!(pc.db().owner().unwrap(), Some(other()));
-        assert!(!a_photos_in_settings(&a), "A's settings go");
+        assert!(a_photos_in_settings(&a), "A's chosen folder stays, tagged as its own (S13)");
         assert_eq!(pins_of(&pc, a.user_id.as_deref().unwrap()), Vec::<String>::new(), "A's pins go");
         assert_eq!(pins_of(&pc, C_ID).len(), 3, "another account's pins stay");
         assert_eq!(pc.engine.vault().vault_key_owner().unwrap(), None, "A's key goes, last");

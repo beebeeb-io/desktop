@@ -7,7 +7,8 @@
 //! place, so the binding refuses B as it always did. The order: the folder's items (through the port), the files the
 //! rows point at, then the one transaction that clears every row and the owner record.
 //!
-//! Only after that transaction (dc-014): the account's entries in desktop.toml ([`forget_in_settings`]), its share
+//! Only after that transaction (dc-014): the account's entries in desktop.toml ([`forget_in_settings`]; its folder
+//! backups stay, tagged as its own), its share
 //! pins and guide mark (that account's alone, never another's) and its vault key, if B's sign-in left it. A clear
 //! that fails leaves every one of them as it was, and B is refused with words.
 //!
@@ -56,7 +57,7 @@ use std::path::{Path, PathBuf};
 
 use super::{CredentialStores, Engine, LocalState};
 use crate::account::SessionTransition;
-use crate::account_binding::{DiscardAsk, DiscardDone, DiscardRefused, Identity, canonical_email};
+use crate::account_binding::{DiscardAsk, DiscardDone, DiscardRefused, Identity, canonical_email, same_account};
 use crate::config::DesktopConfig;
 use crate::keychain::{AuthSecretStore, AuthVault, LockFlag};
 use crate::signin::gate::GateState;
@@ -73,6 +74,62 @@ const ITS_CHANGES_STAY: &str = "its changes stay in the folder";
 const ITS_FOLDERS_STAY: &str = "its new folders stay";
 
 impl<C: CredentialStores> Engine<C> {
+    /// Step 7's part, first (S13): a folder backup an older version switched on has no owner. It goes to the account
+    /// the local data is bound to; with no owner and no local data nobody can be told, and it is dropped. Both before
+    /// the binding records the session's account as the owner. Data whose owner cannot be told or compared keeps it
+    /// unowned, backing up nothing: the binding refuses that start, or (an owner and a session both known by the same
+    /// email alone) a later start that knows the id settles it. A settings file that cannot be written refuses the
+    /// start when the binding would go on to record another account than the one the switches are for.
+    pub(super) fn settle_older_backup_settings(
+        &self,
+        data: &LocalState,
+        session: &Identity,
+    ) -> Result<(), super::SyncStartRefused> {
+        let owner = data
+            .db
+            .owner()
+            .map_err(|_| super::SyncStartRefused::Other)?
+            .filter(Identity::is_known);
+        // Whose they are, and whether that is the session's own account. `None`: drop them.
+        let (to, sessions_own) = match owner {
+            Some(owner) if owner.user_id.is_some() => {
+                let own = same_account(&owner, session) == Some(true);
+                (Some(owner), own)
+            }
+            Some(owner) if same_account(&owner, session) == Some(true) && session.user_id.is_some() => {
+                (Some(session.clone()), true)
+            }
+            Some(_) => return Ok(()),
+            None if data.db.has_account_data().map_err(|_| super::SyncStartRefused::Other)? => return Ok(()),
+            None => (None, false),
+        };
+        let written = DesktopConfig::path_for(self.identity).and_then(|path| {
+            DesktopConfig::update_at(&path, |config| {
+                let unowned = config.has_unowned_backups();
+                if unowned {
+                    config.settle_unowned_backups(to.as_ref());
+                }
+                (unowned, unowned)
+            })
+        });
+        match written {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                let kept = to.is_some();
+                tracing::info!(kept, "backup: switches from an older version were settled");
+                Ok(())
+            }
+            Err(_) => {
+                tracing::warn!(sessions_own, "backup: switches from an older version were not settled");
+                if sessions_own {
+                    Ok(())
+                } else {
+                    Err(super::SyncStartRefused::Other)
+                }
+            }
+        }
+    }
+
     /// Step 7's part: see the module. A no-op unless `data` is recorded as another account's by user id. Best effort in
     /// the sense that a failure changes nothing the binding reads: the start then refuses as before. `Some` when it
     /// stopped at files of the previous account that a person can answer for: one that may hold bytes never sent
@@ -274,9 +331,9 @@ impl<C: CredentialStores> Engine<C> {
         }
     }
 
-    /// The account's entries in desktop.toml go with its data: its chosen backup folders and their switches, its
-    /// selective-sync ids and the address the sign-in form prefills (see [`forget_in_settings`]). After the owner
-    /// record went (dc-014), so a clear that fails leaves A's settings untouched.
+    /// The account's entries in desktop.toml that go with its data: its selective-sync ids and the address the sign-in
+    /// form prefills (see [`forget_in_settings`]).
+    /// After the owner record went (dc-014), so a clear that fails leaves A's settings untouched.
     fn forget_its_settings(&self, previous: &Identity) -> Result<(), &'static str> {
         let path = DesktopConfig::path_for(self.identity).map_err(|_| "the settings stay")?;
         DesktopConfig::update_at(&path, |config| {
@@ -287,23 +344,11 @@ impl<C: CredentialStores> Engine<C> {
     }
 }
 
-/// `previous`'s entries out of `config`: the chosen backup folders tagged with its id (and the `custom:<name>` switch
-/// of each), the selective-sync ids (folder ids of its vault, meaningless for another account), and the prefilled
-/// address when it is its own. Another account's entries and untagged ones stay. Whether anything changed.
+/// `previous`'s entries out of `config`: the selective-sync ids (folder ids of its vault, meaningless for another
+/// account), and the prefilled address when it is its own. Its folder backups stay: they carry its tag, only it sees
+/// them, and it finds them on again when it signs in (S13). Whether anything changed.
 fn forget_in_settings(config: &mut DesktopConfig, previous: &Identity) -> bool {
     let mut changed = false;
-    let mut gone = Vec::new();
-    config.backup_chosen_folders.retain(|folder| {
-        let its = crate::app::bindings::backup_folders::is_owners(folder, Some(previous));
-        if its {
-            gone.push(format!("custom:{}", folder.name));
-        }
-        changed |= its;
-        !its
-    });
-    let switches = config.known_folder_backup.len();
-    config.known_folder_backup.retain(|key| !gone.contains(key));
-    changed |= config.known_folder_backup.len() != switches;
     if config.excluded_folder_ids.take().is_some() {
         changed = true;
     }

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{CredentialStores, Engine, LocalStateRefused};
-use crate::app::bindings::backup_folders::switch_on_refusal;
+use crate::app::bindings::backup_folders::{owner_tag, switch_on_refusal};
 use crate::backup::kfm::{self, KnownFolderPaths, SourceResolution};
 use crate::backup::sources::ChosenFolder;
 use crate::config::{DesktopConfig, KnownFolderSource};
@@ -315,6 +315,9 @@ impl<C: CredentialStores> Engine<C> {
         let config = DesktopConfig::load_for(self.identity).map_err(|_| BackupsError::Settings)?;
         // This account's chosen folders alone (P3-8).
         let chosen = self.chosen_folders_seen(handle.as_ref(), &config.backup_chosen_folders);
+        // This account's switches and answers alone (S13).
+        let asker = self.switch_asker(handle.as_ref());
+        let on = config.backup_keys_for(asker.as_ref());
         // The handle goes before anything is counted.
         let state = match handle {
             Some(handle) => handle
@@ -323,22 +326,23 @@ impl<C: CredentialStores> Engine<C> {
             None => StateRead::default(),
         };
         let mut overview = overview_from(
-            &config.known_folder_backup,
-            &config.known_folder_source,
+            &on,
+            &config.backup_sources_chosen_for(asker.as_ref()),
             &state,
             kfm::known_folder_paths,
             count,
         );
         overview
             .folders
-            .extend(chosen_rows(&chosen, &config.known_folder_backup, &state, count));
+            .extend(chosen_rows(&chosen, &on, &state, count));
         Ok(overview)
     }
 
     /// Start or stop backing up one known folder, or a folder the person chose ("Back up again" after its stop).
     /// Never runs a pass here: the runner's scheduler sees the change on its next tick. Switching off deletes nothing
     /// in Beebeeb. Refused, with nothing written, unless the local state is the signed-in account's or nothing has
-    /// synced on this computer yet. BLOCKS: a worker's.
+    /// synced on this computer yet, and for a known folder while the account's user id is not known (its switch is
+    /// that account's, S13). BLOCKS: a worker's.
     pub fn set_backup_folder(&self, key: &str, on: bool) -> Result<(), BackupsError> {
         // A chosen folder of this account's alone (P3-8).
         let chosen = || self.chosen_key_seen(key);
@@ -356,6 +360,10 @@ impl<C: CredentialStores> Engine<C> {
         }
         let identity = self.identity;
         let asker = self.switch_asker(handle.as_ref());
+        // A known folder's switch is this account's: without its user id nothing is read as its or written (S13).
+        if known_folder_by_key(key).is_some() && asker.as_ref().and_then(owner_tag).is_none() {
+            return Err(BackupsError::Refused(LocalStateRefused::IdentityUnknown));
+        }
         switch_in_order(
             on,
             || {
@@ -364,9 +372,9 @@ impl<C: CredentialStores> Engine<C> {
                     if on && switch_on_refusal(config, key, asker.as_ref()).is_some() {
                         return (false, Err(BackupsError::Nested));
                     }
-                    let was = config.known_folder_enabled(key);
-                    config.set_known_folder(key, on);
-                    (was != on, Ok(was))
+                    let was = config.backup_enabled_for(asker.as_ref(), key);
+                    let changed = config.set_backup_for(asker.as_ref(), key, on);
+                    (changed, Ok(was))
                 })
                 .map_err(|_| BackupsError::Settings)?
             },
@@ -379,7 +387,7 @@ impl<C: CredentialStores> Engine<C> {
             |was| {
                 // Best effort: the switch must read as it did before, not half done.
                 if DesktopConfig::update_for(identity, |config| {
-                    config.set_known_folder(key, was);
+                    config.set_backup_for(asker.as_ref(), key, was);
                     (true, ())
                 })
                 .is_err()

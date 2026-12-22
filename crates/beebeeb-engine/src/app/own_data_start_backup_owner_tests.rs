@@ -185,3 +185,105 @@ fn a_switch_is_refused_while_the_account_id_is_not_known() {
         assert_eq!(settings_text(), before, "nothing is written");
     });
 }
+
+/// The keys the runner's own source function passes for the local data in `pc`, the known folders at invented places.
+fn passed(pc: &Pc) -> Vec<String> {
+    let base = pc.temp.path().join("Home");
+    let config = DesktopConfig::load_for(&TEST).unwrap();
+    let db = pc.db();
+    let paths = |key: &str| crate::backup::kfm::KnownFolderPaths {
+        default: Some(base.join(key)),
+        current: Some(base.join(key)),
+    };
+    crate::backup::sources_for_database(&db, &config, Some(&db), None, paths)
+        .iter()
+        .map(|source| source.category.key())
+        .collect()
+}
+
+#[test]
+fn the_runner_passes_the_bound_accounts_folders_alone() {
+    with_own_settings(|| {
+        let pc = Pc::new();
+        a_signed_out(&pc, &owner());
+        pc.sign_in(&owner());
+        pc.engine.set_backup_folder("documents", true).unwrap();
+        assert_eq!(passed(&pc), ["documents"]);
+        let watched = |pc: &Pc| DesktopConfig::load_for(&TEST).unwrap().backup_keys_of(&pc.db());
+        assert_eq!(watched(&pc), ["documents"]);
+
+        pc.sign_in(&other());
+        starts(&pc);
+        assert!(passed(&pc).is_empty(), "B's passes read nothing");
+        assert!(watched(&pc).is_empty());
+        assert!(crate::backup::own_backups(&TEST, &pc.db()).unwrap().folders.is_empty());
+
+        pc.sign_in(&owner());
+        starts(&pc);
+        assert_eq!(passed(&pc), ["documents"]);
+        let text = settings_text();
+        let table = &text[text.find("[backup_accounts").expect("the account's table")..];
+        assert!(!table.contains("user-owner") && !table.contains('@'), "{table}");
+    });
+}
+
+/// Data with no recorded owner, waiting for the ownership proof: the older switch stays unowned and the start is
+/// refused; once the data is recorded as an account's (the proof's adoption), that account's start takes it.
+#[test]
+fn an_older_switch_waits_while_the_local_data_has_no_owner() {
+    with_own_settings(|| {
+        let pc = Pc::new();
+        a_signed_out(&pc, &owner());
+        rusqlite::Connection::open(pc.state_db())
+            .unwrap()
+            .execute("DELETE FROM sync_state WHERE key LIKE '%owner%'", [])
+            .unwrap();
+        assert_eq!(pc.db().owner().unwrap(), None);
+        an_older_version_left_documents_on();
+        let before = settings_text();
+        pc.sign_in(&other());
+        let port = SwitchPort::new(Removal::Works);
+        assert_eq!(start_with(&pc, &port), Err(SyncStartRefused::OtherAccountsData));
+        assert_eq!(settings_text(), before, "nobody's yet, and not dropped");
+        assert!(passed(&pc).is_empty());
+
+        pc.db().set_owner(&owner()).unwrap();
+        pc.sign_in(&owner());
+        starts(&pc);
+        assert!(is_on(&pc, "documents"));
+    });
+}
+
+/// An owner recorded by an email alone: the same address takes the switch; another is refused and gets nothing.
+#[test]
+fn an_older_switch_follows_an_owner_recorded_by_email_alone() {
+    with_own_settings(|| {
+        let pc = Pc::new();
+        a_signed_out(&pc, &Identity::new(None, Some("owner@example.eu")));
+        an_older_version_left_documents_on();
+        pc.sign_in(&other());
+        let port = SwitchPort::new(Removal::Works);
+        assert_eq!(start_with(&pc, &port), Err(SyncStartRefused::OtherAccountsData));
+        assert!(passed(&pc).is_empty());
+
+        pc.sign_in(&owner());
+        starts(&pc);
+        assert!(is_on(&pc, "documents"));
+    });
+}
+
+/// A settings file that cannot be read or written: no start records an account the switches may not be for.
+#[test]
+fn a_start_is_refused_when_older_switches_cannot_be_settled_before_a_new_owner() {
+    with_own_settings(|| {
+        let pc = Pc::new();
+        std::fs::write(DesktopConfig::path_for(&TEST).unwrap(), "not = [toml").unwrap();
+        pc.sign_in(&other());
+        let port = SwitchPort::new(Removal::Works);
+        assert_eq!(start_with(&pc, &port), Err(SyncStartRefused::Other));
+        assert_eq!(pc.db().owner().unwrap(), None, "nothing was bound");
+
+        a_signed_out(&pc, &other());
+        starts(&pc);
+    });
+}
