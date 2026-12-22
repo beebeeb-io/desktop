@@ -106,13 +106,18 @@ impl PassInvites {
 
 #[derive(Default)]
 struct Batch {
-    rows: HashMap<String, Value>,
+    /// The parent of each row, by id: all that [`Batch::shared_root`] reads of it. The rows themselves are held once.
+    parents: HashMap<String, Option<String>>,
     custody: HashMap<String, Option<Custody>>,
     /// Typed per-folder failures, so a batch asks once per folder whether its
     /// custody is usable instead of once per row.
     failures: HashMap<String, SharedFolderKeyError>,
     inventory: HashMap<String, HashMap<String, Value>>,
     invites: Option<Vec<Value>>,
+}
+
+fn parent_of(row: &Value) -> Option<String> {
+    row["parent_id"].as_str().map(str::to_string)
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -606,19 +611,19 @@ impl Batch {
             if self.custody.get(&id).is_some_and(Option::is_some) {
                 return Ok(Some(id));
             }
-            if !self.rows.contains_key(&id) {
+            if !self.parents.contains_key(&id) {
                 scope.check()?;
                 let parent = scope.api.get_file(&id).await;
                 scope.check()?;
                 match parent {
                     Ok(parent) => {
-                        self.rows.insert(id.clone(), parent);
+                        self.parents.insert(id.clone(), parent_of(&parent));
                     }
                     Err(e) if missing(&e) => return Ok(None),
                     Err(e) => return Err(e),
                 }
             }
-            next = self.rows[&id]["parent_id"].as_str().map(str::to_string);
+            next = self.parents[&id].clone();
         }
         Ok(None)
     }
@@ -705,11 +710,7 @@ impl crate::engine_bridge::EngineBridge {
         let scope = self.owner_key_scope();
         scope.check()?;
         let dirty = self.db().dirty_shared_index_roots()?;
-        let pending = self
-            .db()
-            .list_owned_key_records()?
-            .iter()
-            .any(|r| r.pending_owner_wrap.is_some() && r.blocked_fingerprint.is_none());
+        let pending = self.db().has_pending_owner_wrap()?;
         if (pending || !dirty.is_empty()) && self.db().claim_owned_key_maintenance(now)? {
             let _ = self.retry_owner_adoptions().await;
             scope.check()?;
@@ -765,14 +766,15 @@ impl crate::engine_bridge::EngineBridge {
     }
 
     pub async fn prepare_owned_rows(&self, rows: &[Value]) -> anyhow::Result<Vec<PreparedOwnedRow>> {
-        self.prepare_owned_rows_reporting(rows, &mut |_| {}).await
+        self.prepare_owned_rows_reporting(rows.to_vec(), &mut |_| {}).await
     }
 
     /// RE-a: [`Self::prepare_owned_rows`], telling `progress` how many rows are done before each row (the first
-    /// listing's bar and log; the caller decides how often it reports).
+    /// listing's bar and log; the caller decides how often it reports). It takes the rows: a whole list is a few GB on a
+    /// large account, so each row moves into its prepared one and is never copied.
     pub async fn prepare_owned_rows_reporting(
         &self,
-        rows: &[Value],
+        rows: Vec<Value>,
         progress: &mut (dyn FnMut(usize) + Send),
     ) -> anyhow::Result<Vec<PreparedOwnedRow>> {
         let scope = self.owner_key_scope();
@@ -780,21 +782,21 @@ impl crate::engine_bridge::EngineBridge {
         let mut batch = Batch::default();
         // Loaded once per pass, and only when a request row actually needs it.
         let mut requests: Option<RequestKeys> = None;
-        for row in rows {
+        for row in &rows {
             if let Some(id) = row["id"].as_str() {
-                batch.rows.insert(id.to_string(), row.clone());
+                batch.parents.insert(id.to_string(), parent_of(row));
             }
         }
         let mut prepared = Vec::with_capacity(rows.len());
         let mut pending = PendingRecords::new(self.db());
-        for (done, input) in rows.iter().enumerate() {
+        for (done, mut row) in rows.into_iter().enumerate() {
             progress(done);
             scope.check()?;
-            let Some(id) = input["id"].as_str().filter(|s| !s.is_empty()) else {
+            let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else {
                 continue;
             };
+            let id = id.as_str();
             let old = pending.get(self.db(), id)?;
-            let mut row = input.clone();
             let mut record = old.clone().unwrap_or_else(|| OwnedKeyRecord {
                 file_id: id.to_string(),
                 ..Default::default()
@@ -804,32 +806,33 @@ impl crate::engine_bridge::EngineBridge {
             let class = class_of(id).ok();
             let is_foreign = class == Some(ItemClass::Foreign);
             let known_foreign = is_foreign;
-            let text = input["name_encrypted"].as_str();
+            let text = row["name_encrypted"].as_str();
+            let has_name = text.is_some();
             let derived_readable =
                 text.is_some_and(|text| beebeeb_core::encrypt::decrypt_name_metadata(&master, id, text).is_ok());
-            let sparse = text.is_none() && input["name"].is_null() && input["path"].is_null();
+            let sparse = !has_name && row["name"].is_null() && row["path"].is_null();
             // An owner row never needs the canonical listing for its key. A
             // foreign row does when the event carries no envelope and none is
             // persisted yet: the L8 frame lives on the item detail.
             let needs_envelope = is_foreign
                 && text.is_some_and(|text| text.starts_with('{'))
                 && record.owner_wrap.is_none()
-                && input.get("owner_wrapped_file_key").is_none();
-            if sparse || needs_envelope || (!derived_readable && !known_foreign && text.is_some()) {
+                && row.get("owner_wrapped_file_key").is_none();
+            if sparse || needs_envelope || (!derived_readable && !known_foreign && has_name) {
                 let canonical = scope.api.get_file(id).await;
                 scope.check()?;
-                row = match canonical {
-                    Ok(row) => row,
+                match canonical {
+                    Ok(canonical) => row = canonical,
                     // An unreadable name whose canonical row is gone: keep it
                     // blocked so the mirror does not prune a file the snapshot
                     // still lists (task 2445, night slice 65).
-                    Err(error) if missing(&error) && !sparse && !needs_envelope => input.clone(),
+                    Err(error) if missing(&error) && !sparse && !needs_envelope => {}
                     // A sparse or envelope-only row that is truly gone: omit it.
                     Err(error) if missing(&error) => continue,
                     Err(error) => return Err(error),
-                };
+                }
                 anyhow::ensure!(row["id"].as_str() == Some(id), "canonical item id mismatch");
-                batch.rows.insert(id.to_string(), row.clone());
+                batch.parents.insert(id.to_string(), parent_of(&row));
             }
             record.foreign_added = is_foreign;
             if let Some(text) = row["name_encrypted"].as_str() {
@@ -879,7 +882,7 @@ impl crate::engine_bridge::EngineBridge {
             let ordinary_legacy = !unresolved_request
                 && !is_foreign
                 && class.is_some()
-                && (derived_readable || (text.is_none() && !sparse));
+                && (derived_readable || (!has_name && !sparse));
             if candidate.is_none() && !ordinary_legacy && !malformed && is_foreign {
                 // The shared root and its wraps are read from the stored records.
                 pending.flush(&scope)?;
@@ -1026,7 +1029,7 @@ impl crate::engine_bridge::EngineBridge {
         let scope = self.owner_key_scope();
         let master = MasterKey::from_bytes(*self.api().master_key());
         let mut confirmed = 0;
-        for mut record in self.db().list_owned_key_records()? {
+        for mut record in self.db().list_pending_owner_wraps()? {
             scope.check()?;
             // A1b: an owner id never adopts. A persisted pre-L12 envelope is
             // cleared and never POSTed.

@@ -656,6 +656,17 @@ async fn run(
     let mut awaiting_first_list = first_list_owed(&db);
     // Fix-all 2 (04-first-sync): a new run asks for the list at once; the wait the last run left is not this run's.
     crate::first_list_retry::fresh_start(&db, awaiting_first_list, now_secs());
+    // 0.9.3: but a list the last run's process died in counts as a failed one (after the line above, which lifts waits):
+    // the next waits 1 to 30 minutes, as after any other failure.
+    #[cfg(target_os = "macos")]
+    match db.note_list_never_ended(now_secs()) {
+        Ok(None) => {}
+        Ok(Some(wait_secs)) => tracing::warn!(wait_secs, "engine start: the last list never ended; the next one waits"),
+        Err(e) => tracing::warn!(
+            reason = crate::engine_bridge::error_category(&e),
+            "engine start: the mark of a list that never ended could not be read"
+        ),
+    }
     transfers.set_first_list(if awaiting_first_list {
         crate::transfer_progress::FirstList::Awaited
     } else {
