@@ -174,14 +174,10 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
                     act: Act::TryAgain,
                 }
             } else if head == SYNC_STOPPED {
-                // The engine says a check failed, never which file: no file is blamed.
+                // The engine says a check failed, never which file: no file is blamed. Nor that nothing changed: a
+                // check that failed halfway has applied what came before.
                 let line = if tail.is_empty() {
-                    concat!(
-                        "Beebeeb ran into a problem while syncing. Files on ",
-                        beebeeb_engine::device_word!(),
-                        " are unchanged."
-                    )
-                    .into()
+                    "Beebeeb ran into a problem while syncing.".into()
                 } else {
                     tail
                 };
