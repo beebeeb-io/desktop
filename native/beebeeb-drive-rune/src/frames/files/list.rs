@@ -367,8 +367,13 @@ fn file_row_full(
     }
 
     let size_text = if item.is_folder {
-        let unit = if item.is_protected { "devices" } else { "items" };
-        item.child_count.map(|c| format!("{c} {unit}")).unwrap_or_default()
+        item.child_count
+            .map(|n| match (item.is_protected, n) {
+                (true, 1) => "1 device".to_string(),
+                (true, n) => format!("{n} devices"),
+                (false, n) => crate::source::count_items(n),
+            })
+            .unwrap_or_default()
     } else {
         item.size.map(super::long_list::size_words).unwrap_or_default()
     };

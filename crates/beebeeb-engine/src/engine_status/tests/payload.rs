@@ -758,3 +758,24 @@ fn a_failed_pull_keeps_idle_for_old_consumers() {
     assert_eq!(p["error"], Value::Null);
     assert_eq!(p["last_tick_ok_at"], Value::Null);
 }
+
+/// 2026-12-22, the real app: a folder of 356 files copied into the sync folder was sent in one tick of 194 s, and the
+/// window listed none of it until the end, because `changes` moved only as the tick ended. While files move it moves as
+/// the work starts and then every few seconds, but not while the number left stands still.
+#[test]
+fn while_files_move_the_windows_are_told_to_list_again() {
+    let t = tracker();
+    t.finish_tick(&Outcome::Synced, 1, busy(0, 0, 0));
+    let mut changes = Vec::new();
+    // One file sent a second, for 12 seconds.
+    for left in (89..=100).rev() {
+        changes.push(t.pulse(false, true, || busy(left, 1_000, 10)).unwrap().changes.unwrap());
+    }
+    assert_eq!(changes, [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
+    // One big file on its way: the number left stands still, nothing new to list.
+    for _ in 0..20 {
+        assert_eq!(t.pulse(false, true, || busy(89, 1_000, 10)).unwrap().changes, Some(3));
+    }
+    // The end is the end: the way back to idle does not count one.
+    assert_eq!(t.pulse(false, false, || busy(0, 0, 0)).unwrap().changes, Some(3));
+}

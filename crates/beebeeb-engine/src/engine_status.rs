@@ -33,7 +33,9 @@
 //! - `changes`: RC2-6b, how many ticks of this engine run changed what the windows list (items applied, a queued
 //!   operation finished, a conflict, a native pin or "Free up space" reconciled). `last_tick_ok_at` moves on every
 //!   check; this moves only on one that changed something, so a window reads its lists again only then (on a large
-//!   idle account the re-reads after every check were 16 MB of state.db every 30 s). `null` off the tracker.
+//!   idle account the re-reads after every check were 16 MB of state.db every 30 s). While files move it also moves at
+//!   the start and then every few seconds: a tick sends every queued file before it ends, and a folder of 356 files
+//!   copied in was not in the window for 194 s (2026-12-22). `null` off the tracker.
 //! - `reason`: a stable machine `code` and an optional mono `detail` (at most 30
 //!   characters). Present for `offline` and `error`.
 //!
@@ -391,6 +393,9 @@ pub fn pulled_outcome(link: &LinkSnapshot, tick_started_at: i64, pull: Pull<'_>)
 /// How many ticks in a row an engine failure may end while files wait before it is shown as the error, not "Syncing".
 const LASTING_ENGINE_ERROR_TICKS: u32 = 3;
 
+/// While files move, the pulses (one a second) between two `changes` it counts by itself.
+const LIST_AGAIN_PULSES: u32 = 5;
+
 #[derive(Debug)]
 struct Inner {
     sync_root: Option<String>,
@@ -400,6 +405,9 @@ struct Inner {
     last_tick_ok_at: Option<i64>,
     /// RC2-6b: ticks of this tracker that changed something ([`StatusTracker::note_change`]).
     changes: u64,
+    /// The files left when the pulse last counted a change, and the pulses since.
+    listed_remaining: u32,
+    pulses_since_listed: u32,
     /// `true` once the pulse has reported `syncing`, so it knows to report the
     /// way back to `idle` (and only then).
     showing_syncing: bool,
@@ -436,6 +444,8 @@ impl StatusTracker {
                 reason: None,
                 last_tick_ok_at: None,
                 changes: 0,
+                listed_remaining: 0,
+                pulses_since_listed: 0,
                 showing_syncing: false,
                 showing_checking: false,
                 changes_pending: false,
@@ -628,6 +638,15 @@ impl StatusTracker {
         if work_waiting || inner.showing_syncing {
             let activity = read_activity();
             if activity.files_remaining > 0 {
+                // The windows read their lists again when `changes` moves: as the work starts (what was copied in is
+                // listed at once), and while the number left moves.
+                inner.pulses_since_listed = inner.pulses_since_listed.saturating_add(1);
+                let moved = inner.listed_remaining != activity.files_remaining;
+                if !inner.showing_syncing || (moved && inner.pulses_since_listed >= LIST_AGAIN_PULSES) {
+                    inner.changes = inner.changes.wrapping_add(1);
+                    inner.listed_remaining = activity.files_remaining;
+                    inner.pulses_since_listed = 0;
+                }
                 inner.state = State::Syncing;
                 inner.showing_syncing = true;
                 inner.showing_checking = false;
