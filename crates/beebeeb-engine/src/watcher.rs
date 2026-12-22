@@ -497,7 +497,7 @@ pub fn dispatch_local_create_verdict(
 /// to propagate.
 #[cfg(test)]
 pub(crate) async fn handle_delete(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) {
-    handle_delete_with(bridge, sync_root, path, ProtectionCheck::Check).await;
+    handle_delete_with(bridge, sync_root, path, None, ProtectionCheck::Check).await;
 }
 
 /// LD-0113: whether a delete or rename that already happened is checked against the protection rule.
@@ -519,8 +519,10 @@ pub(crate) async fn handle_delete_with(
     bridge: &EngineBridge,
     sync_root: &std::path::Path,
     path: &std::path::Path,
+    identity: Option<&str>,
     check: ProtectionCheck,
 ) {
+    let _ = identity;
     // Engine-internal deletes (state.db churn, lock file) must never propagate.
     if crate::engine_bridge::path_is_engine_internal(sync_root, path) {
         return;
@@ -603,7 +605,7 @@ pub async fn handle_rename(
     source: &std::path::Path,
     target: &std::path::Path,
 ) {
-    handle_rename_with(bridge, sync_root, source, target, ProtectionCheck::Check).await;
+    handle_rename_with(bridge, sync_root, source, target, None, ProtectionCheck::Check).await;
 }
 
 /// [`handle_rename`], with the LD-0113 check as told.
@@ -612,8 +614,10 @@ pub async fn handle_rename_with(
     sync_root: &std::path::Path,
     source: &std::path::Path,
     target: &std::path::Path,
+    identity: Option<&str>,
     check: ProtectionCheck,
 ) {
+    let _ = identity;
     // A rename whose target is engine-internal (or whose source was) is not a
     // user action we propagate.
     if crate::engine_bridge::path_is_engine_internal(sync_root, source)
@@ -778,5 +782,6 @@ mod tests {
 
     mod scan;
     mod suppression;
+    mod trashed_names;
     mod walk;
 }

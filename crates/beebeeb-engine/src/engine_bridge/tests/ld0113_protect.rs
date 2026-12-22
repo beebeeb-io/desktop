@@ -287,12 +287,12 @@ async fn the_engines_own_rename_inside_an_own_backup_is_never_put_back() {
 
     let (temp, kept) = (pictures.join(".a.tmp"), pictures.join(concat!("a (", device_word!(), ").jpg")));
     std::fs::write(&kept, b"kept").unwrap();
-    handle_rename_with(&bridge, &sync_root, &temp, &kept, ProtectionCheck::Skip).await;
+    handle_rename_with(&bridge, &sync_root, &temp, &kept, None, ProtectionCheck::Skip).await;
     let engine_kept = kept.exists() && !temp.exists();
 
     let (original, renamed) = (pictures.join("b.jpg"), pictures.join("b2.jpg"));
     std::fs::write(&renamed, b"b").unwrap();
-    handle_rename_with(&bridge, &sync_root, &original, &renamed, ProtectionCheck::Check).await;
+    handle_rename_with(&bridge, &sync_root, &original, &renamed, None, ProtectionCheck::Check).await;
     let person_put_back = original.exists() && !renamed.exists();
 
     crate::backup_protect::set_own_backups(before);

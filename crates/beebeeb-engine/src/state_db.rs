@@ -274,6 +274,7 @@ mod tests {
     }
 
     mod files_and_purge;
+    mod trashed_names;
 
     fn seed_contract_row(
         db: &StateDb,

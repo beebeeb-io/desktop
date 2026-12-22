@@ -124,7 +124,7 @@ pub(super) async fn debounce_loop(
                         if take_engine_delete_suppressed(&path) {
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
-                            handle_delete_with(&bridge, &sync_root, &path, ProtectionCheck::unless(by_this_process)).await;
+                            handle_delete_with(&bridge, &sync_root, &path, None, ProtectionCheck::unless(by_this_process)).await;
                         }
                     }
                     Some(NotifyEvent::Rename { source, target, by_this_process }) => {
@@ -132,7 +132,7 @@ pub(super) async fn debounce_loop(
                         // OLD path; the NEW path's close (if any) will arrive on
                         // its own event.
                         pending.remove(&source);
-                        handle_rename_with(&bridge, &sync_root, &source, &target, ProtectionCheck::unless(by_this_process)).await;
+                        handle_rename_with(&bridge, &sync_root, &source, &target, None, ProtectionCheck::unless(by_this_process)).await;
                     }
                     // Sender dropped (handle gone) — exit.
                     None => break,
