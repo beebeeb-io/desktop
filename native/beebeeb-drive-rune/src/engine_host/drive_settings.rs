@@ -49,10 +49,12 @@
 //! keeps local data. Nothing is read from it unless its recorded owner is the signed-in account
 //! ([`DriveEngine::owns`]); otherwise the local sizes and the folder tree answer empty.
 //!
-//! When it reads (P2-3): Storage's, Insights' and Sync's figures are worked out behind the window when the gate or the
-//! account changes to an open vault (a sign-in, an unlock) and when a sync ended, whichever pane is open, so a page
-//! shows the last figures the moment it opens; a page that opens reads again behind them when what is held is older
-//! than [`INSIGHTS_FRESH_FOR`]. Not at launch, no periodic timer. A lock, a sign-out or another account drops them.
+//! When it reads (P2-3): the figures worked out from the file list (Insights, the local sizes, the folder tree) read every
+//! row of the account, so only for the pane that is shown: when it opens and what is held is older than
+//! [`INSIGHTS_FRESH_FOR`] or from before a sync that ended, and again when a sync ends while it is shown. What is held
+//! stays drawn until the new figures land. With Settings closed a sync only marks them old. The use, Open at login and
+//! the preview store's figures are small and are read at a sign-in and an unlock. Not at launch, no periodic timer. A
+//! lock, a sign-out or another account drops them all.
 //!
 //! Must not: log a name, a path or an id; keep a name in memory while the vault is locked or no one is signed in;
 //! draw a value it has not read.
@@ -70,9 +72,9 @@ use beebeeb_engine::app::transfer_limits_api::{TransferLimits, TransferLimitsCha
 use beebeeb_engine::app::{CredentialStores, Engine, ExplorerChangeRefused, LocalStateRefused};
 use beebeeb_engine::backup_protect::BackupsTree;
 use beebeeb_engine::config::DesktopConfig;
-use beebeeb_engine::drive_v2::{dto::DriveItem, model};
+use beebeeb_engine::drive_v2::model;
 use beebeeb_engine::signin::gate::GateState;
-use beebeeb_engine::state_db::{BandwidthSample, FileEntry, PinState, StateDb};
+use beebeeb_engine::state_db::{BandwidthSample, FileEntry, StateDb};
 use beebeeb_engine::sync_view::{Explorer, SyncView};
 
 use super::log;
@@ -567,6 +569,8 @@ enum Ask {
     /// The Trash's item count, for Storage.
     Trash,
     Pause(bool),
+    /// Whether Beebeeb opens at login, alone: General shows nothing else of this PC.
+    AtLogin,
     OpenAtLogin(bool),
     FreeUp,
     /// The preview store's figures, for Storage's Thumbnails and previews row.
@@ -672,6 +676,8 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     insights_at: Option<Instant>,
     /// Whether an insights read is out: no second one is asked.
     insights_reading: bool,
+    /// A sync ended since the insights were asked for: what is held is from before it.
+    insights_old: bool,
     /// The (gate, account) the last pump saw: a change drops everything held and starts a new generation.
     seen: (GateState, Option<String>),
     generation: u64,
@@ -699,6 +705,8 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     /// When the local sizes and the folder tree were last answered, and whether that read is out.
     local_at: Option<Instant>,
     local_reading: bool,
+    /// A sync ended since that read was asked for.
+    local_old: bool,
     /// The preview store's figures as last read (`None`: not read, or the store does not answer).
     previews_fig: Option<PreviewFigures>,
     /// Thumbnails and previews (`drive_previews`): off until the app's start hands it the engine.
@@ -814,6 +822,7 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             keep: Keep::Failed,
             insights_at: None,
             insights_reading: false,
+            insights_old: false,
             seen: (gate, account),
             generation: 0,
             locked: Insights::Failed(INSIGHTS_LOCKED.into()),
@@ -829,6 +838,7 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             activity: app_activity::AppActivity::new(),
             local_at: None,
             local_reading: false,
+            local_old: false,
             previews_fig: None,
             previews: super::drive_previews::PreviewsHost::off(),
             thumb_repair: None,
@@ -858,9 +868,17 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
 
     /// The local sizes, the settings and the folder tree: asked when they are not held or are old, never twice.
     fn ask_local(&mut self) {
-        let fresh = self.local_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
-        if !fresh && !self.local_reading {
+        let fresh =
+            !self.local_old && self.local_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
+        if !fresh {
+            self.read_local_again();
+        }
+    }
+
+    fn read_local_again(&mut self) {
+        if !self.local_reading {
             self.local_reading = self.send(Ask::Read);
+            self.local_old &= !self.local_reading;
         }
     }
 
@@ -962,34 +980,45 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
         use_rows(&data.kinds)
     }
 
-    /// The account's use and quota alone, for Storage's bar: asked only while none is held, so the bar does not wait
-    /// for the insights' walk of the file list.
+    /// The account's use and quota alone, for Storage's bar: asked only while none is held or a sync ended since, so
+    /// the bar does not wait for the insights' walk of the file list.
     fn ask_usage(&mut self) {
-        if self.usage.is_none() {
+        if self.usage.is_none() || self.insights_old {
             self.send(Ask::Usage);
         }
     }
 
-    /// Storage's, Storage insights' and Sync's figures, worked out behind the window on this PC: the use and the
-    /// Trash from Beebeeb, the kinds and the largest files from the local file list, what this PC holds. What is held
-    /// stays drawn until the new figures land, so a page that opens shows them at once. Asked after a sign-in or an
-    /// unlock and after a sync changed something; never while the vault is locked (what is held went at the lock).
-    fn warm(&mut self) {
-        if self.seen.0 != GateState::Ready || self.seen.1.is_none() {
-            return;
+    /// What `pane` shows of the account and of this PC, asked when it is not held or is old; nothing for a pane that
+    /// shows none of it. What is held stays drawn until the new figures land.
+    fn ask_shown(&mut self, pane: Pane) {
+        // Storage shows the account's use (asked first and alone: its bar draws on that), the Trash's count, then the
+        // kinds (the insights' read).
+        if pane == Pane::Storage {
+            self.ask_usage();
+            self.send(Ask::Trash);
         }
-        self.send(Ask::Usage);
-        self.send(Ask::Trash);
-        self.ask_insights();
-        if !self.local_reading {
-            self.local_reading = self.send(Ask::Read);
+        if matches!(pane, Pane::Storage | Pane::Previews) {
+            self.send(Ask::Previews);
         }
-        self.send(Ask::Previews);
+        if matches!(pane, Pane::Insights | Pane::Storage) {
+            let fresh = !self.insights_old
+                && self.insights_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR)
+                && self.mine();
+            if !fresh {
+                self.ask_insights();
+            }
+        }
+        // The local sizes, the last change and the folder tree: Sync and Storage show them, Bandwidth's status line says
+        // the last change. After the insights on Storage: the rows by type do not wait for the tree.
+        if matches!(pane, Pane::Sync | Pane::Storage | Pane::Bandwidth) {
+            self.ask_local();
+        }
     }
 
     fn ask_insights(&mut self) {
         if !self.insights_reading {
             self.insights_reading = self.send(Ask::Insights);
+            self.insights_old &= !self.insights_reading;
             if !self.insights_reading {
                 self.insights = Insights::Failed(INSIGHTS_LOCKED.into());
             }
@@ -1150,7 +1179,10 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
         });
     };
     let refuse = |words| send(Answer::Refused(words));
-    let reads = matches!(ask, Ask::Read | Ask::Usage | Ask::Insights | Ask::Trash | Ask::Bandwidth | Ask::Previews);
+    let reads = matches!(
+        ask,
+        Ask::Read | Ask::Usage | Ask::Insights | Ask::Trash | Ask::AtLogin | Ask::Bandwidth | Ask::Previews
+    );
     if !reads && !still_for(engine, &account) {
         // The account that asked has left, or the vault is locked: nothing is changed for whoever is here now.
         log("drive settings: a change was not made (the account that asked is not signed in)");
@@ -1190,6 +1222,7 @@ fn run<E: DriveEngine>(engine: &E, platform: &dyn Platform, os: Os, answers: &mp
                 refuse(PAUSE_FAILED);
             }
         }
+        Ask::AtLogin => send(Answer::OpenAtLogin(platform.autostart_enabled().ok())),
         Ask::OpenAtLogin(on) => {
             if platform.set_autostart(on).is_err() {
                 log("drive settings: open at login was not changed");
@@ -1399,8 +1432,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.keep = Keep::Failed;
             self.insights_at = None;
             self.insights_reading = false;
+            self.insights_old = false;
             self.local_at = None;
             self.local_reading = false;
+            self.local_old = false;
             self.repair = Repair::Idle;
             self.speed = SpeedTest::Idle;
             self.bundle = Bundle::None;
@@ -1410,23 +1445,36 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             } else {
                 Insights::Failed(INSIGHTS_LOCKED.into())
             };
-            // Signed in or unlocked: Storage's, Insights' and Sync's figures are worked out now, behind the window,
-            // whichever pane is open (the bar's figures first, then the rows by type, then what this PC holds).
-            self.warm();
-            if self.open == Some(Pane::Bandwidth) {
-                self.send(Ask::Bandwidth);
+            // Signed in or unlocked: the small figures now, and what the pane on screen shows. Nothing is sent while the
+            // vault is locked.
+            if self.seen.0 == GateState::Ready && self.seen.1.is_some() {
+                if self.open != Some(Pane::Storage) {
+                    self.send(Ask::Usage);
+                }
+                self.send(Ask::AtLogin);
+                self.send(Ask::Previews);
+                if let Some(pane) = self.open {
+                    self.ask_shown(pane);
+                }
+                if self.open == Some(Pane::Bandwidth) {
+                    self.send(Ask::Bandwidth);
+                }
             }
             changed = true;
         }
         // A sync that ended (the engine's report leaves Syncing, or its first report) may have changed the figures:
-        // they are worked out again behind the window.
+        // they are old now, and are worked out again only for the pane that is shown.
         if view.reported != self.reported {
             use beebeeb_engine::engine_status::State as Reported;
             let ended = view.reported.is_some_and(|r| r != Reported::Syncing)
                 && matches!(self.reported, None | Some(Reported::Syncing));
             self.reported = view.reported;
             if ended && self.mine() {
-                self.warm();
+                self.insights_old = true;
+                self.local_old = true;
+                if let Some(pane) = self.open {
+                    self.ask_shown(pane);
+                }
             }
         }
         while let Ok(Tagged {
@@ -1526,24 +1574,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         } else {
             self.previews.closed();
         }
-        // Storage shows the account's use (asked first and alone: its bar draws on that), the Trash's count, then the
-        // kinds (the insights' read).
-        if pane == Pane::Storage {
-            self.ask_usage();
-            self.send(Ask::Trash);
-            self.send(Ask::Previews);
+        if pane == Pane::General {
+            self.send(Ask::AtLogin);
         }
-        if matches!(pane, Pane::Insights | Pane::Storage) {
-            let fresh = self.insights_at.is_some_and(|at| at.elapsed() < INSIGHTS_FRESH_FOR) && self.mine();
-            if !fresh {
-                self.ask_insights();
-            }
-        }
-        // The local sizes and the folder tree: Sync and Storage show them. After the insights on Storage: the walk
-        // reads a contract row per file, and the rows by type do not wait for it.
-        if matches!(pane, Pane::Sync | Pane::Storage) {
-            self.ask_local();
-        }
+        self.ask_shown(pane);
         // Bandwidth is read when its pane opens (and after a change), never at launch.
         if pane == Pane::Bandwidth {
             self.send(Ask::Bandwidth);
@@ -1830,12 +1864,18 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         self.ask_insights();
     }
 
+    /// A read that is out and nothing held to draw meanwhile: "loading", never "couldn't load".
     fn keep(&self) -> Keep {
-        if self.mine() { self.keep.clone() } else { Keep::Failed }
+        match &self.keep {
+            _ if !self.mine() => Keep::Failed,
+            held @ Keep::Ready { .. } => held.clone(),
+            _ if self.local_reading => Keep::Loading,
+            held => held.clone(),
+        }
     }
 
     fn reload_keep(&mut self) {
-        self.send(Ask::Read);
+        self.read_local_again();
     }
 
     /// Only the folders named: each newly kept or newly released folder alone, through the pin change. Refused

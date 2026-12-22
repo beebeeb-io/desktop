@@ -138,36 +138,19 @@ pub(super) fn read_local_with<E: DriveEngine>(
     }
 }
 
-// The contract rows `rows` has read on this thread (a test's seam: a page that needs none must read none).
-#[cfg(test)]
-thread_local! {
-    pub(crate) static CONTRACT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// The live entries a page may list (never a device's manifest in Backups).
+pub(crate) fn live_entries(db: &StateDb) -> Result<Vec<FileEntry>, String> {
+    Ok(rows(db)?.into_iter().map(|(entry, _)| entry).collect())
 }
 
-/// The live entries a page may list (never a device's manifest in Backups): no contract row is read.
-pub(crate) fn live_entries(db: &StateDb) -> Result<Vec<FileEntry>, String> {
+/// [`live_entries`], each with whether it is kept, from the same one read: no contract row is read.
+pub(crate) fn rows(db: &StateDb) -> Result<Vec<(FileEntry, bool)>, String> {
     let backups = BackupsTree::read(db);
-    Ok(model::live_rows(db)
+    Ok(model::live_rows_pinned(db)
         .map_err(|_| "rows")?
         .into_iter()
-        .filter(|entry| !backups.is_hidden(&entry.path))
+        .filter(|(entry, _)| !backups.is_hidden(&entry.path))
         .collect())
-}
-
-/// The live rows a page may list (never a device's manifest in Backups), each with whether it is kept.
-pub(crate) fn rows(db: &StateDb) -> Result<Vec<(FileEntry, bool, DriveItem)>, String> {
-    let mut rows = Vec::new();
-    for entry in live_entries(db)? {
-        #[cfg(test)]
-        CONTRACT_READS.with(|reads| reads.set(reads.get() + 1));
-        let contract = db.get_file_contract_state(&entry.file_id).map_err(|_| "contract")?;
-        let kept = contract
-            .as_ref()
-            .is_some_and(|c| c.effective_pin_state() == PinState::Pinned);
-        let item = model::item_from(&entry, contract.as_ref(), None);
-        rows.push((entry, kept, item));
-    }
-    Ok(rows)
 }
 
 /// Storage insights: the account's use from Beebeeb, the rest from this PC's file list.
@@ -187,7 +170,6 @@ pub(crate) fn insights<E: DriveEngine>(engine: &E, account: &str) -> (Insights, 
         }
     };
     // Task 2488: another account's local state reads as nothing for insights.
-    // The page needs each file's size and name, never its contract row: the walk reads none.
     let read = engine.local_state(|db| {
         let roots = model::backups_root_paths(db).map_err(|_| "roots")?;
         live_entries(db).map(|entries| {
@@ -364,48 +346,59 @@ pub(crate) fn count_words(n: usize, one: &str, many: &str) -> String {
 }
 
 /// Keep on this PC's folder tree from the live rows: by path (a live row's place is its path), each folder with
-/// what it holds, its size and whether it is kept.
-pub(crate) fn keep_of(rows: &[(FileEntry, bool, DriveItem)]) -> Keep {
-    let trim = |p: &str| p.trim_matches('/').to_string();
-    let parent = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_string()).unwrap_or_default();
-    let mut bytes: HashMap<String, i64> = HashMap::new();
-    let mut holds: HashMap<String, usize> = HashMap::new();
+/// what it holds, its size and whether it is kept. One pass over the rows, and one lookup per folder.
+pub(crate) fn keep_of(rows: &[(FileEntry, bool)]) -> Keep {
+    fn trim(path: &str) -> &str {
+        path.trim_matches('/')
+    }
+    fn parent(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(head, _)| head)
+    }
+    /// What is directly in a place.
+    #[derive(Default)]
+    struct Inside<'a> {
+        items: usize,
+        bytes: i64,
+        folders: Vec<(&'a FileEntry, bool)>,
+    }
+    let mut inside: HashMap<&str, Inside> = HashMap::new();
     let mut total: i64 = 0;
-    for (entry, _, _) in rows {
-        let path = trim(&entry.path);
-        *holds.entry(parent(&path)).or_default() += 1;
+    for (entry, kept) in rows {
+        let place = inside.entry(parent(trim(&entry.path))).or_default();
+        place.items += 1;
         if entry.is_dir() {
-            continue;
-        }
-        let size = entry.size_bytes.max(0);
-        total += size;
-        let mut up = parent(&path);
-        while !up.is_empty() {
-            *bytes.entry(up.clone()).or_default() += size;
-            up = parent(&up);
+            place.folders.push((entry, *kept));
+        } else {
+            let size = entry.size_bytes.max(0);
+            place.bytes += size;
+            total += size;
         }
     }
-    let folders: Vec<(String, &FileEntry, bool, &DriveItem)> = rows
-        .iter()
-        .filter(|(e, _, _)| e.is_dir())
-        .map(|(e, kept, item)| (trim(&e.path), e, *kept, item))
-        .collect();
-    fn level(
-        at: &str,
-        folders: &[(String, &FileEntry, bool, &DriveItem)],
-        bytes: &HashMap<String, i64>,
-        holds: &HashMap<String, usize>,
-        parent: &dyn Fn(&str) -> String,
-    ) -> Vec<Folder> {
+    // Each place's own bytes, counted for it and for every folder it is in.
+    let mut bytes: HashMap<&str, i64> = HashMap::new();
+    for (place, held) in &inside {
+        let mut up = *place;
+        while !up.is_empty() {
+            *bytes.entry(up).or_default() += held.bytes;
+            up = parent(up);
+        }
+    }
+    fn level(at: &str, inside: &HashMap<&str, Inside>, bytes: &HashMap<&str, i64>) -> Vec<Folder> {
+        let folders = inside.get(at).map_or(&[][..], |held| held.folders.as_slice());
         let mut out: Vec<Folder> = folders
             .iter()
-            .filter(|(path, _, _, _)| parent(path) == at)
-            .map(|(path, entry, kept, item)| {
-                let children = level(path, folders, bytes, holds, parent);
+            .map(|(entry, kept)| {
+                let path = trim(&entry.path);
+                // A folder without a path is in the top level under its label; nothing can be found below it.
+                let (items, children) = if path.is_empty() {
+                    (0, Vec::new())
+                } else {
+                    (inside.get(path).map_or(0, |held| held.items), level(path, inside, bytes))
+                };
                 Folder {
                     id: entry.file_id.clone(),
-                    name: item.name.clone(),
-                    count: count_words(holds.get(path).copied().unwrap_or(0), "item", "items"),
+                    name: model::leaf_name(entry),
+                    count: count_words(items, "item", "items"),
                     mb: bytes.get(path).copied().unwrap_or(0) as f32 / 1e6,
                     kept: *kept,
                     expandable: !children.is_empty(),
@@ -414,11 +407,11 @@ pub(crate) fn keep_of(rows: &[(FileEntry, bool, DriveItem)]) -> Keep {
                 }
             })
             .collect();
-        out.sort_by_key(|f| f.name.to_lowercase());
+        out.sort_by_cached_key(|f| f.name.to_lowercase());
         out
     }
     Keep::Ready {
-        folders: level("", &folders, &bytes, &holds, &parent),
+        folders: level("", &inside, &bytes),
         total_mb: total as f32 / 1e6,
     }
 }

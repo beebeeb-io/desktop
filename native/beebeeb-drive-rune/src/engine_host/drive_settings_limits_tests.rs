@@ -503,8 +503,8 @@ fn free_up_space_says_the_bytes_it_freed_and_never_success_for_none() {
     assert_eq!(source.take_toast(), Some(FREE_UP_FAILED));
 }
 
-/// Storage's figures are worked out behind the window after an unlock, so the page shows them the moment it opens;
-/// a lock drops them at once (task 2488).
+/// The use is read at an unlock, so Storage's bar shows the moment the page opens; what is worked out from the file
+/// list waits for the page. A lock drops them all at once (task 2488).
 #[test]
 fn storage_figures_are_held_from_the_unlock_and_dropped_at_the_lock() {
     let fake = Fake::new();
@@ -514,15 +514,18 @@ fn storage_figures_are_held_from_the_unlock_and_dropped_at_the_lock() {
     assert!(source.storage().used.is_empty());
     fake.view.lock().unwrap().gate = GateState::Ready;
     settle(&mut source);
-    // No pane was opened: the figures are there already.
+    // No pane was opened: the use is there already, and the file list was not read.
     let st = source.storage();
     assert_eq!((st.used.as_str(), st.total.as_str()), ("240 GB", "1 TB"));
-    assert!(matches!(source.insights(), Insights::Ready(_)), "the rows by type and the largest files too");
-    assert!(!source.sync().downloaded.is_empty(), "and what this PC holds");
+    assert_eq!(source.insights(), &Insights::Loading);
+    assert!(source.sync().downloaded.is_empty());
+    assert_eq!(fake.after_read.passes.load(Ordering::SeqCst), 0, "no read of the local state");
     // The page opens: what is held shows at once, before any answer.
     source.opened(Pane::Storage);
     assert_eq!(source.storage().used, "240 GB");
     settle(&mut source);
+    assert!(matches!(source.insights(), Insights::Ready(_)), "the rows by type and the largest files");
+    assert!(!source.sync().downloaded.is_empty(), "and what this PC holds");
 
     fake.view.lock().unwrap().gate = GateState::Locked;
     assert!(source.storage().used.is_empty(), "locked: nothing is handed out, even before a pump");
@@ -532,12 +535,14 @@ fn storage_figures_are_held_from_the_unlock_and_dropped_at_the_lock() {
     settle(&mut source);
 }
 
-/// A sync that ended works the figures out again behind the window.
+/// A sync that ended works the figures out again for the page that is open, and reads nothing with Settings closed:
+/// the page that opens next does.
 #[test]
 fn a_sync_that_ended_works_the_figures_out_again() {
     use beebeeb_engine::engine_status::State as Reported;
     let fake = Fake::new();
     let mut source = EngineDriveSettings::new(fake.clone(), Arc::new(FakePlatform::default()));
+    source.opened(Pane::Storage);
     settle(&mut source);
     let before = fake.in_usage.passes.load(Ordering::SeqCst);
     fake.view.lock().unwrap().reported = Some(Reported::Syncing);
@@ -547,4 +552,16 @@ fn a_sync_that_ended_works_the_figures_out_again() {
     settle(&mut source);
     assert!(fake.in_usage.passes.load(Ordering::SeqCst) > before, "read again once it ended");
     assert_eq!(source.storage().used, "240 GB");
+
+    source.closed();
+    let (use_reads, list_reads) = (&fake.in_usage.passes, &fake.after_read.passes);
+    let before = (use_reads.load(Ordering::SeqCst), list_reads.load(Ordering::SeqCst));
+    for reported in [Reported::Syncing, Reported::Idle] {
+        fake.view.lock().unwrap().reported = Some(reported);
+        settle(&mut source);
+    }
+    assert_eq!((use_reads.load(Ordering::SeqCst), list_reads.load(Ordering::SeqCst)), before, "closed: nothing");
+    source.opened(Pane::Storage);
+    settle(&mut source);
+    assert!(list_reads.load(Ordering::SeqCst) > before.1, "the page reads what the sync changed");
 }
