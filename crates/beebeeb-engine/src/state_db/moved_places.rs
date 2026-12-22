@@ -10,8 +10,8 @@
 //! - A rename made on this PC moves the row to where its entry is and removes the line in the same transaction
 //!   ([`forget_place_conn`]).
 //!
-//! How a line ends: the entry is at its row's place (`follow_places` moved it, or found it there); the row came back to
-//! the line's place (the trigger); the row is gone (the trigger); the item is in the Trash and nothing of it is at the
+//! How a line ends: the entry is at its row's place (`follow_places` moved it, or found it there, also when the row came
+//! back to the line's place); the row is gone (the trigger); the item is in the Trash and nothing of it is at the
 //! line's place; or the entry is nowhere (`wait` = missing, and `follow_places` found nothing at a second look, right
 //! before it drops the line). An ordinary file at the line's place is the item's newest save: its line stays.
 //!
@@ -150,7 +150,8 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
     // that never learned its parent is placed by its whole path; when the folder of that path is gone and the new one
     // is there, the folder was renamed, not the row. Another parent id for the folder the path names already is no
     // move, and a parent that becomes unknown while the path stays in a folder is lost knowledge.
-    // A changed row is worth another look at once. One that is back at the line's own place needs no line.
+    // A changed row is worth another look at once. One that is back at the line's own place keeps the line until that look,
+    // which ends it once the rows of what is in it are back too, so that their numbers count again (`over_placeholder`).
     // A purged folder with entries still in it: their lines say where it was on disk (its own line, else its folder's
     // row and its name), so a name there can have more than one part.
     let own = "EXISTS (SELECT 1 FROM moved_places AS own WHERE own.file_id = OLD.file_id)";
@@ -180,9 +181,6 @@ pub(super) fn create_table(conn: &Connection) -> Result<()> {
                         AND (NEW.parent_id IS NOT NULL OR instr({new}, '/') = 0)
                         AND NOT EXISTS (SELECT 1 FROM files AS was
                                         WHERE was.file_id = OLD.parent_id AND TRIM(was.path, '/') = {new_folder})));
-             DELETE FROM moved_places
-             WHERE file_id = NEW.file_id AND parent_id IS NEW.parent_id
-               AND name = CASE WHEN parent_id IS NULL THEN {new} ELSE {new_leaf} END;
          END;
          CREATE TRIGGER IF NOT EXISTS files_moved_place_follows_delete
          AFTER DELETE ON files
