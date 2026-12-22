@@ -61,6 +61,11 @@ impl UpdateNotice {
         matches!(self.stage, Stage::Available | Stage::Downloaded)
     }
 
+    /// Its line may be closed: not while a press is worked on.
+    pub fn dismissible(&self) -> bool {
+        self.stage != Stage::Working
+    }
+
     /// The button's words; `None` while the press is worked on.
     pub fn button(&self) -> Option<&'static str> {
         match self.stage {

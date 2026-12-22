@@ -236,6 +236,15 @@ impl Presence {
         *self.said.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
+    /// Nothing is unsaved any more: the word that something was goes with it. `true`: it was said until now.
+    pub(crate) fn unsay_saved(&self) -> bool {
+        if self.said() != Some(UNSAVED) || self.unsaved.get().is_none_or(|unsaved| unsaved()) {
+            return false;
+        }
+        self.unsay();
+        true
+    }
+
     pub(crate) fn said(&self) -> Option<&'static str> {
         *self.said.lock().unwrap_or_else(|p| p.into_inner())
     }

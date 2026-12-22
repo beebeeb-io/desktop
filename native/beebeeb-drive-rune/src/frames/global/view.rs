@@ -23,7 +23,7 @@ fn banner_el(kind: BannerKind, status: &source::GlobalStatus, t: &Theme) -> El {
     // The update's button and cross follow where it stands.
     let update = status.update.as_ref().filter(|_| kind == BannerKind::Update);
     let word = update.map_or(kind.action(), |update| update.button());
-    let dismissible = kind.dismissible() && update.is_none_or(|update| update.quiet());
+    let dismissible = kind.dismissible() && update.is_none_or(|update| update.dismissible());
     let runs = sentence_of(kind, status);
     let b = Banner {
         tone,

@@ -24,7 +24,7 @@ mod window_tests;
 use rune::Tx;
 
 use crate::State;
-use crate::shell::update_notice::UpdateNotice;
+use crate::shell::update_notice::{Stage, UpdateNotice};
 use crate::ui::banner::Run;
 use crate::ui::gate::Scene;
 pub use grid::grid_body;
@@ -193,6 +193,8 @@ pub struct Ui {
     pub update: Option<UpdateNotice>,
     /// The version whose line was dismissed: it stays dismissed until another is offered.
     update_dismissed: Option<String>,
+    /// What a press that did not go through said when its line was dismissed: other words, or a new press, show again.
+    failure_dismissed: Option<String>,
     dismissed: std::cell::Cell<Dismissed>,
     /// The file a preview could not open without a connection (DW-0121): its id and its name.
     pub blocked_preview: Option<(String, String)>,
@@ -220,6 +222,7 @@ impl Ui {
             source,
             update: None,
             update_dismissed: None,
+            failure_dismissed: None,
             dismissed: std::cell::Cell::new(Dismissed::default()),
             blocked_preview: None,
             intents: Vec::new(),
@@ -255,9 +258,13 @@ impl Ui {
                 Some(StorageLevel::AlmostFull(step)) => step <= dismissed.storage_at,
                 _ => false,
             },
-            // A press's own words (working, failed) are always said.
             BannerKind::Update => status.update.as_ref().is_some_and(|update| {
-                update.quiet() && self.update_dismissed.as_deref() == Some(update.version.as_str())
+                self.update_dismissed.as_deref() == Some(update.version.as_str())
+                    && match update.stage {
+                        Stage::Working => false,
+                        Stage::Failed => self.failure_dismissed.is_some() && self.failure_dismissed == update.says,
+                        Stage::Available | Stage::Downloaded => true,
+                    }
             }),
             _ => false,
         }
@@ -311,13 +318,21 @@ impl Ui {
                 }
             }
             BannerKind::Update => match status.update {
-                Some(update) if update.quiet() => self.update_dismissed = Some(update.version),
+                Some(update) if update.dismissible() => {
+                    self.failure_dismissed = update.says.filter(|_| update.stage == Stage::Failed);
+                    self.update_dismissed = Some(update.version);
+                }
                 _ => return false,
             },
             _ => return false,
         }
         self.dismissed.set(dismissed);
         true
+    }
+
+    /// A press on the update's button, anywhere: what it ends on is said, also in words dismissed before.
+    pub(crate) fn update_pressed(&mut self) {
+        self.failure_dismissed = None;
     }
 
     fn ask(&mut self, intent: Intent) {

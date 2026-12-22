@@ -500,8 +500,8 @@ fn every_built_frame_draws_in_both_themes() {
     assert_eq!(FRAMES.len(), 10);
 }
 
-/// M11: the window's one line for an offered update: last of the banners, dismissed per version, a press's own words
-/// always said, gone with the offer, and never in the place of the first load.
+/// M11: the window's one line for an offered update: last of the banners, dismissed per version, a failed
+/// press dismissed per press and never while one is worked on, gone with the offer, and never in the place of the first load.
 #[test]
 fn an_offered_update_is_one_banner_that_stays_dismissed_for_its_version() {
     use crate::shell::update_notice::{Stage, UpdateNotice};
@@ -527,7 +527,15 @@ fn an_offered_update_is_one_banner_that_stays_dismissed_for_its_version() {
         ..UpdateNotice::sample()
     });
     assert_eq!(kind(&ui), Some(BannerKind::Update), "a press that failed is said");
-    assert!(!ui.dismiss(), "and is not dismissed away");
+    assert!(ui.dismiss());
+    assert_eq!(kind(&ui), None, "and can be closed");
+    ui.update_pressed();
+    assert_eq!(kind(&ui), Some(BannerKind::Update), "the next press says it again");
+    ui.update = Some(UpdateNotice {
+        stage: Stage::Working,
+        ..UpdateNotice::sample()
+    });
+    assert!(!ui.dismiss(), "not while a press is worked on");
     ui.update = Some(UpdateNotice {
         version: "0.9.3".into(),
         ..UpdateNotice::sample()
