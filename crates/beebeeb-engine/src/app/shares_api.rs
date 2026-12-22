@@ -390,27 +390,32 @@ impl<C: CredentialStores> Engine<C> {
         }
         let client = auth_transport::client_for(&self.config.api_base).map_err(|_| ShareChangeError::Offline)?;
         let base = self.config.api_base.trim_end_matches('/');
+        let links = matches!(change, ShareChange::RevokeLinks { .. } | ShareChange::RevokeFolderLinks { .. });
+        let mut ended = false;
         for req in reqs {
+            // Once a link of the item ended, a later refusal is never "nothing was changed".
+            let partly = links && ended;
+            let not_made = |why| if partly { ShareChangeError::Partly } else { why };
             let resp = self
                 .runtime
                 .block_on(auth_transport::send_to(base, &client, Some(&token), req))
-                .map_err(|_| ShareChangeError::Offline)?;
+                .map_err(|_| not_made(ShareChangeError::Offline))?;
             match resp.status {
-                200..=299 => {}
+                200..=299 => ended = true,
                 // Taking off a person or a link that is already off: done.
                 404 if gone_is_done => {}
-                404 => return Err(ShareChangeError::NotFound),
+                404 => return Err(not_made(ShareChangeError::NotFound)),
                 409 => {
-                    return Err(match change {
+                    return Err(not_made(match change {
                         ShareChange::Decline { .. } => ShareChangeError::AlreadyAccepted,
                         ShareChange::HideRequest { .. } => ShareChangeError::RequestOpen,
                         _ => ShareChangeError::Refused,
-                    });
+                    }));
                 }
-                401 => return Err(ShareChangeError::SessionEnded),
+                401 => return Err(not_made(ShareChangeError::SessionEnded)),
                 // A 403 (Beebeeb refusing this account the change: a frozen account, sharing paused) is `Refused`
                 // below, never a session that ended, which only a 401 is.
-                _ => return Err(ShareChangeError::Refused),
+                _ => return Err(not_made(ShareChangeError::Refused)),
             }
         }
         Ok(())
