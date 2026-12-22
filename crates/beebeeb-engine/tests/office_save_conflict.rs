@@ -224,3 +224,108 @@ fn keep_mine_leaves_the_new_version_and_nothing_parked() {
         assert_eq!(server_bytes(&s, ID), typed);
     });
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn keep_both_leaves_the_new_file_and_nothing_parked() {
+    use scenarios::*;
+    in_own_process("keep_both_leaves_the_new_file_and_nothing_parked", || {
+        let (s, hold) = start();
+        let window = open(&s);
+        let mine = docx(b'b');
+        refused(&s, &hold, window, &[&mine]);
+        let bytes = zeroize::Zeroizing::new(mine.clone());
+        let copy = s
+            .engine
+            .save_office_copy_for(window.0, ID, &bytes, "Invented PC", "10.15", window.1)
+            .expect("the copy is stored");
+        assert!(
+            common::wait_until(60, || s.account.item_state(&copy.id).is_some() && ops(&s, &copy.id).is_empty()),
+            "the copy did not land"
+        );
+        assert_eq!(ops(&s, ID).len(), 0, "nothing stays parked beside the copy");
+        assert_eq!(db(&s).unsent_changes(0, 10, 0).unwrap().total, 0);
+        assert_eq!(server_bytes(&s, ID), docx(b'z'), "the other device's version is the file");
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn keep_theirs_leaves_nothing_and_shows_theirs() {
+    use beebeeb_engine::app::viewer_api::LocalCopy;
+    use scenarios::*;
+    in_own_process("keep_theirs_leaves_nothing_and_shows_theirs", || {
+        let (s, hold) = start();
+        let window = open(&s);
+        let mine = docx(b'b');
+        refused(&s, &hold, window, &[&mine]);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let shown = || match s.engine.open_local_copy_in_memory(ID, 1 << 26, &cancel) {
+            Ok(LocalCopy::Opened(copy)) => Some(copy.bytes.to_vec()),
+            _ => None,
+        };
+        assert_ne!(shown().as_deref(), Some(mine.as_slice()), "the parked copy is not the file");
+        // The window's order: the new opening first, then the earlier one's edit is dropped.
+        let reopened = open(&s);
+        s.engine.viewer_discard_saves(reopened.0, ID, window.1).unwrap();
+        assert_eq!(ops(&s, ID).len(), 0);
+        assert_eq!(db(&s).unsent_changes(0, 10, 0).unwrap().total, 0);
+        assert_ne!(shown().as_deref(), Some(mine.as_slice()), "what was dropped is never read as theirs");
+        assert_eq!(server_bytes(&s, ID), docx(b'z'));
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn mine_after_a_lock_and_unlock_leaves_nothing_parked() {
+    use beebeeb_engine::app::viewer_edit_api::SaveEnd;
+    use scenarios::*;
+    in_own_process("mine_after_a_lock_and_unlock_leaves_nothing_parked", || {
+        let (s, hold) = start();
+        let window = open(&s);
+        let mine = docx(b'b');
+        refused(&s, &hold, window, &[&mine]);
+        s.engine.lock_screen().expect("the screen locks");
+        assert_parked(&s, &mine);
+        s.engine
+            .unlock_screen_platform_verified(s.engine.session_turn())
+            .expect("the screen opens");
+        let after = open(&s);
+        s.engine.viewer_opening_continues(ID, window.1, after.1);
+        let typed = docx(b'd');
+        assert_eq!(save_in(&s, after, &typed, 2), Ok(SaveEnd::Uploading { base: 2 }));
+        assert!(
+            common::wait_until(60, || s.account.item_state(ID).map(|state| state.0) == Some(3)),
+            "mine did not land"
+        );
+        assert_eq!(ops(&s, ID).len(), 0);
+        assert_eq!(server_bytes(&s, ID), typed);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_save_being_sent_at_the_answer_is_retired_once_the_answer_landed() {
+    use beebeeb_engine::app::viewer_edit_api::SaveEnd;
+    use scenarios::*;
+    use std::sync::atomic::Ordering;
+    in_own_process("a_save_being_sent_at_the_answer_is_retired_once_the_answer_landed", || {
+        let (s, hold) = start();
+        let window = open(&s);
+        refused(&s, &hold, window, &[&docx(b'b')]);
+        let first = ops(&s, ID)[0].op_id.clone();
+        db(&s)
+            .test_execute(&format!("UPDATE operation_queue SET claim_id = 'c1' WHERE op_id = '{first}'"))
+            .unwrap();
+        hold.store(true, Ordering::SeqCst);
+        let typed = docx(b'd');
+        assert_eq!(save_in(&s, window, &typed, 2), Ok(SaveEnd::Uploading { base: 2 }));
+        assert_eq!(ops(&s, ID).len(), 2, "the one being sent is left alone");
+        db(&s)
+            .test_execute(&format!("UPDATE operation_queue SET claim_id = NULL WHERE op_id = '{first}'"))
+            .unwrap();
+        hold.store(false, Ordering::SeqCst);
+        assert!(common::wait_until(60, || ops(&s, ID).is_empty()), "the earlier save stayed");
+        assert_eq!(server_bytes(&s, ID), typed);
+    });
+}

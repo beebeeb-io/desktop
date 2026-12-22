@@ -154,8 +154,9 @@ fn office_edit_a_save_from_an_older_base_is_a_conflict_and_writes_nothing() {
 fn office_edit_keep_both_makes_the_conflict_copy_name() {
     let (engine, _d, _r, db) = setup();
     let session = engine.acct.session_generation();
+    let opening = engine.viewer_opening(session, DOC);
     let copy = engine
-        .save_office_copy_for(session, DOC, &package(), "Invented PC", "10.15")
+        .save_office_copy_for(session, DOC, &package(), "Invented PC", "10.15", opening)
         .expect("the copy is stored");
     assert_eq!(copy.name, "Invented doc (Invented PC, 10.15).docx");
     assert_eq!(
@@ -191,7 +192,7 @@ fn office_edit_a_damaged_package_is_refused_and_nothing_is_written() {
             Err(EditRefused::Failed)
         );
         assert_eq!(
-            engine.save_office_copy_for(session, DOC, &bytes, "d", "1.00").err(),
+            engine.save_office_copy_for(session, DOC, &bytes, "d", "1.00", opening).err(),
             Some(EditRefused::Failed)
         );
         assert_eq!(
@@ -229,7 +230,7 @@ fn office_edit_a_save_after_sign_out_is_refused() {
         Err(EditRefused::NotSignedIn)
     );
     assert_eq!(
-        engine.save_office_copy_for(session, DOC, &package(), "d", "1.00").err(),
+        engine.save_office_copy_for(session, DOC, &package(), "d", "1.00", opening).err(),
         Some(EditRefused::NotSignedIn)
     );
     assert_eq!(
