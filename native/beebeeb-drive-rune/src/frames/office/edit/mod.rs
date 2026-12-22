@@ -173,7 +173,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
 
 /// A live page, grid or slide with the ribbon above it and the status line under it.
 pub fn chrome(_s: &State, cx: &mut Cx<State>, ui: &Ui, kind: EditKind, body: El) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let unsaved = ui.office.edit.as_ref().is_some_and(EditUi::unsaved);
     let keeping = save::keeping(ui);
     // The tools of the kind's ribbon come from its own file once that task lands; until then the shared ribbon.

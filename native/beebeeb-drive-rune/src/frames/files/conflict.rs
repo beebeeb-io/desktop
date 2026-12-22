@@ -188,7 +188,7 @@ fn side(key: &str, side: &Side, t: &Theme) -> El {
 
 /// The dialog's card. The shell draws the scrim and the window behind it.
 pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let Some((conflict, at, of)) = shown(s) else {
         // The file was answered somewhere else, or nothing is connected: say so, change nothing.
         let foot = row().center_y().justify_end().child(

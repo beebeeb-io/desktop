@@ -487,7 +487,7 @@ fn page_of_words(t: &Theme) -> El {
 
 /// The window of the three states: the caption, the sidebar, the window's toolbar, the body, the status bar.
 pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, body: &StateBody) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let title = s.identity.main_window_title();
     let state = body.state;
     // The F6 stops in the order the window reads: the sidebar, the toolbar, the status line (a state's middle has no

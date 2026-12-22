@@ -672,7 +672,7 @@ const PAGE: isize = 10;
 fn window(s: &State, cx: &mut Cx<State>, here: Section, main: El) -> El {
     // Keyboard as Windows has it: Tab visits every control.
     cx.web_focus();
-    let t = crate::theme::tokens::theme(cx.system_dark());
+    let t = crate::theme::tokens::theme(crate::theme::dark(cx));
     let main_pane = |main: El| crate::ui::focus::pane(rune::col().grow(1.0).min_w(0.0).min_h(0.0).h_full().child(main), "this-pc-main");
     rune::col()
         .key("window")

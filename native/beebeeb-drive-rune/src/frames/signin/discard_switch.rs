@@ -161,7 +161,7 @@ pub fn words(ask: &Ask) -> Words {
 
 /// The confirmation card, drawn by the refusal modal in its place while [`CONFIRMATION`] waits for its attempt.
 pub fn card(pending: &Pending, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let words = words(&pending.ask);
     let mut body = vec![kit::label("discard-switch-lost", &words.lost, type_::BODY, t.text).wrap()];
     for (index, name) in words.names.iter().enumerate() {

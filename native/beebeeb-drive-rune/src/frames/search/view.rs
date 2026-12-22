@@ -67,7 +67,7 @@ fn push(intent: Intent) -> impl Fn(&mut State) + 'static {
 }
 
 pub fn window(s: &State, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let ui = &s.frames.find;
     let shows = actions::shows(s);
     let content = match &shows {

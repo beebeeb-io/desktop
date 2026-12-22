@@ -1130,7 +1130,7 @@ pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
         Some(ui) if here.as_deref() == Some(ui.file.id.as_str()) => {
             let page = view(s, ui, cx);
             // Share and Version history of the open file are Files' dialogs: they stand over the viewer.
-            let theme = tokens::theme(cx.system_dark());
+            let theme = tokens::theme(crate::theme::dark(cx));
             match crate::frames::files::window::dialog_over_viewer(s, &theme) {
                 Some(dialog) => rune::el().key("viewer-root").w_full().h_full().child(page).child(dialog),
                 None => page,
@@ -1152,7 +1152,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
         Body::Sheet(_) | Body::Deck(_) | Body::Doc(_) | Body::OfficeState(_) => return office_glue::window(s, cx, ui),
         _ => {}
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     if let Some(editor) = &ui.editor {
         let dirty = editor.dirty();
         let unsaved = format!("Changes not saved yet \u{00B7} version {}", ui.file.version);

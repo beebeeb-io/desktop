@@ -6,7 +6,7 @@
 //! the event on. The Objective-C runtime is called directly, like `macos_panels.rs`: no new crate.
 //!
 //! Pure and tested (`macos_tray_tests.rs`): the frame → [`Anchor`] conversion (AppKit's origin is bottom-left of the
-//! primary display, the flyout's is top-left), the appearance → theme pick, the menu spec from the model.
+//! primary display, the flyout's is top-left), the mode's name → theme pick, the menu spec from the model.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +61,8 @@ pub(super) fn anchor_from_frames(
     }
 }
 
-/// The menu bar's mode from the appearance name (`NSAppearanceNameDarkAqua`, `…VibrantDark`, `…Aqua`).
+/// The menu bar's mode from a mode's name (`AppleInterfaceStyle`'s "Dark", or an appearance name such as
+/// `NSAppearanceNameDarkAqua`); anything else, or nothing, is light.
 pub(super) fn theme_from_appearance(name: &str) -> TaskbarTheme {
     if name.contains("Dark") {
         TaskbarTheme::Dark
@@ -522,19 +523,17 @@ pub fn create_tray(model: &TrayModel, on_event: TrayHandler) -> Result<Box<dyn T
     Ok(Box::new(MacTray { shared }))
 }
 
-/// The menu bar's mode: the app's effective appearance follows the system's (light or dark menu bar).
+/// The menu bar's mode: the system's, never the app's. The app's own appearance is the Theme setting's
+/// (`theme::set_choice`), so the system's mode is read from the person's defaults: `AppleInterfaceStyle` is "Dark"
+/// while macOS is dark and absent while it is light.
 pub fn taskbar_theme() -> TaskbarTheme {
     on_main(|| {
-        let app = send!(Id; class("NSApplication"), "sharedApplication");
-        let appearance = if app.is_null() {
-            std::ptr::null_mut()
-        } else {
-            send!(Id; app, "effectiveAppearance")
-        };
-        if appearance.is_null() {
+        let defaults = send!(Id; class("NSUserDefaults"), "standardUserDefaults");
+        if defaults.is_null() {
             return TaskbarTheme::Dark;
         }
-        theme_from_appearance(&string_of(send!(Id; appearance, "name")))
+        let style = send!(Id; defaults, "stringForKey:", nsstring("AppleInterfaceStyle") => Id);
+        theme_from_appearance(&string_of(style))
     })
 }
 

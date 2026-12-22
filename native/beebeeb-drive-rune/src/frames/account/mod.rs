@@ -1032,7 +1032,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // Keyboard as Windows has it: Tab visits every control, Space and Enter press the focused one.
     cx.web_focus();
-    let t = tokens::theme(s.settings.dark(cx.system_dark()));
+    let t = tokens::theme(crate::theme::dark(cx));
     // The shell says which section shows. What this lane has open inside a section counts only
     // while it belongs to that section (`sync` forgets the rest on the next input).
     let section = routed(s).unwrap_or(SettingsPane::Account);

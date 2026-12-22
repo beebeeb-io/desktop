@@ -784,7 +784,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         return crate::shell::placeholder::window(s, cx, crate::shell::registry::group_for(&s.shell.app));
     }
     cx.web_focus();
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let ui = &s.photos;
     let mut front = Vec::new();
     if let Some(open) = ui.menu {

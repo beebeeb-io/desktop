@@ -769,7 +769,7 @@ fn window_with(
     thumb: &dyn Fn(u32) -> Option<SlidePage>,
     stage_page: &dyn Fn(u32) -> Option<SlidePage>,
 ) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     // The F6 stops in the order the window reads: the sidebar, then `office::order`'s.
     let side_bar = sidebar::sidebar(s, &t);
     super::order(ui.office.edit.is_some(), true, true, false);
@@ -973,7 +973,7 @@ pub fn presenting(s: &State) -> bool {
 }
 
 fn present_of(cx: &mut Cx<State>, deck: &DeckBody, centre: El) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     col()
         .key("pres-stage")
         .role("group")

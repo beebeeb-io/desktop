@@ -313,6 +313,8 @@ impl<C: CredentialStores + 'static> EngineSettingsSource<C> {
                 ThemeChoice::System
             }
         };
+        // Every window draws in it from here on, also while locked or signed out.
+        crate::theme::set_choice(theme);
         let alerts = NotificationsPart::new(engine.clone(), identity, config.as_ref());
         let updates = updates::UpdatesPart::for_this_pc(&engine, identity, config.as_ref());
         let (answers, inbox) = mpsc::channel();
@@ -616,6 +618,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
                     } else if self.saving == 0 {
                         // The last write failed: back to what the file holds.
                         self.theme = self.saved_theme;
+                        crate::theme::set_choice(self.theme);
                         pumped.toast = Some(THEME_NOT_SAVED);
                     }
                 }
@@ -788,6 +791,7 @@ impl<C: CredentialStores + 'static> SettingsSource for EngineSettingsSource<C> {
         let sent = self.theme_writer().is_some_and(|writer| writer.send(theme).is_ok());
         if sent {
             self.theme = theme;
+            crate::theme::set_choice(theme);
             self.saving += 1;
         } else {
             log("settings: the theme could not be saved (no writer)");

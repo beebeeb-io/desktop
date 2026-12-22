@@ -26,7 +26,7 @@ pub fn apply(el: El, color: Color) -> El {
 
 /// The view's default ring. Call it at the top of every window view, on every run.
 pub fn install<S>(cx: &mut Cx<S>) {
-    cx.focus_ring(RING_WIDTH, RING_OFFSET, tokens::theme(cx.system_dark()).accent_deep);
+    cx.focus_ring(RING_WIDTH, RING_OFFSET, tokens::theme(crate::theme::dark(cx)).accent_deep);
     // This run's panes start empty; the last run's list stays with the panes it built.
     PANES.with(|p| *p.borrow_mut() = Rc::default());
 }
