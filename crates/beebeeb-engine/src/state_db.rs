@@ -688,6 +688,11 @@ pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 mod unsent_cancel;
 mod superseded;
 pub use superseded::Superseded;
+// A refused edit in the sync folder: kept both.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
+#[cfg(not(target_os = "macos"))]
+pub use keep_both_edit::{PlaceHolds, RefusedEdit, RefusingVersion};
 use superseded::retire_superseded_conn;
 use unsent::{NOT_DOWNLOADED_SQL, UNSENT_KINDS_SQL};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
