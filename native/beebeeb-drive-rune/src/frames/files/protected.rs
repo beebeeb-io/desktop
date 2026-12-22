@@ -679,8 +679,10 @@ pub fn layer(s: &State, t: &Theme) -> Option<El> {
     let ok = settings_dialog::button(0, "OK", Weight::Primary, t).on_press_tx(|s: &mut State, tx: &mut Tx| {
         s.close_protected(tx);
     });
-    let open_settings = backups_kit::button_md(1, "Open Settings", None, Md::Plain, t)
-        .on_press(|s: &mut State| s.open_protected_settings());
+    let open_settings = banner::pressable(
+        backups_kit::button_md(1, "Open Settings", None, Md::Plain, t),
+        open_settings,
+    );
     let card = dialog::dialog(
         dialog::Dialog {
             alert: true,

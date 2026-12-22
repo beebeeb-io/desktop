@@ -70,13 +70,17 @@ pub type Handler = fn(&mut State, &mut Tx);
 
 /// A button that Enter presses too, as Windows users expect. Rune presses a focused control on
 /// Space, and on Return only a row, a link or the window's default button (rune README, "Key
-/// routing", step 5), so the button hears Return itself.
-pub fn pressable(button: El, run: Handler) -> El {
-    button.on_press_tx(move |s: &mut State, tx: &mut Tx| run(s, tx)).on_key(
+/// routing", step 5), so the button hears Return itself: with Cancel focused, Return is Cancel's, never
+/// the default button's. A held Return presses once.
+pub fn pressable(button: El, run: impl Fn(&mut State, &mut Tx) + Clone + 'static) -> El {
+    let press = run.clone();
+    button.on_press_tx(move |s: &mut State, tx: &mut Tx| press(s, tx)).on_key(
         move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
             let plain = !(ev.mods.shift || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl);
             if ev.key == Key::Enter && plain {
-                run(s, tx);
+                if !tx.key_repeat() {
+                    run(s, tx);
+                }
                 return true;
             }
             false

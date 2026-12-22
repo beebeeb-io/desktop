@@ -18,7 +18,7 @@ use crate::theme::tokens::{type_, Theme};
 use crate::theme::{icons, icons_files};
 use crate::ui::settings_dialog::DIALOG_TITLE;
 use crate::ui::settings_shell::SUB;
-use crate::ui::{button, kit};
+use crate::ui::{banner, button, kit};
 use crate::State;
 use rune::{col, el, row, Color, El, Key, KeyEvent, Span, TextStyle, Tx};
 
@@ -188,8 +188,8 @@ fn head(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
     }
     let close = crate::ui::toolbar::tool("pv-close", "Close preview", &icons_files::CLOSE, t);
     let close = match mode {
-        Mode::Files => close.on_press_tx(|s: &mut State, tx: &mut Tx| s.close_dialog(tx)),
-        Mode::ReadOnly { close: press, .. } => close.on_press_tx(*press),
+        Mode::Files => banner::pressable(close, State::close_dialog),
+        Mode::ReadOnly { close: press, .. } => banner::pressable(close, *press),
     };
     let head = row()
         .key("pv-head")
@@ -212,12 +212,12 @@ fn head(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
     if matches!(mode, Mode::ReadOnly { .. }) {
         return head;
     }
-    let mut head = head.child(
-        crate::ui::toolbar::tool("pv-share", "Share\u{2026}", &icons::SHARE, t)
-            .on_press(|s: &mut State| s.share_from_preview()),
-    );
+    let mut head = head.child(banner::pressable(
+        crate::ui::toolbar::tool("pv-share", "Share\u{2026}", &icons::SHARE, t),
+        |s: &mut State, _: &mut Tx| s.share_from_preview(),
+    ));
     if matches!(state, Previewed::Shown(_)) {
-        head = head.child(
+        head = head.child(banner::pressable(
             crate::ui::settings_controls::button(
                 0,
                 "Open in its app",
@@ -225,9 +225,9 @@ fn head(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
                 crate::ui::settings_controls::Emphasis::Plain,
                 t,
             )
-            .key("pv-open")
-            .on_press_tx(|s: &mut State, tx: &mut Tx| s.open_from_preview(tx)),
-        );
+            .key("pv-open"),
+            |s: &mut State, tx: &mut Tx| s.open_from_preview(tx),
+        ));
     }
     head
 }
@@ -364,17 +364,17 @@ fn blank(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
         // It is kept already: the button has nothing to do.
         keep.opacity(0.4).disabled(true)
     } else {
-        keep.on_press_tx(|s: &mut State, tx: &mut Tx| s.keep_from_preview(tx))
+        banner::pressable(keep, |s: &mut State, tx: &mut Tx| s.keep_from_preview(tx))
     };
     blank.child(
         row()
             .key("pv-blank-actions")
             .gap(scale::space::S8)
             .mt(12.0)
-            .child(
-                button::outline_button("pv-open-with", "Open in another app\u{2026}", None, t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.open_with(tx)),
-            )
+            .child(banner::pressable(
+                button::outline_button("pv-open-with", "Open in another app\u{2026}", None, t),
+                |s: &mut State, tx: &mut Tx| s.open_with(tx),
+            ))
             .child(keep),
     )
 }

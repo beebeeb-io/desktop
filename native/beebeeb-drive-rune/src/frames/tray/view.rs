@@ -70,6 +70,9 @@ fn track(t: &Theme) -> Color {
     t.text.alpha(0.09)
 }
 
+/// The list of changes: its one Tab stop.
+pub const LIST_KEY: &str = "list-rows";
+
 pub fn row_key(row: usize) -> String {
     format!("row-{row}")
 }
@@ -422,7 +425,7 @@ fn changes_list<S: 'static>(ui: &Ui, name: &str, host: Host<S>, t: &Theme) -> El
     };
     let shown = rows.len().min(MAX_ROWS);
     let mut content = col()
-        .key("list-rows")
+        .key(LIST_KEY)
         .role("list")
         .label(format!(
             "Recent changes, {shown} {}",
