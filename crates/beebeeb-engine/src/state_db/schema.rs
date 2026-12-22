@@ -498,6 +498,13 @@ impl StateDb {
             "CREATE INDEX IF NOT EXISTS idx_files_unknown ON files(item_kind) WHERE {};",
             GUARDED_SQL
         ))?;
+        // 0.9.3: `queue_hold_summary`'s `folder_in_trash` group reads this alone: `last_error` is in no other index, and
+        // the tray asks every few seconds. It holds only the changes that stopped for that reason.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_folder_in_trash
+                 ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
+                 WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
+        ))?;
         // Tasks 1888, 2226 (spec D7): `queue_hold_summary`'s `waiting_for_folder` group reads these two alone, so the
         // tray's poll stays inside task 2243's budget. The first holds only the folder creates; the second finds the
         // changes in a folder, and with `idx_files_parent_id` serves the reconcile pass's remaps (`REMAP_FILES_SQL`,

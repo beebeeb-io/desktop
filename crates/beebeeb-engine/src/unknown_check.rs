@@ -426,6 +426,10 @@ fn guard_row(
     let Some(path) = crate::engine_bridge::EngineBridge::placeholder_path_under(sync_root, &row.path) else {
         return clear(&row.file_id);
     };
+    // Windows allows no file with this name: nothing is there to mark.
+    if cfg!(target_os = "windows") && !crate::drive_v2::case_place::windows_allows(&row.path) {
+        return clear(&row.file_id);
+    }
     let seen = view(&path);
     // Review-157 F1 (spec row 22): a file that can't be read now (held by another app) may
     // hold bytes that read in sync; its mark stays pending and is retried every tick.
@@ -523,6 +527,11 @@ pub fn verify_orphan(
         db.forget_unknown_orphan(rel_path)?;
         return Ok(false);
     };
+    // Windows allows no file with this name: nothing is there.
+    if cfg!(target_os = "windows") && !crate::drive_v2::case_place::windows_allows(rel_path) {
+        db.forget_unknown_orphan(rel_path)?;
+        return Ok(false);
+    }
     let (on_disk, in_sync, identity) = match view(&path) {
         PlatformView::Placeholder {
             on_disk,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::{CredentialStores, Engine};
 use crate::api_client::ApiClient;
-use crate::drive_v2::DriveError;
+use crate::drive_v2::{case_place, DriveError};
 use crate::engine_bridge::EngineBridge;
 use crate::file_ops::{self, queued};
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
@@ -83,11 +83,28 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
-    /// Rename the item `id`.
+    /// Rename the item `id`. On Windows only an item whose name it allows no file for: any other is renamed on disk.
     pub fn queued_rename(&self, id: &str, name: &str) -> Result<(), DriveError> {
+        let sync_root = if cfg!(target_os = "windows") {
+            Some(self.sync_root().map_err(|_| DriveError::Failed("sync root"))?)
+        } else {
+            None
+        };
         self.queued_files(|bridge, ids| {
             let entry = file_ops::resolve(bridge.db(), id)?;
+            if let Some(sync_root) = &sync_root {
+                // Renamed elsewhere since the caller looked: its entry may be on disk now.
+                if case_place::windows_allows(&entry.path) {
+                    return Err(DriveError::Conflict);
+                }
+                queued::refuse_anothers_place(bridge.db(), sync_root, &entry, name)?;
+            }
             ids.push(queued::rename(bridge, &entry, name)?);
+            if let Some(sync_root) = &sync_root
+                && let Err(error) = queued::online_only_where_nothing_is(bridge.db(), sync_root, id)
+            {
+                tracing::warn!(?error, "queued rename: could not set the files that are not on disk to online only");
+            }
             Ok(())
         })
     }
