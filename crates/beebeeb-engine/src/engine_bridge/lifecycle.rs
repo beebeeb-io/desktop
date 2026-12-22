@@ -369,6 +369,7 @@ impl EngineBridge {
         #[cfg(target_os = "windows")]
         if !self.is_stopping() {
             crate::windows_cf::upload_finalization::retry(&self.db, sync_root);
+            self.put_back_what_waited(sync_root, &mut outcome);
         }
         let mut due = DueOperations::new(self.db.list_due_operations(now)?);
 
@@ -555,14 +556,25 @@ impl EngineBridge {
                     outcome.retried_op_ids.push(op.op_id);
                 }
                 Err(error) if !completed && protected_folder_refusal(&error).is_some() => {
-                    if !self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)? {
+                    // The Files window moved the row when it queued the op; the server will never have the change.
+                    // Before the restore: its placeholder pass reads the rows. An op whose put-back must wait is
+                    // kept, paused, for `put_back_what_waited`.
+                    let recorded = if self.put_back_a_refused_rename(&op, sync_root, &mut outcome) {
+                        self.db.record_pause_claimed(
+                            &op.op_id,
+                            &claimed.claim_id,
+                            OperationPauseReason::Permission,
+                            Some(&error.to_string()),
+                            now,
+                        )?
+                    } else {
+                        self.db.finish_claimed(&op.op_id, &claimed.claim_id, None)?
+                    };
+                    if !recorded {
                         log_queue_state_moved(&op.op_id, "protected");
                         continue;
                     }
                     let words = protected_folder_refusal(&error).unwrap_or_default();
-                    // The Files window moved the row when it queued the op; the server will never have the change.
-                    // Before the restore: its placeholder pass reads the rows.
-                    self.put_back_a_refused_rename(&op, sync_root, &mut outcome);
                     self.restore_after_protected_refusal(&op, sync_root, &words);
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
                 }

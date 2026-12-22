@@ -949,6 +949,17 @@ impl StateDb {
             FpChangeKind::Reparented
         };
         record_file_change_conn(&tx, file_id, kind, current_parent)?;
+        // The item moved on the server while the op held the row (`upsert_server_file_row`): the old place is no
+        // longer the server's, and that change is not sent again.
+        let moved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE op_id = ?1
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.server_moved') END = 1)",
+            params![op.op_id],
+            |r| r.get(0),
+        )?;
+        if moved {
+            Self::request_resnapshot_conn(&tx)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -961,14 +972,15 @@ impl StateDb {
             "SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue
              WHERE kind IN ('rename_file', 'move_file') AND claim_id IS NULL
                AND (paused_reason = 'permission' OR (paused_reason IS NULL AND attempts >= max_attempts))
-               AND {MADE_IN_APP_SQL} AND json_extract(metadata_json, '$.local_rename') = 1
+               AND CASE WHEN {MADE_IN_APP_SQL} THEN json_extract(metadata_json, '$.local_rename') END = 1
              ORDER BY rowid"
         ))?;
         let rows = stmt.query_map([], pending_operation_from_row)?;
         rows.collect()
     }
     /// The rows a put-back of `op` takes back ([`Self::revert_app_rename`]): the item and, for a folder, everything
-    /// under it, at their places now, children before parents. `None`: the item is no longer where `op` put it.
+    /// under it, at their places now, children before parents (none are read while they are busy). `None`: the item is
+    /// no longer where `op` put it.
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub fn app_rename_rows(&self, op: &PendingOperation) -> Result<Option<AppRenameRows>> {
         let Some(file_id) = op.file_id.as_deref() else {
@@ -998,6 +1010,9 @@ impl StateDb {
             params![file_id, op.op_id],
             |r| r.get(0),
         )?;
+        if busy {
+            return Ok(Some(AppRenameRows { rows: Vec::new(), busy }));
+        }
         let mut stmt = conn.prepare(&format!(
             "{SUBTREE}
              SELECT file_id, path, item_kind, local_hash, CASE WHEN fetched_min_version > 0 THEN fetched_hash END
@@ -1149,7 +1164,7 @@ pub struct AppRenameRows {
 }
 
 /// An op the Files window queued (`EngineBridge::queue_app_rename`).
-const MADE_IN_APP_SQL: &str = "COALESCE(CASE WHEN json_valid(metadata_json)
+pub(super) const MADE_IN_APP_SQL: &str = "COALESCE(CASE WHEN json_valid(metadata_json)
        THEN json_extract(metadata_json, '$.made_in_app') END = 1, 0)";
 
 /// The item is where `op`, a rename or move, put it: its parent and the name it ends in are the op's.

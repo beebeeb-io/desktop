@@ -137,8 +137,8 @@ impl PassGate {
         }
     }
 
-    /// The passes ran (for `why`) and reported `outcome`. A run that did not finish (it panicked) passes
-    /// `PassOutcome { left: 1 }`.
+    /// The passes ran (for `why`) and reported `outcome`. (A run that panics never gets here: the runner starts a
+    /// fresh gate.)
     pub fn ran(&mut self, why: RunWhy, outcome: PassOutcome, now: Instant) {
         self.last_full = Some(now);
         self.owed = why.was_a_change();

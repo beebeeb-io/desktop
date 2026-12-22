@@ -887,6 +887,22 @@ pub fn open_for_state(path: &std::path::Path) -> std::io::Result<std::fs::File> 
         .open(path)
 }
 
+/// Whether the file at `path` can be deleted now: no program has it open without sharing deletes. Nothing is fetched
+/// and nothing is changed.
+pub fn can_be_deleted(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .is_ok()
+}
+
 /// What a file's modification time cannot show. Windows moves `ChangeTime` on every write
 /// and on every change of the file's times, and an ordinary tool cannot set it back; a file renamed
 /// over the path has another file index.

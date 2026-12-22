@@ -121,6 +121,7 @@ impl StateDb {
             None
         };
         let mut entry = entry.clone();
+        let server_path = entry.path.clone();
         if let Some((path, _)) = &held {
             entry.path = path.clone();
         }
@@ -128,7 +129,24 @@ impl StateDb {
         let mut contract =
             get_file_contract_state_conn(&tx, &entry.file_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         update(&mut contract);
-        if let Some((_, parent_id)) = held {
+        if let Some((path, parent_id)) = held {
+            let place = |path: &str| path.trim_matches('/').to_string();
+            if (place(&server_path), &contract.parent_id) != (place(&path), &parent_id) {
+                // Neither here nor where the window's rename found it: another device moved it. A put-back of that
+                // rename asks for the list again (`revert_app_rename`).
+                tx.execute(
+                    &format!(
+                        "UPDATE operation_queue
+                         SET metadata_json = json_set(metadata_json, '$.server_moved', json('true'))
+                         WHERE file_id = ?1 AND kind IN ('rename_file', 'move_file')
+                           AND CASE WHEN {} THEN
+                                 NOT (TRIM(json_extract(metadata_json, '$.vacated_path'), '/') IS ?2
+                                      AND json_extract(metadata_json, '$.vacated_parent_id') IS ?3) END",
+                        super::landing::MADE_IN_APP_SQL
+                    ),
+                    params![entry.file_id, place(&server_path), contract.parent_id],
+                )?;
+            }
             contract.parent_id = parent_id;
         }
         set_file_contract_state_conn(&tx, &contract)?;

@@ -607,8 +607,10 @@ impl EarlyPasses {
     }
 }
 
-/// LD-0113 §6.3: put back every placeholder a protected row lost (the after-the-fact restore), now.
+/// LD-0113 §6.3: put back every placeholder a protected row lost (the after-the-fact restore), now. One pass at a time
+/// ([`super::between_placeholder_passes`]).
 pub fn restore_placeholders(db: &crate::state_db::StateDb, sync_root: &std::path::Path) -> usize {
+    let _one_pass = super::placed_memo();
     populate_placeholders(db, sync_root, &mut PlacedMemo::default()).created
 }
 

@@ -7,7 +7,9 @@
 //!
 //! Windows only: by the time the server answers, the item may be on disk under the new name. It cannot follow the row
 //! back (no file there may have the old name), so its placeholders are removed, as for an item the server no longer
-//! lists. That is done only when nothing of the person's is there ([`disk_can_follow`]); otherwise the new name stays.
+//! lists. That is done only when nothing of the person's is there ([`disk_can_follow`]), nothing else of the item is
+//! queued, no program has it open and no placeholder pass is running; until then the new name stays, and every queue
+//! step looks again ([`EngineBridge::put_back_what_waited`]).
 //!
 //! Must not: remove or move a byte the server does not have; log a name or a path.
 
@@ -41,41 +43,38 @@ impl EngineBridge {
     /// place is put back here (`StateDb::revert_app_rename`: the row and a folder's descendants, the change logged
     /// for Finder, the hold on the row let go), and the item is signalled by the caller's `invalidated_item_ids`.
     /// The op stays in the queue for the words the window has for a change that was not sent. Never a rename made in
-    /// Explorer.
+    /// Explorer. `true` (Windows): it must wait, and [`Self::put_back_what_waited`] tries again while the op is there.
     pub(super) fn put_back_a_refused_rename(
         &self,
         op: &PendingOperation,
         #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] sync_root: &Path,
         outcome: &mut TransferLoopOutcome,
-    ) {
+    ) -> bool {
         if !matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) || !made_in_the_app(op) {
-            return;
+            return false;
         }
+        // A pass that read the rows before this would make the placeholders at the new name again.
+        #[cfg(target_os = "windows")]
+        let Some(_no_pass) = crate::windows_cf::between_placeholder_passes() else {
+            return true;
+        };
         #[cfg(target_os = "windows")]
         let on_disk = match self.db.app_rename_rows(op) {
-            Ok(Some(found))
-                if !found.busy
-                    && disk_can_follow(
-                        &self.db,
-                        sync_root,
-                        &found.rows,
-                        &crate::windows_cf::placeholders::placeholder_local_entry_trusting,
-                    ) =>
-            {
+            Ok(Some(found)) if !found.busy && disk_can_follow(&self.db, sync_root, &found.rows, &deletable_state) => {
                 found.rows
             }
             // The row is elsewhere by now: only the hold goes, below, and nothing on disk is touched.
             Ok(None) => Vec::new(),
             Ok(Some(_)) => {
-                tracing::warn!(
+                tracing::debug!(
                     op_id = %op.op_id,
                     "a refused rename keeps its new name: this PC holds changes under it"
                 );
-                return;
+                return true;
             }
             Err(error) => {
                 tracing::warn!(op_id = %op.op_id, error = %error, "a refused rename or move could not be put back");
-                return;
+                return true;
             }
         };
         match self.db.revert_app_rename(op) {
@@ -91,14 +90,55 @@ impl EngineBridge {
                     "a refused rename or move was put back"
                 );
                 outcome.invalidated_item_ids.extend(op.file_id.clone());
+                false
             }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                op_id = %op.op_id,
-                error = %error,
-                "a refused rename or move could not be put back"
-            ),
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(op_id = %op.op_id, error = %error, "a refused rename or move could not be put back");
+                cfg!(target_os = "windows")
+            }
         }
+    }
+
+    /// The refused renames that could not be put back when the answer came ([`Self::put_back_a_refused_rename`]). Each
+    /// look reads the item and, for a folder, what is under it, so the next one waits fifty times as long as the last
+    /// one took: a folder of 100,000 files that can never go back costs 2% of the time, one file is looked at within
+    /// the second.
+    #[cfg(target_os = "windows")]
+    pub(super) fn put_back_what_waited(&self, sync_root: &Path, outcome: &mut TransferLoopOutcome) {
+        use std::time::Instant;
+        static LOOK_AGAIN: std::sync::Mutex<std::collections::BTreeMap<String, Instant>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let look_again = || LOOK_AGAIN.lock().unwrap_or_else(|p| p.into_inner());
+        let ops = match self.db.refused_app_renames() {
+            Ok(ops) => ops,
+            Err(error) => {
+                tracing::warn!(error = %error, "a refused rename or move could not be put back");
+                return;
+            }
+        };
+        for op in ops {
+            let started = Instant::now();
+            if look_again().get(&op.op_id).is_some_and(|at| started < *at) {
+                continue;
+            }
+            if self.put_back_a_refused_rename(&op, sync_root, outcome) {
+                look_again().insert(op.op_id, Instant::now() + started.elapsed() * 50);
+            } else {
+                look_again().remove(&op.op_id);
+            }
+        }
+    }
+}
+
+/// What the file at `path` holds, as the platform says; one a program has open cannot be deleted and reads as in use.
+#[cfg(target_os = "windows")]
+fn deletable_state(path: &Path, agreed: bool) -> LocalEntry {
+    use crate::windows_cf::placeholders::{can_be_deleted, placeholder_local_entry_trusting};
+    if can_be_deleted(path) {
+        placeholder_local_entry_trusting(path, agreed)
+    } else {
+        LocalEntry::Unreadable
     }
 }
 
