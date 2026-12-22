@@ -12,10 +12,11 @@ const TOO_OLD_RENAME_SQL: &str = "kind IN ('rename_file', 'move_file') AND pause
      AND last_error_class IS NULL AND COALESCE(last_error, '') LIKE '%426 Upgrade Required%'";
 
 /// An edit 0.8.25 gave up that the server refused with a 400 at its start: that version cannot write the version's own
-/// record, which a file saved by a newer app needs. Once for each edit (`sent_again`): a 400 has other reasons too.
+/// record, which a file saved by a newer app needs. Or with a 426, as a rename. Once for each edit (`sent_again`): a 400 has other reasons too.
 const TOO_OLD_EDIT_SQL: &str = "paused_reason IS NULL AND attempts >= max_attempts AND kind = 'upload_version'
      AND last_error_class IS NULL AND origin != 'backup'
-     AND COALESCE(last_error, '') LIKE '%(400 Bad Request)%/uploads/init%'
+     AND (COALESCE(last_error, '') LIKE '%(400 Bad Request)%/uploads/init%'
+          OR COALESCE(last_error, '') LIKE '%426 Upgrade Required%')
      AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.sent_again') IS NULL ELSE 0 END";
 
 /// What [`StateDb::old_stops`] looks for.
