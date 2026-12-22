@@ -206,7 +206,7 @@ impl TextDraft {
             return;
         }
         match self.shared.tap.try_lock() {
-            Ok(mut tap) => tap.rebind(session),
+            Ok(tap) => tap.rebind(session),
             Err(TryLockError::Poisoned(tap)) => tap.into_inner().rebind(session),
             Err(TryLockError::WouldBlock) => {}
         }
