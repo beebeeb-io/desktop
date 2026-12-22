@@ -229,3 +229,117 @@ fn rc2_keys_the_switcher_opens_with_enter_and_its_arrows_reach_the_last_row() {
         "and gives the keyboard back to the pill"
     );
 }
+
+// ---- ⌘⌫ on a Mac ----
+
+fn cmd() -> Mods {
+    Mods {
+        cmd: true,
+        logo: true,
+        ..Mods::default()
+    }
+}
+
+fn backspace(mods: Mods) -> KeyEvent {
+    KeyEvent {
+        key: Key::Backspace,
+        mods,
+    }
+}
+
+#[test]
+fn cmd_backspace_is_a_plain_delete_on_a_mac_only() {
+    let delete = trash_key(&backspace(cmd()), true).expect("⌘⌫ is Move to Trash");
+    assert_eq!((delete.key.clone(), delete.mods), (Key::Delete, Mods::default()));
+    assert!(trash_key(&backspace(cmd()), false).is_none(), "not a Mac");
+    assert!(trash_key(&backspace(ctrl()), true).is_none(), "Cmd alone, not with Ctrl");
+    for mods in [
+        Mods::default(),
+        Mods { shift: true, ..cmd() },
+        Mods { alt: true, ..cmd() },
+    ] {
+        assert!(trash_key(&backspace(mods), true).is_none(), "{mods:?}");
+    }
+    let other = KeyEvent {
+        key: Key::Enter,
+        mods: cmd(),
+    };
+    assert!(trash_key(&other, true).is_none());
+}
+
+#[test]
+fn a_list_is_in_front_only_with_nothing_over_it() {
+    let mut rt = fixture();
+    for section in Section::ALL {
+        dispatch(&mut rt.state, Event::Navigate(Route::section(section)));
+        let takes_delete = !matches!(section, Section::SyncHistory | Section::AvailableOffline);
+        assert_eq!(list_in_front(&rt.state), takes_delete, "{}", section.label());
+    }
+    dispatch(&mut rt.state, Event::OpenSettings(SettingsPane::General));
+    assert!(!list_in_front(&rt.state), "Settings");
+    dispatch(&mut rt.state, Event::Navigate(Route::section(Section::Files)));
+    rt.state.toggle_menu(MenuKind::Sort);
+    assert!(!list_in_front(&rt.state), "an open menu");
+    rt.state.toggle_menu(MenuKind::Sort);
+    assert!(list_in_front(&rt.state));
+    dispatch(&mut rt.state, Event::OpenDialog(Dialog::Shortcuts));
+    assert!(!list_in_front(&rt.state), "a dialog");
+}
+
+/// What a key did to the Files window: the folder, how deep Back goes, the toast, and the selection.
+#[cfg(target_os = "macos")]
+fn left(rt: &Runtime<State>) -> (Option<String>, usize, String, Vec<usize>) {
+    let s = &rt.state;
+    (
+        s.listing.folder.id.clone(),
+        s.files.back.len(),
+        format!("{:?}", s.actions.toast),
+        s.selected_rows(),
+    )
+}
+
+/// The whole way in, with focus on the list (its own handler first) and nowhere (the shell's alone).
+#[cfg(target_os = "macos")]
+#[test]
+fn cmd_backspace_in_files_does_what_delete_does_and_never_goes_back() {
+    let run = |key: Key, mods: Mods, on_the_list: bool| {
+        let mut rt = fixture();
+        let folder = rt.state.listing.items.iter().find(|i| i.name == "Lisbon trip").map(|i| i.id.clone());
+        assert!(folder.is_some(), "the premise: the sample's folder");
+        rt.update(move |s, _| s.open_folder(folder));
+        settle(&mut rt);
+        rt.update(|s, _| s.select_only(0));
+        settle(&mut rt);
+        if on_the_list {
+            focus(&mut rt, "rows");
+        } else {
+            rt.update(|_, tx| tx.blur());
+            settle(&mut rt);
+            assert!(focused(&rt).is_none(), "the premise: focus is nowhere");
+        }
+        let before = left(&rt);
+        press(&mut rt, key, mods);
+        (before, left(&rt))
+    };
+    for on_the_list in [true, false] {
+        let (before, by_cmd) = run(Key::Backspace, cmd(), on_the_list);
+        let (_, by_delete) = run(Key::Delete, Mods::default(), on_the_list);
+        assert_eq!(by_cmd, by_delete, "on the list: {on_the_list}");
+        assert_ne!(by_cmd, before, "something was moved");
+        assert_eq!((&by_cmd.0, by_cmd.1), (&before.0, before.1), "the folder stays");
+        let (_, by_backspace) = run(Key::Backspace, Mods::default(), on_the_list);
+        assert_eq!(by_backspace.1, before.1 - 1, "Backspace alone is back");
+    }
+}
+
+/// An empty field keeps the key: nothing behind it is moved.
+#[cfg(target_os = "macos")]
+#[test]
+fn cmd_backspace_in_an_empty_field_moves_nothing() {
+    let mut rt = fixture();
+    rt.update(|s, _| s.select_only(0));
+    focus(&mut rt, crate::ui::keys::SEARCH_KEY);
+    let before = left(&rt);
+    press(&mut rt, Key::Backspace, cmd());
+    assert_eq!(left(&rt), before);
+}

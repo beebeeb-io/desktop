@@ -134,12 +134,16 @@ fn catalogue(kind: EditKind) -> Vec<Entry> {
     all
 }
 
+/// The key that deletes the slide, on the stage and in the strip. A Mac's "delete" is Backspace, which the stage does not
+/// take: there it is ⌦.
+const DELETE_KEY: &str = if cfg!(target_os = "macos") { "\u{2326}" } else { "Delete" };
+
 /// Duplicate and Delete slide: only with a slide on the stage; a deck keeps one slide, so Delete needs two.
 fn slide_entries(stage: Option<Stage>) -> Vec<Entry> {
     let Some(stage) = stage else { return Vec::new() };
     let mut all = vec![e("Slides", "Duplicate slide", Some(concat!(beebeeb_engine::primary_key!(), "D")), Run::Slide(SlideCmd::Duplicate))];
     if stage.count > 1 {
-        all.push(e("Slides", "Delete slide", Some("Delete"), Run::Slide(SlideCmd::Delete)));
+        all.push(e("Slides", "Delete slide", Some(DELETE_KEY), Run::Slide(SlideCmd::Delete)));
     }
     all
 }
