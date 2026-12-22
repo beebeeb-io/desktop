@@ -300,7 +300,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             body.insert(
                 "passphrase".into(),
-                passphrase.as_ref().map_or(Value::Null, |typed| Value::String(typed.to_string())),
+                // Trimmed, as core sends a new link's.
+                passphrase.as_ref().map_or(Value::Null, |typed| Value::String(typed.trim().to_string())),
             );
         }
         if body.is_empty() {
