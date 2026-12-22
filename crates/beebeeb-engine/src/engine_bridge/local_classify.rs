@@ -173,8 +173,11 @@ impl EngineBridge {
         // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path,
         // and where the entry was when that was another place.
         let vacated = self.db.is_vacated_by_pending_rename(&rel).and_then(|vacated| {
-            Ok(vacated
-                || self.db.is_vacated_by_pending_rename(&self.db.row_path_at_disk(&rel)?)?
+            if vacated {
+                return Ok(true);
+            }
+            let row_side = self.db.row_path_at_disk(&rel)?;
+            Ok((row_side != rel && self.db.is_vacated_by_pending_rename(&row_side)?)
                 || self.db.is_old_place_vacated_by_pending_rename(&rel)?)
         });
         if vacated.unwrap_or(true) {
