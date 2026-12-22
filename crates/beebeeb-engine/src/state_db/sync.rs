@@ -7,6 +7,25 @@ thread_local! {
     static SNAPSHOT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Set while a full list is fetched and applied ([`StateDb::list_runs`]).
+const LIST_RUNS_KEY: &str = "snapshot_runs";
+
+/// A full list runs. Dropped, it takes its mark away: when the list came, failed, or was stopped with the engine. Only a
+/// process that dies (or a panic) inside the list leaves the mark, for [`StateDb::note_list_never_ended`].
+#[must_use]
+pub struct ListRuns<'a>(&'a StateDb);
+
+impl Drop for ListRuns<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Ok(conn) = self.0.0.lock() {
+            let _ = conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY]);
+        }
+    }
+}
+
 /// Changes after an anchor, plus the anchor to resume from.
 type ChangePage = (Vec<FileChange>, Option<Vec<u8>>);
 
@@ -473,6 +492,27 @@ impl StateDb {
         Self::set_sync_state_i64(&conn, "snapshot_backoff_step", step)?;
         Self::set_sync_state_i64(&conn, "snapshot_backoff_until", now.saturating_add(wait))?;
         Ok(wait)
+    }
+    /// 0.9.3: a full list starts now; its mark stays until the returned value is dropped.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn list_runs(&self) -> Result<ListRuns<'_>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Self::set_sync_state_i64(&conn, LIST_RUNS_KEY, 1)?;
+        Ok(ListRuns(self))
+    }
+    /// 0.9.3, at the start of an engine run: when the last run's process died inside a full list, that list counts as a
+    /// failed one, once. On a Mac its request is kept, so each start asked for it again at once. Returns the seconds the
+    /// next list waits.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn note_list_never_ended(&self, now: i64) -> Result<Option<i64>> {
+        let left = {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])? > 0
+        };
+        if !left {
+            return Ok(None);
+        }
+        self.note_snapshot_failed(now, None).map(Some)
     }
     /// Fix-all 2 (row 04-first-sync): the account's FIRST list failed at `now` because the line or the server did not
     /// answer. The next try waits the next rung of [`crate::first_list_retry::LADDER_SECS`] (2 s, 5 s, 10 s, 20 s, 40 s,

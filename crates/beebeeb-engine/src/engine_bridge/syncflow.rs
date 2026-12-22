@@ -1323,6 +1323,10 @@ pub(super) async fn bootstrap_from_snapshot(
     // prune freshness cutoff that never prunes a row a concurrent local
     // completion stamps while this snapshot is in flight (see `prune_absent`).
     let started = std::time::Instant::now();
+    // 0.9.3: on a Mac the request is kept until a list came whole, so a process that dies inside one is found by the
+    // next engine run (`note_list_never_ended`). The mark goes at every way out of here.
+    #[cfg(target_os = "macos")]
+    let _runs = bridge.db().list_runs()?;
     crate::resnapshot_stage::listing_asked();
     let snapshot = bridge.api().sync_snapshot().await?;
     let fetch_ms = started.elapsed().as_millis() as u64;
