@@ -1058,7 +1058,8 @@ fn a_video_this_pc_can_play_has_a_play_button_and_no_word_that_it_cannot() {
     redraw(&mut rt, &script);
     let words: Vec<String> = rt.elements().iter().filter(|e| !e.exiting).filter_map(|e| e.text.clone()).collect();
     assert!(!words.iter().any(|t| t.contains("not available")), "{words:?}");
-    assert!(words.iter().any(|t| t.starts_with("Streaming")), "{words:?}");
+    assert!(words.iter().any(|t| t == "Video"), "{words:?}");
+    assert!(!words.iter().any(|t| t.starts_with("Streaming")), "nothing plays yet: {words:?}");
     assert!(has(&rt, "ph-player-icon"), "the play button");
     // The board's own note on its drawing is not said over a real video.
     assert!(!words.iter().any(|t| t.contains("draws the player controls")), "{words:?}");

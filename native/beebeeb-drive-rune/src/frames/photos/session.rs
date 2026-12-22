@@ -605,20 +605,23 @@ impl Toast {
 }
 
 /// The status line's words for an open item. A video that cannot be played here (no player or no playback on this
-/// PC) says so instead of "Streaming"; one the player refused says why on its bar, and the line claims nothing.
+/// PC) says so instead of "Streaming"; one not started yet, or refused by the player (its bar says why),
+/// is only a video.
 pub(super) fn status(ui: &Ui, viewing: &Viewing) -> String {
     if ui.source.answers_later() && matches!(viewing.kind, super::source::Kind::Video(_)) {
-        let refused = ui.playing.as_ref().filter(|(id, _)| Some(*id) == ui.viewer.as_ref().map(|v| v.id)).is_some_and(
-            |(_, handle)| {
-                let state = ui.playing_file.as_deref().and_then(|file| handle.state_of(file));
-                state.is_some_and(|state| state.refused.is_some())
-            },
-        );
+        let started = ui.playing.as_ref().filter(|(id, _)| Some(*id) == ui.viewer.as_ref().map(|v| v.id));
+        let refused = started.is_some_and(|(_, handle)| {
+            let state = ui.playing_file.as_deref().and_then(|file| handle.state_of(file));
+            state.is_some_and(|state| state.refused.is_some())
+        });
         if refused {
             return "Video".into();
         }
         if !ui.viewer.as_ref().is_some_and(|v| ui.source.can_play_video(v.id)) {
             return "Video \u{00B7} playing it here is not available in this version yet".into();
+        }
+        if started.is_none() {
+            return "Video".into();
         }
     }
     super::viewer::status(viewing)
