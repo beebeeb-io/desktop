@@ -172,7 +172,7 @@ pub(super) fn plan_of(plan: &Subscription, now: DateTime<Utc>) -> Option<(Plan, 
         _ => None,
     };
     let card = Plan {
-        title: format!("Drive plan \u{b7} {size}"),
+        title: format!("Beebeeb plan \u{b7} {size}"),
         used: used.clone(),
         rest,
     };

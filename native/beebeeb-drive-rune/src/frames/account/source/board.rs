@@ -597,7 +597,7 @@ impl AccountSource for BoardAccount {
     }
     fn plan(&self) -> Option<Plan> {
         Some(Plan {
-            title: "Drive plan · 1 TB".into(),
+            title: "Beebeeb plan · 1 TB".into(),
             used: "240 GB".into(),
             rest: "used · renews 14 Mar 2027".into(),
         })

@@ -170,10 +170,10 @@ fn card_line(ui: &SettingsUi) -> String {
     }
 }
 
-/// The frame says "Drive plan"; a plan named by its size ("1 TB plan") repeats the figure the card already has.
+/// "Beebeeb plan": one plan for every app; a plan named by its size ("1 TB plan") repeats the figure the card already has.
 fn plan_word(plan: &str) -> &str {
     if plan.starts_with(|c: char| c.is_ascii_digit()) {
-        "Drive plan"
+        "Beebeeb plan"
     } else {
         plan
     }
@@ -503,7 +503,7 @@ mod tests {
             ]
         );
         assert_eq!(rows[2].2, None);
-        assert_eq!(plan_word("1 TB plan"), "Drive plan");
+        assert_eq!(plan_word("1 TB plan"), "Beebeeb plan");
     }
 
     fn keys_of(ui: impl FnOnce(&mut crate::State)) -> Vec<String> {

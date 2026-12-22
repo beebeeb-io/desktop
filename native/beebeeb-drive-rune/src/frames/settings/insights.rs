@@ -176,9 +176,9 @@ fn largest_note(d: &InsightsData) -> String {
 
 fn ready(d: &InsightsData, t: &Theme) -> Vec<El> {
     let plan = d.plan.split(" \u{b7} ").next().unwrap_or(&d.plan);
-    // A plan named by its size ("1 TB plan") reads "Drive plan".
+    // A plan named by its size ("1 TB plan") reads "Beebeeb plan".
     let plan = if plan.starts_with(|c: char| c.is_ascii_digit()) {
-        "Drive plan"
+        "Beebeeb plan"
     } else {
         plan
     };
