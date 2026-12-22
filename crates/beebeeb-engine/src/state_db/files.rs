@@ -239,6 +239,20 @@ impl StateDb {
         tx.commit()?;
         Ok(entry.path)
     }
+    /// The write of a row shared with this person. 0.9.4, not on macOS: a rename or move made here holds against what the
+    /// owner's list still says, as [`Self::upsert_server_file_row`] does for an own row; before it was sent the entry on
+    /// disk went back. Returns the path written.
+    pub(crate) fn upsert_shared_file_row(
+        &self,
+        entry: &FileEntry,
+        update: impl FnOnce(&mut FileContractState),
+    ) -> Result<String> {
+        if RENAME_HOLDS_THE_NAME_ONLY {
+            return self.upsert_server_file_row(entry, update);
+        }
+        self.upsert_file_with_contract(entry, update)?;
+        Ok(entry.path.clone())
+    }
     /// Whether the create of `file_id` is still queued, as the kinds a sync folder queues it with.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn has_unsent_create(&self, file_id: &str) -> Result<bool> {

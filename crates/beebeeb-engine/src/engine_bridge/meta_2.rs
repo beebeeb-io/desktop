@@ -371,7 +371,7 @@ pub(super) fn apply_shared_metadata_file_row(
         .map(|entry| entry.status.clone())
         .unwrap_or(FileStatus::CloudOnly);
 
-    let entry = FileEntry {
+    let mut entry = FileEntry {
         file_id: file_id.to_string(),
         path,
         status,
@@ -384,7 +384,8 @@ pub(super) fn apply_shared_metadata_file_row(
     };
     // Spec §7.2 (final review): the row and its contract in one transaction, so no listing
     // sees a new shared row in the person's own namespace.
-    db.upsert_file_with_contract(&entry, |contract| {
+    // The path written: what is in a folder renamed or moved here is listed under it.
+    entry.path = db.upsert_shared_file_row(&entry, |contract| {
         contract.namespace = Namespace::SharedWithMe;
         contract.parent_id = parent_id;
         contract.shared_root_id = Some(root.file_id.clone());
