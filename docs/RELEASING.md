@@ -443,9 +443,15 @@ The native Windows app has its own workflow, `.github/workflows/release-native-w
 merge, so that every 0.8.x install passes through it, is the maintainers' decision. Design and open decisions:
 `docs/superpowers/specs/2026-11-11-native-installer-updater.md`. **Status: the workflow has never run.**
 
-- Same inputs (`version`, `channel`, `publish_existing`); a version below 0.9.0 is refused. Same gates: authored
+- Same inputs (`version`, `channel`, `publish_existing`) and one more, `starts_on`; a version below 0.9.0 is refused. Same gates: authored
   `RELEASE_NOTES.md` (validated with `--no-macos`: a native release is Windows only), `RELEASE_BLOCKERS.md`, the
   branch-point check, the Authenticode gate (1 installer, no MSI), the updater-signature key guard.
+- `channel` is where the build is **published**; `starts_on` (default `stable`) is the channel a **new install** of it
+  follows. They differ on purpose: the same installer goes to alpha first and to stable later, and whoever downloads
+  it from the website must then follow stable. A build with `starts_on=alpha` keeps new installs on alpha for good:
+  only for a build that goes to testers by hand, and never promote it to stable (the workflow cannot see it in a
+  promotion; a run that publishes a new build to stable refuses anything but `stable`). An install that already has a
+  channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one channel for both.
 - The installer is built by `packaging/windows/build-installer.ps1 -Mode release` (plain `makensis`), not by the
   Tauri bundler. It is signed for the updater with the same tool as 0.8.x (`tauri signer sign`) and **another
   key**: the native line's own, password-protected v2 key (minisign `FED25848C41F2348`; public half committed as

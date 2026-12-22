@@ -377,7 +377,13 @@ pub(crate) fn no_updater_words() -> &'static str {
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> &'static str {
     match config {
-        Some(c) if built.is_some() && c.installed_release_channel.is_none() => "this build's channel",
+        Some(c)
+            if built.is_some()
+                && c.installed_release_channel.is_none()
+                && c.release_channel == ReleaseChannel::Stable =>
+        {
+            "this build's channel"
+        }
         Some(_) => "the settings file",
         None => "the default",
     }
@@ -1113,8 +1119,8 @@ pub(crate) fn refused(refusal: Refusal) -> &'static str {
     }
 }
 
-/// The channel this build was cut on (`BEEBEEB_RELEASE_CHANNEL`, set by the release workflow from its channel
-/// input), when it names one. A fresh install of an alpha build starts on alpha, a beta one on beta.
+/// The channel a new install of this build follows (`BEEBEEB_RELEASE_CHANNEL`, set by the release workflow from its
+/// `starts_on` input, stable unless it says otherwise), when it names one. Not the channel the build is published to.
 #[cfg(all(windows, not(test)))]
 fn built_channel() -> Option<ReleaseChannel> {
     parse_built(option_env!("BEEBEEB_RELEASE_CHANNEL"))
@@ -1130,13 +1136,13 @@ fn parse_built(word: Option<&str>) -> Option<ReleaseChannel> {
 }
 
 /// The channel the settings file holds, and the one the running build came from. A file that records no installed
-/// channel is a fresh install (no update has ever been handed off): it follows the channel the build was cut on
-/// (`built`), as [`seed_first_run`] writes it down.
+/// channel is a fresh install (no update has ever been handed off): it follows the channel the build names
+/// (`built`), as [`seed_first_run`] writes it down, unless the person had already chosen one ([`first_channel`]).
 fn channels(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> (Channel, Channel) {
     if let (Some(built), Some(config)) = (built, config)
         && config.installed_release_channel.is_none()
     {
-        return (channel_of(built), channel_of(built));
+        return (channel_of(first_channel(config, built)), channel_of(built));
     }
     let chosen = config.map_or(ReleaseChannel::Stable, |config| config.release_channel);
     let from = config
@@ -1145,8 +1151,19 @@ fn channels(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> (C
     (channel_of(chosen), channel_of(from))
 }
 
-/// First start of a fresh install: writes the build's channel as both the chosen and the installed channel, once
-/// (only while no installed channel is recorded), so the person's later choice in About is never overwritten.
+/// The channel a first start follows: the build's, unless the settings file already holds beta or alpha. 0.8.x wrote
+/// down only the person's choice, so a tester who installs a stable-starting build over it stays where they were.
+/// (Stable there is no sign of a choice: it is also what an untouched file says.)
+fn first_channel(config: &DesktopConfig, built: ReleaseChannel) -> ReleaseChannel {
+    match config.release_channel {
+        ReleaseChannel::Stable => built,
+        chosen => chosen,
+    }
+}
+
+/// First start of a fresh install: writes the channel to follow ([`first_channel`]) and the build's own as the
+/// installed one, once (only while no installed channel is recorded), so the person's later choice in About is never
+/// overwritten.
 /// `true` when the file now holds it.
 #[cfg(any(windows, test))]
 pub(crate) fn seed_first_run(path: &std::path::Path, built: Option<ReleaseChannel>) -> bool {
@@ -1155,7 +1172,7 @@ pub(crate) fn seed_first_run(path: &std::path::Path, built: Option<ReleaseChanne
         if config.installed_release_channel.is_some() {
             return (false, ());
         }
-        config.release_channel = built;
+        config.release_channel = first_channel(config, built);
         config.installed_release_channel = Some(built);
         (true, ())
     })

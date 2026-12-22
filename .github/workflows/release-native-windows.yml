@@ -36,6 +36,15 @@ on:
           - alpha
           - beta
           - stable
+      starts_on:
+        description: Channel a new install of this build follows (Settings, About). Not where it is published; ignored with publish_existing
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+          - alpha
       publish_existing:
         description: Publish only the selected v2 channel manifest for an existing desktop-v<version> release
         required: true
@@ -56,6 +65,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
+          STARTS_ON: ${{ inputs.starts_on }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -70,6 +80,11 @@ jobs:
           case "$RELEASE_CHANNEL" in
             alpha|beta|stable) ;;
             *) echo "::error::Desktop release channel '$RELEASE_CHANNEL' must be alpha, beta, or stable."; exit 1 ;;
+          esac
+          # A stable build that starts on alpha or beta would move everyone who downloads it off stable.
+          case "$RELEASE_CHANNEL:$STARTS_ON" in
+            alpha:alpha|alpha:beta|alpha:stable|beta:alpha|beta:beta|beta:stable|stable:stable) ;;
+            *) echo "::error::starts_on '$STARTS_ON' does not go with channel '$RELEASE_CHANNEL': a stable release starts on stable."; exit 1 ;;
           esac
 
       - name: Checkout the ref rules
@@ -263,8 +278,9 @@ jobs:
         shell: bash
         env:
           BEEBEEB_RELEASE_VERSION: ${{ inputs.version }}
-          # The channel this build is cut on: a fresh install starts there (settings/updates.rs).
-          BEEBEEB_RELEASE_CHANNEL: ${{ inputs.channel }}
+          # The channel a new install follows (settings/updates.rs), not the one this run publishes to: the same build
+          # is promoted from alpha to stable later, and a download from the website must then follow stable.
+          BEEBEEB_RELEASE_CHANNEL: ${{ inputs.starts_on }}
           # A release names its identity: the build script refuses a release build without it, and one with the
           # test identifier (native/beebeeb-drive-rune/build.rs).
           BEEBEEB_APP_IDENTIFIER: io.beebeeb.app
