@@ -62,6 +62,7 @@ mod refusal_confirm;
 mod session_watch;
 mod unfinished_sign_out;
 mod account_switch;
+pub use account_switch::SwitchRefused;
 use session_revoke::revoke;
 pub mod account_twofactor_status_api;
 pub mod backups_api;

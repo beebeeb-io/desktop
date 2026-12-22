@@ -141,6 +141,8 @@ pub const NOT_REOPENED: &str = "Couldn't open this file again. Go back to Files 
 /// What Show it says while a change of the open file is still on its way (a save, or the Available offline switch):
 /// nothing is opened meanwhile.
 pub const NOT_WHILE_SAVING: &str = "Newer version not opened yet: your last change is still on its way";
+/// Edit was pressed while a save is still on its way.
+pub const EDIT_WHILE_SAVING: &str = "Your last change is still on its way";
 
 /// What Show it says when the newer version did not open: the version on screen stays, and why.
 pub fn not_shown(why: OpenError) -> String {
@@ -469,6 +471,12 @@ impl Ui {
             _ => return,
         };
         if self.editor.is_some() {
+            return;
+        }
+        // A save still out (its edit was discarded meanwhile) puts its own text on screen when it lands: an edit
+        // started now would be lost with it.
+        if self.source.saving() {
+            self.toast = Some(EDIT_WHILE_SAVING.to_string());
             return;
         }
         // An edit that cannot be saved is not offered: the press says so.

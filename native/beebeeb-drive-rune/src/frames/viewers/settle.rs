@@ -65,6 +65,8 @@ impl Ui {
         } else {
             let mut file = file;
             file.wipe();
+            // What the answer saved is not the file under the editor: its time is not this version's.
+            self.saved_at = None;
             self.toast = Some("Your text is still here: you typed after that choice".to_string());
         }
     }
