@@ -676,7 +676,7 @@ pub fn notice(s: &State, t: &Theme) -> Option<El> {
 pub fn layer(s: &State, t: &Theme) -> Option<El> {
     let words = s.actions.protected.alert.as_ref()?;
     let tile = backups_kit::tile(0, TileTone::Neutral, &icons::LOCK, 36.0, t);
-    let ok = settings_dialog::button(0, "OK", Weight::Primary, t).on_press_tx(|s: &mut State, tx: &mut Tx| {
+    let ok = banner::pressable(settings_dialog::button(0, "OK", Weight::Primary, t), |s: &mut State, tx: &mut Tx| {
         s.close_protected(tx);
     });
     let open_settings = banner::pressable(

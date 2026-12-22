@@ -4,7 +4,7 @@
 //! The dialogs are the board's `.wn-dlg` with this group's keys (`dlg`, `dlg-head`, `dlg-foot`,
 //! `dlg-btn-<n>`); `ui::settings_dialog` draws the same shell with the settings view's keys.
 
-use rune::{col, el, row, Color, El};
+use rune::{col, el, row, Color, El, Tx};
 
 use super::source::{Conflict, Keep};
 use super::{icons, style, ui};
@@ -12,7 +12,7 @@ use crate::theme::scale;
 use crate::theme::tokens::{type_, Theme};
 use crate::ui::button::{button as ui_button, keys, ButtonState, Size, Variant};
 use crate::ui::dialog::{self, Dialog, Foot, Head};
-use crate::ui::kit;
+use crate::ui::{banner, kit};
 use crate::ui::settings_dialog::{BUTTON_MD, DIALOG_TITLE};
 use crate::ui::toast::{toast_with, Lead};
 use crate::State;
@@ -193,32 +193,26 @@ pub fn unsaved(file_name: &str, t: &Theme) -> El {
         .w_full()
         .gap(scale::space::S8)
         .child(
-            button(0, labels[0].0, labels[0].1, t)
-                .w(widths[0])
-                .default_button() // Enter saves; Discard never takes Enter (ux-53)
-                .on_press(|s: &mut State| {
-                    if let Some(ui) = ui(s) {
-                        ui.save();
-                    }
-                }),
+            banner::pressable(button(0, labels[0].0, labels[0].1, t).w(widths[0]), |s: &mut State, _: &mut Tx| {
+                if let Some(ui) = ui(s) {
+                    ui.save();
+                }
+            })
+            .default_button(), // Enter saves; Discard never takes Enter from anywhere else (ux-53)
         )
         .child(
-            button(1, labels[1].0, labels[1].1, t)
-                .w(widths[1])
-                .on_press(|s: &mut State| {
-                    if let Some(ui) = ui(s) {
-                        ui.discard();
-                    }
-                }),
+            banner::pressable(button(1, labels[1].0, labels[1].1, t).w(widths[1]), |s: &mut State, _: &mut Tx| {
+                if let Some(ui) = ui(s) {
+                    ui.discard();
+                }
+            }),
         )
         .child(
-            button(2, labels[2].0, labels[2].1, t)
-                .w(widths[2])
-                .on_press(|s: &mut State| {
-                    if let Some(ui) = ui(s) {
-                        ui.keep_editing();
-                    }
-                }),
+            banner::pressable(button(2, labels[2].0, labels[2].1, t).w(widths[2]), |s: &mut State, _: &mut Tx| {
+                if let Some(ui) = ui(s) {
+                    ui.keep_editing();
+                }
+            }),
         );
     shell(
         "You have unsaved changes",
@@ -317,39 +311,37 @@ pub fn conflict(file_name: &str, mine: &str, other: &Conflict, t: &Theme) -> El 
         ),
     ];
     let keep = |keep: Keep| {
-        move |s: &mut State| {
+        move |s: &mut State, _: &mut Tx| {
             if let Some(ui) = ui(s) {
                 ui.resolve(keep);
             }
         }
     };
+    // The buttons hear their own Enter: on a Mac without keyboard navigation, Tab stops at nothing else here.
     // The default is first and apart from the rest (`.is-stack`: the gap is doubled under it).
     let buttons = col()
         .key("dlg-buttons")
         .w_full()
         .gap(scale::space::S8)
-        .child(
-            button(0, "Keep both", Look::Primary, t)
-                .w_full()
-                .mb(8.0)
-                .on_press(keep(Keep::Both)),
-        )
-        .child(
+        .child(banner::pressable(
+            button(0, "Keep both", Look::Primary, t).w_full().mb(8.0),
+            keep(Keep::Both),
+        ))
+        .child(banner::pressable(
             button(
                 1,
                 concat!("Keep ", beebeeb_engine::device_word!(), "'s"),
                 Look::Outline,
                 t,
             )
-            .w_full()
-            .on_press(keep(Keep::Mine)),
-        )
-        .child(
-            button(2, &keep_other, Look::Outline, t)
-                .w_full()
-                .on_press(keep(Keep::Theirs)),
-        )
-        .child(button(3, "Cancel", Look::Quiet, t).w_full().on_press(|s: &mut State| {
+            .w_full(),
+            keep(Keep::Mine),
+        ))
+        .child(banner::pressable(
+            button(2, &keep_other, Look::Outline, t).w_full(),
+            keep(Keep::Theirs),
+        ))
+        .child(banner::pressable(button(3, "Cancel", Look::Quiet, t).w_full(), |s: &mut State, _: &mut Tx| {
             if let Some(ui) = ui(s) {
                 ui.keep_editing();
             }

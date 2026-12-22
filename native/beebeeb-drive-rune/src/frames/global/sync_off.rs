@@ -426,8 +426,9 @@ pub const WIDTH: f32 = 440.0;
 /// The card with four buttons (a lost sync folder): they do not fit in a line at 440.
 pub const WIDE: f32 = 580.0;
 
-/// The card: the title, what happened, what to do, and the buttons (the fix first, Close last). Enter presses the
-/// first; Esc closes it (the shell's).
+/// The card: the title, what happened, what to do, and the buttons (the fix first, Close last). It opens by itself, also
+/// while the person types in a document or a field: the keyboard is on no button and none is the default, so the next
+/// Enter or Space quits nothing and moves no file. Tab goes to the first button; Esc closes it (the shell's).
 pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
     let t = tokens::theme(crate::theme::dark(cx));
     let unknown = SyncOff {
@@ -439,6 +440,7 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
     if let Some(pending) = crate::frames::signin::discard_switch::CONFIRMATION.for_attempt(off.attempt) {
         return crate::frames::signin::discard_switch::card(&pending, cx);
     }
+    cx.web_focus();
     let words = words(off, s.identity.product_name());
     let body = vec![
         kit::label("sync-off-happened", &words.happened, type_::BODY, t.text).wrap(),
@@ -452,11 +454,8 @@ pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
         } else {
             Weight::Quiet
         };
-        let mut button = settings_dialog::button(index, action.label(), weight, &t);
-        if index == 0 {
-            button = button.default_button();
-        }
-        // Enter on a focused button presses THAT button, never the first.
+        let button = settings_dialog::button(index, action.label(), weight, &t);
+        // Enter on a focused button presses that button.
         foot = foot.child(match action {
             Action::TryAgain => banner::pressable(button, |s: &mut State, _: &mut Tx| crate::shell::host::try_sync_again(s)),
             Action::Quit => banner::pressable(button, |s: &mut State, tx: &mut Tx| {
