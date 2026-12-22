@@ -908,6 +908,26 @@ impl EngineBridge {
         }
     }
 
+    /// 0.9.4: whether the server has the folder of this create already: its answer was lost (the network, a stop). Asked
+    /// again it answers 500 for good, because the id is taken. The folder's row knows once the server's own list named
+    /// it; a row in the Trash never hears of it, so a retry asks. A first try costs nothing.
+    async fn folder_create_landed(&self, op: &PendingOperation) -> Result<bool, EngineError> {
+        let Some(file_id) = op.file_id.as_deref() else {
+            return Ok(false);
+        };
+        if self.db.get_file(file_id)?.is_some_and(|row| row.remote_updated_at > 0) {
+            return Ok(true);
+        }
+        if op.attempts == 0 {
+            return Ok(false);
+        }
+        match self.api.get_file(file_id).await {
+            Ok(_) => Ok(true),
+            Err(error) if error_http_status(&error) == Some(404) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Run one claimed op, and say what the runner still does after it (`OpDone`).
     async fn execute_operation(
         &self,
@@ -966,6 +986,9 @@ impl EngineBridge {
                 let name = metadata["name_encrypted"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("create folder operation missing encrypted name"))?;
+                if self.folder_create_landed(op).await? {
+                    return Ok(OpDone::Remove { release: None });
+                }
                 self.api
                     .create_folder(name, op.parent_id.as_deref(), op.file_id.as_deref())
                     .await?;
