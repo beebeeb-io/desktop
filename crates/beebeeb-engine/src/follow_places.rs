@@ -503,12 +503,17 @@ impl Pass<'_> {
 
     /// There is no entry to move: the item is only online, its line ends, and the placeholder pass makes an entry at the
     /// row's place. In that order (a stop between the two leaves the line). A row whose upload waits, failed or met a
-    /// conflict keeps its status: that has its own bytes.
+    /// conflict keeps its status and its line: once that landed the row reads as on this PC, and it ends here.
     fn no_entry(&self, seen: &MovedPlace, row: &FileEntry) -> rusqlite::Result<Step> {
-        if !self.disk.let_go(row) {
+        if matches!(row.status, FileStatus::Uploading | FileStatus::Error | FileStatus::Conflict) || !self.disk.let_go(row) {
             return self.waits(seen, None);
         }
-        self.db.set_status_if(&row.file_id, FileStatus::Local, FileStatus::CloudOnly)?;
+        if row.status == FileStatus::Local
+            && !self.db.set_status_if(&row.file_id, FileStatus::Local, FileStatus::CloudOnly)?
+        {
+            // An edit was queued meanwhile, or the row is gone.
+            return Ok(Step::Again);
+        }
         self.db.settle_moved_place(seen)?;
         Ok(Step::Ended)
     }
