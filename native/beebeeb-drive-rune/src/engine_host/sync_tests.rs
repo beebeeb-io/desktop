@@ -32,6 +32,7 @@ const KINDS: [SyncStartRefused; 12] = [
 
 fn ready(start: Start) -> SyncView {
     SyncView {
+        plan_pending: false,
         gate: EngineGate::Ready,
         start,
         attempt: 1,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::super::source::{CodeKind, GateState as SourceGate, SharedSession, SignInEvent, SignInSource};
 use super::super::Ui;
 use crate::engine_host::signin::OPENED;
-use crate::shell::actions::FixtureEngine;
+use crate::shell::actions::{FixtureCall, FixtureEngine};
 use crate::shell::app::{GateState, Screen};
 use crate::shell::host::{self, Shell};
 use crate::shell::platform::fake::FakePlatform;
@@ -172,4 +172,69 @@ fn get_help_opens_the_support_page() {
     OPENED.with(|o| o.borrow_mut().clear());
     click(&mut rt, "gate-btn-1");
     assert_eq!(opened(), vec![web_pages::url("support").unwrap().to_string()]);
+}
+
+fn setup_window(gate: GateState) -> (Arc<FixtureEngine>, Runtime<State>) {
+    let (engine, _, mut rt) = window(GateState::Ready);
+    rt.state.setup_source = Some(Box::new(|| {
+        Box::new(crate::frames::signin::setup::source::FixtureSetupSource::new(Default::default()))
+    }));
+    engine.set_plan_pending(true);
+    engine.set_gate(gate);
+    settle(&mut rt);
+    (engine, rt)
+}
+
+fn shows(rt: &Runtime<State>, words: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .any(|e| !e.exiting && (e.text.as_deref() == Some(words) || e.label.as_deref() == Some(words)))
+}
+
+/// First-run setup does not start before the plan answer is in: it showed, turned into "Choose a plan", and started
+/// again later. The wait is the drawn loading strip.
+#[test]
+fn first_run_setup_waits_for_the_plan_answer() {
+    let (engine, mut rt) = setup_window(GateState::FirstRun);
+    assert!(rt.state.setup.is_none(), "no setup before the answer");
+    assert!(shows(&rt, "Checking your plan\u{2026}"));
+    assert!(find(&rt, "loading-bar").is_some(), "the drawn loading strip");
+
+    // The answer: a plan (or no way to ask: offline ends the wait the same way).
+    engine.set_plan_pending(false);
+    settle(&mut rt);
+    assert!(rt.state.setup.is_some(), "setup starts");
+    assert!(!shows(&rt, "Checking your plan\u{2026}"));
+    assert!(engine.calls().contains(&FixtureCall::StartSync), "sync is asked with the first run");
+
+    // A later ask (the session moved) never takes a setup that is on the screen away.
+    engine.set_plan_pending(true);
+    settle(&mut rt);
+    assert!(rt.state.setup.is_some());
+}
+
+#[test]
+fn no_plan_answer_never_starts_the_first_run() {
+    let (engine, mut rt) = setup_window(GateState::FirstRun);
+    engine.set_gate(GateState::NoPlan);
+    engine.set_plan_pending(false);
+    settle(&mut rt);
+    assert!(rt.state.setup.is_none());
+    assert!(shows(&rt, "Choose a plan"));
+}
+
+/// The no-plan screen says Beebeeb continues by itself: it asks again when the person comes back to the window.
+#[test]
+fn coming_back_to_the_no_plan_screen_checks_the_plan() {
+    let checks = |engine: &FixtureEngine| engine.calls().iter().filter(|c| **c == FixtureCall::CheckPlanAgain).count();
+    let (engine, _, mut rt) = window(GateState::NoPlan);
+    assert_eq!(checks(&engine), 0, "no timer asks");
+    super::super::on_window_focus(&mut rt.state, false);
+    assert_eq!(checks(&engine), 0, "leaving asks nothing");
+    super::super::on_window_focus(&mut rt.state, true);
+    assert_eq!(checks(&engine), 1);
+
+    let (engine, _, mut rt) = window(GateState::Ready);
+    super::super::on_window_focus(&mut rt.state, true);
+    assert_eq!(checks(&engine), 0, "only the no-plan screen");
 }
