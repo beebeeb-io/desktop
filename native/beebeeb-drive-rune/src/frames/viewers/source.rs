@@ -368,6 +368,9 @@ pub struct Conflict {
     /// "09:14".
     pub at: String,
     pub version: u32,
+    /// The refused save, which this PC keeps until the person answers or settles it in Sync history. `None`: nothing
+    /// was stored.
+    pub refused: Option<String>,
 }
 
 /// What became of a save.
@@ -846,8 +849,12 @@ pub trait ViewerSource {
     fn discard_unsaved(&mut self, file_id: &str, _how: &str) {
         self.discard_recovery(file_id);
     }
+    /// The person was asked about `save`, a refused save of this file (`Conflict::refused`): dropping the edit drops it.
+    /// It ends with a save of the opening that is stored.
+    fn note_refused(&mut self, _file_id: &str, _save: &str) {}
     /// The person saw that a save of this file was refused (someone else saved first) and chose to drop the edit: the
-    /// refused saves of this opening are not kept for another answer.
+    /// refused saves they were asked about ([`Self::note_refused`]) are not kept for another answer. Any other save
+    /// that waits stays.
     fn discard_refused(&mut self, _file_id: &str) {}
     /// The account's files with a kept editing, newest first: the file's id and the editing's time ("14:32"). For the
     /// notice after unlock.
@@ -1281,6 +1288,7 @@ impl ViewerSource for FixtureViewerSource {
                 from: other.from,
                 at: other.at,
                 version: base + 1,
+                refused: None,
             });
         }
         self.saved_revision = self.edit_revision;
@@ -1330,6 +1338,7 @@ impl ViewerSource for FixtureViewerSource {
                 from: other.from,
                 at: other.at,
                 version: base + 1,
+                refused: None,
             });
         }
         match Self::saved(file_id, text, base + 1) {

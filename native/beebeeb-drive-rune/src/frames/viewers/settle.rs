@@ -255,6 +255,8 @@ mod tests {
     struct Later {
         inner: FixtureViewerSource,
         settled: Answers,
+        /// The refused saves the window said the person was asked about.
+        asked: Rc<RefCell<Vec<String>>>,
     }
 
     impl ViewerSource for Later {
@@ -274,21 +276,49 @@ mod tests {
         fn settled(&mut self, _: &str) -> Option<Settled> {
             self.settled.borrow_mut().pop_front()
         }
+        fn note_refused(&mut self, _: &str, save: &str) {
+            self.asked.borrow_mut().push(save.to_string());
+        }
     }
 
     /// A live Word editor at revision 1, saved up to 0.
     fn live() -> (Ui, Answers) {
-        let settled = Answers::default();
+        let (ui, settled, _) = live_asked();
+        (ui, settled)
+    }
+
+    fn live_asked() -> (Ui, Answers, Rc<RefCell<Vec<String>>>) {
+        let (settled, asked) = (Answers::default(), Rc::default());
         let source = Later {
             inner: FixtureViewerSource::new(),
             settled: settled.clone(),
+            asked: Rc::clone(&asked),
         };
         let mut ui = Ui::open(Box::new(source), board::DOCX).expect("the fixture opens it");
         let mut edit = EditUi::new(EditKind::Docx);
         edit.revision = 1;
         edit.content = 1;
         ui.office.edit = Some(edit);
-        (ui, settled)
+        (ui, settled, asked)
+    }
+
+    /// The question names the refused save, so a dropped edit drops that one; a question asked before anything was
+    /// stored names none.
+    #[test]
+    fn only_the_save_the_question_is_about_is_noted() {
+        let (mut ui, settled, asked) = live_asked();
+        for refused in [None, Some("op-refused".to_string())] {
+            settled.borrow_mut().push_back(Settled::Conflict(Conflict {
+                from: String::new(),
+                at: "09:14".into(),
+                version: 8,
+                refused: refused.clone(),
+            }));
+            assert!(ui.pump());
+            assert!(asked.borrow().is_empty(), "nothing is noted before the question is answered");
+            ui.office_close_over();
+            assert_eq!(asked.borrow().first().cloned(), refused);
+        }
     }
 
     #[test]
@@ -452,6 +482,7 @@ mod tests {
             from: "Anna's iPhone".into(),
             at: "09:14".into(),
             version: 8,
+            refused: None,
         }));
         assert!(ui.pump());
         assert!(matches!(ui.office.over, Some(Over::Conflict(_))));

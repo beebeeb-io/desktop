@@ -203,11 +203,57 @@ fn keep_theirs_leaves_nothing_of_the_dropped_edit() {
     let copy = staged(&rig, &first);
     refused(&rig);
     rig.engine
-        .viewer_discard_saves(rig.session, DOC, rig.opening)
+        .viewer_discard_saves(rig.session, DOC, rig.opening, std::slice::from_ref(&first))
         .unwrap();
     assert!(ops(&rig).is_empty());
     assert!(!std::path::Path::new(&copy).exists());
     assert!(rig.db.held_write(DOC).unwrap().is_none());
+}
+
+/// Another device's version arrives while an earlier save still waits: only the save the question was about goes.
+#[test]
+fn a_dropped_edit_leaves_an_earlier_save_that_waits() {
+    let rig = rig();
+    let first = save(&rig, "one", 4);
+    let second = save(&rig, "two", 4);
+    refused(&rig);
+    assert_eq!(rig.engine.viewer_waiting_save(rig.session, DOC, rig.opening), Some(second.clone()));
+    rig.engine
+        .viewer_discard_saves(rig.session, DOC, rig.opening, &[second])
+        .unwrap();
+    assert_eq!(op_ids(&rig), vec![first.clone()], "the earlier save stays");
+    assert!(std::path::Path::new(&staged(&rig, &first)).exists());
+}
+
+/// The question was asked before anything was stored: dropping the edit removes nothing.
+#[test]
+fn a_conflict_that_stored_nothing_names_no_save_and_removes_none() {
+    let rig = rig();
+    let first = save(&rig, "one", 4);
+    set_version(&rig.db, 5);
+    let end = rig
+        .engine
+        .save_office_for(rig.session, DOC, &package("two"), 4, rig.opening);
+    assert_eq!(end, Ok(SaveEnd::Conflict { theirs: 5, refused: None }));
+    rig.engine
+        .viewer_discard_saves(rig.session, DOC, rig.opening, &[])
+        .unwrap();
+    assert_eq!(op_ids(&rig), vec![first]);
+}
+
+/// Keep theirs in the same window: a save that still waits is not in the text on screen any more, so the next save
+/// does not replace it.
+#[test]
+fn a_window_that_starts_over_does_not_replace_the_save_that_waits() {
+    let rig = rig();
+    let first = save(&rig, "one", 4);
+    refused(&rig);
+    rig.engine.viewer_opening_starts_over(rig.session, DOC, rig.opening);
+    let end = rig
+        .engine
+        .save_office_for(rig.session, DOC, &package("typed"), 5, rig.opening);
+    assert!(end.is_err(), "refused behind the earlier change: {end:?}");
+    assert_eq!(op_ids(&rig), vec![first]);
 }
 
 #[test]
@@ -232,7 +278,7 @@ fn only_an_opening_that_goes_on_replaces_the_earlier_ones_save() {
     rig.opening = fresh;
     let second = save(&rig, "other", 5);
     assert_eq!(op_ids(&rig), vec![first.clone(), second.clone()], "another window's save stays");
-    rig.engine.viewer_discard_saves(rig.session, DOC, opening).unwrap();
+    rig.engine.viewer_discard_saves(rig.session, DOC, opening, std::slice::from_ref(&first)).unwrap();
     assert_eq!(op_ids(&rig), vec![first.clone(), second.clone()]);
 
     // The window that made the first save, after a lock and an unlock.

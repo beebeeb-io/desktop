@@ -585,15 +585,22 @@ impl Ui {
     /// The question about a refused save is up, so the person knows of it. Asked before that question closes, or
     /// another goes over it. A save refused without the person seeing it is never dropped with the edit.
     pub(crate) fn note_refusal_seen(&mut self) {
-        if matches!(self.dialog, Some(Dialog::Conflict(_)))
+        let mut asked = None;
+        if let Some(Dialog::Conflict(other)) = &self.dialog
             && let Some(editor) = self.editor.as_mut()
         {
             editor.refusal_seen = true;
+            asked = other.refused.clone();
         }
-        if matches!(self.office.over, Some(office_over::Over::Conflict(_)))
+        if let Some(office_over::Over::Conflict(other)) = &self.office.over
             && let Some(edit) = self.office.edit.as_mut()
         {
             edit.refusal_seen = true;
+            asked = other.refused.clone().or(asked);
+        }
+        // Only the save the question is about: another one that waits is not the edit's to drop.
+        if let Some(save) = asked {
+            self.source.note_refused(&self.file.id, &save);
         }
     }
 

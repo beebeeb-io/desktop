@@ -145,7 +145,7 @@ fn office_edit_a_save_from_an_older_base_is_a_conflict_and_writes_nothing() {
     let session = engine.acct.session_generation();
     let opening = engine.viewer_opening(session, DOC);
     let end = engine.save_office_for(session, DOC, &package(), 3, opening);
-    assert_eq!(end, Ok(SaveEnd::Conflict { theirs: 4 }));
+    assert_eq!(end, Ok(SaveEnd::Conflict { theirs: 4, refused: None }));
     assert!(db.list_operations_for_file(DOC).unwrap().is_empty(), "nothing queued");
     assert!(db.held_write(DOC).unwrap().is_none(), "no write held");
 }

@@ -298,7 +298,8 @@ fn keep_theirs_leaves_nothing_and_shows_theirs() {
         assert_ne!(shown().as_deref(), Some(mine.as_slice()), "the parked copy is not the file");
         // The window's order: the new opening first, then the earlier one's edit is dropped.
         let reopened = open(&s);
-        s.engine.viewer_discard_saves(reopened.0, ID, window.1).unwrap();
+        let asked = [ops(&s, ID)[0].op_id.clone()];
+        s.engine.viewer_discard_saves(reopened.0, ID, window.1, &asked).unwrap();
         assert_eq!(ops(&s, ID).len(), 0);
         assert_eq!(db(&s).unsent_changes(0, 10, 0).unwrap().total, 0);
         assert_ne!(shown().as_deref(), Some(mine.as_slice()), "what was dropped is never read as theirs");

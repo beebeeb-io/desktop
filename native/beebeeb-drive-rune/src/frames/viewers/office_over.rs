@@ -1596,6 +1596,7 @@ mod tests {
             from: "Anna's iPhone".into(),
             at: "09:14".into(),
             version: 8,
+            refused: None,
         };
         settled.borrow_mut().push_back(Settled::Conflict(other));
         assert!(ui.pump());
