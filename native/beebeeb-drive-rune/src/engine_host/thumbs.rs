@@ -26,14 +26,15 @@
 //! wake the window ([`Engine::wake_host`]) when an answer is here. The open photo's pictures
 //! ([`EngineThumbStore::open_picture`]) go to the front of that line and have a worker of their own, so the viewer
 //! never waits behind the grid's tiles (win-14). A wish no draw repeated for [`WISH_LIVES`] is for
-//! a tile that left the screen: it is dropped unfetched. A picture some draw still looks at is never dropped for
+//! a tile that left the screen: it is dropped unfetched (and one redraw is owed, for a tile that did not leave). A picture some draw still looks at is never dropped for
 //! room: when the store is full of those, a new one is not even asked for. A picture that arrives and cannot stay
 //! is not reported, and stops further asks for new pictures until there is room again (a held picture is still
 //! refreshed): a folder with more pictures than the store holds is not fetched again and again.
 //!
 //! How old: a file with no picture is asked again after [`ASK_AGAIN_AFTER`]; a fetch that failed (offline, a busy
 //! database) owes ONE redraw of its own, [`TRY_AGAIN_AFTER`] later, and if that fails too it is tried again only
-//! when something else redraws, never on a timer again; a picture held longer than [`REFRESH_AFTER`] is still shown and fetched
+//! when something else redraws, never on a timer again, or after a check that changed something
+//! ([`EngineThumbStore::ask_again`]); a picture held longer than [`REFRESH_AFTER`] is still shown and fetched
 //! again, so a picture of a file that changed does not stay for the session. The Photos source also drops the
 //! pictures of a file whose version or time changed in its library ([`EngineThumbStore::drop_file`]).
 //!
@@ -166,12 +167,12 @@ impl Inner {
     }
 
     /// The next wish to fetch: the one wished first that a draw still repeats. A wish no draw repeated for
-    /// `WISH_LIVES` is for a tile that left the screen: dropped, unfetched.
+    /// `WISH_LIVES` is for a tile that left the screen: dropped, unfetched ([`Self::expired`]).
     /// While the store is full, a wish for a picture the key does not hold is dropped too (a held one is refreshed).
     fn next_wish(&mut self, now: Instant) -> Option<(Key, Stamp)> {
         loop {
             match self.wishes.pop_front()? {
-                (_, _, at) if now.duration_since(at) >= WISH_LIVES => {}
+                (key, _, at) if now.duration_since(at) >= WISH_LIVES => self.expired(&key),
                 (key, _, _)
                     if self.full
                         && matches!(key.1, Ask::Picture(_))
@@ -195,7 +196,27 @@ impl Inner {
             if !expired {
                 return Some((key, stamp));
             }
+            self.expired(&key);
         }
+    }
+
+    /// A wish was dropped unfetched because no draw repeated it. A window where nothing changes draws nothing, so its
+    /// tile may still be on screen behind slow fetches: one redraw is owed, and what is still there is wished for again.
+    /// Only for what no fetch answered yet, so an account that cannot be reached does not draw on and on.
+    fn expired(&mut self, key: &Key) {
+        self.arrived |= !self.held.contains_key(key);
+    }
+
+    /// Forgets every "there is none" that owes no redraw, so the next draw asks again. `true`: a picture's was among
+    /// them (a video's length this PC cannot say is no reason to draw).
+    fn ask_again(&mut self) -> bool {
+        let mut pictures = false;
+        self.held.retain(|key, held| {
+            let goes = matches!(held, Held::Nothing { again: Again::No | Again::Done, .. });
+            pictures |= goes && matches!(key.1, Ask::Picture(_));
+            !goes
+        });
+        pictures
     }
 
     /// win-14: does a wish of the open file wait at the front of the line?
@@ -531,6 +552,12 @@ impl<C: CredentialStores> EngineThumbStore<C> {
         }
     }
 
+    /// A check changed something: a picture that was not there may be now. What had none is asked for at the next
+    /// draw. `true`: there was such a picture, so a draw is owed.
+    pub fn ask_again(&self) -> bool {
+        self.inner().ask_again()
+    }
+
     /// Nothing of the session that was here is kept.
     pub fn forget(&self) {
         let mut inner = self.inner();
@@ -861,6 +888,10 @@ impl<C: CredentialStores> ThumbSource for EngineThumbs<C> {
 
     fn release(&self, id: &str) {
         self.store.drop_file(id);
+    }
+
+    fn ask_again(&self) -> bool {
+        self.store.ask_again()
     }
 }
 

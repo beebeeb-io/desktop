@@ -670,9 +670,12 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
 }
 
 /// The date moved since the last poll: the words made from it while drawing ("Today, 14:02") are old, and a window that
-/// draws nothing while idle would keep them. One draw a day; the engine's own rings bring the poll that finds it.
+/// draws nothing while idle would keep them. One draw a day; the engine's own rings bring the poll that finds it. The
+/// lists whose date words are made when they are read (Photos, Shared, Trash) are read again, as after a check.
 fn a_new_day(s: &mut State, today: chrono::NaiveDate) -> bool {
-    s.shell.day.replace(today).is_some_and(|day| day != today)
+    let moved = s.shell.day.replace(today).is_some_and(|day| day != today);
+    s.shell.check_finished |= moved;
+    moved
 }
 
 thread_local! {
@@ -775,6 +778,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
     if crate::engine_host::macos_downloaded::finder_state::take_changed() {
         s.shell.check_finished = true;
+        // What reads Finder's state while drawing (the page of a file of another folder) is no part of those lists.
+        changed = true;
     }
     // Photos reads its library again once a check finished (`frames::photos::after_a_check`).
     if s.shell.check_finished {
@@ -1244,11 +1249,13 @@ fn read_again_after_a_check(s: &mut State, tx: &mut Tx) -> bool {
 
 /// Only while the Files list shows: the lists of other sections use the same key.
 fn scroll_files_to(s: &State, tx: &mut Tx, scroll: Option<f32>) {
-    let files_shown =
-        matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files);
-    if let Some(y) = scroll.filter(|_| files_shown) {
+    if let Some(y) = scroll.filter(|_| files_shown(s)) {
         tx.scroll_to_y("rows", y);
     }
+}
+
+fn files_shown(s: &State) -> bool {
+    matches!(s.shell.app.screen(), super::app::Screen::Drive(route) if route.section == Section::Files)
 }
 
 /// The answer of a folder read made on the worker (task 050), taken on the first poll after it came. Taken only while
@@ -1286,7 +1293,9 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
             }
             let (moved, scroll) = s.take_reread(read, error);
             scroll_files_to(s, tx, scroll);
-            return moved;
+            // The same rows in a grid: a thumbnail that came after its row is asked for again.
+            let pictures = files_shown(s) && crate::frames::global::grid::on(s) && s.global.grid.thumbs.ask_again();
+            return moved || pictures;
         }
         ReadFor::Open => {
             let scroll = s.take_opened(read, error);

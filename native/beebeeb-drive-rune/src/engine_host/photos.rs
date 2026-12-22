@@ -1900,6 +1900,10 @@ impl<C: CredentialStores> PhotosSource for EnginePhotos<C> {
         if self.lines_moved(read_again) {
             self.dirty = true;
         }
+        // A photo's thumbnail comes after its row and is no part of it: the library can be the same and a picture new.
+        if read_again && self.shown && self.thumbs.ask_again() {
+            self.dirty = true;
+        }
         let arrived = self.thumbs.take_arrived();
         Pumped {
             changed: std::mem::take(&mut self.dirty) || arrived,
