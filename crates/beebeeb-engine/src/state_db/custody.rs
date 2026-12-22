@@ -372,12 +372,23 @@ impl StateDb {
             failures,
             next_at: now.saturating_add(NameHealRetry::delay_secs(failures)),
         };
+        Self::set_name_heal_retry_conn(&conn, retry)?;
+        Ok(retry)
+    }
+    /// The pass `begun` never left this PC: its count and its wait are taken back. The mark stays, as an earlier pass
+    /// may have lifted the blocks already.
+    pub fn name_heal_was_offline(&self, begun: NameHealRetry) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let failures = begun.failures.saturating_sub(1);
+        Self::set_name_heal_retry_conn(&conn, NameHealRetry { failures, next_at: 0 })
+    }
+    fn set_name_heal_retry_conn(conn: &Connection, retry: NameHealRetry) -> Result<()> {
         conn.execute(
             "INSERT INTO sync_state (key, value) VALUES ('name_heal_2446_retry', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![format!("{}:{}", retry.failures, retry.next_at)],
         )?;
-        Ok(retry)
+        Ok(())
     }
 }
 

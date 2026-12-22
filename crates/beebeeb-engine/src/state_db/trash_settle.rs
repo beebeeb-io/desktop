@@ -20,7 +20,7 @@ const SETTLED_AT: &str = "trashed_rows_settled_at";
 /// How often the owed list was asked for, counted before each request, so a process that dies of the list counts too. A
 /// try the server had no part in is taken back.
 const TRIES: &str = "trashed_rows_list_tries";
-/// As [`TRIES`], but never taken back: how long the next wait is.
+/// As [`TRIES`], but taken back only when this PC was offline: how long the next wait is.
 const ASKS: &str = "trashed_rows_list_asks";
 /// The second before which the owed list is not asked for again.
 const NEXT_AT: &str = "trashed_rows_list_next_at";
@@ -154,7 +154,7 @@ impl StateDb {
     }
 
     /// The try just counted ended without a whole list: its wait starts now. `reached`: the server answers otherwise. A
-    /// PC that is offline or signed out, and a server that is down, give nothing up; the wait grows all the same.
+    /// PC that is signed out, and a server that is down, give nothing up; the wait grows all the same.
     pub fn trash_list_try_failed(&self, now: i64, reached: bool) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -165,6 +165,27 @@ impl StateDb {
         let asks = Self::sync_state_i64(&tx, ASKS)?.unwrap_or(0);
         Self::set_sync_state_i64(&tx, NEXT_AT, now.saturating_add(wait_after(asks)))?;
         tx.commit()
+    }
+
+    /// The try just counted never left this PC: it is taken back whole, with its wait.
+    pub fn trash_list_was_offline(&self) -> Result<()> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for key in [TRIES, ASKS] {
+            let counted = Self::sync_state_i64(&tx, key)?.unwrap_or(0);
+            Self::set_sync_state_i64(&tx, key, (counted - 1).max(0))?;
+        }
+        Self::set_sync_state_i64(&tx, NEXT_AT, 0)?;
+        tx.commit()
+    }
+
+    /// The person quit during a list: a try that counted it is taken back, the wait stays.
+    pub(super) fn trash_list_was_cut_conn(conn: &Connection) -> Result<()> {
+        let tries = Self::sync_state_i64(conn, TRIES)?.unwrap_or(0);
+        if tries > 0 {
+            Self::set_sync_state_i64(conn, TRIES, tries - 1)?;
+        }
+        Ok(())
     }
 
     /// Whether the owed list is inside its wait. Never on a Mac: failures have only their own back-off there.

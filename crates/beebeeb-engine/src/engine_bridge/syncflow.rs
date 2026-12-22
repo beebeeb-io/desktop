@@ -838,7 +838,7 @@ async fn sync_tick_pull(
     // A pending re-snapshot request (e.g. a `file_restore` op the previous tick
     // couldn't materialise from its `{id}`-only payload) forces a bootstrap this
     // tick regardless of the cursor. The request is read here and cleared
-    // only after the bootstrap succeeded (spec §6.3.2, I-2(b)): a failed snapshot
+    // only once the list was applied (`bootstrap_from_snapshot`; spec §6.3.2, I-2(b)): a failed snapshot
     // keeps it, and a request made while the snapshot ran survives the clear.
     // Task 2413: on every system, as an op that could not be placed is brought by nothing else.
     crate::resnapshot_stage::begin_tick(bridge.db());
@@ -911,9 +911,6 @@ async fn sync_tick_pull(
             };
             #[cfg(target_os = "macos")]
             bridge.failed_snapshots.store(0, Ordering::SeqCst);
-            if let Some(seen) = resnapshot_request {
-                bridge.db().clear_resnapshot_request(seen)?;
-            }
             crate::resnapshot_stage::finished(needs_resnapshot, resnap_started);
             // P1-B: every row was read again, whoever asked for it.
             if heal_owed {
@@ -952,9 +949,6 @@ async fn sync_tick_pull(
                 Ok(applied) => {
                     #[cfg(target_os = "macos")]
                     bridge.failed_snapshots.store(0, Ordering::SeqCst);
-                    if let Some(seen) = resnapshot_request {
-                        bridge.db().clear_resnapshot_request(seen)?;
-                    }
                     crate::resnapshot_stage::finished(true, resnap_started);
                     // P1-B: every row was read again, whoever asked for it.
                     if heal_owed {
@@ -971,20 +965,32 @@ async fn sync_tick_pull(
                 }
                 Err(e) => {
                     crate::resnapshot_stage::failed(error_category(&e));
-                    if let Some(heal) = heal {
-                        tracing::warn!(
-                            failures = heal.failures,
-                            wait_secs = heal.next_at.saturating_sub(now_secs),
-                            reason = error_category(&e),
-                            "sync_tick: the snapshot that reads names again failed; asked again after the wait"
-                        );
-                    }
                     let e: anyhow::Error = e.into();
+                    // Offline nothing failed: what this tick counted is taken back, and the list is asked for at the
+                    // first tick with a line. (A Mac's back-off grows offline as well.)
+                    #[cfg(not(target_os = "macos"))]
+                    let offline = is_offline(&e);
+                    #[cfg(target_os = "macos")]
+                    let offline = false;
+                    if let Some(heal) = heal {
+                        if offline {
+                            bridge.db().name_heal_was_offline(heal)?;
+                        } else {
+                            tracing::warn!(
+                                failures = heal.failures,
+                                wait_secs = heal.next_at.saturating_sub(now_secs),
+                                reason = error_category(e.as_ref()),
+                                "sync_tick: the snapshot that reads names again failed; asked again after the wait"
+                            );
+                        }
+                    }
                     // 0.9.3: the list that settles an older version's trashed rows is asked again after a wait
                     // (`ask_owed_trash_list`); the ticks until then pull and send as always. The try stands only when
                     // the server answers this session now: a dead network looks like a slow list (both time out), and
                     // a server that is down refuses everything.
-                    if settling_try {
+                    if settling_try && offline {
+                        bridge.db().trash_list_was_offline()?;
+                    } else if settling_try {
                         let check = tokio::time::timeout(SERVER_ANSWERS_WITHIN, bridge.api().session_check()).await;
                         bridge.db().trash_list_try_failed(unix_now_secs(), matches!(check, Ok(Ok(()))))?;
                     }

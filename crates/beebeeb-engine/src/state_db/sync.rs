@@ -502,7 +502,11 @@ impl StateDb {
             let conn = self.0.lock().expect("state_db mutex poisoned");
             // Taken at every start, so an old note never excuses a later crash.
             let quit = conn.path().is_some_and(|db| std::fs::remove_file(quit_note(db.as_ref())).is_ok());
-            (conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])? > 0, quit)
+            let left = conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])? > 0;
+            if left && quit {
+                Self::trash_list_was_cut_conn(&conn)?;
+            }
+            (left, quit)
         };
         if !left || quit {
             return Ok(None);
