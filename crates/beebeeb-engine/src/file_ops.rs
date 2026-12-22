@@ -295,6 +295,9 @@ pub fn move_items(
     // Into a folder whose place on disk is another row's, the items would land in that row's folder.
     case_place::refuse_shared_place(db, sync_root, target)?;
     let mut plan = Vec::new();
+    // Two items of one press with the same name, from two folders: the second would replace the first.
+    let mut names = std::collections::HashSet::new();
+    let mut places = std::collections::HashSet::new();
     for entry in entries {
         if entry.parent_id.as_deref() == target_id {
             continue;
@@ -323,9 +326,14 @@ pub fn move_items(
         let leaf = from.file_name().ok_or(DriveError::NotFound)?.to_string_lossy().into_owned();
         let to = child_path(db, sync_root, target_id, &target_rel, &leaf)?;
         refuse_onto_another(&from, &to)?;
+        if !names.insert(name.to_lowercase()) || !places.insert(to.to_string_lossy().to_lowercase()) {
+            return Err(DriveError::NameTaken);
+        }
         plan.push((from, to));
     }
     for (from, to) in plan {
+        // Again right before the move: a program can have made a file of that name meanwhile.
+        refuse_onto_another(&from, &to)?;
         std::fs::rename(from, to).map_err(DriveError::io)?;
     }
     Ok(())
