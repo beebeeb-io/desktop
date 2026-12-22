@@ -814,7 +814,7 @@ impl State {
     ) -> Option<f32> {
         let opening = self.folder_reads.opening.take();
         if opening.is_some_and(|o| o.cached) && listing.folder.id == self.listing.folder.id {
-            return self.take_reread(listing, error);
+            return self.take_reread(listing, error).1;
         }
         let reveal = self.actions.reveal.take();
         (self.listing, self.list_error) = (listing, error);

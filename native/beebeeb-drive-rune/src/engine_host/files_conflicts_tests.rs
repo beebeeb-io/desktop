@@ -244,3 +244,24 @@ fn a_failed_read_is_tried_again_after_its_wait_and_then_draws_the_answer() {
     until(&mut calls, |c| !c.conflicts().is_empty());
     assert_eq!(engine.reads.load(Ordering::SeqCst), 2, "one retry, which worked");
 }
+
+/// win/094: the rows' "Two versions" are drawn from this list, and an idle window draws only when it is told: a list
+/// that lands or empties is told once, one that says the same is not.
+#[test]
+fn a_list_that_differs_arrives_once_and_the_same_list_does_not() {
+    let engine = Double::new();
+    let mut calls = ConflictCalls::new(engine.clone());
+    calls.refresh = Duration::ZERO;
+    assert!(!calls.arrived(), "nothing asked");
+    until(&mut calls, |c| !c.conflicts().is_empty());
+    assert!(calls.arrived(), "the first list");
+    assert!(!calls.arrived(), "told once");
+
+    let reads = engine.reads.load(Ordering::SeqCst);
+    until(&mut calls, |_| engine.reads.load(Ordering::SeqCst) >= reads + 3);
+    assert!(!calls.arrived(), "read again, the same files wait");
+
+    engine.waiting.lock().unwrap().clear();
+    until(&mut calls, |c| c.conflicts().is_empty());
+    assert!(calls.arrived(), "answered on another device: the mark goes");
+}

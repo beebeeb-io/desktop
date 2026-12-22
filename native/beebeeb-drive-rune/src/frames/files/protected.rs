@@ -124,7 +124,9 @@ pub struct Ui {
     /// The window's `session_no` and the folder the source was last told is shown ([`FilesSource::folder_shown`]).
     told: Option<(u64, Option<String>)>,
     /// When the source was last told.
-    told_at: Option<std::time::Instant>,
+    pub(super) told_at: Option<std::time::Instant>,
+    /// [`State::places_wait`] at the last poll: its end is a change of its own (a read that failed says nothing).
+    waited: bool,
     /// The "local file list was rebuilt" words, taken from the source once and shown until Dismiss (the engine says
     /// it once per move, so it is gone after a restart too).
     pub rebuilt: Option<String>,
@@ -357,7 +359,9 @@ pub fn poll(s: &mut State) -> bool {
     let late = s.late_changes();
     // A preview that is still being read (a source that answers it later).
     let previewing = super::preview::poll(s);
-    if super::session::poll(s) || late || previewing {
+    let waits = s.places_wait();
+    let wait_ended = std::mem::replace(&mut s.actions.protected.waited, waits) && !waits;
+    if super::session::poll(s) || late || previewing || wait_ended {
         return true;
     }
     let Some(root) = s.actions.source.backups_root() else {

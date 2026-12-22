@@ -112,7 +112,7 @@ impl State {
 
     /// Every frame (`protected::poll`): for a source that answers later (`FilesSource::answers_later`), what
     /// the engine did to the copies on this PC is drawn now, per item, and said. Never before the engine did it.
-    /// `true`: a row or a message changed.
+    /// `true`: a row or a message changed, or something the source reads by itself came in (`FilesSource::arrived`).
     pub(super) fn late_changes(&mut self) -> bool {
         let mut changed = false;
         if self.actions.source.answers_later() {
@@ -128,6 +128,8 @@ impl State {
                     again: Vec::new(),
                 });
             }
+            // After `changes`, which is where the source takes its answers in.
+            changed |= self.actions.source.arrived();
         }
         self.say_late() || changed
     }

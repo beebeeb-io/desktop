@@ -198,3 +198,36 @@ fn a_paused_bar_offers_resume_and_no_other_bar_does() {
         assert!(find(&others, "status-resume").is_none(), "{word}");
     }
 }
+
+/// win/094: the engine's word changes by itself, so it is shown in one frame: no fade of the dot's colour and no slide
+/// of the words, each of which was a run of draws of the whole window.
+#[test]
+fn a_word_the_engine_changes_is_shown_in_one_frame() {
+    struct Says(&'static str, &'static str);
+    fn says(s: &Says, _: &mut Cx<Says>) -> El {
+        rune::col()
+            .w_full()
+            .h_full()
+            .child(bar(Some(dot_for(s.0)), Some(s.0), s.1, &theme(false)))
+    }
+    let env = Env {
+        system_dark: false,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(Says(UP_TO_DATE, "4 items"), says, (900.0, 200.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    for (word, details) in [(CHECKING, "4 items"), (UP_TO_DATE, "4 items"), (SYNCING, "1,204 items"), (UP_TO_DATE, "5 items")] {
+        rt.update(|s, _| *s = Says(word, details));
+        let mut frames = 1;
+        while rt.frame(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames < 600, "{word}: never at rest");
+        }
+        // Rune says "moving" for the frame a change lands in: one more finds it at rest.
+        assert!(frames <= 2, "{word}: {frames} frames for one changed word");
+        let els: Vec<_> = rt.elements().into_iter().filter(|e| !e.exiting).collect();
+        assert_eq!(get(&els, "status-dot").fill, dot_for(word).color(&theme(false)));
+    }
+}

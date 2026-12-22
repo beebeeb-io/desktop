@@ -211,12 +211,14 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 Done::Trust(session, trust) => {
                     self.safety.trusting = false;
                     if session == now {
-                        self.safety.compared = trust
+                        let compared: HashSet<String> = trust
                             .into_iter()
                             .filter(|t| t.trust == ShareTrust::Compared)
                             .map(|t| t.invite_id)
                             .collect();
-                        changed = true;
+                        // Read after every read of the lists: the same marks draw the same people.
+                        changed |= compared != self.safety.compared;
+                        self.safety.compared = compared;
                     }
                 }
                 Done::Asked {

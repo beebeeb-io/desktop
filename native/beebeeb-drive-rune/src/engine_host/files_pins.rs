@@ -158,11 +158,8 @@ impl<C: CredentialStores> Pins<C> {
                         // From before the write that is out: asked again once it landed.
                         self.old = true;
                     } else if let Some(read) = read {
-                        let same = self
-                            .held
-                            .as_ref()
-                            .is_some_and(|held| held.len() == read.len() && held.iter().zip(&read).all(|(a, b)| a.0 == b.0 && a.1.is_some() == b.1.is_some()));
-                        drawn |= !same;
+                        // The whole row: a pinned folder that was renamed is drawn under its new name.
+                        drawn |= self.held.as_ref() != Some(&read);
                         self.held = Some(read);
                     }
                 }
@@ -175,7 +172,8 @@ impl<C: CredentialStores> Pins<C> {
                         // The account did not take it: the sidebar goes back to what the account holds.
                         self.old = true;
                     }
-                    drawn = true;
+                    // One the account took is what the press already drew.
+                    drawn |= !wrote;
                 }
             }
         }
