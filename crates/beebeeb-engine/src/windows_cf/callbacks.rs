@@ -1317,6 +1317,7 @@ pub unsafe extern "system" fn notify_delete_completion_callback(
     };
     push_notify_event(crate::watcher::NotifyEvent::Delete {
         path,
+        file_id: file_id_of(info),
         by_this_process: from_this_process(info),
     });
 }
@@ -1360,6 +1361,7 @@ pub unsafe extern "system" fn notify_rename_completion_callback(
     push_notify_event(crate::watcher::NotifyEvent::Rename {
         source,
         target,
+        file_id: file_id_of(info),
         by_this_process: from_this_process(info),
     });
 }

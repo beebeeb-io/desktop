@@ -208,6 +208,46 @@ pub enum EntryIdentity {
     Unreadable,
 }
 
+/// What the entry at `path` is. Only Windows has placeholders here; elsewhere every entry reads as an ordinary one.
+pub fn entry_identity_at(path: &std::path::Path) -> EntryIdentity {
+    #[cfg(test)]
+    if let Some(identity) = identity_for_tests::of(path) {
+        return identity;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_cf::placeholders::entry_identity(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        EntryIdentity::NotPlaceholder
+    }
+}
+
+/// The identities a test gives to entries that are not placeholders. Per thread: a test's own calls read them.
+#[cfg(test)]
+pub(crate) mod identity_for_tests {
+    use super::EntryIdentity;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static GIVEN: RefCell<HashMap<PathBuf, EntryIdentity>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn names(path: &Path, file_id: &str) {
+        GIVEN.with(|g| g.borrow_mut().insert(path.to_path_buf(), EntryIdentity::Names(file_id.into())));
+    }
+
+    /// Only while something is there: a removed entry has no identity.
+    pub(super) fn of(path: &Path) -> Option<EntryIdentity> {
+        let given = GIVEN.with(|g| g.borrow().get(path).cloned())?;
+        std::fs::symlink_metadata(path).is_ok().then_some(given)
+    }
+}
+
 /// Task 2283: whether an entry is a row's own, by its placeholder's identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {

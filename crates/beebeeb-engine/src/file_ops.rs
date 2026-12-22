@@ -622,6 +622,40 @@ mod tests {
         );
     }
 
+    // ── the names of trashed items ──────────────────────────────────
+
+    /// 0.9.3: an item in the Trash holds no name: New folder, New file, Rename, Move and Duplicate take it.
+    #[test]
+    fn the_name_of_a_trashed_item_is_free() {
+        let root = sync_root();
+        let (_d, db) = temp_db();
+        std::fs::create_dir(root.path().join("Dest")).unwrap();
+        std::fs::write(root.path().join("a.txt"), b"a").unwrap();
+        seed(&db, "d-dest", "Dest", None, true);
+        seed(&db, "f-a", "a.txt", None, false);
+        for (id, path, parent, folder) in [
+            ("t-1", "Reports", None, true),
+            ("t-2", "old.txt", None, false),
+            ("t-3", "b.txt", None, false),
+            ("t-4", "Dest/b.txt", Some("d-dest"), false),
+            ("t-5", "Dest/b (copy).txt", Some("d-dest"), false),
+        ] {
+            seed(&db, id, path, parent, folder);
+            db.set_status(id, FileStatus::Trashing).unwrap();
+        }
+        assert_eq!(create_folder(&db, root.path(), None, "reports").unwrap(), "reports");
+        assert_eq!(create_file(&db, root.path(), None, "old.txt", b"new").unwrap(), "old.txt");
+        assert_eq!(rename(&db, root.path(), &resolve(&db, "f-a").unwrap(), "b.txt").unwrap(), "b.txt");
+        // The engine moves the row after the rename on disk; here the test does.
+        seed(&db, "f-a", "b.txt", None, false);
+        let dest = resolve_folder(&db, Some("d-dest")).unwrap();
+        move_items(&db, root.path(), &[resolve(&db, "f-a").unwrap()], dest.as_ref()).unwrap();
+        assert!(root.path().join("Dest").join("b.txt").exists());
+        seed(&db, "f-a", "Dest/b.txt", Some("d-dest"), false);
+        let copy = duplicate(&db, root.path(), &resolve(&db, "f-a").unwrap()).unwrap();
+        assert_eq!(copy, format!("Dest/{}", copy_name("b.txt", 1)));
+    }
+
     // ── trash ───────────────────────────────────────────────────────
 
     #[test]

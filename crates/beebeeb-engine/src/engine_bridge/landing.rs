@@ -1,7 +1,7 @@
 //! `landing` items split out of `engine_bridge.rs`.
 
 use super::*;
-use crate::unknown_check::Ownership;
+use crate::unknown_check::{EntryIdentity, Ownership};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FinderWriteItemKind {
@@ -893,19 +893,18 @@ pub(super) fn removed_folder_paths(db: &StateDb, sync_root: &Path) -> HashSet<Pa
         .collect()
 }
 
-/// Task 2283: the entry at `path` by its placeholder's identity. Only Windows has placeholders here; elsewhere every
-/// entry reads as an ordinary one, decided by the row's content rules.
+/// 0.9.3: whether an entry with no identity (an ordinary file or folder) at the path of the deleted `row` is that of
+/// another live item with the same path. The entry of an item that is only online would be a placeholder, so a file is
+/// the other's only when that one has its bytes on this PC; a folder made on this PC is an ordinary one.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
-fn entry_identity(path: &Path) -> crate::unknown_check::EntryIdentity {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windows_cf::placeholders::entry_identity(path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        crate::unknown_check::EntryIdentity::NotPlaceholder
-    }
+fn is_another_live_items(db: &StateDb, identity: &EntryIdentity, row: &crate::state_db::PrunedRow) -> bool {
+    *identity == EntryIdentity::NotPlaceholder
+        && db.file_rows_at_path(&row.path).unwrap_or_default().iter().any(|other| {
+            other.file_id != row.file_id
+                && other.is_dir() == row.is_dir
+                && other.status != FileStatus::Trashing
+                && (row.is_dir || other.status != FileStatus::CloudOnly)
+        })
 }
 
 /// Remove the on-disk entries of `rows` (a remote deletion), each through [`remove_pruned_entry`],
@@ -928,6 +927,19 @@ pub(super) fn remove_pruned_entries(
             continue;
         };
         let rel = rel_under(sync_root, &path);
+        // 0.9.3: an item that was in the Trash held no name: the entry at its path is its own only when that entry's
+        // placeholder says so. Anything else is a new item of the person's, or a live one's.
+        let identity = crate::unknown_check::entry_identity_at(&path);
+        if row.was_trashing && !matches!(identity, EntryIdentity::Names(_)) {
+            continue;
+        }
+        if is_another_live_items(db, &identity, row) {
+            tracing::debug!(
+                file_id = %row.file_id,
+                "remote-deletion reconcile: the entry at this path is a live item's of this PC; it is left"
+            );
+            continue;
+        }
         // Review F4: a file whose kept entry still waits (a copy made, the original in use; a
         // file kept where it is) is the retry's. A second remote op (the trash emptied after a
         // web trash, a folder trash after a file trash) copies nothing again. Unreadable: kept.
@@ -937,7 +949,7 @@ pub(super) fn remove_pruned_entries(
         // Task 2283: the entry is removed (or copied) only when it is this row's: a placeholder whose identity names
         // another file (a local rename the row has not followed, two server items at one path) is left as it is, and
         // the row is forgotten. One that cannot be read is kept for the retry (a folder: left).
-        match crate::unknown_check::ownership(db, &entry_identity(&path), &row.file_id, &row.path) {
+        match crate::unknown_check::ownership(db, &identity, &row.file_id, &row.path) {
             Ownership::Own => {}
             Ownership::Other => {
                 tracing::warn!(
@@ -1100,11 +1112,25 @@ pub fn retry_kept_originals(db: &StateDb, sync_root: &Path, local: &dyn Fn(&Path
             Ok(_) => {}
             Err(_) => continue,
         }
+        // 0.9.3: nor the ordinary file of a live item of this PC that has the path now.
+        let identity = crate::unknown_check::entry_identity_at(&original);
+        let deleted = crate::state_db::PrunedRow {
+            file_id: copy.original_file_id.clone(),
+            path: copy.original_path.clone(),
+            is_dir: false,
+            local_hash: None,
+            fetched_hash: None,
+            was_trashing: false,
+        };
+        if is_another_live_items(db, &identity, &deleted) {
+            resolve(&copy);
+            continue;
+        }
         // Task 2283: the place holds another file's placeholder now (the deleted file was renamed away, another moved
         // there): nothing of the deleted file is there, so the entry resolves and that file is left.
         match crate::unknown_check::ownership(
             db,
-            &entry_identity(&original),
+            &identity,
             &copy.original_file_id,
             &copy.original_path,
         ) {

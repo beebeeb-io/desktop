@@ -619,6 +619,7 @@ layout
 ld-0105
 lease
 left
+leftover
 legacy
 legacy_state_dir
 len
@@ -713,6 +714,7 @@ modify
 more
 move
 moved
+moved_back
 moved_files
 moved_items
 moved_legacy_device_identity
@@ -1027,6 +1029,7 @@ refusing
 register
 registered
 registration
+rehomed
 reimport
 rejected
 rejecting
@@ -1090,6 +1093,7 @@ retrying
 returned
 review
 revoked
+right
 rms_1s
 role
 root

@@ -300,6 +300,25 @@ fn win32_a_file_written_over_a_path_deleted_here_is_sent_once_the_trash_lands() 
         item_kind: crate::state_db::ItemKind::File,
     })
     .unwrap();
+    db.enqueue_operation(&crate::state_db::PendingOperation {
+        op_id: "trash-op".into(),
+        kind: OperationKind::TrashFile,
+        file_id: Some("00000000-0000-4000-8000-0000000032aa".into()),
+        parent_id: None,
+        target_path: None,
+        metadata_json: None,
+        payload_path: None,
+        base_version: None,
+        base_object_version_id: None,
+        attempts: 0,
+        max_attempts: 8,
+        next_retry_at: 0,
+        last_error: None,
+        backup_source_key: None,
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
     let path = sync_root.join("Edit me.docx");
     fs::write(&path, b"seventeen bytes!!").unwrap();
 
@@ -329,6 +348,7 @@ fn win32_a_file_written_over_a_path_deleted_here_is_sent_once_the_trash_lands() 
     assert_eq!(uploads(&db), 0, "judged by the row waiting for its trash");
 
     // The trash lands and the row is pruned; the journal names nothing more.
+    db.remove_operation("trash-op").unwrap();
     db.delete_file("00000000-0000-4000-8000-0000000032aa").unwrap();
     scan_tick(&bridge, &sync_root, &mut memo, &mut feed);
 
