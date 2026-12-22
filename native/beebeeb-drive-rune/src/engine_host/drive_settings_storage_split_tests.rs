@@ -47,5 +47,5 @@ fn the_limit_rows_used_figure_counts_in_the_limit_unit() {
     // At the cap the used figure equals the limit, never above it.
     assert_eq!(binary_words(20 * GIB), "20 GB");
     assert_eq!(binary_words(512 * 1024 * 1024), "512 MB");
-    assert_eq!(binary_words(0), "0 bytes");
+    assert_eq!(binary_words(0), "0 B");
 }

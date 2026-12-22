@@ -1576,7 +1576,6 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             // The size of what is in it (the frame's); the item count when the server listed no size.
             trash: self.trash.filter(|_| mine).map_or_else(String::new, |n| {
                 match self.trash_bytes {
-                    Some(0) => binary_words(0),
                     Some(bytes) => size_words(i64::try_from(bytes).unwrap_or(i64::MAX)),
                     None => count_words(n as usize, "item", "items"),
                 }

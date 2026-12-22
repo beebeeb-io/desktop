@@ -318,16 +318,16 @@ pub(crate) fn size_words(bytes: i64) -> String {
 }
 
 /// The storage-limit rows' used figure: the limit counts in GiB (written "GB"), so used counts in the same unit.
-/// "5 GB" for 5 GiB, "512 MB" for 512 MiB.
+/// "5 GB" for 5 GiB, "512 MB" for 512 MiB, "0 B".
 pub(crate) fn binary_words(bytes: i64) -> String {
     let bytes = bytes.max(0) as f64;
     const UNITS: [(f64, &str); 4] = [(1099511627776.0, "TB"), (1073741824.0, "GB"), (1048576.0, "MB"), (1024.0, "KB")];
     let (value, unit) = UNITS
         .into_iter()
         .find(|(size, _)| bytes >= *size)
-        .map_or((bytes, "bytes"), |(size, unit)| (bytes / size, unit));
-    if unit == "bytes" {
-        return format!("{} bytes", value as u64);
+        .map_or((bytes, "B"), |(size, unit)| (bytes / size, unit));
+    if unit == "B" {
+        return format!("{} B", value as u64);
     }
     let rounded = (value * 10.0).round() / 10.0;
     if rounded.fract() == 0.0 || rounded >= 1000.0 {

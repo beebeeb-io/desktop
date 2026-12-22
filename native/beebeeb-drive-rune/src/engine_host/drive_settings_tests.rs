@@ -495,7 +495,7 @@ fn the_sync_pane_reads_the_view_and_changes_go_to_the_engine_and_the_platform() 
     assert!(!sync.open_at_login);
     assert_eq!(sync.limit_gb, 50);
     assert_eq!(sync.offline, "1 item · 212 MB");
-    assert_eq!(sync.downloaded, "0 bytes");
+    assert_eq!(sync.downloaded, "0 B");
     assert_eq!(
         sync.status,
         SyncStatus::Running(crate::ui::status_line::CHECKING.to_string())
@@ -771,7 +771,7 @@ fn another_accounts_local_state_reads_as_nothing() {
                 data.kinds.is_empty() && data.largest.is_empty() && data.more.is_none(),
                 "A never sees B's kinds or largest files"
             );
-            assert_eq!(data.totals, "0 files · 0 bytes");
+            assert_eq!(data.totals, "0 files · 0 B");
         }
         other => panic!("the use is still shown, not {other:?}"),
     }
