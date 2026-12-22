@@ -534,6 +534,10 @@ fn the_gate_is_told_the_phrase_only_while_it_records() {
 #[test]
 fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_carry_no_word() {
     let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    // A computer that can print; without one Print is not drawn (`no_print_where_the_app_cannot_print`).
+    ui(&mut rt).offer_print(true);
+    rt.invalidate();
+    rt.frame(0.0);
     assert!(ui(&mut rt).create.phrase_copy.is_none());
     tab_to(&mut rt, "btn-0");
     space(&mut rt);
@@ -875,4 +879,51 @@ fn the_three_exits_open_their_web_pages() {
     let plan = crate::shell::web_pages::url("plan").unwrap();
     let gone = crate::shell::web_pages::url("delete-account").unwrap();
     assert_eq!(opened, [plan, gone, gone]);
+}
+
+/// The platform has no print path (`Platform::can_print_key_sheet`; Windows today): the key screen draws no Print,
+/// so there is no button that does nothing.
+#[test]
+fn no_print_where_the_app_cannot_print() {
+    let (mut rt, _) = walked_to(Step::Phrase, SignUpScript::default());
+    shell_poll(&mut rt);
+    assert_eq!(said(&rt, "btn-1-label").as_deref(), Some("Save as file"));
+    assert!(readable(&rt).iter().all(|(_, tree)| !tree.contains("Print")), "Print is not drawn");
+}
+
+/// "Your account is ready" belongs to the session that was just made: the account's gate opened over it, so after a
+/// sign-out the window is at Sign in, never back on a Continue that does nothing.
+#[test]
+fn signing_out_after_sign_up_leaves_the_ready_screen() {
+    use crate::shell::app::GateState;
+
+    let (mut rt, _) = walked_to(Step::Device, SignUpScript::default());
+    ui(&mut rt).follow_gate(GateState::SignedOut);
+    press(&mut rt, Key::Enter);
+    assert_eq!(at(&mut rt), Step::Ready);
+    // The window's poll still sees signed out: nothing moves.
+    ui(&mut rt).follow_gate(GateState::SignedOut);
+    assert_eq!(at(&mut rt), Step::Ready);
+    ui(&mut rt).follow_gate(GateState::FirstRun);
+    ui(&mut rt).follow_gate(GateState::SignedOut);
+    assert_eq!(ui(&mut rt).screen, Screen::SignIn);
+}
+
+/// The other order: the gate opened while the account was still being made, then the answer came.
+#[test]
+fn signing_out_after_a_sign_up_whose_gate_opened_first_leaves_the_ready_screen() {
+    use crate::shell::app::GateState;
+
+    let hold = SignUpScript {
+        create_answers: false,
+        ..SignUpScript::default()
+    };
+    let (mut rt, _) = walked_to(Step::Device, hold);
+    ui(&mut rt).follow_gate(GateState::SignedOut);
+    press(&mut rt, Key::Enter);
+    ui(&mut rt).follow_gate(GateState::Ready);
+    ui(&mut rt).apply_sign_up(SignUpEvent::Created(Ok(())));
+    assert_eq!(at(&mut rt), Step::Ready);
+    ui(&mut rt).follow_gate(GateState::SignedOut);
+    assert_eq!(ui(&mut rt).screen, Screen::SignIn);
 }

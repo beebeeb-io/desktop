@@ -66,6 +66,14 @@ pub trait EngineActions: Send + Sync {
     /// The gate AND whose session it is (the user id), read together. The shell samples this;
     /// the account is what lets it see a change of account it never saw a sign-out for.
     fn session(&self) -> Session;
+    /// The server's first answer about the plan is still out (`SyncView::plan_pending`): first-run setup waits for
+    /// it. Asked on every poll: cheap, never a wait.
+    fn plan_pending(&self) -> bool {
+        false
+    }
+    /// Ask the server for the plan again, on a worker (the person came back to the app on the no-plan screen, where
+    /// it says Beebeeb continues by itself). One request, no timer.
+    fn check_plan_again(&self) {}
     /// What the b shows. Cheap: called on every refresh.
     fn tray_inputs(&self) -> TrayInputs;
     fn pause_sync(&self) -> Result<(), ActionError>;
@@ -158,6 +166,12 @@ pub trait EngineActions: Send + Sync {
 /// Everything a frame, the tray menu or the flyout may ask the shell to do beyond navigation.
 pub trait ShellActions: Send + Sync {
     fn session(&self) -> Session;
+    /// See [`EngineActions::plan_pending`].
+    fn plan_pending(&self) -> bool {
+        false
+    }
+    /// See [`EngineActions::check_plan_again`].
+    fn check_plan_again(&self) {}
     /// Starts syncing, unless another agent (a Tauri 0.8.x app of the same identity, `bb
     /// watch`) holds the profile's sync lock: then it refuses and the engine is not asked.
     fn start_sync(&self) -> Result<(), ActionError>;
@@ -249,6 +263,12 @@ impl HostActions {
 impl ShellActions for HostActions {
     fn session(&self) -> Session {
         self.engine.session()
+    }
+    fn plan_pending(&self) -> bool {
+        self.engine.plan_pending()
+    }
+    fn check_plan_again(&self) {
+        self.engine.check_plan_again()
     }
     fn start_sync(&self) -> Result<(), ActionError> {
         if self.engine.profile_holder().is_some() {
@@ -349,6 +369,7 @@ pub enum FixtureCall {
     KeepAside,
     StopForQuit,
     ResumeAfterCancelledQuit,
+    CheckPlanAgain,
 }
 
 struct Fixture {
@@ -362,6 +383,8 @@ struct Fixture {
     /// Whether `set_gate_for_scene` updates this engine's gate. True in fixture mode (scenes
     /// set the gate); false simulates a real engine that is the authority and ignores scene gates.
     accepts_scene_gate: bool,
+    /// The plan's first answer is still out.
+    plan_pending: bool,
     refusal: Option<SyncOff>,
 }
 
@@ -399,6 +422,7 @@ impl FixtureEngine {
                 calls: Vec::new(),
                 app_lock_logged: 0,
                 accepts_scene_gate: true,
+                plan_pending: false,
                 refusal: None,
             }),
         }
@@ -421,6 +445,11 @@ impl FixtureEngine {
         state.gate = gate;
         state.inputs.signed_in = gate != GateState::SignedOut;
         state.inputs.locked = gate == GateState::Locked;
+    }
+
+    /// The plan's first answer is (still) out, or in.
+    pub fn set_plan_pending(&self, pending: bool) {
+        self.lock().plan_pending = pending;
     }
 
     /// Another account is signed in now (the gate stays as it is).
@@ -457,6 +486,12 @@ impl EngineActions for FixtureEngine {
     fn session(&self) -> Session {
         let state = self.lock();
         Session::of(state.gate, state.account.clone())
+    }
+    fn plan_pending(&self) -> bool {
+        self.lock().plan_pending
+    }
+    fn check_plan_again(&self) {
+        self.lock().calls.push(FixtureCall::CheckPlanAgain);
     }
     fn start_sync(&self) -> Result<(), ActionError> {
         self.lock().calls.push(FixtureCall::StartSync);
