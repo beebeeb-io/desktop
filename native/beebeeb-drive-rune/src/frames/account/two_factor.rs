@@ -280,7 +280,6 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
                     Ok(None) => {}
                     Err(why) => s.account.form.saved = Some(Err(why)),
                 }
-                return;
             }
             #[cfg(not(target_os = "macos"))]
             {

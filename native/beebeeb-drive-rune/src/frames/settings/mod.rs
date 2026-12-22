@@ -761,6 +761,16 @@ pub fn sync(s: &mut State) {
     }
 }
 
+/// The update's button: with something unsaved in the window it asks first (the one unsaved-changes question), and
+/// the answer presses on.
+pub(crate) fn press_update_asking(s: &mut State, press: source::Press) {
+    use crate::frames::viewers::unsaved_guard::{Then, ask};
+    if press != source::Press::Wait && ask(s, Then::Update) {
+        return;
+    }
+    s.settings.press_update(press);
+}
+
 /// How soon the window looks again while a settings source's answer is still out.
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 

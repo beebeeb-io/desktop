@@ -195,6 +195,11 @@ impl<C: CredentialStores> Apply for EngineApply<C> {
             self.presence.note_refused_at_launch();
             return false;
         }
+        // The download and the stop take a while: an edit made meanwhile keeps the installer from starting. The
+        // verified file stays, the sync this stop ended is started again, and the row says why.
+        if !self.presence.nothing_unsaved() {
+            return false;
+        }
         let started = match &mut self.start {
             #[cfg(any(windows, test))]
             Start::Installer(start) => start(installer, stopped),

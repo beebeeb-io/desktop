@@ -1,5 +1,6 @@
 //! The one unsaved-changes question for every path that ends an open editor: the sign-outs (Security's, all
-//! apps, the no-plan gate's) and the quit (the b's menu, a close with no b, the sync-off dialog's Quit).
+//! apps, the no-plan gate's), the update's press, and the quit (the b's menu, a close with no b, the sync-off dialog's
+//! Quit, an installer's `quit-for-update`, a started update).
 //! Save (then goes on), Discard and continue (the only way the edits are dropped), Cancel (Enter presses Save).
 //!
 //! The sign-out of this app is asked by the engine (it refuses with `UnsavedEdits`) and drawn by Security's
@@ -20,6 +21,8 @@ pub(crate) enum Then {
     Quit,
     /// The no-plan screen's sign-out.
     GateSignOut,
+    /// "Restart to update" was pressed: the update goes on.
+    Update,
 }
 
 impl Then {
@@ -27,18 +30,21 @@ impl Then {
         match self {
             Then::Quit => "Quit",
             Then::GateSignOut => "Sign out",
+            Then::Update => "Update",
         }
     }
     fn discard(self) -> &'static str {
         match self {
             Then::Quit => "Discard and quit",
             Then::GateSignOut => "Discard and sign out",
+            Then::Update => "Discard and continue",
         }
     }
     fn nothing_done(self) -> &'static str {
         match self {
             Then::Quit => "Nothing was closed.",
             Then::GateSignOut => "Nothing was signed out.",
+            Then::Update => "Nothing was installed.",
         }
     }
 }
@@ -76,7 +82,7 @@ pub(crate) fn publish(s: &State) {
     HELD.store(holds(s), Ordering::Relaxed);
 }
 
-#[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))] // the gate is the Mac app's
+#[cfg_attr(any(test, not(any(windows, target_os = "macos"))), allow(dead_code))] // the gate is the real app's
 pub(crate) fn window_holds() -> bool {
     HELD.load(Ordering::Relaxed)
 }
@@ -160,7 +166,8 @@ pub(crate) fn ask(s: &mut State, then: Then) -> bool {
     if !holds(s) {
         return false;
     }
-    if s.viewer.leave.is_none() {
+    // A quit asked while the update's question is up takes its place: the answer must not start an update instead.
+    if s.viewer.leave.as_ref().is_none_or(|l| l.then == Then::Update) {
         s.viewer.leave = Some(Leave {
             then,
             name: name(s),
@@ -178,6 +185,11 @@ fn proceed(s: &mut State, tx: &mut Tx, then: Then, discard: bool) {
     match then {
         Then::Quit => tx.quit(),
         Then::GateSignOut => crate::frames::signin::before_files::sign_out_now(s, discard),
+        Then::Update => {
+            // The gate on the updater's worker reads this at once: not what the last poll saw.
+            publish(s);
+            s.settings.press_update(crate::frames::settings::source::Press::Restart);
+        }
     }
 }
 
@@ -192,14 +204,33 @@ fn on_save(s: &mut State, _tx: &mut Tx) {
     }
 }
 
+/// The update goes on in this app, so what is dropped leaves the editor now: the text's edit ends, an office
+/// document's kept draft is deleted and the document closes.
+fn drop_edits(s: &mut State) {
+    if let Some(ui) = s.viewer.ui.as_mut()
+        && ui.dirty()
+    {
+        ui.discard();
+    }
+    if s.viewer.ui.as_ref().is_some_and(|ui| ui.office.edit.is_some()) {
+        super::office_over::discard_changes(s);
+    }
+}
+
 fn on_discard(s: &mut State, tx: &mut Tx) {
     if let Some(then) = s.viewer.leave.as_ref().map(|l| l.then) {
+        if then == Then::Update {
+            drop_edits(s);
+            proceed(s, tx, then, true);
+            return;
+        }
         // What the person drops is dropped for good. The quit's own flush (`shell::host::on_quit`) seals every open
         // editor's unsaved work as a draft: it would put back, after this answer, the very draft that was discarded, and
         // the next start would offer it. The draft goes first and the editor's draft door is shut (mac-268).
         let how = match then {
             Then::Quit => "quit prompt",
             Then::GateSignOut => "sign-out prompt",
+            Then::Update => "prompt",
         };
         if let Some(ui) = s.viewer.ui.as_mut() {
             ui.office_discard_draft(how);
