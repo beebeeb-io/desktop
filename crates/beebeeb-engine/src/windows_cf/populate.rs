@@ -336,6 +336,11 @@ impl Pass<'_> {
                 return None;
             }
         }
+        // 0.9.4: a folder just deleted in Explorer is not made again, nor anything in it, before its delete is judged.
+        if crate::watcher::folder_gone_here(&local_path) {
+            self.stats.deferred += 1;
+            return None;
+        }
         // 0.9.3: a live row in a folder that is in the Trash (its own row not settled yet) does not bring that folder
         // back in Explorer. Asked only when the folder is not there, so a pass over a synced tree looks nothing up.
         if parent_dir != self.sync_root

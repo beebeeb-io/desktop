@@ -633,7 +633,10 @@ pub(super) fn remove_scaffold_dirs(sync_root: &Path, dirs: &[String]) {
         let path = sync_root.join(rel);
         // Task 2407 (core 2404): never a different (empty) folder the name reaches, e.g. a Windows 8.3 short name.
         if matches!(crate::name_alias::conflict_below(sync_root, &path), Ok(None)) {
-            let _ = std::fs::remove_dir(path);
+            crate::watcher::note_engine_removed_folder(&path);
+            if std::fs::remove_dir(&path).is_err() {
+                crate::watcher::forget_engine_removed_folder(&path);
+            }
         }
     }
 }

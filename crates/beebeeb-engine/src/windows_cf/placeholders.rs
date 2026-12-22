@@ -43,6 +43,10 @@ use windows::core::PCWSTR;
 mod create;
 pub(super) use create::{MintSpec, NameRefused, mint, mint_batch};
 pub use create::{create_placeholder, create_placeholder_with, entry_name_at};
+// 0.9.4: a folder made on this PC becomes a placeholder.
+#[path = "placeholder_folder.rs"]
+mod folder;
+pub use folder::{convert_folder, folder_at};
 // The resize to a decrypted length (win-32), in its own file under the size ratchet.
 #[path = "placeholder_resize.rs"]
 mod resize;

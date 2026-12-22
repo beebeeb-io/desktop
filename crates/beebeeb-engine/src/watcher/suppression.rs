@@ -33,7 +33,7 @@ pub(super) fn engine_delete_suppress() -> &'static Mutex<HashMap<PathBuf, Instan
 /// the entry by the pruned row's spelling (`report.pdf`) while the delete notice names the entry as spelled on disk
 /// (`Report.pdf`, the other case twin's row). The two are one entry, so they are one key: a miss would reach
 /// `handle_delete`, find the OTHER row at the notice's path and queue a server trash of an item nobody deleted.
-fn key(path: &Path) -> PathBuf {
+pub(super) fn key(path: &Path) -> PathBuf {
     use crate::drive_v2::case_place::CaseRule;
     match CaseRule::host() {
         CaseRule::Insensitive => PathBuf::from(path.to_string_lossy().to_lowercase()),

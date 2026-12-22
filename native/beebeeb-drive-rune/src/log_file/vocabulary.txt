@@ -176,6 +176,7 @@ capped
 capture
 carries
 category
+certain
 cf
 cf_callback_info
 cfconnectsyncroot
@@ -227,6 +228,7 @@ codec
 coinitializeex
 column
 com
+come
 comes
 commit
 commits
@@ -1055,6 +1057,7 @@ replacement
 replay
 report
 reported
+reports
 request
 request_key
 requested
