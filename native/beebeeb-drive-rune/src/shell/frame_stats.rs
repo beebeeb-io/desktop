@@ -8,9 +8,18 @@ use std::time::{Duration, Instant};
 
 const EVERY: Duration = Duration::from_secs(10);
 
+/// What was counted since the last line.
+#[derive(Clone, Copy)]
+struct Counted {
+    since: Instant,
+    polls: u64,
+    changed: u64,
+    presents_then: u64,
+    wakes_then: u64,
+}
+
 thread_local! {
-    /// (since, polls, polls that changed something, presents and wakes at `since`)
-    static WINDOW: Cell<Option<(Instant, u64, u64, u64, u64)>> = const { Cell::new(None) };
+    static COUNTED: Cell<Option<Counted>> = const { Cell::new(None) };
 }
 
 fn asked() -> bool {
@@ -28,21 +37,27 @@ pub(crate) fn note(shell: &super::host::Shell, changed: bool) {
         return;
     };
     let (presents, wakes, now) = (stats.totals.presents, stats.totals.wakes, Instant::now());
-    WINDOW.with(|w| {
-        let (since, polls, news, presents_then, wakes_then) = w.get().unwrap_or((now, 0, 0, presents, wakes));
-        let (polls, news) = (polls + 1, news + u64::from(changed));
-        if now.duration_since(since) < EVERY {
-            w.set(Some((since, polls, news, presents_then, wakes_then)));
-            return;
-        }
-        tracing::info!(
-            ms = now.duration_since(since).as_millis() as u64,
-            polls,
-            changed = news,
-            presents = presents.saturating_sub(presents_then),
-            wakes = wakes.saturating_sub(wakes_then),
-            "window frames"
-        );
-        w.set(Some((now, 0, 0, presents, wakes)));
-    });
+    let fresh = Counted {
+        since: now,
+        polls: 0,
+        changed: 0,
+        presents_then: presents,
+        wakes_then: wakes,
+    };
+    let mut c = COUNTED.get().unwrap_or(fresh);
+    c.polls += 1;
+    c.changed += u64::from(changed);
+    if now.duration_since(c.since) < EVERY {
+        COUNTED.set(Some(c));
+        return;
+    }
+    tracing::info!(
+        ms = now.duration_since(c.since).as_millis() as u64,
+        polls = c.polls,
+        changed = c.changed,
+        presents = presents.saturating_sub(c.presents_then),
+        wakes = wakes.saturating_sub(c.wakes_then),
+        "window frames"
+    );
+    COUNTED.set(Some(fresh));
 }
