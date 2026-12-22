@@ -425,8 +425,8 @@ impl<E: BackupsEngine> EngineBackupsSource<E> {
         sent
     }
 
-    /// Take in what waits and what could not be backed up; whether it changed. A read that failed keeps the last one
-    /// (the overview's own refusal says so).
+    /// Take in what waits and what could not be backed up; whether it changed. After a read that failed
+    /// nothing is known of it: the card then never says "Backed up".
     fn took_uploads(&mut self, read: Result<BackupsUploads, BackupsError>) -> bool {
         self.uploads_at = Some(Instant::now());
         match read {
@@ -437,7 +437,7 @@ impl<E: BackupsEngine> EngineBackupsSource<E> {
             }
             Err(error) => {
                 log(format!("backups: what waits was not read ({})", error.kind()));
-                false
+                self.uploads.take().is_some()
             }
         }
     }

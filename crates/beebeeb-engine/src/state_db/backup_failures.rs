@@ -251,7 +251,7 @@ impl StateDb {
              WHERE account_owner = ?1 AND category = ?2 AND at_ms < ?3
                AND NOT EXISTS (SELECT 1 FROM operation_queue q
                                WHERE q.origin = 'backup' AND q.backup_source_key = ?2
-                                 AND json_extract(q.metadata_json, '$.backup.key') = backup_failures.key)",
+                                 AND json_extract(q.metadata_json, '$.backup.key') = +backup_failures.key)",
             params![owner, category, began_at_ms],
         )?;
         tx.commit()
