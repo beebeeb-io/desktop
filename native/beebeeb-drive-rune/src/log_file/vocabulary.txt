@@ -320,6 +320,7 @@ detail
 device
 device_folder_id
 device_id
+devices
 did
 differ
 differ_by_metadata
@@ -501,6 +502,7 @@ go
 goes
 going
 gone
+got
 graceful
 grant
 guard
