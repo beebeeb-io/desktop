@@ -23,6 +23,8 @@ mod linux;
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_capture;
+/// The key sheet's page (every platform: it is plain layout) and, on a Mac, its print panel.
+pub(crate) mod macos_key_sheet;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_notify;
 #[cfg(target_os = "macos")]
@@ -127,6 +129,90 @@ impl SaveAnswer {
     /// session is dropped, never handed on: a path chosen for one account must not start a save for another.
     pub fn for_session(self, pressed: &str, now: Option<&str>) -> Option<SaveAnswer> {
         (now == Some(pressed)).then_some(self)
+    }
+}
+
+/// What stands on the printed key sheet: the 12 words, the account and the day. Its Debug holds none of them.
+pub struct KeySheet {
+    /// The words, a space between them. Wiped when the sheet is dropped.
+    words: zeroize::Zeroizing<String>,
+    pub email: String,
+    /// "22 December 2026".
+    pub date: String,
+}
+
+impl KeySheet {
+    pub fn new(words: zeroize::Zeroizing<String>, email: String, date: String) -> KeySheet {
+        KeySheet { words, email, date }
+    }
+
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        self.words.split_whitespace()
+    }
+}
+
+impl std::fmt::Debug for KeySheet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeySheet(..)")
+    }
+}
+
+/// How a print panel ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintAnswer {
+    /// The panel closed: printed, saved, cancelled or taken away. Which of these is not said.
+    Closed,
+    /// The panel could not open.
+    Failed,
+}
+
+/// One press of Print, shared by the screen and the worker that shows the panel. The words are here and nowhere
+/// else: [`PrintJob::stop`] (a lock, an ended attempt) and [`PrintJob::finish`] (the panel closed) wipe them.
+#[derive(Debug)]
+pub struct PrintJob {
+    sheet: std::sync::Mutex<Option<KeySheet>>,
+    stop: std::sync::atomic::AtomicBool,
+    answer: std::sync::OnceLock<PrintAnswer>,
+}
+
+impl PrintJob {
+    pub fn new(sheet: KeySheet) -> Arc<PrintJob> {
+        Arc::new(PrintJob {
+            sheet: std::sync::Mutex::new(Some(sheet)),
+            stop: false.into(),
+            answer: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<KeySheet>> {
+        self.sheet.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lends the sheet for one draw or one render; `None` once it is wiped. Do not copy the words out.
+    pub fn with_sheet<R>(&self, f: impl FnOnce(&KeySheet) -> R) -> Option<R> {
+        self.held().as_ref().map(f)
+    }
+
+    /// The panel has to go: the words are wiped now, and the platform closes the panel when it sees
+    /// [`PrintJob::stopped`].
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.held() = None;
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The platform's call returned.
+    pub fn finish(&self, answer: PrintAnswer) {
+        *self.held() = None;
+        let _ = self.answer.set(answer);
+    }
+
+    /// `None` while the panel is up.
+    pub fn answer(&self) -> Option<PrintAnswer> {
+        self.answer.get().copied()
     }
 }
 
@@ -254,6 +340,17 @@ pub trait Platform: Send + Sync {
         }
         #[cfg(not(target_os = "macos"))]
         SaveAnswer::Failed
+    }
+    /// Whether Print on sign-up's key screen has a print path here. `false`: the press is only logged.
+    fn can_print_key_sheet(&self) -> bool {
+        false
+    }
+    /// Opens the OS's print panel for the key sheet `job` lends, over `window` (`None`: no handle yet). BLOCKS until
+    /// the panel closed, or was taken away because [`PrintJob::stopped`]: a worker's call, never the window's
+    /// thread. The words come from [`PrintJob::with_sheet`] only: never to a file of ours, a log, an error text or
+    /// the clipboard, and the job's title names neither a word nor the email.
+    fn print_key_sheet(&self, _window: Option<rune::WindowHandle>, _job: &Arc<PrintJob>) -> PrintAnswer {
+        PrintAnswer::Failed
     }
     /// Opens the OS's Share sheet (Windows: `IDataTransferManagerInterop::ShowShareUIForWindow`) for the file at
     /// `path`, over `window` (`None`: the window has no handle yet). Returns once the sheet is shown, not when the
