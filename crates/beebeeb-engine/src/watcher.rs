@@ -750,11 +750,16 @@ fn fold_a_safe_save(
     if !new_bytes.is_file() {
         return false;
     }
-    // Another row may have the item's path in the account, but not its entry's place here.
+    // Another row may have the item's path in the account, but not its entry's place here. One that is only online and
+    // has no line has nothing on this PC (a new file made elsewhere under the old name): these bytes are not its.
     if vacated.had_line
         && (crate::unknown_check::entry_identity_at(&new_bytes) != crate::unknown_check::EntryIdentity::NotPlaceholder
             || !db.file_rows_at_disk(&vacated.on_disk).is_ok_and(|rows| {
-                rows.iter().all(|row| row.file_id == entry.file_id || row.status == FileStatus::Trashing)
+                rows.iter().all(|row| {
+                    row.file_id == entry.file_id
+                        || row.status == FileStatus::Trashing
+                        || (row.status == FileStatus::CloudOnly && matches!(db.moved_place(&row.file_id), Ok(None)))
+                })
             }))
     {
         return false;
