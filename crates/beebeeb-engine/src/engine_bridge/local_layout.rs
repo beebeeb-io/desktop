@@ -3,6 +3,14 @@
 use super::*;
 
 impl EngineBridge {
+    /// 0.9.4: the items with an entry that was renamed or moved on this PC and is not sent yet
+    /// ([`Self::take_renamed_here`]): their entry is at another place than their row's, and no new one is made for them.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn renamed_here_ids(&self) -> HashSet<String> {
+        let renamed = self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        renamed.values().cloned().collect()
+    }
+
     /// Task 1640 (review N1b): the row's version (`None` when unknown), the version a legacy
     /// download records. Accepted for legacy files only: it can say less than the bytes are
     /// (a later change then parks as stale), never more.
@@ -94,6 +102,8 @@ impl EngineBridge {
         }
         let rel = relative_db_path(sync_root, path)?;
 
+        // An entry the mover put here a moment ago: its line is ended before this looks.
+        drop(trash_landing());
         // The scan and a change event may both come for one folder: looked up and made by one of them.
         static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _making = MAKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -148,6 +158,15 @@ impl EngineBridge {
         };
         // The account's path for it, under its folder's row.
         let rel = self.row_path_of_new(parent_id.as_deref(), &name)?;
+        // The mover put a renamed folder here and was stopped before it ended the line: this is that folder, no new one.
+        match self.moved_folder_here(sync_root, &rel, parent_id.as_deref()) {
+            Ok(None) => {}
+            Ok(Some(folder_id)) => return Some(folder_id),
+            Err(e) => {
+                tracing::warn!(error = %e, "ensure_local_folder: DB lookup failed; skipping");
+                return None;
+            }
+        }
         let folder_id = uuid::Uuid::new_v4().to_string();
 
         // Delegate the row write + contract + CreateFolder enqueue to the one
@@ -175,6 +194,31 @@ impl EngineBridge {
                 None
             }
         }
+    }
+
+    /// The live folder with the row path `rel` (in `parent_id`) whose line says it is somewhere else, where nothing is.
+    fn moved_folder_here(
+        &self,
+        sync_root: &Path,
+        rel: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Option<String>, rusqlite::Error> {
+        if !self.db.any_moved_place()? {
+            return Ok(None);
+        }
+        for row in self.db.file_rows_at_path(rel)? {
+            if row.is_dir()
+                && row.status != FileStatus::Trashing
+                && (row.parent_id.is_none() || row.parent_id.as_deref() == parent_id)
+                && self.db.moved_place(&row.file_id)?.is_some()
+                && entry_place(&self.db, sync_root, &row.file_id, &row.path).is_some_and(|place| {
+                    std::fs::symlink_metadata(place).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+            {
+                return Ok(Some(row.file_id));
+            }
+        }
+        Ok(None)
     }
 
     /// Apply a pin ("available offline") toggle to `file_id` and its subtree.

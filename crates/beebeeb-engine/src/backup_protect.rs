@@ -266,21 +266,36 @@ pub fn own_active_source_of(tree: &BackupsTree, own: &OwnBackups, rel: &str) -> 
 /// Every `local` row at or under `rel` (the item and its subtree) whose file is gone from this device
 /// is cloud-only again, so the placeholder pass mints it again. Returns how many. Used by the
 /// after-the-fact restore of a protected item and, for each Backups root, at start-up (a downloaded
-/// file deleted while no callback could answer).
+/// file deleted while no callback could answer). 0.9.4: also for an item whose entry left its place; each row is looked
+/// for where its entry is on disk, so while an item has a line this comes before the line goes.
+///
+/// Gone is "not found" and nothing else: a file that is in use, or that may not be read, is there. When the sync folder
+/// itself is not there (a drive that is not connected), nothing in it is gone.
 pub fn mark_missing_cloud_only(db: &StateDb, sync_root: &Path, rel: &str) -> usize {
     let rows = db.local_rows_at_or_under(rel).unwrap_or_else(|error| {
         tracing::warn!(%error, "protected item: its rows could not be read; the placeholder pass mints what it can");
         Vec::new()
     });
-    rows.into_iter()
+    use crate::state_db::FileStatus;
+    let gone: Vec<(String, String)> = rows
+        .into_iter()
         // A row may be stored `/Backups/…`; the on-disk lookup takes the slash-free form.
         .filter(|(file_id, path)| {
-            crate::engine_bridge::entry_place(db, sync_root, file_id, path.trim_start_matches('/'))
-                .is_some_and(|on_disk| !on_disk.exists())
+            crate::engine_bridge::entry_place(db, sync_root, file_id, path.trim_start_matches('/')).is_some_and(
+                |on_disk| {
+                    std::fs::symlink_metadata(on_disk).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                },
+            )
         })
+        .collect();
+    if gone.is_empty() || !sync_root.is_dir() {
+        return 0;
+    }
+    gone.into_iter()
+        // Only while it is `local`: an edit queued meanwhile keeps its row.
         .filter(
-            |(file_id, _)| match db.set_status(file_id, crate::state_db::FileStatus::CloudOnly) {
-                Ok(()) => true,
+            |(file_id, _)| match db.set_status_if(file_id, FileStatus::Local, FileStatus::CloudOnly) {
+                Ok(changed) => changed,
                 Err(error) => {
                     tracing::warn!(%error, %file_id, "protected item: could not mark it cloud-only");
                     false

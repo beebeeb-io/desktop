@@ -1358,8 +1358,13 @@ pub fn seed_placeholders(bridge: Arc<EngineBridge>, sync_root: &std::path::Path)
     // The callback can fire as soon as a placeholder exists, so the bridge must
     // be reachable before we create any placeholder below.
     set_bridge(bridge.clone());
-    // 0.9.4: before anything is placed: a library synced before waits for the first walk of the sync folder.
-    bridge.db().places_run_starts();
+    // 0.9.4: before anything is placed: a library synced before waits for the first walk of the sync folder. So does one
+    // whose database was lost and is listed again: its entries are all still there (not certain: as if it was).
+    let rebuilt = crate::state_paths::beebeeb_state_dir_for(bridge.identity)
+        .is_ok_and(|state_dir| !matches!(crate::local_state::RebuiltCheck::read(&state_dir), Ok(None)));
+    bridge.db().places_run_starts(rebuilt);
+    // The files listed as not sent are of an earlier run, which may have been another account's.
+    bridge.forget_files_not_sent();
     crate::backup_protect::reconcile_backups_tree_soon(bridge.db_arc(), sync_root); // LD-0113 review #4
     let created = populate_placeholders(bridge.db(), sync_root, &mut placed_memo()).created;
     // Zero-knowledge: a count, never the sync root's path.
@@ -1825,6 +1830,11 @@ pub fn stamp_local_files_in_sync(sync_root: &std::path::Path) {
         match placeholders::stamp_if_agreed(bridge.db(), file_id, &local_path) {
             Ok(true) => {
                 stamped += 1;
+                // 0.9.4: a save that was an ordinary file until now: when the item was renamed elsewhere, its entry can
+                // be moved at the next tick.
+                if let Err(e) = bridge.db().try_moved_place_now(file_id) {
+                    tracing::debug!(error = %e, "stamp_local_files_in_sync: a waiting entry could not be made due");
+                }
                 if let Some(after) = file_fingerprint(&local_path) {
                     in_sync_seen()
                         .lock()

@@ -117,6 +117,8 @@ fn finish(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result
         }
         // A crash after unlink must not require a proof that was already removed.
         db.mark_upload_finalization_stamped(&row.op_id)?;
+        // 0.9.4: renamed elsewhere while it was an ordinary file: it can be moved now that it says which item it is.
+        db.try_moved_place_now(&row.server_file_id)?;
     }
     crate::staged_payload::remove(db, Path::new(&row.payload_path))?;
     db.forget_upload_finalization(&row.op_id)?;

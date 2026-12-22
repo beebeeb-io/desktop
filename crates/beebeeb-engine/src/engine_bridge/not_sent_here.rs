@@ -77,6 +77,15 @@ pub fn files_not_sent(limit: usize) -> Vec<FileNotSent> {
     files
 }
 
+impl super::EngineBridge {
+    /// A run starts: what an earlier one listed (of another account, after a sign-out) is not shown any more, and the
+    /// first walk lists again what is still there. The numbers go on, so an old one never means another file.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn forget_files_not_sent(&self) {
+        listed().1.clear();
+    }
+}
+
 /// Where the file listed as `seq` is.
 pub(super) fn listed_place(seq: u64) -> Option<PathBuf> {
     let listed = listed();

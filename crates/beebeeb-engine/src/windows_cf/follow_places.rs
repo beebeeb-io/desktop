@@ -25,6 +25,7 @@ pub fn follow_moved_places(sync_root: &Path) -> usize {
     let _no_placeholder_pass = super::placed_memo();
     let disk = SyncFolder {
         root: sync_root,
+        renamed_here: bridge.renamed_here_ids(),
         db: bridge.db(),
         backups: crate::backup_protect::BackupsTree::read(bridge.db()),
     };
@@ -54,6 +55,8 @@ pub fn follow_moved_places(sync_root: &Path) -> usize {
 
 struct SyncFolder<'a> {
     root: &'a Path,
+    /// Items with an entry that was renamed here and cannot be sent yet: that entry is somewhere else, not gone.
+    renamed_here: std::collections::HashSet<String>,
     db: &'a crate::state_db::StateDb,
     backups: crate::backup_protect::BackupsTree,
 }
@@ -72,8 +75,8 @@ impl SyncFolder<'_> {
             .open(path)
     }
 
-    /// What `file`, opened at `path`, is. A plain folder counts only under its own name (an 8.3 short name reaches a
-    /// different one); a placeholder says itself which item it is.
+    /// What `file`, opened at `path`, is. A plain folder or file counts only under its own name (an 8.3 short name
+    /// reaches a different one); a placeholder says itself which item it is.
     fn what_is(&self, file: &std::fs::File, path: &Path) -> Seen {
         match super::placeholders::read_standard_info(HANDLE(file.as_raw_handle())) {
             Ok(Some((identity, _))) => match String::from_utf8(identity) {
@@ -84,11 +87,12 @@ impl SyncFolder<'_> {
                 let Ok(meta) = file.metadata() else {
                     return Seen::Unreadable;
                 };
-                if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
                     return Seen::Other;
                 }
                 match crate::name_alias::conflict_below(self.root, path) {
-                    Ok(None) => Seen::PlainFolder,
+                    Ok(None) if meta.is_dir() => Seen::PlainFolder,
+                    Ok(None) => Seen::PlainFile,
                     Ok(Some(_)) => Seen::Other,
                     Err(_) => Seen::Unreadable,
                 }
@@ -124,6 +128,18 @@ impl Disk for SyncFolder<'_> {
             Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => Seen::Nothing,
             Err(_) => Seen::Unreadable,
         }
+    }
+
+    fn let_go(&self, row: &crate::state_db::FileEntry) -> bool {
+        // The entry, or one that was in this folder, waits at another place for its rename to be sent.
+        if self.renamed_here.contains(&row.file_id) || (row.is_dir() && !self.renamed_here.is_empty()) {
+            return false;
+        }
+        if row.is_dir() {
+            crate::backup_protect::mark_missing_cloud_only(self.db, self.root, &row.path);
+        }
+        // The drive went away under this pass: nothing on it is concluded to be gone.
+        self.root.is_dir()
     }
 
     fn spelled(&self, rel: &str) -> bool {

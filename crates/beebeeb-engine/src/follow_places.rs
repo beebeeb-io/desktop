@@ -19,6 +19,11 @@
 //!   with a name nothing has, and the old name would be lost.)
 //! - at the temporary name, which its line says: the next pass moves it on, or puts it back when the ring still waits.
 //! - a row changed during the rename: the line takes the place the entry was just put at, and it moves on from there.
+//! - an entry that is nowhere: its row is made online only first and the line goes after that, so a stop between the two
+//!   leaves a line that ends the same way.
+//!
+//! An ordinary file where the line says is the item's newest save (Word writes a new file). It has no identity to move
+//! it by, so its line waits, for as long as the file lies there, until its upload gave it one.
 
 use crate::drive_v2::case_place::CaseRule;
 use crate::state_db::{FileEntry, FileStatus, MovedPlace, PlaceWait, StateDb, first_walk_owed};
@@ -55,7 +60,9 @@ pub enum Seen {
     Names(String),
     /// A folder of this place's own name that is not a placeholder.
     PlainFolder,
-    /// Something that is no entry of an item: a plain file, a link.
+    /// An ordinary file of this place's own name: a program's save, or one that is new here.
+    PlainFile,
+    /// Something that is no entry of an item: a link, or what another name reaches.
     Other,
     /// It could not be read: nothing is concluded from it.
     Unreadable,
@@ -81,6 +88,9 @@ pub trait Disk {
     fn spelled(&self, rel: &str) -> bool;
     /// Rename `from` to `to` through one handle, when `is_it` accepts what that handle is. Never replaces.
     fn rename(&self, from: &str, to: &str, is_it: &dyn Fn(&Seen) -> bool) -> Renamed;
+    /// Whether the line of `row`, whose entry is nowhere, may end now; what was in a folder is made online only first,
+    /// while the line still says where that was. `false`: not certain, ask again later.
+    fn let_go(&self, row: &FileEntry) -> bool;
 }
 
 /// What a pass did (counts only).
@@ -134,6 +144,8 @@ enum Step {
 /// Where an item's entry is.
 enum Here {
     At(String),
+    /// An ordinary file has its place: the item's newest save, which is not moved before it has its identity again.
+    Saved,
     Gone,
     Unsure,
 }
@@ -153,13 +165,22 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
     let mut behind: HashMap<String, Vec<String>> = HashMap::new();
     let mut blocked_by: HashMap<String, String> = HashMap::new();
     let mut aside: HashMap<String, MovedPlace> = HashMap::new();
-    loop {
+    let mut failed = None;
+    // A stop or an error ends the round, never what follows it: an entry that stepped aside gets its name back.
+    let stopped = 'round: loop {
         while let Some(id) = todo.pop() {
             if stopping() {
-                return Ok(done);
+                break 'round true;
             }
             blocked_by.remove(&id);
-            match pass.one(&id)? {
+            let step = match pass.one(&id) {
+                Ok(step) => step,
+                Err(e) => {
+                    failed = Some(e);
+                    break 'round true;
+                }
+            };
+            match step {
                 step @ (Step::Moved | Step::Ended) => {
                     match step {
                         Step::Moved => done.moved += 1,
@@ -180,20 +201,37 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
             }
         }
         let Some(id) = ring_member(&blocked_by, &aside) else {
-            break;
+            break false;
         };
-        let Some(old) = pass.step_aside(&id)? else {
-            // Open in another program, most likely: the whole ring waits.
-            blocked_by.remove(&id);
-            done.waiting += 1;
-            pass.waits_quietly(&id)?;
-            continue;
+        let step = match pass.step_aside(&id) {
+            Ok(Some(old)) => {
+                aside.insert(id.clone(), old);
+                todo.extend(behind.remove(&id).unwrap_or_default());
+                Ok(())
+            }
+            Ok(None) => {
+                // Open in another program, most likely: the whole ring waits.
+                blocked_by.remove(&id);
+                done.waiting += 1;
+                pass.waits_quietly(&id)
+            }
+            Err(e) => Err(e),
         };
-        aside.insert(id.clone(), old);
-        todo.extend(behind.remove(&id).unwrap_or_default());
-    }
+        if let Err(e) = step {
+            failed = Some(e);
+            break true;
+        }
+    };
     for (id, old) in &aside {
-        pass.put_back(id, old)?;
+        if let Err(e) = pass.put_back(id, old) {
+            failed = failed.or(Some(e));
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if stopped {
+        return Ok(done);
     }
     for id in blocked_by.keys() {
         done.waiting += 1;
@@ -248,7 +286,10 @@ impl Pass<'_> {
         let here = self.find(&mut seen, &row)?;
         if row.status == FileStatus::Trashing {
             return match here {
-                Here::Gone => self.no_entry(&seen),
+                Here::Gone => {
+                    self.db.settle_moved_place(&seen)?;
+                    Ok(Step::Ended)
+                }
                 // Its removal is not done, or the entry was kept: it stays where that looks for it.
                 _ => self.waits(&seen, None),
             };
@@ -262,21 +303,35 @@ impl Pass<'_> {
         let at = match here {
             Here::At(at) => at,
             Here::Unsure => return self.waits(&seen, Some(PlaceWait::InUse)),
-            Here::Gone => {
+            Here::Saved | Here::Gone => {
+                let saved = matches!(here, Here::Saved);
                 if can_be_there {
                     match self.disk.seen(&to) {
-                        Seen::Unreadable => return self.waits(&seen, Some(PlaceWait::InUse)),
+                        Seen::Unreadable if !saved => return self.waits(&seen, Some(PlaceWait::InUse)),
                         there if self.is_item(&there, &row, &to)? => return self.is_there(&seen, &row, Step::Ended),
+                        // Moved, and saved through a new file before the line went: this file is the item's. Not for one
+                        // that was only online: nothing of it was here to save, so the file is a new one, and the line
+                        // stays until that has a row (a file at the place of an online-only item is not looked at).
+                        Seen::PlainFile if !saved && !row.is_dir() && self.other_row_at(&to, file_id)?.is_none() => {
+                            return if row.status == FileStatus::CloudOnly {
+                                self.waits(&seen, None)
+                            } else {
+                                self.is_there(&seen, &row, Step::Ended)
+                            };
+                        }
                         _ => {}
                     }
                 }
+                if saved {
+                    // Its upload gives it its identity (`upload_finalization`, `stamp_if_agreed`), which makes the line
+                    // due. Nothing a person has to do, and nobody has it open for certain.
+                    return self.waits(&seen, None);
+                }
                 // A name Windows does not allow never had an entry; nothing is looked for.
                 let from = self.db.disk_path_of(file_id, &row.path)?;
-                if !allowed(from.trim_matches('/')) || !can_be_there {
-                    return self.no_entry(&seen);
-                }
-                if seen.wait == Some(PlaceWait::Missing) && !first_walk_owed() {
-                    return self.no_entry(&seen);
+                let looked_twice = seen.wait == Some(PlaceWait::Missing) && !first_walk_owed();
+                if looked_twice || !allowed(from.trim_matches('/')) {
+                    return self.no_entry(&seen, &row);
                 }
                 self.db
                     .moved_place_waits(file_id, Some(PlaceWait::Missing), self.now + SECOND_LOOK_SECS)?;
@@ -345,10 +400,14 @@ impl Pass<'_> {
     fn find(&self, seen: &mut MovedPlace, row: &FileEntry) -> rusqlite::Result<Here> {
         let at = self.db.disk_path_of(&row.file_id, &row.path)?;
         let at = at.trim_matches('/');
+        let mut nothing = Here::Gone;
         if allowed(at) {
             match self.disk.seen(at) {
                 Seen::Unreadable => return Ok(Here::Unsure),
                 there if self.is_item(&there, row, at)? => return Ok(Here::At(at.to_string())),
+                Seen::PlainFile if !row.is_dir() && self.other_row_at(at, &row.file_id)?.is_none() => {
+                    nothing = Here::Saved;
+                }
                 _ => {}
             }
         }
@@ -366,7 +425,7 @@ impl Pass<'_> {
                 _ => {}
             }
         }
-        Ok(Here::Gone)
+        Ok(nothing)
     }
 
     /// The entry of the line `seen` has its temporary name now, in the same folder.
@@ -392,7 +451,7 @@ impl Pass<'_> {
                     && self.other_row_at(at, &row.file_id)?.is_none())
             }
             Seen::PlainFolder => Ok(row.is_dir() && self.other_row_at(at, &row.file_id)?.is_none()),
-            Seen::Nothing | Seen::Other | Seen::Unreadable => Ok(false),
+            Seen::Nothing | Seen::PlainFile | Seen::Other | Seen::Unreadable => Ok(false),
         }
     }
 
@@ -442,8 +501,14 @@ impl Pass<'_> {
         Ok(if self.db.moved_place_followed(seen, row)? { step } else { Step::Again })
     }
 
-    /// There is no entry to move: the line ends, and the placeholder pass makes one at the row's place.
-    fn no_entry(&self, seen: &MovedPlace) -> rusqlite::Result<Step> {
+    /// There is no entry to move: the item is only online, its line ends, and the placeholder pass makes an entry at the
+    /// row's place. In that order (a stop between the two leaves the line). A row whose upload waits, failed or met a
+    /// conflict keeps its status: that has its own bytes.
+    fn no_entry(&self, seen: &MovedPlace, row: &FileEntry) -> rusqlite::Result<Step> {
+        if !self.disk.let_go(row) {
+            return self.waits(seen, None);
+        }
+        self.db.set_status_if(&row.file_id, FileStatus::Local, FileStatus::CloudOnly)?;
         self.db.settle_moved_place(seen)?;
         Ok(Step::Ended)
     }
