@@ -47,7 +47,7 @@ fn a_syncing_payload_carries_files_and_bytes_and_still_says_idle_to_old_consumer
         json!({
             "state": "syncing", "legacy_state": "idle", "sync_root": ROOT, "error": null,
             "files_remaining": 14, "bytes_total": 1_288_490_189_u64, "bytes_done": 489_626_271_u64,
-            "last_tick_ok_at": 100, "changes": 0, "reason": null
+            "last_tick_ok_at": 100, "changes": 1, "reason": null
         })
     );
 }
@@ -772,10 +772,9 @@ fn while_files_move_the_windows_are_told_to_list_again() {
         changes.push(t.pulse(false, true, || busy(left, 1_000, 10)).unwrap().changes.unwrap());
     }
     assert_eq!(changes, [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
-    // One big file on its way: the number left stands still, nothing new to list.
-    for _ in 0..20 {
-        assert_eq!(t.pulse(false, true, || busy(89, 1_000, 10)).unwrap().changes, Some(3));
-    }
-    // The end is the end: the way back to idle does not count one.
-    assert_eq!(t.pulse(false, false, || busy(0, 0, 0)).unwrap().changes, Some(3));
+    // One big file on its way: the last small one is listed, then the number left stands still and nothing is new.
+    let big: Vec<_> = (0..20).map(|_| t.pulse(false, true, || busy(89, 1_000, 10)).unwrap().changes.unwrap()).collect();
+    assert_eq!((big[2], big[3], big[19]), (3, 4, 4), "{big:?}");
+    // The way back to idle does not count one: the end of the tick does.
+    assert_eq!(t.pulse(false, false, || busy(0, 0, 0)).unwrap().changes, Some(4));
 }
