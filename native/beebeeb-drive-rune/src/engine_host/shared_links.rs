@@ -115,7 +115,17 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                 for id in &open {
                     match engine.share_link_change_for(session, id, &change) {
                         Ok(()) => made = true,
-                        Err(why) => drop(refused.get_or_insert(why)),
+                        Err(why) => {
+                            // Beebeeb is not reached, or the session is over: the rest is not asked either.
+                            let over = matches!(
+                                why,
+                                ShareLinkError::Offline | ShareLinkError::SessionEnded | ShareLinkError::NotSignedIn
+                            );
+                            refused.get_or_insert(why);
+                            if over {
+                                break;
+                            }
+                        }
                     }
                 }
                 refused.map_or(Ok(()), |why| Err((made, why)))
