@@ -1041,7 +1041,7 @@ fn print_phrase(s: &mut State) {
     });
     if worker.is_err() {
         job.finish(super::platform::PrintAnswer::Failed);
-        log("the print panel could not start");
+        log("the print could not start");
     }
 }
 

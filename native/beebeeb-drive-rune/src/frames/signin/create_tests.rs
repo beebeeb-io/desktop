@@ -835,6 +835,10 @@ fn print_holds_the_words_only_while_its_panel_is_up() {
         assert!(ui(&mut rt).create.print.is_none());
         assert_eq!(ui(&mut rt).print_failed(), fails);
         assert!(!ui(&mut rt).phrase_saved(), "printing never ticks saved");
+        rt.invalidate();
+        rt.frame(0.0);
+        let column = info(&rt, "au-col").rect;
+        assert!(column[1] >= 0.0 && column[1] + column[3] <= 638.0, "cut off: {column:?}");
         assert_eq!(at(&mut rt), Step::Phrase);
     }
 
