@@ -6,7 +6,11 @@
 //! The quits the app starts itself (`Tx::quit`) do not come here: they ask before they call it.
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{answer, install};
+pub(crate) use mac::{answer, install, unhide};
+
+/// Off a Mac an app is not hidden as a whole.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn unhide() {}
 
 /// Off a Mac the system waits for no answer.
 #[cfg(not(target_os = "macos"))]
@@ -57,6 +61,9 @@ mod mac {
         let Some(main) = MAIN.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
             return NOW;
         };
+        // Here, not only through `open_main`: this call is outside the window's own handlers, and the log-out it holds
+        // must show why.
+        unhide();
         if OWED.swap(true, Ordering::SeqCst) {
             // Asked again while the question is up: it stays the one question.
             main.update(|s, _| s.shell.open_main());
@@ -69,6 +76,15 @@ mod mac {
             }
         });
         LATER
+    }
+
+    /// Brings a hidden app (Cmd+H, Hide Others) back and to the front. Off the main thread: nothing.
+    pub(crate) fn unhide() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        app.unhide(None);
+        #[allow(deprecated)] // `activate` is macOS 14's
+        app.activateIgnoringOtherApps(true);
     }
 
     /// Gives AppKit the answer it waits for. `false`: it waits for none. The reply is sent from the run loop, never

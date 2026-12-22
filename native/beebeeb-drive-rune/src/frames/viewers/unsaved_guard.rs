@@ -146,18 +146,16 @@ pub(crate) fn question(
     let mut save_b = set::button("btn-1", "Save", None, Look::Primary, Size::Medium, saving, t);
     let mut discard_b = set::button("btn-2", discard, None, Look::Danger, Size::Medium, saving, t)
         .label(format!("{discard}, destructive"));
-    let mut cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, saving, t);
+    // Cancel stays on while a save runs: it ends the question, not the save, so a save that never answers cannot hold
+    // the app open.
+    let cancel_b = set::button("btn-3", "Cancel", None, Look::Plain, Size::Medium, false, t).on_press_tx(on_cancel);
     if !saving {
         save_b = save_b.on_press_tx(on_save);
         discard_b = discard_b.on_press_tx(on_discard);
-        cancel_b = cancel_b.on_press_tx(on_cancel);
     }
     let foot = vec![(save_b, false), (discard_b, false), (cancel_b, true)];
-    set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, Some(0), t).modal_tx(false, move |s: &mut State, tx: &mut Tx| {
-        if !saving {
-            on_cancel(s, tx);
-        }
-    })
+    set::dialog_enter(title, 440.0, title, words, Vec::new(), foot, Some(0), t)
+        .modal_tx(false, move |s: &mut State, tx: &mut Tx| on_cancel(s, tx))
 }
 
 /// What the question says.
@@ -331,9 +329,11 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
             true
         }
         Some(false) => {
+            // Saved, with newer typing left: the question is back as it was, not "not saved".
+            let typed = s.viewer.ui.as_ref().is_some_and(|ui| ui.editor.as_ref().is_some_and(|e| e.typed_since));
             if let Some(l) = s.viewer.leave.as_mut() {
                 l.saving = false;
-                l.refused = true;
+                l.refused = !typed;
             }
             true
         }

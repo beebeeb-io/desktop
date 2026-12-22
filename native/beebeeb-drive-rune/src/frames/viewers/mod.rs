@@ -185,6 +185,10 @@ impl Intent {
 /// The file being edited (DW-1523): the text as typed, and the text it started from.
 pub struct Editor {
     pub edit: rune::TextEdit,
+    /// The text as it was handed to the save on its way; what is typed after it stays unsaved.
+    sent: Option<zeroize::Zeroizing<String>>,
+    /// A save landed under newer typing, so the editor stayed (the leave question words itself by it).
+    pub(crate) typed_since: bool,
     base: String,
     /// Why the last save was refused behind an earlier change to the file on this PC (the engine's words), while it
     /// is the last answer: its banner offers Save a copy (task 2530, item 1). It goes with the edit.
@@ -192,9 +196,10 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// The text differs from the version it started from.
+    /// The text differs from the version it started from, or from what the save on its way holds (typed back to the
+    /// old text while that save runs is a change too).
     pub fn dirty(&self) -> bool {
-        self.edit.text != self.base
+        self.edit.text != self.base || self.sent.as_ref().is_some_and(|sent| self.edit.text != **sent)
     }
 
     /// The line the caret is on, from 0.
@@ -475,6 +480,8 @@ impl Ui {
         edit.set_caret(text.len());
         self.editor = Some(Editor {
             edit,
+            sent: None,
+            typed_since: false,
             base: text,
             refused: None,
         });
@@ -528,7 +535,19 @@ impl Ui {
             return;
         }
         let outcome = self.source.save(&self.file.id, &editor.edit.text, self.file.version);
+        self.note_sent(&outcome);
         self.outcome(outcome);
+    }
+
+    /// A save was handed to the engine: the text it holds is kept, to be compared with when it lands. A press the
+    /// engine did not take leaves the earlier one.
+    fn note_sent(&mut self, outcome: &source::SaveOutcome) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.typed_since = false;
+            if matches!(outcome, source::SaveOutcome::Working) {
+                editor.sent = Some(zeroize::Zeroizing::new(editor.edit.text.clone()));
+            }
+        }
     }
 
     /// DW-1525's Discard changes: the edit is dropped, the saved version stays (DW-1513).
@@ -550,6 +569,7 @@ impl Ui {
     pub fn resolve(&mut self, keep: Keep) {
         let Some(editor) = &self.editor else { return };
         let outcome = self.source.resolve(&self.file.id, &editor.edit.text, keep);
+        self.note_sent(&outcome);
         self.outcome(outcome);
     }
 
