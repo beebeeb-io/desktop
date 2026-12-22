@@ -23,6 +23,8 @@ pub mod finder;
 pub mod general;
 pub mod insights;
 pub mod keep;
+#[cfg(any(target_os = "windows", test))]
+pub mod kept_here;
 pub mod more;
 pub mod notifications;
 pub mod previews;
@@ -784,6 +786,10 @@ pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::ui::settings_shell::report_depth(s);
     crate::frames::viewers::unsaved_guard::publish(s);
+    #[cfg(any(target_os = "windows", test))]
+    let here = kept_here::poll(s, tx);
+    #[cfg(not(any(target_os = "windows", test)))]
+    let here = false;
     let pumped = s.settings.source.pump();
     // A refusal of Drive's panes (Keep, Free up space, Pause) is the same toast.
     // A toast about the account's notifications belongs to their two panes: one that lands after the person
@@ -826,7 +832,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             tx.quit();
         }
     }
-    pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart
+    here || pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart
 }
 
 /// The frame a recent alert leads to.

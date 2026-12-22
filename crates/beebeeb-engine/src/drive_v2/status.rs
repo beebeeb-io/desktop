@@ -217,6 +217,9 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
             concat!("Not sent: this account can no longer change this item in Beebeeb. Your change stays on ", device_word!(), ". Nothing was lost.")
         }
         "locked" => "It didn’t sync. Nothing was lost.",
+        "found_while_paused" => {
+            concat!("Not sent: found while sync was paused. Choose what to do with it in Settings › Sync and ", file_manager!(), ".")
+        }
         "signed_out" | "auth" => "Waiting for you to sign in.",
         "waiting_for_folder" => "Waiting for its folder to upload.",
         "waiting" if change.retry_at.is_some() => "Couldn’t reach Beebeeb. Trying again soon.",
@@ -290,6 +293,7 @@ pub fn is_problem(change: &UnsentChange) -> bool {
                 | "account_refused"
                 | "permission"
                 | "locked"
+                | "found_while_paused"
         )
 }
 

@@ -555,6 +555,13 @@ impl StateDb {
         )
         .optional()
     }
+    /// The person dismissed that folder's line: nothing names it any more. The folder and what is in it stay.
+    #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
+    pub fn forget_last_kept_dir(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM sync_state WHERE key = ?1", params![KEPT_DIR_KEY])?;
+        Ok(())
+    }
     /// every change held as `found_while_paused`, by kind, for the card,
     /// oldest first. A change is in a shared folder when its row, or any folder up the parent links from its row or
     /// from the folder it acts in, is not a My Files row.
