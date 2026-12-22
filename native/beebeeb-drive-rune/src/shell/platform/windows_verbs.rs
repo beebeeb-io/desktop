@@ -146,9 +146,12 @@ pub(crate) fn remove_menu(_identity: AppIdentity) -> Result<(), PlatformError> {
 
 /// Every key is tried, also after one that failed; the first failure is the answer.
 fn remove_keys(keys: impl IntoIterator<Item = String>) -> Result<(), PlatformError> {
-    keys.into_iter()
-        .map(|key| reg_delete_tree(&key))
-        .fold(Ok(()), |done, next| done.and(next))
+    let mut answer = Ok(());
+    for key in keys {
+        let removed = reg_delete_tree(&key);
+        answer = answer.and(removed);
+    }
+    answer
 }
 
 /// The menu's registry values (each key under `HKEY_CURRENT_USER`), verb by verb in the board's order: the words, the
