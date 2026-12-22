@@ -688,7 +688,7 @@ fn a_verified_mailbox_and_nothing_else(all: SecurityFacts) -> SecurityFacts {
 #[test]
 fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passkeys() {
     let mut rt = page_knowing(a_verified_mailbox_and_nothing_else, false);
-    assert_eq!(says(&rt, "summary-security-title"), "5 of 7 security steps done");
+    assert_eq!(says(&rt, "summary-security-title"), "1 of 3 security steps done");
     assert_eq!(says(&rt, "summary-security-line"), "Two things left to do.");
     assert_eq!(
         says(&rt, "row-security-todo-two-factor-title"),
@@ -717,6 +717,27 @@ fn the_page_of_an_account_beebeeb_has_given_says_the_score_the_day_and_the_passk
     assert_eq!(rt.state.account.pane, Pane::TwoFactorSetup);
 }
 
+/// M7: Beebeeb leaves a step out when it cannot vouch for it (an unconfirmed master key, a device it does not
+/// recognize, and the password it never sees). The page counts only the steps it was told: none of the others is
+/// drawn as done or counted as done.
+#[test]
+fn a_step_beebeeb_left_out_is_not_counted_as_done() {
+    fn three_of_three(all: SecurityFacts) -> SecurityFacts {
+        let mut facts = a_verified_mailbox_and_nothing_else(all);
+        for step in facts.factors.iter_mut().flatten() {
+            step.done = true;
+        }
+        facts
+    }
+    let rt = page_knowing(three_of_three, false);
+    assert_eq!(says(&rt, "summary-security-title"), "3 of 3 security steps done");
+    assert_eq!(says(&rt, "summary-security-line"), "Nothing to do.");
+    let text = every_text(&rt);
+    for never in ["of 7", "Every device is recognized"] {
+        assert!(!text.contains(never), "says {never:?}");
+    }
+}
+
 /// A PC that cannot add a passkey (a Mac) draws no row and no button for it; the score line still counts the step
 /// (n of N done adds up with what is left) and says that one cannot be done here.
 #[test]
@@ -729,7 +750,7 @@ fn a_pc_that_cannot_add_a_passkey_says_the_step_and_offers_no_button_for_it() {
             .without_passkey_dialog(),
     ));
     let rt = window(state);
-    // Two steps are left (the title says 5 of 7 done); only one can be done here, and the line says so.
+    // Two steps are left (the title says 1 of 3 done); only one can be done here, and the line says so.
     assert_eq!(
         says(&rt, "summary-security-line"),
         "Two things left to do. One can't be done in this app."

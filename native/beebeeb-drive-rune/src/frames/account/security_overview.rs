@@ -165,11 +165,9 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
             t,
         );
     };
-    // The score counts the design's seven steps. Beebeeb's score read carries only some of them; the rest (password,
-    // recovery phrase, breach check, devices) are set at sign-up and cannot be undone here, so a signed-in account
-    // has them done.
-    let all = seven_steps(factors);
-    let (ok, of) = score(&all);
+    // Only the steps Beebeeb answered for (M7): it leaves one out when it cannot vouch for it, and a step left out is
+    // neither done nor counted.
+    let (ok, of) = score(factors);
     // The line adds up with the title: every step not done is left (n of N done, N - n left). A step with no row on
     // this computer (a passkey on a Mac) is still left; the line says so, and the To do group does not list it.
     let left = of - ok;
@@ -208,30 +206,6 @@ fn score_card(facts: &SecurityFacts, source: &dyn AccountSource, t: &Theme) -> E
         ring,
         t,
     )
-}
-
-/// The score's steps as the frame counts them ("N of 7"): what Beebeeb said, then each of the seven it did not say, done.
-fn seven_steps(said: &[Factor]) -> Vec<Factor> {
-    const ALL: [(FactorKind, &str); 7] = [
-        (FactorKind::EmailVerified, "Email verified"),
-        (FactorKind::TwoFactor, "Authenticator app"),
-        (FactorKind::StrongPassword, "Strong when it was set"),
-        (FactorKind::RecoveryPhraseSaved, "Confirmed at sign-up"),
-        (FactorKind::Passkeys, "Passkey added"),
-        (FactorKind::PasswordNotInBreach, "Checked when it was set"),
-        (FactorKind::Sessions, "Every device is recognized"),
-    ];
-    let mut steps = said.to_vec();
-    for (kind, says) in ALL {
-        if !steps.iter().any(|f| f.kind == kind) {
-            steps.push(Factor {
-                kind,
-                done: true,
-                says: says.to_string(),
-            });
-        }
-    }
-    steps
 }
 
 /// A number in words up to ten, digits above.
