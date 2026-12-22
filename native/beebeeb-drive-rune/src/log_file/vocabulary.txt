@@ -1082,6 +1082,7 @@ resume
 resumed
 ret
 retained
+retired
 retried
 retries
 retry
