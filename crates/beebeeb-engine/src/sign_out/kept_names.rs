@@ -282,10 +282,10 @@ mod tests {
     #[test]
     fn the_uninstaller_keeps_the_folders_the_engine_keeps_copies_in() {
         const KEEP: &str = include_str!("../../../../packaging/windows/keep-copies.nsh");
-        let replaced = format!("Replaced on {}", "this PC");
+        let replaced = "Replaced on this PC";
         #[cfg(windows)]
         assert_eq!(crate::app::conflicts_api::REPLACED_FOLDER, replaced);
-        for name in [KEPT_FOLDER_NAME, replaced.as_str()] {
+        for name in [KEPT_FOLDER_NAME, replaced] {
             assert!(
                 KEEP.lines()
                     .any(|line| line.starts_with("!define BB_COPIES_") && line.ends_with(&format!(" \"{name}\""))),
