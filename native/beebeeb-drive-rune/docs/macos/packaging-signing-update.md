@@ -50,6 +50,7 @@ Entitlements of the containing app (every key in the moved file):
 | `com.apple.security.application-groups` | the App Group shared with the extension: `<team id>.io.beebeeb.app.fileprovider` (the exact value is in the moved file); the engine's IPC socket lives in it (`crates/beebeeb-engine/src/ipc_socket.rs:15`) |
 | `com.apple.security.files.user-selected.read-write` | the folder picker (user-approved sync and cache folders) |
 | `com.apple.security.files.downloads.read-write` | Export a support bundle and Report a problem save the bundle in Downloads |
+| `com.apple.security.print` | Print at sign-up opens the system print panel for the key sheet |
 | `com.apple.security.network.client` | the API, sync and update checks |
 | `com.apple.security.network.server` | the local socket between the app and the extension, where macOS applies network policy |
 
