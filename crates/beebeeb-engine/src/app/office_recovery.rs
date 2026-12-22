@@ -15,6 +15,9 @@
 //!   nothing), [`Engine::discard_office_snapshot_for`].
 //! - Sign-out deletes every blob of the account ([`Engine::wipe_office_recovery_at_session_end`]). It is not a
 //!   "waiting save" that the keep step keeps.
+//! - A switch to another account keeps them: every account of this PC uses the one folder in turn, so the folder of the
+//!   account that leaves is put aside under its user id ([`Engine::set_office_recovery_aside`]), and is taken in again
+//!   by the first listing of its next session. Signing out of that account while it waits deletes it.
 //!
 //! BLOCKS: the disk (a blob is up to `MAX_SNAPSHOT_BYTES`). Must not: log a name, a path or a byte.
 
@@ -243,6 +246,33 @@ impl<'a> Store<'a> {
         replace_file(&self.blob_path(file_id), &sealed, before_rename).map_err(|_| RecoveryRefused::Failed)
     }
 
+    /// Take in the blobs put aside in `aside`, if any. A document that has a blob here keeps this one, the newer.
+    /// Cut short, the rest stays aside for the next call.
+    fn take_in(&self, aside: &Path) -> std::io::Result<()> {
+        let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        if !aside.exists() {
+            return Ok(());
+        }
+        let _ = fs::remove_dir(&self.dir); // Only when it is empty.
+        if !self.dir.exists() {
+            return fs::rename(aside, &self.dir);
+        }
+        let theirs = Store { dir: aside.to_path_buf(), account: self.account.clone(), master: self.master };
+        let mut ids = self.read_index();
+        for file_id in theirs.read_index() {
+            let (from, to) = (theirs.blob_path(&file_id), self.blob_path(&file_id));
+            if to.exists() || !from.exists() {
+                continue;
+            }
+            if !ids.contains(&file_id) {
+                ids.push(file_id);
+                self.write_index(&ids).map_err(|_| std::io::Error::other("index"))?;
+            }
+            fs::rename(from, to)?;
+        }
+        fs::remove_dir_all(aside)
+    }
+
     pub(crate) fn list(&self) -> Vec<RecoveryEntry> {
         let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = Vec::new();
@@ -297,10 +327,28 @@ fn account_dir(state_dir: &Path, account_id: &str) -> PathBuf {
     state_dir.join(FOLDER).join(hashed(&["account", account_id]))
 }
 
+/// Where the blobs of the account `user_id` wait while another account is the current one.
+fn aside_dir(state_dir: &Path, user_id: &str) -> PathBuf {
+    state_dir.join(FOLDER).join(hashed(&["aside", &user_id.trim().to_ascii_lowercase()]))
+}
+
+/// Move the account's folder aside for `user_id`. Fails, and moves nothing, over blobs that already wait there.
+fn set_aside(state_dir: &Path, account_id: &str, user_id: &str) -> std::io::Result<()> {
+    let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    match fs::rename(account_dir(state_dir, account_id), aside_dir(state_dir, user_id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Delete every blob of the account (and the folder). Nothing there is kept.
 pub(crate) fn wipe_account(state_dir: &Path, account_id: &str) -> std::io::Result<()> {
+    wipe_dir(&account_dir(state_dir, account_id))
+}
+
+fn wipe_dir(dir: &Path) -> std::io::Result<()> {
     let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
-    match fs::remove_dir_all(account_dir(state_dir, account_id)) {
+    match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -344,9 +392,15 @@ impl<C: CredentialStores> Engine<C> {
         self.recovery_store_as(session, true, |s| s.put(file_id, base, bytes))
     }
 
-    /// The documents of this account that have a blob.
+    /// The documents of this account that have a blob, those put aside at a switch of account included.
     pub fn office_snapshots_for(&self, session: SessionGeneration) -> Result<Vec<RecoveryEntry>, RecoveryRefused> {
-        self.recovery_store(session, |s| Ok(s.list()))
+        let aside = self.own_account_id().map(|id| aside_dir(&self.config.state_dir, &id));
+        self.recovery_store(session, |s| {
+            if aside.is_some_and(|aside| s.take_in(&aside).is_err()) {
+                tracing::warn!("office recovery blobs put aside at a switch were not taken in");
+            }
+            Ok(s.list())
+        })
     }
 
     /// The document's blob, opened. It stays until [`Self::discard_office_snapshot_for`].
@@ -361,6 +415,21 @@ impl<C: CredentialStores> Engine<C> {
     /// WRITES (the disk): delete the document's blob.
     pub fn discard_office_snapshot_for(&self, session: SessionGeneration, file_id: &str) -> Result<(), RecoveryRefused> {
         self.recovery_store(session, |s| s.discard(file_id))
+    }
+
+    /// WRITES (the disk), before the session of `user_id` leaves for another account's: its blobs wait for it. `Err`:
+    /// nothing was moved, and the next account would write over them.
+    pub(super) fn set_office_recovery_aside(&self, user_id: &str) -> std::io::Result<()> {
+        // What an earlier switch put aside comes in first, or there is no place for these.
+        let _ = self.office_snapshots_for(self.acct.session_generation());
+        set_aside(&self.config.state_dir, &self.config.account_id, user_id)
+    }
+
+    /// WRITES (the disk): the blobs that wait for `user_id` go, at its sign-out. A failure is logged.
+    pub(super) fn wipe_office_recovery_aside(&self, user_id: &str) {
+        if wipe_dir(&aside_dir(&self.config.state_dir, user_id)).is_err() {
+            tracing::warn!("office recovery blobs put aside not deleted at sign-out");
+        }
     }
 
     /// WRITES (the disk), inside the sign-out past its stop gate: every blob of this account goes. A failure is
@@ -478,6 +547,31 @@ mod office_recovery_tests {
         assert!(files(tmp.path()).is_empty());
         assert!(s.list().is_empty());
         wipe_account(tmp.path(), "acct").unwrap();
+    }
+
+    #[test]
+    fn office_recovery_put_aside_comes_back_and_the_newer_blob_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = key(1);
+        let s = Store::new(tmp.path(), "acct", &k);
+        let aside = aside_dir(tmp.path(), "user-a");
+        set_aside(tmp.path(), "acct", "user-a").unwrap(); // Nothing to put aside.
+        s.put(F1, 1, &package("old")).unwrap();
+        s.put(F2, 1, &package("other")).unwrap();
+        set_aside(tmp.path(), "acct", "user-a").unwrap();
+        assert!(s.list().is_empty());
+        // One was written before they came back: it is the newer one of its document.
+        s.put(F1, 2, &package("new")).unwrap();
+        assert!(set_aside(tmp.path(), "acct", "user-a").is_err(), "never over blobs that wait");
+        s.take_in(&aside).unwrap();
+        assert_eq!(&**s.take(F1).unwrap(), package("new").as_slice());
+        assert_eq!(&**s.take(F2).unwrap(), package("other").as_slice());
+        assert_eq!(s.list().len(), 2);
+        assert!(!aside.exists());
+        // With nothing here the folder comes back whole.
+        set_aside(tmp.path(), "acct", "user-a").unwrap();
+        s.take_in(&aside).unwrap();
+        assert_eq!(s.list().len(), 2);
     }
 
     #[test]

@@ -750,6 +750,7 @@ pub fn go(s: &mut State, frame: &'static str) {
     form::arrive(&mut s.account);
     app_lock::arrive(&mut s.account);
     security_overview::arrive(&mut s.account);
+    sign_out::read_kept(s);
     if plan::arrive(&mut s.account) {
         // Nothing can say what the plan is: the website can.
         s.settings.ask(settings::Intent::Web(plan::PLAN_PAGE));
@@ -771,6 +772,7 @@ pub(super) fn act(f: fn(&mut AccountUi) -> Option<&'static str>) -> impl Fn(&mut
 pub(super) fn ask(s: &mut State, dialog: Dialog) {
     s.account.dialog = Some(dialog);
     form::arrive(&mut s.account);
+    sign_out::read_kept(s);
 }
 
 /// Ask to sign out the device `id` (DW-A56).

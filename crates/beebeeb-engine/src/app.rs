@@ -1202,6 +1202,9 @@ impl<C: CredentialStores> Engine<C> {
             // The Office host ends its helpers first, so no snapshot lands after the wipe below.
             self.office_before_session_end(office_session_end::SessionEnding::SignOut);
             self.wipe_office_recovery_at_session_end();
+            if let Some(user_id) = self.own_account_id() {
+                self.wipe_office_recovery_aside(&user_id);
+            }
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();
