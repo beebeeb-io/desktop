@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use super::key_entry_api::DraftSender;
 use crate::engine_status::State;
 use crate::host::{ConflictNotice, EngineEvent, EngineHost, Notice};
 use crate::keychain::owed_revocations::OwedRevocations;
@@ -35,6 +36,8 @@ pub(crate) struct OwedPayingHost {
     client: reqwest::Client,
     base: String,
     owed: Arc<OwedRevocations>,
+    /// A new account's key entry that the server does not have yet is sent then too.
+    key_entry: Option<DraftSender>,
 }
 
 impl OwedPayingHost {
@@ -52,7 +55,13 @@ impl OwedPayingHost {
             client,
             base,
             owed,
+            key_entry: None,
         }
+    }
+
+    pub(super) fn sending_key_entry(mut self, sender: DraftSender) -> Self {
+        self.key_entry = Some(sender);
+        self
     }
 }
 
@@ -63,6 +72,9 @@ impl EngineHost for OwedPayingHost {
         {
             let _enter = self.runtime.enter();
             super::session_revoke::pay_owed_detached(self.client.clone(), self.base.clone(), self.owed.clone());
+            if let Some(sender) = &self.key_entry {
+                sender.send_waiting(&self.runtime);
+            }
         }
         self.inner.event(event);
     }

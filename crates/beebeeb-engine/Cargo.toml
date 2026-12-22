@@ -25,6 +25,8 @@ beebeeb-core = { git = "https://github.com/beebeeb-io/core", rev = "27a2e4c7ced2
 beebeeb-types = { git = "https://github.com/beebeeb-io/core", rev = "27a2e4c7ced2a15b53b9fc4de408aad9cdb5f7ea" }
 # The two-level lock's rules (`flows::lock`): I/O-free, no transport and no store of its own.
 beebeeb-api = { git = "https://github.com/beebeeb-io/core", rev = "27a2e4c7ced2a15b53b9fc4de408aad9cdb5f7ea" }
+# The account's key entry (`key_entry`): find, store and read the twelve words over this engine's transport.
+beebeeb-account = { git = "https://github.com/beebeeb-io/core", rev = "27a2e4c7ced2a15b53b9fc4de408aad9cdb5f7ea" }
 beebeeb-backup = { git = "https://github.com/beebeeb-io/core", rev = "27a2e4c7ced2a15b53b9fc4de408aad9cdb5f7ea" }
 # The kept-key rule (`auth::kept_key`): when a key this computer kept may be offered, and what the proof means.
 beebeeb-client = { git = "https://github.com/beebeeb-io/core", rev = "27a2e4c7ced2a15b53b9fc4de408aad9cdb5f7ea", default-features = false, features = ["auth"] }

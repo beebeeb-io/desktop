@@ -42,6 +42,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             known.asked = Some(generation);
         }
+        // Once per unlocked session, and on Check again: a new account's key entry that still waits is sent.
+        self.key_entry.send_waiting(self.runtime.handle());
         if again {
             let Ok(stamped) = self.account_subscription() else {
                 return;

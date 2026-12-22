@@ -549,6 +549,13 @@ impl<C: CredentialStores> Engine<C> {
         {
             tracing::warn!("sign-up: the terms acceptance was not recorded");
         }
+        // The account's key entry, sealed by core, is written in the background: sign-up neither waits for it nor
+        // fails on it.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match attempt.with_flow(|flow| flow.key_entry_draft(&self.config.api_base, now_ms)) {
+            Some(Ok(Some(draft))) => self.key_entry.keep_and_send(draft, self.runtime.handle()),
+            _ => tracing::warn!("sign-up: no key entry was made"),
+        }
         // Done: nothing of the attempt is kept, and a late "leave" has nothing to wipe.
         if let Some(mut flow) = locked(&attempt.flow).take() {
             flow.wipe();

@@ -74,6 +74,8 @@ pub(crate) mod explorer_api;
 pub mod files_facts_api;
 pub mod kept_api;
 mod kept_key_proof;
+// The account's twelve words in the Pass key entry: status, add, reveal, and the new account's draft.
+pub mod key_entry_api;
 // The two-level lock, bound to core's rules (`beebeeb_api::flows::lock`).
 pub mod lock_api;
 pub mod lock_password_api;
@@ -298,6 +300,8 @@ pub struct Engine<C: CredentialStores> {
     failures: AtomicU32,
     /// [`Engine::watch_session`] ran on this handle.
     session_watch_started: AtomicBool,
+    /// Sends a new account's sealed key entry until the server has it (`key_entry_api`).
+    key_entry: key_entry_api::DraftSender,
     /// What the server last said about the plan, for the No plan gate ([`Engine::gate`]).
     plan: Arc<Mutex<PlanKnown>>,
     /// Items moved to or from Trash through this handle (`trash_api`), for a window that keeps a Trash count.
@@ -386,13 +390,18 @@ impl<C: CredentialStores> Engine<C> {
         let acct = accounts.active_account()?;
         // Every engine started from here reports through the view's host, which goes on to the host given here.
         let view = Arc::new(ViewCell::default());
-        let host: Arc<dyn EngineHost> = Arc::new(owed_online::OwedPayingHost::new(
-            host,
-            runtime.handle().clone(),
-            client.clone(),
-            config.api_base.clone(),
-            owed.clone(),
-        ));
+        let key_entry =
+            key_entry_api::DraftSender::new(acct.clone(), client.clone(), config.api_base.clone(), &config.state_dir);
+        let host: Arc<dyn EngineHost> = Arc::new(
+            owed_online::OwedPayingHost::new(
+                host,
+                runtime.handle().clone(),
+                client.clone(),
+                config.api_base.clone(),
+                owed.clone(),
+            )
+            .sending_key_entry(key_entry.clone()),
+        );
         let host: Arc<dyn EngineHost> = Arc::new(ViewHost::new(host, view.clone()));
         downloads_api::wake_the_host_for_downloads(&host);
         credential_stores::adopt_legacy_flat(identity, &config.account_id, &stores);
@@ -420,6 +429,7 @@ impl<C: CredentialStores> Engine<C> {
             lock_password: lock_password_api::LockPassword::default(),
             failures: AtomicU32::new(0),
             session_watch_started: AtomicBool::new(false),
+            key_entry,
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
@@ -1185,6 +1195,7 @@ impl<C: CredentialStores> Engine<C> {
             self.end_office_scratch_at_session_end();
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();
+            self.key_entry.drop_draft();
             let mut vault = self.vault();
             let token = vault
                 .session_token()
