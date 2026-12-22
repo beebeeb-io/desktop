@@ -187,3 +187,189 @@ fn a_refused_move_goes_back_to_the_servers_place_through_a_later_rename() {
     assert_eq!(metadata["vacated_parent_id"], DOCS);
     drop(server.finish());
 }
+
+fn metadata(op: &PendingOperation) -> serde_json::Value {
+    serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap()
+}
+
+fn status(bridge: &EngineBridge, id: &str) -> FileStatus {
+    bridge.db.get_file(id).unwrap().unwrap().status
+}
+
+/// The folder a file was moved into went to the Trash on another device before the server heard of the move, and the
+/// server refuses it: the file is live again in its old folder, not in this device's Trash.
+#[test]
+fn a_move_refused_because_its_folder_went_to_the_trash_brings_the_file_back_live() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([148u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    bridge.db.mark_subtree_trashing(OTHER).unwrap();
+    assert_eq!(status(&bridge, FILE), FileStatus::Trashing);
+    let op = ops(&bridge, FILE).remove(0);
+    assert!(bridge.db.revert_app_rename(&op).unwrap());
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    assert_eq!(status(&bridge, FILE), FileStatus::CloudOnly);
+    assert_eq!(status(&bridge, OTHER), FileStatus::Trashing);
+    assert!(
+        ops(&bridge, FILE).is_empty(),
+        "nothing keeps the row from the server's list"
+    );
+    assert!(bridge.db.peek_resnapshot_request().unwrap().is_some());
+    drop(server.finish());
+}
+
+/// The same for a folder and what is in it; what the person deleted themselves stays in the Trash.
+#[test]
+fn a_folder_that_comes_back_live_leaves_what_was_deleted_in_the_trash() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([149u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    send(&bridge, THIRD, "Third", Some(DOCS), FinderWriteItemKind::Folder);
+    send(&bridge, DOCS, "Docs", Some(OTHER), FinderWriteItemKind::Folder);
+    bridge.queue_finder_delete(FILE, None).unwrap();
+    bridge.db.mark_subtree_trashing(OTHER).unwrap();
+    let op = ops(&bridge, DOCS).remove(0);
+    assert!(bridge.db.revert_app_rename(&op).unwrap());
+    assert_eq!(place(&bridge, DOCS), at("Docs", None));
+    assert_eq!(status(&bridge, DOCS), FileStatus::CloudOnly);
+    assert_eq!(status(&bridge, THIRD), FileStatus::CloudOnly);
+    assert_eq!(status(&bridge, FILE), FileStatus::Trashing);
+    drop(server.finish());
+}
+
+/// The server says the file itself is in its Trash: it goes back to its folder and stays in the Trash.
+#[test]
+fn a_file_the_server_has_in_its_trash_is_not_made_live() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([150u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    bridge.db.mark_subtree_trashing(OTHER).unwrap();
+    let op = ops(&bridge, FILE).remove(0);
+    assert!(bridge.db.put_back_refused_rename(&op, true).unwrap());
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    assert_eq!(status(&bridge, FILE), FileStatus::Trashing);
+    drop(server.finish());
+}
+
+/// A refused move ends where it is put back, and the next move of the file takes its place: the old one can not be sent
+/// after it.
+#[test]
+fn a_refused_move_ends_and_a_later_one_replaces_it() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([151u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    let refused = ops(&bridge, FILE).remove(0);
+    assert!(bridge.db.revert_app_rename(&refused).unwrap());
+    let ended = ops(&bridge, FILE).remove(0);
+    assert_eq!(ended.attempts, ended.max_attempts, "never sent again by itself");
+    move_file(&bridge, FILE, "notes.txt", Some(THIRD));
+    let left = ops(&bridge, FILE);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].parent_id.as_deref(), Some(THIRD));
+    drop(server.finish());
+}
+
+/// A file dragged into a folder, and the folder deleted right after: the server hears of the move first, so the file
+/// goes to the Trash with the folder there too.
+#[test]
+fn the_trash_of_a_folder_waits_for_what_was_moved_into_it() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([152u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    bridge.queue_finder_delete(OTHER, None).unwrap();
+    bridge.queue_finder_delete(THIRD, None).unwrap();
+    assert!(waits(&bridge, &ops(&bridge, OTHER)[0].op_id));
+    assert!(
+        !waits(&bridge, &ops(&bridge, THIRD)[0].op_id),
+        "another folder does not wait"
+    );
+    let move_op = ops(&bridge, FILE).remove(0);
+    bridge.db.remove_operation(&move_op.op_id).unwrap();
+    assert!(!waits(&bridge, &ops(&bridge, OTHER)[0].op_id));
+    drop(server.finish());
+}
+
+/// Taken out of a folder that was then deleted, and the new folder refuses it: the file goes to the top level, not into
+/// the Trash, and the deleted folder waits until the server has it there. Refused there too: back in its old folder.
+#[test]
+fn a_refused_move_out_of_a_deleted_folder_goes_to_the_top_level() {
+    let (_dir, _sync_root, server, bridge) = rule3_setup([153u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    move_file(&bridge, FILE, "notes.txt", Some(OTHER));
+    bridge.queue_finder_delete(DOCS, None).unwrap();
+    let op = ops(&bridge, FILE).remove(0);
+    assert!(bridge.db.revert_app_rename(&op).unwrap());
+    assert_eq!(place(&bridge, FILE), at("notes.txt", None));
+    let again = ops(&bridge, FILE).remove(0);
+    assert_eq!((again.op_id.as_str(), again.parent_id.as_deref(), again.attempts), (op.op_id.as_str(), None, 0));
+    assert_eq!(again.kind, OperationKind::MoveFile);
+    assert!(waits(&bridge, &ops(&bridge, DOCS)[0].op_id));
+    assert!(bridge.db.revert_app_rename(&again).unwrap());
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    let ended = ops(&bridge, FILE).remove(0);
+    assert_eq!(ended.attempts, ended.max_attempts);
+    assert!(!waits(&bridge, &ops(&bridge, DOCS)[0].op_id));
+    drop(server.finish());
+}
+
+/// An edit that comes with a move into a folder that is gone or in the Trash: the edit is kept, the file stays where it
+/// is, and the server gets no move.
+#[tokio::test]
+async fn an_edit_with_a_move_that_cannot_be_keeps_the_edit_in_place() {
+    let (dir, sync_root, server, bridge) = rule3_setup([154u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    bridge.db.mark_subtree_trashing(THIRD).unwrap();
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", THIRD, b"edited", "1");
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    let op = ops(&bridge, FILE).remove(0);
+    assert_eq!(op.parent_id.as_deref(), Some(DOCS));
+    assert_eq!(metadata(&op)["parent_changed"], false);
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(ops(&bridge, FILE).is_empty(), "the edit was sent");
+    assert!(patched_parents(&server.finish(), FILE).iter().all(Option::is_none));
+}
+
+/// The server refuses the move of an edit for good: the file goes back to its folder, and the edit is still to be sent,
+/// there.
+#[tokio::test]
+async fn the_refused_move_of_an_edit_leaves_the_edit_to_be_sent() {
+    let (dir, sync_root, server, bridge) = rule3_setup([155u8; 32]);
+    seed_row_in_folder(&bridge, &server, FILE);
+    fp_save_moved(&bridge, dir.path(), FILE, "notes.txt", OTHER, b"edited", "1");
+    assert_eq!(place(&bridge, FILE), at("Other/notes.txt", Some(OTHER)));
+    let op = ops(&bridge, FILE).remove(0);
+    assert!(bridge.db.put_back_move_of_save(&op).unwrap());
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    let op = ops(&bridge, FILE).remove(0);
+    assert_eq!(op.parent_id.as_deref(), Some(DOCS));
+    assert_eq!(metadata(&op)["parent_changed"], false);
+    assert!(!bridge.db.put_back_move_of_save(&op).unwrap(), "no move is left");
+    drain_upload_queue(&bridge, &sync_root).await;
+    assert!(ops(&bridge, FILE).is_empty(), "the edit was sent");
+    assert_eq!(place(&bridge, FILE), at("Docs/notes.txt", Some(DOCS)));
+    drop(server.finish());
+}
+
+/// Which answers put a move back at once: the ones that pass by themselves do not.
+#[tokio::test]
+async fn only_a_final_answer_puts_a_move_back() {
+    let refusal = |code: &str| ("409 Conflict".to_string(), serde_json::json!({ "error": code }));
+    let codes = [
+        ("share_busy", false),
+        ("item_moved", false),
+        ("item_trashed", true),
+        ("parent_trashed", true),
+        ("nested_share", true),
+    ];
+    let server = SyncMockServer::start(codes.iter().map(|(code, _)| refusal(code)).collect());
+    let api = crate::api_client::ApiClient::new(server.base_url.clone(), "token".into(), [156u8; 32]);
+    for (code, last) in codes {
+        let error = api
+            .update_metadata(FILE, None, crate::api_client::ParentChange::to(Some(OTHER)))
+            .await
+            .unwrap_err();
+        assert_eq!(error_http_status(&error), Some(409), "{code}");
+        let class = classify_operation_error(&error.to_string());
+        assert_eq!(lifecycle::is_final_refusal(class, &error), last, "{code}");
+    }
+    server.finish();
+}

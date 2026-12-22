@@ -727,19 +727,26 @@ impl EngineBridge {
             // watcher/legacy save sends its parent without claiming a move, and
             // a follow-on save or a rehome carries the source it copied
             // (state_db::landing, state_db::conn).
-            let parent_change = upload_parent_change(op, metadata);
-            if metadata["parent_changed"].as_bool() == Some(true)
-                && let Some(from_parent) = metadata["vacated_parent_id"].as_str()
-            {
-                // P1-2: the row is already at the destination here, so the DB
-                // parent is never the source; only the op's recorded vacated
-                // parent can name it (moves.rs).
-                self.adopt_foreign_subtree(&server_file_id, Some(from_parent), op.parent_id.as_deref())
-                    .await?;
+            let sent = async {
+                let parent_change = upload_parent_change(op, metadata);
+                if metadata["parent_changed"].as_bool() == Some(true)
+                    && let Some(from_parent) = metadata["vacated_parent_id"].as_str()
+                {
+                    // P1-2: the row is already at the destination here, so the DB
+                    // parent is never the source; only the op's recorded vacated
+                    // parent can name it (moves.rs).
+                    self.adopt_foreign_subtree(&server_file_id, Some(from_parent), op.parent_id.as_deref())
+                        .await?;
+                }
+                if parent_change != crate::api_client::ParentChange::Unchanged {
+                    self.api.update_metadata(&server_file_id, None, parent_change).await?;
+                }
+                anyhow::Ok(())
             }
-            if parent_change != crate::api_client::ParentChange::Unchanged {
-                self.api.update_metadata(&server_file_id, None, parent_change).await?;
-            }
+            .await;
+            #[cfg(target_os = "macos")]
+            let sent = self.without_a_refused_move(op, metadata, sent)?;
+            sent?;
             self.db.set_upload_resume_metadata_applied(&op.op_id)?;
         }
 

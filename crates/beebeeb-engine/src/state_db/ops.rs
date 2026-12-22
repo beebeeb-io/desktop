@@ -421,7 +421,7 @@ impl StateDb {
                     && op
                         .file_id
                         .as_deref()
-                        .map_or(Ok(false), |folder| moves_out_of_folder_wait_conn(&tx, op_id, folder))?)
+                        .map_or(Ok(false), |folder| moves_of_folder_wait_conn(&tx, op_id, folder))?)
             {
                 return Ok(ClaimOutcome::Wait);
             }

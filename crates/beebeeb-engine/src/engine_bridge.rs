@@ -124,6 +124,7 @@ mod finder_edit;
 mod finder_move;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
 pub(crate) use finder_edit::is_sealed_office;
+use finder_move::SaveMovePutBack;
 mod hydrate;
 mod local_classify;
 mod local_layout;

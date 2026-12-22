@@ -269,7 +269,8 @@ impl std::error::Error for ProtectedFolderRefused {
 }
 
 /// `resp` when it is a 2xx; a 409 whose body names `protected_folder` is a
-/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; any other status is
+/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`], one of
+/// [`MoveConflict`]'s codes a [`MoveConflictRefused`]; any other status is
 /// `error_for_status`'s error, as before.
 pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     let Some(status_error) = resp.error_for_status_ref().err() else {
@@ -290,7 +291,60 @@ pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::R
     if body.get("error").and_then(|value| value.as_str()) == Some("parent_trashed") {
         return Err(ParentTrashed { status_error }.into());
     }
+    if let Some(conflict) = body
+        .get("error")
+        .and_then(|value| value.as_str())
+        .and_then(MoveConflict::from_code)
+    {
+        return Err(MoveConflictRefused { conflict, status_error }.into());
+    }
     Err(status_error.into())
+}
+
+/// Why the server refused a move with a 409 that says something of the item, not of the folder it goes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveConflict {
+    /// `share_busy`: another sharing change of these folders runs. Asking again helps.
+    ShareBusy,
+    /// `item_moved`: the item moved while the request ran. Asking again helps.
+    ItemMoved,
+    /// `item_trashed`: the item itself is in the Trash.
+    ItemTrashed,
+}
+
+impl MoveConflict {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "share_busy" => Some(Self::ShareBusy),
+            "item_moved" => Some(Self::ItemMoved),
+            "item_trashed" => Some(Self::ItemTrashed),
+            _ => None,
+        }
+    }
+
+    /// Asking again does not change the answer.
+    pub fn is_final(self) -> bool {
+        self == Self::ItemTrashed
+    }
+}
+
+/// A 409 of [`MoveConflict`]. Shown, and with the source, as [`ProtectedFolderRefused`] is.
+#[derive(Debug)]
+pub struct MoveConflictRefused {
+    pub conflict: MoveConflict,
+    pub(super) status_error: reqwest::Error,
+}
+
+impl std::fmt::Display for MoveConflictRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.status_error.fmt(f)
+    }
+}
+
+impl std::error::Error for MoveConflictRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status_error)
+    }
 }
 
 /// 0.9.3: a create or a move the server refused because its folder is in the Trash: `409 {"error": "parent_trashed"}`.

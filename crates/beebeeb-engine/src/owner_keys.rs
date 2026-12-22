@@ -299,6 +299,7 @@ pub fn safe_display_name(name: &str) -> bool {
 
 mod activity;
 mod moves;
+pub use moves::MoveNeedsAdoption;
 mod requests;
 mod scope;
 
@@ -1172,9 +1173,9 @@ impl crate::engine_bridge::EngineBridge {
     }
 
     /// L15/A14b: the owner-only copy a CREATE of this device's own new item
-    /// owes the person. A version, rename or move of an existing item says
-    /// nothing: if that item is foreign or already wrapped, the sentence would
-    /// be false. Only an owner-class, self-minted create in a shared folder
+    /// owes the person. A version or rename of an existing item says nothing: if
+    /// that item is foreign or already wrapped, the sentence would be false (a
+    /// move into a shared folder: [`Self::owner_only_move_notice`]). Only an owner-class, self-minted create in a shared folder
     /// stays unpublished here.
     pub fn owner_only_notice(&self, item_id: Option<&str>, parent_id: Option<&str>) -> Option<&'static str> {
         let id = item_id?;
@@ -1198,6 +1199,24 @@ pub const ADDED_BY_SOMEONE_ELSE: &str = "Added by someone else";
 /// write into a shared folder stays owner-only. The exact copy both clients
 /// owe the person (A14b).
 pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the web or the app.";
+
+/// A move that left [`OWNER_ONLY_NOTICE`] owed has reached the server and nobody was told yet: Finder shows nothing of a
+/// move's answer, so the runner tells it through the app ([`take_owner_only_move`]).
+static OWNER_ONLY_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The item of `metadata` (an op's) moved into a shared folder and only the person can open it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn note_owner_only_move(metadata: &serde_json::Value) {
+    if metadata["owner_only"] == serde_json::Value::Bool(true) {
+        OWNER_ONLY_MOVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether such a move landed since the last call.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn take_owner_only_move() -> bool {
+    OWNER_ONLY_MOVED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
 
 /// Recoverable item copy. Only an authenticated, decrypted label may be passed here.
 pub fn cannot_open_message(label: Option<&str>, member_added: bool) -> String {

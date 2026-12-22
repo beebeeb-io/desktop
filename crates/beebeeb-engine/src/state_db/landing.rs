@@ -867,6 +867,13 @@ impl StateDb {
             .query_row(params![file_id], |r| r.get::<_, Option<String>>(0))
             .optional()?
             .flatten();
+        // A refused one of the same kind, put back before (`put_back_refused_rename`): this is what the person wants now.
+        tx.execute(
+            "DELETE FROM operation_queue
+             WHERE file_id = ?1 AND kind = ?2 AND claim_id IS NULL AND attempts >= max_attempts
+               AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.put_back') END = 1",
+            params![file_id, op.kind.as_str()],
+        )?;
         insert_operation_conn(&tx, op)?;
         tx.execute(
             "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",

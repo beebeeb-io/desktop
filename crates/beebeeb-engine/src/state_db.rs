@@ -636,7 +636,7 @@ mod guide_mark;
 mod landing;
 // A rename or move made here that the server does not have yet: what waits for it, and its undo.
 mod local_moves;
-use local_moves::{moves_out_of_folder_wait_conn, save_move_waits_conn};
+use local_moves::{moves_of_folder_wait_conn, save_move_waits_conn};
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;

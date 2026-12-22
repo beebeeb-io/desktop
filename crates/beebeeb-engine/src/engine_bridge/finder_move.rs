@@ -2,7 +2,8 @@
 //! transaction that queues the change for the server, so the reply names the place Finder already shows.
 //!
 //! Owns: which rename or move is queued, which changes nothing, and which cannot be (the reply then names the item's
-//! real place, and the system puts it back there).
+//! real place, and the system puts it back there); and what a save that also moves its file does when the folder takes
+//! no items, or the server refuses that move.
 //! Must not: queue contents (`finder_edit.rs`), or touch anything on disk.
 //! Tests: engine_bridge/tests/finder_move.rs
 
@@ -91,6 +92,62 @@ impl EngineBridge {
             .map(placed)
     }
 
+    /// The folder of a save that also moves its file, when that folder takes items; else the one its file is in: the edit
+    /// is kept whatever the move does. With it: the turn, held until the save is accepted, so no other move comes between.
+    pub(super) fn place_of_save(
+        &self,
+        file_id: &str,
+        parent_id: Option<String>,
+    ) -> anyhow::Result<(Option<String>, std::sync::MutexGuard<'static, ()>)> {
+        let turn = PLACING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(row) = self.db.get_file(file_id)? else {
+            return Ok((parent_id, turn)); // The accept refuses it.
+        };
+        // The system's Trash: refused by the accept, not kept in place.
+        if row.parent_id == parent_id || parent_id.as_deref().is_some_and(crate::state_db::is_file_provider_trash) {
+            return Ok((parent_id, turn));
+        }
+        // An error is a folder that is read-only for this account.
+        match self.folder_to_move_into(file_id, parent_id.as_deref()) {
+            Ok(Some(_)) => Ok((parent_id, turn)),
+            Ok(None) | Err(_) => {
+                tracing::warn!(file_id = %file_id, "a save moves its file into a folder that takes no items: kept in place");
+                Ok((row.parent_id, turn))
+            }
+        }
+    }
+
+    /// The move step of a save (`sent`), in the upload: when the server refused the move for good, the file goes back to
+    /// its folder and this attempt ends with [`SaveMovePutBack`]; the next one sends the edit there. Else `sent` as it is.
+    #[cfg(target_os = "macos")]
+    pub(super) fn without_a_refused_move(
+        &self,
+        op: &PendingOperation,
+        metadata: &serde_json::Value,
+        sent: anyhow::Result<()>,
+    ) -> Result<anyhow::Result<()>, EngineError> {
+        let Err(error) = sent else {
+            crate::owner_keys::note_owner_only_move(metadata);
+            return Ok(sent);
+        };
+        let final_answer = lifecycle::is_final_refusal(classify_operation_error(&error.to_string()), &error)
+            // The file itself is in the Trash: the edit has nowhere to go, and the upload's own rules hold it.
+            && engine_cause::<crate::api_client::MoveConflictRefused>(&error).is_none()
+            // Space or the plan: the person's to solve, and the upload waits for it.
+            && !is_curable_refusal(&error)
+            // The folder is not on the server yet: not a refusal.
+            && !(matches!(error_http_status(&error), Some(400 | 404)) && self.create_not_landed(op));
+        if final_answer && self.db.put_back_move_of_save(op)? {
+            tracing::warn!(
+                op_id = %op.op_id,
+                file_id = op.file_id.as_deref().unwrap_or_default(),
+                "the move of a save was refused and put back; the edit is sent to the folder its file is in"
+            );
+            return Err(anyhow::Error::new(SaveMovePutBack).into());
+        }
+        Ok(Err(error))
+    }
+
     /// The path of the folder `parent_id` (`""`: the top level) when `file_id` can move into it. `None`: it has no row,
     /// is a file, is in the Trash itself or through a folder above it, or is `file_id` or inside it (the server's side
     /// can have moved the folder there meanwhile).
@@ -122,6 +179,20 @@ impl EngineBridge {
         Ok(None)
     }
 }
+
+/// The move a save carried was refused for good and is put back (`StateDb::put_back_move_of_save`); the edit is still to
+/// be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) struct SaveMovePutBack;
+
+impl std::fmt::Display for SaveMovePutBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the folder was refused; the edit goes where the file was")
+    }
+}
+
+impl std::error::Error for SaveMovePutBack {}
 
 /// Nothing queued: the reply reads the item back from its row.
 fn where_it_is(file_id: String, message: &str) -> FinderWriteOutcome {

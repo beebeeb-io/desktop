@@ -651,8 +651,24 @@ impl EngineBridge {
                     self.restore_after_protected_refusal(&op, sync_root, &words);
                     // The Files window moved the row when it queued the op; the server will never have the change.
                     #[cfg(target_os = "macos")]
-                    self.put_back_a_refused_rename(&op, &mut outcome);
+                    self.put_back_a_refused_rename(&op, &error, &mut outcome);
                     outcome.invalidated_item_ids.extend(op.file_id.clone());
+                }
+                // The move this save carried was refused for good and is put back: the edit is due again at once, for
+                // the folder its file is in now. No attempt of the edit's own.
+                Err(error) if engine_cause::<SaveMovePutBack>(&error).is_some() => {
+                    if !self.db.record_attempt_claimed(
+                        &op.op_id,
+                        &claimed.claim_id,
+                        op.attempts,
+                        now,
+                        Some(&error.to_string()),
+                    )? {
+                        log_queue_state_moved(&op.op_id, "attempt");
+                        continue;
+                    }
+                    outcome.invalidated_item_ids.extend(op.file_id.clone());
+                    outcome.retried_op_ids.push(op.op_id);
                 }
                 Err(error) => {
                     let finder_write = claimed.write.is_some()
@@ -700,7 +716,7 @@ impl EngineBridge {
                             }
                             #[cfg(target_os = "macos")]
                             if refused_rename {
-                                self.put_back_a_refused_rename(&op, &mut outcome);
+                                self.put_back_a_refused_rename(&op, &error, &mut outcome);
                             }
                             outcome.paused_op_ids.push(op.op_id);
                         }
@@ -772,7 +788,7 @@ impl EngineBridge {
                             // given up, is not coming: the old place is the server's.
                             #[cfg(target_os = "macos")]
                             if refused_rename || (uses_up_attempts && attempts >= op.max_attempts) {
-                                self.put_back_a_refused_rename(&op, &mut outcome);
+                                self.put_back_a_refused_rename(&op, &error, &mut outcome);
                             }
                             outcome.retried_op_ids.push(op.op_id);
                         }
@@ -786,7 +802,7 @@ impl EngineBridge {
 
     /// mac-276: the item (or its folder) of `op` still has a create waiting in the queue.
     #[cfg(target_os = "macos")]
-    fn create_not_landed(&self, op: &PendingOperation) -> bool {
+    pub(super) fn create_not_landed(&self, op: &PendingOperation) -> bool {
         let Some(file_id) = op.file_id.as_deref() else {
             return false;
         };
@@ -797,15 +813,28 @@ impl EngineBridge {
 
     /// Fix-all 2, item 17 (a Mac): `op` is a rename or move of the Files window that the server will never have (it
     /// refused it for good, or the attempts are used up). The window moved the row when it queued the op, so the old
-    /// place is put back here (`StateDb::revert_app_rename`: the row and a folder's descendants, the change logged
-    /// for Finder, the hold on the row let go), and the item is signalled by the caller's `invalidated_item_ids`.
-    /// The op stays in the queue for the words the window has for a change that was not sent. Never a Windows rename.
+    /// place is put back here (`StateDb::put_back_refused_rename`: the row and a folder's descendants, the change logged
+    /// for Finder, the hold on the row let go, the op ended), and the item is signalled by the caller's
+    /// `invalidated_item_ids`. The op stays in the queue for the words the window has for a change that was not sent.
+    /// Never a Windows rename.
     #[cfg(target_os = "macos")]
-    fn put_back_a_refused_rename(&self, op: &PendingOperation, outcome: &mut TransferLoopOutcome) {
+    fn put_back_a_refused_rename(&self, op: &PendingOperation, error: &anyhow::Error, outcome: &mut TransferLoopOutcome) {
         if !matches!(op.kind, OperationKind::RenameFile | OperationKind::MoveFile) {
             return;
         }
-        match self.db.revert_app_rename(op) {
+        let item_in_trash = engine_cause::<crate::api_client::MoveConflictRefused>(error)
+            .is_some_and(|refused| refused.conflict == crate::api_client::MoveConflict::ItemTrashed);
+        let put_back = self.db.put_back_refused_rename(op, item_in_trash);
+        if item_in_trash && let Some(file_id) = op.file_id.as_deref() {
+            // The server's Trash has it: so has this one, in the folder it was in.
+            match self.db.mark_subtree_trashing(file_id) {
+                Ok(marked) => outcome
+                    .invalidated_item_ids
+                    .extend(marked.into_iter().map(|row| row.file_id)),
+                Err(error) => tracing::warn!(op_id = %op.op_id, error = %error, "a trashed item could not be marked"),
+            }
+        }
+        match put_back {
             Ok(true) => {
                 // Zero-knowledge: the op and the item by id only.
                 tracing::warn!(
@@ -967,6 +996,8 @@ impl EngineBridge {
                     _ => crate::api_client::ParentChange::Unchanged,
                 };
                 self.api.update_metadata(file_id, name, parent).await?;
+                #[cfg(target_os = "macos")]
+                crate::owner_keys::note_owner_only_move(&metadata);
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::TrashFile => {
@@ -1075,10 +1106,16 @@ impl EngineBridge {
 
 /// Fix-all 2, item 17 (a Mac): the server answered the Files window's rename or move for good, so asking again does not
 /// change it: a refusal of permission (403), or any other 4xx but the ones that wait or sign in again (401, 408, 425,
-/// 429). A network failure, a 5xx and a lock are not: they are retried, and the row keeps the name the window gave it.
-#[cfg(target_os = "macos")]
-fn is_final_refusal(class: OperationFailureClass, error: &anyhow::Error) -> bool {
+/// 429) and the 409s that pass by themselves (`MoveConflict::is_final`). A move refused here because it would leave
+/// other people's items without a key is final too. A network failure, a 5xx and a lock are not: they are retried, and
+/// the row keeps the name the window gave it.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn is_final_refusal(class: OperationFailureClass, error: &anyhow::Error) -> bool {
+    if let Some(refused) = engine_cause::<crate::api_client::MoveConflictRefused>(error) {
+        return refused.conflict.is_final();
+    }
     class == OperationFailureClass::Permission
+        || engine_cause::<crate::owner_keys::MoveNeedsAdoption>(error).is_some()
         || error_http_status(error)
             .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 401 | 408 | 425 | 429))
 }
