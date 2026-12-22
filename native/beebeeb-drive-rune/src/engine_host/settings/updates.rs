@@ -130,6 +130,20 @@ pub const RESTARTING: &str = "Restarting to update…";
 pub const UNSAVED: &str = "A document has unsaved changes. Save or close it, then press Try again.";
 /// The quit for an update was held back by the unsaved-changes question. The installer waits only so long.
 pub const HELD_BACK: &str = "The update waits for your unsaved changes. If it does not install, save them, restart Beebeeb and choose Restart to update.";
+/// [`HELD_BACK`] on a Mac, until the install service has given up and the press is offered again.
+pub const HELD_BACK_MAC: &str = "The update waits for your unsaved changes. If it does not install, you can try again in a few minutes.";
+/// A Mac: the install service gave up on that wait.
+pub const HELD_TOO_LONG: &str = "The update did not install because a document had unsaved changes. Press Try again.";
+/// A Mac: how long after the install service took the update a quit still counts for it. Well inside the service's own
+/// wait, so that the app has really quit by then.
+pub(crate) const QUIT_WITHIN: Duration = Duration::from_secs(90);
+/// A Mac: from when the service takes an update again: its wait is over and its files are cleared.
+const SERVICE_FREE_AFTER: Duration = Duration::from_secs(130);
+#[cfg(target_os = "macos")]
+const _: () = {
+    let bound = beebeeb_update_install::finish::QUIT_BOUND.as_secs();
+    assert!(QUIT_WITHIN.as_secs() + 30 <= bound && bound + 10 <= SERVICE_FREE_AFTER.as_secs());
+};
 /// [`HANDING_OFF`] on a Mac, where no installer starts: the install service takes the file.
 pub const HANDING_OFF_MAC: &str = "Signature checked. Stopping sync, then installing…";
 /// The press's hand-off did not run: Beebeeb was locked, or the session changed (a sign-out, another sign-in) since
@@ -339,6 +353,8 @@ pub(crate) struct UpdatesPart {
     quit_asked: bool,
     /// That quit was held back ([`UpdatesPart::held_back`]).
     held_back: bool,
+    /// A Mac: when the install service has given up on that quit.
+    gives_up_at: Option<Instant>,
     /// This part serves a Mac.
     mac: bool,
     /// This start is the one after an installed update (`--updated-from`): the row says so.
@@ -465,10 +481,10 @@ pub(crate) fn end_words(event: &Event, state: &State) -> Option<String> {
     }
 }
 
-/// An open document holds edits no save has landed: an editor's own word, or the window's.
+/// An open document holds edits no save has landed and nobody agreed to drop.
 #[cfg(all(any(windows, target_os = "macos"), not(test)))]
 fn unsaved_now() -> bool {
-    crate::engine_host::office_host::unsaved_count() > 0 || crate::frames::viewers::unsaved_guard::window_holds()
+    crate::frames::viewers::unsaved_guard::update_loses_edits()
 }
 
 #[path = "updates_worker.rs"]
@@ -583,10 +599,7 @@ impl UpdatesPart {
                         updates_mac::refusal_now(
                             &asked,
                             updates_mac::place_refusal,
-                            || {
-                                crate::engine_host::office_host::unsaved_count()
-                                    + usize::from(crate::frames::viewers::unsaved_guard::window_holds())
-                            },
+                            || usize::from(unsaved_now()),
                         )
                     });
                     presence.guard_unsaved(unsaved_now);
@@ -698,6 +711,7 @@ impl UpdatesPart {
             presence: Presence::closed(),
             quit_asked: false,
             held_back: false,
+            gives_up_at: None,
             mac: false,
             updated: false,
         }
@@ -761,7 +775,7 @@ impl UpdatesPart {
     }
 
     /// The press's order is out: its version.
-    fn updating(&self) -> Option<Version> {
+    pub(crate) fn updating(&self) -> Option<Version> {
         match self.asked {
             Some(Asked {
                 kind: Kind::Update(version),
@@ -830,7 +844,7 @@ impl UpdatesPart {
     /// Writes the channel to this PC's settings file on a worker; the menu shows it, and the new channel is checked,
     /// only once the file took it. A refusal keeps the old channel and says so. Not while the press's order runs.
     pub(crate) fn set_channel(&mut self, channel: Channel) {
-        if self.updating().is_some() {
+        if self.updating().is_some() || self.gives_up_at.is_some() {
             self.toast_next = Some(UPDATE_UNDER_WAY);
             return;
         }
@@ -863,9 +877,11 @@ impl UpdatesPart {
         }
     }
 
-    /// The window did not quit for the started installer: the rows say the update waits.
-    pub(crate) fn held_back(&mut self) {
-        self.held_back = true;
+    /// The window did not quit for the started installer: with something `unsaved`, the rows say the update waits. A
+    /// Mac's service gives up after a while, and the press is offered again then.
+    pub(crate) fn held_back(&mut self, unsaved: bool) {
+        self.held_back = unsaved;
+        self.gives_up_at = self.mac.then(|| self.presence.accepted_at() + SERVICE_FREE_AFTER);
     }
 
     /// Take what the worker and the channel's writer answered; and, from the hand-off, the quit (the installer
@@ -886,6 +902,10 @@ impl UpdatesPart {
                 log("settings: the release channel was not saved");
                 toast = toast.or(Some(CHANNEL_NOT_SAVED));
             }
+        }
+        if self.gives_up_at.is_some_and(|at| Instant::now() >= at) {
+            self.gives_up_at = None;
+            self.send(Work::Event(Event::AppStayed));
         }
         let mut ended = false;
         let mut restarting = false;
@@ -927,12 +947,20 @@ impl UpdatesPart {
         let working = matches!(self.mode, Mode::Live(_)) && self.last.as_ref().is_none_or(|report| busy(&report.state));
         let restart = restarting && !self.quit_asked;
         self.quit_asked |= restart;
+        // The machine left `Restarting` ([`Event::AppStayed`]): the next press may quit the app again.
+        if self.quit_asked && matches!(self.last, Some(Report { state: State::Failed { .. }, .. })) {
+            self.quit_asked = false;
+            if std::mem::take(&mut self.held_back) {
+                self.presence.say(HELD_TOO_LONG);
+            }
+        }
         let start_sync = self.sync_back.take();
         Pumped {
             changed: changed || restart || start_sync,
             toast,
-            busy: self.asked.is_some() || self.saving.is_some() || working,
+            busy: self.asked.is_some() || self.saving.is_some() || self.gives_up_at.is_some() || working,
             restart,
+            restart_by: (restart && self.mac).then(|| self.presence.accepted_at() + QUIT_WITHIN),
             start_sync,
         }
     }
@@ -1074,7 +1102,7 @@ impl UpdatesPart {
             Mode::Live(_) => {}
         }
         if self.held_back {
-            return UpdateCheck::Checked(HELD_BACK.into());
+            return UpdateCheck::Checked(if self.mac { HELD_BACK_MAC } else { HELD_BACK }.into());
         }
         // The press's order says its step, never "Checking…" for the whole of it.
         if self.updating().is_some() {
@@ -1459,6 +1487,12 @@ impl UpdatesPart {
     /// Sends any single event to the worker, as an order the window waits on (never the press's chain).
     pub(crate) fn send_for_test(&mut self, event: Event) {
         self.send(Work::Event(event));
+    }
+
+    /// The install service's wait is over now.
+    pub(crate) fn service_gave_up_for_test(&mut self) {
+        assert!(self.gives_up_at.is_some_and(|at| at > Instant::now()), "it still waits");
+        self.gives_up_at = Some(Instant::now());
     }
 
     pub(crate) fn state_for_test(&self) -> Option<&State> {

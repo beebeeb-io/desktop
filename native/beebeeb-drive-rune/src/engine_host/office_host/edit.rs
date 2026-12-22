@@ -345,6 +345,7 @@ impl OfficeHost {
             Err(EncodeError::TextTooLong) => return Err(EditRefused::TooMuchText),
             Err(_) => return Err(EditRefused::Invalid),
         }
+        super::super::EDITS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.send_edit(Message::Edit(edit)))
     }
 
@@ -381,6 +382,7 @@ impl OfficeHost {
         if bytes.is_empty() || bytes.len() as u64 > check::MAX_INPUT_BYTES {
             return Err(EditRefused::BadImage);
         }
+        super::super::EDITS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = self.next_id();
         self.command(Command::Edit(EditCommand::Image { id, bytes, png }));
         Ok(id)

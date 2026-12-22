@@ -236,6 +236,52 @@ fn one_press_stops_sync_hands_the_verified_file_over_and_quits() {
     assert!(rig.opened.lock().unwrap().is_empty(), "no download page");
 }
 
+/// The person did not answer the unsaved-changes question in time: no press is offered while the service still waits,
+/// and after it the kept file installs with one press.
+#[test]
+fn an_update_the_app_did_not_quit_for_is_offered_again_once_the_service_gave_up() {
+    for unsaved in [true, false] {
+        let mut rig = rig(Options::default());
+        settle(&mut rig.part);
+        let pressed = Instant::now();
+        rig.part.restart_to_update();
+        let began = Instant::now();
+        let by = loop {
+            let pumped = rig.part.pump();
+            if pumped.restart {
+                break pumped.restart_by.expect("a Mac's service waits only so long");
+            }
+            assert!(began.elapsed() < Duration::from_secs(10), "no quit was asked");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(by >= pressed + QUIT_WITHIN && by <= Instant::now() + QUIT_WITHIN);
+        rig.part.held_back(unsaved);
+        until_done(&mut rig.part);
+        assert!(rig.part.pump().busy, "the window looks again until the service gave up");
+        let says = if unsaved { HELD_BACK_MAC } else { RESTARTING };
+        assert_eq!(card(&rig.part), (Press::Wait, Some(says.to_string())));
+
+        rig.part.service_gave_up_for_test();
+        assert_eq!(settle(&mut rig.part), (0, 0));
+        let says = if unsaved { HELD_TOO_LONG } else { INSTALLER_DID_NOT_START };
+        assert_eq!(card(&rig.part), (Press::Retry, Some(says.to_string())));
+
+        rig.part.restart_to_update();
+        assert_eq!(settle(&mut rig.part), (1, 0), "pressed again: it quits");
+        assert_eq!(rig.handed.lock().unwrap().len(), 2);
+    }
+}
+
+/// Pumps until the press's order has ended.
+fn until_done(part: &mut UpdatesPart) {
+    let began = Instant::now();
+    while part.updating().is_some() {
+        part.pump();
+        assert!(began.elapsed() < Duration::from_secs(10), "the order did not end");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Mutant: the question is asked only after the stop, or not at all.
 #[test]
 fn a_reason_known_before_the_press_downloads_nothing_stops_nothing_and_says_why() {

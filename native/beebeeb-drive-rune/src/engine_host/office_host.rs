@@ -41,7 +41,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -248,6 +248,13 @@ pub fn on_session_end(ending: beebeeb_engine::app::office_session_end::SessionEn
         }
         SessionEnding::SignOut => kill_all(CloseWhy::SignedOut),
     }
+}
+
+/// The edits sent to an editor so far, of every host of the process: two reads that agree say nothing was typed between.
+static EDITS_SENT: AtomicU64 = AtomicU64::new(0);
+
+pub fn edits_sent() -> u64 {
+    EDITS_SENT.load(Ordering::SeqCst)
 }
 
 /// How many live editors of the process hold edits that no save has landed: what a sign-out asks about.
