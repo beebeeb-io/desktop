@@ -1316,6 +1316,7 @@ top-level
 torn
 total
 total_ms
+totals
 touch
 transfer
 transfer_data

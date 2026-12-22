@@ -102,7 +102,7 @@ pub(crate) fn reclaim_unix(
             Ok(freed) => {
                 bytes_freed = bytes_freed.saturating_add(freed);
                 // Only a copy that is gone (or has none to remove) has its row marked online only.
-                match db.mark_cloud_only_after_dehydrate(std::slice::from_ref(&file_id), now_unix_seconds()) {
+                match db.mark_cloud_only_after_dehydrate(std::slice::from_ref(&file_id)) {
                     Ok(1) => freed_ids.push(file_id),
                     Ok(_) => {
                         tracing::warn!(file_id = %file_id, "free_up_space: row no longer eligible after its copy was removed")
