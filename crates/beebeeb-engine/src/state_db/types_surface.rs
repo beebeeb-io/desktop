@@ -10,10 +10,12 @@ pub struct QueueHold {
     /// Not paused and not given up: due now, backing off, or being sent. On Windows and Linux, not one that waits for a
     /// held folder either (spec D7: those are `held`'s `waiting_for_folder`).
     pub waiting: i64,
-    /// Not paused, but out of attempts: nothing retries them.
+    /// Not paused, but out of attempts: nothing retries them. Not one whose folder is in the Trash (`held`'s
+    /// `folder_in_trash`).
     pub gave_up: i64,
     /// Paused, one group per reason (`PAUSE_REASON_LABELS`, anything else as `other`), ordered by reason. On Windows
-    /// and Linux it also holds the computed `waiting_for_folder` group (spec D7).
+    /// and Linux it also holds the computed `waiting_for_folder` group (spec D7), and `folder_in_trash`: the changes that
+    /// stopped because their folder is in the Trash.
     pub held: Vec<HeldGroup>,
     /// Task 2414: downloads a pin queued (`hydrate_file`, `pin_tree`) that are paused or out of attempts: files meant to
     /// be on this computer that are not, and will not be by themselves. Never in the three counts above ("Not sent").

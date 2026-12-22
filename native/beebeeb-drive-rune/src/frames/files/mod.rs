@@ -241,7 +241,8 @@ impl Toast {
                  ", beebeeb_engine::device_word!(), ".")
             }
             ActionError::NameNotAllowed => {
-                concat!(" Windows doesn't allow this name. Rename it to use it on ", beebeeb_engine::device_word!(), ".")
+                concat!(" Windows doesn't allow this name, or the name of a folder it is in. Rename that one to use it on \
+                 ", beebeeb_engine::device_word!(), ".")
             }
             _ => "",
         };

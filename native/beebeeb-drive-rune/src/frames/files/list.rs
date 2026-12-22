@@ -536,7 +536,7 @@ pub(crate) fn name_shared(pc_status: Option<&str>) -> Option<&'static str> {
     match pc_status {
         Some(NAME_SHARED) => Some("Same name as another item here"),
         Some(NAME_SHARED_BUT_CASE) => Some("Same name as another item here, except for capital letters"),
-        Some(NAME_NOT_ALLOWED) => Some("Windows doesn't allow this name"),
+        Some(NAME_NOT_ALLOWED) => Some("Windows doesn't allow this name or its folder's name"),
         _ => None,
     }
 }
