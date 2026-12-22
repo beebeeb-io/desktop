@@ -92,6 +92,7 @@ mod scenarios {
         s.engine.use_sync_root_for_test(folder);
         assert!(common::wait_for_rows(&s.state_db(), 8) >= 8);
         std::thread::sleep(Duration::from_secs(3));
+        view(&s);
         (s, seen)
     }
 
@@ -112,16 +113,32 @@ mod scenarios {
         s.engine.resume().expect("resumed");
     }
 
+    /// This test's own view of the engine's database, opened once: an open writes, and one while the engine sends can
+    /// find the database busy.
+    pub fn view(s: &common::Setup) -> &'static StateDb {
+        static VIEW: std::sync::OnceLock<StateDb> = std::sync::OnceLock::new();
+        VIEW.get_or_init(|| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match StateDb::open(s.state_db()) {
+                    Ok(db) => return db,
+                    Err(error) => assert!(Instant::now() < deadline, "the database does not open: {error}"),
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+    }
+
     pub fn queued(s: &common::Setup) -> usize {
-        StateDb::open(s.state_db()).unwrap().list_due_operations(i64::MAX).unwrap().len()
+        view(s).list_due_operations(i64::MAX).map_or(usize::MAX, |due| due.len())
     }
 
     /// The version of [`REMOTE`] this PC lists.
     pub fn remote_version(s: &common::Setup) -> i64 {
-        StateDb::open(s.state_db())
-            .unwrap()
+        view(s)
             .get_file_contract_state(REMOTE)
-            .unwrap()
+            .ok()
+            .flatten()
             .map_or(0, |contract| contract.current_version)
     }
 }
