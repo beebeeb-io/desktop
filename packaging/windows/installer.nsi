@@ -10,7 +10,8 @@
 ;   4. the hooks are Beebeeb's own (hooks.nsh), and deleting the app data keeps copies of a person's files
 ;      (keep-copies.nsh);
 ;   5. over another version the page starts at "Do not uninstall", and over an MSI install it only says what happens;
-;   6. start at login goes on after an MSI install (section Install);
+;   6. start at login goes on after an MSI install (section Install), and an MSI install is removed first or the
+;      installer stops (RemoveWixInstall);
 ;   7. deleting the Beebeeb folder or the app data says it when files in it are not uploaded yet (un.ConfirmLeave);
 ;   8. over an install that stays there is no folder page (SkipFolderPage).
 ; Everything else is kept line for line on purpose: 0.8.x's updater starts this installer with `/P /R /UPDATE /ARGS`
@@ -101,6 +102,7 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var WixProductCode ; Beebeeb: the MSI install's product code, the name of its uninstall key
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -229,8 +231,103 @@ Function FindWixInstall
     StrCmp $R0 0 0 wix_loop_done
     StrCpy $WixMode 1
     StrCpy $R6 "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1"
+    StrCpy $WixProductCode $1
     Goto wix_loop_done
   wix_loop_done:
+FunctionEnd
+
+; Beebeeb: opens the app that was there, when an update stops without replacing it: it quit for this installer. The one
+; in $INSTDIR, else the MSI install's (0.8.x's MSI wrote its folder in "InstallDir").
+Function StartOldApp
+  ${IfThen} $UpdateMode <> 1 ${|} Return ${|}
+  StrCpy $R7 "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${If} $WixMode = 1
+  ${AndIfNot} ${FileExists} "$R7"
+    ReadRegStr $R7 HKCU "${MANUPRODUCTKEY}" "InstallDir"
+    ${IfThen} $R7 == "" ${|} StrCpy $R7 "$PROGRAMFILES64\${PRODUCTNAME}" ${|}
+    StrCpy $R7 "$R7\${MAINBINARYNAME}.exe"
+  ${EndIf}
+  ${If} ${FileExists} "$R7"
+    Exec '"$R7"'
+  ${EndIf}
+FunctionEnd
+
+; Beebeeb: 0.8.x told Explorer to start its program for thumbnails and for the folder's status. With a Beebeeb folder
+; open Explorer did so again in the middle of the update. These two values go; the app writes them at its next start,
+; the old one too. Only over 0.8.x, and only for the real app: a test build has other classes.
+Function StopExplorerStartingOldApp
+  !if "${BUNDLEID}" == "io.beebeeb.app"
+    ReadRegStr $R7 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ${If} $R7 == ""
+    ${AndIf} $WixMode = 1
+      ReadRegStr $R7 HKLM "$R6" "DisplayVersion"
+    ${EndIf}
+    ${IfThen} $R7 == "" ${|} Return ${|}
+    nsis_tauri_utils::SemverCompare "$R7" "0.9.0"
+    Pop $R7
+    ${If} $R7 = -1
+      DeleteRegKey HKCU "Software\Classes\CLSID\{B2E0A7D4-9C61-4F3A-8D2E-7A1C5E9B0F44}\LocalServer32"
+      DeleteRegKey HKCU "Software\Classes\CLSID\{C0B33B33-5217-4C0A-9E3F-2F3B8D5E9FA1}\LocalServer32"
+    ${EndIf}
+  !endif
+FunctionEnd
+
+; Beebeeb: removes the MSI install FindWixInstall found, before anything of this version is installed: beside each other
+; the old one would go on starting at login, on data this version changed. $R8 is "" when it is gone, "running" when the
+; app still runs, else what msiexec said (1602: the person said No).
+; /passive: Windows does not ask "Are you sure you want to uninstall this product?"; its administrator question comes.
+; The product code and not the entry's own command: that may be written as /I, which would repair the old one.
+Function RemoveWixInstall
+  Call StopExplorerStartingOldApp
+  StrCpy $R3 0
+  wix_running:
+  nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 0
+    ; An update waits for the app, which is on its way out; a person at the page is told at once.
+    ${If} $R3 >= 40
+      StrCpy $R8 "running"
+      Return
+    ${EndIf}
+    ${If} $PassiveMode <> 1
+    ${AndIfNot} ${Silent}
+      StrCpy $R8 "running"
+      Return
+    ${EndIf}
+    Sleep 500
+    IntOp $R3 $R3 + 1
+    Goto wix_running
+  ${EndIf}
+
+  StrCpy $R1 "/passive"
+  ${IfThen} ${Silent} ${|} StrCpy $R1 "/quiet" ${|}
+  ClearErrors
+  ExecWait '"$SYSDIR\msiexec.exe" /x $WixProductCode $R1 /norestart' $R8
+  ${IfThen} ${Errors} ${|} StrCpy $R8 2 ${|} ; msiexec did not start
+  ; It is gone when its entry is, also when Windows wants a restart (3010).
+  ReadRegStr $0 HKLM "$R6" "UninstallString"
+  ${If} $0 == ""
+  ${OrIf} $R8 = 1605 ; an entry without a product: nothing is installed under it
+    StrCpy $R8 ""
+  ${ElseIf} $R8 = 0
+    StrCpy $R8 2
+  ${EndIf}
+FunctionEnd
+
+; Beebeeb: the MSI install is still there and nobody is at a page: stop, with the old version as it was and running again.
+Function StopForKeptWixInstall
+  ${If} ${Silent}
+    System::Call 'kernel32::AttachConsole(i -1)i.r0'
+    ${If} $0 <> 0
+      System::Call 'kernel32::GetStdHandle(i -11)i.r0'
+      FileWrite $0 "$(msiKept)$\n"
+    ${EndIf}
+  ${Else}
+    MessageBox MB_OK|MB_ICONEXCLAMATION|MB_SETFOREGROUND "$(msiKept)"
+  ${EndIf}
+  Call StartOldApp
+  SetErrorLevel 4
+  Quit
 FunctionEnd
 
 Function PageReinstall
@@ -371,9 +468,23 @@ Function PageReinstallUpdateSelection
 FunctionEnd
 Function PageLeaveReinstall
   ; If migrating from Wix, always uninstall
-  ; Beebeeb: before the buttons are read, that page has none.
+  ; Beebeeb: before the buttons are read, that page has none. Not removed: an update stops; a person stays on the page.
   ${If} $WixMode = 1
-    Goto reinst_uninstall
+    HideWindow
+    Call RemoveWixInstall
+    BringToFront
+    ${IfThen} $R8 == "" ${|} Return ${|}
+    ${If} $PassiveMode = 1
+      Call StopForKeptWixInstall
+    ${EndIf}
+    ${If} $R8 == "running"
+      nsis_tauri_utils::StrReplace "$(appRunningNext)" "{{product_name}}" "${PRODUCTNAME}"
+      Pop $R1
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$R1"
+    ${ElseIf} $R8 <> 1602
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(unableToUninstall)"
+    ${EndIf}
+    Abort
   ${EndIf}
 
   ${NSD_GetState} $R2 $R1
@@ -411,36 +522,19 @@ Function PageLeaveReinstall
     HideWindow
     ClearErrors
 
-    ${If} $WixMode = 1
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
-    ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
-      ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
-      StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
-      ExecWait '$R1' $0
-    ${EndIf}
+    ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+    ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+    ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
+    ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
+    StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
+    ExecWait '$R1' $0
 
     BringToFront
 
     ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
 
-    ; Beebeeb: the MSI is gone when its entry is, also when it asks for a restart, or when a per-user install sits beside it.
-    ${If} $WixMode = 1
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ${IfThen} $R1 == "" ${|} Goto reinst_done ${|}
-    ${EndIf}
-
     ${If} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ; User cancelled wix uninstaller? return to select un/reinstall page
-      ${If} $WixMode = 1
-      ${AndIf} $0 = 1602
-        Abort
-      ${EndIf}
-
       ; User cancelled NSIS uninstaller? return to select un/reinstall page
       ${If} $0 = 1
         Abort
@@ -595,12 +689,6 @@ FunctionEnd
 !include "English.nsh"
 
 Function .onInit
-  ${IfNot} ${AtLeastBuild} ${MINWINBUILD}
-    MessageBox MB_OK|MB_ICONSTOP "Beebeeb needs Windows 10 version 2004 (build ${MINWINBUILD}) or newer, or Windows 11. This PC runs an older Windows, so the installer will stop. Update Windows, then run this installer again." /SD IDOK
-    SetErrorLevel 1
-    Abort
-  ${EndIf}
-
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -648,6 +736,22 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
+  ; Beebeeb: an MSI install has no NSIS entry; found by the scan the reinstall page uses.
+  Call FindWixInstall
+
+  ; Beebeeb: a Windows this version does not run on. An updater that started this installer has already closed the app:
+  ; the one that was there opens again. That is why the command line and the folder are read first.
+  ${IfNot} ${AtLeastBuild} ${MINWINBUILD}
+    ${If} $UpdateMode = 1
+      MessageBox MB_OK|MB_ICONSTOP "$(windowsTooOldUpdate)" /SD IDOK
+      Call StartOldApp
+    ${Else}
+      MessageBox MB_OK|MB_ICONSTOP "$(windowsTooOld)" /SD IDOK
+    ${EndIf}
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+
   ; Beebeeb: refuse to run over an install older than the bridge release, in every mode (interactive, /P, /S),
   ; before a page is shown or a file is touched. No uninstall entry: a first install, nothing to refuse.
   ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
@@ -655,11 +759,24 @@ Function .onInit
   ${If} "$R0$R1" != ""
     !insertmacro RefuseBelowBridge "$R0"
   ${EndIf}
-  ; The same for an MSI install, which has no NSIS entry: found by the scan the reinstall page uses.
-  Call FindWixInstall
+  ; The same for an MSI install.
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
     !insertmacro RefuseBelowBridge "$R0"
+  ${EndIf}
+
+  ; Beebeeb: as early as it can be, while the old app is still on its way out.
+  ${If} $UpdateMode = 1
+    Call StopExplorerStartingOldApp
+  ${EndIf}
+
+  ; Beebeeb: a silent install shows no page, so the MSI install is removed here, or nothing is installed.
+  ${If} ${Silent}
+  ${AndIf} $WixMode = 1
+    Call RemoveWixInstall
+    ${If} $R8 != ""
+      Call StopForKeptWixInstall
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -693,6 +810,7 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
+  Call StopExplorerStartingOldApp
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Copy main executable
@@ -763,7 +881,7 @@ Section Install
 
   ; Beebeeb: this install took the place of an MSI install, whose uninstall leaves the start-at-login value behind,
   ; naming a program that is gone. On stays on: it now starts this app, in the app's own form (shell/autostart.rs,
-  ; command_line). Off (no value) stays off. An MSI that is still there (/S does not remove it) keeps its value.
+  ; command_line). Off (no value) stays off.
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "UninstallString"
     ReadRegStr $R1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"

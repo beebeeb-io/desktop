@@ -249,7 +249,8 @@ Variants, each a full run from step 3 (uninstall "Beebeeb Test" first, keep `$da
 - **B2, the app is not running** when the installer runs (close it after step 6, run
   `& "$work\site\Beebeeb_0.9.0_x64-setup.exe" /P /R /UPDATE` by hand): same assertions.
 - **B3, from an MSI install:** in step 3 build with `--bundles msi`, install the `.msi`; expected: one UAC prompt
-  (the MSI is removed), then a per-user install; `verify-install.ps1` must still report exactly one uninstall
+  (the MSI is removed) and no other question, then a per-user install. Once more with No at the UAC prompt: one
+  message, nothing installed, the old app runs again. After Yes `verify-install.ps1` must still report exactly one uninstall
   entry. Start at login can only be checked with the release identity on both sides: the two test builds' programs have
   different names, so the value is left alone. Turn it on in the 0.8.25 app first; afterwards
   `(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).Beebeeb` must name the per-user exe with
