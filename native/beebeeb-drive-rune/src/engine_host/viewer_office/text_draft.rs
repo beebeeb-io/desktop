@@ -16,7 +16,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::app::office_recovery::{RecoveryRefused, mark_text};
@@ -199,10 +199,16 @@ impl TextDraft {
         }
     }
 
-    /// The same account's session after a lock: the draft is written for it from now on.
+    /// The same account's session after a lock: the draft is written for it from now on. Asked at every look at the
+    /// text, on the window's thread: while a write holds the tap the next look does it.
     pub(crate) fn rebind(&self, session: SessionGeneration, account: &Option<String>) {
-        if *account == self.account {
-            lock(&self.shared.tap).rebind(session);
+        if *account != self.account {
+            return;
+        }
+        match self.shared.tap.try_lock() {
+            Ok(mut tap) => tap.rebind(session),
+            Err(TryLockError::Poisoned(tap)) => tap.into_inner().rebind(session),
+            Err(TryLockError::WouldBlock) => {}
         }
     }
 
