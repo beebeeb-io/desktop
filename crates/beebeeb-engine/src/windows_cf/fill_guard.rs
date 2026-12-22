@@ -59,7 +59,11 @@ impl Holds {
         !self.nothing() && (self.modified > 0 || !self.in_sync)
     }
 
+    /// The change is held. Not one in a file that is whole by now: that one is compared and sent as any other.
     fn hold(&self, db: &StateDb, file_id: &str) {
+        if self.whole() {
+            return;
+        }
         let unknown = self.modified == 0 && db.is_unknown_content(file_id).unwrap_or(false);
         hold(db, file_id, &format!("partly {} {} {}", self.size, self.written, self.modified), unknown);
     }
@@ -101,7 +105,7 @@ pub fn hold_if_edited(db: &StateDb, path: &Path, file_id: &str) {
     let Some((holds, identity)) = super::placeholders::open_for_state(path).ok().and_then(|file| read(&file)) else {
         return;
     };
-    if identity == file_id.as_bytes() && holds.edited() && !holds.whole() {
+    if identity == file_id.as_bytes() && holds.edited() {
         holds.hold(db, file_id);
     }
 }

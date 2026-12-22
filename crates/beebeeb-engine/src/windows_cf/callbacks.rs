@@ -1591,6 +1591,7 @@ fn push_notify_event(event: crate::watcher::NotifyEvent) {
 /// `CF_CALLBACK_INFO`. `plaintext` outlives every `CfExecute` call (it's
 /// borrowed for the whole function). Each `CfExecute` copies the buffer
 /// synchronously before returning.
+#[cfg(test)] // The engine's own transfers go through `fill_guard::Fill`; the native tests' providers use this one.
 pub(super) unsafe fn transfer_range(
     connection_key: CF_CONNECTION_KEY,
     transfer_key: i64,
