@@ -32,6 +32,9 @@
 	    problem) saves `beebeeb-support-bundle-<n>.json` in the person's Downloads folder; without it the sandbox
 	    refuses that write. An ordinary sandbox entitlement: no provisioning profile.
 
+	  - `com.apple.security.print` — sign-up's "Print" opens the system print panel for the key sheet; without it
+	    the sandbox refuses to print.
+
 	  The File Provider entitlement belongs to the `.appex` target. Keeping
 	  that restricted entitlement on this containing app breaks local
 	  Apple Development launches unless a matching provisioning profile is
@@ -51,6 +54,8 @@
     <key>com.apple.security.files.downloads.read-write</key>
     <true/>
     <key>com.apple.security.files.bookmarks.app-scope</key>
+    <true/>
+    <key>com.apple.security.print</key>
     <true/>
     <key>com.apple.security.network.client</key>
     <true/>

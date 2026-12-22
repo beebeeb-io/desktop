@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{SaveAnswer, ControlHandler, ControlServer, Platform, PlatformError, ServeError, TrayHandler, TrayIcon};
+use super::{PrintAnswer, PrintJob, SaveAnswer, ControlHandler, ControlServer, Platform, PlatformError, ServeError, TrayHandler, TrayIcon};
 use crate::shell::control::Request;
 use crate::shell::identity::AppIdentity;
 use crate::shell::instance::Delivery;
@@ -36,6 +36,12 @@ pub struct FakePlatform {
     pub save_asks: Mutex<Vec<(String, std::path::PathBuf)>>,
     /// Every file `share_file` was asked to share, in order.
     pub shared: Mutex<Vec<std::path::PathBuf>>,
+    /// Every job `print_key_sheet` was given, in order.
+    pub prints: Mutex<Vec<Arc<PrintJob>>>,
+    /// While true the print panel stays up, until the job is stopped. Tests flip it.
+    pub print_open: AtomicBool,
+    /// When true the print panel cannot open.
+    pub print_fails: AtomicBool,
     /// What `idle_for` answers: how long the PC has had no input. Tests set it.
     pub idle: Mutex<Option<Duration>>,
     /// What `take_packet_text` answers next: the text a remote desktop typed as Unicode packets. Tests set it.
@@ -64,6 +70,9 @@ impl Default for FakePlatform {
             saves: Mutex::default(),
             save_asks: Mutex::default(),
             shared: Mutex::default(),
+            prints: Mutex::default(),
+            print_open: AtomicBool::new(false),
+            print_fails: AtomicBool::new(false),
             idle: Mutex::new(Some(Duration::ZERO)),
             packet_text: Mutex::default(),
             ask_answers: Mutex::default(),
@@ -183,6 +192,21 @@ impl Platform for FakePlatform {
         }
         self.save_asks.lock().unwrap().push((suggested_name.to_string(), start));
         self.saves.lock().unwrap().pop_front().unwrap_or(SaveAnswer::Cancelled)
+    }
+
+    fn can_print_key_sheet(&self) -> bool {
+        !self.unbuilt
+    }
+
+    fn print_key_sheet(&self, _window: Option<rune::WindowHandle>, job: &Arc<PrintJob>) -> PrintAnswer {
+        self.prints.lock().unwrap().push(job.clone());
+        if self.print_fails.load(Ordering::SeqCst) {
+            return PrintAnswer::Failed;
+        }
+        while self.print_open.load(Ordering::SeqCst) && !job.stopped() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        PrintAnswer::Closed
     }
 
     fn share_file(&self, _window: Option<&rune::WindowHandle>, path: &std::path::Path) -> Result<(), PlatformError> {
