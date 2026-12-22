@@ -295,6 +295,8 @@ pub struct ScanMemo {
     pub(super) retry: std::collections::HashSet<PathBuf>,
     /// dc-166: the last pass left work only a full walk finds (the per-pass upload cap, a folder not scaffolded yet).
     pub(super) owe_full: bool,
+    /// 0.9.4: a full walk began before the account's list was in: one more is owed once it is, not every tick until then.
+    pub(super) owe_listed: bool,
     /// dc-166: the enabled backup folders the last pass saw; a change (a folder enabled again) walks everything.
     pub(super) backup_keys: Option<std::collections::HashSet<String>>,
     /// 0.9.4: the folders whose placeholder was asked which folder it is: the listing's file id, and the row at the
@@ -437,11 +439,13 @@ pub fn scan_tick(
     use super::change_feed::Changes;
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
+    let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
     // An item with no entry waits for one full walk (R17). Not while a rename that was found cannot be sent yet: that walk
     // would settle nothing, and the wait can be long.
     let full = backstop
         || memo.owe_full
+        || (memo.owe_listed && list_is_in())
         || (bridge.any_without_entry() && !bridge.any_renamed_here())
         || changes == Changes::Unknown
         || backup_keys_changed(bridge, memo);

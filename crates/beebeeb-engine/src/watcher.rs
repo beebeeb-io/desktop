@@ -177,6 +177,7 @@ pub(crate) fn run_scan(
     }
     if only.is_none() {
         memo.owe_full = false;
+        memo.owe_listed = false;
         memo.retry.clear();
     }
     // 0.9.4: whether the account's list was in as this pass began. Until then no entry on disk has a row to be judged by,
@@ -420,7 +421,7 @@ pub(crate) fn run_scan(
 }
 
 /// 0.9.4: whether a full walk that ended says where every entry is: it left nothing for a next one, so what it did not
-/// find is not there. `listed`: the account's list was in as it began; else the walk is made again. `read_all`: it read
+/// find is not there. `listed`: the account's list was in as it began; else the walk is made again once it is. `read_all`: it read
 /// every folder.
 ///
 /// One it could not read may hold an entry, so the walk is made again, [`UNREAD_WALKS_AGAIN`] times at most. After that
@@ -436,8 +437,8 @@ fn walk_is_complete(
     listed: bool,
     read_all: bool,
 ) -> bool {
-    memo.owe_full |= !listed;
-    if memo.owe_full || bridge.is_stopping() || !sync_root.is_dir() {
+    memo.owe_listed = !listed;
+    if !listed || memo.owe_full || bridge.is_stopping() || !sync_root.is_dir() {
         return false;
     }
     if read_all {
