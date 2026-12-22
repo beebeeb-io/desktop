@@ -31,7 +31,7 @@ use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine, LocalStateRefused};
 use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
-use crate::engine_bridge::{EngineBridge, PlaceSeen, entry_place, is_items_own};
+use crate::engine_bridge::{EngineBridge, PlaceSeen, entry_place, is_items_own, try_entry_place};
 use crate::state_db::FileStatus;
 
 #[cfg(test)]
@@ -409,7 +409,9 @@ impl<C: CredentialStores> Engine<C> {
             // Where its entry is, and only while that is this item's: never a copy of another item.
             let path = state
                 .with(|db| {
-                    entry_place(db, &root, file_id, &entry.path).filter(|place| is_items_own(db, place, file_id))
+                    try_entry_place(db, &root, file_id, &entry.path)
+                        .ok()
+                        .filter(|place| is_items_own(db, place, file_id))
                 })
                 .map_err(local::<ResolveRefused>)?
                 .ok_or(ResolveRefused::Failed)?;
