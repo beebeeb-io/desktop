@@ -697,6 +697,16 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     if s.shell.wiring.main.as_ref().is_some_and(|main| !main.is_visible()) {
         crate::frames::account::window_hidden(s);
     }
+    // A Mac: a hidden app (Cmd+H) and a minimised window keep a "visible" window, so the system's notices say so.
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(main) = s.shell.wiring.main.clone() {
+            super::platform::macos_put_away::watch(move || main.wake());
+        }
+        if super::platform::macos_put_away::take() {
+            crate::frames::account::window_hidden(s);
+        }
+    }
     changed |= crate::frames::account::poll(s, tx);
     // Trash: a gate or account change drops its names; the section opening reads the list; answers come in.
     changed |= crate::frames::trash::poll(s, tx);
@@ -997,16 +1007,24 @@ fn save_phrase(s: &mut State) {
     let Some(text) = s.signin.as_ref().and_then(crate::frames::signin::Ui::phrase_text) else {
         return;
     };
-    save_words(s, text);
+    save_words(s, text, || true);
+}
+
+/// Settings' Master key page: the words are written only if, when the save panel closes, the session is still the
+/// one the button was pressed in (no lock or sign-out in between).
+pub(crate) fn save_account_words(s: &mut State, text: zeroize::Zeroizing<String>) {
+    let actions = s.shell.actions.clone();
+    let (turn, open) = (actions.session_turn(), actions.screen_open());
+    save_words(s, text, move || actions.session_turn() == turn && actions.screen_open() == open);
 }
 
 /// The save of the twelve words, for sign-up and for Settings' Master key page.
-pub(crate) fn save_words(s: &mut State, text: zeroize::Zeroizing<String>) {
+fn save_words(s: &mut State, text: zeroize::Zeroizing<String>, still: impl FnOnce() -> bool + Send + 'static) {
     let platform = s.shell.platform();
     // The save panel BLOCKS until it is closed: on a worker of its own, as the viewer's save does
     // (`viewer_save`), never on the window's thread.
     let worker = std::thread::Builder::new().name("save-secret".into()).spawn(move || {
-        match super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text) {
+        match super::secret_save::save_text(&*platform, "beebeeb-master-key.txt", text, still) {
             Ok(None) => {}
             Ok(Some(path)) => {
                 let said = format!("Saved to {}", path.display());

@@ -240,7 +240,10 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                         }
                     }
                     if of == now && matches!(answer, KeyAnswer::Refused(KeyProblem::NotStored)) {
-                        self.master_key.state = Some((of.clone(), KeyState::Missing));
+                        // No words came back. The check says why (none stored, hidden, no answer); the row keeps
+                        // what it shows until then.
+                        self.master_key.checking = None;
+                        self.key_check();
                     }
                     if self.master_key.wanted == Some(number) && of == now {
                         self.master_key.wanted = None;

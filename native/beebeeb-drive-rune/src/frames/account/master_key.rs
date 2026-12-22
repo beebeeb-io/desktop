@@ -393,7 +393,7 @@ pub(super) fn shown(f: &Form, can_print: bool, t: &Theme) -> El {
                 .as_ref()
                 .map(|w| Zeroizing::new(format!("{}\n", w.expose())));
             if let Some(text) = text {
-                crate::shell::host::save_words(s, text);
+                crate::shell::host::save_account_words(s, text);
             }
         }));
     if can_print {

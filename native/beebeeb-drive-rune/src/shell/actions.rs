@@ -143,6 +143,11 @@ pub trait EngineActions: Send + Sync {
     fn screen_lock_holds(&self) -> bool {
         false
     }
+    /// The engine's session turn: it moves at every sign-in, unlock, lock and sign-out. Asked from workers too: in
+    /// memory, never waits.
+    fn session_turn(&self) -> Option<beebeeb_engine::account::SessionGeneration> {
+        None
+    }
     /// A session showed up (a start with one, a sign-in): say what the app lock decided for it in the log (item 7a,
     /// the real-app lane). Reads, never writes, never waits. Default: nothing.
     fn log_app_lock(&self) {}
@@ -196,6 +201,10 @@ pub trait ShellActions: Send + Sync {
     /// See [`EngineActions::choose_another_sync_folder`].
     fn choose_another_sync_folder(&self) -> Result<(), ActionError> {
         Err(ActionError::NotBuilt("choose another sync folder"))
+    }
+    /// See [`EngineActions::session_turn`].
+    fn session_turn(&self) -> Option<beebeeb_engine::account::SessionGeneration> {
+        None
     }
     /// See [`EngineActions::away_job`].
     fn away_job(&self, _seen: Away) -> Option<AwayJob> {
@@ -297,6 +306,9 @@ impl ShellActions for HostActions {
     }
     fn screen_open(&self) -> bool {
         self.engine.screen_open()
+    }
+    fn session_turn(&self) -> Option<beebeeb_engine::account::SessionGeneration> {
+        self.engine.session_turn()
     }
     fn screen_lock_holds(&self) -> bool {
         self.engine.screen_lock_holds()

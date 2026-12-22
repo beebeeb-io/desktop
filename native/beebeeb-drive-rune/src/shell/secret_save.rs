@@ -15,12 +15,21 @@ pub const NOT_SAVED: &str = "The file could not be saved there";
 
 /// Asks `platform` for a place for `name` and writes `text` there. `Ok(None)`: the person closed the panel.
 /// `Ok(Some(path))`: written, whole. The path is the person's own: show it, never log it.
-pub fn save_text(platform: &dyn Platform, name: &str, text: Zeroizing<String>) -> Result<Option<PathBuf>, String> {
+/// `still` is asked once the panel closed: `false` drops the text, nothing is written (`Ok(None)`).
+pub fn save_text(
+    platform: &dyn Platform,
+    name: &str,
+    text: Zeroizing<String>,
+    still: impl FnOnce() -> bool,
+) -> Result<Option<PathBuf>, String> {
     let dest = match platform.pick_save_path(name, super::viewer_save::start_folder()) {
         SaveAnswer::Chosen(dest) => dest,
         SaveAnswer::Cancelled => return Ok(None),
         SaveAnswer::Failed => return Err(NOT_SAVED.into()),
     };
+    if !still() {
+        return Ok(None);
+    }
     write_private(&dest, text.as_bytes()).map_err(|()| NOT_SAVED.to_string())?;
     Ok(Some(dest))
 }

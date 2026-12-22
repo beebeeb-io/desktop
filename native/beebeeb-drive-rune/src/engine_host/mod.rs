@@ -985,6 +985,10 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         away::screen_open(&self.engine)
     }
 
+    fn session_turn(&self) -> Option<beebeeb_engine::account::SessionGeneration> {
+        Some(self.engine.session_turn())
+    }
+
     fn screen_lock_holds(&self) -> bool {
         away::holds_across_screen_lock(&self.engine)
     }

@@ -275,7 +275,7 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
             {
                 let text = zeroize::Zeroizing::new(codes_text(&s.account.form));
                 let platform = s.shell.platform();
-                match crate::shell::secret_save::save_text(&*platform, "beebeeb-backup-codes.txt", text) {
+                match crate::shell::secret_save::save_text(&*platform, "beebeeb-backup-codes.txt", text, || true) {
                     Ok(Some(path)) => s.account.form.saved = Some(Ok(path.display().to_string())),
                     Ok(None) => {}
                     Err(why) => s.account.form.saved = Some(Err(why)),

@@ -33,6 +33,8 @@ pub(crate) mod macos_open_url;
 pub(crate) mod macos_panels;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_preview;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_put_away;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
