@@ -427,6 +427,8 @@ async fn a_move_into_the_tree_that_got_through_goes_back() {
     let (bridge, listener) = counting_bridge(dir.path());
     flagged_root(&bridge, FileStatus::CloudOnly);
     let report = "0b5ec0de-0000-4000-8000-0000000000aa";
+    // Its folder is an item too: a rename in a folder that is none waits for it.
+    live_row(&bridge, "0b5ec0de-0000-4000-8000-0000000000ad", "Docs", ItemKind::Folder);
     live_row(&bridge, report, "Docs/report.pdf", ItemKind::File);
     let (source, target) = (
         sync_root.join("Docs").join("report.pdf"),
