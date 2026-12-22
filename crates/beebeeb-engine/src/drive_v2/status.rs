@@ -208,11 +208,14 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
-        "storage_full" | "quota" => "Not enough space in your Beebeeb.",
+        "storage_full" | "quota" => "Not enough space in your Beebeeb. Nothing was lost.",
         "account_refused" => {
             "Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost."
         }
-        "permission" => parked_words(Some("permission_denied"), &[]),
+        // Also a new folder, a rename, a move or a delete: never "this file".
+        "permission" => {
+            concat!("Not sent: this account can no longer change this item in Beebeeb. Your change stays on ", device_word!(), ". Nothing was lost.")
+        }
         "locked" => "It didn’t sync. Nothing was lost.",
         "signed_out" | "auth" => "Waiting for you to sign in.",
         "waiting_for_folder" => "Waiting for its folder to upload.",

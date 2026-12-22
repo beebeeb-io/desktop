@@ -916,11 +916,7 @@ fn engine_start_clears_claims_and_releases_only_unreferenced_completed_payloads(
     let repair = db.engine_start_repair().unwrap();
 
     assert_eq!(repair.claims_cleared, 1);
-    // The release journal is macOS-only: elsewhere nothing is released at engine start.
-    #[cfg(target_os = "macos")]
     assert_eq!(repair.released_payloads, vec!["/staged/free".to_string()]);
-    #[cfg(not(target_os = "macos"))]
-    assert!(repair.released_payloads.is_empty(), "{:?}", repair.released_payloads);
     assert!(
         !db.record_attempt_claimed("u1", &stale.claim_id, 1, 0, None).unwrap(),
         "a claim from before the restart guards nothing"

@@ -3,12 +3,12 @@
 //!
 //! - The network, a server error (5xx, 408, 425, 429) and a busy or locked database: tried again on the normal backoff,
 //!   and it never uses up a try.
-//! - The account cannot take the change now (a full plan, 413 or 507, a billing or a limit refusal): the person cures it
-//!   outside this app, so it is tried again with a wait that grows to an hour, never paused and never given up.
+//! - The account cannot take the change now (a full plan, 507, a billing or a limit refusal; a 413 only when its code
+//!   says so, any other is about the upload itself): the person cures it outside this app, so it is tried again with a wait that grows to an hour, never paused and never given up.
 //! - Everything else keeps its rule: a session that ended pauses until the sign-in, a refusal of permission pauses, any
 //!   other answer uses up a try.
 //!
-//! [`RefusalBrake`] keeps a full account cheap: thousands of queued uploads would each ask, and each be refused.
+//! [`RefusalBrake`] keeps a full account cheap: thousands of refused uploads would each ask again, and be refused.
 
 use super::*;
 use crate::api_client::{AccountRefused, DesktopApiError, InitConflict, UploadRefusalCode, UploadRefused};
@@ -72,7 +72,7 @@ fn account_refusal(class: OperationFailureClass, error: &anyhow::Error) -> Optio
         });
     }
     match error_http_status(error) {
-        Some(413 | 507) => Some(WAITS_FOR_SPACE),
+        Some(507) => Some(WAITS_FOR_SPACE),
         Some(402) => Some(WAITS_FOR_ACCOUNT),
         _ => (class == OperationFailureClass::Quota).then_some(WAITS_FOR_SPACE),
     }
@@ -108,7 +108,10 @@ pub(super) fn kept_reason(
     text: String,
 ) -> String {
     match account_refusal(class, error) {
-        Some(word) if stage == AttemptState::AccountRefused => word.to_string(),
+        // A File Provider write waits by its own rule, and says why with the same word.
+        Some(word) if matches!(stage, AttemptState::AccountRefused | AttemptState::FinderWriteTransient) => {
+            word.to_string()
+        }
         _ => text,
     }
 }
@@ -137,12 +140,13 @@ fn refused_wait_seconds(before: i64, attempts: i64) -> i64 {
     30_i64.saturating_mul(2_i64.saturating_pow(doublings)).min(LONGEST_WAIT_SECS)
 }
 
-/// How many uploads and new folders the account may refuse before the others stop asking for a moment.
+/// How many uploads and new folders the account may refuse before the refused ones stop asking for a moment.
 const REFUSALS_IN_A_ROW: u32 = 8;
 const REFUSED_PAUSE: Duration = Duration::from_secs(60);
 
-/// After [`REFUSALS_IN_A_ROW`] refusals by the account with nothing taken in between, no upload or new folder is sent
-/// for [`REFUSED_PAUSE`]. More than one is let through, so a small file that still fits is reached behind large ones.
+/// After [`REFUSALS_IN_A_ROW`] refusals by the account with nothing taken in between, no upload or new folder that failed
+/// before is sent again for [`REFUSED_PAUSE`]. One never tried always asks once (the queue step sees to it), so a small
+/// file that still fits is not held behind large ones.
 /// A trash, a rename and a move are always sent: a trash is what frees space. In memory only.
 #[derive(Debug, Default)]
 pub(super) struct RefusalBrake(std::sync::Mutex<(u32, Option<Instant>)>);
@@ -159,7 +163,7 @@ impl RefusalBrake {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether a change of `kind` waits now. It stays due, and no try is counted.
+    /// Whether a change of `kind` that failed before waits now. It stays due, and no try is counted.
     pub(super) fn holds(&self, kind: &OperationKind) -> bool {
         Self::is_for(kind) && self.state().1.is_some_and(|until| Instant::now() < until)
     }

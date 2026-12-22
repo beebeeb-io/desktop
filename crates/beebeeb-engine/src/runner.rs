@@ -293,12 +293,10 @@ async fn run(
     // LD-0113 §6.3: what this device backs up now (the device folder from the state DB's resolved layout), before
     // the engine bridge is registered for the delete and rename callbacks to ask.
     crate::backup_protect::refresh_own_backups(identity, &db);
-    // No runner survives a restart: clear every queue claim. On macOS, also remove
-    // the staged copies the queue released and nothing references any more
-    // (spec §8.7 S3, S6).
+    // No runner survives a restart: clear every queue claim, and remove the staged
+    // copies the queue released and nothing references any more (spec §8.7 S3, S6).
     match db.engine_start_repair() {
         Ok(repair) => {
-            #[cfg(target_os = "macos")]
             crate::staged_payload::remove_released(&db, &repair.released_payloads);
             if repair.claims_cleared > 0 || !repair.released_payloads.is_empty() {
                 tracing::info!(

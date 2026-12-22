@@ -141,7 +141,8 @@ pub struct UnsentPage {
 
 /// The rows, one per change, as `unsent(id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts,
 /// next_retry_at, error_class, claimed)`. `grp` is `paused:<reason>` for a paused row (the label is applied in Rust, as the summary
-/// applies it). `rank` orders what needs the person first: held and given up, then waiting for a folder, then waiting.
+/// applies it). The list orders what needs the person first: held and given up, then what waits for the account (many at
+/// once when it is full), then waiting for a folder, then waiting.
 #[cfg(not(target_os = "macos"))]
 fn unsent_sql(tail: &str) -> String {
     unsent_sql_with(
@@ -226,8 +227,9 @@ impl StateDb {
                 "SELECT id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
                         error_class, claimed
                  FROM unsent
-                 ORDER BY CASE grp WHEN 'waiting' THEN 2 WHEN 'waiting_for_folder' THEN 1
-                                   WHEN 'paused:waiting_for_folder' THEN 1 ELSE 0 END,
+                 ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'waiting_for_folder' THEN 2
+                                   WHEN 'paused:waiting_for_folder' THEN 2
+                                   WHEN 'quota' THEN 1 WHEN 'account_refused' THEN 1 ELSE 0 END,
                           queued_at, id
                  LIMIT ?1 OFFSET ?2",
             ))?;

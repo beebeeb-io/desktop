@@ -327,7 +327,8 @@ fn change_row(i: usize, change: &Change, retry_no: usize, count: usize, t: &Them
         )
         .grow(1.0)
         .min_w(0.0)
-        .truncate(),
+        .truncate()
+        .help_when_truncated(line.clone()),
         row()
             .key("device-cell")
             .w(150.0)

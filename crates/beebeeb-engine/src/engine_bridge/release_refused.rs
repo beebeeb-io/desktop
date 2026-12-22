@@ -2,8 +2,9 @@
 //! full plan, a refusal, a locked database, 25 failed tries) are sent again. A delete, rename or move it stopped is NOT:
 //! what the person wanted then may not be what they want now, so those stay listed under "Not sent".
 //!
-//! It runs before the first tick, so the reconcile pass sees every change it released before one is sent. Nothing is
-//! sent here: a change is made due, and an edit still goes up over the version it was made on.
+//! It runs before the first tick and asks for a reconcile pass, and the queue sends nothing until one has committed: a
+//! released create may be one the server has already, which only that pass sees. Nothing is sent here: a change is made
+//! due, and an edit still goes up over the version it was made on.
 
 use super::*;
 
@@ -33,9 +34,16 @@ impl EngineBridge {
     /// goes on with what is left. A change queued under a vault key that was replaced since is held as every other
     /// such change is, never sent.
     pub fn release_what_an_older_version_stopped(&self, now: i64) -> Result<Option<usize>, EngineError> {
-        if self.db.old_stops_released()? {
+        let done = self.db.old_stops_released();
+        if matches!(done, Ok(true)) {
             return Ok(None);
         }
+        // Asked for before anything is released, and whatever comes of it: an earlier start may have released some
+        // before it was cut. An empty queue has nothing a pass could stop.
+        if self.db.queued_or_staged_count().map_or(true, |waiting| waiting > 0) {
+            self.resume.pass_wanted.fetch_add(1, Ordering::SeqCst);
+        }
+        done?;
         let mut released = 0;
         let mut after = i64::MIN;
         loop {
