@@ -109,12 +109,14 @@ pub fn scene(s: &mut State, frame: &'static str) {
 
 /// What arrived since the last frame (the speed test's steps). The shell calls it at the start
 /// of every frame; while a test runs it asks for another frame, so the steps show without a press.
+/// `true` only while Settings is on screen: the figures are read behind the window after every sync, and only Settings
+/// draws them (it draws what is held when it opens).
 pub fn poll(s: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
     let (changed, more) = s.settings.drive.pump(seconds);
     if more {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
-    changed
+    changed && matches!(s.shell.app.screen(), crate::shell::app::Screen::Settings(_))
 }
 
 /// The index of a direction's limit among the presets. `None`: a limit an older version saved that is not a
