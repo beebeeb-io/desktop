@@ -676,7 +676,12 @@ pub(super) fn apply_metadata_file_row(
         if let Some(previous) = existing.as_ref() {
             db.put_unknown_orphan(&db.disk_path_of(file_id, &previous.path)?, file_id, true)?;
         }
-        db.put_unknown_orphan(&db.disk_path_at(&entry.path)?, file_id, true)?;
+        // By its folder: the path itself is this item's now, whose line would give the old place again.
+        let new_place = match entry.path.rsplit_once('/') {
+            Some((folder, leaf)) if !folder.is_empty() => format!("{}/{leaf}", db.disk_path_at(folder)?),
+            _ => entry.path.clone(),
+        };
+        db.put_unknown_orphan(&new_place, file_id, true)?;
     }
     Ok(Some(entry))
 }

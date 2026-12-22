@@ -1249,6 +1249,7 @@ fn regression_1640_an_unchanged_file_is_not_hashed_again() {
 /// Review-151d P3-6 (review P3-4 corrected): a landing that cannot hash the copy it sent records
 /// no agreed content: the file's content is mixed at the version that landed, so its bytes are a
 /// change on that version and are never agreed, also when they return to the previous bytes.
+/// Only a copy an older version staged still has to be read there: it has no recorded hash.
 #[tokio::test]
 async fn regression_1640_a_landing_that_cannot_hash_the_sent_copy_is_never_agreed() {
     let master_key = [179u8; 32];
@@ -1262,6 +1263,7 @@ async fn regression_1640_a_landing_that_cannot_hash_the_sent_copy_is_never_agree
         .payload_path
         .clone()
         .unwrap();
+    bridge.db.test_execute("UPDATE staged_payloads SET sha256 = NULL").unwrap();
     bridge.seams.arm("landing:after_complete", move || {
         std::fs::remove_file(&payload).unwrap();
     });
