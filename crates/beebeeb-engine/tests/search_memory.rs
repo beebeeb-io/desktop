@@ -9,11 +9,15 @@
 //! an optimised build) checks it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
-use beebeeb_engine::desktop_search::IncrementalLocalIndex;
-use beebeeb_engine::drive_v2::model_shell;
+use beebeeb_core::search_index::EncryptedShard;
+use beebeeb_engine::api_client::SearchShardRef;
+use beebeeb_engine::desktop_search::{IncrementalLocalIndex, SearchShardStore, SearchSyncState};
+use beebeeb_engine::drive_v2::{model, model_shell};
 use beebeeb_engine::state_db::StateDb;
 
 struct Counting;
@@ -143,6 +147,35 @@ fn seed(path: &std::path::Path) {
     tx.commit().unwrap();
 }
 
+/// A server that keeps nothing: what a push holds is its own.
+struct Nowhere;
+
+type Answer<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
+
+impl SearchShardStore for Nowhere {
+    fn master_key_bytes(&self) -> [u8; 32] {
+        [7; 32]
+    }
+    fn fetch_manifest<'a>(&'a self) -> Answer<'a, Vec<SearchShardRef>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn get_shard<'a>(&'a self, _: u32, _: u32) -> Answer<'a, Option<Vec<u8>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn put_shard<'a>(&'a self, shard: EncryptedShard) -> Answer<'a, SearchShardRef> {
+        Box::pin(async move {
+            Ok(SearchShardRef {
+                bucket: shard.bucket,
+                page: shard.page,
+                version: 1,
+            })
+        })
+    }
+    fn delete_shard<'a>(&'a self, _: u32, _: u32) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 #[test]
 fn the_search_index_of_a_large_library_does_not_live_in_memory() {
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -184,6 +217,29 @@ fn the_search_index_of_a_large_library_does_not_live_in_memory() {
         searches.push((query, cost));
     }
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (summary, pushed) = measured("first push", || {
+        runtime
+            .block_on(SearchSyncState::new().sync_if_due(&db, &index, &Nowhere))
+            .expect("a push is due")
+            .unwrap()
+    });
+    assert!(summary.put_count >= 64, "{summary:?}");
+
+    // For comparison, not the index's: what a read of every row costs its caller.
+    measured("every row, list_files", || db.list_files().unwrap().len());
+    measured("every row, file_overview_rows", || {
+        db.file_overview_rows().unwrap().len()
+    });
+    measured("every row, list_tree_rows", || db.list_tree_rows().unwrap().len());
+    measured("every row, available_offline_count", || {
+        model::available_offline_count(&db)
+    });
+    measured("every row, storage_split", || model::storage_split(&db).unwrap());
+
     let within = |what: &str, bytes: isize, most: f64| {
         let mb = bytes as f64 / MB;
         assert!(mb < most, "{what}: {mb:.1} MB, at most {most} MB");
@@ -200,6 +256,7 @@ fn the_search_index_of_a_large_library_does_not_live_in_memory() {
         first.live_bytes + renamed.peak_bytes,
         120.0,
     );
+    within("peak of a first push", first.live_bytes + pushed.peak_bytes, 120.0);
     for (query, cost) in searches {
         within(&format!("peak of the quick search {query:?}"), cost.peak_bytes, 120.0);
         if std::env::var_os("BB_SEARCH_SPEED").is_some() {

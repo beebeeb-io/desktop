@@ -1152,11 +1152,19 @@ fn a_sign_out_in_the_middle_of_a_push_takes_nothing_off_the_server() {
     names.iter_mut().for_each(|(_, name)| name.push_str(".bak"));
     apply(&mut index, &db, records(&names));
     // A bulk change is held until the index has been still: the first tick sees it, the next one pushes it.
-    assert!(device.run(&rt, &db, &index, &store, 1, Duration::from_secs(60)).is_empty(), "setup: held");
+    assert!(
+        device
+            .run(&rt, &db, &index, &store, 1, Duration::from_secs(60))
+            .is_empty(),
+        "setup: held"
+    );
     clock.advance(Duration::from_secs(60));
     let pass = rt.block_on(device.state.sync_if_due(&db, &index, &SignsOut(&store, &db)));
     assert!(pass.is_some(), "setup: a pass was due");
-    assert!(db.list_files().unwrap().is_empty(), "setup: the sign-out came during the pass");
+    assert!(
+        db.list_files().unwrap().is_empty(),
+        "setup: the sign-out came during the pass"
+    );
     assert_eq!(store.count("DELETE"), 0);
     assert_eq!(store.count("PUT"), puts);
     assert_same_pages(&opened_on(&store), &before, "after the sign-out");
