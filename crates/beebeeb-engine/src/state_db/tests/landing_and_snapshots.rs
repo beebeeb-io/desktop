@@ -462,6 +462,8 @@ fn task_2204_a_landing_keeps_a_renamed_row_s_path_and_journal() {
         .unwrap_or_else(|| default_contract("provisional"));
     contract.parent_id = Some("docs-folder".into());
     db.set_file_contract_state(&contract).unwrap();
+    // The rename took its entry along (`enqueue_local_rename`).
+    db.forget_moved_place("provisional").unwrap();
     db.0.lock()
         .unwrap()
         .execute_batch(
