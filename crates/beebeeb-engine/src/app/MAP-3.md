@@ -6,6 +6,9 @@ Modules 69–105, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `photos_api.rs` | Photos and thumbnails, for a host without a UI toolkit (the native Photos window and every grid of thumbnails): the photos and videos of the | — |
+| `photos_api_tests.rs` | The photo library and thumbnails at the engine (`Engine::photos_library`, `Engine::thumbnail_pixels_for`, `Engine::media_facts_for`, `Engine | — |
+| `pins_api.rs` | Pinned folders for a host (the sidebar's "Pinned" section): the account's `pinned_folders` preference, the one the web app keeps, read and w | — |
 | `plan_gate.rs` | The No plan gate's memory: what the server last said about the plan, for the session in memory. | — |
 | `preview_grade_api.rs` | The engine's calls for the per-photo preview check (dm-155): which photos' stored previews were made under a lower setting than the account' | — |
 | `preview_grade_api_tests.rs` | dm-155: the grade table, and a stored preview served from the store the second time. | — |
@@ -40,6 +43,3 @@ Modules 69–105, sorted by path.
 | `state_owner.rs` | Is the local state on this computer the signed-in account's? | — |
 | `state_owner_tests.rs` | `owned_by` (and the handle's refusal while signed out) against a real state database in a folder of the test's own: the owner the engine sta | — |
 | `step_hold.rs` | A test's hold of the engine's step lock (`transition`, private to `app`): a test that must see what a step does while it WAITS for that lock | — |
-| `storage_usage_api.rs` | Storage use and quota from the server, for the engine handle. | — |
-| `support_bundle_api.rs` | The support bundle (Settings > General > Diagnostics > Export, DW-0790b): a file the person can read before they send it, saved in their Dow | — |
-| `support_bundle_api_tests.rs` | `Engine::export_support_bundle_into` end to end: a signed-in handle, a state database of the test's own with a queued upload that failed, a | — |

@@ -25,6 +25,6 @@ Modules 42–63, sorted by path.
 | `table.rs` | A CSV or TSV as a table (DW-1514): the first row as the columns' names, numbers right-aligned in tabular figures, one cell selected (outline | — |
 | `tests.rs` | Tests of the open-file group: every built frame's words, the keyboard, names and roles, what each control asks of the source or the shell, a | — |
 | `text.rs` | Text and code (DW-1512, DW-1527): the file in JetBrains Mono with line numbers, each run in the ink the source gave it; and the toolbar cont | — |
-| `unsaved_guard.rs` | The one unsaved-changes question for every path that ends an open editor: the sign-outs (Security's, all apps, the no-plan gate's) and the q | — |
+| `unsaved_guard.rs` | The one unsaved-changes question for every path that ends an open editor: the sign-outs (Security's, all apps, the no-plan gate's), the upda | — |
 | `unsupported.rs` | The page for a file this app cannot show: a kind with no viewer, a player that refused, an office helper that cannot run here. | — |
 | `video.rs` | A video in Beebeeb's player (decision D-MED-6: a video opened from a list plays here; the board has no frame for it yet, one is requested; d | OPEN_DEFAULT, OPEN_ELSEWHERE |

@@ -7,6 +7,7 @@ Modules 35–68, sorted by path.
 | Module | Purpose | Public API |
 |---|---|---|
 | `files_facts_api_tests.rs` | `Engine::files_facts` with the engine's own parts: a real handle, a session put in memory as a sign-in and an unlock leave it, and a state d | — |
+| `found_files.rs` | S14: files a new install finds in its sync folder. | — |
 | `guide_mark.rs` | The first-time guide's "done" mark, as a shell reaches it: for the session's own account and no other. | — |
 | `guide_mark_tests.rs` | The first-time guide's mark at the engine: whose it is, what a sign-out, another account, a reset and a session change do to it. | — |
 | `kept_api.rs` | What this PC keeps (Available offline), for a host without a UI toolkit (the native This PC section and Keep on this PC). | — |
@@ -16,6 +17,7 @@ Modules 35–68, sorted by path.
 | `lock_api_tests.rs` | The choke point of a person's call (`Engine::person_session`) and the census that keeps it the only one. | — |
 | `lock_password_api.rs` | The screen lock's password path: the wrong-try accounting, the server's grant-nothing password proof for the current session, and the local | AppLockDevice, AppLockProof (2), AppLockRefused (8), AppLockSource (3), Away (3), AwayAnswer (2), LockAfter (4) |
 | `lock_password_api_tests.rs` | The screen lock's password path at the engine, against the local fake API: core's counted tries, the server's grant-nothing password proof ( | — |
+| `lost_folder_keep.rs` | M11: the changes a lost sync folder's database still had to send. | — |
 | `new_file_api.rs` | New file, listed at once (w36): the file `file_ops::create_file` made is given its row and its upload now, under the signed-in session, not | — |
 | `office_edit_api.rs` | Save an Office document the editor made, for the native Office window: the helper's bytes become the file's next version, a copy next to it | — |
 | `office_edit_api_tests.rs` | An Office save at the engine (`office_edit_api.rs`), against the local state alone: the closed loopback port means sync does not run, so eve | — |
@@ -25,6 +27,7 @@ Modules 35–68, sorted by path.
 | `office_session_end_tests.rs` | Tests of the session-end hook (a file of their own: the lock census does not read `_tests.rs`). | — |
 | `owed_online.rs` | The network coming back pays what the engine owes the server (LD-0028). | — |
 | `own_data_start.rs` | Task 2267 in the engine ("Unowned local data on a Windows PC" and "Found while paused"). | — |
+| `own_data_start_backup_owner_tests.rs` | S13: a folder backup's switch, a chosen folder and the answer about a folder OneDrive moved belong to the account that turned them on. | — |
 | `own_data_start_race_tests.rs` | Row S4 race (plan40, after CP3), at the engine: a stop (a Lock, a sign-out, the close of a session the server ended, the strong unlock's rep | — |
 | `own_data_start_stop_tests.rs` | Row fx-stop-timeout (plan40, after CP3), at the engine: a stop (a Lock, a sign-out) whose ownership proof is held in a write that does not y | — |
 | `own_data_start_switch_tests.rs` | w26-account-switch (v5 bug 6), at the engine: account A signed out of this PC (its local data stays, bound to it, as a sign-out keeps it) an | — |
@@ -37,6 +40,3 @@ Modules 35–68, sorted by path.
 | `passkeys_api_tests.rs` | The passkey calls on a real handle against the engine's fake account on loopback, with the passkey routes answered here in the server's shap | — |
 | `photo_previews_api.rs` | Photo previews for a host (the Settings pane Thumbnails and previews, and first-run step 4): the account's preview setting ([`Engine::photo_ | — |
 | `photo_previews_api_tests.rs` | The preview run and the setting at the engine (`Engine::make_previews_for`, `Engine::photo_previews_for`, `Engine::set_photo_previews_for`, | — |
-| `photos_api.rs` | Photos and thumbnails, for a host without a UI toolkit (the native Photos window and every grid of thumbnails): the photos and videos of the | — |
-| `photos_api_tests.rs` | The photo library and thumbnails at the engine (`Engine::photos_library`, `Engine::thumbnail_pixels_for`, `Engine::media_facts_for`, `Engine | — |
-| `pins_api.rs` | Pinned folders for a host (the sidebar's "Pinned" section): the account's `pinned_folders` preference, the one the web app keeps, read and w | — |

@@ -14,10 +14,11 @@ Modules 33–69, sorted by path.
 | `finder_show.rs` | Whether a Mac may ask for an item's Finder location: only for one of the person's own rows. | — |
 | `first_list_retry.rs` | The account's first file list, when it did not come: how soon it is asked for again, and what a person's Try again does about it (fix-all 2, | — |
 | `first_list_retry_tests.rs` | Fix-all 2, row 04-first-sync: the first file list that failed, how soon it is asked for again, and what Try again does. | — |
+| `follow_places.rs` | 0.9.4: the entry follows a rename or move made elsewhere. | — |
 | `found_while_paused.rs` | Task 2267: what the person decides about the changes Beebeeb found while sync was paused. | — |
 | `found_while_paused/tests.rs` | `found_while_paused` unit tests, split out of `found_while_paused.rs`. | — |
 | `free_up_space.rs` | Free up space: make unpinned local files online-only again. | free_up_space_unix |
-| `held_queue.rs` | Tasks 1888 + 2226 (spec `docs/superpowers/specs/2026-10-28-1888-2226-reconcile-then-resume-design.md`, workspace): the reconcile pass over t | Counts (21), NEEDS_REVIEW, Op (8), Options (2), Row (6), Unit (3), is_parent_404, same_leaf, PresendBlock (2), plan, presend_block |
+| `held_queue.rs` | Tasks 1888 + 2226 (spec `docs/superpowers/specs/2026-10-28-1888-2226-reconcile-then-resume-design.md`, workspace): the reconcile pass over t | Counts (21), NEEDS_REVIEW, Op (8), Options (2), Row (7), Unit (3), is_parent_404, same_leaf, PresendBlock (2), plan, presend_block |
 | `hexfmt.rs` | Lower-case hex for digests and 32-byte public keys: the one encoder and the one strict decoder the v2 modules share (`office_v2` checks a pi | — |
 | `host.rs` | The seam between the engine and the shell that shows it: what the engine tells the UI ([`EngineEvent`]) and what it asks of the program arou | — |
 | `identity.rs` | Which app this process is: the real Beebeeb, or the test build that is installed beside it. | — |
@@ -42,4 +43,3 @@ Modules 33–69, sorted by path.
 | `os_state_reconcile.rs` | Task 2240 slice 2: the Windows tick's placeholder reconcile, decided from directory listings. | — |
 | `os_words.rs` | OS words: the platform-specific nouns and shortcuts every sentence the app shows is built from. | — |
 | `os_words_tests.rs` | (no //! header) | — |
-| `own_data_proof.rs` | Task 2267 (P1): a Windows PC whose local data had no recorded owner, or an owner recorded only by an email the account no longer uses, refus | name_opens, Listing (2), Outcome (2), Probe (5), REQUIRED_PROOFS, Tally (10), Verdict (5), listing_from_status, eligible, listing_of, probe, verdict, … (+3 more) |
