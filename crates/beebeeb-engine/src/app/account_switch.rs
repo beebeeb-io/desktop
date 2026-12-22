@@ -76,7 +76,8 @@ const ITS_FOLDERS_STAY: &str = "its new folders stay";
 impl<C: CredentialStores> Engine<C> {
     /// Step 7's part, first (S13): a folder backup an older version switched on has no owner. It goes to the account
     /// the local data is bound to, unless another account was used on this PC and nothing shows this one turned it on
-    /// ([`Self::folders_of_no_certain_account`]); with no owner and no local data nobody can be told. Then it is off
+    /// ([`Self::folders_of_no_certain_account`]); with no owner and no local data it is the account's
+    /// that signed out of the older version last ([`Self::signed_out_last`]), or nobody can be told. Then it is off
     /// for everybody, and the Backups page says why. All before
     /// the binding records the session's account as the owner. Data whose owner cannot be told or compared keeps it
     /// unowned, backing up nothing: the binding refuses that start, or (an owner and a session both known by the same
@@ -103,6 +104,7 @@ impl<C: CredentialStores> Engine<C> {
             }
             Some(_) => return Ok(()),
             None if data.db.has_account_data().map_err(|_| super::SyncStartRefused::Other)? => return Ok(()),
+            None if self.signed_out_last(session) => (Some(session.clone()), true),
             None => (None, false),
         };
         let unsure = match &to {
@@ -154,6 +156,19 @@ impl<C: CredentialStores> Engine<C> {
                     Err(super::SyncStartRefused::Other)
                 }
             }
+        }
+    }
+
+    /// Whether `session` is the account that signed out of 0.8.25 last: that version wrote its email into the settings at
+    /// each sign-out, and this one never writes it. That sign-out emptied the local data, so nothing else says whose
+    /// the switches in the settings are.
+    fn signed_out_last(&self, session: &Identity) -> bool {
+        let last = DesktopConfig::load_for(self.identity)
+            .ok()
+            .and_then(|config| config.last_signed_in_email);
+        match (last.as_deref(), session.email.as_deref()) {
+            (Some(last), Some(now)) => session.user_id.is_some() && canonical_email(last) == canonical_email(now),
+            _ => false,
         }
     }
 

@@ -202,6 +202,13 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub backup_owner_unsure: std::collections::BTreeMap<String, Vec<String>>,
 
+    /// The owner tag of the account whose known-folder switches and answers the FILE also holds in the two fields 0.8.25
+    /// reads (`known_folder_backup`, `known_folder_source`), so going back to that version keeps the backups on
+    /// (`config/backup_accounts.rs`, "Going back"). 0.8.25 drops this key when it saves: a file without it was written
+    /// by an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_current: Option<String>,
+
     /// DW-0737/DW-0738: the folders the person chose to back up beside the six known folders, each with its core
     /// custom name and where it is on this PC. Whether each is backed up now is its key (`custom:<name>`) in
     /// `known_folder_backup`. Missing or empty: none (a file without the key reads and writes as before).
@@ -480,6 +487,7 @@ impl Default for DesktopConfig {
             known_folder_source: std::collections::BTreeMap::new(),
             backup_accounts: std::collections::BTreeMap::new(),
             backup_owner_unsure: std::collections::BTreeMap::new(),
+            backup_current: None,
             backup_chosen_folders: Vec::new(),
             known_folder_onboarding_seen: false,
             native_setup_done: None,
