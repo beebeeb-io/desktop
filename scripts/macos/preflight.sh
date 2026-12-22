@@ -17,6 +17,8 @@ ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1" >&2; FAIL=1; }
 chk() { local msg="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$msg"; else bad "$msg"; fi; }
 
+INSTALL="$APP/Contents/XPCServices/$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist" 2>/dev/null || true).update-install.xpc"
+
 BID="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist" 2>/dev/null || true)"
 
 # 1. Profiles
@@ -59,14 +61,21 @@ case "$BID" in io.beebeeb.app|io.beebeeb.app.test) ok "bundle identifier $BID" ;
 # 5/6. Signature
 chk "codesign extension (strict)" codesign --verify --strict "$APPEX"
 chk "codesign helper (strict)" codesign --verify --strict "$HELPER"
+chk "codesign install service (strict)" codesign --verify --strict "$INSTALL"
+# The install service replaces the app: it is the app's by name, carries the app's version and has no entitlement at
+# all (a sandbox would stop it; anything else is a right it does not need).
+[[ "$(plutil -extract CFBundleIdentifier raw "$INSTALL/Contents/Info.plist" 2>/dev/null)" == "$BID.update-install" ]] && ok "install service identifier" || bad "install service identifier"
+[[ "$(plutil -extract CFBundleShortVersionString raw "$INSTALL/Contents/Info.plist" 2>/dev/null)" == "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist" 2>/dev/null)" ]] && ok "install service version" || bad "install service version"
+if ent="$(codesign -d --entitlements - --xml "$INSTALL" 2>/dev/null)" && [[ -z "$ent" ]]; then ok "install service has no entitlements"; else bad "install service entitlements"; fi
 chk "codesign app (deep, strict)" codesign --verify --deep --strict "$APP"
 if [[ $LOCAL == 0 ]]; then
   security find-identity -v -p codesigning | grep -q 'Developer ID Application' && ok "Developer ID identity in keychain" || bad "no Developer ID Application identity"
-  for b in "$APPEX" "$HELPER" "$APP"; do
+  for b in "$APPEX" "$HELPER" "$INSTALL" "$APP"; do
     info="$(codesign -dvv "$b" 2>&1)"
     [[ "$info" == *"TeamIdentifier="* && "$info" != *"TeamIdentifier=not set"* ]] && ok "TeamIdentifier set: ${b##*/}" || bad "TeamIdentifier not set: ${b##*/}"
     [[ "$info" == *"flags=0x10000(runtime)"* ]] && ok "hardened runtime: ${b##*/}" || bad "no hardened runtime: ${b##*/}"
   done
+  [[ "$(codesign -dvv "$INSTALL" 2>&1)" == *"Timestamp="* ]] && ok "secure timestamp: install service" || bad "no secure timestamp: install service"
   spctl --assess --type execute --verbose=2 "$APP" 2>&1 | grep -q 'Notarized Developer ID' && ok "spctl: Notarized Developer ID" || bad "spctl does not say Notarized Developer ID"
 fi
 exit $FAIL
