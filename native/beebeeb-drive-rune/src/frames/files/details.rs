@@ -91,7 +91,9 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
     if let Some(v) = &d.versions {
         facts = facts.child(meta_row("detail-version-history", "Version history", v, true, t));
     }
-    facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    if !d.shared.is_empty() {
+        facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    }
 
     let offline = offline_card("offline", "Available offline", &d.offline_note, d.kept_offline, t);
     // `.mk-det > button.kit-btn-ghost`: as wide as the panel, words and mark in its middle, no
@@ -156,9 +158,10 @@ pub fn details_pane(item: Option<(&DriveItem, Details)>, pin: Option<bool>, t: &
                     action_button("share", "Share\u{2026}", &icons::SHARE, t)
                         .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.ask_share(tx)),
                 )
-                .child(
+                // A folder has no versions.
+                .children((!item.is_folder).then(|| {
                     action_button("versions", "Version history", &icons::VERSION_HISTORY, t)
-                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413"))),
-                ),
+                        .on_press(|s: &mut State| s.intent(Intent::Frame("DW-0413")))
+                })),
         )
 }

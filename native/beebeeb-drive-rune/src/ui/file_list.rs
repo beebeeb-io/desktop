@@ -85,6 +85,14 @@ impl Fit {
         Fit::of(cx.layout_size("rows").map(|[w, _]| w))
     }
 
+    /// This fit without the Shared column where the source knows nothing about sharing.
+    pub fn sharing_known(self, known: bool) -> Fit {
+        Fit {
+            shared: self.shared && known,
+            ..self
+        }
+    }
+
     /// What the Name column has in a list `list_w` wide.
     pub fn name_w(self, list_w: f32) -> f32 {
         let mut fixed = COL_DATE_W + COL_SIZE_W + 2.0 * COL_GAP;
@@ -245,7 +253,7 @@ impl State {
 pub fn file_list(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
     let count = s.listing.items.len();
     let t = *t;
-    let fit = Fit::of_list(cx);
+    let fit = Fit::of_list(cx).sharing_known(s.source.knows_shares());
 
     col()
         .key("rows")

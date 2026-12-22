@@ -466,7 +466,12 @@ impl SharedUi {
             Tab::WithMe => ("Shared with you", MENU_WITH_ME, 220.0),
             // A share with people offers People and Stop sharing instead of the link items.
             Tab::ByMe if i < self.snapshot().people.len() => ("Shared with people", MENU_PEOPLE, 210.0),
-            Tab::ByMe => ("Link", MENU_LINK, 210.0),
+            // There is no link to a folder this app can make, so none to copy.
+            Tab::ByMe => {
+                let snap = self.snapshot();
+                let folder = snap.links.get(i - snap.people.len()).is_some_and(|l| l.kind == parts::table::Kind::Folder);
+                ("Link", if folder { &MENU_LINK[1..] } else { MENU_LINK }, 210.0)
+            }
             Tab::Requests => match self.snapshot().requests.get(i).map(|r| r.state) {
                 Some(RequestState::Open) => ("File request", MENU_REQUEST, 200.0),
                 // A closed or expired request only offers View files and Remove.

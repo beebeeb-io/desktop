@@ -385,10 +385,6 @@ pub trait FilesSource: Send + 'static {
     ) -> Result<(), ActionError> {
         Err(ActionError::Unavailable)
     }
-    /// Can the preview panel draw this file at all? `false`: Preview is dimmed and Space does nothing.
-    fn previews(&self, _item: &DriveItem) -> bool {
-        true
-    }
     /// The id of the share people are invited to for this item, as the Shared section knows it
     /// (DW-0514). `None`: there is none to invite to.
     fn share_of(&self, _item: &DriveItem) -> Option<String> {
@@ -658,8 +654,6 @@ pub struct FilesFixture {
     pub apps: Option<Vec<AppChoice>>,
     /// Ids the engine would say are not here yet (kept, still coming down): `kept_here` is false whatever the row says.
     pub not_here: Vec<String>,
-    /// Ids of files the engine cannot draw a preview of ([`FilesSource::previews`]).
-    pub unpreviewable: Vec<String>,
     /// Whether the system has an app for the kind of file asked (`open_outside`): a test turns it off.
     pub no_default_app: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How often a session end told it to forget its starts. Shared like `calls` (and kept out of them).
@@ -1043,10 +1037,6 @@ impl FilesSource for FilesFixture {
         self.refuse(Action::ShareLink, items)?;
         self.record(Call::ShareLink(ids(items), options.clone()));
         Ok(())
-    }
-
-    fn previews(&self, item: &DriveItem) -> bool {
-        !self.unpreviewable.contains(&item.id)
     }
 
     fn share_of(&self, item: &DriveItem) -> Option<String> {

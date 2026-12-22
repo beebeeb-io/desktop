@@ -119,7 +119,8 @@ fn walked_to(step: Step, sign_up: SignUpScript) -> (Runtime<State>, Calls) {
             Step::Phrase => {
                 tab_to(&mut rt, "check-0-row");
                 space(&mut rt);
-                tab_to(&mut rt, "btn-3");
+                // Copy, Save as file, Continue: no Print until the shell said this computer can print.
+                tab_to(&mut rt, "btn-2");
                 press(&mut rt, Key::Enter);
             }
             _ => unreachable!(),
@@ -562,7 +563,7 @@ fn copy_puts_the_phrase_on_the_clipboard_until_sign_up_ends_and_save_and_print_c
 #[test]
 fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_password() {
     let (mut rt, calls) = walked_to(Step::Phrase, SignUpScript::default());
-    assert_eq!(said(&rt, "btn-3-label").as_deref(), Some("Continue"));
+    assert_eq!(said(&rt, "btn-2-label").as_deref(), Some("Continue"));
     // Not ticked: Continue does nothing, and the engine is not asked.
     assert!(!ui(&mut rt).phrase_saved());
     ui(&mut rt).phrase_continue();
@@ -572,7 +573,7 @@ fn continue_is_enabled_only_when_the_box_is_ticked_and_goes_on_to_the_password()
     tab_to(&mut rt, "check-0-row");
     space(&mut rt);
     assert!(ui(&mut rt).phrase_saved());
-    tab_to(&mut rt, "btn-3");
+    tab_to(&mut rt, "btn-2");
     press(&mut rt, Key::Enter);
     assert_eq!(at(&mut rt), Step::Password);
     assert_eq!(focused(&rt).as_deref(), Some(PASSWORD_KEY));
@@ -820,6 +821,9 @@ fn print_holds_the_words_only_while_its_panel_is_up() {
         fake.print_open.store(open, Ordering::SeqCst);
         fake.print_fails.store(fails, Ordering::SeqCst);
         rt.update(|s, _| s.shell.use_platform(fake.clone()));
+        ui(&mut rt).offer_print(true);
+        rt.invalidate();
+        rt.frame(0.0);
         click(&mut rt, "btn-2");
         shell_poll(&mut rt);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);

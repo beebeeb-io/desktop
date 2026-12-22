@@ -1,4 +1,4 @@
-//! Share (DW-0407): a link to the selection, with who may do what, when it ends and an optional
+//! Share (DW-0407): a link to the selected file, with who may do what, when it ends and an optional
 //! password; or Invite someone… (the Shared section's DW-0514).
 //!
 //! Nothing is shared until Copy link is pressed: opening the dialog, changing a choice, Cancel
@@ -69,8 +69,8 @@ impl State {
     /// Share… for these items, whatever Files' list has selected (Search, Photos and the viewer ask it): the same
     /// dialog, defaults, source call and password field as [`State::begin_share`].
     pub fn begin_share_for(&mut self, items: Vec<DriveItem>) -> bool {
-        // No dialog for nothing, and none for a protected item, whoever asks.
-        if items.is_empty() || self.protects(&items) {
+        // One item: a link and an invitation are to one. None for a protected item, whoever asks.
+        if items.len() != 1 || self.protects(&items) {
             return false;
         }
         self.close_menu();
@@ -146,7 +146,8 @@ impl State {
         let Some(Dialog::Share(share)) = self.actions.dialog.clone() else {
             return;
         };
-        if self.needs_session(tx) {
+        // A folder's dialog has no Copy link: a link is to one file.
+        if share.items.iter().any(|item| item.is_folder) || self.needs_session(tx) {
             return;
         }
         // One link at a time (`link.rs`). Refused before anything is read or closed: the dialog stays as it is,
@@ -321,17 +322,38 @@ fn menu_layer(share: &Share, t: &Theme) -> Option<El> {
     )
 }
 
+/// The foot's Invite someone… and Cancel.
+fn invite_and_cancel(t: &Theme) -> [El; 3] {
+    [
+        // Enter on a focused button presses THAT button, never the default one (the Files
+        // window has no web focus, so Rune would send Return to Copy link).
+        banner::pressable(
+            button::outline_button("btn-1", "Invite someone\u{2026}", Some(&icons::SHARED), t).w_full(),
+            State::share_invite,
+        ),
+        // `.flex-1` between the actions and the way out: one more gap.
+        el().key("dlg-foot-gap").h(0.0),
+        banner::pressable(
+            settings_dialog::button(2, "Cancel", Weight::Quiet, t).w_full(),
+            State::close_dialog,
+        ),
+    ]
+}
+
+/// A folder's dialog: people can be invited to it, and there is no link to a folder, so none of the link's choices.
+fn folder_view(folder: &DriveItem, name: &str, sub: &str, t: &Theme) -> El {
+    let body = vec![file_head(folder, name, sub, true, 36.0, t)];
+    dialogs::shell("Share", 440.0, "Share", None, body, col().children(invite_and_cancel(t)), t)
+}
+
 pub fn view(s: &State, share: &Share, t: &Theme) -> El {
     let Some(first) = share.items.first() else {
         return el().key("dialog-share-empty");
     };
-    // Several files share as one link to a read-only folder view: the head says how many.
-    let (name, sub) = if share.items.len() == 1 {
-        (first.name.clone(), first.size.map(format_size).unwrap_or_default())
-    } else {
-        let total: i64 = share.items.iter().filter_map(|i| i.size).sum();
-        (format!("{} items", share.items.len()), format_size(total))
-    };
+    let (name, sub) = (first.name.clone(), first.size.map(format_size).unwrap_or_default());
+    if first.is_folder {
+        return folder_view(first, &name, &sub, t);
+    }
 
     let pop = |menu: Menu, choice: &str| Trailing::Pop {
         choice: choice.to_string(),
@@ -418,11 +440,7 @@ pub fn view(s: &State, share: &Share, t: &Theme) -> El {
     body.push(
         kit::label(
             "dlg-text-0",
-            if share.items.len() == 1 {
-                "The link carries the key to this file. Beebeeb never sees it."
-            } else {
-                "The link carries the key to these files. Beebeeb never sees it."
-            },
+            "The link carries the key to this file. Beebeeb never sees it.",
             type_::CAPTION,
             t.text_tertiary,
         )
@@ -436,20 +454,7 @@ pub fn view(s: &State, share: &Share, t: &Theme) -> El {
                 .default_button()
                 .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_copy_link(tx)),
         )
-        .child(
-            // Enter on a focused button presses THAT button, never the default one (the Files
-            // window has no web focus, so Rune would send Return to Copy link).
-            banner::pressable(
-                button::outline_button("btn-1", "Invite someone\u{2026}", Some(&icons::SHARED), t).w_full(),
-                State::share_invite,
-            ),
-        )
-        // `.flex-1` between the actions and the way out: one more gap.
-        .child(el().key("dlg-foot-gap").h(0.0))
-        .child(banner::pressable(
-            settings_dialog::button(2, "Cancel", Weight::Quiet, t).w_full(),
-            State::close_dialog,
-        ));
+        .children(invite_and_cancel(t));
     let dialog = dialogs::shell("Share", 440.0, "Share", None, body, foot, t);
     match menu_layer(share, t) {
         Some(menu) => dialog.child(menu),

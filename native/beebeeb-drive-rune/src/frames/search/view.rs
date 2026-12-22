@@ -682,7 +682,9 @@ fn details_pane(hit: &Hit, d: &Details, t: &Theme) -> El {
     if let Some(v) = &d.versions {
         facts = facts.child(meta_row("detail-version-history", "Version history", v, true, t));
     }
-    facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    if !d.shared.is_empty() {
+        facts = facts.child(meta_row("detail-shared", "Shared", &d.shared, false, t));
+    }
 
     let id = hit.id.clone();
     pane(t)

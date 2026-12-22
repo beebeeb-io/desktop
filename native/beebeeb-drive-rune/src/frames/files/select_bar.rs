@@ -40,14 +40,9 @@ impl State {
     fn trash_from_bar(&mut self, tx: &mut Tx) {
         self.trash_selection(tx);
     }
-
-    /// The bar's Share…: the link dialog for the rows, as the menu opens it.
-    fn share_from_bar(&mut self, tx: &mut Tx) {
-        self.ask_share(tx);
-    }
 }
 
-/// The bar. `None` while fewer than two rows are selected.
+/// The bar. It has no Share: a link or an invitation is to one item. `None` while fewer than two rows are selected.
 pub fn bar(s: &State, t: &Theme) -> Option<El> {
     if !s.selects_several() {
         return None;
@@ -87,10 +82,6 @@ pub fn bar(s: &State, t: &Theme) -> Option<El> {
             .child(kit::label("selbar-count", words, type_::HEAD, t.text))
             .child(link)
             .child(el().key("selbar-space").grow(1.0))
-            .child(
-                action_button("selbar-share", "Share\u{2026}", &icons::SHARE, t)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.share_from_bar(tx)),
-            )
             .child(
                 action_button("selbar-keep", keep_words, &icons::AVAILABLE_OFFLINE, t).on_press_tx(
                     |s: &mut State, tx: &mut Tx| {

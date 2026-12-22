@@ -1,7 +1,7 @@
 //! Only what is true and what works is shown: no "Shared" facts the source does not have, and Share and Copy link
 //! only where the engine can do them (a link is to one file; an invitation is to one file or one folder).
 
-use super::source::{Call, FilesFixture};
+use super::source::Call;
 use super::tests::*;
 use crate::frames::shared::parts::table::Kind;
 use crate::source::{DriveSource, Listing, SourceError, StorageSummary};
@@ -22,6 +22,9 @@ impl DriveSource for NoShareFacts {
     }
     fn storage(&self) -> Option<StorageSummary> {
         self.0.storage()
+    }
+    fn knows_shares(&self) -> bool {
+        false
     }
 }
 
@@ -115,21 +118,6 @@ fn several_items_offer_neither_share_nor_copy_link() {
     press(&mut rt, Key::Escape, NONE);
     rt.update(|s, tx| s.ask_share(tx));
     assert!(rt.state.actions.dialog.is_none(), "no dialog for several");
-}
-
-#[test]
-fn preview_is_dimmed_and_space_does_nothing_where_this_source_cannot_draw_it() {
-    let fixture = FilesFixture {
-        unpreviewable: vec!["contract".into()],
-        ..FilesFixture::default()
-    };
-    let mut state = init();
-    state.actions.source = Box::new(fixture);
-    let mut rt = runtime_of(state);
-    click(&mut rt, "row-6-date");
-    assert!(!rt.state.can_preview());
-    press(&mut rt, Key::Text(" ".into()), NONE);
-    assert!(rt.state.actions.dialog.is_none());
 }
 
 #[test]
