@@ -379,15 +379,20 @@ impl EngineBridge {
 
     /// A save of `file_id` was refused because the file moved on. The pull passes over a file with a queued write, so
     /// the version that refused it is asked for here: the person's choices need it. `false`: the server gave no answer.
-    #[cfg(not(target_os = "macos"))]
     async fn learn_refusing_version(&self, file_id: &str) -> bool {
         let Ok(meta) = self.api.get_file(file_id).await else {
             return false;
         };
         if let Some(version) = meta["download_version"]["version_number"].as_i64() {
             let size = meta["size_bytes"].as_i64().unwrap_or(0);
-            if let Err(error) = self.db.apply_snapshot_version(file_id, version, size, false) {
-                tracing::warn!(%error, "a refused save: the newer version could not be recorded");
+            match self.db.apply_snapshot_version(file_id, version, size, false) {
+                // Finder shows the new state with the next signal.
+                #[cfg(target_os = "macos")]
+                Ok(crate::state_db::SnapshotVersion::Raised { .. }) => {
+                    crate::runner::owe_working_set_signal(&[file_id.to_string()]);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "a refused save: the newer version could not be recorded"),
             }
         }
         true
@@ -395,7 +400,6 @@ impl EngineBridge {
 
     /// [`Self::learn_refusing_version`] for the refused saves still without it: parked by an earlier build, or the
     /// request failed. Stops when the server does not answer a few times.
-    #[cfg(not(target_os = "macos"))]
     pub(crate) async fn learn_refusing_versions(&self) {
         let files = match self.db.refused_saves_without_newer_version() {
             Ok(files) => files,
@@ -595,7 +599,6 @@ impl EngineBridge {
                         crate::api_client::InitConflictClass::StaleBase,
                         true,
                     );
-                    #[cfg(not(target_os = "macos"))]
                     if claimed.write.is_some()
                         && let Some(file_id) = op.file_id.as_deref()
                     {
