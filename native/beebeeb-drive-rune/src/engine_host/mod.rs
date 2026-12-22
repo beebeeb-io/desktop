@@ -1584,13 +1584,13 @@ impl<C: CredentialStores> EngineFilesSource<C> {
                 };
                 start(&path, &still)
             });
-            if let Err(why) = started
-                && still()
-            {
-                failed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(Change::Failed(action, why));
+            let change = match started {
+                Err(why) => Change::Failed(action, why),
+                Ok(()) if action == files_source::Action::Open => Change::Opened,
+                Ok(()) => return,
+            };
+            if still() {
+                failed.lock().unwrap_or_else(PoisonError::into_inner).push(change);
                 engine.wake_host();
             }
         };

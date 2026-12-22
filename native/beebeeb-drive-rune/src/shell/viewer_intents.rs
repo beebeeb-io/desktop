@@ -94,6 +94,11 @@ pub fn handed_out(item: &DriveItem) {
     HANDED_OUT.with(|held| *held.borrow_mut() = Some((item.clone(), to)));
 }
 
+/// The start of the file last handed out worked: a failure that comes later is not its.
+pub fn handed_over() {
+    HANDED_OUT.with(|held| held.borrow_mut().take());
+}
+
 /// The Mac's apps as the failed-open route asks them (dm-83): the default app of a file's kind, and whether an app
 /// runs. A test's are its own ([`apps::fake`]); every other system has none.
 mod apps {
@@ -188,7 +193,7 @@ pub fn open_failed(s: &mut State, item: &DriveItem, why: ActionError) -> bool {
 }
 
 /// [`open_failed`] for a start that answered later: the file is the one last handed out. `false`: none was, or it
-/// has no page; the caller says it its own way.
+/// has no page, or an open editor holds unsaved changes; the caller says it its own way.
 ///
 /// Dm-83, RC14: the .eps started Adobe Illustrator (it was in the Dock) and its page said "Couldn't open.": the
 /// system's answer came as a failure while the app was still starting with the file. On a Mac, when the app its kind
@@ -204,6 +209,8 @@ pub fn open_failed_later(s: &mut State, why: ActionError) -> bool {
             unsupported::set_note(&item.id, Some(Note::Opened(to.name)));
             true
         }
+        // Its page would take the place of an editor with unsaved changes: the caller's message says it instead.
+        Some(_) if viewers::unsaved_guard::holds(s) => false,
         Some((item, _)) => open_failed(s, &item, why),
         None => false,
     }

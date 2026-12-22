@@ -860,6 +860,10 @@ pub fn open_item(s: &mut State, item: &crate::source::DriveItem) -> bool {
     if crate::shell::session_gate::refuse(s) {
         return true;
     }
+    // Unsaved changes in the file that is open: it stays, with its question.
+    if ui(s).is_some_and(Ui::hold_for_changes) {
+        return true;
+    }
     if let Some(Ok(ui)) = route_source(s).map(|source| Ui::open_or_say_why(source, &item.id)) {
         sync(s);
         host::dispatch(s, Event::OpenItem(item.id.clone()));
