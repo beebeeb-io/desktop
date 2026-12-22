@@ -326,6 +326,12 @@ fn web_renames(server: &VersionedServerMock, master_key: [u8; 32], file_id: &str
         .push_back(("200 OK".into(), json!({ "seq_id": 2, "nodes": [node] })));
 }
 
+/// Linux keeps no lines of where an entry still is (`state_db::moved_places`); a test build does.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn no_line(bridge: &EngineBridge, file_id: &str) {
+    bridge.db.forget_moved_place(file_id).unwrap();
+}
+
 /// Review P1-1 (Linux): a re-download queued before another device renamed the file never writes at the old name.
 /// The engine stops during the download (a seam before the write cancels it; the engine's own start-up repair runs),
 /// the next pull moves the row to `notes-final.txt` (the copy here stays `notes.txt`), and the person edits
@@ -367,6 +373,7 @@ async fn stale_2523_a_redownload_queued_before_a_remote_rename_never_writes_at_t
     );
     assert_eq!(row.path, "notes-final.txt", "precondition: the pull moved the row");
     assert_eq!(ops.len(), 1, "precondition: the re-download is still queued");
+    no_line(&bridge, file);
     std::fs::write(&local, b"edited at the old name").unwrap();
     drain_upload_queue(&bridge, &sync_root).await;
     let renamed = sync_root.join("notes-final.txt");
@@ -406,6 +413,7 @@ async fn stale_2523_a_redownload_whose_file_moved_is_dropped() {
         .db
         .test_execute(&format!("UPDATE files SET path = 'moved.txt' WHERE file_id = '{file}'"))
         .unwrap();
+    no_line(&bridge, file);
     std::fs::write(&local, b"edited at the old name").unwrap();
     drain_upload_queue(&bridge, &sync_root).await;
     drop(server.finish());

@@ -452,6 +452,8 @@ async fn regression_1640_an_edit_of_a_nested_file_lands_in_its_folder() {
     let mut contract = bridge.db.get_file_contract_state(file).unwrap().unwrap();
     contract.parent_id = Some("16400000-0000-4000-8000-0000000000f1".into());
     bridge.db.set_file_contract_state(&contract).unwrap();
+    // It was made there: only this seed wrote it at the top level first.
+    bridge.db.forget_moved_place(file).unwrap();
     {
         let mut s = server.state.lock().unwrap();
         s.files.get_mut(file).unwrap().versions[0] = vec![regression_1640_chunk(master_key, file, b"version one")];
