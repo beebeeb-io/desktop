@@ -593,7 +593,30 @@ pub(super) fn shell(name: &str, width: f32, title: &str, sub: Option<&str>, body
     // the title stays on one line. Under the caption: the window can still be moved and closed
     // (`.mk-scrim`).
     let card = dialog::card(name, width, title, sub.map(dialog::Sub::Truncate), body, foot, t);
-    let scrim = dialog::scrim(32.0, card, t);
+    layered(name, dialog::scrim(32.0, card, t))
+}
+
+/// [`shell`] for a body that may be taller than the window: the body scrolls, the head and the foot stay, and the card
+/// keeps 24 pt clear of the scrim's top and bottom.
+pub(super) fn shell_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<El>, foot: El, t: &Theme) -> El {
+    let card = dialog::dialog(
+        dialog::Dialog {
+            scroll: true,
+            head: dialog::Head::Title {
+                title,
+                sub: sub.map(dialog::Sub::Truncate),
+            },
+            body,
+            foot: dialog::Foot::Custom(foot),
+            ..dialog::Dialog::new("dlg", name, width)
+        },
+        t,
+    );
+    layered(name, dialog::scrim(32.0, card, t).py(24.0))
+}
+
+/// The scrim and its card as the window's modal layer.
+fn layered(name: &str, scrim: El) -> El {
     // The modal layer has the dialog's own key: one dialog opened from another (New folder from
     // Move to) is a new modal, so the keyboard goes to ITS first field. A modal's keys are heard
     // on the modal itself, not on the window under it.
