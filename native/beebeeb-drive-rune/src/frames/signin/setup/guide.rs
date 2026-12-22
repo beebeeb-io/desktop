@@ -411,15 +411,14 @@ struct Spot {
 
 fn spot(n: u8, s: &State) -> Option<Spot> {
     Some(match n {
-        // The board places the ring at whole points (left 964, top 37, 88 x 36) around New
-        // (967.73, 40.75, 80.27 x 28): 3.73 left of it, 3.75 over it, 4 right of it, 4.25 under it. New's label is
-        // measured by the font at hand (80.5 wide on one machine), so the ring is the board's 88 wide from 4 right
-        // of New: its left edge is the board's 964 whatever the label measures.
+        // The board's ring (top 37, 36 high) ends 4 right of New. New is the shared main button since the board was
+        // drawn, about 82 wide (the font at hand measures its label) with corners of 10, so the ring is 90 wide
+        // where the board has 88, and its corners follow New's.
         1 => Spot {
             target: "new-btn".into(),
             out: [3.73, 3.75, 4.0, 4.25],
-            width: Some(88.0),
-            radius: 10.0,
+            width: Some(90.0),
+            radius: tokens::radius::XL,
             arrow: Arrow::Up(202.0),
         },
         2 => Spot {
