@@ -103,6 +103,8 @@ pub mod support_bundle_api;
 pub mod share_link_api;
 // What the account shares and what is shared with it, for the native Shared window.
 pub mod shares_api;
+// The names of shared folders the sync side has not read, asked apart from the lists.
+mod shared_names;
 // Invite someone (DW-0514): share an own item with a person, for the native Shared window.
 pub mod share_invite_api;
 pub mod signin_api;
@@ -316,6 +318,8 @@ pub struct Engine<C: CredentialStores> {
     trash_moves: AtomicU64,
     /// C2: the medium thumbnails the server answered 404 for in this session (`photos_api`): not asked again.
     no_thumbnail: photos_api::NoThumbnailSeen,
+    /// The names of shared folders asked for in this session (`shared_names`).
+    shared_names: shared_names::SharedNames,
     /// The two-level lock: core's state machine, moved only by `lock_api`.
     lock_flow: Mutex<beebeeb_api::flows::LockFlow>,
     /// How a Mac's host is asked whether Touch ID can confirm the person now, for the app lock's default
@@ -437,6 +441,7 @@ impl<C: CredentialStores> Engine<C> {
             plan: Arc::new(Mutex::new(PlanKnown::default())),
             trash_moves: AtomicU64::new(0),
             no_thumbnail: photos_api::NoThumbnailSeen::default(),
+            shared_names: shared_names::SharedNames::default(),
             lock_flow: Mutex::new(beebeeb_api::flows::LockFlow::at_start(lock_api::NO_SESSION)),
             mac_touch: std::sync::RwLock::new(None),
             touch_seen: std::sync::atomic::AtomicBool::new(false),

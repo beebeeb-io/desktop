@@ -50,7 +50,7 @@ use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::share_invite_api::{InviteAnswer, InviteRefused};
 use beebeeb_engine::app::shares_api::{
-    OneLink, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
+    OneLink, OPENING_SHARED_FOLDER, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
 };
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::drive_v2::model::mime_for_name;
@@ -162,6 +162,8 @@ enum Answer {
     /// The read's number, the overview, which of its with-me rows the engine says are kept on this PC, and what the
     /// server can do.
     Read(u64, Result<SharesOverview, AccountCallError>, HashSet<String>, ShareRoutes),
+    /// Names of shared folders came after the lists; the engine holds them for the session.
+    Named,
     /// The change for this id, the session it was sent for, and what Beebeeb said.
     Changed(String, SessionGeneration, Result<(), ShareChangeError>),
     /// The invitation for this share, the session and account it was sent under, and how it ended.
@@ -249,8 +251,14 @@ impl<C: CredentialStores> EngineSharedSource<C> {
             }))
             .unwrap_or((Err(AccountCallError::Offline), HashSet::new(), known));
             let (read, kept, routes) = read;
+            let unnamed = read.as_ref().ok().filter(|lists| lists.folder_names_due).map(|lists| lists.session);
             let _ = answers.send(Answer::Read(number, read, kept, routes));
             engine.wake_host();
+            // The lists are over: the names they lack come after them, on this same worker.
+            if unnamed.is_some_and(|session| engine.shared_folder_names_for(session)) {
+                let _ = answers.send(Answer::Named);
+                engine.wake_host();
+            }
         });
         match started {
             Ok(_) => {
@@ -316,6 +324,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                         let mut held = held_of(overview, Local::now());
                         mark_kept(&mut held, &kept);
                         self.held = Some(held);
+                        self.name_folders();
                         self.unmade = None;
                         self.loaded = Loaded::Ready;
                         self.shared_safety_after_read();
@@ -348,6 +357,7 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     self.read();
                 }
             }
+            Answer::Named => self.name_folders(),
             Answer::Changed(id, session, done) => {
                 self.changing.remove(&id);
                 if session != now {
@@ -395,6 +405,19 @@ impl<C: CredentialStores> EngineSharedSource<C> {
                     self.read();
                 }
                 self.invite_answers.push_back((share, result));
+            }
+        }
+    }
+
+    /// Lays the folder names that came after the lists over the rows still waiting for one.
+    fn name_folders(&mut self) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        let names = self.engine.shared_folder_names_known(held.session);
+        for row in held.with_me.iter_mut().filter(|row| row.name == OPENING_SHARED_FOLDER) {
+            if let Some(name) = held.invites.get(&row.id).and_then(|invite| names.get(invite)) {
+                row.name = name.clone();
             }
         }
     }
@@ -742,6 +765,7 @@ impl<C: CredentialStores> SharedSource for EngineSharedSource<C> {
         self.rev += 1;
         self.shared_requests_forget();
         self.shared_safety_forget();
+        self.engine.forget_shared_folder_names();
         self.held = None;
         self.again = false;
         self.asked = false;

@@ -10,7 +10,7 @@
 //! `owner_keys::display_name`. An approved incoming FOLDER's key is a folder key (`encrypted_folder_key`), and its name
 //! is sealed under a key that one opens: the name is the one the sync side read
 //! (`engine_bridge::known_shared_folder_name`, the one thing read from this computer's local state), else it is
-//! opened with the sync side's own steps (`EngineBridge::incoming_folder_name`). No crypto step is built here. A name that cannot be opened is fixed words, never a field the server sent.
+//! opened with the sync side's own steps after the lists (`shared_names.rs`), which never wait for it. No crypto step is built here. A name that cannot be opened is fixed words, never a field the server sent.
 //!
 //! What is handed out ([`SharesOverview`]) carries ids, names, emails, choices and times only. The server's rows also
 //! hold link tokens, wrapped keys and sealed keys: none of them leaves this file, in an answer or in an error.
@@ -21,36 +21,25 @@
 //!
 //! Must not: log a name, an email, an id or anything the server sends.
 
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use beebeeb_core::auth_flow::{HttpRequest, HttpResponse, Method};
 use beebeeb_core::kdf::MasterKey;
 use beebeeb_core::share_flow::{self, access, request::FILE_REQUESTS_PATH};
-use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
-use crate::api_client::ApiClient;
-use crate::engine_bridge::{EngineBridge, KnownFolderName, known_shared_folder_name};
 use crate::{auth_transport, owner_keys};
 
-const INCOMING: &str = "/api/v1/shares/invites/incoming";
+pub(super) const INCOMING: &str = "/api/v1/shares/invites/incoming";
 const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
 /// The links made for a folder itself (the web app's), all of the account's: `mine` lists them as revoked.
 const FOLDER_LINKS: &str = "/api/v1/shares/folder-links";
-
-/// How long the overview waits for the names of folders the sync side has not read yet; the ones that did not come
-/// in time read [`OPENING_SHARED_FOLDER`] until the next read.
-const FOLDER_NAMES_WAIT: Duration = Duration::from_secs(10);
-/// How many of those folders are read at once.
-const FOLDER_NAMES_AT_ONCE: usize = 4;
 
 /// How long the lists wait for what the server can do; a question not answered in time is asked again by the next read.
 const ROUTES_WAIT: Duration = Duration::from_secs(5);
@@ -81,6 +70,8 @@ pub struct SharesOverview {
     pub owner_email: Option<String>,
     /// Invitations waiting for an answer, and the items shared with the account (accepted and approved).
     pub incoming: Vec<IncomingShare>,
+    /// Names of shared folders are still to be asked: [`Engine::shared_folder_names_for`], after the lists are drawn.
+    pub folder_names_due: bool,
     /// The items the account shares with people, in the server's order, each with its people.
     pub by_me: Vec<SentShare>,
     pub links: Vec<OwnedLink>,
@@ -283,7 +274,7 @@ type SessionParts = (
 );
 
 impl<C: CredentialStores> Engine<C> {
-    fn share_session(&self) -> Option<SessionParts> {
+    pub(super) fn share_session(&self) -> Option<SessionParts> {
         self.person_session(|current, generation| {
             (
                 Zeroizing::new(current.token.clone()),
@@ -313,7 +304,7 @@ impl<C: CredentialStores> Engine<C> {
         if !self.acct.session_unchanged_since(session) {
             return Err(AccountCallError::NotSignedIn);
         }
-        let folders = self.incoming_folder_names(session, &token, &key, &bodies[0]);
+        let (folders, folder_names_due) = self.folder_names_here(session, &bodies[0]);
         drop(token);
         let master = MasterKey::from_bytes(*key);
         let by_me = sent_shares(&bodies[1], &key);
@@ -329,6 +320,7 @@ impl<C: CredentialStores> Engine<C> {
                     item
                 })
                 .collect(),
+            folder_names_due,
             links: owned_links(&bodies[2], &bodies[4], &by_me, &key),
             by_me,
             requests: list(&bodies[3], "file_requests").filter_map(request_row).collect(),
@@ -339,71 +331,6 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AccountCallError::NotSignedIn);
         }
         Ok(overview)
-    }
-
-    /// The names of the approved incoming folders of `incoming`, by invite: the one the sync side read, else opened
-    /// here (one bounded wait for all of them). An invite that is not in the answer has not been read yet.
-    fn incoming_folder_names(
-        &self,
-        session: SessionGeneration,
-        token: &str,
-        key: &[u8; 32],
-        incoming: &Value,
-    ) -> HashMap<String, String> {
-        let mut names = HashMap::new();
-        let folders: Vec<(&str, &str, &Value)> = list(incoming, "invites")
-            .filter(|i| text(i, "status") == Some("approved") && flag(i, "is_folder_share"))
-            .filter_map(|i| Some((text(i, "id")?, text(i, "file_id")?, i)))
-            .collect();
-        if folders.is_empty() {
-            return names;
-        }
-        // Read-only: it never waits for the sync engine's writes. What opening a folder would remember is left to the
-        // next sync pass (`AccountScope::remember_custody`).
-        let Ok(state) = self.local_state() else {
-            return names;
-        };
-        if state.session() != session {
-            return names;
-        }
-        let read = state.with_shared(|db| {
-            let mut unread = Vec::new();
-            for (invite, item, row) in folders {
-                match known_shared_folder_name(&db, item) {
-                    KnownFolderName::Named(name) => drop(names.insert(invite.to_string(), name)),
-                    // Unreadable too: the sync side says so as well when it could not fetch the keys for a moment.
-                    KnownFolderName::Unreadable | KnownFolderName::NotRead => unread.push((invite, row)),
-                }
-            }
-            if unread.is_empty() {
-                return;
-            }
-            let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token.to_string(), *key));
-            let bridge = EngineBridge::new(self.identity, db, api);
-            let bridge = &bridge;
-            self.runtime.block_on(async {
-                let mut opened = futures_util::stream::iter(unread)
-                    .map(|(invite, row)| async move { (invite, bridge.incoming_folder_name(row).await) })
-                    .buffer_unordered(FOLDER_NAMES_AT_ONCE);
-                let all = async {
-                    while let Some((invite, name)) = opened.next().await {
-                        let name = match name {
-                            KnownFolderName::Named(name) => name,
-                            KnownFolderName::Unreadable => ENCRYPTED_ITEM.to_string(),
-                            // Beebeeb was not reached: still opening, and asked again at the next read.
-                            KnownFolderName::NotRead => continue,
-                        };
-                        names.insert(invite.to_string(), name);
-                    }
-                };
-                let _ = tokio::time::timeout(FOLDER_NAMES_WAIT, all).await;
-            });
-        });
-        // The session moved while it was read: the overview is dropped by its own check too.
-        if read.is_err() {
-            names.clear();
-        }
-        names
     }
 
     /// Asks the server which of [`ShareRoutes`] it has, for the session `session`: only the ones `known` does not
@@ -609,7 +536,12 @@ async fn fetch_folder_links(base: &str, client: &reqwest::Client, token: &str) -
     fetch_or_none(base, client, token, FOLDER_LINKS, &[404, 501]).await
 }
 
-async fn fetch(base: &str, client: &reqwest::Client, token: &str, path: &str) -> Result<Value, AccountCallError> {
+pub(super) async fn fetch(
+    base: &str,
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+) -> Result<Value, AccountCallError> {
     fetch_or_none(base, client, token, path, &[]).await
 }
 
@@ -633,15 +565,15 @@ async fn fetch_or_none(
     }
 }
 
-fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-fn flag(v: &Value, k: &str) -> bool {
+pub(super) fn flag(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn list<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
+pub(super) fn list<'a>(body: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
     body.get(field).and_then(Value::as_array).into_iter().flatten()
 }
 
