@@ -267,14 +267,14 @@ impl EngineBridge {
             .map(|entry| entry.path)
             .unwrap_or_default();
         let transfer = self.transfers.begin_download(file_id, &path, 0);
-        let hydrated = self.do_hydrate_versioned(file_id, progress, None).await;
+        let hydrated = self.do_hydrate_versioned(file_id, progress, None, legacy_version, None).await;
         // Past the only cancellation point (the download await): every path
         // below sets the final status itself.
         if let Some(guard) = downloading_guard.as_mut() {
             guard.disarm();
         }
         match hydrated {
-            Ok((mut buf, downloaded_version)) => {
+            Ok((mut buf, served)) => {
                 // Write the decrypted bytes to disk (this is the intentional
                 // disk-writing path — sync root / conflict resolution / FUSE).
                 // Make the destination directory if needed.
@@ -356,7 +356,7 @@ impl EngineBridge {
                 // classification sees the new bytes against the old baseline. With no version
                 // either, the content is not known (review F1), rather than left naming other bytes.
                 if let Some(hash) = hydrated_hash.as_deref() {
-                    let recorded = match downloaded_version.or(legacy_version) {
+                    let recorded = match served.number {
                         Some(version) => self.db.record_local_baseline(file_id, version, hash),
                         None => self.db.mark_content_unknown(file_id),
                     };

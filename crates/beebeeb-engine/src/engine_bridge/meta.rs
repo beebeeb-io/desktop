@@ -305,7 +305,7 @@ pub fn promote_fetched_content(
         return Ok(false);
     };
     // A stream that was cut off: no content has its hash, so the file is not read to find that out at every pass.
-    if candidate == STREAMING_HASH {
+    if candidate == hydrate::STREAMING_HASH {
         return Ok(false);
     }
     if hash_under_handle()? != candidate {
