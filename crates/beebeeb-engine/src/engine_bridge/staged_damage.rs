@@ -4,6 +4,15 @@
 use super::*;
 use crate::staged_payload::{StagedCopyDamaged, StagedPayload};
 
+/// Windows: another program has the file open or locked (`ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`).
+fn is_in_use(error: &anyhow::Error) -> bool {
+    cfg!(target_os = "windows")
+        && error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| matches!(cause.raw_os_error(), Some(32 | 33)))
+}
+
 impl EngineBridge {
     /// How the attempt that found it ends: a retry when a new copy from the sync folder took the damaged one's place, or
     /// when that file could not be read just now (open in a program); else a park the person sees.
@@ -19,7 +28,7 @@ impl EngineBridge {
                     tracing::warn!(op_id = %op.op_id, "upload: the staged copy was damaged; it is taken again from the sync folder");
                     return anyhow::Error::new(StagedCopyDamaged).into();
                 }
-                Err(_) if claim.write.is_none() => return anyhow::Error::new(StagedCopyDamaged).into(),
+                Err(e) if claim.write.is_none() && is_in_use(&e) => return anyhow::Error::new(StagedCopyDamaged).into(),
                 Ok(false) | Err(_) => {}
             }
         }

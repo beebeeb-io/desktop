@@ -31,6 +31,13 @@ impl EngineBridge {
         matches!(crate::local_state::RebuiltCheck::read(&state_dir), Ok(None)).then_some(base)
     }
 
+    /// [`Self::base_of_plain_file`] knows the version and only the rebuilt list's check is in the way: asked again, as the
+    /// end of that check names no path.
+    pub(super) fn waits_for_the_rebuilt_check(&self, path: &Path, row: &FileEntry) -> bool {
+        matches!(self.db.base_under_plain_file(&row.file_id), Ok(Some(_)))
+            && entry_identity_at(path) == EntryIdentity::NotPlaceholder
+    }
+
     /// The placeholder of `row` was deleted, and a plain file is at its place already: whether that file goes up as an
     /// edit of the item (its base is known). Else the delete is a delete, and the file a new one once that is sent.
     /// Decided without reading the file: a program may still be writing it.

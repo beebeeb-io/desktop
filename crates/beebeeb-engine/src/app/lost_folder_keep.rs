@@ -148,10 +148,17 @@ impl<C: CredentialStores> Engine<C> {
         keeping.kept.others = waiting.others.len() + held;
         for file in &waiting.files {
             let mut earlier = 0;
+            // The newest copy could not be handed over: the save before it is then the best there is.
+            let mut newer_given_up = false;
             // The newest first: it gets the plain name.
             for write in file.writes.iter().rev() {
                 let staged = match (write.state, &write.payload_path) {
                     (WriteState::Copied, Some(staged)) => staged,
+                    (WriteState::Covered, Some(staged))
+                        if newer_given_up && crate::sign_out::waiting::staged_copy_exists(staged) =>
+                    {
+                        staged
+                    }
                     (WriteState::Covered, _) => continue,
                     _ => {
                         keeping.kept.others += 1;
@@ -170,6 +177,7 @@ impl<C: CredentialStores> Engine<C> {
                 let recorded = db.staged_payload_hash(&staged.to_string_lossy()).map_err(|_| UNREADABLE)?;
                 if hash_of_staged(staged).is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash)) {
                     keeping.kept.others += 1;
+                    newer_given_up = true;
                     continue;
                 }
                 let role = if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) };
@@ -190,6 +198,7 @@ impl<C: CredentialStores> Engine<C> {
                             keeping.sealed.push(copy);
                             keeping.kept.sealed += 1;
                             keeping.staged.push(staged.clone());
+                            newer_given_up = false;
                             continue;
                         }
                     }
@@ -201,6 +210,7 @@ impl<C: CredentialStores> Engine<C> {
                     }
                 }
                 earlier += 1;
+                newer_given_up = false;
                 keeping.kept.files += 1;
                 keeping.staged.push(staged.clone());
             }

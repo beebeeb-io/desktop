@@ -149,13 +149,18 @@ pub(super) fn judge_unsettled(bridge: &EngineBridge, path: &Path, row: &FileEntr
 }
 
 /// Whether a row in error is still settled without a new write: a fetch of it runs, or [`settle_whole_after_failure`]
-/// makes it `Local`. Not one whose upload failed: its operation stays queued.
+/// makes it `Local`, or the poison sweep has yet to judge it. Not one whose upload failed: its operation stays queued.
 fn settles_soon(bridge: &EngineBridge, path: &Path, file_id: &str) -> bool {
     #[cfg(target_os = "windows")]
     return fetch_in_flight(file_id)
-        || (crate::windows_cf::placeholders::fully_on_disk(path)
-            && !bridge.db.sync_folder_upload_queued(file_id).unwrap_or(false)
-            && matches!(bridge.db.poison(file_id), Ok(None)));
+        || match bridge.db.poison(file_id) {
+            Ok(Some(row)) => !row.needs_attention,
+            Ok(None) => {
+                crate::windows_cf::placeholders::fully_on_disk(path)
+                    && !bridge.db.sync_folder_upload_queued(file_id).unwrap_or(false)
+            }
+            Err(_) => true,
+        };
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (bridge, path, file_id);

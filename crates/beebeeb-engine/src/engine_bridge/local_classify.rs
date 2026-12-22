@@ -629,6 +629,9 @@ impl EngineBridge {
                     }
                     None => {
                         self.hold_unsent_edit(&existing.file_id, path, HELD_CONTENT_UNKNOWN);
+                        if self.waits_for_the_rebuilt_check(path, &existing) {
+                            return LocalPathVerdict::Skip;
+                        }
                         return LocalPathVerdict::Settled;
                     }
                 }

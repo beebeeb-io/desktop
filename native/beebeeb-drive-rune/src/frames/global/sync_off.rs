@@ -361,7 +361,9 @@ fn lost_folder_kept(
     ];
     let mut fix = Vec::new();
     if files > 0 {
-        fix.push("If you want the files in your account, move them into the new sync folder.".to_string());
+        fix.push("If you want the files in your account, move them into the new sync folder once sync is up to \
+             date."
+                .to_string());
     }
     if sealed > 0 {
         fix.push(format!("For the encrypted documents, contact {SUPPORT}."));
