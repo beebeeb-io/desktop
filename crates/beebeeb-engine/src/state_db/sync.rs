@@ -500,6 +500,12 @@ impl StateDb {
         Self::set_sync_state_i64(&conn, LIST_RUNS_KEY, 1)?;
         Ok(ListRuns(self))
     }
+    /// 0.9.3: the person quits. A list the quit cuts short did not fail, so its mark goes.
+    pub fn forget_running_list(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute("DELETE FROM sync_state WHERE key = ?1", params![LIST_RUNS_KEY])?;
+        Ok(())
+    }
     /// 0.9.3, at the start of an engine run: when the last run's process died inside a full list, that list counts as a
     /// failed one, once. On a Mac its request is kept, so each start asked for it again at once. Returns the seconds the
     /// next list waits.

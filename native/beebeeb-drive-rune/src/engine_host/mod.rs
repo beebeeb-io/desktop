@@ -975,6 +975,8 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         let engine = self.engine.clone();
         let started = std::time::Instant::now();
         let done = bounded(QUIT_STOP_BUDGET, move || {
+            // First: the stop may outlast the budget, and the next start must not take this quit for a failed list.
+            engine.forget_running_list();
             let _ = engine.stop_for_quit();
         });
         let ms = started.elapsed().as_millis() as u64;

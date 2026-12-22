@@ -1069,6 +1069,18 @@ impl<C: CredentialStores> Engine<C> {
         stopped
     }
 
+    /// A quit cuts a running full list short, which is no failure of that list. Said before [`Self::stop_for_quit`],
+    /// which the quit may not wait out; a crash or a force quit leaves the mark and still counts.
+    pub fn forget_running_list(&self) {
+        let path = state_paths::state_db_path_from_state_dir(&self.config.state_dir);
+        if !path.exists() {
+            return;
+        }
+        if StateDb::open(&path).and_then(|db| db.forget_running_list()).is_err() {
+            tracing::warn!("quit: the running list's mark could not be cleared");
+        }
+    }
+
     /// mac-282: the stop for a quit. The runner's teardown skips the final heartbeat and the peer waits (the process
     /// ends right after), then the stop is the normal one. Each phase is timed on stderr and in the log.
     pub fn stop_for_quit(&self) -> SyncStop {
