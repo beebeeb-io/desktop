@@ -631,6 +631,8 @@ mod kept;
 pub use kept::{KeptRow, KeptSummary};
 mod guide_mark;
 mod landing;
+mod missing_files;
+pub use missing_files::LocalFile;
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;

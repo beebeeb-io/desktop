@@ -287,6 +287,8 @@ pub struct ScanMemo {
     pub(super) owe_full: bool,
     /// dc-166: the enabled backup folders the last pass saw; a change (a folder enabled again) walks everything.
     pub(super) backup_keys: Option<std::collections::HashSet<String>>,
+    /// 0.9.4: the synced files the last full walk did not find.
+    pub(super) missing: super::missing_files::MissingFiles,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -420,6 +422,7 @@ pub fn scan_tick(
     feed: &mut dyn super::change_feed::ChangeFeed,
 ) {
     use super::change_feed::Changes;
+    memo.missing.look(bridge, sync_root);
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
@@ -533,7 +536,7 @@ fn list_top_level(sync_root: &std::path::Path, on_file: &mut dyn FnMut(&std::pat
 ///
 /// Errors (an unreadable directory, a racing delete) are logged at trace and
 /// skipped — a scan must never abort the whole walk for one bad entry; the next
-/// scan retries. It type-checks and unit-tests on every platform (the scan task is
+/// scan retries. Returns whether every folder was read. It type-checks and unit-tests on every platform (the scan task is
 /// only spawned on Windows).
 pub(super) fn walk_dir(
     sync_root: &std::path::Path,
@@ -541,17 +544,17 @@ pub(super) fn walk_dir(
     depth: usize,
     on_dir: &mut dyn FnMut(&std::path::Path, &DiskStamp),
     on_file: &mut dyn FnMut(&std::path::Path, &DiskStamp),
-) {
+) -> bool {
     if depth > MAX_SCAN_DEPTH {
         tracing::warn!(depth, "enumeration scan hit max depth; not descending further");
-        return;
+        return false;
     }
 
     // Skip the whole engine-internal subtree up front (`.beebeeb/` etc.) so we
     // never even read its children — cheaper and impossible to misclassify.
     if crate::engine_bridge::path_is_engine_internal(sync_root, dir) {
         tracing::debug!("enumeration scan: skipped engine-internal directory");
-        return;
+        return true;
     }
 
     let entries = match list_dir(dir) {
@@ -561,9 +564,10 @@ pub(super) fn walk_dir(
                 error = %e,
                 "enumeration scan: listing failed; skipping directory"
             );
-            return;
+            return false;
         }
     };
+    let mut whole = true;
 
     for entry in entries {
         let path = dir.join(&entry.name);
@@ -584,13 +588,14 @@ pub(super) fn walk_dir(
                 // PRE-ORDER: ensure this directory's vault folder exists BEFORE we
                 // descend, so a nested child resolves its parent (task 0811).
                 on_dir(&path, &entry.stamp);
-                walk_dir(sync_root, &path, depth + 1, on_dir, on_file);
+                whole &= walk_dir(sync_root, &path, depth + 1, on_dir, on_file);
             }
             ListedKind::File => on_file(&path, &entry.stamp),
             // Other entry kinds (sockets, devices) are ignored.
             ListedKind::Other => tracing::debug!("enumeration scan: skipped non-file entry"),
         }
     }
+    whole
 }
 
 /// RE-e (11-24: 12 POST /files/folder on prod right after the first load): whether the folder at `path`, as its
