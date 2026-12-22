@@ -178,11 +178,13 @@ impl StateDb {
     /// unpinned figure ([`Self::cache_bytes_by_effective_pin`]) counts is at most `max_unpinned_cache_bytes`:
     /// `(file_id, path, size_bytes)`, as [`Self::unpinned_local_files_for_dehydration`] gives them. Reads only:
     /// Free up space's own guards decide each file and record what it freed. A file opened at or after
-    /// `opened_before` is left out: a fetch may still be writing its bytes.
+    /// `opened_before` is left out: a fetch may still be writing its bytes. So is one in `left` (it could not be made
+    /// online only a moment ago): its bytes still count, so younger files are picked in its place.
     pub fn unpinned_local_files_over_limit(
         &self,
         max_unpinned_cache_bytes: i64,
         opened_before: i64,
+        left: &std::collections::HashSet<String>,
     ) -> Result<Vec<(String, String, i64)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut total: i64 = conn.query_row(
@@ -213,6 +215,9 @@ impl StateDb {
                 break;
             }
             let (file_id, path, size_bytes, cache_bytes) = row?;
+            if left.contains(&file_id) {
+                continue;
+            }
             total = total.saturating_sub(cache_bytes);
             picked.push((file_id, path, size_bytes));
         }

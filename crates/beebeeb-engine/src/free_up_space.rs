@@ -745,7 +745,9 @@ pub(crate) const LIMIT_SPARES_OPENED_SECS: i64 = 30;
 /// Win-16 (old task 1651): the downloaded limit on Windows. The files over `max_unpinned_cache_bytes`, oldest opened
 /// first ([`crate::state_db::StateDb::unpinned_local_files_over_limit`]), go through [`dehydrate_these`]: the bytes
 /// really leave the disk, and every guard of Free up space holds (a kept file, an unsent change, a file open in
-/// another program, a file of unknown content until its check says it is agreed).
+/// another program, a file of unknown content until its check says it is agreed). A file that could not go is passed
+/// over for [`LIMIT_ASKS_AGAIN_AFTER`], and the next oldest are asked instead: the same few, tried on every tick, kept
+/// the limit exceeded.
 #[cfg(target_os = "windows")]
 pub(crate) fn free_over_limit_now(
     identity: &crate::identity::EngineIdentity,
@@ -755,20 +757,54 @@ pub(crate) fn free_over_limit_now(
     now: i64,
     go_on: &dyn Fn() -> bool,
 ) -> Result<(FreeUpSpaceResult, Vec<String>), String> {
-    let over = db
-        .unpinned_local_files_over_limit(max_unpinned_cache_bytes, now.saturating_sub(LIMIT_SPARES_OPENED_SECS))
-        .map_err(|e| format!("list the files over the limit: {e}"))?;
-    if over.is_empty() {
-        return Ok((
-            FreeUpSpaceResult {
-                bytes_freed: 0,
-                not_freed: Vec::new(),
-            },
-            Vec::new(),
-        ));
+    let mut passed_over: std::collections::HashSet<String> = {
+        let mut left = LIMIT_LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        left.retain(|_, at| at.elapsed() < LIMIT_ASKS_AGAIN_AFTER);
+        left.keys().cloned().collect()
+    };
+    let mut result = FreeUpSpaceResult {
+        bytes_freed: 0,
+        not_freed: Vec::new(),
+    };
+    let mut freed = Vec::new();
+    // Each round asks files this pass has not asked yet, so it ends.
+    while go_on() {
+        let over = db
+            .unpinned_local_files_over_limit(
+                max_unpinned_cache_bytes,
+                now.saturating_sub(LIMIT_SPARES_OPENED_SECS),
+                &passed_over,
+            )
+            .map_err(|e| format!("list the files over the limit: {e}"))?;
+        if over.is_empty() {
+            break;
+        }
+        let asked: Vec<String> = over.iter().map(|(file_id, ..)| file_id.clone()).collect();
+        let (round, gone) = dehydrate_these(identity, db, sync_root, over, go_on);
+        result.bytes_freed = result.bytes_freed.saturating_add(round.bytes_freed);
+        result.not_freed.extend(round.not_freed);
+        // A round that was stopped did not ask every one of them.
+        if go_on() {
+            let gone: std::collections::HashSet<&String> = gone.iter().collect();
+            let at = std::time::Instant::now();
+            LIMIT_LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(
+                asked.iter().filter(|file_id| !gone.contains(file_id)).map(|file_id| (file_id.clone(), at)),
+            );
+        }
+        passed_over.extend(asked);
+        freed.extend(gone);
     }
-    Ok(dehydrate_these(identity, db, sync_root, over, go_on))
+    Ok((result, freed))
 }
+
+/// How long a file the limit could not make online only is passed over.
+#[cfg(target_os = "windows")]
+const LIMIT_ASKS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The files the limit could not make online only, and when it asked (ids only, in memory).
+#[cfg(target_os = "windows")]
+static LIMIT_LEFT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// One limit pass at a time ([`free_over_limit`]).
 #[cfg(target_os = "windows")]

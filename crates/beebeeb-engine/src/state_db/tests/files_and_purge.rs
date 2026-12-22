@@ -1169,9 +1169,10 @@ fn win16_the_limit_picks_the_oldest_opened_local_files_until_under() {
     db.mark_cached("older", "", 300, 20).unwrap();
     db.mark_cached("fresh", "", 600, 100).unwrap();
 
-    assert_eq!(db.unpinned_local_files_over_limit(1_600, 100).unwrap(), vec![]);
+    let none = std::collections::HashSet::new();
+    assert_eq!(db.unpinned_local_files_over_limit(1_600, 100, &none).unwrap(), vec![]);
     assert_eq!(
-        db.unpinned_local_files_over_limit(1_000, 100).unwrap(),
+        db.unpinned_local_files_over_limit(1_000, 100, &none).unwrap(),
         vec![
             ("older".to_string(), "/Older.txt".to_string(), 300),
             ("old".to_string(), "/Old.txt".to_string(), 700)
@@ -1179,8 +1180,13 @@ fn win16_the_limit_picks_the_oldest_opened_local_files_until_under() {
         "1,600 over 1,000: the two oldest; the file opened at 100 is spared"
     );
     assert_eq!(
-        db.unpinned_local_files_over_limit(1_300, 100).unwrap(),
+        db.unpinned_local_files_over_limit(1_300, 100, &none).unwrap(),
         vec![("older".to_string(), "/Older.txt".to_string(), 300)]
+    );
+    assert_eq!(
+        db.unpinned_local_files_over_limit(1_300, 100, &["older".to_string()].into()).unwrap(),
+        vec![("old".to_string(), "/Old.txt".to_string(), 700)],
+        "the oldest could not go: the next one does"
     );
     assert_eq!(
         db.get_file("older").unwrap().unwrap().status,
