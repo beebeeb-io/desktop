@@ -31,8 +31,8 @@ pub struct PopulateStats {
     pub name_conflicts: usize,
     /// Rows skipped because that check could not finish (retried next pass).
     pub name_check_errors: usize,
-    /// 0.9.4: rows that get no entry yet: their own is at another place and waits to be moved, or their place still has
-    /// the entry of an item that does.
+    /// 0.9.4: rows that get no entry yet: their own is at another place and waits to be moved (or its rename to be sent),
+    /// or their place still has the entry of an item that does.
     pub waiting: usize,
     /// w36: rows that got per-row file work this pass (every row but the ones the memo skipped).
     pub visited: usize,
@@ -140,19 +140,20 @@ pub(super) fn populate_placeholders_in(
     if crate::state_db::first_walk_owed() {
         return stats;
     }
+    let mut entries = match db.list_by_status(crate::state_db::FileStatus::CloudOnly) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list cloud-only files for placeholder seeding");
+            return stats;
+        }
+    };
+    // After the rows: one renamed elsewhere in between has its line here, so its old path gets no second entry.
     let moved = match Moved::read(db) {
         Ok(moved) => moved,
         Err(e) => {
             tracing::warn!(error = %e, "could not read which items wait to be moved; no placeholder is made this pass");
             // Asked again next pass.
             stats.name_check_errors = 1;
-            return stats;
-        }
-    };
-    let mut entries = match db.list_by_status(crate::state_db::FileStatus::CloudOnly) {
-        Ok(entries) => entries,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not list cloud-only files for placeholder seeding");
             return stats;
         }
     };
@@ -198,6 +199,7 @@ pub(super) fn populate_placeholders_in(
             // Task 2407 (core 2404): the folders this pass found to be their own names, each looked up once per pass.
             dirs: crate::name_alias::CheckedDirs::new(sync_root),
             moved: moved.as_ref(),
+            renamed_here: RenamedHere::read(db),
             stats: &mut stats,
         };
         let folder_of = |e: &crate::state_db::FileEntry| {
@@ -281,6 +283,35 @@ impl Moved {
     }
 }
 
+/// 0.9.4: the items with an entry that was renamed on this PC and cannot be sent yet: that is their entry, and what is in
+/// such a folder is in it. A second one at the old place would make the renamed one read as a copy that was left behind.
+#[derive(Default)]
+struct RenamedHere {
+    ids: std::collections::HashSet<String>,
+    /// Their rows' paths.
+    rows: std::collections::HashSet<String>,
+}
+
+impl RenamedHere {
+    fn read(db: &crate::state_db::StateDb) -> Self {
+        let ids = super::bridge().map(|bridge| bridge.renamed_here_ids()).unwrap_or_default();
+        let rows = ids
+            .iter()
+            .filter_map(|id| db.get_file(id).ok().flatten())
+            .map(|row| row.path.trim_matches('/').to_string())
+            .filter(|path| !path.is_empty())
+            .collect();
+        Self { ids, rows }
+    }
+
+    /// Whether the row `entry` at `rel`, or a folder it is in, is one of them.
+    fn has(&self, entry: &crate::state_db::FileEntry, rel: &str) -> bool {
+        !self.ids.is_empty()
+            && (self.ids.contains(&entry.file_id)
+                || rel.match_indices('/').any(|(at, _)| self.rows.contains(&rel[..at])))
+    }
+}
+
 /// One row on its way to a create call.
 struct ToMint<'e> {
     entry: &'e crate::state_db::FileEntry,
@@ -306,6 +337,7 @@ struct Pass<'a> {
     backups: crate::backup_protect::BackupsTree,
     dirs: crate::name_alias::CheckedDirs<'a>,
     moved: Option<&'a Moved>,
+    renamed_here: RenamedHere,
     stats: &'a mut PopulateStats,
 }
 
@@ -384,6 +416,10 @@ impl Pass<'_> {
         // LD-0113 (core's `is_hidden_backup_item`): a device folder's manifest is never in the drive.
         if self.backups.is_hidden(rel) {
             self.stats.skipped += 1;
+            return None;
+        }
+        if self.renamed_here.has(entry, rel) {
+            self.stats.waiting += 1;
             return None;
         }
         let place = match self.moved.map(|moved| moved.place(self.db, entry, rel)) {
@@ -724,7 +760,11 @@ impl EarlyPasses {
 }
 
 /// LD-0113 §6.3: put back every placeholder a protected row lost (the after-the-fact restore), now.
+///
+/// Never beside another pass or the mover (`placed_memo`): a folder renamed on disk between two of its steps would be
+/// made again under its old name. It looks at every row, so it keeps its own memo.
 pub fn restore_placeholders(db: &crate::state_db::StateDb, sync_root: &std::path::Path) -> usize {
+    let _one_at_a_time = super::placed_memo();
     populate_placeholders(db, sync_root, &mut PlacedMemo::default()).created
 }
 
