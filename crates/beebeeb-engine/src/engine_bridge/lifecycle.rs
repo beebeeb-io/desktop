@@ -46,6 +46,7 @@ impl EngineBridge {
             chain_after: crate::write_token::ChainAfter::Any,
             superseded: Default::default(),
             trash_hold: Default::default(),
+            plain_folders: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             seams: Seams::default(),
         }

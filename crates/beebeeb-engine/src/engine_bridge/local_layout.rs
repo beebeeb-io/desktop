@@ -212,6 +212,7 @@ impl EngineBridge {
         match self.queue_finder_create(target) {
             Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
                 tracing::info!(op_id = %op_id, folder_id = %folder_id, "upload driver: scaffolded vault folder for nested upload");
+                crate::watcher::folder_made_here(self, path, &folder_id);
                 Some(folder_id)
             }
             Ok(FinderWriteOutcome::Ignored { .. }) => None,

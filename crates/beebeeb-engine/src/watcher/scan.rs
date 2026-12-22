@@ -374,6 +374,7 @@ pub(super) async fn scan_loop(
                 _ = &mut shutdown_rx => {
                     tracing::debug!("enumeration scan loop shutting down");
                     set_changes_pending(false);
+                    local_folders::set_scan_runs(false);
                     return;
                 }
                 _ = tokio::time::sleep_until(wake) => {}
@@ -390,11 +391,16 @@ pub(super) async fn scan_loop(
             {
                 Ok(mut gathered) => {
                     set_changes_pending(gathered.named());
-                    memo.owe_full |= memo.folders.note(gathered.take_folders());
+                    memo.owe_full |= memo.folders.note(&bridge, gathered.take_folders());
+                    // What went while the scan ran is known now.
+                    local_folders::set_scan_runs(false);
                     feed = Some(gathered);
                 }
                 // As for a scan: the feed is lost, the next pass opens a new one and walks everything.
-                Err(e) => tracing::warn!(error = %e, "change feed read panicked; continuing"),
+                Err(e) => {
+                    local_folders::set_scan_runs(false);
+                    tracing::warn!(error = %e, "change feed read panicked; continuing");
+                }
             }
         }
 
@@ -413,6 +419,7 @@ pub(super) async fn scan_loop(
         let mut memo_for_scan = std::mem::take(&mut memo);
         let feed_for_scan = feed.take();
         let scan_began = Instant::now();
+        local_folders::set_scan_runs(true);
         match tokio::task::spawn_blocking(move || {
             let mut feed = feed_for_scan.unwrap_or_else(|| Gathered::new(super::change_feed::open(&root_for_scan)));
             scan_tick(&bridge_for_scan, &root_for_scan, &mut memo_for_scan, &mut feed);
@@ -429,7 +436,10 @@ pub(super) async fn scan_loop(
             }
             // The blocking task panicked — log and continue. Never let one bad
             // scan kill the loop. The memo and the feed are lost: the next pass classifies every file.
-            Err(e) => tracing::warn!(error = %e, "enumeration scan task panicked; continuing"),
+            Err(e) => {
+                local_folders::set_scan_runs(false);
+                tracing::warn!(error = %e, "enumeration scan task panicked; continuing");
+            }
         }
     }
 }
@@ -448,7 +458,7 @@ pub fn scan_tick(
     memo.missing.look(bridge, sync_root);
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
-    memo.owe_full |= memo.folders.note(feed.take_folders());
+    memo.owe_full |= memo.folders.note(bridge, feed.take_folders());
     let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
     // An item with no entry waits for one full walk (R17), which settles nothing before the account's list is in.

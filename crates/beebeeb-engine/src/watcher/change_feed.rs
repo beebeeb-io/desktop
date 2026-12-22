@@ -247,6 +247,8 @@ mod usn {
         folders: FolderChanges,
         /// The last rename noted, `(folder, parent)`: the journal repeats it when the folder's handle is closed.
         last_rename: Option<(u64, u64)>,
+        /// The folders not taken yet that were renamed to a place that cannot be opened, with their index in `folders`.
+        unplaced: HashMap<u64, usize>,
     }
 
     impl UsnFeed {
@@ -311,6 +313,7 @@ mod usn {
                     parents: HashMap::new(),
                     folders: FolderChanges::default(),
                     last_rename: None,
+                    unplaced: HashMap::new(),
                 };
                 let mut buf = vec![0u8; BUF];
                 if feed.read(&mut buf).is_some() {
@@ -373,17 +376,25 @@ mod usn {
                 lost: true,
             };
             self.last_rename = None;
+            self.unplaced.clear();
         }
 
         /// 0.9.4: keep what a record says of the folder `folder`: gone, or somewhere else than it was. Where a rename
         /// took it is read from its new parent, and when that cannot be opened from the folder itself. When neither
-        /// can, nothing is kept: a delete that follows has its own record.
+        /// can, it moved: it is not where it was, and a later delete is none at that place. Unless that delete comes
+        /// at once: NTFS puts a deleted folder that a program still has open in such a place of its own first.
         fn note_folder(&mut self, folder: u64, parent: u64, reason: u32) {
             if self.folders.lost {
                 return;
             }
             let change = if reason & USN_REASON_FILE_DELETE != 0 {
                 self.last_rename = None;
+                if let Some(at) = self.unplaced.remove(&folder)
+                    && let Some(renamed) = self.folders.changes.get_mut(at)
+                {
+                    renamed.1 = FolderChange::Gone;
+                    return;
+                }
                 FolderChange::Gone
             } else if reason & USN_REASON_RENAME_NEW_NAME != 0 {
                 if self.last_rename == Some((folder, parent)) {
@@ -399,7 +410,10 @@ mod usn {
                     match to {
                         Some(to) if in_recycle_bin(&to) => FolderChange::Gone,
                         Some(_) => FolderChange::Moved,
-                        None => return,
+                        None => {
+                            self.unplaced.insert(folder, self.folders.changes.len());
+                            FolderChange::Moved
+                        }
                     }
                 }
             } else {
@@ -549,6 +563,7 @@ mod usn {
         }
 
         fn take_folders(&mut self) -> FolderChanges {
+            self.unplaced.clear();
             std::mem::take(&mut self.folders)
         }
     }

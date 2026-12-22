@@ -58,11 +58,13 @@ impl TrashHold {
         self.burst().is_some()
     }
 
-    /// `true` once, when the deletes ended (or took too long): what waited is released now.
+    /// `true` once, when the deletes ended (or took too long): what waited is released now. Not while a folder's own
+    /// delete waits to be judged: its trash takes the place of the ones in it.
     pub(super) fn ended(&self) -> bool {
         let mut burst = self.burst();
         let over = burst.as_ref().is_some_and(|burst| {
-            (burst.scanned && burst.last.elapsed() >= QUIET) || burst.first.elapsed() >= LONGEST
+            (burst.scanned && burst.last.elapsed() >= QUIET && !local_folders::a_folder_waits())
+                || burst.first.elapsed() >= LONGEST
         });
         if over {
             *burst = None;

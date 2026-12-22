@@ -131,7 +131,8 @@ pub use change_feed::{ChangeFeed, Changes, FolderChange, FolderChanges, Gathered
 
 mod local_folders;
 #[cfg(target_os = "windows")]
-pub(crate) use local_folders::folder_gone_here;
+pub(crate) use local_folders::{folder_gone_here, scan_runs};
+pub(crate) use local_folders::{PlainFolders, folder_made_here};
 pub use local_folders::{GoneFolder, forget_engine_removed_folder, note_engine_removed_folder};
 
 mod renames;
@@ -289,6 +290,13 @@ pub(crate) fn run_scan(
             if matches!(bridge.db().get_sync_cursor(), Ok(None)) {
                 // dc-166: a pass the feed does not ask for must come back for it.
                 owe_full.set(true);
+                return;
+            }
+            // 0.9.4: a folder made here and renamed or moved before it was a placeholder is still its item.
+            if row.as_ref().is_none_or(|row| row.status == crate::state_db::FileStatus::Trashing)
+                && let Some(again) = local_folders::follow_plain(bridge, sync_root, dir_path, stamp.entry_id())
+            {
+                ask_again.borrow_mut().extend(again);
                 return;
             }
             // 0.9.3: only a trashed folder has this name: a new folder is made, a leftover of the trashed one is not.
@@ -494,12 +502,12 @@ fn in_disabled_backup(
 }
 
 /// 0.9.3: whether a folder may be made at `path` for something new in it, outside a scan pass (which has read the
-/// enabled backup folders already).
+/// enabled backup folders already). 0.9.4: not for one that is an item already, renamed here: the scan sends that first.
 pub(crate) fn may_make_folder(bridge: &EngineBridge, sync_root: &std::path::Path, path: &std::path::Path) -> bool {
     let enabled = crate::config::DesktopConfig::load_for(bridge.identity)
         .ok()
         .map(|cfg| cfg.backup_keys_of(bridge.db()).into_iter().collect());
-    !in_disabled_backup(enabled.as_ref(), sync_root, path)
+    !in_disabled_backup(enabled.as_ref(), sync_root, path) && !local_folders::is_renamed_plain(bridge, sync_root, path)
 }
 
 /// Classify a settled create/modify path through the one shared, parent-aware

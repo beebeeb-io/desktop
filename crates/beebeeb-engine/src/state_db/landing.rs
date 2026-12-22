@@ -1100,6 +1100,21 @@ impl StateDb {
         .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()
     }
+    /// 0.9.4: the live folders the account has in the folder `file_id`, at any depth.
+    pub fn live_folders_inside(&self, file_id: &str) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // By `idx_files_parent_id` alone, one folder at a time.
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(id) AS (
+                 SELECT file_id FROM files WHERE parent_id = ?1 AND +item_kind = 'folder' AND +status != 'trashing'
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files AS f ON f.parent_id = inside.id
+                  WHERE +f.item_kind = 'folder' AND +f.status != 'trashing')
+             SELECT id FROM inside",
+        )?
+        .query_map(params![file_id], |r| r.get(0))?
+        .collect()
+    }
     /// 0.9.3: the queued renames of `file_id` that moved no row (made in a folder renamed here and not pulled yet), oldest
     /// first: the op and the name it gives.
     pub fn queued_plain_renames(&self, file_id: &str) -> Result<Vec<(String, String)>> {

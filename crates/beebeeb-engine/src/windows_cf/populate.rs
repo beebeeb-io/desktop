@@ -200,6 +200,7 @@ pub(super) fn populate_placeholders_in(
             dirs: crate::name_alias::CheckedDirs::new(sync_root),
             moved: moved.as_ref(),
             renamed_here: RenamedHere::read(db),
+            gone_now: Default::default(),
             stats: &mut stats,
         };
         let folder_of = |e: &crate::state_db::FileEntry| {
@@ -338,6 +339,8 @@ struct Pass<'a> {
     dirs: crate::name_alias::CheckedDirs<'a>,
     moved: Option<&'a Moved>,
     renamed_here: RenamedHere,
+    /// 0.9.4: folders placed before and gone now, while the scan runs: nothing is made in them this pass.
+    gone_now: std::collections::HashSet<std::path::PathBuf>,
     stats: &'a mut PopulateStats,
 }
 
@@ -467,9 +470,19 @@ impl Pass<'_> {
                 self.placed.insert(entry.file_id.clone(), (place, listed));
                 return None;
             }
+            // 0.9.4: a folder (or a file with its folder) that went while the scan runs: the journal says after it whether
+            // it was deleted. It stays placed, so the next pass finds it the same way.
+            if crate::watcher::scan_runs() && (entry.is_dir() || self.listing(&parent_dir).is_none()) {
+                self.gone_now.insert(if entry.is_dir() { local_path } else { parent_dir });
+                self.placed.insert(entry.file_id.clone(), (place, listed));
+                self.stats.deferred += 1;
+                return None;
+            }
         }
         // 0.9.4: a folder just deleted in Explorer is not made again, nor anything in it, before its delete is judged.
-        if crate::watcher::folder_gone_here(&local_path) {
+        if crate::watcher::folder_gone_here(&local_path)
+            || (!self.gone_now.is_empty() && local_path.ancestors().skip(1).any(|above| self.gone_now.contains(above)))
+        {
             self.stats.deferred += 1;
             return None;
         }
@@ -601,6 +614,8 @@ impl Pass<'_> {
                 // Created under exactly its name: rows below it need no lookup of it this pass.
                 if entry.is_dir() {
                     self.dirs.mark_own(parent_dir.join(name));
+                    // The engine may have removed one here before: a delete from now on is the person's.
+                    crate::watcher::forget_engine_removed_folder(&parent_dir.join(name));
                 }
                 // LD-0113 Amendment 8a: a Backups root minted again (the after-the-fact restore) shows its
                 // badge again.

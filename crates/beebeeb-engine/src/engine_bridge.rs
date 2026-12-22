@@ -114,6 +114,8 @@ pub struct EngineBridge {
     refusal_brake: retry_rule::RefusalBrake,
     /// 0.9.4: whether deletes are still arriving from the sync folder; the trashes queued meanwhile wait for the end.
     pub(crate) trash_hold: crate::watcher::TrashHold,
+    /// 0.9.4: which item each folder made on this PC is, until it is a placeholder.
+    pub(crate) plain_folders: crate::watcher::PlainFolders,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }
