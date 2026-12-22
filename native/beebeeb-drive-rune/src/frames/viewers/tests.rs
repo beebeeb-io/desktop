@@ -1471,3 +1471,23 @@ fn the_viewer_more_menu_closes_on_escape() {
     press(&mut rt, Key::Escape);
     assert!(!has(&rt, "more-menu"));
 }
+
+/// M11: "Restart to update" pressed outside Settings asks about unsaved words first, as a quit does.
+#[test]
+fn the_update_button_asks_about_unsaved_changes_first() {
+    use super::unsaved_guard::{Then, holds};
+    if !crate::shell::update_notice::IN_PLACE {
+        return;
+    }
+    let (mut rt, _calls) = note(false, false);
+    edit_and_type(&mut rt);
+    crate::shell::host::install_update(&mut rt.state);
+    assert_eq!(rt.state.viewer.leave.as_ref().map(|l| l.then), Some(Then::Update));
+    assert!(holds(&rt.state));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(
+        info(&rt, "btn-2").label.as_deref(),
+        Some("Discard and update, destructive")
+    );
+}

@@ -13,6 +13,7 @@ use crate::theme::tokens::{self, type_, Theme};
 use crate::ui::au::{self, type_au, ButtonKind, ButtonSize, ButtonState, FieldSpec, FieldState, Keys, Tone};
 use crate::ui::kit;
 use crate::State;
+use crate::shell::update_notice::UpdateNotice;
 
 const PRODUCT: &str = "Drive";
 const ONE_ACCOUNT: &str = "One Beebeeb account for Drive and Pass.";
@@ -38,7 +39,7 @@ const DELETED: &str = "This account has been deleted. We can't recover it.";
 const LOCK_NOTE: &str =
     "Five wrong tries lock an account for 30\u{a0}s to 15\u{a0}min. We email its owner an unlock link.";
 
-pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
+pub fn view(ui: &Ui, name: &str, update: Option<&UpdateNotice>, cx: &mut Cx<State>) -> El {
     let t = tokens::theme(cx.system_dark());
     // On Windows, Enter presses the focused button or link (and Space does too).
     cx.web_focus();
@@ -64,6 +65,15 @@ pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
         Screen::PasswordChanged => view_recover::password_changed(&mut k, &t),
         Screen::Create(step) => super::view_create::view(ui, *step, &mut k, &t),
     };
+    // M11: signed out, this window is all there is. Only on the screens where nothing is under way, so a restart
+    // loses nothing typed. No frame draws it: the kit's banner and button under the column.
+    let resting = matches!(ui.screen, Screen::Welcome | Screen::SignIn | Screen::ContinueAs(_))
+        && !ui.busy
+        && !ui.passkey_waiting();
+    let column = match update.filter(|_| resting) {
+        Some(update) => column.child(update_block(update, &mut k, &t)),
+        None => column,
+    };
     au::page(
         name,
         PRODUCT,
@@ -73,6 +83,26 @@ pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
         cx,
     )
     .on_key(super::on_key)
+}
+
+/// The update on offer: its title and line, and Settings' button.
+fn update_block(update: &UpdateNotice, k: &mut Keys, t: &Theme) -> El {
+    let mut c = col().key("au-update").w_full().gap(space::S6).child(au::banner(
+        k,
+        Tone::Neutral,
+        &crate::frames::tray::icons::DOWNLOAD,
+        Some(&update.title()),
+        Some(&update.line()),
+        false,
+        t,
+    ));
+    if let Some(word) = update.button() {
+        c = c.child(
+            au::button(k, word, None, ButtonKind::Outline, ButtonSize::Md, ButtonState::Enabled, t)
+                .on_press_tx(|s: &mut State, _: &mut rune::Tx| crate::shell::host::install_update(s)),
+        );
+    }
+    c
 }
 
 /// The window with nothing in its column: the state was dropped (signed in) and the shell has

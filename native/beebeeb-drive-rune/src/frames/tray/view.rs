@@ -103,7 +103,7 @@ fn status_icon(status: &Status) -> &'static Icon {
         Status::NeedsDecision { .. } | Status::Stopped { .. } | Status::KeysUnreadable => &icons::ALERT,
         Status::Offline => &icons::CLOUD_OFF,
         Status::StorageAlmostFull { .. } | Status::StorageFull { .. } => &icons::STORAGE,
-        Status::UpdateAvailable { .. } | Status::UpdateRequired => &icons::DOWNLOAD,
+        Status::UpdateAvailable(..) | Status::UpdateRequired => &icons::DOWNLOAD,
         Status::Locked | Status::LockedSyncOff => &icons::LOCK,
         Status::NoPlan { .. } | Status::NotSyncing => &icons::INFO,
         Status::AddingToExplorer | Status::ExplorerFailed { .. } => &icons::EXPLORER,

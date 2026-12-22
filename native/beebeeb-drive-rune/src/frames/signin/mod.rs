@@ -769,7 +769,7 @@ pub fn start() -> Option<Ui> {
 pub fn frame(s: &State, cx: &mut Cx<State>) -> El {
     let name = s.identity.product_name();
     match &s.signin {
-        Some(ui) => view(ui, name, cx),
+        Some(ui) => view(ui, name, s.global.update.as_ref(), cx),
         None => view::closed(name, cx),
     }
 }

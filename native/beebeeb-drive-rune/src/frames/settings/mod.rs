@@ -799,7 +799,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if pumped.start_sync {
         s.shell.start_sync();
     }
-    if pumped.restart {
+    // Words typed while the update downloaded are asked about before the app goes; the installer waits.
+    if pumped.restart && !crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
         tx.quit();
     }
     pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart

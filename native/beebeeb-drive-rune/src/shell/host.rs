@@ -265,6 +265,11 @@ impl Shell {
         self.wiring.window.clone()
     }
 
+    /// The update on offer changed (`update_notice::follow`): the next [`Shell::refresh`] shows it.
+    pub(crate) fn set_update(&self, update: Option<super::update_notice::UpdateNotice>) {
+        self.actions.set_update(update);
+    }
+
     /// Asks the engine to start syncing; refused while another agent holds the profile.
     pub fn start_sync(&self) {
         if let Err(error) = self.actions.start_sync() {
@@ -691,6 +696,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // The engine's answers that arrive between presses (a sign-in that took a second, the other device).
     changed |= crate::frames::signin::poll(s, tx);
     changed |= crate::frames::settings::poll(s, tx);
+    changed |= super::update_notice::follow(s);
     changed |= super::crash_notice::poll(s);
     // The account sections: the pane that shows is read when it opens; answers come in (`engine_host::account`).
     changed |= crate::frames::account::poll(s, tx);
@@ -1016,6 +1022,25 @@ fn save_phrase(s: &mut State) {
     if worker.is_err() {
         log("the master key was not saved: the save could not start");
     }
+}
+
+/// The update button outside Settings (the Files window's line, the sign-in window, the flyout): what Settings'
+/// button does. An open document with unsaved changes is asked about first. A Mac opens the download page.
+pub(crate) fn install_update(s: &mut State) {
+    if !super::update_notice::IN_PLACE {
+        open_named_page("download");
+        return;
+    }
+    use crate::frames::viewers::unsaved_guard::{Then, ask};
+    if !ask(s, Then::Update) {
+        start_update(s);
+    }
+}
+
+/// The press, with nothing left to ask.
+pub(crate) fn start_update(s: &mut State) {
+    s.settings.source.restart_to_update();
+    super::update_notice::follow(s);
 }
 
 /// Takes every intent the sign-in screens queued (`signin::Ui::take_intents`) and acts on it. A finished

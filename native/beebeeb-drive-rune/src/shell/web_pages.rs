@@ -45,6 +45,8 @@ pub const NAMES: &[(&str, &str)] = &[
     // The web has no route of its own for the data export; it runs on the privacy page (`repos/web`,
     // `pages/settings/privacy`).
     ("export-my-data", "https://app.beebeeb.io/settings/privacy"),
+    // `repos/site`, `src/pages/download.astro`: a Mac's "Download update" (`shell::update_notice`).
+    ("download", "https://beebeeb.io/download"),
     // `SUPPORT`; the subject is fixed here (see [`support_mailto`] for one with its own subject).
     ("support", "mailto:support@beebeeb.io?subject=Beebeeb%20support"),
 ];

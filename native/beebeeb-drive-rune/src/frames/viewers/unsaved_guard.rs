@@ -18,6 +18,8 @@ pub(crate) enum Then {
     Quit,
     /// The no-plan screen's sign-out.
     GateSignOut,
+    /// "Restart to update" pressed outside Settings.
+    Update,
 }
 
 impl Then {
@@ -25,18 +27,21 @@ impl Then {
         match self {
             Then::Quit => "Quit",
             Then::GateSignOut => "Sign out",
+            Then::Update => "Restart to update",
         }
     }
     fn discard(self) -> &'static str {
         match self {
             Then::Quit => "Discard and quit",
             Then::GateSignOut => "Discard and sign out",
+            Then::Update => "Discard and update",
         }
     }
     fn nothing_done(self) -> &'static str {
         match self {
             Then::Quit => "Nothing was closed.",
             Then::GateSignOut => "Nothing was signed out.",
+            Then::Update => "Nothing was updated.",
         }
     }
 }
@@ -164,6 +169,7 @@ fn proceed(s: &mut State, tx: &mut Tx, then: Then, discard: bool) {
     match then {
         Then::Quit => tx.quit(),
         Then::GateSignOut => crate::frames::signin::before_files::sign_out_now(s, discard),
+        Then::Update => crate::shell::host::start_update(s),
     }
 }
 
@@ -186,6 +192,7 @@ fn on_discard(s: &mut State, tx: &mut Tx) {
         let how = match then {
             Then::Quit => "quit prompt",
             Then::GateSignOut => "sign-out prompt",
+            Then::Update => "update prompt",
         };
         if let Some(ui) = s.viewer.ui.as_mut() {
             ui.office_discard_draft(how);
