@@ -57,7 +57,11 @@ impl SharedNames {
         if held.session != Some(session) {
             *held = Asked { session: Some(session), ..Asked::default() };
         }
-        (!std::mem::replace(&mut held.asking, true)).then_some(Round { names: self, session })
+        // Never a round built and dropped here: its drop takes the lock this holds.
+        if std::mem::replace(&mut held.asking, true) {
+            return None;
+        }
+        Some(Round { names: self, session })
     }
 }
 

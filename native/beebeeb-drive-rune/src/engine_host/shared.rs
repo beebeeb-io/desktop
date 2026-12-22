@@ -50,7 +50,7 @@ use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::settings_api::AccountCallError;
 use beebeeb_engine::app::share_invite_api::{InviteAnswer, InviteRefused};
 use beebeeb_engine::app::shares_api::{
-    OneLink, OPENING_SHARED_FOLDER, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
+    ENCRYPTED_ITEM, OneLink, OPENING_SHARED_FOLDER, ShareChange, ShareChangeError, ShareMember, ShareRoutes, SharesOverview,
 };
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::drive_v2::model::mime_for_name;
@@ -409,13 +409,13 @@ impl<C: CredentialStores> EngineSharedSource<C> {
         }
     }
 
-    /// Lays the folder names that came after the lists over the rows still waiting for one.
+    /// Lays the folder names that came after the lists over the rows still waiting for one, or whose name did not open.
     fn name_folders(&mut self) {
         let Some(held) = self.held.as_mut() else {
             return;
         };
         let names = self.engine.shared_folder_names_known(held.session);
-        for row in held.with_me.iter_mut().filter(|row| row.name == OPENING_SHARED_FOLDER) {
+        for row in held.with_me.iter_mut().filter(|row| [OPENING_SHARED_FOLDER, ENCRYPTED_ITEM].contains(&row.name.as_str())) {
             if let Some(name) = held.invites.get(&row.id).and_then(|invite| names.get(invite)) {
                 row.name = name.clone();
             }
