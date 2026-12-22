@@ -342,8 +342,9 @@ impl<C: CredentialStores> Engine<C> {
         if folders.is_empty() {
             return names;
         }
-        // For changes: opening a folder remembers that it has a custody record (the sync side's rule).
-        let Ok(state) = self.local_state_for_changes() else {
+        // Read-only: it never waits for the sync engine's writes. What opening a folder would remember is left to the
+        // next sync pass (`AccountScope::remember_custody`).
+        let Ok(state) = self.local_state() else {
             return names;
         };
         if state.session() != session {

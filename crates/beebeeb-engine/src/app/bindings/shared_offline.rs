@@ -75,7 +75,7 @@ impl<C: CredentialStores> Engine<C> {
         if !self.acct.session_unchanged_since(session) {
             return Err(SharedKeepRefused::NotSignedIn);
         }
-        let state = self.local_state_for_changes().map_err(|_| SharedKeepRefused::NotKept)?;
+        let state = self.local_state().map_err(|_| SharedKeepRefused::NotKept)?;
         if state.session() != session {
             return Err(SharedKeepRefused::NotSignedIn);
         }
