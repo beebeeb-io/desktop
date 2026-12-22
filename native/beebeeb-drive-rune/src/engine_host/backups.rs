@@ -615,6 +615,10 @@ fn run<E: BackupsEngine>(engine: &E, answers: &mpsc::Sender<Answer>, job: Job) {
         None => {}
     }
     if matches!(ask, Ask::RunNow) && still_for(engine, &account) {
+        // What could not be backed up is tried again too: after making room, nothing else would send it.
+        if let Err(error) = engine.retry_items_for(engine.stamp().0, None) {
+            log(format!("backups: what was not backed up is not tried again ({})", error.kind()));
+        }
         engine.request_pass();
     }
     if let Ask::Switch(key, on) = ask {
