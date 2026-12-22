@@ -125,6 +125,38 @@ fn the_renames_that_wait_for_a_put_back() {
     assert!(waiting().is_empty(), "nothing holds the row any more");
 }
 
+/// While the window's rename waits for its answer (or for its put-back) another device moves the item: the row keeps the
+/// window's name, so the place it is put back to is no longer the server's, and the list is asked again. An answer that
+/// names the old place, or this one, asks nothing (an account can hold 341,000 files).
+#[test]
+fn a_put_back_after_another_device_moved_the_item_asks_for_the_list_again() {
+    for (server_says, asks) in [("moved elsewhere.txt", true), ("say \"hi\".txt", false), ("say hi.txt", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = test_bridge(&dir.path().join("state.db"));
+        let db = bridge.db();
+        let id = "a1700000-0000-4000-8000-0000000000d4";
+        seed_bridge_row(&bridge, id, "say \"hi\".txt", None, FileStatus::CloudOnly, 0);
+        let target = FinderWriteTarget {
+            file_id: Some(id.into()),
+            parent_id: None,
+            filename: "say hi.txt".into(),
+            rel_path: None,
+            kind: FinderWriteItemKind::File,
+            contents_path: None,
+            content_type: None,
+            base_version_identifier: None,
+        };
+        bridge.queue_app_rename(target, "say \"hi\".txt", "say hi.txt").unwrap();
+        let mut from_server = db.get_file(id).unwrap().unwrap();
+        from_server.path = server_says.into();
+        assert_eq!(db.upsert_server_file_row(&from_server, |_| {}).unwrap(), "say hi.txt", "held");
+        let op = db.list_due_operations(i64::MAX / 2).unwrap().remove(0);
+        assert_eq!(db.peek_resnapshot_request().unwrap(), None);
+        assert!(db.revert_app_rename(&op).unwrap());
+        assert_eq!(db.peek_resnapshot_request().unwrap().is_some(), asks, "{server_says}");
+    }
+}
+
 #[cfg(windows)]
 mod windows_cf {
     use super::*;
@@ -146,14 +178,15 @@ mod windows_cf {
         /// A registered scratch root; a file and a folder (with a file) renamed in the app from names Windows refuses,
         /// their placeholders made under the new names, and a server that refuses every rename.
         fn new() -> Self {
+            Self::refusing("403 Forbidden", serde_json::json!({ "error": "forbidden" }))
+        }
+
+        fn refusing(status: &str, body: serde_json::Value) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("root");
             std::fs::create_dir(&root).unwrap();
             crate::windows_cf::register_test_sync_root(&root).unwrap();
-            let server = SyncMockServer::start(vec![(
-                "403 Forbidden".into(),
-                serde_json::json!({ "error": "forbidden" }),
-            )]);
+            let server = SyncMockServer::start(vec![(status.into(), body)]);
             let bridge = test_bridge_with_api(&temp.path().join("state.db"), server.base_url.clone(), KEY);
             let list = serde_json::from_value(serde_json::json!({
                 "seq_id": 7,
@@ -179,6 +212,17 @@ mod windows_cf {
             // Twice: a test beside this one may hold the placeholder pass's lock for a moment.
             for _ in 0..2 {
                 self.bridge.process_due_operations(&self.root, now_secs() + 3600).await.unwrap();
+            }
+        }
+
+        /// Queue steps until the file has its old name again, five seconds at most.
+        async fn send_until_put_back(&self) {
+            for _ in 0..50 {
+                self.send().await;
+                if self.path(TOP) != "say hi.txt" {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
 
@@ -274,7 +318,7 @@ mod windows_cf {
         assert_eq!(rig.path(TOP), "say hi.txt");
         assert!(rig.bridge.db().list_kept_copies().unwrap().is_empty(), "nothing says it was deleted elsewhere");
         drop(open);
-        rig.send().await;
+        rig.send_until_put_back().await;
         assert_eq!(rig.path(TOP), "say \"hi\".txt");
         assert!(!rig.root.join("say hi.txt").exists());
         rig.nothing_is_trashed();
@@ -299,15 +343,49 @@ mod windows_cf {
         crate::windows_cf::placeholders::create_placeholder(&rig.root, TOP, "say hi.txt", 5, 1_700_000_000, false)
             .unwrap();
         drop(pass);
-        for _ in 0..50 {
-            rig.send().await;
-            if rig.path(TOP) != "say hi.txt" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        rig.send_until_put_back().await;
         assert_eq!(rig.path(TOP), "say \"hi\".txt");
         assert!(!place.exists(), "no placeholder is left at the new name");
         rig.nothing_is_trashed();
+    }
+    /// Refused as a change of a protected folder, which drops the op: one whose put-back must wait stays until it is
+    /// done.
+    #[tokio::test]
+    async fn a_put_back_that_waits_outlives_a_protected_refusal() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let rig = Rig::refusing(
+            "409 Conflict",
+            serde_json::json!({ "error": "protected_folder", "message": "x" }),
+        );
+        rig.downloaded(TOP, "say hi.txt", b"the server's bytes", true);
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(rig.root.join("say hi.txt")).unwrap();
+        rig.send().await;
+        assert_eq!(rig.path(TOP), "say hi.txt");
+        drop(open);
+        rig.send_until_put_back().await;
+        assert_eq!(rig.path(TOP), "say \"hi\".txt");
+        assert!(!rig.root.join("say hi.txt").exists());
+    }
+
+    /// The pass that puts back what a protected folder lost is a placeholder pass too: it waits its turn.
+    #[test]
+    fn the_restore_pass_takes_the_placeholder_lock() {
+        let rig = Rig::new();
+        let place = rig.root.join("say hi.txt");
+        let pass = loop {
+            if let Some(pass) = crate::windows_cf::between_placeholder_passes() {
+                break pass;
+            }
+            std::thread::yield_now();
+        };
+        std::fs::remove_file(&place).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| crate::windows_cf::restore_placeholders(rig.bridge.db(), &rig.root));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let made_early = place.exists();
+            drop(pass);
+            assert!(!made_early, "made while the lock was held");
+        });
+        assert!(place.exists());
     }
 }
