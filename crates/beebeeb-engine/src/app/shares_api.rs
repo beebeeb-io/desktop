@@ -5,10 +5,12 @@
 //! (`share_list`, `share_people`, `share_accept`, `share_set_access`, `share_revoke` with a member); those commands
 //! are left as they were.
 //!
-//! From the SERVER only, for the session in memory: nothing is read from this computer's local state. A name is
-//! decrypted here, with the session's vault key: an incoming item's through core's member key flow
-//! (`share_flow::open_member_file_key`), one of the account's own through `owner_keys::display_name`. No crypto step
-//! is built here. A name that cannot be opened is fixed words, never a field the server sent.
+//! From the SERVER, for the session in memory. A name is decrypted here, with the session's vault key: an incoming
+//! file's through core's member key flow (`share_flow::open_member_file_key`), one of the account's own through
+//! `owner_keys::display_name`. An approved incoming FOLDER's key is a folder key (`encrypted_folder_key`), and its name
+//! is sealed under a key that one opens: the name is the one the sync side read
+//! (`engine_bridge::known_shared_folder_name`, the one thing read from this computer's local state), else it is
+//! opened with the sync side's own steps (`EngineBridge::incoming_folder_name`). No crypto step is built here. A name that cannot be opened is fixed words, never a field the server sent.
 //!
 //! What is handed out ([`SharesOverview`]) carries ids, names, emails, choices and times only. The server's rows also
 //! hold link tokens, wrapped keys and sealed keys: none of them leaves this file, in an answer or in an error.
@@ -19,23 +21,36 @@
 //!
 //! Must not: log a name, an email, an id or anything the server sends.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
 use base64::Engine as _;
 use beebeeb_core::auth_flow::{HttpRequest, Method};
 use beebeeb_core::kdf::MasterKey;
 use beebeeb_core::share_flow::{self, access, request::FILE_REQUESTS_PATH};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::settings_api::AccountCallError;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
+use crate::api_client::ApiClient;
+use crate::engine_bridge::{EngineBridge, KnownFolderName, known_shared_folder_name};
 use crate::{auth_transport, owner_keys};
 
 const INCOMING: &str = "/api/v1/shares/invites/incoming";
 const SENT: &str = "/api/v1/shares/invites/sent";
 const MINE: &str = "/api/v1/shares/mine";
 
-/// The name of an incoming item whose name cannot be opened (not sealed for this account yet, or a folder's).
+/// How long the overview waits for the names of folders the sync side has not read yet; the ones that did not come
+/// in time read [`OPENING_SHARED_FOLDER`] until the next read.
+const FOLDER_NAMES_WAIT: Duration = Duration::from_secs(10);
+/// How many of those folders are read at once.
+const FOLDER_NAMES_AT_ONCE: usize = 4;
+
+/// The name of an incoming item whose key is here and does not open its name.
 pub const ENCRYPTED_ITEM: &str = "Encrypted item";
 /// The name of an incoming folder whose key is not sealed for this account yet: neutral, never a misleading label.
 pub const OPENING_SHARED_FOLDER: &str = "Opening shared folder\u{2026}";
@@ -215,11 +230,12 @@ impl<C: CredentialStores> Engine<C> {
             }
             Ok::<_, AccountCallError>(bodies)
         });
-        drop(token);
         let bodies = read?;
         if !self.acct.session_unchanged_since(session) {
             return Err(AccountCallError::NotSignedIn);
         }
+        let folders = self.incoming_folder_names(session, &token, &key, &bodies[0]);
+        drop(token);
         let master = MasterKey::from_bytes(*key);
         let by_me = sent_shares(&bodies[1], &key);
         let overview = SharesOverview {
@@ -227,6 +243,12 @@ impl<C: CredentialStores> Engine<C> {
             owner_email,
             incoming: list(&bodies[0], "invites")
                 .filter_map(|i| incoming_share(i, &master))
+                .map(|mut item| {
+                    if let Some(name) = folders.get(&item.invite_id) {
+                        item.name = name.clone();
+                    }
+                    item
+                })
                 .collect(),
             links: owned_links(&bodies[2], &by_me, &key),
             by_me,
@@ -238,6 +260,68 @@ impl<C: CredentialStores> Engine<C> {
             return Err(AccountCallError::NotSignedIn);
         }
         Ok(overview)
+    }
+
+    /// The names of the approved incoming folders of `incoming`, by invite: the one the sync side read, else opened
+    /// here (one bounded wait for all of them). An invite that is not in the answer has not been read yet.
+    fn incoming_folder_names(
+        &self,
+        session: SessionGeneration,
+        token: &str,
+        key: &[u8; 32],
+        incoming: &Value,
+    ) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        let folders: Vec<(&str, &str, &Value)> = list(incoming, "invites")
+            .filter(|i| text(i, "status") == Some("approved") && flag(i, "is_folder_share"))
+            .filter_map(|i| Some((text(i, "id")?, text(i, "file_id")?, i)))
+            .collect();
+        if folders.is_empty() {
+            return names;
+        }
+        // For changes: opening a folder remembers that it has a custody record (the sync side's rule).
+        let Ok(state) = self.local_state_for_changes() else {
+            return names;
+        };
+        if state.session() != session {
+            return names;
+        }
+        let read = state.with_shared(|db| {
+            let mut unread = Vec::new();
+            for (invite, item, row) in folders {
+                match known_shared_folder_name(&db, item) {
+                    KnownFolderName::Named(name) => drop(names.insert(invite.to_string(), name)),
+                    KnownFolderName::Unreadable => drop(names.insert(invite.to_string(), ENCRYPTED_ITEM.to_string())),
+                    KnownFolderName::NotRead => unread.push((invite, row)),
+                }
+            }
+            if unread.is_empty() {
+                return;
+            }
+            let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token.to_string(), *key));
+            let bridge = EngineBridge::new(self.identity, db, api);
+            let bridge = &bridge;
+            self.runtime.block_on(async {
+                let mut opened = futures_util::stream::iter(unread)
+                    .map(|(invite, row)| async move { (invite, bridge.incoming_folder_name(row).await) })
+                    .buffer_unordered(FOLDER_NAMES_AT_ONCE);
+                let all = async {
+                    while let Some((invite, name)) = opened.next().await {
+                        // One that did not open here (Beebeeb not reached, for one) is left as not read: the sync
+                        // side's next pass says whether it can be read at all.
+                        if let Some(name) = name {
+                            names.insert(invite.to_string(), name);
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(FOLDER_NAMES_WAIT, all).await;
+            });
+        });
+        // The session moved while it was read: the overview is dropped by its own check too.
+        if read.is_err() {
+            names.clear();
+        }
+        names
     }
 
     /// WRITES on the server: one change, for the account of `session`. Refused before anything is sent when

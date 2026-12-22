@@ -2,7 +2,56 @@
 
 use super::*;
 
+/// The name of an approved incoming folder, as far as this computer's own state holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KnownFolderName {
+    /// The sync side opened it.
+    Named(String),
+    /// The sync side had the folder's key material and it did not open.
+    Unreadable,
+    /// The sync side has not read this folder since it was approved.
+    NotRead,
+}
+
+/// The name of the shared folder `file_id` in the row [`EngineBridge::refresh_shared_roots`] keeps of it. Reads the
+/// database only.
+pub(crate) fn known_shared_folder_name(db: &StateDb, file_id: &str) -> KnownFolderName {
+    let shared = |id: &str| {
+        db.get_file_contract_state(id)
+            .ok()
+            .flatten()
+            .is_some_and(|contract| contract.namespace == Namespace::SharedWithMe)
+    };
+    let Some(leaf) = db
+        .get_file(file_id)
+        .ok()
+        .flatten()
+        .filter(|_| shared(file_id))
+        .and_then(|row| row.path.strip_prefix("Shared with me/").map(str::to_string))
+    else {
+        return KnownFolderName::NotRead;
+    };
+    if leaf == shared_claimed_name(&ItemKind::Folder) {
+        KnownFolderName::NotRead
+    } else if leaf == shared_placeholder_name(&ItemKind::Folder) {
+        KnownFolderName::Unreadable
+    } else {
+        KnownFolderName::Named(leaf)
+    }
+}
+
 impl EngineBridge {
+    /// The name of an approved incoming folder, from its row of the incoming list: the folder's key is in
+    /// `encrypted_folder_key`, and it opens the key the name is sealed with. The same steps as
+    /// [`Self::refresh_shared_roots`]; asks Beebeeb twice. `None`: not an approved folder, or it did not open.
+    pub(crate) async fn incoming_folder_name(&self, invite: &serde_json::Value) -> Option<String> {
+        let root = shared_root_from_invite(invite).filter(|root| root.is_folder && !root.claimed)?;
+        let (folder_key, folder_keys) = self.shared_folder_material(&root).await.ok()?;
+        self.decrypted_folder_root_name(&root, &folder_key, &folder_keys)
+            .as_deref()
+            .and_then(safe_shared_leaf_name)
+    }
+
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
         let sender_public_key = root.sender_public_key.as_deref()?;
         let encrypted_file_key = root.encrypted_file_key.as_deref()?;
