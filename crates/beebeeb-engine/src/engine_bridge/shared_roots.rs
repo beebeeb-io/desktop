@@ -1,6 +1,18 @@
 //! `shared_roots` — the `EngineBridge` impl for shared-folder names, keys and the shared-root refresh, split out of `engine_bridge.rs`.
 
 use super::*;
+use std::time::{Duration, Instant};
+
+/// How long nothing has to be at the place of a file shared on its own before it is online only again: a program that
+/// saves a file takes it away for a moment, and a rename made elsewhere is followed on disk after the row.
+#[cfg(target_os = "windows")]
+const GONE_FOR: Duration = Duration::from_secs(60);
+/// How often Beebeeb is asked whether a share that was deleted here is out of the Trash again.
+const TRASH_ASKED_EVERY: Duration = Duration::from_secs(10 * 60);
+/// The shares looked at by [`EngineBridge::settle_shared_roots`]: where the row had the item, and since when (or when
+/// Beebeeb was asked). In memory only.
+static LOOKED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (String, Instant)>>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl EngineBridge {
     fn decrypted_direct_shared_root_name(&self, root: &SharedRootMapping) -> Option<String> {
@@ -220,6 +232,48 @@ impl EngineBridge {
         Ok(())
     }
 
+    /// The refresh keeps what this PC knows of a share, so what is no longer true is put right here: the share is online
+    /// only again, and its entry comes back in the folder. That is a file with nothing at its place for [`GONE_FOR`]
+    /// (Windows: deleted while it is read-only, or renamed by its owner), and a share deleted here that Beebeeb says is
+    /// not in the Trash (any more). Never one with anything open. Best effort: the next refresh looks again.
+    async fn settle_shared_roots(&self, roots: &[SharedRootMapping]) {
+        let mut back = 0;
+        for root in roots {
+            let row = match self.db.get_file(&root.file_id) {
+                Ok(Some(row)) => row,
+                _ => continue,
+            };
+            let gone = match row.status {
+                #[cfg(target_os = "windows")]
+                FileStatus::Local if !row.is_dir() => nothing_at_its_place(&row),
+                FileStatus::Trashing => {
+                    // A trash still to be sent, or refused, waits for its own end.
+                    !self.db.has_pending_trash(&root.file_id).unwrap_or(true)
+                        && looked_at(&row, |at| at.is_none_or(|at| at.elapsed() >= TRASH_ASKED_EVERY))
+                        && self
+                            .api
+                            .get_file(&root.file_id)
+                            .await
+                            .is_ok_and(|file| file["is_trashed"].as_bool() == Some(false))
+                }
+                _ => false,
+            };
+            if gone {
+                match self.db.shared_root_back_online(&row) {
+                    Ok(changed) => back += usize::from(changed),
+                    Err(error) => tracing::warn!(%error, "shared root could not be made online only"),
+                }
+            }
+        }
+        if back > 0 {
+            tracing::info!(back, "shared items missing here come back, online only");
+            #[cfg(target_os = "windows")]
+            if let Some(sync_root) = crate::windows_cf::sync_root() {
+                crate::backup_protect::restore_placeholders_soon(self.db.clone(), &sync_root);
+            }
+        }
+    }
+
     pub async fn refresh_shared_roots(&self) -> anyhow::Result<SharedRootRefreshOutcome> {
         let body = self.api.list_shared_roots().await?;
         let roots = shared_roots_from_invite_response(&body);
@@ -261,6 +315,8 @@ impl EngineBridge {
             };
             // What this PC knows of the item stays, as for a file inside a shared folder: only a new row starts as
             // online only. A row put back to that on every refresh hid a file that is on this PC from the scan.
+            // Read and written in one transaction: a landing or a delete in between is never written over.
+            let row_and_contract = self.db.write_batch(usize::MAX)?;
             let (status, content_hash) = self
                 .db
                 .get_file(&root.file_id)?
@@ -293,6 +349,7 @@ impl EngineBridge {
                     contract.last_sync_at = now;
                 },
             )?;
+            row_and_contract.finish()?;
 
             if let Some((folder_key, folder_keys_response)) = folder_material
                 && let Err(e) = self
@@ -306,6 +363,8 @@ impl EngineBridge {
                 );
             }
         }
+
+        self.settle_shared_roots(&roots).await;
 
         // dc-136d: the names no key opened are tried again once the accepted share's key is here. Best effort.
         if accepted && let Err(error) = self.db.retry_unreadable_names() {
@@ -332,4 +391,36 @@ impl EngineBridge {
             removed_cache_paths,
         })
     }
+}
+
+/// Whether `due` says so of when `row` was looked at last at this path (`None`: never); then it is looked at now.
+fn looked_at(row: &FileEntry, due: impl FnOnce(Option<Instant>) -> bool) -> bool {
+    let mut looked = LOOKED_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let due = due(looked.get(&row.file_id).filter(|(path, _)| *path == row.path).map(|(_, at)| *at));
+    if due {
+        looked.insert(row.file_id.clone(), (row.path.clone(), Instant::now()));
+    }
+    due
+}
+
+/// Whether nothing has been at `row`'s place in the sync folder for [`GONE_FOR`]. A place that cannot be read, or a
+/// sync folder that is not there, says nothing.
+#[cfg(target_os = "windows")]
+fn nothing_at_its_place(row: &FileEntry) -> bool {
+    let missing = crate::windows_cf::sync_root().is_some_and(|sync_root| {
+        sync_root.is_dir()
+            && EngineBridge::placeholder_path_under(&sync_root, &row.path).is_some_and(|place| {
+                std::fs::symlink_metadata(place).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+    });
+    if !missing {
+        LOOKED_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&row.file_id);
+        return false;
+    }
+    let mut first = false;
+    let gone = looked_at(row, |at| {
+        first = at.is_none();
+        at.is_none_or(|at| at.elapsed() >= GONE_FOR)
+    });
+    gone && !first
 }

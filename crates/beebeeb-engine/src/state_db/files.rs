@@ -723,6 +723,44 @@ impl StateDb {
         }
         Ok(changed)
     }
+    /// A share whose entry is gone from this PC (`row`, as it was read) is online only again, so the placeholder pass
+    /// makes the entry. Only while the row still says the same and nothing of the item is open: no operation, held
+    /// edit, unsettled landing or save, no placeholder set aside. Returns whether the row changed.
+    pub(crate) fn shared_root_back_online(&self, row: &FileEntry) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A newer version writes down here that an item's entry is at another place than its row says: not gone then.
+        let elsewhere_known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moved_places')",
+            [],
+            |r| r.get(0),
+        )?;
+        if elsewhere_known
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM moved_places WHERE file_id = ?1)",
+                params![row.file_id],
+                |r| r.get(0),
+            )?
+        {
+            return Ok(false);
+        }
+        // As `set_status`: a row made online only has no bytes here.
+        let changed = tx.execute(
+            "UPDATE files SET status = 'cloud_only', content_hash = NULL, cache_path = NULL, cache_bytes = 0
+             WHERE file_id = ?1 AND path = ?2 AND status = ?3 AND shared_root_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM operation_queue WHERE file_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM held_edits WHERE file_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM upload_finalizations WHERE local_file_id = ?1 OR server_file_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM place_writes WHERE file_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM cf_poison WHERE file_id = ?1)",
+            params![row.file_id, row.path, row.status.as_str()],
+        )? == 1;
+        if changed {
+            record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
     /// §9.1 (m-8): a Finder write's attempt marks its row `Uploading`, except a `Trashing` row,
     /// which keeps its trash presentation. One statement, so a trash applied meanwhile is never
     /// overwritten. A flip is recorded for the system, as [`Self::set_status`] does.
