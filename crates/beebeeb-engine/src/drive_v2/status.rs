@@ -193,6 +193,14 @@ fn leaf(path: &str) -> (String, String) {
     }
 }
 
+/// 0.9.4: the words of a rename or move that was not sent because the item has a newer name or place (its row has the
+/// name it was given here). Its Try again puts this PC's over that one for everybody, so "Try all again" leaves it out.
+pub const RENAMED_ELSEWHERE: &str = concat!(
+    "Not sent: this item may have been renamed or moved somewhere else since. Try again uses the name and place it was given on ",
+    device_word!(),
+    "."
+);
+
 /// Why a change did not sync, in plain words (DW-0428: "never a raw error code"). `None` when it has not stopped.
 pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     if let Some(block) = change.blocked {
@@ -207,9 +215,7 @@ pub fn reason_for(change: &UnsentChange) -> Option<&'static str> {
     Some(match change.group.as_str() {
         "gave_up" => "Stopped after 5 tries.",
         "folder_in_trash" => "Not sent: its folder is in the Trash. Restore the folder to send it.",
-        "renamed_elsewhere" => {
-            concat!("Not sent: this item was renamed or moved somewhere else since. Try again uses the name and place from ", device_word!(), ".")
-        }
+        "renamed_elsewhere" => RENAMED_ELSEWHERE,
         "not_marked_synced" => concat!("Uploaded, but ", device_word!(), " couldn’t mark it as synced."),
         "storage_full" | "quota" => "Not enough space in your Beebeeb. Nothing was lost.",
         "account_refused" => {

@@ -165,7 +165,11 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
         "{with} unsent(id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
                       error_class, claimed) AS (
              SELECT q.op_id, q.file_id, q.kind, q.metadata_json, q.origin,
-                    COALESCE(q.source_path, f.path, q.target_path, ''),
+                    -- A rename that lost to a newer name: the item has that name here by now, so the one it was given.
+                    COALESCE(q.source_path,
+                             CASE WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_RENAMED_ELSEWHERE}'
+                                  THEN q.target_path END,
+                             f.path, q.target_path, ''),
                     CASE WHEN q.paused_reason IS NOT NULL THEN 'paused:' || q.paused_reason
                          WHEN q.attempts >= q.max_attempts AND q.last_error = '{STOPPED_PARENT_TRASHED}'
                              THEN 'folder_in_trash'
