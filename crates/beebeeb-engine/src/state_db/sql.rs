@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 34] = [
+pub(super) const ACCOUNT_TABLES: [&str; 35] = [
     "owned_key_records",
     "files",
     "operation_queue",
@@ -23,6 +23,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 34] = [
     "kept_copies",
     // Task 1640 (review F3): folders deleted elsewhere that stay on disk for what they hold (names): the account's.
     "removed_folders",
+    // 0.9.3: the items in the Trash an older version's rows are settled for (file ids): the account's.
+    "settling_trash",
     // Task 2191: the check state of files of unknown content (file ids): the account's.
     "unknown_checks",
     // Task 2191 (D12): placeholders left at another path that hold unknown bytes (names): the account's.
