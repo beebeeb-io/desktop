@@ -11,6 +11,14 @@ impl EngineBridge {
         renamed.values().cloned().collect()
     }
 
+    /// 0.9.4: an upload of `file_id` landed and nothing is at its place: [`Self::note_without_entry`], keeping what an
+    /// event said before of where the entry went.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn note_missing_after_upload(&self, file_id: &str) {
+        let mut noted = self.without_entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        noted.entry(file_id.to_string()).or_insert(None);
+    }
+
     /// Task 1640 (review N1b): the row's version (`None` when unknown), the version a legacy
     /// download records. Accepted for legacy files only: it can say less than the bytes are
     /// (a later change then parks as stale), never more.
