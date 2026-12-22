@@ -582,3 +582,6 @@ fn a_cached_copy_that_cannot_be_deleted_keeps_the_owner_record() {
     assert_eq!(pc.db().owner().unwrap(), Some(owner()), "A's owner record stays");
     assert!(pc.contents().join("\n").contains(A_NAME), "A's rows stay");
 }
+
+#[path = "own_data_start_backup_owner_tests.rs"]
+mod backup_owner;
