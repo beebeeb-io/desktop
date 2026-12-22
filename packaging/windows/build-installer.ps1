@@ -111,12 +111,11 @@ $OfficeRenderExe = (Resolve-Path -LiteralPath $OfficeRenderExe).Path
 $MediaHelperExe = (Resolve-Path -LiteralPath $MediaHelperExe).Path
 $PluginDir = (Resolve-Path -LiteralPath $PluginDir).Path
 
-# A clean PC has no Visual C++ runtime, and an exe that needs it does not start there. All three carry it inside
-# (native\.cargo\config.toml, read by cargo when it runs in the crate's own folder).
+# A clean PC has no Visual C++ runtime, and an exe that needs it does not start there: all three carry it inside.
 . (Join-Path $PSScriptRoot 'pe-imports.ps1')
 foreach ($f in @($Exe, $OfficeRenderExe, $MediaHelperExe)) {
   try { $needs = @(Get-VcRuntimeImports $f) } catch { Fail "the import table was not read: $($_.Exception.Message)" }
-  if ($needs.Count -ne 0) { Fail "$(Split-Path -Leaf $f) needs $($needs -join ', '), which a clean PC does not have: build it in its own folder under native\, so that native\.cargo\config.toml applies" }
+  if ($needs.Count -ne 0) { Fail "$(Split-Path -Leaf $f) needs $($needs -join ', '), which a clean PC does not have: build it again with CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'" }
 }
 
 # The installer must not fetch or carry WebView2. The built installer is LZMA-compressed, so this is checked on

@@ -221,6 +221,9 @@ jobs:
       id-token: write
     env:
       RELEASE_VERSION: ${{ inputs.version }}
+      # The Visual C++ runtime goes inside the app and both helpers: a clean PC does not have it, and the app would not
+      # start there. build-installer.ps1 refuses an exe that needs it. A RUSTFLAGS variable would replace this one.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4

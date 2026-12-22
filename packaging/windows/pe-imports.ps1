@@ -5,7 +5,7 @@
 .DESCRIPTION
   A clean Windows has no Visual C++ runtime (VCRUNTIME140.dll, MSVCP140.dll). An exe that imports one does not start
   there, and Windows only says that a DLL is missing. The app and its helpers are linked with the runtime inside
-  (native\.cargo\config.toml); build-installer.ps1 refuses an exe that is not.
+  (CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, see README.md); build-installer.ps1 refuses an exe that is not.
 
     Get-PeImports <exe>        the library names, lower case: loaded at start and delay-loaded
     Get-VcRuntimeImports <exe> only those that come with the Visual C++ runtime, not with Windows
