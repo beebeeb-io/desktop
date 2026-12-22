@@ -449,9 +449,9 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 - `channel` is where the build is **published**; `starts_on` (default `stable`) is the channel a **new install** of it
   follows. They differ on purpose: the same installer goes to alpha first and to stable later, and whoever downloads
   it from the website must then follow stable. A build with `starts_on=alpha` keeps new installs on alpha for good:
-  only for a build that goes to testers by hand, and it can never go to stable. The release carries
-  the answer as `starts-on.txt`, and a publish to stable, a promotion too, refuses anything but `stable`. An install that already has a
-  channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one channel for both.
+  only for a build that goes to testers by hand, and it can never go to stable. The release
+  carries the answer as `starts-on.txt`, and a publish to stable, a promotion too, refuses anything but `stable`. An
+  install that already has a channel keeps it. The Mac script (`scripts/macos/release-macos-local.sh`) still uses its one channel for both.
 - The installer is built by `packaging/windows/build-installer.ps1 -Mode release` (plain `makensis`), not by the
   Tauri bundler. It is signed for the updater with the same tool as 0.8.x (`tauri signer sign`) and **another
   key**: the native line's own, password-protected v2 key (minisign `FED25848C41F2348`; public half committed as
@@ -465,6 +465,9 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
 - Promoting a build to another channel and **withdrawing** one are both `publish_existing=true`: a withdrawal
   publishes a newer signed manifest that points at the version to go back to. Never delete a manifest to withdraw
   a build: the host can serve it again.
+  On stable the version to go back to must carry `starts-on.txt` with `stable`; 0.9.1 and 0.9.2 do not. So release one
+  build with `starts_on=stable` to alpha or beta before the first version that goes to stable: that one is the way back.
+  Without it, only a new, higher version replaces a bad stable one.
 - **The Mac entry.** A Windows publish keeps the channel's `darwin-aarch64` entry when it is of the same version. A
   publish of **another** version, a withdrawal too, cannot: the updater refuses an entry whose file is of another
   version. Macs on that channel then have no build until `release-native-macos.yml` is run for the version that is now
