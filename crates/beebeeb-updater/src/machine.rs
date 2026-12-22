@@ -182,6 +182,9 @@ pub enum Event {
     Tick,
     /// "Restart to update": start the staged installer.
     Apply,
+    /// The app did not quit for the started update, and a Mac's install service gave up on it: nothing was installed.
+    /// The file is kept, so the next press starts it again.
+    AppStayed,
     Dismiss,
     /// Opens the download page of the offered version: a Mac's way out after a refusal, and for a downgrade. Only a
     /// Mac's trust takes it.
@@ -456,6 +459,10 @@ impl<H: Http, C: Clock, S: Store, A: Apply> Updater<H, C, S, A> {
             (State::Downloading { offer, received, .. }, Event::Tick) => self.download_tick(offer, received),
             (State::Verifying { offer }, Event::Tick) => self.verify(offer),
             (State::ReadyToRestart { offer, installer }, Event::Apply) => self.apply(offer, installer),
+            (State::Restarting { offer }, Event::AppStayed) => State::Failed {
+                failure: Failure::InstallerDidNotStart,
+                resume: Some(offer),
+            },
             (
                 State::UpToDate { .. } | State::Available { .. } | State::Failed { .. } | State::ReadyToRestart { .. },
                 Event::Dismiss,
@@ -991,6 +998,28 @@ mod active_work_tests {
         assert!(!engine.installer_started_with_work_in_flight);
         assert_eq!((engine.uploads_parked, engine.hydrations_parked), (2, 1));
         assert!(!engine.resumed, "a started installer does not resume the engine");
+    }
+
+    #[test]
+    fn an_app_that_stayed_offers_the_kept_file_again_and_nothing_else_leaves_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut updater, _engine) = ready(&dir, Stop::Drains, true);
+        assert!(matches!(updater.step(Event::AppStayed), State::ReadyToRestart { .. }));
+        updater.step(Event::Apply);
+        let check = Event::Check {
+            channel: Channel::Stable,
+            intent: Intent::Background,
+        };
+        assert!(matches!(updater.step(check), State::Restarting { .. }));
+        assert!(matches!(
+            updater.step(Event::AppStayed),
+            State::Failed {
+                failure: Failure::InstallerDidNotStart,
+                resume: Some(_)
+            }
+        ));
+        assert!(matches!(settle(&mut updater, Event::Download), State::ReadyToRestart { .. }));
+        assert!(matches!(updater.step(Event::Apply), State::Restarting { .. }));
     }
 
     #[test]

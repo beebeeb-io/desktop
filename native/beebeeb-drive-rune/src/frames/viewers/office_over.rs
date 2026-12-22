@@ -155,6 +155,7 @@ impl Ui {
     /// A live editor's save (`keep`: the answer to a conflict, else a plain save): the revision it holds is kept
     /// until the answer comes, so what is typed meanwhile stays unsaved.
     fn office_ask(&mut self, keep: Option<Keep>) {
+        self.consent = None;
         let Some(edit) = self.office.edit.as_ref() else { return };
         // One save at a time (the source refuses a second). A Save pressed meanwhile is kept on the one on its way and
         // asked when that one answers (`office_settle_save`): it was dropped here, and what was typed stayed unsaved.

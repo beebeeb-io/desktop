@@ -266,6 +266,8 @@ pub struct Ui {
     /// The screen locked and this file was held across the lock ([`lock_covers`]); read once by the notice after the
     /// unlock, which says nothing of a document that never left its editor ([`Ui::take_kept_over_lock`]).
     kept_over_lock: bool,
+    /// What may go when the app quits for an update ([`unsaved_guard`]).
+    pub(crate) consent: Option<unsaved_guard::Consent>,
     /// The toolbar's "…" menu, while it is open (`more_menu.rs`).
     pub more: Option<more_menu::Open>,
     /// The "…" menu's Open with is under way, and the words the message last said of it (`more_menu.rs`).
@@ -312,6 +314,7 @@ impl Ui {
             focus: None,
             caret_to_show: false,
             kept_over_lock: false,
+            consent: None,
             more: None,
             more_open_with: None,
             intents: Vec::new(),
@@ -553,6 +556,7 @@ impl Ui {
     /// A save was handed to the engine: the text it holds is kept, to be compared with when it lands. A press the
     /// engine did not take leaves the earlier one.
     fn note_sent(&mut self, outcome: &source::SaveOutcome) {
+        self.consent = None;
         if let Some(editor) = self.editor.as_mut() {
             editor.typed_since = false;
             if matches!(outcome, source::SaveOutcome::Working) {
@@ -900,6 +904,7 @@ pub fn lock_covers(s: &mut State) {
     }
     ui.caret_to_show = ui.editor.is_some();
     ui.kept_over_lock = true;
+    ui.consent = None;
 }
 
 /// Drop the open file once the route left it (the shell's Esc and Back run before this group's
