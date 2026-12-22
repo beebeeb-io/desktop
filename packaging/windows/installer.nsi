@@ -274,7 +274,7 @@ FunctionEnd
 
 ; Beebeeb: removes the MSI install FindWixInstall found, before anything of this version is installed: beside each other
 ; the old one would go on starting at login, on data this version changed. $R8 is "" when it is gone, "running" when the
-; app still runs, else what msiexec said (1602: the person said No).
+; app still runs, "space" when this version does not fit on the disk, else what msiexec said (1602: the person said No).
 ; /passive: Windows does not ask "Are you sure you want to uninstall this product?"; its administrator question comes.
 ; The product code and not the entry's own command: that may be written as /I, which would repair the old one.
 Function RemoveWixInstall
@@ -299,6 +299,19 @@ Function RemoveWixInstall
     Goto wix_running
   ${EndIf}
 
+  ; Before the old one goes: does this version fit? In MB; a disk that does not answer is not asked again.
+  ${GetRoot} "$INSTDIR" $0
+  ClearErrors
+  ${DriveSpace} "$0\" "/D=F /S=M" $0
+  ${IfNot} ${Errors}
+    IntOp $1 ${ESTIMATEDSIZE} / 1024
+    IntOp $1 $1 + 50
+    ${If} $0 < $1
+      StrCpy $R8 "space"
+      Return
+    ${EndIf}
+  ${EndIf}
+
   StrCpy $R1 "/passive"
   ${IfThen} ${Silent} ${|} StrCpy $R1 "/quiet" ${|}
   ClearErrors
@@ -314,18 +327,45 @@ Function RemoveWixInstall
   ${EndIf}
 FunctionEnd
 
-; Beebeeb: the MSI install is still there and nobody is at a page: stop, with the old version as it was and running again.
+; Beebeeb: this version is installed already, beside the MSI install (the installers up to 0.9.4 went on after a No).
+; $R8 becomes "": the update goes on without the MSI's removal, and section Install takes start at login over.
+Function GoOnBesideOwnInstall
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${IfThen} $0 == "" ${|} Return ${|}
+  nsis_tauri_utils::SemverCompare "$0" "0.9.0"
+  Pop $0
+  ${If} $0 = 0
+  ${OrIf} $0 = 1
+    StrCpy $R8 ""
+  ${EndIf}
+FunctionEnd
+
+; Beebeeb: the MSI install is still there and nobody is at a page: stop, with the old version as it was and running
+; again. It returns only when the old version still runs and the person chose Retry; a second one is never started.
 Function StopForKeptWixInstall
+  StrCpy $R1 "$(msiKept)"
+  ${If} $R8 == "space"
+    StrCpy $R1 "$(msiNoRoom)"
+  ${ElseIf} $R8 == "running"
+    nsis_tauri_utils::StrReplace "$(appRunning)" "{{product_name}}" "${PRODUCTNAME}"
+    Pop $R1
+  ${EndIf}
   ${If} ${Silent}
     System::Call 'kernel32::AttachConsole(i -1)i.r0'
     ${If} $0 <> 0
       System::Call 'kernel32::GetStdHandle(i -11)i.r0'
-      FileWrite $0 "$(msiKept)$\n"
+      FileWrite $0 "$R1$\n"
     ${EndIf}
+  ${ElseIf} $R8 == "running"
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_SETFOREGROUND "$R1" IDCANCEL kept_stop
+    Return
   ${Else}
-    MessageBox MB_OK|MB_ICONEXCLAMATION|MB_SETFOREGROUND "$(msiKept)"
+    MessageBox MB_OK|MB_ICONEXCLAMATION|MB_SETFOREGROUND "$R1"
   ${EndIf}
-  Call StartOldApp
+  kept_stop:
+  ${If} $R8 != "running"
+    Call StartOldApp
+  ${EndIf}
   SetErrorLevel 4
   Quit
 FunctionEnd
@@ -470,17 +510,25 @@ Function PageLeaveReinstall
   ; If migrating from Wix, always uninstall
   ; Beebeeb: before the buttons are read, that page has none. Not removed: an update stops; a person stays on the page.
   ${If} $WixMode = 1
+    remove_wix:
     HideWindow
     Call RemoveWixInstall
     BringToFront
+    ${If} $R8 != ""
+    ${AndIf} $PassiveMode = 1
+      Call GoOnBesideOwnInstall
+    ${EndIf}
     ${IfThen} $R8 == "" ${|} Return ${|}
     ${If} $PassiveMode = 1
       Call StopForKeptWixInstall
+      Goto remove_wix
     ${EndIf}
     ${If} $R8 == "running"
       nsis_tauri_utils::StrReplace "$(appRunningNext)" "{{product_name}}" "${PRODUCTNAME}"
       Pop $R1
       MessageBox MB_OK|MB_ICONEXCLAMATION "$R1"
+    ${ElseIf} $R8 == "space"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(msiNoRoom)"
     ${ElseIf} $R8 <> 1602
       MessageBox MB_OK|MB_ICONEXCLAMATION "$(unableToUninstall)"
     ${EndIf}
@@ -775,6 +823,9 @@ Function .onInit
   ${AndIf} $WixMode = 1
     Call RemoveWixInstall
     ${If} $R8 != ""
+      Call GoOnBesideOwnInstall
+    ${EndIf}
+    ${If} $R8 != ""
       Call StopForKeptWixInstall
     ${EndIf}
   ${EndIf}
@@ -880,13 +931,12 @@ Section Install
   !endif
 
   ; Beebeeb: this install took the place of an MSI install, whose uninstall leaves the start-at-login value behind,
-  ; naming a program that is gone. On stays on: it now starts this app, in the app's own form (shell/autostart.rs,
+  ; naming a program that is gone; or it stands beside one that stays (GoOnBesideOwnInstall), and only this one may
+  ; start at login. On stays on: it now starts this app, in the app's own form (shell/autostart.rs,
   ; command_line). Off (no value) stays off.
   ${If} $WixMode = 1
-    ReadRegStr $R0 HKLM "$R6" "UninstallString"
     ReadRegStr $R1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
-    ${If} $R0 == ""
-    ${AndIf} $R1 != ""
+    ${If} $R1 != ""
       ${StrLoc} $R2 $R1 "\${MAINBINARYNAME}.exe" ">"
       ${If} $R2 != ""
         WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
