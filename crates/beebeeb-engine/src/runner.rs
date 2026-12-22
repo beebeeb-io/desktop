@@ -888,6 +888,26 @@ async fn run(
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
                         // one; offline or a 5xx leaves it.
                         auth_health.note_tick(&tick);
+                        // 0.9.4: entries of items renamed or moved elsewhere go to their rows' places, before anything
+                        // below looks for them there and before the placeholder pass makes entries. Every tick while
+                        // a line waits (the pass gate does not know about time); the table is empty nearly always.
+                        // Off the async workers, under the pull's lock.
+                        #[cfg(target_os = "windows")]
+                        let followed = {
+                            let ended = if db.any_moved_place().unwrap_or(true) {
+                                let follow_root = sync_root.clone();
+                                tokio::task::spawn_blocking(move || crate::windows_cf::follow_moved_places(&follow_root))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        tracing::warn!(error = %e, "items renamed elsewhere: the pass panicked; next tick retries");
+                                        0
+                                    })
+                            } else {
+                                0
+                            };
+                            // What was held back for these, or for the first walk of the sync folder, is placed now.
+                            ended + usize::from(crate::state_db::take_places_freed())
+                        };
                         // Task 10 — surface freshly detected conflicts.
                         // The engine bridge already flipped status to
                         // Conflict; we own the UI side: open a window
@@ -1022,6 +1042,10 @@ async fn run(
                             || !tick.conflicts.is_empty()
                             || tick.rebuilt_agreed > 0
                             || shared_roots_changed;
+                        #[cfg(target_os = "windows")]
+                        {
+                            tick_changed |= followed > 0;
+                        }
                         enforce_cache_budget(&app, &bridge, &mut quota_warning_notifications);
 
                         // Windows Cloud Files: rows discovered by this and later ticks need a placeholder minted
@@ -1035,7 +1059,7 @@ async fn run(
                         {
                             let work = TickWork {
                                 applied_items: tick.applied_item_ids.len(),
-                                finished_ops: completed_sync_work as usize,
+                                finished_ops: completed_sync_work as usize + followed,
                             };
                             let (mut gate, feed) = pass_gate.take().unwrap_or_default();
                             let pass_root = sync_root.clone();

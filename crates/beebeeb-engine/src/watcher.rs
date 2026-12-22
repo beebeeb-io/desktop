@@ -362,6 +362,15 @@ pub(crate) fn run_scan(
         skipped = memo.skipped,
         "enumeration scan: pass done"
     );
+    // 0.9.4: the walk saw every folder and left nothing for a next one: an entry it did not find is not there.
+    if only.is_none()
+        && !memo.owe_full
+        && !bridge.is_stopping()
+        && sync_root.is_dir()
+        && let Err(e) = bridge.db().full_walk_ended()
+    {
+        tracing::debug!(error = %e, "enumeration scan: its end could not be recorded");
+    }
 }
 
 /// Whether `path` is in a backup folder that is not enabled now (`enabled`: the enabled ones; `None`: the settings
@@ -704,7 +713,7 @@ fn event_row(
 
 /// The file id the identity of a placeholder stands for now: itself, or the server's id of an upload that landed while
 /// the placeholder still names the id it was queued under.
-fn item_id_of(db: &crate::state_db::StateDb, identity: &str) -> Result<String, rusqlite::Error> {
+pub(crate) fn item_id_of(db: &crate::state_db::StateDb, identity: &str) -> Result<String, rusqlite::Error> {
     if let Some(server_id) = db.resolve_alias(identity)? {
         return Ok(server_id);
     }
