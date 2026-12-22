@@ -961,6 +961,16 @@ async fn run(
                         let stale_copies_allowed = true;
                         #[cfg(target_os = "windows")]
                         let mut stale_refetch = Vec::new();
+                        // An edit made in the sync folder that the server refused is kept both first, so the pass below
+                        // brings its file to the current version in this tick.
+                        #[cfg(not(target_os = "macos"))]
+                        let kept_both = if tick.reached_server && stale_copies_allowed && !send_phase.is_armed() {
+                            bridge.keep_both_edits(&sync_root).await
+                        } else {
+                            0
+                        };
+                        #[cfg(target_os = "macos")]
+                        let kept_both = 0;
                         if tick.reached_server && stale_copies_allowed {
                             let (pass_bridge, pass_root) = (bridge.clone(), sync_root.clone());
                             match tokio::task::spawn_blocking(move || pass_bridge.refresh_stale_copies(&pass_root))
@@ -1027,7 +1037,8 @@ async fn run(
                             &tick.applied_item_ids,
                             &send_phase,
                         )
-                        .await;
+                        .await
+                            + kept_both;
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.

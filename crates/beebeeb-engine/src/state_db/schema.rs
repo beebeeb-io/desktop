@@ -527,7 +527,10 @@ impl StateDb {
                  WHERE kind = 'create_folder';
              DROP INDEX IF EXISTS idx_operation_queue_parent;
              CREATE INDEX IF NOT EXISTS idx_operation_queue_parent_kind
-                 ON operation_queue(parent_id, paused_reason, attempts, max_attempts, created_at, kind);",
+                 ON operation_queue(parent_id, paused_reason, attempts, max_attempts, created_at, kind);
+             -- `list_refused_edits` asks every tick: it holds only the refused sync-folder edits.
+             CREATE INDEX IF NOT EXISTS idx_operation_queue_refused_edit
+                 ON operation_queue(file_id) WHERE last_error_class = 'stale_base' AND write_id IS NULL;",
         )?;
         // Task 1640 (review F5): why a file deleted elsewhere was kept (`KeptReason`).
         ensure_column(conn, "kept_copies", "reason", "TEXT NOT NULL DEFAULT 'copy'")?;

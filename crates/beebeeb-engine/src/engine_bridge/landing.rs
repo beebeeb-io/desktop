@@ -787,12 +787,17 @@ pub fn copy_as_this_pc(path: &Path, dir: &Path) -> std::io::Result<(PathBuf, Str
 /// fails.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
 fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf, String)> {
+    let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));
+    let hash = write_flushed(&mut std::fs::File::open(path)?, &temp)?;
+    Ok((temp, hash))
+}
+
+/// What `source` still has to read, in the new file `temp`, flushed, and its SHA-256. Nothing is left when it fails.
+pub(super) fn write_flushed(source: &mut std::fs::File, temp: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
-    let temp = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(temp)?;
     let written = (|| -> std::io::Result<String> {
-        let mut source = std::fs::File::open(path)?;
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -806,13 +811,10 @@ fn copy_to_temp(path: &Path, dir: &Path, stem: &str) -> std::io::Result<(PathBuf
         out.sync_all()?;
         Ok(format!("{:x}", hasher.finalize()))
     })();
-    match written {
-        Ok(hash) => Ok((temp, hash)),
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(e)
-        }
-    }
+    drop(out);
+    written.inspect_err(|_| {
+        let _ = std::fs::remove_file(temp);
+    })
 }
 
 /// 0.9.3: the staged copy `staged` of a file that was not sent yet, back at the file's place `path`; never over an

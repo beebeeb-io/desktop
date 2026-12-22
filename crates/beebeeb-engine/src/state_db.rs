@@ -690,6 +690,11 @@ mod superseded;
 pub use superseded::Superseded;
 // 0.9.4: the uploads and new folders an older version stopped, sent again once.
 mod release_refused;
+// A refused edit in the sync folder: kept both.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
+#[cfg(not(target_os = "macos"))]
+pub use keep_both_edit::{PlaceHolds, RefusedEdit, RefusingVersion};
 use superseded::retire_superseded_conn;
 use unsent::{NOT_DOWNLOADED_SQL, REFUSAL_PAUSES_SQL, UNSENT_KINDS_SQL, send_again_conn};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};

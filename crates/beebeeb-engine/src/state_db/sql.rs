@@ -416,7 +416,7 @@ pub(super) fn decidable_parked_at_conn(conn: &Connection, op_id: &str, shown: i6
 /// A file past the op's base that still names the object the op was made from names an old one: it is cleared (no
 /// snapshot carries the new one). After a landing the row names the landed object, which stays.
 pub(super) fn retire_parked_conn<C: std::ops::Deref<Target = Connection>>(tx: &C, op_id: &str) -> Result<Option<String>> {
-    let (file_id, write_id, payload): (String, String, Option<String>) = tx.query_row(
+    let (file_id, write_id, payload): (String, Option<String>, Option<String>) = tx.query_row(
         "SELECT file_id, write_id, payload_path FROM operation_queue WHERE op_id = ?1",
         params![op_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
