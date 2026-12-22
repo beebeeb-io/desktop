@@ -245,6 +245,12 @@ fn each_row(mut rows: rusqlite::Rows<'_>, mut each: impl FnMut(&SearchRow<'_>) -
 }
 
 impl StateDb {
+    /// Which database this connection is of: its file.
+    pub(crate) fn database_file(&self) -> String {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.path().unwrap_or_default().to_string()
+    }
+
     /// Between two pages of a refresh: a thread that waits for the connection (a File Provider request) takes it before
     /// the refresh does again.
     pub(crate) fn let_waiting_readers_in(&self) {

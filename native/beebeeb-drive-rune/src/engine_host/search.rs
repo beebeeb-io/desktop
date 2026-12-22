@@ -27,15 +27,18 @@
 //! way, each of ONE session. `opened`, `ask`, `remember`, `clear_recent` and `pump` first look whether that is still the
 //! session of the moment and drop all of it when it is not (the window's side, no worker asked); `forget` drops it when
 //! the window says so; and every reader hands out nothing of a session that is gone even before either ran. When Search
-//! closes (`closed`), no result, no fact and no query is kept; the recent searches (at most ten) stay with the session.
+//! closes (`closed`), no result, no fact and no query is kept; the recent searches (at most ten) stay with the session,
+//! and so does the word that the index was ready (a session and a number, no name).
 //!
-//! When it works (never from a draw): when Search opens (`opened`) the engine's index is brought up to date; a query
-//! runs when the window says the words or the pill changed (`ask`), or when the index it waited for is ready (`pump`).
-//! `wired`, `search` and `details` only read what is held.
+//! When it works (never from a draw): when Search opens (`opened`) the engine's index is brought up to date, behind the
+//! index that is already there; a query runs when the window says the words or the pill changed (`ask`), when the index
+//! it waited for is ready, and again when the refresh lands (`pump`). `wired`, `search` and `details` only read what is
+//! held.
 //!
 //! Thread rule: the index is brought up to date on a worker, and a query runs on a worker too, with a limit; the next
 //! query cancels the one on its way. Its result answers only the query that asked (the words, the pill and the
-//! preparation it ran on), and `search` says `Searching` until it lands. The window is woken when either lands.
+//! preparation it ran on), and `search` says `Searching` until the first one for these words and pill lands; a run
+//! again after a refresh leaves the earlier result up until it lands. The window is woken when either lands.
 //!
 //! Must not: log a query, a recent search, a name or a path; keep a name or a search of a session that ended.
 
@@ -47,7 +50,7 @@ use std::time::{Duration, Instant};
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::{CredentialStores, Engine, LocalStateRefused};
 use beebeeb_engine::desktop_search::{
-    DesktopSearchResult, Searched, refresh_search_index, search_built, search_index_built,
+    DesktopSearchResult, Searched, is_database_busy, refresh_search_index_unless_busy, search_built, search_index_built,
 };
 use beebeeb_engine::drive_v2::model::{ROOT_NAME, mime_for_name};
 use chrono::Local;
@@ -83,6 +86,11 @@ pub trait SearchHost: Send + Sync + 'static {
     fn turn(&self) -> Self::Turn;
     /// A session is in memory (signed in and unlocked). Never waits.
     fn unlocked(&self) -> bool;
+    /// The index is there and whole now, so it can be asked before `prepare` is done (disk work, nothing written,
+    /// never waits for a writer).
+    fn standing(&self) -> bool {
+        false
+    }
     /// WRITES (disk work): bring the index of this computer's local state up to date. `Err`: why there is nothing to
     /// search, as the engine's account-bound handle says it (another account's local state, nothing synced yet, …); a
     /// list that cannot be read is `Unreadable`.
@@ -132,20 +140,30 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
         self.has_session()
     }
 
+    fn standing(&self) -> bool {
+        self.local_state_for_search()
+            .and_then(|state| state.with(search_index_built))
+            == Ok(true)
+    }
+
     fn prepare(&self) -> Result<(), LocalStateRefused> {
         // Task 2488: the signed-in account's local state only; any refusal touches nothing, and keeps its kind.
         let written = self
-            .local_state_for_changes()
-            .and_then(|state| state.with(|db| refresh_search_index(db).is_ok()));
-        if matches!(written, Ok(true)) {
+            .local_state_for_search_index()
+            .and_then(|state| state.with(refresh_search_index_unless_busy));
+        if matches!(written, Ok(Ok(true))) {
             return Ok(());
         }
-        // Not brought up to date (the engine holds the database, a full disk): what is there is searched, if whole.
-        if self.local_state()?.with(search_index_built)? {
-            Ok(())
-        } else {
-            Err(LocalStateRefused::Unreadable)
+        // Not brought up to date (the database is busy, a full disk): what is there is searched, if whole.
+        if self.local_state_for_search()?.with(search_index_built)? {
+            return Ok(());
         }
+        Err(match written {
+            // Busy, or the engine is walking the files: getting ready, and asked again shortly.
+            Ok(Ok(_)) => LocalStateRefused::NothingSynced,
+            Ok(Err(_)) => LocalStateRefused::Unreadable,
+            Err(refused) => refused,
+        })
     }
 
     fn query(
@@ -154,9 +172,16 @@ impl<C: CredentialStores> SearchHost for Engine<C> {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<DesktopSearchResult>>, LocalStateRefused> {
-        let state = self.local_state()?;
+        let state = self.local_state_for_search()?;
         let searched = state.with(|db| search_built(db, query, limit, true, cancelled))?;
-        match searched.map_err(|_| LocalStateRefused::Unreadable)? {
+        let searched = searched.map_err(|error| {
+            if is_database_busy(&error) {
+                LocalStateRefused::NothingSynced
+            } else {
+                LocalStateRefused::Unreadable
+            }
+        });
+        match searched? {
             Searched::Found(results) => Ok(Some(results)),
             Searched::NotBuilt => Err(LocalStateRefused::NothingSynced),
             Searched::Cancelled => Ok(None),
@@ -236,6 +261,8 @@ struct Held<T> {
 
 /// A worker's answer, with the number of the job that asked.
 enum Landed<T> {
+    /// The index that is there can be asked while the job brings it up to date; the session that was seen in.
+    Standing(u64, Session<T>),
     /// The index is ready or why not, and the session that was done in (`None`: the session was not the same after
     /// the work as before).
     Built(u64, Option<Session<T>>, Result<(), LocalStateRefused>),
@@ -447,6 +474,13 @@ impl<H: SearchHost> EngineSearchSource<H> {
         let started = std::thread::Builder::new().name("search-index".into()).spawn(move || {
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let before = session_of(&*host);
+                if let Some(standing) = before.clone()
+                    && host.standing()
+                    && session_of(&*host).as_ref() == Some(&standing)
+                {
+                    let _ = answers.send(Landed::Standing(job, standing));
+                    host.wake();
+                }
                 let ready = host.prepare();
                 // The same session after the work as before it, or the answer is nobody's.
                 (
@@ -522,8 +556,8 @@ impl<H: SearchHost> EngineSearchSource<H> {
                 }))
             }))
             .unwrap_or(Err(LocalStateRefused::Unreadable));
-            // Cancelled: the next query answers.
-            if let Some(found) = found.transpose() {
+            // Cancelled: the next query answers, and no name is left on its way to a window that closed.
+            if let Some(found) = found.transpose().filter(|_| !cancel.load(Ordering::SeqCst)) {
                 let _ = answers.send(Landed::Found(job, of, sent, found));
                 host.wake();
             }
@@ -594,6 +628,18 @@ impl<H: SearchHost> EngineSearchSource<H> {
 
     fn take_in(&mut self, landed: Landed<H::Turn>) {
         match landed {
+            Landed::Standing(job, of) => {
+                let waited = self.building == Some(job) && Some(&of) == self.of.as_ref();
+                if waited && self.current().is_none() {
+                    self.installed += 1;
+                    self.held = Some(Held {
+                        of,
+                        number: self.installed,
+                    });
+                    self.refused = None;
+                    self.run_wanted();
+                }
+            }
             Landed::Built(job, of, result) => {
                 if self.building != Some(job) {
                     // A build asked before a forget: nobody waits for it.
@@ -623,7 +669,7 @@ impl<H: SearchHost> EngineSearchSource<H> {
                             number: self.installed,
                         });
                         self.refused = None;
-                        self.drop_found();
+                        // The query runs again on what the refresh left; what is shown stays until it lands.
                         self.cancel_query();
                         self.run_wanted();
                     }
@@ -739,16 +785,19 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
     }
 
     /// Search closed: the retry of a refused build stops (it would rebuild, with the engine's lock, behind a window
-    /// that shows no search), the query on its way is cancelled, and no result is kept. A preparation on its way
-    /// finishes (its work is in `state.db`) and is not taken in.
+    /// that shows no search), the query on its way is cancelled, and no result is kept, nor one that has landed and
+    /// was not taken in. That the index was ready stays (no name in it): the next opening asks it at once. A
+    /// preparation on its way finishes (its work is in `state.db`).
     fn closed(&mut self) {
         self.watching = false;
-        self.held = None;
         self.built_at = None;
         self.wanted = None;
         self.shared = None;
         self.drop_found();
         self.cancel_query();
+        while let Ok(landed) = self.inbox.try_recv() {
+            self.take_in(landed);
+        }
     }
 
     /// Try again: build the index now, for the session of the moment (a build on its way is kept).
@@ -815,7 +864,7 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
     /// session: `NotThisAccounts` when its build was refused as another account's local state, else `Unavailable`.
     /// Reads only: the query is started by `ask`, never here.
     fn search(&self, query: &str, narrow: Narrow) -> Answer {
-        let Some(held) = self.current() else {
+        if self.current().is_none() {
             // The first index of this session is being built: the query is answered when it lands.
             return if self.getting_ready() && self.listing_now().is_some() {
                 // The first sign-in still lists the files: no match yet, and the note says how far it is.
@@ -831,7 +880,7 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
             } else {
                 Answer::Unavailable
             };
-        };
+        }
         let query = query.trim();
         if query.is_empty() {
             return Answer::Found {
@@ -840,12 +889,11 @@ impl<H: SearchHost> SearchSource for EngineSearchSource<H> {
             };
         }
         match &self.found {
-            Some(((words, pill, number), hits)) if words == query && *pill == narrow && *number == held.number => {
-                Answer::Found {
-                    hits: Arc::clone(hits),
-                    loading: self.listing_now(),
-                }
-            }
+            // Of this session (checked above); of an earlier preparation only while the query runs again.
+            Some(((words, pill, _), hits)) if words == query && *pill == narrow => Answer::Found {
+                hits: Arc::clone(hits),
+                loading: self.listing_now(),
+            },
             _ => Answer::Searching,
         }
     }

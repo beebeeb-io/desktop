@@ -8,7 +8,9 @@
 //!
 //! Owns: what is offered, the refresh, the match and its order. Must not: talk to the server or log a name.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, TryLockError};
+use std::time::Duration;
 
 use beebeeb_core::search_index::{DEFAULT_NUM_SHARDS, SearchIndex, tokenize, try_tokenize};
 use beebeeb_types::limits::MAX_SEARCH_INPUT_BYTES;
@@ -22,6 +24,9 @@ use crate::state_db::search::{SearchName, SearchPage, SearchPaths, SearchRow, Se
 
 /// Rows read and written in one transaction.
 const PAGE: usize = 1_000;
+
+/// How long a refresh leaves the database alone between two pages.
+const BETWEEN_PAGES: Duration = Duration::from_millis(20);
 
 /// The characters core splits a name at. Only trusted for a name whose tokens were seen to be this split
 /// ([`stored_tokens`]).
@@ -106,7 +111,29 @@ fn format_mark() -> Vec<u8> {
 
 /// Bring the rows of the index up to date with `files`: the ones that changed, or every one when the index is new, was
 /// made another way or what is hidden may have changed. Answers how many names were added, renamed or removed.
+///
+/// One refresh of a database at a time in the process: a second one waits here, then finds the work done.
 pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
+    let turn = refresh_turn(db);
+    let _one = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    refresh_in_turn(db)
+}
+
+/// The lock a refresh of this database holds, by the database's file.
+fn refresh_turn(db: &StateDb) -> Arc<Mutex<()>> {
+    static TURNS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.entry(db.database_file()).or_default().clone()
+}
+
+/// Between two pages that are each a write transaction: the other connections to the database take the write lock
+/// (SQLite's busy wait sleeps and looks again, so a gap of no length is one they can miss).
+fn between_pages(db: &StateDb) {
+    db.let_waiting_readers_in();
+    std::thread::sleep(BETWEEN_PAGES);
+}
+
+fn refresh_in_turn(db: &StateDb) -> anyhow::Result<usize> {
     let format = format_mark();
     let rebuild = db.search_format()?.as_deref() != Some(format.as_slice());
     if rebuild {
@@ -128,7 +155,9 @@ pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
                     limit: PAGE,
                 };
                 let (names, next) = db.update_search_names(page, |source| make(&buckets, &backups, source))?;
-                db.let_waiting_readers_in();
+                if next.is_some() {
+                    between_pages(db);
+                }
                 changed += names;
                 after = next;
             }
@@ -143,7 +172,7 @@ pub(super) fn refresh(db: &StateDb) -> anyhow::Result<usize> {
             changed += db
                 .update_search_names(page, |source| make(&buckets, &backups, source))?
                 .0;
-            db.let_waiting_readers_in();
+            between_pages(db);
         } else {
             break;
         }
@@ -381,6 +410,33 @@ pub fn search_local(
 /// Bring the index up to date with `files` (WRITES): what a window does once, before it asks [`search_built`].
 pub fn refresh_search_index(db: &StateDb) -> anyhow::Result<()> {
     refresh(db).map(drop)
+}
+
+/// [`refresh_search_index`] for a window. `false`: not done for now, because the database is busy, or the index is not
+/// whole and another refresh of it is under way (the walk is left to that one: the window does not wait for it). With a
+/// whole index it waits its turn, and then reads what changed.
+pub fn refresh_search_index_unless_busy(db: &StateDb) -> anyhow::Result<bool> {
+    let turn = refresh_turn(db);
+    let _one = match turn.try_lock() {
+        Ok(one) => one,
+        Err(TryLockError::Poisoned(one)) => one.into_inner(),
+        Err(TryLockError::WouldBlock) if !search_index_built(db) => return Ok(false),
+        Err(TryLockError::WouldBlock) => turn.lock().unwrap_or_else(PoisonError::into_inner),
+    };
+    match refresh_in_turn(db) {
+        Ok(_) => Ok(true),
+        Err(error) if is_database_busy(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` says only that another connection holds the database.
+pub fn is_database_busy(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let code = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code);
+    matches!(code, Some(DatabaseBusy | DatabaseLocked))
 }
 
 /// Whether every file was read into the index, as this build makes it. A state with no index tables yet, or one that

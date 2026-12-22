@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use beebeeb_engine::app::{Engine, EngineConfig};
-use beebeeb_engine::desktop_search::search_local;
+use beebeeb_engine::desktop_search::{refresh_search_index, search_local};
 use beebeeb_engine::host::ChannelHost;
 use beebeeb_engine::identity::TEST;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
