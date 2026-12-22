@@ -62,6 +62,8 @@ pub mod uploads;
 pub mod window;
 
 #[cfg(test)]
+mod offer_tests;
+#[cfg(test)]
 mod actions_tests;
 #[cfg(test)]
 mod browse_states_tests;
