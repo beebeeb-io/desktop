@@ -12,7 +12,9 @@ use beebeeb_engine::app::EngineConfig;
 use beebeeb_engine::host::ChannelHost;
 use beebeeb_engine::identity::TEST;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
+use beebeeb_engine::engine_status::State as Reported;
 use beebeeb_engine::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
+use beebeeb_engine::sync_view::Start;
 use beebeeb_engine::test_api::fake_account::{account_handler, FakeAccount, TEST_PHRASE};
 use beebeeb_engine::test_api::{FakeApi, Handler, Request};
 use chrono::TimeZone;
@@ -256,6 +258,73 @@ fn the_figures_are_read_once_and_again_only_after_a_change() {
     assert!(source.facts.pump(false), "the new figures are to be drawn");
     assert_eq!(kept(&source), Some(3));
     assert_eq!(source.storage_split().map(|split| split.files_bytes), Some(3_500));
+}
+
+/// The view of a running engine whose last report is `reported`, after a finished check.
+fn reports(engine: &Engine<MemoryCredentials>, reported: Reported) {
+    engine.set_view_for_test(|view| {
+        view.start = Start::Running;
+        view.reported = Some(reported);
+        view.last_check_at = Some(1_794_000_000);
+    });
+}
+
+#[test]
+fn a_check_that_begins_reads_nothing_and_its_end_reads_once() {
+    let (world, mut source) = signed_in("facts-checking");
+    reports(&world.engine, Reported::Idle);
+    drawn_and_read(&mut source);
+
+    let ended = watch_next_read(&mut source);
+    let _ = source.counts();
+    reports(&world.engine, Reported::Running);
+    source.changes();
+    assert!(!source.facts.busy(), "up to date to checking: nothing has synced");
+    assert!(source.facts.next_read.is_some());
+
+    // A file deleted in Explorer goes through checking alone, so the end of the check reads.
+    reports(&world.engine, Reported::Idle);
+    source.changes();
+    assert!(source.facts.busy(), "checking to up to date reads");
+    ended.recv_timeout(WAIT).expect("the read answers");
+}
+
+#[test]
+fn just_now_ends_with_one_arrival_and_nothing_else_does() {
+    let (_world, mut source) = signed_in("facts-just-now");
+    let item = |seconds_ago: i64| DriveItem {
+        id: "f-note".into(),
+        parent_id: None,
+        name: "a row".into(),
+        is_folder: false,
+        size: Some(10),
+        child_count: None,
+        modified_at: (chrono::Utc::now() - chrono::TimeDelta::seconds(seconds_ago)).to_rfc3339(),
+        mime: None,
+        has_thumbnail: false,
+        shared_type: None,
+        shared_badges: Vec::new(),
+        pc_status: None,
+        is_protected: false,
+    };
+    assert_eq!(source.changed_label(&item(3_600)), None);
+    source.changes();
+    assert!(!source.arrived(), "no row says just now");
+
+    let row = item(58);
+    assert_eq!(source.changed_label(&row), Some("Just now".to_string()));
+    let began = std::time::Instant::now();
+    loop {
+        source.changes();
+        if source.arrived() {
+            break;
+        }
+        assert!(began.elapsed() < WAIT, "the end of just now never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(source.changed_label(&row), None, "the frame drawn now shows the date");
+    source.changes();
+    assert!(!source.arrived(), "said once");
 }
 
 #[test]

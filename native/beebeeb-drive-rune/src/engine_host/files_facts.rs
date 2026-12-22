@@ -8,12 +8,16 @@
 //! - `storage_split`: the bytes of files, of photos and videos, and of Backups, from the same read.
 //! - `sort_of` / `set_sort`: each folder's sort, kept here in memory for the session (the engine has no setting
 //!   for it): a folder keeps its sort for as long as the account is signed in and the app runs.
-//! - `changed_label`: "Just now" for an item changed within the last minute, from the row's own time.
+//! - `changed_label`: "Just now" for an item changed within the last minute, from the row's own time. [`JustNow`]
+//!   remembers when the words stop being true, so the window can be woken then: it does not draw by itself.
 //!
 //! When it reads: never from a draw. `counts` and `storage_split` only hand out what is held and note that it is
 //! wanted; [`Facts::pump`] (the window's poll, through `FilesSource::changes`) starts the read, on a worker: the
 //! first time it is wanted in a session, after a change this source made was answered, and when the engine's sync
-//! word changes (something synced). A read that fails keeps nothing and is tried again at the next of those.
+//! word changes (something synced), except from "Up to date" to "Checking": nothing has synced yet, and the end of
+//! that check is a word change of its own. The end still reads, changed or not: the window's view carries no count
+//! of the engine's changes, and a file deleted in Explorer passes through "Checking" alone. A read that fails keeps
+//! nothing and is tried again at the next of those.
 //!
 //! Whose: what is held carries the session AND the account it was read under. A look under another drops it, the
 //! sorts with it; an answer that lands under another is dropped.
@@ -23,16 +27,18 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use beebeeb_engine::app::files_facts_api::FilesFacts;
 use beebeeb_engine::app::{CredentialStores, Engine};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::stamp::{Stamp, stamp};
 use super::{log, sync};
 use crate::frames::files::Sort;
 use crate::frames::files::source::{Counts, StorageSplit};
 use crate::source::DriveItem;
+use crate::ui::status_line as words;
 
 #[cfg(test)]
 #[path = "files_facts_tests.rs"]
@@ -40,6 +46,9 @@ mod tests;
 
 /// An item changed this recently reads "Just now".
 const JUST_NOW_SECONDS: i64 = 60;
+
+/// The wake for the end of "Just now" is this much late, so the wall clock is past the end when it rings.
+const WAKE_SLACK: Duration = Duration::from_millis(50);
 
 /// See the module's doc.
 pub struct Facts<C: CredentialStores> {
@@ -163,7 +172,8 @@ impl<C: CredentialStores> Facts<C> {
             }
         }
         let word = sync::sync_word(&self.engine.view());
-        if changed || word != self.word {
+        let began_checking = self.word == Some(words::UP_TO_DATE) && word == Some(words::CHECKING);
+        if changed || (word != self.word && !began_checking) {
             self.old = true;
         }
         self.word = word;
@@ -212,4 +222,46 @@ pub fn changed_label(item: &DriveItem, now: DateTime<Utc>) -> Option<String> {
     let changed = DateTime::parse_from_rfc3339(&item.modified_at).ok()?;
     let ago = now.signed_duration_since(changed).num_seconds();
     (0..JUST_NOW_SECONDS).contains(&ago).then(|| "Just now".to_string())
+}
+
+/// "Just now" ends by itself. A window that draws only when something changed would keep the words for good, so
+/// the draw that hands them out notes when they end and the poll has the window woken once for it.
+#[derive(Default)]
+pub struct JustNow {
+    /// When the latest "Just now" handed out since the last end stops being true.
+    until: Cell<Option<DateTime<Utc>>>,
+    /// When the wake that is out rings: one at a time, however many rows and polls there are.
+    wake_due: Option<Instant>,
+}
+
+impl JustNow {
+    /// [`changed_label`], with its end noted.
+    pub fn label(&self, item: &DriveItem, now: DateTime<Utc>) -> Option<String> {
+        let label = changed_label(item, now)?;
+        if let Ok(changed) = DateTime::parse_from_rfc3339(&item.modified_at) {
+            let end = changed.with_timezone(&Utc) + TimeDelta::seconds(JUST_NOW_SECONDS);
+            self.until.set(self.until.get().max(Some(end)));
+        }
+        Some(label)
+    }
+
+    /// The window's poll. The first value: the end passed, so one frame is to be drawn. The second: wake the window
+    /// after this long (no wake is out for an end that is still to come).
+    pub fn poll(&mut self, now: DateTime<Utc>) -> (bool, Option<Duration>) {
+        let Some(until) = self.until.get() else {
+            return (false, None);
+        };
+        if now >= until {
+            self.until.set(None);
+            self.wake_due = None;
+            return (true, None);
+        }
+        if self.wake_due.is_some_and(|due| Instant::now() < due) {
+            // An end that moved later is armed again once this one rang.
+            return (false, None);
+        }
+        let wait = (until - now).to_std().unwrap_or_default() + WAKE_SLACK;
+        self.wake_due = Some(Instant::now() + wait);
+        (false, Some(wait))
+    }
 }
