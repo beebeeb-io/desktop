@@ -18,11 +18,12 @@
 //! and is tried again. A Mac's edits come from Finder with a write id and their own window: not here.
 
 use super::*;
+use super::hydrate::ServerContent;
 use crate::state_db::{PlaceHolds, RefusedEdit, RefusingVersion};
 use std::time::Instant;
 
 /// Edits one pass ends, and edits it looks at: each look may read a whole file.
-const KEPT_PER_PASS: usize = 8;
+const KEPT_PER_PASS: u32 = 8;
 const LOOKS_PER_PASS: usize = 24;
 /// Edits one pass reads from the queue: more than it looks at, so ones that wait do not hold back the rest.
 const EDITS_READ_PER_PASS: usize = 1024;
@@ -110,7 +111,7 @@ struct Held {
 
 impl EngineBridge {
     /// The pass (see the module doc). Returns how many edits it ended.
-    pub(crate) async fn keep_both_edits(self: &Arc<Self>, sync_root: &Path) -> usize {
+    pub(crate) async fn keep_both_edits(self: &Arc<Self>, sync_root: &Path) -> u32 {
         let edits = match self.db.list_refused_edits(EDITS_READ_PER_PASS) {
             Ok(edits) => edits,
             Err(error) => {
