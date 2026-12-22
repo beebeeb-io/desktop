@@ -156,7 +156,7 @@ fn the_overview_is_the_servers_rows_with_names_opened_here_and_no_key_material()
     assert_eq!(overview.session, engine.session_turn());
     assert_eq!(overview.owner_email.as_deref(), Some(fake.account.email.as_str()));
 
-    // Incoming: the invitation waits, the approved one is shared with the account, the claimed one (accepted, no sealed key yet) is shown as still opening. A
+    // Incoming: the invitation waits, the approved one is shared with the account, the claimed one (accepted, no sealed key yet) says so. A
     // name that is not an envelope, or does not open, is the fixed words.
     let incoming: Vec<_> = overview
         .incoming
@@ -166,9 +166,9 @@ fn the_overview_is_the_servers_rows_with_names_opened_here_and_no_key_material()
     assert_eq!(
         incoming,
         [
-            (INV_IN, OPENING_SHARED_FOLDER, true, true),
+            (INV_IN, SHARED_FOLDER, true, true),
             (INV_MINE, ENCRYPTED_ITEM, false, false),
-            (INV_CLAIMED, OPENING_SHARED_FOLDER, false, true)
+            (INV_CLAIMED, FOLDER_NOT_APPROVED, false, true)
         ]
     );
     assert_eq!(overview.incoming[0].from_email, "sender@example.eu");

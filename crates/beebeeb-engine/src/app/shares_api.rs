@@ -57,7 +57,13 @@ pub const NO_ITEM: &str = "00000000-0000-0000-0000-000000000000";
 
 /// The name of an incoming item whose key is here and does not open its name.
 pub const ENCRYPTED_ITEM: &str = "Encrypted item";
-/// The name of an incoming folder whose key is not sealed for this account yet: neutral, never a misleading label.
+/// The names of an incoming item that nobody can open yet: an invitation not answered, and one accepted whose owner
+/// has not approved it.
+pub const SHARED_FOLDER: &str = "Shared folder";
+pub const SHARED_FILE: &str = "Shared file";
+pub const FOLDER_NOT_APPROVED: &str = "Shared folder, waiting for approval";
+pub const FILE_NOT_APPROVED: &str = "Shared file, waiting for approval";
+/// The name of an approved incoming folder whose name is not read yet: neutral, never a misleading label.
 pub const OPENING_SHARED_FOLDER: &str = "Opening shared folder\u{2026}";
 /// The same for an incoming file.
 pub const OPENING_SHARED_ITEM: &str = "Opening shared item\u{2026}";
@@ -611,7 +617,7 @@ fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
     let (waiting, claimed) = match text(invite, "status")? {
         "invited" => (true, false),
         "approved" => (false, false),
-        // Accepted, not approved yet: no key is sealed for this account, so it reads as still opening.
+        // Accepted, not approved yet: no key is sealed for this account.
         "claimed" => (false, true),
         _ => return None,
     };
@@ -632,9 +638,16 @@ fn incoming_share(invite: &Value, master: &MasterKey) -> Option<IncomingShare> {
     })
 }
 
-/// The words for an incoming name that did not open: while no key is sealed for this account yet it is still being
-/// opened (a placeholder); a sealed key that does not open is [`ENCRYPTED_ITEM`].
+/// The words for an incoming name that did not open: before the owner approved it, what it is; after, a sealed key
+/// that does not open is [`ENCRYPTED_ITEM`], and one that is not read yet is still being opened.
 fn unopened_name(invite: &Value, is_folder: bool) -> &'static str {
+    match (text(invite, "status"), is_folder) {
+        (Some("invited"), true) => return SHARED_FOLDER,
+        (Some("invited"), false) => return SHARED_FILE,
+        (Some("claimed"), true) => return FOLDER_NOT_APPROVED,
+        (Some("claimed"), false) => return FILE_NOT_APPROVED,
+        _ => {}
+    }
     let sealed = text(invite, "encrypted_file_key").is_some_and(|k| !k.is_empty());
     match (sealed, is_folder) {
         (true, _) => ENCRYPTED_ITEM,
