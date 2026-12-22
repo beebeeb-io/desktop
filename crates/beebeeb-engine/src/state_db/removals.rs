@@ -203,6 +203,9 @@ impl StateDb {
         tx.commit()?;
         Ok(flipped)
     }
+    pub fn untrash_restored(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
+        self.untrash_subtree(file_id)
+    }
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

@@ -317,6 +317,7 @@ mod tests {
     mod upgrade_from_0_8_25;
     // Task 2407 (core 2404): each sync-folder site takes its conflict path on an 8.3 alias (stubbed check; Windows: real names).
     mod name_alias_2407;
+    mod trashed_entries;
     #[cfg(windows)]
     mod name_alias_2407_windows;
     // Task 2530: the ways out of a parked upload beyond the stale base.

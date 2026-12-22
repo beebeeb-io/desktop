@@ -635,6 +635,7 @@ mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
 mod removals;
+mod trash_settle;
 mod schema;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).
 mod search_push;
