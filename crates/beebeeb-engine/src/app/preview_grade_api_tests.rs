@@ -378,6 +378,7 @@ fn c4_a_media_read_that_failed_is_not_asked_again_until_its_wait_is_over() {
     let engine = engine_at(&base, "an-invented-media-cut");
     let engine = &engine;
     let session = engine.acct.session_generation();
+    let _slot = engine.hold_media_slot(session);
     let reads = || hits.load(Ordering::SeqCst) / ATTEMPTS;
     let minute = std::time::Duration::from_secs(60);
 

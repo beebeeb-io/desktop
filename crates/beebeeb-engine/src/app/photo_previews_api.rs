@@ -201,6 +201,12 @@ impl<C: CredentialStores> Engine<C> {
         *media_slot(&key).blocking_lock() = MediaKept::default();
     }
 
+    /// Holds this engine's slot: another test's new key drops the expired slots nobody holds, also one just aged.
+    #[cfg(test)]
+    pub(super) fn hold_media_slot(&self, session: SessionGeneration) -> impl Sized + use<C> {
+        media_slot(&(session, self.config.account_id.clone(), self.config.api_base.clone()))
+    }
+
     /// fixall C4: makes the kept failure of this engine's media read for `session` `by` older, so a test need not
     /// wait out a minute. Waits for a read in flight; call it from a plain thread.
     #[cfg(test)]
