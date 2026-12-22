@@ -2,8 +2,9 @@
 //! is emptied, given the current version's size and time, and its row written so the next open fetches the current
 //! version (`StateDb::list_stale_ranges`, the rule).
 //!
-//! The order, under ONE handle opened with share 0 (`placeholders::open_exclusive_without_write_data`, as the stale
-//! copy pass): while it is open nobody else can open the file, so no fetch starts and nothing writes.
+//! The order, under ONE handle opened with share 0 (`placeholders::open_exclusive_without_data`: with read access the
+//! open itself would ask for the whole file): while it is open nobody else can open the file, so no fetch starts and
+//! nothing writes.
 //! 1. `content_seq` read with no fetch of the file in flight in this process (`content_seq_for_wipe`), before the
 //!    handle, and again once it is open: a fetch that started in between moved it on, and the copy waits.
 //! 2. The placeholder holds some bytes but not all (nothing: populate refreshes its identity; all: see `wipe`),
@@ -21,6 +22,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::*;
 
 use super::poison::{identity_of_handle, keep_lost_pin, set_pin, set_pin_by_path, standard_info};
+use crate::engine_bridge::{EngineBridge, KeptPlace};
 use crate::state_db::{StaleRanges, StateDb};
 
 /// What the wipe did with one placeholder.
@@ -33,6 +35,48 @@ pub enum Wiped {
     Later(&'static str),
 }
 
+/// At most this many marked placeholders are looked at by one [`sweep_marked_now`].
+const MARKED_PER_PASS: usize = 1024;
+
+/// Every tick, paused or offline too: the placeholders a fetch marked (`STALE_RANGES`) are emptied, since no open of
+/// one succeeds before that. It needs no pull: the mark came from the server's own answer. Returns the kept files among
+/// them, to fetch again.
+pub fn sweep_marked_now(sync_root: &Path) -> Vec<KeptPlace> {
+    let mut refetch = Vec::new();
+    let Some(bridge) = super::bridge() else {
+        return refetch;
+    };
+    let marked = match bridge.db().list_marked_stale_ranges(MARKED_PER_PASS) {
+        Ok(marked) => marked,
+        Err(e) => {
+            tracing::warn!(error = %e, "stale ranges: the marked files could not be read; next tick retries");
+            return refetch;
+        }
+    };
+    let mut emptied = 0usize;
+    for stale in marked {
+        if bridge.is_revoked() || bridge.is_stopping() {
+            break;
+        }
+        let Some(place) = EngineBridge::placeholder_path_under(sync_root, &stale.path) else {
+            continue;
+        };
+        if let Wiped::Emptied { kept } = wipe(bridge.db(), &stale, &place) {
+            emptied += 1;
+            if kept {
+                refetch.push(KeptPlace {
+                    file_id: stale.file_id,
+                    place,
+                });
+            }
+        }
+    }
+    if emptied > 0 {
+        tracing::info!(emptied, "stale ranges: marked placeholders emptied");
+    }
+    refetch
+}
+
 /// Empty `stale`'s placeholder at `path` (see the module doc).
 pub fn wipe(db: &StateDb, stale: &StaleRanges, path: &Path) -> Wiped {
     let Some(seq_before) = crate::engine_bridge::content_seq_for_wipe(db, &stale.file_id) else {
@@ -41,7 +85,8 @@ pub fn wipe(db: &StateDb, stale: &StaleRanges, path: &Path) -> Wiped {
     // LD-0113 Amendment 7: a read-only Backups file is changed by the engine too; the attribute is set again after.
     let _read_only = super::read_only::Lifted::new(path);
     const SHARING_VIOLATION: i32 = 32;
-    let file = match super::placeholders::open_exclusive_without_write_data(path) {
+    let _scope = crate::no_fetch_scope::enter(&[stale.file_id.as_str()]);
+    let file = match super::placeholders::open_exclusive_without_data(path) {
         Ok(file) => file,
         Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => return Wiped::Later("in_use"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Wiped::Later("missing"),

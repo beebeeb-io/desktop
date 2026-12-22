@@ -361,7 +361,9 @@ mod tests {
             let db = StateDb::open(&path).unwrap();
             db.0.lock()
                 .unwrap()
-                .execute_batch("ALTER TABLE files DROP COLUMN minted_object_version_id;")
+                .execute_batch(
+                    "DROP INDEX idx_files_marked_stale; ALTER TABLE files DROP COLUMN minted_object_version_id;",
+                )
                 .unwrap();
         }
         let db = StateDb::open(&path).unwrap();

@@ -1617,6 +1617,7 @@ pub fn guard_unknown_placeholders(sync_root: &std::path::Path, generation: u64) 
     let mut control = GuardControl {
         stop: &stop,
         progress: &mut progress,
+        rebuilt: bridge.rebuilt_check_owed(),
     };
     match crate::unknown_check::guard_rows(
         bridge.db(),
@@ -1665,7 +1666,14 @@ pub fn retry_pending_marks(sync_root: &std::path::Path) {
     };
     let stop = || bridge.is_revoked() || bridge.is_stopping();
     let mut mark = |path: &std::path::Path| placeholders::mark_not_in_sync_path(path);
-    match crate::unknown_check::retry_marks(bridge.db(), sync_root, &placeholders::platform_view, &mut mark, &stop) {
+    match crate::unknown_check::retry_marks(
+        bridge.db(),
+        sync_root,
+        &placeholders::platform_view,
+        &mut mark,
+        &stop,
+        bridge.rebuilt_check_owed(),
+    ) {
         Ok(0) => {}
         Ok(marked) => tracing::info!(marked, "guard: pending marks made"),
         Err(e) => tracing::warn!(error = %e, "guard: the retry stopped"),

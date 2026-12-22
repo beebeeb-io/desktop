@@ -58,6 +58,17 @@ impl StateDb {
         Ok(())
     }
 
+    /// Whether `file_id`'s row names another version than `object_version_id` for its placeholder, or none. No row (its
+    /// listing is still to come) names nothing: `false`.
+    pub fn names_another_version(&self, file_id: &str, object_version_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id = ?1 AND minted_object_version_id IS NOT ?2)",
+            params![file_id, object_version_id],
+            |row| row.get(0),
+        )
+    }
+
     /// The bytes on disk are not of the version the server serves: the stale-ranges pass empties them. Bytes that are
     /// only part of the file are no agreed content, so a recorded one joins the candidate (the rule names only rows
     /// without agreed content).
@@ -98,7 +109,7 @@ impl StateDb {
                  SELECT file_id, path, status, size_bytes FROM files WHERE status = 'error' AND item_kind = 'file'
                  UNION ALL
                  SELECT f.file_id, f.path, f.status, f.size_bytes
-                 FROM held_edits h JOIN files f ON f.file_id = h.file_id
+                 FROM held_edits h CROSS JOIN files f ON f.file_id = h.file_id
                  WHERE f.status = 'cloud_only' AND f.item_kind = 'file'
              ) AS ended
              WHERE NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = ended.file_id)

@@ -122,8 +122,9 @@ pub(crate) fn hold(db: &StateDb, file_id: &str, fingerprint: &str, unknown: bool
     }
 }
 
-/// `classify_tracked_edit`'s answer for a row that is not `Local`. One that is downloading or in error is asked again
-/// at every pass (by path, no byte read): a save made while it downloads is judged once the download has settled.
+/// `classify_tracked_edit`'s answer for a row that is not `Local`. One that is downloading is asked again at every
+/// pass (by path, no byte read): a save made while it downloads is judged once the download has settled. In error, only
+/// one the next tick can settle is ([`settles_soon`]): a later write to any other is named by the change feed.
 pub(super) fn judge_unsettled(bridge: &EngineBridge, path: &Path, row: &FileEntry) -> LocalPathVerdict {
     if row.is_dir() {
         return LocalPathVerdict::Settled;
@@ -132,7 +133,11 @@ pub(super) fn judge_unsettled(bridge: &EngineBridge, path: &Path, row: &FileEntr
         FileStatus::Downloading => LocalPathVerdict::Skip,
         FileStatus::Error => {
             hold_if_edited(bridge, path, &row.file_id);
-            LocalPathVerdict::Skip
+            if settles_soon(bridge, path, &row.file_id) {
+                LocalPathVerdict::Skip
+            } else {
+                LocalPathVerdict::Settled
+            }
         }
         // A download that was cut off leaves its record and part of the file; any other online-only file holds nothing.
         FileStatus::CloudOnly if matches!(bridge.db.fetched_content(&row.file_id), Ok(Some(_))) => {
@@ -143,10 +148,28 @@ pub(super) fn judge_unsettled(bridge: &EngineBridge, path: &Path, row: &FileEntr
     }
 }
 
+/// Whether a row in error is still settled without a new write: a fetch of it runs, or [`settle_whole_after_failure`]
+/// makes it `Local`. Not one whose upload failed: its operation stays queued.
+fn settles_soon(bridge: &EngineBridge, path: &Path, file_id: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    return fetch_in_flight(file_id)
+        || (crate::windows_cf::placeholders::fully_on_disk(path)
+            && !bridge.db.sync_folder_upload_queued(file_id).unwrap_or(false)
+            && matches!(bridge.db.poison(file_id), Ok(None)));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (bridge, path, file_id);
+        false
+    }
+}
+
 /// A change in a partly downloaded file no fetch is filling is held (Windows; elsewhere no file is partly on disk).
+/// Not in one the poison sweep will empty: the engine itself marked it not in sync.
 pub(super) fn hold_if_edited(bridge: &EngineBridge, path: &Path, file_id: &str) {
     #[cfg(target_os = "windows")]
-    if !fetch_in_flight(file_id) {
+    if !fetch_in_flight(file_id)
+        && !matches!(bridge.db.poison(file_id), Ok(Some(row)) if !row.needs_attention)
+    {
         crate::windows_cf::fill_guard::hold_if_edited(&bridge.db, path, file_id);
     }
     #[cfg(not(target_os = "windows"))]

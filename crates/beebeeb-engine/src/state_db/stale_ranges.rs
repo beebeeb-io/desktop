@@ -44,10 +44,23 @@ pub struct StaleRanges {
 impl StateDb {
     /// Up to `limit` rows the rule names, oldest row first.
     pub fn list_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
+        self.stale_ranges_where(STALE_RANGES_SQL, limit)
+    }
+
+    /// Of those rows, the ones a fetch marked ([`super::STALE_RANGES`]): asked on every tick, so read through their own
+    /// index (`idx_files_marked_stale`), which holds only them.
+    pub fn list_marked_stale_ranges(&self, limit: usize) -> Result<Vec<StaleRanges>> {
+        self.stale_ranges_where(
+            &format!("minted_object_version_id = 'stale' AND {STALE_RANGES_SQL}"),
+            limit,
+        )
+    }
+
+    fn stale_ranges_where(&self, rule: &str, limit: usize) -> Result<Vec<StaleRanges>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT file_id, path, minted_object_version_id, size_bytes, modified_at
-             FROM files WHERE {STALE_RANGES_SQL} ORDER BY rowid LIMIT ?1"
+             FROM files WHERE {rule} ORDER BY rowid LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(StaleRanges {

@@ -1306,6 +1306,7 @@ fn the_guard_keeps_a_mark_pending_for_a_file_in_a_denied_folder() {
         &mut crate::unknown_check::GuardControl {
             stop: &|| false,
             progress: &mut |_| {},
+            rebuilt: false,
         },
     )
     .unwrap();
@@ -1321,6 +1322,7 @@ fn the_guard_keeps_a_mark_pending_for_a_file_in_a_denied_folder() {
             &mut crate::unknown_check::GuardControl {
                 stop: &|| false,
                 progress: &mut |_| {},
+                rebuilt: false,
             },
         )
         .unwrap();

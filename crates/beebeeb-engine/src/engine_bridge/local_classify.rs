@@ -290,7 +290,11 @@ impl EngineBridge {
             }
         };
         if candidates.is_empty() {
-            if now.saturating_sub(pulled_at) < crate::local_state::REBUILT_CHECK_SETTLE_SECS {
+            // The marks of the first list's rows still wait for their turn (some thousands a tick), and what is done
+            // for them follows this marker (`unknown_check::guard_rows`).
+            if now.saturating_sub(pulled_at) < crate::local_state::REBUILT_CHECK_SETTLE_SECS
+                || self.db.marks_wait_since(pulled_at).unwrap_or(true)
+            {
                 return pass;
             }
             match crate::local_state::RebuiltCheck::finish(&state_dir) {
@@ -347,6 +351,13 @@ impl EngineBridge {
             "rebuilt file list: files on this PC checked against your account"
         );
         pass
+    }
+
+    /// Whether a rebuilt `state.db` still owes [`Self::check_after_rebuild`]. A marker that cannot be read: no.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn rebuilt_check_owed(&self) -> bool {
+        crate::state_paths::beebeeb_state_dir_for(self.identity)
+            .is_ok_and(|dir| matches!(crate::local_state::RebuiltCheck::read(&dir), Ok(Some(_))))
     }
 
     /// RC2-4: the files a rebuild's check still owes, `(file_id, absolute path, size on disk)`, oldest row

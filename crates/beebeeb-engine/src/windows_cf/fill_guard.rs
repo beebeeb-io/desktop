@@ -254,7 +254,12 @@ impl<'a> Guard<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|served| served.object_version_id.clone());
-        if served.is_some() && self.db.minted_version(self.file_id).map_err(|_| FillRefused("row"))? != served {
+        if let Some(served) = &served
+            && self
+                .db
+                .names_another_version(self.file_id, served)
+                .map_err(|_| FillRefused("row"))?
+        {
             // The row names another version since this download began: what is on disk is of two, or not to be told.
             if !holds.nothing() && !holds.whole() {
                 self.mark_stale();

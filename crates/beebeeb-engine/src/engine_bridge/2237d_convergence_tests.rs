@@ -165,6 +165,7 @@ impl Convergence {
             },
             &mut |_| Ok(()),
             &|| false,
+            false,
         )
         .unwrap();
         let orphan_count = self.bridge.db.list_unknown_orphans().unwrap().len();

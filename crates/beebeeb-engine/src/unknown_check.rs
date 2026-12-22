@@ -338,9 +338,11 @@ pub struct GuardSummary {
 /// Desktop 0.8.15: how a guard pass is steered from outside. `stop` is asked before each row (the
 /// engine stopping: a lock or a sign-out must not wait for the pass, which holds the callback
 /// bridge). `progress` is told how many rows were walked after each one.
+/// `rebuilt`: a rebuilt `state.db` still owes its check of the files on disk (`local_state::RebuiltCheck`).
 pub struct GuardControl<'a> {
     pub stop: &'a dyn Fn() -> bool,
     pub progress: &'a mut dyn FnMut(usize),
+    pub rebuilt: bool,
 }
 
 fn in_population(row: &GuardedRow) -> bool {
@@ -387,6 +389,7 @@ pub fn guard_rows(
             view,
             mark,
             &clear,
+            control.rebuilt,
             &mut summary,
             &mut empty,
             &mut left_alone,
@@ -419,6 +422,7 @@ fn guard_row(
     view: &dyn Fn(&Path) -> PlatformView,
     mark: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     clear: &dyn Fn(&str) -> anyhow::Result<()>,
+    rebuilt: bool,
     summary: &mut GuardSummary,
     empty: &mut Vec<String>,
     left_alone: &mut Vec<String>,
@@ -463,6 +467,25 @@ fn guard_row(
     if decision.mark_empty {
         empty.push(row.file_id.clone());
     }
+    let partly = matches!(
+        seen,
+        PlatformView::Placeholder {
+            on_disk: OnDisk::Partly,
+            ..
+        }
+    );
+    if decision.mark_not_in_sync && partly {
+        // A version id is recorded only for a placeholder that was empty then: a fetch of this app put the bytes there,
+        // and the next open goes on with them or has them emptied. Marked, the file would never open again.
+        if db.minted_version(&row.file_id)?.is_some() {
+            return clear(&row.file_id);
+        }
+        // After a rebuild no row says which version a cut-off download was of: emptied, and fetched at the next open.
+        if rebuilt {
+            db.mark_ranges_stale(&row.file_id)?;
+            return clear(&row.file_id);
+        }
+    }
     if decision.mark_not_in_sync {
         if let Err(e) = mark(&path) {
             tracing::warn!(file_id = %row.file_id, error = %e, "guard: could not mark a file of unknown content not in sync; retried every tick");
@@ -484,11 +507,13 @@ pub fn retry_marks(
     view: &dyn Fn(&Path) -> PlatformView,
     mark: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     stop: &dyn Fn() -> bool,
+    rebuilt: bool,
 ) -> anyhow::Result<usize> {
     let rows = db.list_mark_pending(MARK_RETRIES_PER_TICK)?;
     let mut control = GuardControl {
         stop,
         progress: &mut |_| {},
+        rebuilt,
     };
     let summary = guard_rows(db, sync_root, &rows, view, mark, &mut control)?;
     let mut marked = summary.marked;
@@ -753,6 +778,7 @@ mod tests {
             &mut GuardControl {
                 stop: &|| false,
                 progress: &mut |_| {},
+                rebuilt: false,
             },
         )
     }
@@ -763,7 +789,7 @@ mod tests {
         view: &dyn Fn(&Path) -> PlatformView,
         mark: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
-        retry_marks(db, root, view, mark, &|| false)
+        retry_marks(db, root, view, mark, &|| false, false)
     }
 
     fn placeholder(on_disk: OnDisk, in_sync: bool) -> PlatformView {
@@ -1399,6 +1425,7 @@ mod tests {
                     walked.set(done);
                     seen.push(done);
                 },
+                rebuilt: false,
             },
         )
         .unwrap();
@@ -1436,6 +1463,7 @@ mod tests {
             &mut GuardControl {
                 stop: &|| false,
                 progress: &mut |done| seen.push(done),
+                rebuilt: false,
             },
         )
         .unwrap();

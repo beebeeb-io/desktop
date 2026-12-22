@@ -597,6 +597,11 @@ impl StateDb {
         // LD-0105 / task 2180: the version a Windows placeholder was minted from (`cf_streaming.rs`).
         // NULL on every row from before it: no identity, so bytes on disk for it are never trusted.
         ensure_column(conn, "files", "minted_object_version_id", "TEXT")?;
+        // The placeholders marked to be emptied, asked for on every tick (`list_marked_stale_ranges`): only those rows.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
+                 ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';",
+        )?;
         // W4: that version's number (`over_placeholder.rs`). NULL on a placeholder an older version made.
         ensure_column(conn, "files", "minted_version_number", "INTEGER")?;
         // LD-0105 S6: placeholders a failed fetch wrote into, until the empty step has dehydrated them.
