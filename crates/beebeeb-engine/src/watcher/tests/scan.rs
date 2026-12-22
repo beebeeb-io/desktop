@@ -23,6 +23,8 @@ fn task_2240_every_scan_pass_fits_the_page_cache_first() {
 
 fn test_bridge(db_path: &std::path::Path) -> (Arc<StateDb>, EngineBridge) {
     let db = Arc::new(StateDb::open(db_path).unwrap());
+    // The account's first list is in: before it the scan sends no file (S14).
+    db.set_sync_cursor(1).unwrap();
     let api = Arc::new(ApiClient::new(
         "https://api.beebeeb.io".into(),
         "token".into(),

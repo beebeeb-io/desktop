@@ -914,6 +914,8 @@ async fn regression_1640_a_new_file_is_scanned_again_once_its_row_exists() {
     let (_dir, sync_root, server, bridge) = rule3_setup(master_key);
     let local = sync_root.join("fresh.txt");
     std::fs::write(&local, b"made on this PC").unwrap();
+    // The account's first list is in: before it the scan sends no file (S14).
+    bridge.db.set_sync_cursor(1).unwrap();
     crate::watcher::run_one_scan(&bridge, &sync_root);
     assert_eq!(
         regression_1640_uploads_queued_for(&bridge, "fresh.txt"),
