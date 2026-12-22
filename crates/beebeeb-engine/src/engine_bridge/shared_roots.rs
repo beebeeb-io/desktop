@@ -260,16 +260,22 @@ impl EngineBridge {
             } else {
                 ItemKind::File
             };
+            // What this PC knows of the item stays, as for a file inside a shared folder: only a new row starts as
+            // online only. A row put back to that on every refresh hid a file that is on this PC from the scan.
+            let (status, content_hash) = self
+                .db
+                .get_file(&root.file_id)?
+                .map_or((FileStatus::CloudOnly, None), |row| (row.status, row.content_hash));
             // Spec §7.2 (final review): the row and its contract in one transaction, so no
             // listing sees a new shared root in the person's own namespace.
             self.db.upsert_file_with_contract(
                 &FileEntry {
                     file_id: root.file_id.clone(),
                     path: root_path,
-                    status: FileStatus::CloudOnly,
+                    status,
                     size_bytes: root.size_bytes,
                     modified_at: root.approved_at.unwrap_or(now),
-                    content_hash: None,
+                    content_hash,
                     remote_updated_at: root.approved_at.unwrap_or(0),
                     // upsert_file does not persist these; the contract update sets the
                     // authoritative parent_id/item_kind.
