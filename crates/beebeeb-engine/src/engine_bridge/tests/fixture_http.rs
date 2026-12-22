@@ -84,7 +84,11 @@ pub(super) fn http_bytes(status: &str, body: &[u8]) -> Vec<u8> {
     response
 }
 
-pub(super) fn upload_mock_response(request: &RecordedRequest, fail_chunk: bool, fail_thumbnails: bool) -> String {
+pub(super) fn upload_mock_response(
+    request: &RecordedRequest,
+    chunk_answer: Option<&'static str>,
+    fail_thumbnails: bool,
+) -> String {
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/api/v1/uploads/init") => {
             // SF-0001 (L13): an honest server answers with the item id the
@@ -109,13 +113,13 @@ pub(super) fn upload_mock_response(request: &RecordedRequest, fail_chunk: bool, 
             )
         }
         ("PATCH", path) if path.starts_with("/api/v1/files/") => http_json("200 OK", serde_json::json!({ "id": path })),
-        ("PUT", "/api/v1/uploads/upload-session-1/chunks/0") if fail_chunk => {
-            http_json("500 Internal Server Error", serde_json::json!({ "error": "boom" }))
-        }
-        ("PUT", "/api/v1/uploads/upload-session-1/chunks/0") => http_json(
-            "200 OK",
-            serde_json::json!({ "index": 0, "size": request.body.len() as i64, "skipped": false }),
-        ),
+        ("PUT", "/api/v1/uploads/upload-session-1/chunks/0") => match chunk_answer {
+            Some(status) => http_json(status, serde_json::json!({ "error": "boom" })),
+            None => http_json(
+                "200 OK",
+                serde_json::json!({ "index": 0, "size": request.body.len() as i64, "skipped": false }),
+            ),
+        },
         ("POST", "/api/v1/uploads/upload-session-1/complete") => {
             // As the server does with version metadata on: the completion name becomes the file's
             // name, and the answer carries the name the file now has.

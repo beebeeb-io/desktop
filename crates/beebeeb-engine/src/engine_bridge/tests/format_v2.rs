@@ -569,7 +569,7 @@ async fn the_upload_session_and_the_metadata_update_declare_their_capabilities()
     // A refused chunk, retries used up: the abandon is not a gated request and declares nothing.
     let payload_2 = dir.path().join("payload-2.txt");
     std::fs::write(&payload_2, b"refused").unwrap();
-    let server = UploadMockServer::start(true);
+    let server = UploadMockServer::start_refusing_the_chunk();
     let bridge = test_bridge_with_api(&dir.path().join("state-2.db"), server.base_url.clone(), [176u8; 32]);
     let mut refused = op("op-refused", "78cd3eb2-6aee-527c-ad1c-9130e4ed62ad", 1);
     refused.payload_path = Some(payload_2.to_string_lossy().into_owned());

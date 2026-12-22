@@ -253,7 +253,7 @@ async fn flow7_given_up_create_upload_abandons_its_orphan_row() {
     let dir = tempfile::tempdir().unwrap();
     let payload = dir.path().join("payload.txt");
     std::fs::write(&payload, b"retry me").unwrap();
-    let server = UploadMockServer::start(true);
+    let server = UploadMockServer::start_refusing_the_chunk();
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [24u8; 32]);
     let mut op = resumable_create_op(&payload);
     op.max_attempts = 1;
