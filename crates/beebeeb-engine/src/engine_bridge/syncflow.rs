@@ -790,6 +790,8 @@ async fn sync_tick_pull(
     // already resets blocked_fingerprint on every pass.
     // P1-B: mark done only AFTER the snapshot succeeds (see below); requesting
     // here and marking after bootstrap prevents a lost heal on network failure.
+    #[cfg(not(target_os = "macos"))]
+    let mut heal_asked = false;
     let needs_envelope_heal = if bridge.db().envelope_heal_done()? {
         false
     } else if bridge.db().has_blocked_or_nameless_rows()? {
@@ -801,6 +803,10 @@ async fn sync_tick_pull(
         if due {
             tracing::info!("task 2445: requesting re-snapshot for the null-envelope heal");
             bridge.db().request_resnapshot()?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                heal_asked = true;
+            }
         }
         true
     } else {
@@ -944,6 +950,10 @@ async fn sync_tick_pull(
                     if settling_try {
                         let check = tokio::time::timeout(SERVER_ANSWERS_WITHIN, bridge.api().session_check()).await;
                         bridge.db().trash_list_try_failed(unix_now_secs(), matches!(check, Ok(Ok(()))))?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    if heal_asked {
+                        bridge.db().envelope_heal_list_failed(unix_now_secs())?;
                     }
                     after_failed_snapshot(bridge, c, e)?
                 }

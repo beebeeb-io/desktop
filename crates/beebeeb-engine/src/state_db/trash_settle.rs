@@ -181,6 +181,14 @@ impl StateDb {
         Ok(true)
     }
 
+    /// The list the heal just asked for failed: its wait starts now, not when the list was asked for.
+    #[cfg(not(target_os = "macos"))]
+    pub fn envelope_heal_list_failed(&self, now: i64) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let asks = Self::sync_state_i64(&conn, HEAL_ASKS)?.unwrap_or(0);
+        Self::set_sync_state_i64(&conn, HEAL_NEXT_AT, now.saturating_add(wait_after(asks)))
+    }
+
     /// Whether `file_id` was in the Trash when [`Self::settle_trash_once`] ran and the list that settles it is still
     /// owed. Only such an item is live again when that list has it (any other list, and this one for an item trashed
     /// since, may be behind the trash: task 0802), and only its folder on disk can be an older version's leftover.
