@@ -92,8 +92,11 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
     let save = out(ck::small_button(k, "Save as file", &ck::DOWNLOAD, t), |ui| {
         ui.phrase_out(Intent::SavePhraseAsFile)
     });
-    let print = out(ck::small_button(k, "Print", &DOC_GENERIC, t), |ui| {
-        ui.phrase_out(Intent::PrintPhrase)
+    // Only where the app can print: a button that does nothing is not drawn.
+    let print = ui.can_print().then(|| {
+        out(ck::small_button(k, "Print", &DOC_GENERIC, t), |ui| {
+            ui.phrase_out(Intent::PrintPhrase)
+        })
     });
     head("Back", 4, "Master key", t)
         .child(au::heading(
@@ -112,7 +115,7 @@ pub fn phrase(ui: &Ui, k: &mut Keys, t: &Theme) -> El {
             false,
             t,
         ))
-        .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).child(print))
+        .child(row().w_full().gap(space::S10).center_y().child(copy).child(save).children(print))
         .children(ui.print_failed().then(|| {
             au::banner(
                 k,

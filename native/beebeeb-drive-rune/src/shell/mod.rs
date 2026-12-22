@@ -701,12 +701,15 @@ fn engine_not_opened(
         OpenError::OtherServer(other) => refuse_start(platform, launch, identity, &other.to_string()),
         OpenError::CredentialsWithoutData(alone) => refuse_start(platform, launch, identity, &alone.to_string()),
         OpenError::Failed(error) => {
+            // The technical reason is for the log; the box says what the person can do.
+            let name = identity.product_name();
+            host::log(format!("{name} could not open its data on this computer. {error}"));
             let message = format!(
-                "{} could not open its data on this computer. {error}",
-                identity.product_name()
+                "{name} couldn\u{2019}t start on {device}. Restart {device} and open {name} again. If it still \
+                 doesn\u{2019}t start, email support@beebeeb.io.",
+                device = beebeeb_engine::device_word!()
             );
-            host::log(&message);
-            platform.show_start_refusal(identity.product_name(), &message);
+            platform.show_start_refusal(name, &message);
             1
         }
     }

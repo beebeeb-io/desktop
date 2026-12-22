@@ -511,8 +511,13 @@ impl Ui {
     /// The first gate seen moves nothing but the words (a window that opens signed out is already on its form).
     pub fn follow_gate(&mut self, gate: GateState) -> bool {
         let before = self.gate_seen.replace(gate);
-        if before == Some(gate) || matches!(self.screen, Screen::Create(_)) {
+        if before == Some(gate) {
             return false;
+        }
+        if matches!(self.screen, Screen::Create(_)) {
+            // "Your account is ready" is over when its session signed out: Continue would open nothing. A sign-up
+            // still under way is not the gate's.
+            return gate == GateState::SignedOut && before.is_some() && self.leave_ready();
         }
         match gate {
             GateState::NeedsRecoveryPhrase => {
@@ -815,6 +820,10 @@ pub fn on_quit(s: &mut State) {
 /// The window lost or got focus. Leaving it hides a password that was shown, so the app
 /// switcher's picture of the window holds bullets (DW-A02). For `App::on_focus` in the shell.
 pub fn on_window_focus(s: &mut State, focused: bool) {
+    // DW-0014: "Beebeeb continues here by itself". Back from the browser, the plan is asked for once; no timer.
+    if focused && s.shell.app.gate() == GateState::NoPlan {
+        s.shell.actions.check_plan_again();
+    }
     let Some(ui) = ui(s) else { return };
     if focused {
         // DW-0009: "Windows Hello starts by itself when the window opens". A focus before the first poll waits

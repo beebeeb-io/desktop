@@ -472,7 +472,11 @@ impl<C: CredentialStores> Engine<C> {
     fn publish(&self) {
         self.ask_plan(false);
         let gate = self.gate();
-        self.view.write(|view| view.gate = gate);
+        let now = self.acct.session_generation();
+        self.view.write(|view| {
+            view.gate = gate;
+            view.plan_pending = self.plan_waits(now);
+        });
         self.host.wake();
     }
 

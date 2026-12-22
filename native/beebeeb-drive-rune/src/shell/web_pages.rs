@@ -10,10 +10,10 @@ pub const RECOVERY_PAGE: &str = "https://app.beebeeb.io/forgot-password";
 pub const SIGN_UP_PAGE: &str = "https://app.beebeeb.io/signup";
 /// The legal index (Settings' combined terms and privacy row).
 pub const LEGAL_PAGE: &str = "https://beebeeb.io/legal/";
-/// Sign-in's Terms (`repos/site`: `legalDocs.ts`, slug `terms`).
-pub const TERMS_PAGE: &str = "https://beebeeb.io/legal/terms/";
+/// Sign-in's Terms (`repos/site/src/pages/terms.astro`).
+pub const TERMS_PAGE: &str = "https://beebeeb.io/terms/";
 /// Sign-in's Privacy (`repos/site/src/pages/privacy.astro`).
-pub const PRIVACY_PAGE: &str = "https://beebeeb.io/legal/privacy/";
+pub const PRIVACY_PAGE: &str = "https://beebeeb.io/privacy/";
 /// Windows Settings › Notifications.
 pub const WINDOWS_NOTIFICATIONS: &str = "ms-settings:notifications";
 /// System Settings › Notifications on a Mac.

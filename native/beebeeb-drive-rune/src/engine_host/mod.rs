@@ -835,6 +835,19 @@ impl<C: CredentialStores> EngineActions for LiveEngine<C> {
         Session::of(gate, account)
     }
 
+    fn plan_pending(&self) -> bool {
+        self.engine.view().plan_pending
+    }
+
+    /// On a worker: the ask waits for the server.
+    fn check_plan_again(&self) {
+        let engine = self.engine.clone();
+        on_worker("plan-check", move || {
+            engine.recheck_gate();
+            engine.wake_host();
+        });
+    }
+
     /// The b's inputs: the session from the handle, the engine's state from its last report while it runs
     /// ([`fold`]; the flyout reads the same report). Not running is the b's "not syncing"; running, before a
     /// finished check, its "checking": "up to date" only after the engine reported a finished check.

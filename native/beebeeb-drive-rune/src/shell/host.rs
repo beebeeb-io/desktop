@@ -699,6 +699,11 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // Sign-up's print panel: a lock of the app ends it; one that could not open is said on the screen.
     let locked = s.shell.app.gate() == super::app::GateState::Locked || s.shell.covered();
     changed |= s.signin.as_mut().is_some_and(|ui| ui.follow_print(locked));
+    let can_print = s.shell.platform().can_print_key_sheet();
+    if let Some(ui) = s.signin.as_mut().filter(|ui| ui.can_print() != can_print) {
+        ui.offer_print(can_print);
+        changed = true;
+    }
     changed |= crate::frames::settings::poll(s, tx);
     changed |= super::update_notice::follow(s);
     changed |= super::crash_notice::poll(s);
@@ -742,7 +747,8 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         // gate that was moved by a refresh outside this poll (the b's menu) still gets, or loses, its first run,
         // and its start (the same condition `on_gate_change` uses).
         let another_account = first_run_of.is_some_and(|before| before.as_deref() != s.shell.app.account());
-        if another_account || s.setup.is_some() != first_run_shows {
+        let waits = s.setup.is_none() && s.shell.actions.plan_pending();
+        if another_account || s.setup.is_some() != (first_run_shows && !waits) {
             start_first_run(s);
             let gate = s.shell.app.gate();
             if gate == super::app::GateState::FirstRun || gate == super::app::GateState::Ready {
@@ -1153,8 +1159,10 @@ fn start_first_run(s: &mut State) {
     let Some(make) = &s.setup_source else {
         return;
     };
-    s.setup =
-        (s.shell.app.gate() == super::app::GateState::FirstRun).then(|| crate::frames::signin::setup::Ui::new(make()));
+    // The server may still say that there is no plan, which would take the first run away again: it waits for that
+    // answer ("Checking your plan…", `setup::frame`).
+    let due = s.shell.app.gate() == super::app::GateState::FirstRun && !s.shell.actions.plan_pending();
+    s.setup = due.then(|| crate::frames::signin::setup::Ui::new(make()));
 }
 
 /// The refusal modal (the owner's ruling Q3 on the sync-start contract): it opens once per refused start attempt,

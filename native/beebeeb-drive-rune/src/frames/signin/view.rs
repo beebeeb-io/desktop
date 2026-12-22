@@ -119,6 +119,22 @@ pub fn closed(name: &str, cx: &mut Cx<State>) -> El {
     )
 }
 
+/// First-run setup waits for the server's word about the plan (`EngineActions::plan_pending`). No frame draws the
+/// wait: the shared loading strip in this window's column.
+pub fn checking_plan(name: &str, cx: &mut Cx<State>) -> El {
+    use crate::ui::view_state::{ViewState, view_state};
+    let t = tokens::theme(crate::theme::dark(cx));
+    let words = "Checking your plan\u{2026}";
+    au::page(
+        name,
+        PRODUCT,
+        [&icons::LOCK, &icons::PEOPLE, &icons::GLOBE],
+        au::column().child(view_state(ViewState::Loading { words }, &t)),
+        &t,
+        cx,
+    )
+}
+
 /// A link out of the screen. While a sign-in runs it takes no press and no focus (DW-A18).
 fn way_out(link: El, ui: &Ui, to: fn(&mut Ui)) -> El {
     if ui.busy || ui.passkey_waiting() {
