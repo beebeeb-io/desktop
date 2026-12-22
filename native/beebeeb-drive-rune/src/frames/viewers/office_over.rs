@@ -272,8 +272,10 @@ impl Ui {
                 if let Some(edit) = self.office.edit.as_mut() {
                     save::landed(edit, &sent);
                 }
-                // Keep both: the window is on the copy now, another file. The editor was the first file's.
+                // Keep both: the window is on the copy now, another file. The editor was the first file's, and the copy
+                // holds all of it: its draft goes too.
                 if sent.id != self.file.id {
+                    self.source.discard_recovery(&sent.id);
                     self.office.edit = None;
                     self.office.recovery = None;
                 }
