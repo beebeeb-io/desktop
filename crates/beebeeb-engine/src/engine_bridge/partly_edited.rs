@@ -196,7 +196,7 @@ pub(super) fn settle_whole_after_failure(bridge: &EngineBridge, sync_root: &Path
     let rows = match bridge.db.list_ended_downloads_to_settle() {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::warn!(error = %e, "the ended downloads could not be read; the next tick tries again");
+            tracing::warn!(error = %e, "files whose download ended could not be read; the next tick tries again");
             return;
         }
     };

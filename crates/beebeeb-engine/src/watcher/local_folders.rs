@@ -910,7 +910,7 @@ impl Folders {
             tracing::info!(
                 made,
                 failed,
-                "sync folder: folders made on this PC are placeholders now, so Windows reports their changes"
+                "sync folder: folders made on this PC are placeholders now, so Windows tells of their changes"
             );
         }
     }

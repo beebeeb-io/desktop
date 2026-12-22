@@ -356,7 +356,6 @@ down
 download
 downloaded
 downloading
-downloads
 draft
 drained
 drift
@@ -1065,7 +1064,6 @@ replacement
 replay
 report
 reported
-reports
 request
 request_key
 requested
