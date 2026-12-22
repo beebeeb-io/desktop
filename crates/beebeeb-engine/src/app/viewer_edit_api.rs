@@ -748,8 +748,8 @@ impl<C: CredentialStores> Engine<C> {
             });
         };
         while self.is_syncing() && Instant::now() < deadline {
-            use viewer_edit_landing::{look_with_head, Fate};
-            match state.with(|db| look_with_head(db, file_id, &queued, base, head)) {
+            use viewer_edit_landing::{look_with_head, Fate, Refused};
+            match state.with(|db| look_with_head(db, file_id, &queued, base, head, Refused::Retire)) {
                 Err(_) | Ok(Err(_)) => return Err(EditRefused::NotSignedIn),
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
@@ -816,8 +816,9 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// mac-254: the landing of a save answered [`SaveEnd::Uploading`], watched on the runtime (bounded; a worker's, it
-    /// returns at once). The landing keeps the saved bytes as the file's local copy and prints the timing; a refusal as
-    /// stale is settled as a Conflict save is (the server's head is taken in, so the open viewer is asked); a save
+    /// returns at once). The landing keeps the saved bytes as the file's local copy and prints the timing; after a
+    /// refusal as stale the server's head is taken in, so the open viewer is asked, and the save stays parked with its
+    /// staged copy until an answer replaces it (This PC's Sync history offers the choices meanwhile); a save
     /// that cannot land leaves no claim on the file. If the engine stops first, the op stays queued and the upload
     /// resumes at the next start (the watch is not needed for that).
     #[allow(clippy::too_many_arguments)]
@@ -839,7 +840,7 @@ impl<C: CredentialStores> Engine<C> {
         let (file_id, base, session) = (file_id.to_string(), queued.base, queued.session);
         let bytes = Zeroizing::new(bytes.to_vec());
         let watcher = self.runtime.spawn(async move {
-            use viewer_edit_landing::{look_with_head, Fate};
+            use viewer_edit_landing::{look_with_head, Fate, Refused};
             let deadline = Instant::now() + WATCH_LANDING;
             let (mut head, mut asked, mut gone_since) = (None::<(i64, i64)>, None::<Instant>, None::<Instant>);
             let forget = || {
@@ -848,7 +849,8 @@ impl<C: CredentialStores> Engine<C> {
                 });
             };
             while Instant::now() < deadline {
-                match look_with_head(&db, &file_id, &queued, base, head) {
+                // Never retired here: the window may be closed, and then nothing else holds what was saved.
+                match look_with_head(&db, &file_id, &queued, base, head, Refused::Keep) {
                     Err(_) => return,
                     Ok(Fate::Landed(version)) => {
                         // Refused: the session moved (lock, sign-out); nothing of it is kept.

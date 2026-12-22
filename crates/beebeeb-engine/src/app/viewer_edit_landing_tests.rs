@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::viewer_edit_landing::{Fate, look, look_with_head};
+use super::viewer_edit_landing::{Fate, Refused, look, look_with_head};
 use super::*;
 use crate::account::SessionTransition;
 use crate::account_binding::Identity;
@@ -147,19 +147,30 @@ fn a_stale_refusal_is_a_conflict_at_once_when_the_server_names_the_head() {
     let (engine, _d, _r, db, queued) = queued_save();
     park_stale(&db, &queued.op_id);
     // Without the server's answer: still not decided (the pull has not seen version 5).
-    assert_eq!(look_with_head(&db, DOC, &queued, 4, None).unwrap(), Fate::ParkedStale);
+    assert_eq!(look_with_head(&db, DOC, &queued, 4, None, Refused::Retire).unwrap(), Fate::ParkedStale);
     // With it: the question, now.
-    assert_eq!(look_with_head(&db, DOC, &queued, 4, Some((5, 3))).unwrap(), Fate::Conflict { theirs: 5 });
+    assert_eq!(look_with_head(&db, DOC, &queued, 4, Some((5, 3)), Refused::Retire).unwrap(), Fate::Conflict { theirs: 5 });
     assert!(db.list_operations_for_file(DOC).unwrap().is_empty(), "the refused save is out of the queue");
     assert!(db.held_write(DOC).unwrap().is_none(), "and no write is held for it");
     assert_eq!(db.get_file_contract_state(DOC).unwrap().unwrap().current_version, 5, "this PC now knows the head");
     // A head that is not past the base decides nothing.
     let (_e2, _d2, _r2, db2, queued2) = queued_save();
     park_stale(&db2, &queued2.op_id);
-    assert_eq!(look_with_head(&db2, DOC, &queued2, 4, Some((4, 3))).unwrap(), Fate::ParkedStale);
+    assert_eq!(look_with_head(&db2, DOC, &queued2, 4, Some((4, 3)), Refused::Retire).unwrap(), Fate::ParkedStale);
     // Keep mine: from the head, queued behind nothing.
     let session = engine.acct.session_generation();
     assert_eq!(engine.save_text_for(session, DOC, "an invented edit", 5, queued.epoch), Ok(SaveEnd::Queued { base: 5 }));
+}
+
+/// The background watch: the same refusal is a conflict, and the save stays parked where it was.
+#[test]
+fn the_background_watch_keeps_a_refused_save_parked() {
+    let (_e, _d, _r, db, queued) = queued_save();
+    park_stale(&db, &queued.op_id);
+    let asked = look_with_head(&db, DOC, &queued, 4, Some((5, 3)), Refused::Keep).unwrap();
+    assert_eq!(asked, Fate::Conflict { theirs: 5 });
+    assert_eq!(db.list_operations_for_file(DOC).unwrap().len(), 1, "the refused save stays");
+    assert!(db.held_write(DOC).unwrap().is_some(), "with its write");
 }
 
 /// w29 (the Windows test machine, run 11, bug 2): offline, a save waited the whole land wait (20 s) for an upload that could not start.
