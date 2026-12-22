@@ -3,12 +3,15 @@
 ;
 ; Provenance: this is the installer script `tauri build --bundles nsis` generated for Beebeeb 0.8.x (Tauri bundler's
 ; NSIS template, Copyright 2019-2024 Tauri Programme within The Commons Conservancy, MIT OR Apache-2.0), taken from
-; a real build and changed in four places only, each marked "Beebeeb:" below or described here:
+; a real build and changed in these places only, each marked "Beebeeb:" below or described here:
 ;   1. the identity values are passed in by the build script or fixed below, instead of being generated;
 ;   2. the WebView2 section is gone;
 ;   3. the file-association include is gone (Beebeeb registers none);
 ;   4. the hooks are Beebeeb's own (hooks.nsh), and deleting the app data keeps copies of a person's files
-;      (keep-copies.nsh).
+;      (keep-copies.nsh);
+;   5. over another version the page starts at "Do not uninstall", and over an MSI install it only says what happens;
+;   6. start at login goes on after an MSI install (section Install);
+;   7. deleting the Beebeeb folder says it when files in it are not uploaded yet (un.ConfirmLeave).
 ; Everything else is kept line for line on purpose: 0.8.x's updater starts this installer with `/P /R /UPDATE /ARGS`
 ; and expects what the old one did (close the running app, replace it in the same folder, start it again), and an
 ; install over 0.8.x must find the old install by the same registry keys. Do not "tidy" it.
@@ -305,12 +308,21 @@ Function PageReinstall
   ; we are downgrading or not.
   ${If} $PassiveMode = 1
     Call PageLeaveReinstall
+  ; Beebeeb: over an MSI install there is nothing to choose, PageLeaveReinstall always removes it first: say that.
+  ${ElseIf} $WixMode = 1
+    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(msiIsReplaced)"
+    nsDialogs::Create 1018
+    Pop $R4
+    ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
+    ${NSD_CreateLabel} 0 0 100% 60u "$(msiIsReplacedLong)"
+    Pop $R1
+    nsDialogs::Show
   ${Else}
     nsDialogs::Create 1018
     Pop $R4
     ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
 
-    ${NSD_CreateLabel} 0 0 100% 24u $R1
+    ${NSD_CreateLabel} 0 0 100% 40u $R1
     Pop $R1
 
     ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
@@ -325,16 +337,22 @@ Function PageReinstall
     !endif
     ${NSD_OnClick} $R3 PageReinstallUpdateSelection
 
-    ; Check the first radio button if this the first time
-    ; we enter this page or if the second button wasn't
-    ; selected the last time we were on this page
+    ; Beebeeb: the first time on this page, over another version, the second button is checked: "Do not uninstall".
+    ; An uninstall takes the online-only files out of the folder and unregisters it; installing over it keeps
+    ; everything. The same version starts at the first button, "Add/Reinstall components". Later the last choice stays.
+    ${If} $ReinstallPageCheck == ""
+      StrCpy $ReinstallPageCheck 1
+      ${IfThen} $R0 <> 0 ${|} StrCpy $ReinstallPageCheck 2 ${|}
+    ${EndIf}
+    ; The focus goes to the checked button: a radio button that gets the focus can check itself.
     ${If} $ReinstallPageCheck <> 2
       SendMessage $R2 ${BM_SETCHECK} ${BST_CHECKED} 0
+      ${NSD_SetFocus} $R2
     ${Else}
       SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
+      ${NSD_SetFocus} $R3
     ${EndIf}
 
-    ${NSD_SetFocus} $R2
     nsDialogs::Show
   ${EndIf}
 FunctionEnd
@@ -347,12 +365,13 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
-
   ; If migrating from Wix, always uninstall
+  ; Beebeeb: before the buttons are read, that page has none.
   ${If} $WixMode = 1
     Goto reinst_uninstall
   ${EndIf}
+
+  ${NSD_GetState} $R2 $R1
 
   ; In update mode, always proceeds without uninstalling
   ${If} $UpdateMode = 1
