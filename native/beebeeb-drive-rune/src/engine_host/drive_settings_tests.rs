@@ -862,8 +862,8 @@ const OF_THE_FIRST: [&str; 5] = ["Archive.zip", "Clip one.mov", "Taxes 2025.pdf"
 #[test]
 fn insights_landing_after_a_lock_are_dropped() {
     let fake = account();
-    // The second read of the local state is the insights' (the first is the local sizes').
-    fake.after_read.arm_at(2);
+    // The third read of the local state is the insights' (the first two are the local sizes' and the folder tree's).
+    fake.after_read.arm_at(3);
     let mut source = opened_source(&fake, Arc::new(FakePlatform::default()));
     fake.after_read.reached();
     fake.gate(GateState::Locked);
@@ -885,7 +885,7 @@ fn insights_landing_after_a_lock_are_dropped() {
 #[test]
 fn insights_of_one_account_landing_under_another_are_never_drawn() {
     let fake = account();
-    fake.after_read.arm_at(2);
+    fake.after_read.arm_at(3);
     // The second ask for the use is the second account's.
     fake.in_usage.arm_at(2);
     let source = opened_source(&fake, Arc::new(FakePlatform::default()));

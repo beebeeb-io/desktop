@@ -90,52 +90,64 @@ pub(super) fn read_local_with<E: DriveEngine>(
     }
     // A Mac's downloaded copies are the system's materialised items; the engine's cache holds none of them.
     let system_copies = system.and_then(|source| crate::engine_host::macos_downloaded::copies(engine, source).ok());
-    let read = engine.local_state(|db| -> Result<_, String> {
-        let rows = rows(db)?;
-        let (limit_bytes, status_on_files) = engine.local_settings()?;
-        let downloaded = match &system_copies {
-            Some(copies) => crate::engine_host::macos_downloaded::bytes_of(copies),
-            None => db.cache_bytes_by_effective_pin(false).map_err(|_| "cache")?,
-        };
-        let summary = db.kept_summary().map_err(|_| "kept")?;
-        let on_pc = OnThisPc {
-            downloaded,
-            kept_items: summary.items as usize,
-            kept_bytes: summary.bytes,
-            limit_bytes,
-            status_on_files,
-            // The tray's own read of the history: its newest row is the last change.
-            last_change: crate::engine_host::tray::local_of(db, chrono::Utc::now().timestamp(), false)
-                .rows
-                .iter()
-                .map(|row| row.at)
-                .max(),
-            disk_free: engine.sync_disk_free(),
-        };
-        Ok(Some((on_pc, keep_of(&rows))))
-    });
-    // Task 2488: a local state that is not this account's reads as nothing; so does one read across a lock or a
-    // sign-out. Anything else that is not handed out could not be read.
-    let read = match read {
-        Ok(read) => read,
+    let nothing = || {
+        // Not this account's state (task 2488): nothing.
+        send(Answer::OnThisPc(None));
+        send(Answer::Keep(Keep::Failed));
+    };
+    let unreadable = || {
+        log("drive settings: the local state could not be read");
+        send(Answer::Keep(Keep::Failed));
+    };
+    // The figures and the limit first and alone: the tree reads every row, and the page does not wait for it.
+    match owned(engine.local_state(|db| on_this_pc(engine, db, system_copies.as_deref()))) {
+        Ok(Some(on_pc)) => send(Answer::OnThisPc(Some(on_pc))),
+        Ok(None) => return nothing(),
+        Err(_) => return unreadable(),
+    }
+    match owned(engine.local_state(|db| Ok(keep_of(&rows(db)?)))) {
+        Ok(Some(keep)) => send(Answer::Keep(keep)),
+        Ok(None) => nothing(),
+        Err(_) => unreadable(),
+    }
+}
+
+/// Task 2488: a local state that is not this account's reads as nothing (`None`); so does one read across a lock or a
+/// sign-out. Anything else that is not handed out could not be read.
+fn owned<T>(read: Result<Result<T, String>, LocalStateRefused>) -> Result<Option<T>, String> {
+    match read {
+        Ok(read) => read.map(Some),
         Err(refused) if refused.not_this_accounts() || refused == LocalStateRefused::SessionChanged => Ok(None),
         Err(_) => Err("not handed out".to_string()),
-    };
-    match read {
-        Ok(Some((on_pc, keep))) => {
-            send(Answer::OnThisPc(Some(on_pc)));
-            send(Answer::Keep(keep));
-        }
-        Ok(None) => {
-            // Not this account's state (task 2488): nothing.
-            send(Answer::OnThisPc(None));
-            send(Answer::Keep(Keep::Failed));
-        }
-        Err(_) => {
-            log("drive settings: the local state could not be read");
-            send(Answer::Keep(Keep::Failed));
-        }
     }
+}
+
+/// What this PC holds, and the settings beside it: sums the database works out, no list of the files.
+fn on_this_pc<E: DriveEngine>(
+    engine: &E,
+    db: &StateDb,
+    system_copies: Option<&[crate::engine_host::macos_downloaded::Item]>,
+) -> Result<OnThisPc, String> {
+    let (limit_bytes, status_on_files) = engine.local_settings()?;
+    let downloaded = match system_copies {
+        Some(copies) => crate::engine_host::macos_downloaded::bytes_of(copies),
+        None => db.cache_bytes_by_effective_pin(false).map_err(|_| "cache")?,
+    };
+    let summary = db.kept_summary().map_err(|_| "kept")?;
+    Ok(OnThisPc {
+        downloaded,
+        kept_items: summary.items as usize,
+        kept_bytes: summary.bytes,
+        limit_bytes,
+        status_on_files,
+        // The tray's own read of the history: its newest row is the last change.
+        last_change: crate::engine_host::tray::local_of(db, chrono::Utc::now().timestamp(), false)
+            .rows
+            .iter()
+            .map(|row| row.at)
+            .max(),
+        disk_free: engine.sync_disk_free(),
+    })
 }
 
 /// The live entries a page may list (never a device's manifest in Backups).

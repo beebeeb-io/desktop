@@ -80,26 +80,22 @@ impl StateDb {
         rows.collect()
     }
 
-    /// The count and size of what is kept, worked out by the database. A kept row counts as an item only when no
-    /// kept folder holds it (by path: live rows carry the hierarchy in `path`).
+    /// The count and size of what is kept, from one read. A kept row counts as an item only when no kept row is a folder
+    /// it is in (by path: live rows carry the hierarchy in `path`): each folder on its way is looked up, never every
+    /// kept row for every other one.
     pub fn kept_summary(&self) -> Result<KeptSummary> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            &format!(
-                "WITH kept AS (SELECT path, item_kind, size_bytes FROM files WHERE {KEPT_SQL})
-                 SELECT
-                   (SELECT COUNT(*) FROM kept k WHERE NOT EXISTS (
-                      SELECT 1 FROM kept p WHERE substr(k.path, 1, length(p.path) + 1) = p.path || '/')),
-                   (SELECT COALESCE(SUM(MAX(size_bytes, 0)), 0) FROM kept WHERE item_kind != 'folder')"
-            ),
-            [],
-            |row| {
-                Ok(KeptSummary {
-                    items: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                    bytes: row.get(1)?,
-                })
-            },
-        )
+        let kept: Vec<(String, bool, i64)> = {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            let mut stmt = conn.prepare(&format!("SELECT path, item_kind = 'folder', size_bytes FROM files WHERE {KEPT_SQL}"))?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<Result<_>>()?
+        };
+        let places: std::collections::HashSet<&str> = kept.iter().map(|(path, ..)| path.as_str()).collect();
+        let alone = |path: &str| !path.match_indices('/').any(|(at, _)| places.contains(&path[..at]));
+        Ok(KeptSummary {
+            items: kept.iter().filter(|(path, ..)| alone(path)).count() as u64,
+            bytes: kept.iter().filter(|(_, folder, _)| !folder).map(|(.., size)| size.max(&0)).sum(),
+        })
     }
 }
 
