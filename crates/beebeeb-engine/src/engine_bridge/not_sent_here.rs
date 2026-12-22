@@ -1,0 +1,69 @@
+//! 0.9.4: files on this PC that the scan will not send and that no row of the account can hold (`held_edits` is one line
+//! per item): listed for the person, with what to do. In memory: every look at such a file lists it again, and a file
+//! that is gone leaves the list by itself.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// Why a file is not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSentHere {
+    /// The folder it is in is not one of the account and cannot be made one.
+    NoFolder,
+    /// A changed copy of an item whose own entry is at its own place.
+    LeftBehind,
+    /// Its placeholder names an item that is not in the account any more.
+    NoItem,
+}
+
+/// One such file: `seq` is its stable id in this run, `rel` its place in the sync folder, `since` Unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileNotSent {
+    pub seq: u64,
+    pub rel: String,
+    pub why: NotSentHere,
+    pub since: i64,
+}
+
+static LISTED: Mutex<(u64, BTreeMap<PathBuf, FileNotSent>)> = Mutex::new((0, BTreeMap::new()));
+
+fn listed() -> MutexGuard<'static, (u64, BTreeMap<PathBuf, FileNotSent>)> {
+    LISTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the look at `path` found: `why` it is not sent, or `None`: it is not on the list any more.
+pub(super) fn looked_at(path: &Path, rel: &str, why: Option<NotSentHere>, now: i64) {
+    let mut listed = listed();
+    let (next, files) = &mut *listed;
+    match (why, files.get_mut(path)) {
+        (None, None) => {}
+        (None, Some(_)) => {
+            files.remove(path);
+        }
+        (Some(why), Some(file)) => file.why = why,
+        (Some(why), None) => {
+            *next += 1;
+            files.insert(
+                path.to_path_buf(),
+                FileNotSent {
+                    seq: *next,
+                    rel: rel.to_string(),
+                    why,
+                    since: now,
+                },
+            );
+        }
+    }
+}
+
+/// The files that are still there, oldest first, at most `limit`.
+pub fn files_not_sent(limit: usize) -> Vec<FileNotSent> {
+    let mut listed = listed();
+    listed.1.retain(|path, _| std::fs::symlink_metadata(path).is_ok());
+    let mut files: Vec<FileNotSent> = listed.1.values().cloned().collect();
+    drop(listed);
+    files.sort_by_key(|file| file.seq);
+    files.truncate(limit);
+    files
+}

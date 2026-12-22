@@ -141,6 +141,8 @@ impl EngineBridge {
             None if makes_an_item(op) => target.to_string(),
             None => return Ok(None),
         };
+        // The item's own entry; a folder that only the Trash has now has its line no more, and its path is the row's.
+        let rel = self.db.disk_path_at(&rel)?;
         let Some(place) = Self::placeholder_path_under(sync_root, &rel) else {
             return Ok(None);
         };

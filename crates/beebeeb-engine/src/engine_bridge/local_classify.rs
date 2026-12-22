@@ -1,6 +1,7 @@
 //! `local_classify` — the `EngineBridge` impl for local path classification and held/tracked edits, split out of `engine_bridge.rs`.
 
 use super::*;
+use crate::unknown_check::EntryIdentity;
 
 /// RC2-4: at most this many files are checked a tick after a rebuild ([`EngineBridge::check_after_rebuild`]).
 pub const REBUILT_CHECKS_PER_TICK: usize = 20;
@@ -19,6 +20,32 @@ pub struct RebuiltCheckPass {
     pub differing: usize,
     /// Files left for a later tick.
     pub left: usize,
+}
+
+/// Whose entry is at `path`, and whether Windows reports it in sync (`None`: not a placeholder), in one read.
+fn entry_state(path: &Path) -> (EntryIdentity, Option<bool>) {
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        use crate::unknown_check::PlatformView;
+        match crate::windows_cf::placeholders::platform_view(path) {
+            PlatformView::Missing | PlatformView::PlainFile => (EntryIdentity::NotPlaceholder, None),
+            PlatformView::Unreadable => (EntryIdentity::Unreadable, None),
+            PlatformView::Placeholder { in_sync, identity, .. } => {
+                (identity.map_or(EntryIdentity::Nameless, EntryIdentity::Names), Some(in_sync))
+            }
+        }
+    }
+    #[cfg(all(target_os = "windows", test))]
+    {
+        (
+            crate::unknown_check::entry_identity_at(path),
+            crate::windows_cf::placeholders::placeholder_in_sync(path),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (crate::unknown_check::entry_identity_at(path), None)
+    }
 }
 
 enum RebuiltVerdict {
@@ -56,28 +83,37 @@ impl EngineBridge {
     ///    its reparse-point attribute, so a hydration-write still trips this guard
     ///    and never re-uploads. Checked via
     ///    [`crate::windows_cf::placeholders`]'s `is_cloud_placeholder`.
-    /// 3. **Already a known server file** (authoritative) — look the path up in
-    ///    the state DB. A row means the file already lives on the server
-    ///    (cloud-only / downloading / local / uploading), so a write to it is a
-    ///    hydration or a re-download, NOT a new creation. Only a path with NO DB
-    ///    row survives.
+    /// 3. **Already a known server file** (authoritative) — the item its placeholder
+    ///    names (0.9.4), else the row whose entry is at the path. A row means the file already
+    ///    lives on the server (cloud-only / downloading / local / uploading), so a write to it
+    ///    is a hydration or a re-download, NOT a new creation. Only a file of no item survives.
     ///
     /// `parent_id` resolution (nested uploads): for a survivor at
     /// `<parent_dir>/<name>`, the parent directory's server folder id is looked
     /// up by its server-relative path. A root-level file resolves to `None`; a
     /// nested file resolves to `Some(<parent folder file_id>)` so the upload
-    /// lands in the right server folder. If the parent directory has no DB row
-    /// yet (its folder placeholder hasn't reconciled), `parent_id` falls back to
-    /// `None` rather than guessing — the file uploads to the root and a later
-    /// tick can reconcile, which is strictly safer than attaching it to the
-    /// wrong parent.
+    /// lands in the right server folder. 0.9.4: a folder that cannot be named yet is asked for
+    /// again, never replaced by the top level; the file is listed while it waits.
     ///
     /// Returns [`LocalPathVerdict::Skip`] when `path` is not a regular file, is filtered out, or the
     /// DB lookup fails (fail-closed: a lookup error skips the upload rather than
     /// risk a spurious one). Cross-platform so it type-checks everywhere; only
     /// the Windows triggers call it. Task 2229: also tells a tracked file that needs nothing while
     /// its row and its bytes stay as they are ([`LocalPathVerdict::Settled`]).
+    ///
+    /// 0.9.4: an edit goes to the item under its ROW's name and folder, whatever the entry is still called here, and a
+    /// new file gets the path its folder has in the account.
     pub fn classify_local_path_verdict(&self, sync_root: &Path, path: &Path) -> LocalPathVerdict {
+        let mut not_sent = None;
+        let verdict = self.classify_entry(sync_root, path, &mut not_sent);
+        if let Some(rel) = relative_db_path(sync_root, path) {
+            not_sent_here::looked_at(path, &rel, not_sent, now_secs());
+        }
+        verdict
+    }
+
+    /// [`Self::classify_local_path_verdict`]; `not_sent`: why the person must hear of a file no row can hold.
+    fn classify_entry(&self, sync_root: &Path, path: &Path, not_sent: &mut Option<NotSentHere>) -> LocalPathVerdict {
         // The file may have been deleted/renamed during a debounce window — if
         // it is no longer a regular file there is nothing to upload.
         match std::fs::symlink_metadata(path) {
@@ -117,7 +153,8 @@ impl EngineBridge {
         // Filter 3 (authoritative) — already a known server file? Then it is not a new
         // upload. Task 1640: it may be an edit of that file; `classify_tracked_edit` decides
         // from the content this device last agreed with the server on, before filter 2, which
-        // rejects every placeholder (a synced file is one).
+        // rejects every placeholder (a synced file is one). `rel` is where the entry is on disk, which is not always
+        // where its row says (`state_db::moved_places`).
         let Some(rel) = relative_db_path(sync_root, path) else {
             tracing::debug!(
                 sync_root = %sync_root.display(),
@@ -132,13 +169,46 @@ impl EngineBridge {
             return LocalPathVerdict::Skip;
         }
         // Task 2204 S0.4: a file at the path a Windows rename vacated waits until that rename is
-        // sent: it may be a safe save's new bytes, which fold back onto the original.
-        if self.db.is_vacated_by_pending_rename(&rel).unwrap_or(true) {
+        // sent: it may be a safe save's new bytes, which fold back onto the original. The rename holds the row's path.
+        let vacated = self.db.is_vacated_by_pending_rename(&rel).and_then(|vacated| {
+            Ok(vacated || self.db.is_vacated_by_pending_rename(&self.db.row_path_at_disk(&rel)?)?)
+        });
+        if vacated.unwrap_or(true) {
             tracing::debug!("classify_local_path: the path a pending rename vacated; skipped this pass");
             return LocalPathVerdict::Skip;
         }
-        match self.row_judging_bytes_at(sync_root, &rel, path) {
-            Ok(RowAtPath::One(existing)) => return self.classify_tracked_edit(path, existing, file_name, rel),
+        let rows = match self.db.file_rows_at_disk(&rel) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "classify_local_path: the rows at a path could not be read; skipping to be safe");
+                return LocalPathVerdict::Skip;
+            }
+        };
+        // The one live row of a file that is not wholly on this PC: none of its bytes can be sent, so whose entry it is
+        // is not asked (an open per online-only file). Asked all the same until one whole walk knows every place.
+        #[cfg(target_os = "windows")]
+        if let [row] = rows.as_slice()
+            && row.status != FileStatus::Trashing
+            && !crate::windows_cf::placeholders::fully_on_disk(path)
+            && self.db.places_known().unwrap_or(false)
+        {
+            return if row.is_dir() || row.status != FileStatus::Local {
+                LocalPathVerdict::Settled
+            } else {
+                LocalPathVerdict::Skip
+            };
+        }
+        let (identity, os_in_sync) = entry_state(path);
+        match &identity {
+            // Something is there that cannot be read now: whose it is, is not known.
+            EntryIdentity::Unreadable => return LocalPathVerdict::Skip,
+            EntryIdentity::Names(_) => {
+                return self.classify_named_entry(sync_root, path, &rel, &rows, &identity, os_in_sync, not_sent);
+            }
+            EntryIdentity::Nameless | EntryIdentity::NotPlaceholder => {}
+        }
+        match self.row_judging_bytes_at(sync_root, &rel, path, rows) {
+            Ok(RowAtPath::One(existing)) => return self.classify_tracked_edit(path, existing, os_in_sync),
             Ok(RowAtPath::Ambiguous { file_ids, rows }) => {
                 // file ids and the row count, never the path.
                 tracing::warn!(
@@ -184,11 +254,26 @@ impl EngineBridge {
         // a folder.
         let parent_id = match self.parent_folder_of(sync_root, path) {
             ParentFolder::Live(folder_id) => Some(folder_id),
-            ParentFolder::Root | ParentFolder::Unknown => None,
+            ParentFolder::Root => None,
+            // Never the top level instead (audit S6). The caller makes the folder where it can, and asks again; the
+            // person sees the file meanwhile.
+            ParentFolder::Unknown => {
+                tracing::debug!("classify_local_path: its folder is not known; asked again");
+                if matches!(self.db.get_sync_cursor(), Ok(Some(_))) {
+                    *not_sent = Some(NotSentHere::NoFolder);
+                }
+                return LocalPathVerdict::Skip;
+            }
             ParentFolder::Trashed => {
                 tracing::debug!("classify_local_path: its folder is in the Trash; skipped until the folder is made again");
                 return LocalPathVerdict::Skip;
             }
+        };
+        // The path the new row gets is the account's: its folder's row, then the name. An item whose own entry is
+        // somewhere else may have that very path already (renamed to it on another device): both items stay, that one's
+        // entry waits because its name is taken here, and the person sees it (`PlaceWait::NameTaken`).
+        let Some(rel) = self.row_path_of_new(parent_id.as_deref(), &file_name) else {
+            return LocalPathVerdict::Skip;
         };
         tracing::debug!(
             nested = parent_id.is_some(),
@@ -201,14 +286,112 @@ impl EngineBridge {
             filename: file_name.clone(),
             // The FULL '/'-joined relative key (e.g. `docs/a.txt`), so the row is
             // stored + the upload's target_path is threaded under the same key
-            // that filter-3, finalize, and delete all query. `rel` was computed
-            // above for the filter-3 lookup; reuse it verbatim.
+            // that filter-3, finalize, and delete all query.
             rel_path: Some(rel),
             kind: FinderWriteItemKind::File,
             contents_path: Some(path.to_string_lossy().into_owned()),
             content_type: beebeeb_core::media::guess_mime_type(&file_name).map(str::to_string),
             base_version_identifier: None,
         })
+    }
+
+    /// The path a new item called `name` in the folder `parent_id` (`None`: the top level) gets in the account.
+    pub(super) fn row_path_of_new(&self, parent_id: Option<&str>, name: &str) -> Option<String> {
+        let Some(parent_id) = parent_id else {
+            return Some(name.to_string());
+        };
+        let folder = self.db.get_file(parent_id).ok().flatten()?;
+        Some(format!("{}/{name}", folder.path.trim_matches('/')))
+    }
+
+    /// 0.9.4 (R1): a file whose placeholder names an item is that item's, wherever it is and whatever row has its path.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_named_entry(
+        &self,
+        sync_root: &Path,
+        path: &Path,
+        rel: &str,
+        rows: &[FileEntry],
+        identity: &EntryIdentity,
+        os_in_sync: Option<bool>,
+        not_sent: &mut Option<NotSentHere>,
+    ) -> LocalPathVerdict {
+        let found = match entry_found(&self.db, sync_root, path, identity) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "classify_local_path: whose entry a file is could not be read; skipping to be safe");
+                return LocalPathVerdict::Skip;
+            }
+        };
+        #[cfg(target_os = "windows")]
+        let whole = crate::windows_cf::placeholders::fully_on_disk(path);
+        #[cfg(not(target_os = "windows"))]
+        let whole = true;
+        match found {
+            EntryFound::InPlace(row) | EntryFound::Followed(row) => self.classify_tracked_edit(path, row, os_in_sync),
+            EntryFound::RenamedHere(row) => {
+                self.note_renamed_here(path, &row.file_id);
+                self.classify_tracked_edit(path, row, os_in_sync)
+            }
+            EntryFound::Later => LocalPathVerdict::Skip,
+            // A copy that was left behind: what the item's own entry holds is what counts. Its bytes are never sent as
+            // the item's next version; changed ones are listed.
+            EntryFound::LeftBehind(row) => {
+                if os_in_sync == Some(true) {
+                    return LocalPathVerdict::Settled;
+                }
+                let content = if whole {
+                    sync_folder_content(&self.db, &row.file_id, path, os_in_sync)
+                } else {
+                    Ok(SyncFolderContent::Unknown)
+                };
+                match content {
+                    Ok(SyncFolderContent::Agreed) => LocalPathVerdict::Settled,
+                    Ok(SyncFolderContent::Changed { .. } | SyncFolderContent::Unknown) => {
+                        *not_sent = Some(NotSentHere::LeftBehind);
+                        LocalPathVerdict::Settled
+                    }
+                    Ok(SyncFolderContent::Queued | SyncFolderContent::OwnPlacement) | Err(_) => LocalPathVerdict::Skip,
+                }
+            }
+            EntryFound::NotAnItem => {
+                let named = match identity {
+                    EntryIdentity::Names(id) => item_id_of(&self.db, id).unwrap_or_else(|_| id.clone()),
+                    _ => String::new(),
+                };
+                // The leftover of a trashed item, at its own place: settled while its row stands, as before.
+                if let Some(row) = rows.iter().find(|row| row.file_id == named) {
+                    return self.classify_tracked_edit(path, row.clone(), os_in_sync);
+                }
+                // Task 2191 (D12): recorded, so its bytes are never deleted unasked; the tick's retry looks at it.
+                if let Err(e) = self.db.note_untracked_orphan(rel) {
+                    tracing::debug!(error = %e, "classify_local_path: could not record an untracked placeholder");
+                }
+                let gone = matches!(self.db.get_file(&named), Ok(None));
+                if gone && whole && os_in_sync != Some(true) && matches!(self.db.get_sync_cursor(), Ok(Some(_))) {
+                    *not_sent = Some(NotSentHere::NoItem);
+                }
+                tracing::debug!("classify_local_path: a placeholder of no live item; not sent");
+                LocalPathVerdict::Skip
+            }
+        }
+    }
+
+    pub(crate) fn note_renamed_here(&self, path: &Path, file_id: &str) {
+        self.renamed_here
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.to_path_buf(), file_id.to_string());
+    }
+
+    /// 0.9.4: the entries walks found renamed or moved on this PC with no event since the last call: where each is now,
+    /// and its item, folders before what is in them. Whoever takes them sends them (R5d), after looking again: only
+    /// while [`entry_found`] still says so.
+    #[allow(dead_code)]
+    pub(crate) fn take_renamed_here(&self) -> Vec<(PathBuf, String)> {
+        std::mem::take(&mut *self.renamed_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+            .into_iter()
+            .collect()
     }
 
     /// Task 2190 (the lead's condition on E3; the Windows test machine's constraints from #167's scan memo): the ONE
@@ -380,13 +563,14 @@ impl EngineBridge {
             if row.is_dir() || row.status != FileStatus::Local {
                 continue;
             }
-            let Ok(path) = local_file_path_under_sync_root(sync_root, &row.path) else {
+            let Some(path) = entry_place(&self.db, sync_root, &file_id, &row.path) else {
                 continue;
             };
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() {
+            // Another item's file at the place says nothing about this one.
+            if !meta.is_file() || !is_items_own(&self.db, &path, &file_id) {
                 continue;
             }
             #[cfg(target_os = "windows")]
@@ -459,10 +643,16 @@ impl EngineBridge {
     /// Choosing among several reads the bytes once, and only when they are wholly on this PC.
     /// 0.9.3: a row in the Trash judges only its own leftover: the placeholder that names it, or a plain
     /// file while its trash still waits ([`Self::trashed_row_of_plain_file`]; task 2230 before it).
-    fn row_judging_bytes_at(&self, sync_root: &Path, rel: &str, path: &Path) -> Result<RowAtPath, EngineError> {
-        let mut rows = self.db.file_rows_at_path(rel)?;
+    ///
+    /// 0.9.4: `rows` are the ones whose entry is at `rel` ([`StateDb::file_rows_at_disk`]).
+    fn row_judging_bytes_at(
+        &self,
+        sync_root: &Path,
+        rel: &str,
+        path: &Path,
+        mut rows: Vec<FileEntry>,
+    ) -> Result<RowAtPath, EngineError> {
         if rows.iter().any(|row| row.status == FileStatus::Trashing) {
-            use crate::unknown_check::EntryIdentity;
             let live = rows.iter().any(|row| row.status != FileStatus::Trashing);
             match crate::unknown_check::entry_identity_at(path) {
                 EntryIdentity::Names(id) => {
@@ -568,12 +758,14 @@ impl EngineBridge {
     /// transfer or in conflict, agreed bytes, an upload already queued, no agreed content
     /// recorded, or an edit whose base is not known (never sent without one: it would replace
     /// the server's version unseen).
+    ///
+    /// 0.9.4: sent under the row's name, folder and path, never the ones the entry still has here: a rename made
+    /// elsewhere is not undone by an edit made here (audit S2).
     fn classify_tracked_edit(
         &self,
         path: &Path,
         existing: FileEntry,
-        file_name: String,
-        rel: String,
+        os_in_sync: Option<bool>,
     ) -> LocalPathVerdict {
         if existing.is_dir() || existing.status != FileStatus::Local {
             tracing::debug!(
@@ -584,14 +776,9 @@ impl EngineBridge {
         }
         // Windows: reading a placeholder that is not wholly on disk would fetch the rest of it.
         #[cfg(target_os = "windows")]
-        let os_in_sync = {
-            if !crate::windows_cf::placeholders::fully_on_disk(path) {
-                return LocalPathVerdict::Skip;
-            }
-            crate::windows_cf::placeholders::placeholder_in_sync(path)
-        };
-        #[cfg(not(target_os = "windows"))]
-        let os_in_sync = None;
+        if !crate::windows_cf::placeholders::fully_on_disk(path) {
+            return LocalPathVerdict::Skip;
+        }
         let base = match sync_folder_content(&self.db, &existing.file_id, path, os_in_sync) {
             Ok(SyncFolderContent::Changed { base: Some(base) }) => {
                 self.release_unsent_edit(&existing.file_id);
@@ -634,6 +821,8 @@ impl EngineBridge {
             base_version = base,
             "classify_local_path: accepted an edit of a synced file"
         );
+        let rel = existing.path.trim_matches('/').to_string();
+        let file_name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
         LocalPathVerdict::Write(FinderWriteTarget {
             file_id: Some(existing.file_id),
             parent_id: contract.as_ref().and_then(|contract| contract.parent_id.clone()),

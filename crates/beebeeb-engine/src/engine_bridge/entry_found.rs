@@ -1,0 +1,215 @@
+//! 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
+//!
+//! The account's row and the entry of an item can be at two places while a rename made elsewhere is not on this PC yet
+//! (`state_db::moved_places`). A path is therefore one of two kinds, never both: a ROW path (`files.path`) or a DISK
+//! path (what is really in the folder). [`entry_place`] goes from a row to the disk; from the disk to an item it is the
+//! identity first ([`item_id_of`]), then `StateDb::file_rows_at_disk`.
+
+use super::*;
+use crate::unknown_check::{EntryIdentity, entry_identity_at};
+
+/// The file id the identity of a placeholder stands for now: itself, or the server's id of an upload that landed while
+/// the placeholder still names the id it was queued under.
+pub(crate) fn item_id_of(db: &StateDb, identity: &str) -> Result<String, rusqlite::Error> {
+    if let Some(server_id) = db.resolve_alias(identity)? {
+        return Ok(server_id);
+    }
+    if db.get_file(identity)?.is_none()
+        && let Some(landed) = db.upload_finalizations()?.into_iter().find(|landed| landed.local_file_id == identity)
+    {
+        return Ok(landed.server_file_id);
+    }
+    Ok(identity.to_string())
+}
+
+/// Whether two stored paths are one place in the sync folder (Windows reads names whatever their case).
+pub(crate) fn same_place(a: &str, b: &str) -> bool {
+    a.trim_matches('/').to_lowercase() == b.trim_matches('/').to_lowercase()
+}
+
+/// Where the entry of the row `file_id`, stored at `row_path`, is in the sync folder. `None`: the path is no place in
+/// it, or the state DB could not say; nothing may be done on this item's behalf then.
+pub fn entry_place(db: &StateDb, sync_root: &Path, file_id: &str, row_path: &str) -> Option<PathBuf> {
+    let rel = db.disk_path_of(file_id, row_path).ok()?;
+    EngineBridge::placeholder_path_under(sync_root, &rel)
+}
+
+/// [`entry_place`] for a caller that reports why there is none.
+pub fn try_entry_place(
+    db: &StateDb,
+    sync_root: &Path,
+    file_id: &str,
+    row_path: &str,
+) -> Result<PathBuf, EngineError> {
+    local_file_path_under_sync_root(sync_root, &db.disk_path_of(file_id, row_path)?)
+}
+
+/// Whether what is at `place` may be emptied, replaced or removed as `file_id`'s: its placeholder names that item, or it
+/// is an ordinary file, which has no name on it (its place and its content decide). Not read, or another item's: no.
+pub fn is_items_own(db: &StateDb, place: &Path, file_id: &str) -> bool {
+    match entry_identity_at(place) {
+        EntryIdentity::NotPlaceholder => true,
+        EntryIdentity::Names(id) => id == file_id || item_id_of(db, &id).is_ok_and(|id| id == file_id),
+        EntryIdentity::Nameless | EntryIdentity::Unreadable => false,
+    }
+}
+
+fn names_item(db: &StateDb, identity: &EntryIdentity, file_id: &str) -> Result<bool, rusqlite::Error> {
+    Ok(match identity {
+        EntryIdentity::Names(id) => id == file_id || item_id_of(db, id)? == file_id,
+        _ => false,
+    })
+}
+
+/// The folder the directory `dir` (in the sync folder) is: the one its placeholder names, wherever that folder's row
+/// is; else the one the lines and paths say is there.
+pub(crate) fn folder_at(db: &StateDb, sync_root: &Path, dir: &Path) -> ParentFolder {
+    if dir == sync_root {
+        return ParentFolder::Root;
+    }
+    let Some(rel) = relative_db_path(sync_root, dir) else {
+        return ParentFolder::Unknown;
+    };
+    match entry_identity_at(dir) {
+        EntryIdentity::Names(id) => match item_id_of(db, &id).and_then(|id| db.get_file(&id)) {
+            Ok(Some(row)) if row.status != FileStatus::Trashing => {
+                return if row.is_dir() { ParentFolder::Live(row.file_id) } else { ParentFolder::Unknown };
+            }
+            // A folder can keep a trashed folder's identity while a live one has its place: the place decides.
+            Ok(_) => {}
+            Err(_) => return ParentFolder::Unknown,
+        },
+        EntryIdentity::Unreadable => return ParentFolder::Unknown,
+        EntryIdentity::NotPlaceholder | EntryIdentity::Nameless => {}
+    }
+    let mut above = rel.as_str();
+    loop {
+        match db.get_file_by_disk_path(above) {
+            Ok(Some(row)) if row.status == FileStatus::Trashing => return ParentFolder::Trashed,
+            Ok(Some(row)) if above.len() == rel.len() && row.is_dir() => return ParentFolder::Live(row.file_id),
+            // A row that is somehow a file, or a live folder above one with no row yet.
+            Ok(Some(_)) | Err(_) => return ParentFolder::Unknown,
+            Ok(None) => {}
+        }
+        match above.rsplit_once('/') {
+            Some((up, _)) => above = up,
+            None => return ParentFolder::Unknown,
+        }
+    }
+}
+
+/// What a walk makes of an entry whose placeholder names an item ([`entry_found`]).
+#[derive(Debug, Clone)]
+pub(crate) enum EntryFound {
+    /// No placeholder, no name on it, or an item that is in the Trash or gone from the account.
+    NotAnItem,
+    /// The item's entry is where the account or its line says, or where a change made here that still waits put it.
+    InPlace(FileEntry),
+    /// The item's own entry is at its own place too: this one is a copy that was left behind. Never moved or sent.
+    LeftBehind(FileEntry),
+    /// The item was renamed or moved elsewhere: its line now says it is here, and the mover brings it to its place.
+    Followed(FileEntry),
+    /// The person renamed or moved it on this PC while nobody watched. Nothing was written: the caller sends it.
+    RenamedHere(FileEntry),
+    /// Not certain now (a program's temporary name, an entry that cannot be read): look again later.
+    Later,
+}
+
+/// R6: the entry at `path` was found by a walk, no event, and its placeholder is `identity`. The ONE place that decides
+/// what an entry at another place than its item's means, and that writes its line.
+///
+/// With a line the account wins: the line follows the entry. Without one, and once a whole walk has ended under a
+/// version that keeps the lines (`places_known`), only this PC can have moved it. Before that a rename made elsewhere
+/// may have left it there under an older version, so the account wins once.
+pub(crate) fn entry_found(
+    db: &StateDb,
+    sync_root: &Path,
+    path: &Path,
+    identity: &EntryIdentity,
+) -> Result<EntryFound, rusqlite::Error> {
+    let (EntryIdentity::Names(named), Some(rel)) = (identity, relative_db_path(sync_root, path)) else {
+        return Ok(EntryFound::NotAnItem);
+    };
+    let id = item_id_of(db, named)?;
+    let Some(row) = db.get_file(&id)?.filter(|row| row.status != FileStatus::Trashing) else {
+        return Ok(EntryFound::NotAnItem);
+    };
+    // The row's own path in the folder as it is on disk, without the item's own line.
+    let row_path = row.path.trim_matches('/');
+    let home = match row_path.rsplit_once('/') {
+        Some((above, leaf)) => format!("{}/{leaf}", db.disk_path_at(above)?),
+        None => row_path.to_string(),
+    };
+    let line = db.moved_place(&id)?;
+    if same_place(&home, &rel) {
+        // Moved there, and the line was not dropped any more (a stop between the two). A name that differs by case
+        // alone is still the mover's.
+        if let Some(line) = line.filter(|_| home.trim_matches('/') == rel) {
+            db.settle_moved_place(&line)?;
+        }
+        return Ok(EntryFound::InPlace(row));
+    }
+    let own = db.disk_path_of(&id, &row.path)?;
+    if same_place(&own, &rel) {
+        return Ok(EntryFound::InPlace(row));
+    }
+    // A program puts the document under a name like this while it saves; that is nobody's rename.
+    if path.file_name().and_then(|name| name.to_str()).is_none_or(is_ignored_finder_name) {
+        return Ok(EntryFound::Later);
+    }
+    for place in [&own, &home] {
+        let Some(place) = EngineBridge::placeholder_path_under(sync_root, place) else {
+            continue;
+        };
+        let there = entry_identity_at(&place);
+        if there == EntryIdentity::Unreadable {
+            return Ok(EntryFound::Later);
+        }
+        // An ordinary file at its place is its newest save (a program that saves through a new file).
+        let its_save = there == EntryIdentity::NotPlaceholder
+            && !row.is_dir()
+            && std::fs::symlink_metadata(&place).is_ok_and(|meta| meta.is_file())
+            && db.get_file_by_disk_path(&relative_db_path(sync_root, &place).unwrap_or_default())?
+                .is_some_and(|at| at.file_id == id);
+        if its_save || names_item(db, &there, &id)? {
+            return Ok(EntryFound::LeftBehind(row));
+        }
+    }
+    if line.is_none() {
+        if moved_here_to(db, &row, &rel)? {
+            return Ok(EntryFound::InPlace(row));
+        }
+        if db.places_known()? {
+            return Ok(EntryFound::RenamedHere(row));
+        }
+    }
+    put_line(db, sync_root, path, &rel, &id)?;
+    Ok(EntryFound::Followed(row))
+}
+
+/// The entry of `id` is at `path`: its line says so, by the folder it is in when that one is known and is where the
+/// state DB has it, else by its whole path.
+fn put_line(db: &StateDb, sync_root: &Path, path: &Path, rel: &str, id: &str) -> Result<(), rusqlite::Error> {
+    if let Some((above, leaf)) = rel.rsplit_once('/')
+        && let Some(ParentFolder::Live(folder)) = path.parent().map(|dir| folder_at(db, sync_root, dir))
+        && folder != id
+        && let Some(row) = db.get_file(&folder)?
+        && same_place(&db.disk_path_of(&folder, &row.path)?, above)
+    {
+        return db.set_moved_place(id, Some(&folder), leaf);
+    }
+    db.set_moved_place(id, None, rel)
+}
+
+/// Whether a rename or move made here, still in the queue, of `row`'s item or of a folder it is in is what brought it
+/// to `rel`: the row follows once that is sent and pulled.
+pub(crate) fn moved_here_to(db: &StateDb, row: &FileEntry, rel: &str) -> Result<bool, rusqlite::Error> {
+    let (was, now) = (row.path.trim_matches('/').to_lowercase(), rel.trim_matches('/').to_lowercase());
+    Ok(db.queued_moves_at_or_above(&row.file_id)?.iter().any(|(path, new_name)| {
+        // What is below the moved item keeps its place in it.
+        was.strip_prefix(path.trim_matches('/').to_lowercase().as_str())
+            .filter(|below| below.is_empty() || below.starts_with('/'))
+            .and_then(|below| now.strip_suffix(below))
+            .is_some_and(|moved| moved.rsplit('/').next() == Some(new_name.to_lowercase().as_str()))
+    }))
+}

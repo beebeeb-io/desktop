@@ -25,9 +25,10 @@ impl EngineBridge {
         let Some(entry) = self.db.get_file(file_id)? else {
             return Ok(false);
         };
+        let rel = self.db.disk_path_of(file_id, &entry.path)?;
         Ok(allowed_roots
             .iter()
-            .any(|root| local_file_path_under_sync_root(root, &entry.path).is_ok_and(|place| place.as_path() == dest)))
+            .any(|root| local_file_path_under_sync_root(root, &rel).is_ok_and(|place| place.as_path() == dest)))
     }
 
     /// Resolve the server folder id of `path`'s immediate parent directory, for
@@ -38,6 +39,7 @@ impl EngineBridge {
     /// that is a folder yields its `file_id`.
     ///
     /// 0.9.3: a folder in the Trash is never the parent ([`Self::parent_folder_of`]).
+    /// 0.9.4: `None` is "the top level" only when `path` is directly in `sync_root`; else the folder is not known now.
     ///
     /// `pub` so the upload driver's rename handler can resolve the NEW
     /// parent of a moved file through the exact same logic.
@@ -73,7 +75,7 @@ impl EngineBridge {
     /// The op's `target_path` is the folder's relative key, so a backup folder is
     /// auto-tagged with its origin key (Part C) and purged on disable. Returns
     /// `None` for the sync root itself, a non-directory, or on a DB error
-    /// (fail-closed: the file then uploads at the root rather than mis-parenting).
+    /// (fail-closed: a file in it is then asked for again, never sent to the top level).
     pub fn ensure_local_folder(&self, sync_root: &Path, path: &Path) -> Option<String> {
         // Root itself has no server folder.
         if path == sync_root {
@@ -96,8 +98,14 @@ impl EngineBridge {
         static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _making = MAKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Already known? Return the existing folder id (idempotent across scans).
-        match self.db.get_file_by_path(&rel) {
+        // Already known? Return the existing folder id (idempotent across scans): the one its placeholder names, else
+        // the row whose entry is here. A row of this path whose own entry is somewhere else is not this folder.
+        if matches!(crate::unknown_check::entry_identity_at(path), crate::unknown_check::EntryIdentity::Names(_))
+            && let ParentFolder::Live(id) = folder_at(&self.db, sync_root, path)
+        {
+            return Some(id);
+        }
+        match self.db.get_file_by_disk_path(&rel) {
             Ok(Some(entry)) if entry.status == FileStatus::Trashing => { /* its name is free: mint below */ }
             Ok(Some(entry)) if entry.is_dir() => return Some(entry.file_id),
             Ok(Some(_)) => return None, // a file row at a dir path — never mis-parent
@@ -134,10 +142,12 @@ impl EngineBridge {
         // (None at the Backup root level — a top-level folder under the vault).
         let parent_id = match self.parent_folder_of(sync_root, path) {
             ParentFolder::Live(folder_id) => Some(folder_id),
-            ParentFolder::Root | ParentFolder::Unknown => None,
-            // Never at the top level instead: it is made once its own parent is.
-            ParentFolder::Trashed => return None,
+            ParentFolder::Root => None,
+            // Never at the top level instead (audit M9): it is made once its own parent is.
+            ParentFolder::Unknown | ParentFolder::Trashed => return None,
         };
+        // The account's path for it, under its folder's row.
+        let rel = self.row_path_of_new(parent_id.as_deref(), &name)?;
         let folder_id = uuid::Uuid::new_v4().to_string();
 
         // Delegate the row write + contract + CreateFolder enqueue to the one
@@ -214,7 +224,11 @@ impl EngineBridge {
             // CF_PIN_STATE_INHERIT covers descendants created later — rather than
             // issuing a per-row CfSetPinState for every changed id.
             if let Some(top) = self.db.get_file(file_id)? {
-                if let Some(path) = Self::placeholder_path_under(sync_root, &top.path) {
+                // Its own entry only: a pin on another item's would keep or fetch that one. A plain folder has no name on
+                // it and is its row's.
+                if let Some(path) = entry_place(&self.db, sync_root, file_id, &top.path)
+                    .filter(|path| is_items_own(&self.db, path, file_id))
+                {
                     let recurse = top.is_dir();
                     if let Err(e) = crate::windows_cf::placeholders::set_pin_state(&path, toggle.is_pin(), recurse) {
                         // Zero-knowledge: never log the path. A pin-state failure
@@ -240,7 +254,7 @@ impl EngineBridge {
                             // dropping any that fail the containment guard.
                             let paths: Vec<PathBuf> = entries
                                 .iter()
-                                .filter_map(|e| Self::placeholder_path_under(sync_root, &e.path))
+                                .filter_map(|e| entry_place(&self.db, sync_root, &e.file_id, &e.path))
                                 .collect();
                             // CfHydratePlaceholder BLOCKS until each file's bytes
                             // are on disk, and a folder may hold many/large files,

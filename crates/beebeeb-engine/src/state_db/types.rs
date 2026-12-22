@@ -283,6 +283,16 @@ pub struct PrunedRow {
     /// 0.9.3: the row was in the Trash when it was read (`Trashing`): its name was free, so the entry at its path is
     /// another item's unless that entry's placeholder names this one.
     pub was_trashing: bool,
+    /// 0.9.4: where the item's entry is in the sync folder, when that is not at `path` (`moved_places`; read with the
+    /// row, whose line goes with it).
+    pub disk: Option<String>,
+}
+
+impl PrunedRow {
+    /// Where the item's entry is in the sync folder.
+    pub fn entry_path(&self) -> &str {
+        self.disk.as_deref().unwrap_or(&self.path)
+    }
 }
 
 /// One row in the `files` table.

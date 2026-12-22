@@ -385,7 +385,7 @@ pub fn removable_places(db: &StateDb, sync_root: &Path, pruned: &[PrunedRow], ru
     let mut listings = Listings::default();
     let spelled_otherwise: Vec<bool> = pruned
         .iter()
-        .map(|row| !matches!(spelled_in(&mut listings, sync_root, &row.path, rule), Ok(true)))
+        .map(|row| !matches!(spelled_in(&mut listings, sync_root, row.entry_path(), rule), Ok(true)))
         .collect();
     if !spelled_otherwise.contains(&true) {
         return pruned.to_vec();
@@ -399,7 +399,7 @@ pub fn removable_places(db: &StateDb, sync_root: &Path, pruned: &[PrunedRow], ru
             !**otherwise
                 || held
                     .as_ref()
-                    .is_some_and(|held| !held.contains_key(&rule.fold(&row.path)))
+                    .is_some_and(|held| !held.contains_key(&rule.fold(row.entry_path())))
         })
         .map(|(row, _)| row.clone())
         .collect()
@@ -437,7 +437,7 @@ pub fn removable_by_identity(
     pruned
         .into_iter()
         .filter(|row| {
-            let path = row.path.trim_matches('/');
+            let path = row.entry_path().trim_matches('/');
             if path.is_empty() || !another_server_item_at(db, path, &row.file_id).unwrap_or(true) {
                 return true;
             }
