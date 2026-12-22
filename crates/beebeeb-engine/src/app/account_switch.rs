@@ -721,7 +721,7 @@ fn left_by_a_person(
         for (name, kind) in items {
             let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
             if kind.is_dir() {
-                if db.get_file_by_path(&path).map_err(|_| DiscardRefused::Unreadable)?.is_none() {
+                if db.get_file_by_disk_path(&path).map_err(|_| DiscardRefused::Unreadable)?.is_none() {
                     left.folders.push(path.clone());
                 }
                 folders.push(path);

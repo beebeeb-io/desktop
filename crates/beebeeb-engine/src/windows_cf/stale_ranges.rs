@@ -22,7 +22,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::*;
 
 use super::poison::{identity_of_handle, keep_lost_pin, set_pin, set_pin_by_path, standard_info};
-use crate::engine_bridge::{EngineBridge, KeptPlace};
+use crate::engine_bridge::{KeptPlace, entry_place};
 use crate::state_db::{StaleRanges, StateDb};
 
 /// What the wipe did with one placeholder.
@@ -58,7 +58,7 @@ pub fn sweep_marked_now(sync_root: &Path) -> Vec<KeptPlace> {
         if bridge.is_revoked() || bridge.is_stopping() {
             break;
         }
-        let Some(place) = EngineBridge::placeholder_path_under(sync_root, &stale.path) else {
+        let Some(place) = entry_place(bridge.db(), sync_root, &stale.file_id, &stale.path) else {
             continue;
         };
         if let Wiped::Emptied { kept } = wipe(bridge.db(), &stale, &place) {

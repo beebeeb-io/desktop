@@ -2192,10 +2192,13 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         #[cfg(not(target_os = "macos"))]
         {
             // Renamed on disk, where the item is, unless Windows allows no file with its name: then nothing is on
-            // disk, and the rename of its row is queued as on a Mac.
+            // disk, and the rename of its row is queued as on a Mac. So is one to the name its entry still has.
             let on_disk = self.local(|db, sync_root| {
                 let entry = file_ops::resolve(db, &item.id).map_err(map_drive_err)?;
                 if cfg!(target_os = "windows") && !beebeeb_engine::drive_v2::case_place::has_place_on_windows(&entry.path) {
+                    return Ok(false);
+                }
+                if file_ops::has_the_name_on_disk(db, &entry, name).map_err(map_drive_err)? {
                     return Ok(false);
                 }
                 file_ops::rename(db, sync_root, &entry, name).map_err(map_drive_err)?;
@@ -2215,17 +2218,32 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
             let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
             self.engine.queued_move(&ids, folder).map_err(map_drive_err)
         });
+        // On disk; an item whose entry is still in that folder there has nothing to move, so its row's move is queued.
         #[cfg(not(target_os = "macos"))]
-        return self.local(|db, sync_root| {
+        let queued: Vec<String> = self.local(|db, sync_root| {
             let entries: Vec<_> = items
                 .iter()
                 .map(|i| file_ops::resolve(db, &i.id))
                 .collect::<Result<_, _>>()
                 .map_err(map_drive_err)?;
             let target = file_ops::resolve_folder(db, folder).map_err(map_drive_err)?;
-            file_ops::move_items(db, sync_root, &entries, target.as_ref()).map_err(map_drive_err)?;
+            let (mut on_disk, mut queued) = (Vec::new(), Vec::new());
+            for entry in entries {
+                if file_ops::is_in_the_folder_on_disk(db, &entry, target.as_ref()).map_err(map_drive_err)? {
+                    queued.push(entry.file_id);
+                } else {
+                    on_disk.push(entry);
+                }
+            }
+            file_ops::move_items(db, sync_root, &on_disk, target.as_ref()).map_err(map_drive_err)?;
+            Ok(queued)
+        })?;
+        #[cfg(not(target_os = "macos"))]
+        if queued.is_empty() {
             Ok(())
-        });
+        } else {
+            self.engine.queued_move(&queued, folder).map_err(map_drive_err)
+        }
     }
 
     fn free_up_space(&mut self, items: &[DriveItem]) -> Result<(), ActionError> {

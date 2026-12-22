@@ -371,7 +371,7 @@ pub(super) fn apply_shared_metadata_file_row(
         .map(|entry| entry.status.clone())
         .unwrap_or(FileStatus::CloudOnly);
 
-    let entry = FileEntry {
+    let mut entry = FileEntry {
         file_id: file_id.to_string(),
         path,
         status,
@@ -384,7 +384,8 @@ pub(super) fn apply_shared_metadata_file_row(
     };
     // Spec §7.2 (final review): the row and its contract in one transaction, so no listing
     // sees a new shared row in the person's own namespace.
-    db.upsert_file_with_contract(&entry, |contract| {
+    // The path written: what is in a folder renamed or moved here is listed under it.
+    entry.path = db.upsert_shared_file_row(&entry, |contract| {
         contract.namespace = Namespace::SharedWithMe;
         contract.parent_id = parent_id;
         contract.shared_root_id = Some(root.file_id.clone());
@@ -421,6 +422,62 @@ pub(super) fn apply_shared_context(metadata: &mut serde_json::Value, contract: O
     metadata["uploaded_by"] = serde_json::json!("authenticated_desktop_user");
 }
 
+/// The name a server row gives its item.
+struct ServerLeaf {
+    /// Empty: there is none to take.
+    leaf: String,
+    /// It carries one that cannot be read.
+    unreadable: bool,
+    /// Task 2413: of those, a name that did not decrypt: only that one may read better from a fresh list.
+    undecryptable: bool,
+}
+
+fn server_leaf(
+    db: &StateDb,
+    f: &serde_json::Value,
+    existing: Option<&FileEntry>,
+    file_id: &str,
+    master_key: &[u8; 32],
+) -> Result<ServerLeaf, EngineError> {
+    let stored = crate::owner_keys::stored_name(db, file_id, master_key)?;
+    // P3-2 (task 2445): the typed return distinguishes blocked from named.
+    // A blocked record keeps the path empty so the row retries its name on
+    // the next sync with the right key; it is never stored as the path.
+    // dc-136b: a name the server sent that does not decrypt (a wrong key, a damaged blob) never becomes a path. The
+    // leaf stays empty, so the row keeps its last good path below, and the row is marked.
+    // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
+    let mut undecryptable = false;
+    let mut from_a_listing = false;
+    let leaf = match stored {
+        crate::owner_keys::StoredName::Blocked => String::new(),
+        crate::owner_keys::StoredName::Name(name) => name,
+        crate::owner_keys::StoredName::None => match read_server_name(f, existing, file_id, master_key) {
+            ServerName::Readable(name) => name,
+            ServerName::Unreadable => {
+                undecryptable = true;
+                String::new()
+            }
+            ServerName::Absent => {
+                from_a_listing = true;
+                resolve_relative_path(f, file_id, master_key)
+            }
+        },
+    };
+    // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
+    // as one whose name could not be read. (An old listing's plaintext `path` may be several names: each is one.)
+    let one_name = if from_a_listing {
+        crate::stored_path::is_a_path(&leaf)
+    } else {
+        crate::stored_path::is_one_name(&leaf)
+    };
+    let refused = !leaf.is_empty() && !one_name;
+    Ok(ServerLeaf {
+        leaf: if refused { String::new() } else { leaf },
+        unreadable: undecryptable || refused,
+        undecryptable,
+    })
+}
+
 // Mirrors the server row plus its ownership context; callers pass each part from a different place.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_metadata_file_row(
@@ -446,46 +503,11 @@ pub(super) fn apply_metadata_file_row(
     let existing = db.get_file(file_id)?;
     let size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
     let remote_updated = json_timestamp_secs(f, &["updated_at"]).unwrap_or(0);
-    let stored = crate::owner_keys::stored_name(db, file_id, master_key)?;
-    // P3-2 (task 2445): the typed return distinguishes blocked from named.
-    // A blocked record keeps the path empty so the row retries its name on
-    // the next sync with the right key; it is never stored as the path.
-    // dc-136b: a name the server sent that does not decrypt (a wrong key, a damaged blob) never becomes a path. The
-    // leaf stays empty, so the row keeps its last good path below, and the row is marked.
-    // dc-136c: every name core's reader gives (see `read_server_name`) is the name; only the rest is marked.
-    let mut name_unreadable = false;
-    // Task 2413: of those, a name that did not decrypt: only that one may read better from a fresh list.
-    let mut undecryptable = false;
-    let mut from_a_listing = false;
-    let leaf = match stored {
-        crate::owner_keys::StoredName::Blocked => String::new(),
-        crate::owner_keys::StoredName::Name(name) => name,
-        crate::owner_keys::StoredName::None => match read_server_name(f, existing.as_ref(), file_id, master_key) {
-            ServerName::Readable(name) => name,
-            ServerName::Unreadable => {
-                name_unreadable = true;
-                undecryptable = true;
-                String::new()
-            }
-            ServerName::Absent => {
-                from_a_listing = true;
-                resolve_relative_path(f, file_id, master_key)
-            }
-        },
-    };
-    // Task 2413: a name that is not ONE name (`..`, or one with a `/` in it) is never put into a path: the row is kept
-    // as one whose name could not be read. (An old listing's plaintext `path` may be several names: each is one.)
-    let one_name = if from_a_listing {
-        crate::stored_path::is_a_path(&leaf)
-    } else {
-        crate::stored_path::is_one_name(&leaf)
-    };
-    let leaf = if leaf.is_empty() || one_name {
-        leaf
-    } else {
-        name_unreadable = true;
-        String::new()
-    };
+    let ServerLeaf {
+        leaf,
+        unreadable: mut name_unreadable,
+        undecryptable,
+    } = server_leaf(db, f, existing.as_ref(), file_id, master_key)?;
     // Compose the nested path. An empty leaf means the name didn't decrypt;
     // keep it empty so the placeholder seeder skips the row (and retries next
     // tick) rather than seeding a bare parent dir. A leaf that already carries
@@ -503,8 +525,9 @@ pub(super) fn apply_metadata_file_row(
     // path and parent are where the file is on disk; the server's are still the old ones.
     // Fix-all 2, item 17: the same for the Mac window's own rename or move (`queue_app_rename`), of a file OR a
     // FOLDER: the row is the person's (the window shows it) until the op is gone, and a row the server wrote before it
-    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back. A
-    // Windows folder rename queues no such op (its row is re-keyed by the pull), so for it nothing is held.
+    // had the op (a pull that began earlier, a late op of the log) must not write the old name or parent back.
+    // 0.9.4: a folder renamed on Windows is held the same way, and what is in it is written under its held path. A rename
+    // holds the name alone there: a move made elsewhere is followed, or trashing the old folder would take the item along.
     let held = match existing.as_ref() {
         // Only `handle_rename` (Windows) and the Mac window's rename queue these ops, so other builds skip the query.
         Some(entry)
@@ -526,7 +549,12 @@ pub(super) fn apply_metadata_file_row(
     {
         tracing::info!(file_id = %file_id, "a pull row was held back by a queued rename or move");
     }
-    let path = held.as_ref().map_or(path, |entry| entry.path.clone());
+    let holds_folder = held.is_some() && db.rename_holds_folder(file_id, f["parent_id"].as_str())?;
+    let path = match held.as_ref() {
+        Some(entry) if holds_folder => entry.path.clone(),
+        Some(entry) => crate::state_db::held_name_in(&entry.path, parent_rel_path),
+        None => path,
+    };
     // P1-2 (task 2445): never overwrite a non-empty stored path with an empty one.
     // A blocked record must not blank a name the previous sync already resolved.
     let path = if path.is_empty() {
@@ -569,14 +597,14 @@ pub(super) fn apply_metadata_file_row(
     };
     let is_file = item_kind == ItemKind::File;
     let server_parent_id = match held.as_ref() {
-        Some(entry) => entry.parent_id.clone(),
-        None => f["parent_id"].as_str().map(str::to_string),
+        Some(entry) if holds_folder => entry.parent_id.clone(),
+        _ => f["parent_id"].as_str().map(str::to_string),
     };
 
     // Fix-all 2, item 12: a row this PC held at the top level that the server now places in a folder was MOVED (a new row
     // is logged before its parent is written, and reads the same). The move is logged once more with the top named as
     // the parent it left, so Finder, which holds the top, is told it went even when that folder was never listed.
-    let moved_from_the_top = held.is_none()
+    let moved_from_the_top = !holds_folder
         && server_parent_id.is_some()
         && existing
             .as_ref()
@@ -643,10 +671,12 @@ pub(super) fn apply_metadata_file_row(
     // places are recorded for the tick's retry (Windows), which keeps one only when the identity
     // there names a file of unknown content living elsewhere (`unknown_check::verify_orphan`).
     if moved && cfg!(any(target_os = "windows", any(test, feature = "test-support"))) && is_file {
+        // 0.9.4: as places on disk. Its own entry is where its line says (its old place), which the retry finds to be no
+        // orphan; at the new path another file's may still be.
         if let Some(previous) = existing.as_ref() {
-            db.put_unknown_orphan(&previous.path, file_id, true)?;
+            db.put_unknown_orphan(&db.disk_path_of(file_id, &previous.path)?, file_id, true)?;
         }
-        db.put_unknown_orphan(&entry.path, file_id, true)?;
+        db.put_unknown_orphan(&db.disk_path_at(&entry.path)?, file_id, true)?;
     }
     Ok(Some(entry))
 }
@@ -920,6 +950,18 @@ fn process_metadata_row_decided(
                 bridge.db().forget_settling(file_id)?;
                 return apply(bridge);
             }
+            // 0.9.4: nor when it went to the Trash with its folder here, while another device had moved it out of that
+            // folder: the server did not trash it. A list that lags is put right by the later `file_trash`. (An op's row
+            // names no parent for the top level.)
+            let parent = f["parent_id"].as_str().filter(|parent| !parent.is_empty());
+            if cfg!(any(target_os = "windows", test))
+                && (source == RowSource::Op || f.get("parent_id").is_some())
+                && parent != entry.parent_id.as_deref().filter(|parent| !parent.is_empty())
+                && bridge.db().moved_out_of_the_trash(file_id, parent)?
+            {
+                tracing::info!(file_id = %file_id, "an item in a folder deleted here was moved out of it elsewhere; it is not in the Trash");
+                return apply(bridge);
+            }
             // Still report path/kind so a (rare) trashing folder's independent
             // children continue to enumerate; do NOT touch this row's status.
             Ok(Some((entry.path, entry.item_kind)))
@@ -1016,7 +1058,15 @@ fn process_metadata_row_decided(
             if matches!(entry.status, FileStatus::CloudOnly | FileStatus::Downloading) || heal_empty {
                 return apply(bridge);
             }
-            Ok(Some((entry.path, entry.item_kind)))
+            // Audit S12: its content is this device's to send or settle, its name and folder are the server's.
+            let leaf = server_leaf(bridge.db(), f, Some(&entry), file_id, bridge.api().master_key())?.leaf;
+            let path = bridge.db().follow_server_place(
+                file_id,
+                Some(leaf.as_str()),
+                f["parent_id"].as_str().filter(|parent| !parent.is_empty()),
+                parent_rel_path,
+            )?;
+            Ok(Some((path.unwrap_or(entry.path), entry.item_kind)))
         }
     }
 }

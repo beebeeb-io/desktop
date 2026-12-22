@@ -685,7 +685,7 @@ impl<C: CredentialStores> Engine<C> {
             #[cfg(any(test, feature = "test-support"))]
             None => return None,
         };
-        let path = crate::file_ops::full_path(&root, &entry.path).ok()?;
+        let path = crate::file_ops::full_path(&root, &self.rel_on_disk(entry)?).ok()?;
         // Nor is the entry of another row (`drive_v2::case_place`).
         (matches!(crate::name_alias::conflict_below(&root, &path), Ok(None)) && self.place_is_this_rows(&root, entry))
             .then_some((root, path))

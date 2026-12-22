@@ -625,16 +625,20 @@ mod cf_streaming;
 pub use cf_streaming::RecordedIdentity;
 mod custody;
 mod files;
+pub(crate) use files::{RENAME_HOLDS_THE_NAME_ONLY, held_name_in};
 pub mod fp_listing;
 // What this PC keeps, one query each (the native This PC and Sync pane).
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
 mod guide_mark;
 mod landing;
+mod missing_files;
+pub use missing_files::LocalFile;
 mod ops;
 // Photo sources' folders from Files (DW-0604), per account.
 mod photo_folders;
 mod removals;
+mod trash_fold;
 mod trash_settle;
 mod schema;
 // Where the push of the search index to the server keeps its place (fix-all 2, item 16).
@@ -650,6 +654,12 @@ mod place_writes;
 mod staged_hash;
 mod over_placeholder;
 pub use place_writes::{DeadPlaceWrite, OwnPlacement, PlaceRecorded, PlaceWrite};
+// 0.9.4: items whose entry in the sync folder is not where their row says.
+mod moved_places;
+pub use moved_places::{
+    FOLLOWS_PLACES, MovedPlace, PlaceWait, WAITING_PLACES_REST, WaitingPlace, first_walk_owed, note_places_freed,
+    take_places_freed,
+};
 // dc-103c: placeholders holding ranges of a version the server moved past.
 mod stale_ranges;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
@@ -697,8 +707,15 @@ pub use held_overview::{HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
 mod unsent_cancel;
 mod superseded;
 pub use superseded::Superseded;
+// 0.9.4: the uploads and new folders an older version stopped, sent again once.
+mod release_refused;
+// A refused edit in the sync folder: kept both.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
+#[cfg(not(target_os = "macos"))]
+pub use keep_both_edit::{PlaceHolds, RefusedEdit, RefusingVersion};
 use superseded::retire_superseded_conn;
-use unsent::{NOT_DOWNLOADED_SQL, UNSENT_KINDS_SQL};
+use unsent::{NOT_DOWNLOADED_SQL, REFUSAL_PAUSES_SQL, UNSENT_KINDS_SQL, send_again_conn};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
 pub use unsent_cancel::{CancelDone, CancelNew};
 
@@ -707,13 +724,14 @@ use types::*;
 pub use types::{
     AcceptOutcome, BackupEnqueue, BackupLayout, BackupPassMark, BackupPassRecord, BackupStop, BackupStopWrite,
     BackupUploadOp, BackupUploadResume, ClaimOutcome, ClaimedOp, EngineStartRepair, FP_LOG_TOP, FileChange,
-    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, FinderFolderRow,
+    FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, QueuedRow,
     FinderWrite, FpChangeKind, ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput,
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
     NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
-    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WaitingRow, WriteOrigin,
+    TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_SPACE,
+    WaitingRow, WriteOrigin,
 };
 
 mod types_surface;

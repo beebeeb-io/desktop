@@ -201,10 +201,13 @@ pub(super) fn settle_whole_after_failure(bridge: &EngineBridge, sync_root: &Path
         }
     };
     for (file_id, rel, status, size) in rows {
-        let Ok(path) = local_file_path_under_sync_root(sync_root, &rel) else {
+        let Some(path) = entry_place(&bridge.db, sync_root, &file_id, &rel) else {
             continue;
         };
-        if !path.is_file() || !crate::windows_cf::placeholders::fully_on_disk(&path) {
+        if !path.is_file()
+            || !crate::windows_cf::placeholders::fully_on_disk(&path)
+            || !matches!(names_another(&bridge.db, &path, &file_id), Ok(false))
+        {
             continue;
         }
         let changed = {

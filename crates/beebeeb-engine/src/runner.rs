@@ -293,12 +293,10 @@ async fn run(
     // LD-0113 §6.3: what this device backs up now (the device folder from the state DB's resolved layout), before
     // the engine bridge is registered for the delete and rename callbacks to ask.
     crate::backup_protect::refresh_own_backups(identity, &db);
-    // No runner survives a restart: clear every queue claim. On macOS, also remove
-    // the staged copies the queue released and nothing references any more
-    // (spec §8.7 S3, S6).
+    // No runner survives a restart: clear every queue claim, and remove the staged
+    // copies the queue released and nothing references any more (spec §8.7 S3, S6).
     match db.engine_start_repair() {
         Ok(repair) => {
-            #[cfg(target_os = "macos")]
             crate::staged_payload::remove_released(&db, &repair.released_payloads);
             if repair.claims_cleared > 0 || !repair.released_payloads.is_empty() {
                 tracing::info!(
@@ -424,6 +422,22 @@ async fn run(
             .with_transfers(transfers.clone())
             .with_resume(resume.clone()),
     );
+    // 0.9.4: what an older version stopped for good is sent again, once, and before the first tick's reconcile pass.
+    {
+        let bridge = bridge.clone();
+        let release = move || bridge.release_what_an_older_version_stopped(now_secs());
+        match tokio::task::spawn_blocking(release).await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(released))) => {
+                tracing::info!(released, "engine start: uploads an earlier build stopped are sent again");
+            }
+            Ok(Err(e)) => tracing::warn!(
+                reason = crate::engine_bridge::error_category(&e),
+                "engine start: uploads an earlier build stopped could not be released"
+            ),
+            Err(_) => tracing::warn!("engine start: uploads an earlier build stopped could not be released"),
+        }
+    }
     // What each request saw of the link (offline vs server did not answer).
     let link = api.link();
     send_phase.attach(link.clone());
@@ -914,6 +928,26 @@ async fn run(
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
                         // one; offline or a 5xx leaves it.
                         auth_health.note_tick(&tick);
+                        // 0.9.4: entries of items renamed or moved elsewhere go to their rows' places, before anything
+                        // below looks for them there and before the placeholder pass makes entries. Every tick while
+                        // a line waits (the pass gate does not know about time); the table is empty nearly always.
+                        // Off the async workers, under the pull's lock.
+                        #[cfg(target_os = "windows")]
+                        let followed = {
+                            let ended = if db.any_moved_place().unwrap_or(true) {
+                                let follow_root = sync_root.clone();
+                                tokio::task::spawn_blocking(move || crate::windows_cf::follow_moved_places(&follow_root))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        tracing::warn!(error = %e, "items renamed elsewhere: the pass panicked; next tick retries");
+                                        0
+                                    })
+                            } else {
+                                0
+                            };
+                            // What was held back for these, or for the first walk of the sync folder, is placed now.
+                            ended + usize::from(crate::state_db::take_places_freed())
+                        };
                         // Task 10 — surface freshly detected conflicts.
                         // The engine bridge already flipped status to
                         // Conflict; we own the UI side: open a window
@@ -969,6 +1003,16 @@ async fn run(
                         // behind its version, and the system fetches Finder's copy again.
                         #[cfg(not(target_os = "windows"))]
                         let stale_copies_allowed = true;
+                        // An edit made in the sync folder that the server refused is kept both first, so the pass below
+                        // brings its file to the current version in this tick.
+                        #[cfg(not(target_os = "macos"))]
+                        let kept_both = if tick.reached_server && stale_copies_allowed && !send_phase.is_armed() {
+                            bridge.keep_both_edits(&sync_root).await
+                        } else {
+                            0
+                        };
+                        #[cfg(target_os = "macos")]
+                        let kept_both = 0;
                         if tick.reached_server && stale_copies_allowed {
                             let (pass_bridge, pass_root) = (bridge.clone(), sync_root.clone());
                             match tokio::task::spawn_blocking(move || pass_bridge.refresh_stale_copies(&pass_root))
@@ -1035,7 +1079,8 @@ async fn run(
                             &tick.applied_item_ids,
                             &send_phase,
                         )
-                        .await;
+                        .await
+                            + kept_both;
                         // RC2-6b: whether this tick changed what the windows list (they read their lists again only
                         // then, not after every check): items applied, a queued operation finished, a conflict, a
                         // shared root removed, or (below) a native pin or "Free up space" reconciled.
@@ -1045,6 +1090,10 @@ async fn run(
                             || !tick.conflicts.is_empty()
                             || tick.rebuilt_agreed > 0
                             || shared_roots_changed;
+                        #[cfg(target_os = "windows")]
+                        {
+                            tick_changed |= followed > 0;
+                        }
                         enforce_cache_budget(&app, &bridge, &mut quota_warning_notifications);
 
                         // Windows Cloud Files: rows discovered by this and later ticks need a placeholder minted
@@ -1058,7 +1107,7 @@ async fn run(
                         {
                             let work = TickWork {
                                 applied_items: tick.applied_item_ids.len(),
-                                finished_ops: completed_sync_work as usize,
+                                finished_ops: completed_sync_work as usize + followed,
                             };
                             let (mut gate, feed) = pass_gate.take().unwrap_or_default();
                             let pass_root = sync_root.clone();

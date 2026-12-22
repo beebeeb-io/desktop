@@ -162,7 +162,17 @@ impl EngineBridge {
             _ => return Err(anyhow::anyhow!("staged upload payload could not be read").into()),
         }
 
-        let metadata = operation_metadata(op)?;
+        let mut metadata = operation_metadata(op)?;
+        // Audit S12: an edit that does not say it renamed or moved its file did not: the sync folder's edits (no write
+        // id) never do, and those an older version queued do not say so. Never sent with the name and folder of queue
+        // time: that would undo a rename or move made elsewhere, also back into a shared folder.
+        if !is_create_file_operation(&metadata) && claim.is_none_or(|claim| claim.write.is_none()) {
+            for field in ["name_changed", "parent_changed"] {
+                if !metadata[field].is_boolean() {
+                    metadata[field] = serde_json::Value::Bool(false);
+                }
+            }
+        }
         let name_encrypted = metadata["name_encrypted"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("upload operation missing encrypted name"))?;
@@ -193,8 +203,8 @@ impl EngineBridge {
         // a fresh session: a new writer has a new version id, and its frames never join an older
         // stream's, v1 (a session a build before v2 opened) or v2 (`upload_v2::resume_step`).
         let mut session: Option<UploadResume> = None;
-        // A fresh replacement's record, as the server holds it (set at its init, below).
-        let mut served_record: Option<crate::content_record::ContentRecord> = None;
+        // A fresh replacement's record and sealed name, as the server holds them (set at its init, below).
+        let mut served: Option<(crate::content_record::ContentRecord, Option<String>)> = None;
         if let Some(previous) = self.db.get_upload_resume(&op.op_id)? {
             if previous.is_create && !previous.self_minted {
                 // SF-0001 (L13): an older version let the server mint a create's id.
@@ -290,8 +300,8 @@ impl EngineBridge {
                     match self.row_material(&self.api, &proposed_id, true).await {
                         Ok((_, current, current_name)) => {
                             init_request.version_metadata_encrypted =
-                                current_name.filter(|_| current.version.is_some());
-                            served_record = Some(current);
+                                current_name.clone().filter(|_| current.version.is_some());
+                            served = Some((current, current_name));
                         }
                         // The item's key is not on this device yet (an item added by someone else,
                         // before the adoption the metadata step below performs): there is no record
@@ -361,7 +371,7 @@ impl EngineBridge {
                 content_type.clone(),
                 payload_path,
                 &session,
-                served_record,
+                served,
             )
             .await;
         // Backlog 1648: a resumed session the server no longer knows (404, 410) may be one whose
@@ -533,7 +543,10 @@ impl EngineBridge {
         // written in the landing's own transaction (the journal then owns the retry).
         #[cfg(target_os = "windows")]
         let finalization = match payload_path.as_deref() {
-            Some(path) => self.defer_local_upload_finalization(op, server_file_id, sync_root, Path::new(path))?,
+            Some(path) => {
+                let write_keyed = claim.and_then(|c| c.write.as_ref()).is_some();
+                self.defer_local_upload_finalization(op, write_keyed, server_file_id, sync_root, Path::new(path))?
+            }
             None => None,
         };
         #[cfg(not(target_os = "windows"))]
@@ -722,7 +735,7 @@ impl EngineBridge {
         content_type: Option<String>,
         payload_path: &Path,
         session: &UploadResume,
-        served_record: Option<crate::content_record::ContentRecord>,
+        served: Option<(crate::content_record::ContentRecord, Option<String>)>,
     ) -> Result<serde_json::Value, EngineError> {
         // SF-0001 (L13): never seal a name or send a chunk under an id this device
         // did not choose, even when the session was read back from disk.
@@ -757,7 +770,10 @@ impl EngineBridge {
         let (file_key, local_record) = owned_key_and_record(&self.db, self.api.master_key(), &server_file_id)?;
         // A replacement writes under the pin and above the counter of the record the server holds
         // (read at this session's init); a create has only the local one.
-        let record = served_record.unwrap_or(local_record);
+        let (record, served_name) = match served {
+            Some((record, name)) => (record, name),
+            None => (local_record, None),
+        };
         // The name is sealed under the item's own key; the writer takes the other copy.
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes());
 
@@ -832,6 +848,18 @@ impl EngineBridge {
                 .map(|c| c.upload_kbps_limit)
                 .unwrap_or(0);
 
+            // Audit S12: an edit that did not rename the file publishes the name the server has now, not the one of
+            // queue time. Read at this session's init, else here; a rename after init makes `complete` refuse, and the
+            // next attempt reads it again.
+            let current_name = if session.is_create || metadata["name_changed"].as_bool() != Some(false) {
+                None
+            } else if served_name.is_some() {
+                served_name
+            } else {
+                self.row_material(&self.api, &server_file_id, true).await?.2
+            };
+            let name_to_publish = current_name.as_deref().unwrap_or(name_encrypted);
+
             let mut completion_name = None;
             let upload_session_id = session.upload_session_id.as_str();
             let op_id = op.op_id.as_str();
@@ -855,7 +883,7 @@ impl EngineBridge {
                         // that finds every chunk acknowledged can complete without the writer.
                         let (name, mime) = upload_v2::completion_plain_name(
                             &name_key,
-                            name_encrypted,
+                            name_to_publish,
                             metadata_display_name(metadata, op),
                             content_type.as_deref(),
                         )?;
@@ -1039,7 +1067,7 @@ impl EngineBridge {
         // P3-8 (data loss): a free DB row is not enough. A file on disk that the
         // scan has not seen yet must never be overwritten by the copy.
         for n in 2.. {
-            let candidate = local_file_path_under_sync_root(sync_root, &rel)?;
+            let candidate = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
             // P3-7: `exists()` follows a symlink, so a dangling link at the
             // candidate looked free and the copy was written through it. Only a
             // path with no name at all on disk is free; anything present —
@@ -1057,12 +1085,13 @@ impl EngineBridge {
             None => {
                 // Task 2407 (core 2404): the row's own file only, never a different one its name reaches (a Windows
                 // 8.3 short name), whose bytes would be copied and uploaded.
-                let source = local_file_path_under_sync_root(sync_root, &entry.path)?;
+                let source = try_entry_place(&self.db, sync_root, request_id, &entry.path)?;
                 crate::name_alias::refuse_conflict_below(sync_root, &source)?;
+                self.refuse_another_items(&source, request_id)?;
                 source
             }
         };
-        let dest = local_file_path_under_sync_root(sync_root, &rel)?;
+        let dest = local_file_path_under_sync_root(sync_root, &self.db.disk_path_at(&rel)?)?;
         // Task 2407 (core 2404): the copy goes beside the request row, never into a different folder that a folder's
         // name reaches (a Windows 8.3 short name). It is written to an exclusive temp sibling, then published without
         // replacing anything that appeared at its name meanwhile (core's `TempSibling`).
@@ -1245,6 +1274,7 @@ impl EngineBridge {
     fn defer_local_upload_finalization(
         &self,
         op: &PendingOperation,
+        write_keyed: bool,
         server_file_id: ServerFileId<'_>,
         sync_root: &Path,
         payload_path: &Path,
@@ -1260,13 +1290,16 @@ impl EngineBridge {
         let Some(queued_path) = op.target_path.as_deref() else {
             return Ok(None);
         };
-        // Task 2204 S0.2 (review-128 F4): renamed since it was queued, the file is at its row's
-        // path; the landing writes the journal there too.
-        let renamed_path = match op.file_id.as_deref() {
-            Some(id) if self.db.has_queued_local_rename(id)? => self.db.get_file(id)?.map(|row| row.path),
-            _ => None,
+        // Task 2204 S0.2 (review-128 F4): renamed since it was queued, or its folder was, the file is where its row
+        // says (or still waits to be moved there); the landing writes the journal there too.
+        let place_now = match op.file_id.as_deref().filter(|_| !write_keyed) {
+            Some(id) => match self.db.get_file(id)?.filter(|row| !row.path.is_empty()) {
+                Some(row) => Some(self.db.disk_path_of(id, &row.path)?),
+                None => None,
+            },
+            None => None,
         };
-        let target_path = renamed_path.as_deref().unwrap_or(queued_path);
+        let target_path = place_now.as_deref().unwrap_or(queued_path);
         // Task 2413: the server has the file already, so a path with no place here is no error (it would send it again).
         if !local_file_path_under_sync_root(sync_root, target_path).is_ok_and(|on_disk| on_disk.is_file()) {
             return Ok(None);

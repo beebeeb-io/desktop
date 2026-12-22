@@ -50,6 +50,16 @@ impl DiskStamp {
         }
     }
 
+    /// What stays with one file or folder while it is renamed: the file id of a listing. `None`: not read.
+    #[cfg(not(unix))]
+    pub(super) fn entry_id(&self) -> Option<u64> {
+        self.identity.map(|(_, id)| id)
+    }
+    #[cfg(unix)]
+    pub(super) fn entry_id(&self) -> Option<u64> {
+        Some(self.inode_and_change.0)
+    }
+
     /// The file is as `seen` recorded it. On Windows a stamp without its identity is never unchanged.
     pub fn unchanged_since(&self, seen: &DiskStamp) -> bool {
         self.unchanged_on(seen, cfg!(target_os = "windows"))
@@ -325,8 +335,21 @@ pub struct ScanMemo {
     pub(super) retry: std::collections::HashSet<PathBuf>,
     /// dc-166: the last pass left work only a full walk finds (the per-pass upload cap, a folder not scaffolded yet).
     pub(super) owe_full: bool,
+    /// 0.9.4: a full walk began before the account's list was in: one more is owed once it is, not every tick until then.
+    pub(super) owe_listed: bool,
     /// dc-166: the enabled backup folders the last pass saw; a change (a folder enabled again) walks everything.
     pub(super) backup_keys: Option<std::collections::HashSet<String>>,
+    /// 0.9.4: the folders of this run, for the ones made or deleted on this PC.
+    pub(super) folders: local_folders::Folders,
+    /// 0.9.4: the synced files the last full walk did not find.
+    pub(super) missing: super::missing_files::MissingFiles,
+    /// 0.9.4: the folders whose placeholder was asked which folder it is: the listing's file id, and the row at the
+    /// place then. Kept for the whole run: no folder is opened again while both are the same.
+    pub(super) asked_folders: HashMap<PathBuf, (u64, String)>,
+    /// 0.9.4: more renames were found than one pass sends.
+    pub(super) renames_left: bool,
+    /// 0.9.4: full walks in a row that could not read every folder.
+    pub(super) unread_walks: u32,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -374,6 +397,7 @@ pub(super) async fn scan_loop(
     let mut feed: Option<Gathered> = None;
     let mut last_tick = std::time::SystemTime::now();
     set_changes_pending(false);
+    local_folders::start();
     loop {
         // Wait one interval OR a shutdown signal. We sleep FIRST so the very
         // first scan happens one interval after startup — by then the initial
@@ -390,6 +414,7 @@ pub(super) async fn scan_loop(
                 _ = &mut shutdown_rx => {
                     tracing::debug!("enumeration scan loop shutting down");
                     set_changes_pending(false);
+                    local_folders::set_scan_runs(false);
                     return;
                 }
                 _ = tokio::time::sleep_until(wake) => {}
@@ -404,12 +429,18 @@ pub(super) async fn scan_loop(
             })
             .await
             {
-                Ok(gathered) => {
+                Ok(mut gathered) => {
                     set_changes_pending(gathered.named());
+                    memo.owe_full |= memo.folders.note(&bridge, gathered.take_folders());
+                    // What went while the scan ran is known now.
+                    local_folders::set_scan_runs(false);
                     feed = Some(gathered);
                 }
                 // As for a scan: the feed is lost, the next pass opens a new one and walks everything.
-                Err(e) => tracing::warn!(error = %e, "change feed read panicked; continuing"),
+                Err(e) => {
+                    local_folders::set_scan_runs(false);
+                    tracing::warn!(error = %e, "change feed read panicked; continuing");
+                }
             }
         }
 
@@ -427,6 +458,8 @@ pub(super) async fn scan_loop(
         let root_for_scan = sync_root.clone();
         let mut memo_for_scan = std::mem::take(&mut memo);
         let feed_for_scan = feed.take();
+        let scan_began = Instant::now();
+        local_folders::set_scan_runs(true);
         match tokio::task::spawn_blocking(move || {
             let mut feed = feed_for_scan.unwrap_or_else(|| Gathered::new(super::change_feed::open(&root_for_scan)));
             scan_tick(&bridge_for_scan, &root_for_scan, &mut memo_for_scan, &mut feed);
@@ -435,6 +468,7 @@ pub(super) async fn scan_loop(
         .await
         {
             Ok((kept, kept_feed)) => {
+                bridge.trash_hold.scan_ended(scan_began);
                 memo = kept;
                 // RC5-1: what was waiting has been looked at (and queued) now; only what came in since still waits.
                 set_changes_pending(kept_feed.named());
@@ -442,7 +476,10 @@ pub(super) async fn scan_loop(
             }
             // The blocking task panicked — log and continue. Never let one bad
             // scan kill the loop. The memo and the feed are lost: the next pass classifies every file.
-            Err(e) => tracing::warn!(error = %e, "enumeration scan task panicked; continuing"),
+            Err(e) => {
+                local_folders::set_scan_runs(false);
+                tracing::warn!(error = %e, "enumeration scan task panicked; continuing");
+            }
         }
     }
 }
@@ -458,25 +495,36 @@ pub fn scan_tick(
     feed: &mut dyn super::change_feed::ChangeFeed,
 ) {
     use super::change_feed::Changes;
+    memo.missing.look(bridge, sync_root);
     // Taken before the walk, so a change made while it runs is named next tick.
     let changes = feed.take();
+    memo.owe_full |= memo.folders.note(bridge, feed.take_folders());
+    let list_is_in = || matches!(bridge.db().get_sync_cursor(), Ok(Some(_)));
     let backstop = memo.since.is_none_or(|since| since.elapsed() >= FULL_RECHECK_INTERVAL);
-    let full = backstop || memo.owe_full || changes == Changes::Unknown || backup_keys_changed(bridge, memo);
+    // An item with no entry waits for one full walk (R17), which settles nothing before the account's list is in.
+    let full = backstop
+        || memo.owe_full
+        || ((memo.owe_listed || bridge.wants_a_walk_for_an_entry()) && list_is_in())
+        || changes == Changes::Unknown
+        || backup_keys_changed(bridge, memo);
     if full {
-        return run_scan(bridge, sync_root, memo, None);
+        memo.folders.begin_full_walk();
+        run_scan(bridge, sync_root, memo, None);
+        return memo.folders.settle(bridge, sync_root, true);
     }
     let mut paths = match changes {
         Changes::Paths(paths) => paths,
         _ => std::collections::BTreeSet::new(),
     };
     paths.extend(memo.retry.drain());
-    if paths.is_empty() {
+    if paths.is_empty() && !memo.renames_left {
         memo.classified = 0;
         memo.skipped = 0;
         memo.visited = 0;
-        return;
+        return memo.folders.settle(bridge, sync_root, false);
     }
     run_scan(bridge, sync_root, memo, Some(&paths));
+    memo.folders.settle(bridge, sync_root, false);
 }
 
 /// The enabled backup folders differ from the ones the last pass saw (one config read, outside the sync root).
@@ -571,7 +619,7 @@ fn list_top_level(sync_root: &std::path::Path, on_file: &mut dyn FnMut(&std::pat
 ///
 /// Errors (an unreadable directory, a racing delete) are logged at trace and
 /// skipped — a scan must never abort the whole walk for one bad entry; the next
-/// scan retries. It type-checks and unit-tests on every platform (the scan task is
+/// scan retries. `false`: a directory that is there was not listed. It type-checks and unit-tests on every platform (the scan task is
 /// only spawned on Windows).
 pub(super) fn walk_dir(
     sync_root: &std::path::Path,
@@ -579,17 +627,17 @@ pub(super) fn walk_dir(
     depth: usize,
     on_dir: &mut dyn FnMut(&std::path::Path, &DiskStamp),
     on_file: &mut dyn FnMut(&std::path::Path, &DiskStamp),
-) {
+) -> bool {
     if depth > MAX_SCAN_DEPTH {
         tracing::warn!(depth, "enumeration scan hit max depth; not descending further");
-        return;
+        return false;
     }
 
     // Skip the whole engine-internal subtree up front (`.beebeeb/` etc.) so we
     // never even read its children — cheaper and impossible to misclassify.
     if crate::engine_bridge::path_is_engine_internal(sync_root, dir) {
         tracing::debug!("enumeration scan: skipped engine-internal directory");
-        return;
+        return true;
     }
 
     let entries = match list_dir(dir) {
@@ -599,10 +647,11 @@ pub(super) fn walk_dir(
                 error = %e,
                 "enumeration scan: listing failed; skipping directory"
             );
-            return;
+            return e.kind() == std::io::ErrorKind::NotFound;
         }
     };
 
+    let mut saw_everything = true;
     for entry in entries {
         let path = dir.join(&entry.name);
 
@@ -622,13 +671,14 @@ pub(super) fn walk_dir(
                 // PRE-ORDER: ensure this directory's vault folder exists BEFORE we
                 // descend, so a nested child resolves its parent (task 0811).
                 on_dir(&path, &entry.stamp);
-                walk_dir(sync_root, &path, depth + 1, on_dir, on_file);
+                saw_everything &= walk_dir(sync_root, &path, depth + 1, on_dir, on_file);
             }
             ListedKind::File => on_file(&path, &entry.stamp),
             // Other entry kinds (sockets, devices) are ignored.
             ListedKind::Other => tracing::debug!("enumeration scan: skipped non-file entry"),
         }
     }
+    saw_everything
 }
 
 /// RE-e (11-24: 12 POST /files/folder on prod right after the first load): whether the folder at `path`, as its
@@ -636,8 +686,8 @@ pub(super) fn walk_dir(
 /// placeholder. Only the engine mints one, from a server row; a folder made on this PC is a plain folder
 /// (`a_folder_made_on_this_pc_gets_no_cloud_files_identity`), and a link is listed as one and never reaches here.
 /// The listing's reparse-point bit says so without an open; a folder placeholder can list without it (the Windows
-/// test showed one), so a folder without it is asked through one attribute-only open. The caller asks only for a
-/// folder with no row at its path, so a synced tree is never opened for this.
+/// test showed one), so a folder without it is asked through one attribute-only open. The caller asks a
+/// folder with a row at its path once a run (`ScanMemo::folders`), so an idle synced tree is never opened for this.
 pub(super) fn is_placeholder_dir(path: &std::path::Path, stamp: &DiskStamp) -> bool {
     #[cfg(test)]
     if placeholder_dirs_for_tests::marked(path) {

@@ -514,6 +514,12 @@ impl StateDb {
                  ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
                  WHERE last_error = '{STOPPED_PARENT_TRASHED}';"
         ))?;
+        // 0.9.4: `queue_hold_summary`'s groups of changes the account cannot take now read this alone, as the one above.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_operation_queue_account_refused
+                 ON operation_queue(last_error, paused_reason, created_at, attempts, max_attempts, kind)
+                 WHERE {WAITS_FOR_THE_ACCOUNT_SQL};"
+        ))?;
         // On every system: a folder's children are found by it, for the trash of a folder too (a Mac paid 0.24 s for each
         // with the database locked, on 341,000 rows).
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_parent_id ON files(parent_id);")?;
@@ -536,7 +542,10 @@ impl StateDb {
                  WHERE kind = 'create_folder';
              DROP INDEX IF EXISTS idx_operation_queue_parent;
              CREATE INDEX IF NOT EXISTS idx_operation_queue_parent_kind
-                 ON operation_queue(parent_id, paused_reason, attempts, max_attempts, created_at, kind);",
+                 ON operation_queue(parent_id, paused_reason, attempts, max_attempts, created_at, kind);
+             -- `list_refused_edits` asks every tick: it holds only the refused sync-folder edits.
+             CREATE INDEX IF NOT EXISTS idx_operation_queue_refused_edit
+                 ON operation_queue(file_id) WHERE last_error_class = 'stale_base' AND write_id IS NULL;",
         )?;
         // Task 1640 (review F5): why a file deleted elsewhere was kept (`KeptReason`).
         ensure_column(conn, "kept_copies", "reason", "TEXT NOT NULL DEFAULT 'copy'")?;
@@ -650,6 +659,7 @@ impl StateDb {
         Self::migrate_backup_schema(conn)?;
         // Drive-complete win-04: what each write became, and the save whose bytes a place holds.
         super::place_writes::create_tables(conn)?;
+        super::moved_places::create_table(conn)?;
         super::folder_digests::create_table(conn)?;
         super::backup_digest_cache::create_table(conn)?;
         super::backup_change_time::add_columns(conn)?;

@@ -92,6 +92,14 @@ pub struct EngineBridge {
     /// reason: content unknown, then base unknown. A hold made between passes (a file's close) is counted
     /// in the next pass's line.
     newly_held: [std::sync::atomic::AtomicUsize; 2],
+    /// 0.9.4: entries a walk found renamed on this PC ([`Self::noted_renamed_here`]): where each is, and its item.
+    renamed_here: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>>,
+    /// 0.9.4: items an event left without an entry at their own place, each with where the event took it
+    /// ([`Self::note_without_entry`]).
+    without_entry: std::sync::Mutex<HashMap<String, Option<String>>>,
+    /// 0.9.4: items the person deleted or moved out of the sync folder at a place the account does not have them any
+    /// more, each with that place on disk: undone, the entry is back there, and that is no move (`watcher::renames`).
+    pub(crate) gone_from_old_place: std::sync::Mutex<HashMap<String, String>>,
     /// Spec D11 (task 1888, review P2): the account's resume and pass requests, shared with the runner. A one-shot
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).
@@ -105,6 +113,12 @@ pub struct EngineBridge {
     /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
     /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
     superseded: (String, Vec<String>),
+    /// 0.9.4: the account refuses uploads: the others wait a moment ([`retry_rule`]).
+    refusal_brake: retry_rule::RefusalBrake,
+    /// 0.9.4: whether deletes are still arriving from the sync folder; the trashes queued meanwhile wait for the end.
+    pub(crate) trash_hold: crate::watcher::TrashHold,
+    /// 0.9.4: which item each folder made on this PC is, until it is a placeholder.
+    pub(crate) plain_folders: crate::watcher::PlainFolders,
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }
@@ -127,6 +141,17 @@ mod finder_edit;
 // An open of the file asks whether a staged copy is a sealed blob (`state_db::StateDb::staged_save_source`).
 pub(crate) use finder_edit::is_sealed_office;
 mod hydrate;
+// 0.9.4: which item an entry of the sync folder is, and where an item's entry is.
+mod entry_found;
+pub(crate) use entry_found::{
+    ByPlace, EntryFound, entry_found, entry_is_at, folder_at, item_by_place, item_id_of, moved_here_to, names_another,
+    place_as_line, rows_where_they_are, same_place,
+};
+pub use entry_found::{entry_place, is_items_own, try_entry_place};
+mod not_sent_here;
+pub use not_sent_here::{FileNotSent, NotSentHere, files_not_sent};
+mod held_exits;
+pub use held_exits::HeldSettled;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
@@ -141,6 +166,9 @@ mod parent_trashed;
 use parent_trashed::FolderInTrash;
 pub use parent_trashed::StrandedOps;
 mod operations;
+// 0.9.4: which failures waiting cures, and the one release of what an older version stopped.
+mod release_refused;
+mod retry_rule;
 mod shared_roots;
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;
@@ -153,6 +181,9 @@ pub(crate) use kept_refetch::spawn_kept_batch;
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };
+// A refused edit in the sync folder: kept both, before the pass below.
+#[cfg(not(target_os = "macos"))]
+mod keep_both_edit;
 // Task 2523: another device's version reaches the copy on this PC.
 mod stale_copies;
 pub use stale_copies::{REFRESH_ORDER, RefreshStep, STALE_COPIES_PER_PASS, STALE_COPIES_READ_PER_PASS, StaleCopyPass};

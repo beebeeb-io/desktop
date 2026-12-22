@@ -443,7 +443,7 @@ pub fn sweep_poisoned_with(
                     // Review P3 (poison.rs:373): a pin lost before the row needed attention stays recorded
                     // (`cf_pin_restore`); "Discard and download again" puts it back. Nothing is pinned
                     // here: that would make Windows fetch a file kept as it is.
-                    let path = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &entry.path);
+                    let path = crate::engine_bridge::try_entry_place(db, sync_root, &row.file_id, &entry.path);
                     let missing = path.is_ok_and(|p| {
                         std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                     });
@@ -474,7 +474,7 @@ pub fn sweep_poisoned_with(
                 continue;
             }
         };
-        let Ok(path) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &entry.path) else {
+        let Ok(path) = crate::engine_bridge::try_entry_place(db, sync_root, &row.file_id, &entry.path) else {
             continue;
         };
         // A pin an earlier step could not put back: the step restores that one.
@@ -496,7 +496,7 @@ pub fn sweep_poisoned_with(
             }
             match db.get_file(&file_id) {
                 Ok(Some(entry)) => {
-                    if let Ok(path) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &entry.path) {
+                    if let Ok(path) = crate::engine_bridge::try_entry_place(db, sync_root, &file_id, &entry.path) {
                         restore_recorded_pin(db, &file_id, &path);
                     }
                 }
@@ -718,7 +718,7 @@ pub fn discard_now(
         return Err(DiscardRefused::NotPoisoned);
     }
     let entry = db.get_file(file_id).ok().flatten().ok_or(DiscardRefused::Missing)?;
-    let path = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &entry.path)
+    let path = crate::engine_bridge::try_entry_place(db, sync_root, file_id, &entry.path)
         .map_err(|_| DiscardRefused::Missing)?;
     // A pin lost earlier (review P3, poison.rs:373): the step restores that one.
     let recorded = db.pin_to_restore(file_id).ok().flatten().map(CF_PIN_STATE);

@@ -29,6 +29,9 @@ pub enum NotifyEvent {
         file_id: Option<String>,
         by_this_process: bool,
     },
+    /// 0.9.4: the change journal says that a folder of the account is gone ([`local_folders`]). Not from a callback;
+    /// judged once more here, then handled as a `Delete`.
+    FolderGone(GoneFolder),
 }
 
 /// Owned handle to the running upload driver. Dropping it signals BOTH the
@@ -103,6 +106,8 @@ pub(super) async fn debounce_loop(
     // once its last event is older than DEBOUNCE (it has stopped changing).
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(DEBOUNCE_TICK);
+    // 0.9.4: trashes the last run left waiting for more deletes: none come any more.
+    trash_hold::release(&bridge);
 
     loop {
         tokio::select! {
@@ -112,7 +117,16 @@ pub(super) async fn debounce_loop(
                 break;
             }
             maybe_event = event_rx.recv() => {
+                let maybe_event = match maybe_event {
+                    Some(event) => match local_folders::as_delete(&bridge, &sync_root, event) {
+                        Some(event) => Some(event),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 match maybe_event {
+                    // `as_delete` gives none.
+                    Some(NotifyEvent::FolderGone(_)) => {}
                     Some(NotifyEvent::CloseCompletion(path)) => {
                         // Debounce: record/refresh the settle timer for this path.
                         pending.insert(path, Instant::now());
@@ -131,6 +145,7 @@ pub(super) async fn debounce_loop(
                             tracing::debug!("upload driver: dropping engine-originated delete (remote-deletion reconcile)");
                         } else {
                             let check = ProtectionCheck::unless(by_this_process);
+                            bridge.trash_hold.delete_arrived();
                             handle_delete_with(&bridge, &sync_root, &path, file_id.as_deref(), check).await;
                         }
                     }
@@ -150,6 +165,9 @@ pub(super) async fn debounce_loop(
                 // task 0806: sweep stale engine-delete suppressions so a registered
                 // delete whose NOTIFY never arrived can't shadow a later user delete.
                 prune_stale_engine_suppressions();
+                if bridge.trash_hold.ended() {
+                    trash_hold::release(&bridge);
+                }
                 let now = Instant::now();
                 let ready: Vec<PathBuf> = pending
                     .iter()

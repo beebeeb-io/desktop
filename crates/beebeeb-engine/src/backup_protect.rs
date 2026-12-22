@@ -266,21 +266,36 @@ pub fn own_active_source_of(tree: &BackupsTree, own: &OwnBackups, rel: &str) -> 
 /// Every `local` row at or under `rel` (the item and its subtree) whose file is gone from this device
 /// is cloud-only again, so the placeholder pass mints it again. Returns how many. Used by the
 /// after-the-fact restore of a protected item and, for each Backups root, at start-up (a downloaded
-/// file deleted while no callback could answer).
+/// file deleted while no callback could answer). 0.9.4: also for an item whose entry left its place; each row is looked
+/// for where its entry is on disk, so while an item has a line this comes before the line goes.
+///
+/// Gone is "not found" and nothing else: a file that is in use, or that may not be read, is there. When the sync folder
+/// itself is not there (a drive that is not connected), nothing in it is gone.
 pub fn mark_missing_cloud_only(db: &StateDb, sync_root: &Path, rel: &str) -> usize {
     let rows = db.local_rows_at_or_under(rel).unwrap_or_else(|error| {
         tracing::warn!(%error, "protected item: its rows could not be read; the placeholder pass mints what it can");
         Vec::new()
     });
-    rows.into_iter()
+    use crate::state_db::FileStatus;
+    let gone: Vec<(String, String)> = rows
+        .into_iter()
         // A row may be stored `/Backups/…`; the on-disk lookup takes the slash-free form.
-        .filter(|(_, path)| {
-            crate::engine_bridge::local_file_path_under_sync_root(sync_root, path.trim_start_matches('/'))
-                .is_ok_and(|on_disk| !on_disk.exists())
+        .filter(|(file_id, path)| {
+            crate::engine_bridge::entry_place(db, sync_root, file_id, path.trim_start_matches('/')).is_some_and(
+                |on_disk| {
+                    std::fs::symlink_metadata(on_disk).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                },
+            )
         })
+        .collect();
+    if gone.is_empty() || !sync_root.is_dir() {
+        return 0;
+    }
+    gone.into_iter()
+        // Only while it is `local`: an edit queued meanwhile keeps its row.
         .filter(
-            |(file_id, _)| match db.set_status(file_id, crate::state_db::FileStatus::CloudOnly) {
-                Ok(()) => true,
+            |(file_id, _)| match db.set_status_if(file_id, FileStatus::Local, FileStatus::CloudOnly) {
+                Ok(changed) => changed,
                 Err(error) => {
                     tracing::warn!(%error, %file_id, "protected item: could not mark it cloud-only");
                     false
@@ -345,11 +360,11 @@ pub fn system_role_changed(db: &StateDb, file_id: &str) {
         let flagged = db
             .backups_roots()
             .is_ok_and(|roots| roots.iter().any(|(id, _)| id == file_id));
-        let rows = tree_rows(db, &row.path);
+        let (root, files) = tree_rows(db, &row.path);
         let spawned = std::thread::Builder::new()
             .name("backups-read-only".into())
             .spawn(move || {
-                if let Some((root, files)) = tree_on_disk(&sync_root, &row.path, &rows) {
+                if let Some((root, files)) = tree_on_disk(&sync_root, &root, &files) {
                     apply_read_only(&root, &files, flagged);
                 }
             });
@@ -366,39 +381,44 @@ pub fn system_role_changed(db: &StateDb, file_id: &str) {
 /// when `flagged`, both taken away when not (the role was cleared). Returns how many files changed.
 #[cfg(target_os = "windows")]
 pub fn apply_tree_read_only(db: &StateDb, sync_root: &Path, root_rel: &str, flagged: bool) -> usize {
-    let Some((root, files)) = tree_on_disk(sync_root, root_rel, &tree_rows(db, root_rel)) else {
+    let (root, files) = tree_rows(db, root_rel);
+    let Some((root, files)) = tree_on_disk(sync_root, &root, &files) else {
         return 0;
     };
     apply_read_only(&root, &files, flagged)
 }
 
-/// The state DB paths at or under `root_rel`.
+/// Where the tree at `root_rel` (a state DB path) and each of its rows have their entry in the sync folder, which can
+/// be another place than the row's path (`state_db::moved_places`). An empty root: it could not be read.
 #[cfg(target_os = "windows")]
-fn tree_rows(db: &StateDb, root_rel: &str) -> Vec<String> {
-    db.paths_at_or_under(root_rel.trim_matches('/')).unwrap_or_else(|error| {
+fn tree_rows(db: &StateDb, root_rel: &str) -> (String, Vec<String>) {
+    let root_rel = root_rel.trim_matches('/');
+    let on_disk = |rel: &str| Some(db.disk_path_at(rel.trim_matches('/')).ok()?.trim_matches('/').to_string());
+    let rows = db.paths_at_or_under(root_rel).unwrap_or_else(|error| {
         tracing::warn!(%error, "backup protection: the Backups tree's rows could not be read");
         Vec::new()
-    })
+    });
+    let files = rows
+        .iter()
+        .filter(|rel| rel.trim_matches('/') != root_rel)
+        .filter_map(|rel| on_disk(rel))
+        .collect();
+    (on_disk(root_rel).unwrap_or_default(), files)
 }
 
-/// The root folder of the tree at `root_rel` on disk, and where each of its `rows` ([`tree_rows`]) is on disk. `None` when the root has
-/// no place of its own there. A row whose folder reaches another place (a link) is left out: nothing outside the tree
+/// The root folder `root` of the tree and its `files` ([`tree_rows`]) as paths on disk. `None` when the root has no
+/// place of its own there. A row whose folder reaches another place (a link) is left out: nothing outside the tree
 /// changes.
 #[cfg(target_os = "windows")]
-fn tree_on_disk(sync_root: &Path, root_rel: &str, rows: &[String]) -> Option<(PathBuf, Vec<PathBuf>)> {
-    let root_rel = root_rel.trim_matches('/');
-    let root = crate::name_alias::reclaim_place(sync_root, root_rel)?;
+fn tree_on_disk(sync_root: &Path, root: &str, files: &[String]) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let root = crate::name_alias::reclaim_place(sync_root, root)?;
     // Each folder is looked up once.
     let mut dirs = crate::name_alias::CheckedDirs::new(sync_root);
     let mut on_disk = |rel: &str| {
         let path = crate::stored_path::path_under(sync_root, rel)?;
         matches!(dirs.check(path.parent()?), Ok(None)).then_some(path)
     };
-    let files = rows
-        .iter()
-        .filter(|rel| rel.trim_matches('/') != root_rel)
-        .filter_map(|rel| on_disk(rel))
-        .collect();
+    let files = files.iter().filter_map(|rel| on_disk(rel)).collect();
     Some((root, files))
 }
 

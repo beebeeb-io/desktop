@@ -257,6 +257,11 @@ pub struct FileChange {
 /// change that has it and a live folder is one whose folder was restored.
 pub const STOPPED_PARENT_TRASHED: &str = "parent_trashed";
 
+/// 0.9.4: the `last_error` of a change the account cannot take now, which is tried again with a growing wait: there is
+/// no room for it, or the account takes no changes (an unpaid invoice, a plan that ended). "Not sent" groups by these.
+pub const WAITS_FOR_SPACE: &str = "quota_exceeded";
+pub const WAITS_FOR_ACCOUNT: &str = "account_refused";
+
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on
 /// Windows: the `file_id` (for logging / dedupe), the server-relative `path`
@@ -283,6 +288,16 @@ pub struct PrunedRow {
     /// 0.9.3: the row was in the Trash when it was read (`Trashing`): its name was free, so the entry at its path is
     /// another item's unless that entry's placeholder names this one.
     pub was_trashing: bool,
+    /// 0.9.4: where the item's entry is in the sync folder, when that is not at `path` (`moved_places`; read with the
+    /// row, whose line goes with it).
+    pub disk: Option<String>,
+}
+
+impl PrunedRow {
+    /// Where the item's entry is in the sync folder.
+    pub fn entry_path(&self) -> &str {
+        self.disk.as_deref().unwrap_or(&self.path)
+    }
 }
 
 /// One row in the `files` table.
@@ -876,10 +891,27 @@ pub enum FinderEnqueue {
     AcceptsClosed,
 }
 
-/// A Finder folder create's row, written in the same transaction as its op, so a refused create leaves no row behind.
-pub struct FinderFolderRow<'a> {
-    pub entry: &'a FileEntry,
-    pub parent_id: Option<&'a str>,
+/// What a queued Finder or sync-folder change does to its item's row, in the transaction that queues it
+/// ([`StateDb::enqueue_finder_change`]).
+#[derive(Debug, Clone, Copy)]
+pub enum QueuedRow<'a> {
+    /// Nothing: a rename or move whose row follows the server's answer.
+    Unchanged,
+    /// A create's row, so a refused create leaves no row behind.
+    New {
+        entry: &'a FileEntry,
+        parent_id: Option<&'a str>,
+    },
+    /// An edit: the row is `Uploading` and describes the bytes the op holds.
+    Written {
+        file_id: &'a str,
+        size_bytes: i64,
+        modified_at: i64,
+    },
+    /// A delete in Finder: the item's own row; what is in a folder follows with the server's word of the trash.
+    Trashed { file_id: &'a str },
+    /// A delete in the sync folder: the row and everything in it.
+    TrashedWithContents { file_id: &'a str },
 }
 
 /// A successor's direct predecessor, as the claim reads it (spec §8.4).
@@ -1098,6 +1130,9 @@ pub struct TookOver {
 pub enum ClaimOutcome {
     /// The op is gone.
     Gone,
+    /// 0.9.4: the trash of an item the server never had left the queue with that item, and nothing is sent: the staged
+    /// copies released with it, to unlink.
+    Dropped(Vec<String>),
     /// Not an attempt: an earlier content op of the same file is queued and has not parked.
     Wait,
     /// Not an attempt: the hand-over committed, and the successor itself must still wait

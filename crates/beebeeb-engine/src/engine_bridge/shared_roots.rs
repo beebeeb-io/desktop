@@ -164,13 +164,12 @@ impl EngineBridge {
     async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
-        root_display_name: &str,
+        root_path: String,
         folder_key: &[u8; 32],
         folder_keys_response: &serde_json::Value,
         now: i64,
     ) -> Result<(), EngineError> {
         let key_map = folder_keys_map(folder_keys_response);
-        let root_path = format!("Shared with me/{root_display_name}");
         let mut queue: VecDeque<(Option<String>, String, String)> =
             VecDeque::from([(None, root.file_id.clone(), root_path)]);
 
@@ -262,7 +261,7 @@ impl EngineBridge {
             };
             // Spec §7.2 (final review): the row and its contract in one transaction, so no
             // listing sees a new shared root in the person's own namespace.
-            self.db.upsert_file_with_contract(
+            let root_path = self.db.upsert_shared_file_row(
                 &FileEntry {
                     file_id: root.file_id.clone(),
                     path: root_path,
@@ -291,7 +290,7 @@ impl EngineBridge {
 
             if let Some((folder_key, folder_keys_response)) = folder_material
                 && let Err(e) = self
-                    .refresh_shared_folder_children(root, &display_name, &folder_key, &folder_keys_response, now)
+                    .refresh_shared_folder_children(root, root_path, &folder_key, &folder_keys_response, now)
                     .await
             {
                 tracing::warn!(

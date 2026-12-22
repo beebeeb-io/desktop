@@ -22,6 +22,14 @@ pub(super) const UNSENT_KINDS_SQL: &str = "kind NOT IN ('hydrate_file', 'pin_tre
 pub(super) const NOT_DOWNLOADED_SQL: &str =
     "kind IN ('hydrate_file', 'pin_tree') AND (paused_reason IS NOT NULL OR attempts >= max_attempts)";
 
+/// 0.9.4: the pauses that end when the person, or time, cures the refusal: Try again sends such a change. The others are
+/// held for a sign-in, a key or a decision, and keep their own action.
+pub(super) const REFUSAL_PAUSES_SQL: &str = "('quota', 'permission', 'locked')";
+
+fn is_refusal_pause(reason: &str) -> bool {
+    matches!(reason, "quota" | "permission" | "locked")
+}
+
 /// One change that is not sent yet ([`StateDb::unsent_changes`]), or one download a pin queued that is not done
 /// ([`StateDb::not_downloaded`], task 2414).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,8 +45,9 @@ pub struct UnsentChange {
     /// A backup of a folder on this computer (LD-0113), not a change in the sync folder.
     pub backup: bool,
     /// Why it is not sent, as the summary groups it: `waiting`, `waiting_for_folder`, `gave_up`, `folder_in_trash`
-    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `not_marked_synced`, or the
-    /// pause reason (`PAUSE_REASON_LABELS`, anything else as `other`).
+    /// (stopped unsent: its folder is in the Trash; due again once the folder is right), `not_marked_synced`,
+    /// `account_refused` (the account takes no changes now; tried again), or the pause reason (`PAUSE_REASON_LABELS`,
+    /// anything else as `other`). `quota` is also a change that waits for space and is tried again.
     pub group: String,
     /// Unix seconds it was queued (for `not_marked_synced`, when it was held for review; 0 = not recorded).
     pub queued_at: i64,
@@ -48,8 +57,8 @@ pub struct UnsentChange {
     /// queue's own rule (spec D8, `held_queue::types::QueueRow::parked`, the reconcile pass): a park is never re-armed,
     /// so it has no Try again.
     pub parked: bool,
-    /// Try again applies (owner, 13:39): it stopped after repeated errors, or it waits out a backoff after an error.
-    /// Never a held row (it keeps its own action), a parked one, one being sent, or one [`Self::blocked`].
+    /// Try again applies (owner, 13:39): it stopped after repeated errors or a refusal, or it waits out a backoff after
+    /// an error. Never a row held for a sign-in, a key or a decision (it keeps its own action), a parked one, one being sent, or one [`Self::blocked`].
     pub retryable: bool,
     /// Task 2414: a change that failed which Try again would not send, by spec D8's checks (the reconcile pass's):
     /// `superseded` (a newer version of the file is already in Beebeeb, or the server already holds the new file) or
@@ -96,7 +105,7 @@ pub enum RetryOutcome {
     AlreadyQueued,
     /// No such change in the queue (sent meanwhile, or never there), or a download.
     Unknown,
-    /// Paused for a reason (signed out, storage full, ...): it keeps its own action.
+    /// Paused for a sign-in, a key or a decision: it keeps its own action.
     Held,
     /// Parked: trying it again sends nothing new.
     Parked,
@@ -133,7 +142,8 @@ pub struct UnsentPage {
 
 /// The rows, one per change, as `unsent(id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts,
 /// next_retry_at, error_class, claimed)`. `grp` is `paused:<reason>` for a paused row (the label is applied in Rust, as the summary
-/// applies it). `rank` orders what needs the person first: held and given up, then waiting for a folder, then waiting.
+/// applies it). The list orders what needs the person first: held and given up, then what waits for the account (many at
+/// once when it is full), then waiting for a folder, then waiting.
 #[cfg(not(target_os = "macos"))]
 fn unsent_sql(tail: &str) -> String {
     unsent_sql_with(
@@ -160,6 +170,8 @@ fn unsent_sql_with(with: &str, held_folder_case: &str, tail: &str) -> String {
                              THEN 'folder_in_trash'
                          WHEN q.attempts >= q.max_attempts THEN 'gave_up'
                          {held_folder_case}
+                         WHEN q.last_error = '{WAITS_FOR_SPACE}' THEN 'quota'
+                         WHEN q.last_error = '{WAITS_FOR_ACCOUNT}' THEN '{WAITS_FOR_ACCOUNT}'
                          ELSE 'waiting' END,
                     q.created_at, q.attempts, q.next_retry_at, q.last_error_class, q.claim_id IS NOT NULL
              FROM operation_queue q LEFT JOIN files f ON f.file_id = q.file_id
@@ -230,8 +242,9 @@ impl StateDb {
                 "SELECT id, file_id, kind, metadata_json, origin, path, grp, queued_at, attempts, next_retry_at,
                         error_class, claimed
                  FROM unsent
-                 ORDER BY CASE grp WHEN 'waiting' THEN 2 WHEN 'waiting_for_folder' THEN 1
-                                   WHEN 'paused:waiting_for_folder' THEN 1 ELSE 0 END,
+                 ORDER BY CASE grp WHEN 'waiting' THEN 3 WHEN 'waiting_for_folder' THEN 2
+                                   WHEN 'paused:waiting_for_folder' THEN 2
+                                   WHEN 'quota' THEN 1 WHEN 'account_refused' THEN 1 ELSE 0 END,
                           queued_at, id
                  LIMIT ?1 OFFSET ?2",
             ))?;
@@ -242,7 +255,9 @@ impl StateDb {
                     let metadata_json: Option<String> = row.get(3)?;
                     let origin: Option<String> = row.get(4)?;
                     let raw_group: String = row.get(6)?;
-                    let paused = raw_group.starts_with("paused:");
+                    let pause = raw_group.strip_prefix("paused:");
+                    let paused = pause.is_some();
+                    let refused = pause.is_some_and(is_refusal_pause);
                     let group = group_label(&raw_group);
                     let attempts: i64 = row.get(8)?;
                     let next_retry_at: i64 = row.get(9)?;
@@ -250,9 +265,10 @@ impl StateDb {
                     let claimed: bool = row.get(11)?;
                     // Spec D8: any class is a park, as the reconcile pass reads it; a held row keeps its own action.
                     let parked = !paused && error_class.is_some();
-                    let backing_off = !parked && group == "waiting" && attempts > 0 && next_retry_at > now;
+                    let waits = !paused && matches!(group.as_str(), "waiting" | "quota" | WAITS_FOR_ACCOUNT);
+                    let backing_off = !parked && waits && attempts > 0 && next_retry_at > now;
                     // As `retry_unsent_change` decides: a claimed row is being sent.
-                    let failed = !claimed && (backing_off || (!parked && group == "gave_up"));
+                    let failed = !claimed && (backing_off || refused || (!parked && group == "gave_up"));
                     Ok(UnsentChange {
                         id: row.get(0)?,
                         file_id: row.get(1)?,
@@ -349,29 +365,19 @@ impl StateDb {
 
     /// Task 2409 (owner, 13:39, "Add in the try again directly if it failed"): a change that stopped after repeated
     /// errors, or waits out a backoff after one, is made due now with its attempts back to 0, so the next queue step
-    /// sends it. Only that row changes, in one transaction. A held, parked, unknown or download row is refused and
+    /// sends it. 0.9.4: also one paused because the server or a lock refused it, which had no way back. Only that row
+    /// changes, in one transaction. A held, parked, unknown or download row is refused and
     /// nothing changes; a row already due or being sent is left as it is. A Finder upload whose give-up presented its
     /// file as `error` presents it `uploading` again, as a rebase does. The count does not change: the row moves from
     /// given up (or waiting) to waiting.
     pub fn retry_unsent_change(&self, op_id: &str, now: i64) -> Result<RetryOutcome> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        type Row = (
-            String,
-            Option<String>,
-            i64,
-            i64,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            bool,
-        );
+        type Row = (Option<String>, i64, i64, i64, Option<String>, Option<String>);
         let row: Option<Row> = tx
             .query_row(
                 &format!(
-                    "SELECT kind, paused_reason, attempts, max_attempts, next_retry_at, last_error_class, claim_id,
-                            file_id, write_id IS NOT NULL
+                    "SELECT paused_reason, attempts, max_attempts, next_retry_at, last_error_class, claim_id
                      FROM operation_queue WHERE op_id = ?1 AND {UNSENT_KINDS_SQL}"
                 ),
                 params![op_id],
@@ -383,24 +389,22 @@ impl StateDb {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((kind, paused, attempts, max_attempts, next_retry_at, class, claim, file_id, has_write)) = row else {
+        let Some((paused, attempts, max_attempts, next_retry_at, class, claim)) = row else {
             return Ok(RetryOutcome::Unknown);
         };
-        if paused.is_some() {
+        let refused = paused.as_deref().is_some_and(is_refusal_pause);
+        if paused.is_some() && !refused {
             return Ok(RetryOutcome::Held);
         }
-        // Spec D8: a park (any `last_error_class`) is never re-armed, whatever its attempts.
-        if class.is_some() {
+        // Spec D8: a park (any `last_error_class`) is never re-armed, whatever its attempts. A pause records its own.
+        if class.is_some() && !refused {
             return Ok(RetryOutcome::Parked);
         }
-        let gave_up = attempts >= max_attempts;
+        let gave_up = refused || attempts >= max_attempts;
         if claim.is_some() || (!gave_up && (attempts == 0 || next_retry_at <= now)) {
             return Ok(RetryOutcome::AlreadyQueued);
         }
@@ -410,22 +414,40 @@ impl StateDb {
         if let Some(block) = presend_block_conn(&tx, op_id)? {
             return Ok(RetryOutcome::blocked_by(block));
         }
-        tx.execute(
-            "UPDATE operation_queue
-             SET attempts = 0, next_retry_at = ?2, last_error = NULL, last_error_class = NULL, updated_at = ?2
-             WHERE op_id = ?1 AND paused_reason IS NULL AND claim_id IS NULL",
-            params![op_id, now],
-        )?;
-        let finder_upload = has_write && matches!(kind.as_str(), "upload_version" | "upload_file");
-        if let (true, Some(file_id)) = (finder_upload, file_id.as_deref())
-            && tx.execute(
-                "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status = 'error'",
-                params![file_id],
-            )? == 1
-        {
-            record_file_change_conn(&tx, file_id, FpChangeKind::Modified, None)?;
-        }
+        send_again_conn(&tx, op_id, now)?;
         tx.commit()?;
         Ok(RetryOutcome::Retried)
     }
+}
+
+/// Make a stopped or waiting change due at `now` with its attempts back to 0 and its error and pause gone, unless it is
+/// being sent. A Finder upload whose give-up presented its file as `error` presents it `uploading` again.
+pub(super) fn send_again_conn(conn: &Connection, op_id: &str, now: i64) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE operation_queue
+         SET attempts = 0, next_retry_at = ?2, last_error = NULL, last_error_class = NULL, paused_reason = NULL,
+             updated_at = ?2
+         WHERE op_id = ?1 AND claim_id IS NULL",
+        params![op_id, now],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let finder_file: Option<Option<String>> = conn
+        .query_row(
+            "SELECT file_id FROM operation_queue
+             WHERE op_id = ?1 AND write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')",
+            params![op_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(Some(file_id)) = finder_file
+        && conn.execute(
+            "UPDATE files SET status = 'uploading' WHERE file_id = ?1 AND status = 'error'",
+            params![file_id],
+        )? == 1
+    {
+        record_file_change_conn(&conn, &file_id, FpChangeKind::Modified, None)?;
+    }
+    Ok(true)
 }

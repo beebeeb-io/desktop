@@ -5,6 +5,17 @@ use super::*;
 /// Re-encrypts a queued op's metadata for the server id.
 type RekeyFn<'a, E> = dyn Fn(&PendingOperation, &str) -> std::result::Result<Option<String>, E> + 'a;
 
+/// What a pending Windows rename of a file vacated ([`StateDb::pending_local_rename_vacated`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacatedPlace {
+    /// The row's path before the rename, as stored.
+    pub path: String,
+    /// Where the entry was in the sync folder.
+    pub on_disk: String,
+    /// The entry was not at the row's place then: its line said so.
+    pub had_line: bool,
+}
+
 impl StateDb {
     /// The held write of `file_id` (`files.held_*`): its write and base, and, once its upload landed, the version it
     /// became (§8.6.2: written only for that write). `None`: the row holds no write, or there is no row.
@@ -262,6 +273,8 @@ impl StateDb {
         let parent_id = accept.parent_id.map(str::to_string);
         // A modify's record, for the upload's metadata step, of whether it moved the file.
         let mut parent_changed: Option<bool> = None;
+        // The same for the file's name (audit S12): `false` publishes the name the server has by then.
+        let mut name_changed = false;
         // P1-2: the parent such a move vacated. The row is already at the destination
         // by the time the upload runs, so the A19 guard cannot read it back from the DB.
         let mut vacated_parent: Option<String> = None;
@@ -328,6 +341,10 @@ impl StateDb {
                 // P2-3: a save that follows a queued save which moved the file
                 // sends that move too; the source it recorded travels with it.
                 let (queued_moved, queued_vacated) = queued_save_move_conn(&tx, accept.file_id)?;
+                name_changed = accept
+                    .target_path
+                    .is_some_and(|target| path_leaf(target) != path_leaf(&entry.path))
+                    || queued_save_rename_conn(&tx, accept.file_id)?;
                 if !moved && queued_moved {
                     vacated_parent = queued_vacated;
                 }
@@ -365,6 +382,7 @@ impl StateDb {
                 let mut metadata: serde_json::Value = serde_json::from_str(accept.metadata_json)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
                 metadata["parent_changed"] = serde_json::json!(changed);
+                metadata["name_changed"] = serde_json::json!(name_changed);
                 if let Some(vacated) = &vacated_parent {
                     metadata["vacated_parent_id"] = serde_json::json!(vacated);
                 }
@@ -537,7 +555,27 @@ impl StateDb {
         // The row and contract. The row's status, size and mtime are settled below, after
         // the chain step, because that step can park a later write (spec §9.1–§9.2).
         let existing_row = get_file_conn(&tx, local.as_str())?;
-        let keep_place = renamed_since && existing_row.is_some();
+        // Audit S12: the row says where the file is now, also after a rename or move made elsewhere that the pull took
+        // in; the op says where it was when it was queued. Only a rename or move of the op's own is written from the
+        // op. An accept wrote its save's name and folder to the row already, and says so (`name_changed`); a Finder
+        // create, and a save accepted by an older version, write theirs as before.
+        let op_metadata: Option<serde_json::Value> = tx
+            .query_row(
+                "SELECT metadata_json FROM operation_queue WHERE op_id = ?1",
+                params![input.op_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let recorded = |field: &str| op_metadata.as_ref().and_then(|metadata| metadata[field].as_bool());
+        let op_brings_its_place = if input.write_id.is_some() {
+            recorded("name_changed").is_none()
+        } else {
+            recorded("name_changed") == Some(true) || recorded("parent_changed") == Some(true)
+        };
+        let keep_place =
+            (renamed_since || !op_brings_its_place) && existing_row.as_ref().is_some_and(|row| !row.path.is_empty());
         let mut entry = existing_row.unwrap_or_else(|| FileEntry {
             file_id: server.as_str().to_string(),
             path: input.target_path.unwrap_or(server.as_str()).to_string(),
@@ -550,7 +588,11 @@ impl StateDb {
             item_kind: ItemKind::File,
         });
         entry.file_id = server.as_str().to_string();
-        let kept_path = keep_place.then(|| entry.path.clone());
+        // Where the file is on disk (its folder may still wait to be moved): what is left to do there acts on that.
+        let kept_path = match keep_place && input.write_id.is_none() {
+            true => Some(super::moved_places::disk_path_conn(&tx, local.as_str(), &entry.path)?),
+            false => None,
+        };
         if let Some(target_path) = input.target_path.filter(|_| !later_save && !keep_place) {
             // §7.2 (final review): a Finder landing, the id swap included, writes the full
             // relative path under its parent, never the op's name alone. Other landings write
@@ -575,7 +617,9 @@ impl StateDb {
             None if input.write_id.is_some() => contract.content_type.take(),
             landed_type => landed_type,
         };
-        if !later_save && !keep_place {
+        // A kept row in a folder that never learned which one takes the op's.
+        let learns_its_folder = keep_place && contract.parent_id.is_none() && entry.path.trim_matches('/').contains('/');
+        if (!later_save && !keep_place) || learns_its_folder {
             contract.parent_id = input.parent_id.map(str::to_string);
         }
         contract.current_version = input.produced_version;
@@ -690,6 +734,7 @@ impl StateDb {
                 }
             }
             super::place_writes::move_place_write_conn(&tx, local.as_str(), server.as_str())?;
+            super::moved_places::move_place_id_conn(&tx, local.as_str(), server.as_str())?;
             delete_file_conn(&tx, local.as_str())?;
         }
         // §9.1–§9.2: read after the rekey loop, which can park a successor.
@@ -797,7 +842,7 @@ impl StateDb {
         }
         // Windows: the journal takes over the op's local finalization in the same commit, so a
         // failure here rolls the whole landing back and the op is retried.
-        // Task 2204 S0.2 (review-128 F4): a renamed file is finalized where it is now.
+        // Task 2204 S0.2 (review-128 F4): a renamed file, or one whose folder was moved, is finalized where it is now.
         if let Some(finalization) = input.finalization {
             match kept_path {
                 Some(path) => insert_upload_finalization_conn(
@@ -813,16 +858,22 @@ impl StateDb {
         tx.commit()?;
         Ok(Some(outcome))
     }
-    /// Task 2204 S0.1: a Windows rename or move of a FILE, queued with its row moved to
-    /// `new_path` (and `new_parent_id`) in the same transaction, so no path-keyed decision sees
+    /// Task 2204 S0.1: a Windows rename or move of a file, or (0.9.4) of a folder with everything below it, queued
+    /// with its row moved to `new_path` (and `new_parent_id`) in the same transaction, so no path-keyed decision sees
     /// the old path for it again. `op` carries `metadata.local_rename`, which holds the row
-    /// against stale landings and pulls until it is sent.
+    /// against stale landings and pulls until it is sent. What was written down with a path in the folder (the place a
+    /// waiting rename in it left, an entry that is not at its row's place) goes with it.
+    ///
+    /// `entry_at`: where the entry is when that is not `new_path` (its folder and its name there, or no folder and its
+    /// whole path): only the name or only the folder was changed here, and what was changed elsewhere is not done on
+    /// this PC yet. Its line says so then, due once the op is: a program that is saving deletes it before that.
     pub fn enqueue_local_rename(
         &self,
         op: &PendingOperation,
         file_id: &str,
         new_path: &str,
         new_parent_id: Option<&str>,
+        entry_at: Option<&(Option<String>, String)>,
     ) -> Result<FinderEnqueue> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -830,16 +881,40 @@ impl StateDb {
             return Ok(FinderEnqueue::AcceptsClosed);
         }
         insert_operation_conn(&tx, op)?;
-        tx.execute(
-            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1 AND item_kind = 'file'",
-            params![file_id, new_path, new_parent_id],
-        )?;
-        // A queued hydrate writes where the file is now, never over a new file at the old name.
-        tx.execute(
-            "UPDATE operation_queue SET target_path = ?2
-             WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL",
-            params![file_id, new_path],
-        )?;
+        // Read here, not by the caller: what is in a folder follows from where its row is now.
+        if let Some(row) = get_file_conn(&tx, file_id)? {
+            let was_at = super::moved_places::disk_path_conn(&tx, file_id, &row.path)?;
+            move_row_with_entry_conn(&tx, file_id, &row.path, new_path, new_parent_id)?;
+            match entry_at {
+                Some((folder, name)) => entry_is_at_conn(&tx, file_id, folder.as_deref(), name, op.next_retry_at)?,
+                None => super::moved_places::forget_place_conn(&tx, file_id)?,
+            }
+            if row.is_dir() {
+                tx.execute(
+                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
+                         ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
+                     WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+                       AND CASE WHEN json_valid(metadata_json)
+                                THEN json_extract(metadata_json, '$.local_rename') = 1
+                                     AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
+                                         = ?1 || '/' END",
+                    params![row.path.trim_matches('/'), new_path.trim_matches('/'), op.op_id],
+                )?;
+                let is_at = super::moved_places::disk_path_conn(&tx, file_id, new_path)?;
+                super::moved_places::move_whole_paths_conn(&tx, &was_at, &is_at)?;
+                // The lines waiting renames would write again, when they hold a whole path.
+                tx.execute(
+                    "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_line.name',
+                         ?2 || substr(json_extract(metadata_json, '$.vacated_line.name'), length(?1) + 1))
+                     WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+                       AND CASE WHEN json_valid(metadata_json)
+                                THEN json_extract(metadata_json, '$.vacated_line.parent_id') IS NULL
+                                     AND substr(json_extract(metadata_json, '$.vacated_line.name'), 1, length(?1) + 1)
+                                         = ?1 || '/' END",
+                    params![was_at.trim_matches('/'), is_at.trim_matches('/'), op.op_id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }
@@ -848,6 +923,9 @@ impl StateDb {
     /// `new_parent_id`, and the change logged for the working set, all in ONE transaction, so the list shows the row at
     /// once and Finder is told. A file's op carries `metadata.local_rename`, which holds the row against a stale pull
     /// until the op is sent. `old_path` is the path as the row stores it.
+    ///
+    /// On Windows (a name it allows no file for, or one the entry still has) the entry did not go along: its line stays
+    /// or the trigger writes it, and the mover brings the entry over. No line stays for a place that can have no entry.
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub fn enqueue_app_rename(
         &self,
@@ -868,24 +946,10 @@ impl StateDb {
             .optional()?
             .flatten();
         insert_operation_conn(&tx, op)?;
-        tx.execute(
-            "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
-            params![file_id, new_path, new_parent_id],
-        )?;
-        // A folder's descendants keep their folder: only the leading part of their path changes. Both stored forms
-        // ("/Docs/a.txt" and "Docs/a.txt") exist (`idx_files_trimmed_path`), so the match is on the trimmed path and
-        // each row is rebuilt in its own form.
-        let (old_trim, new_trim) = (old_path.trim_matches('/'), new_path.trim_matches('/'));
-        tx.execute(
-            "UPDATE files SET path = (CASE WHEN substr(path, 1, 1) = '/' THEN '/' ELSE '' END)
-                                     || ?3 || substr(TRIM(path, '/'), length(?2) + 1)
-             WHERE file_id IN (WITH RECURSIVE d(id) AS (
-                      SELECT file_id FROM files WHERE parent_id = ?1
-                      UNION SELECT f.file_id FROM files f JOIN d ON f.parent_id = d.id)
-                  SELECT id FROM d)
-               AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
-            params![file_id, old_trim, new_trim],
-        )?;
+        move_row_with_entry_conn(&tx, file_id, old_path, new_path, new_parent_id)?;
+        if !crate::stored_path::has_place_on_windows(&super::moved_places::disk_path_conn(&tx, file_id, new_path)?) {
+            super::moved_places::forget_place_conn(&tx, file_id)?;
+        }
         let kind = if old_parent.as_deref() == new_parent_id {
             FpChangeKind::Modified
         } else {
@@ -909,9 +973,11 @@ impl StateDb {
     /// for the words the window already has for a change that was not sent. The row goes back only while it is still
     /// where this op put it (its parent and the name it ends in are the op's): a later rename of the item is the
     /// person's, and is left alone, though this op, which will not be sent as it was, holds nothing either way.
-    /// `true`: the row was put back. A Windows rename is never put back by this (its file is renamed on disk); the
-    /// caller is the Mac's.
-    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
+    /// `true`: the row was put back. On Windows the entry then has a line, and is moved back to its row's place.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test, feature = "test-support")),
+        allow(dead_code)
+    )]
     pub fn revert_app_rename(&self, op: &PendingOperation) -> Result<bool> {
         let Some(file_id) = op.file_id.as_deref() else {
             return Ok(false);
@@ -966,6 +1032,21 @@ impl StateDb {
                AND substr(TRIM(path, '/'), 1, length(?2) + 1) = ?2 || '/'",
             params![file_id, current_trim, vacated_trim],
         )?;
+        // And so do the places waiting renames in the folder left in the account, as `enqueue_local_rename` gave them the
+        // new name. Not where entries are on disk: the folder's still has that name until the mover was there.
+        if super::files::RENAME_HOLDS_THE_NAME_ONLY {
+            tx.execute(
+                "UPDATE operation_queue SET metadata_json = json_set(metadata_json, '$.vacated_path',
+                     ?2 || substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), length(?1) + 1))
+                 WHERE kind IN ('rename_file', 'move_file') AND op_id != ?3
+                   AND EXISTS (SELECT 1 FROM files WHERE file_id = ?4 AND item_kind = 'folder')
+                   AND CASE WHEN json_valid(metadata_json)
+                            THEN json_extract(metadata_json, '$.local_rename') = 1
+                                 AND substr(TRIM(json_extract(metadata_json, '$.vacated_path'), '/'), 1, length(?1) + 1)
+                                     = ?1 || '/' END",
+                params![current_trim, vacated_trim, op.op_id, file_id],
+            )?;
+        }
         let kind = if current_parent.as_deref() == vacated_parent {
             FpChangeKind::Modified
         } else {
@@ -1020,6 +1101,21 @@ impl StateDb {
         .query_map(params![file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()
     }
+    /// 0.9.4: the live folders the account has in the folder `file_id`, at any depth.
+    pub fn live_folders_inside(&self, file_id: &str) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        // By `idx_files_parent_id` alone, one folder at a time.
+        conn.prepare_cached(
+            "WITH RECURSIVE inside(id) AS (
+                 SELECT file_id FROM files WHERE parent_id = ?1 AND +item_kind = 'folder' AND +status != 'trashing'
+                 UNION
+                 SELECT f.file_id FROM inside CROSS JOIN files AS f ON f.parent_id = inside.id
+                  WHERE +f.item_kind = 'folder' AND +f.status != 'trashing')
+             SELECT id FROM inside",
+        )?
+        .query_map(params![file_id], |r| r.get(0))?
+        .collect()
+    }
     /// 0.9.3: the queued renames of `file_id` that moved no row (made in a folder renamed here and not pulled yet), oldest
     /// first: the op and the name it gives.
     pub fn queued_plain_renames(&self, file_id: &str) -> Result<Vec<(String, String)>> {
@@ -1069,62 +1165,146 @@ impl StateDb {
             |r| r.get(0),
         )
     }
-    /// The path this file's pending Windows rename vacated, if one is still waiting to be sent. Of several, the newest:
+    /// [`Self::is_vacated_by_pending_rename`] for a rename of an item whose entry was not at its row's place: whether its
+    /// entry was at `disk` in the sync folder (`vacated_line` in the op).
+    pub fn is_old_place_vacated_by_pending_rename(&self, disk: &str) -> Result<bool> {
+        let disk = disk.trim_matches('/');
+        // The name can have more than one part (the folder it was in is purged): the end of `disk`, compared whole below.
+        let places: Vec<(Option<String>, String)> = {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            conn.prepare_cached(&format!(
+                "SELECT json_extract(metadata_json, '$.vacated_line.parent_id'),
+                        json_extract(metadata_json, '$.vacated_line.name')
+                 FROM operation_queue WHERE {PENDING_LOCAL_RENAME_SQL}
+                   AND CASE WHEN json_valid(metadata_json)
+                            THEN json_extract(metadata_json, '$.vacated_line.name') = ?1
+                              OR substr(?1, -(length(json_extract(metadata_json, '$.vacated_line.name')) + 1))
+                                 = '/' || json_extract(metadata_json, '$.vacated_line.name') END"
+            ))?
+            .query_map(params![disk], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?
+        };
+        for (folder, name) in places {
+            if self.line_on_disk(folder.as_deref(), &name)?.as_deref() == Some(disk) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Where a line of `name` in `folder` (`None`: `name` is the whole path) points now. `None`: that folder is gone.
+    fn line_on_disk(&self, folder: Option<&str>, name: &str) -> Result<Option<String>> {
+        let Some(folder) = folder else {
+            return Ok(Some(name.to_string()));
+        };
+        // A folder made here can have the server's id since.
+        let folder = self.resolve_alias(folder)?.unwrap_or_else(|| folder.to_string());
+        let Some(row) = self.get_file(&folder)? else {
+            return Ok(None);
+        };
+        Ok(Some(format!("{}/{name}", self.disk_path_of(&folder, &row.path)?.trim_matches('/'))))
+    }
+    /// What this file's pending Windows rename vacated, if one is still waiting to be sent. Of several, the newest:
     /// the one a program's save just made.
-    pub fn pending_local_rename_vacated(&self, file_id: &str) -> Result<Option<String>> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            &format!(
-                "SELECT json_extract(metadata_json, '$.vacated_path') FROM operation_queue
-                 WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1
-                 ORDER BY rowid DESC LIMIT 1"
-            ),
-            params![file_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map(Option::flatten)
+    pub fn pending_local_rename_vacated(&self, file_id: &str) -> Result<Option<VacatedPlace>> {
+        let vacated: Option<(Option<String>, Option<String>, Option<String>)> = {
+            let conn = self.0.lock().expect("state_db mutex poisoned");
+            conn.query_row(
+                &format!(
+                    "SELECT json_extract(metadata_json, '$.vacated_path'),
+                            json_extract(metadata_json, '$.vacated_line.parent_id'),
+                            json_extract(metadata_json, '$.vacated_line.name') FROM operation_queue
+                     WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1
+                     ORDER BY rowid DESC LIMIT 1"
+                ),
+                params![file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        };
+        let Some((Some(path), folder, name)) = vacated else {
+            return Ok(None);
+        };
+        let on_disk = match &name {
+            Some(name) => self.line_on_disk(folder.as_deref(), name)?,
+            // The rename holds the row's path; the new bytes are where that is on disk.
+            None => Some(self.disk_path_at(&path)?),
+        };
+        Ok(on_disk.map(|on_disk| VacatedPlace {
+            path,
+            on_disk,
+            had_line: name.is_some(),
+        }))
     }
     /// Task 2204 S0.4: a safe save (Excel, a backup rename): the original was renamed away, a
     /// new file took its name, and the renamed one is now deleted. In one transaction, and only
     /// while the rename is still unsent and no other live row is at `vacated` (a manual swap,
     /// review-128 F3), the rename is cancelled and the row goes back to `vacated`, so the new
     /// bytes are an edit of the original. `false`: nothing changed; the delete is a delete.
+    ///
+    /// 0.9.4: the new bytes are where the entry was. That was not the row's place when the op recorded a line, which is
+    /// written again: another item can have the row's path then, as it could before the rename, and the caller looked at
+    /// the entry's own place. Nor is it when the item was moved elsewhere since: a rename holds only the name, so the row
+    /// is in another folder and stays there.
     pub fn fold_local_rename(&self, file_id: &str, vacated: &str) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let op: Option<(String, Option<String>)> = tx
+        type Op = (String, Option<String>, Option<String>, Option<String>, bool);
+        let op: Option<Op> = tx
             .query_row(
                 &format!(
-                    "SELECT op_id, json_extract(metadata_json, '$.vacated_parent_id') FROM operation_queue
+                    "SELECT op_id, json_extract(metadata_json, '$.vacated_parent_id'),
+                            json_extract(metadata_json, '$.vacated_line.parent_id'),
+                            json_extract(metadata_json, '$.vacated_line.name'), kind = 'rename_file' FROM operation_queue
                      WHERE {PENDING_LOCAL_RENAME_SQL} AND attempts = 0 AND file_id = ?1
-                       AND json_extract(metadata_json, '$.vacated_path') = ?2 LIMIT 1"
+                       AND json_extract(metadata_json, '$.vacated_path') = ?2 ORDER BY rowid DESC LIMIT 1"
                 ),
                 params![file_id, vacated],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((op_id, vacated_parent_id)) = op else {
+        let (Some((op_id, vacated_parent_id, line_folder, line_name, name_only)), Some(row)) =
+            (op, get_file_conn(&tx, file_id)?)
+        else {
             return Ok(false);
         };
-        let taken: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE path IN (?1, ?2) AND file_id != ?3 AND status != 'trashing')",
-            params![vacated, toggled_slash(vacated), file_id],
-            |r| r.get(0),
-        )?;
+        let folder = |path: &str| path.trim_matches('/').rsplit_once('/').map_or("", |(above, _)| above).to_string();
+        let mut line = line_name.map(|name| (line_folder, name));
+        let (mut path, mut parent_id) = (vacated.to_string(), vacated_parent_id);
+        if name_only && row.parent_id != parent_id && folder(&row.path) != folder(vacated) {
+            line = line.or_else(|| {
+                let was = if parent_id.is_some() { path_leaf(vacated) } else { vacated.trim_matches('/') };
+                Some((parent_id.clone(), was.to_string()))
+            });
+            path = match folder(&row.path).as_str() {
+                "" => path_leaf(vacated).to_string(),
+                above => format!("{above}/{}", path_leaf(vacated)),
+            };
+            parent_id = row.parent_id;
+        }
+        let taken: bool = line.is_none()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE path IN (?1, ?2) AND file_id != ?3 AND status != 'trashing')",
+                params![vacated, toggled_slash(vacated), file_id],
+                |r| r.get(0),
+            )?;
         if taken {
             return Ok(false);
         }
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
         tx.execute(
             "UPDATE files SET path = ?2, parent_id = ?3 WHERE file_id = ?1",
-            params![file_id, vacated, vacated_parent_id],
+            params![file_id, path, parent_id],
         )?;
         tx.execute(
             "UPDATE operation_queue SET target_path = ?2
              WHERE file_id = ?1 AND kind = 'hydrate_file' AND target_path IS NOT NULL",
-            params![file_id, vacated],
+            params![file_id, path],
         )?;
+        match line {
+            Some((folder, name)) => entry_is_at_conn(&tx, file_id, folder.as_deref(), &name, 0)?,
+            // The new bytes are at `vacated`, where the row is again: no line for the entry that is gone.
+            None => super::moved_places::forget_place_conn(&tx, file_id)?,
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -1132,26 +1312,43 @@ impl StateDb {
     /// row, a delete, and the watcher's and non-macOS writes) is queued in one `BEGIN IMMEDIATE` transaction that reads
     /// the sign-out's fence first, as `accept_finder_write` does for a save. A closed fence writes nothing.
     /// Engine-internal enqueues (`enqueue_operation`: pins, hydrates, restores) never read it.
-    pub fn enqueue_finder_change(
-        &self,
-        op: &PendingOperation,
-        folder: Option<FinderFolderRow<'_>>,
-    ) -> Result<FinderEnqueue> {
+    ///
+    /// Audit L4: what the change does to its item's row (`row`) is in that transaction too, its change-log rows
+    /// included, so a crash leaves both or neither: never a row that waits for an op nobody queued.
+    pub fn enqueue_finder_change(&self, op: &PendingOperation, row: QueuedRow<'_>) -> Result<FinderEnqueue> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if finder_accepts_closed_conn(&tx)? {
             return Ok(FinderEnqueue::AcceptsClosed);
         }
-        if let Some(folder) = folder {
-            // `upsert_file_with_contract`'s two steps, in this transaction.
-            upsert_file_conn(&tx, folder.entry)?;
-            let mut contract = get_file_contract_state_conn(&tx, &folder.entry.file_id)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            contract.item_kind = ItemKind::Folder;
-            contract.parent_id = folder.parent_id.map(str::to_string);
-            set_file_contract_state_conn(&tx, &contract)?;
-        }
         insert_operation_conn(&tx, op)?;
+        let mut trashed_before = Vec::new();
+        match row {
+            QueuedRow::Unchanged => {}
+            QueuedRow::New { entry, parent_id } => {
+                // `upsert_file_with_contract`'s two steps, in this transaction.
+                upsert_file_conn(&tx, entry)?;
+                let mut contract =
+                    get_file_contract_state_conn(&tx, &entry.file_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                contract.item_kind = entry.item_kind.clone();
+                contract.parent_id = parent_id.map(str::to_string);
+                set_file_contract_state_conn(&tx, &contract)?;
+            }
+            QueuedRow::Written {
+                file_id,
+                size_bytes,
+                modified_at,
+            } => record_local_write_conn(&tx, file_id, size_bytes, modified_at)?,
+            QueuedRow::Trashed { file_id } => {
+                super::removals::mark_trashing_conn(&tx, file_id)?;
+            }
+            QueuedRow::TrashedWithContents { file_id } => {
+                trashed_before = super::trash_fold::trashed_inside_conn(&tx, file_id)?;
+                super::removals::mark_subtree_trashing_conn(&tx, file_id)?;
+            }
+        }
+        super::trash_fold::drop_trashes_inside_conn(&tx, op)?;
+        super::trash_fold::note_trashed_before_conn(&tx, op, trashed_before)?;
         tx.commit()?;
         Ok(FinderEnqueue::Queued)
     }

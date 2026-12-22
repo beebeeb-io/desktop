@@ -338,7 +338,7 @@ pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_
     let Ok(Some(row)) = db.get_file(file_id) else {
         return;
     };
-    let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
+    let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, file_id, &row.path) else {
         return;
     };
     let bound = match db.get_operation(op_id) {
@@ -548,9 +548,19 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
     if row.status == crate::state_db::FileStatus::Trashing {
         return;
     }
-    let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &row.path) else {
+    let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, file_id, &row.path) else {
         return;
     };
+    // Its entry was thrown away (at an old name, or with a folder) while the upload waited: once a full walk finds none
+    // either, it is only online and gets one again.
+    if row.status == crate::state_db::FileStatus::Local
+        && matches!(super::placeholders::platform_view(&place), crate::unknown_check::PlatformView::Missing)
+    {
+        if let Some(bridge) = super::bridge() {
+            bridge.note_missing_after_upload(file_id);
+        }
+        return;
+    }
     if place_holds_it {
         // What the engine placed is read back before it is taken for the version that landed.
         if matches!(
@@ -666,7 +676,7 @@ pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
     match db.list_own_placements() {
         Ok(placements) => {
             for (own, path) in placements {
-                if let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &path) {
+                if let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, &own.file_id, &path) {
                     verify(db, &own.file_id, &place);
                 }
             }
@@ -691,7 +701,8 @@ pub fn sweep(db: &StateDb, sync_root: &Path) -> Vec<(String, PathBuf)> {
         {
             continue;
         }
-        let Ok(place) = crate::engine_bridge::local_file_path_under_sync_root(sync_root, &dead.path) else {
+        let Ok(place) = crate::engine_bridge::try_entry_place(db, sync_root, &dead.write.file_id, &dead.path)
+        else {
             continue;
         };
         let reverted = revert(db, &dead, &place);

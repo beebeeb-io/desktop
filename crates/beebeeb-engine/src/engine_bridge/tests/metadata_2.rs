@@ -92,13 +92,11 @@ async fn a_finder_move_to_the_top_level_sends_null_and_ends_at_the_top_level() {
     );
 }
 
-/// Spec §7.2 (final review): the watcher's rename tells "the root" from "not found". A file in
-/// a folder, renamed under a directory with no folder row (a stale path after a folder
-/// rename, a scan that has not written the folder yet, a database error), queues a rename
-/// that leaves the parent alone: its `PATCH` has no `parent_id` key. Before, the miss read
-/// as the root, and the move rule sent the file to the top level.
+/// Spec §7.2 (final review): the watcher's rename tells "the root" from "not found". A file moved into a directory
+/// that is no folder of the account yet, and cannot be made one (no file list yet), is not sent at all (0.9.4): never
+/// to the top level, and never under its new name in the old folder. A later pass sends it.
 #[tokio::test]
-async fn a_watcher_rename_under_an_unknown_folder_leaves_the_parent_alone() {
+async fn a_watcher_move_into_an_unknown_folder_waits_for_the_folder() {
     let dir = tempfile::tempdir().unwrap();
     let sync_root = dir.path().join("sync-root");
     std::fs::create_dir_all(sync_root.join("Docs")).unwrap();
@@ -107,6 +105,8 @@ async fn a_watcher_rename_under_an_unknown_folder_leaves_the_parent_alone() {
     let server = VersionedServerMock::start();
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), master_key);
     seed_row_in_folder(&bridge, &server, "dbfd72f1-a5db-5d18-ad12-79b2013dc0b8");
+    std::fs::write(sync_root.join("Unknown").join("renamed.txt"), b"notes").unwrap();
+    std::fs::write(sync_root.join("other.txt"), b"other").unwrap();
     crate::watcher::handle_rename(
         &bridge,
         &sync_root,
@@ -118,7 +118,7 @@ async fn a_watcher_rename_under_an_unknown_folder_leaves_the_parent_alone() {
         .db
         .list_operations_for_file("dbfd72f1-a5db-5d18-ad12-79b2013dc0b8")
         .unwrap();
-    assert_eq!(ops[0].kind, OperationKind::RenameFile, "a rename");
+    assert!(ops.is_empty(), "nothing is sent while its folder has no name");
     // The sync root itself is still the top level: a move there names it.
     server.seed_file("a964aa59-fb2d-5ac2-9dd1-e25d15b90188", 1);
     bridge
@@ -161,8 +161,8 @@ async fn a_watcher_rename_under_an_unknown_folder_leaves_the_parent_alone() {
     let state = server.finish();
     assert_eq!(
         patched_parents(&state, "dbfd72f1-a5db-5d18-ad12-79b2013dc0b8"),
-        vec![None],
-        "no parent_id key"
+        Vec::<Option<serde_json::Value>>::new(),
+        "not sent"
     );
     assert_eq!(
         patched_parents(&state, "a964aa59-fb2d-5ac2-9dd1-e25d15b90188"),

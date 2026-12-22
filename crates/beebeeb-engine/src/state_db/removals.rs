@@ -3,10 +3,10 @@
 use super::*;
 
 /// A `files` row as a [`PrunedRow`]: these columns, through [`pruned_row`].
-const PRUNED_ROW_COLUMNS: &str = "file_id, path, item_kind, local_hash,
+pub(super) const PRUNED_ROW_COLUMNS: &str = "file_id, path, item_kind, local_hash,
      CASE WHEN fetched_min_version > 0 THEN fetched_hash END, status = 'trashing'";
 
-fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
+pub(super) fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
     Ok(PrunedRow {
         file_id: row.get(0)?,
         path: row.get(1)?,
@@ -14,16 +14,28 @@ fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
         local_hash: row.get(3)?,
         fetched_hash: row.get(4)?,
         was_trashing: row.get(5)?,
+        disk: None,
     })
 }
 
+/// 0.9.4: say of each of `rows`, not deleted or marked yet, where its entry is ([`PrunedRow::disk`]).
+pub(super) fn with_places_conn(conn: &Connection, mut rows: Vec<PrunedRow>) -> rusqlite::Result<Vec<PrunedRow>> {
+    for row in &mut rows {
+        let disk = super::moved_places::disk_path_conn(conn, &row.file_id, &row.path)?;
+        row.disk = Some(disk).filter(|disk| disk.trim_matches('/') != row.path.trim_matches('/'));
+    }
+    Ok(rows)
+}
+
 fn pruned_row_conn(conn: &Connection, file_id: &str) -> rusqlite::Result<Option<PrunedRow>> {
-    conn.query_row(
-        &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
-        params![file_id],
-        pruned_row,
-    )
-    .optional()
+    let row = conn
+        .query_row(
+            &format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE file_id = ?1"),
+            params![file_id],
+            pruned_row,
+        )
+        .optional()?;
+    Ok(with_places_conn(conn, row.into_iter().collect())?.pop())
 }
 
 /// Everything in the folder `root`, deepest path first (children before parents), without `root` itself.
@@ -59,8 +71,99 @@ fn subtree_conn(conn: &Connection, root: &PrunedRow, own_tree: bool) -> rusqlite
                           AND trim(o.path, '/') = ?1)))
          ORDER BY length(path) DESC, path DESC"
     ))?;
-    stmt.query_map(params![root_path, root.file_id, own_tree], pruned_row)?
-        .collect()
+    let rows = stmt
+        .query_map(params![root_path, root.file_id, own_tree], pruned_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    with_places_conn(conn, rows)
+}
+
+/// Mark the row `file_id` `Trashing`, with its change-log row. `false`: it is already, or there is no such row. A no-op
+/// mints no change row (same contract as `set_status`).
+pub(super) fn mark_trashing_conn(conn: &Connection, file_id: &str) -> Result<bool> {
+    let marked = conn.execute(
+        "UPDATE files SET status = 'trashing' WHERE file_id = ?1 AND status != 'trashing'",
+        params![file_id],
+    )? == 1;
+    if marked {
+        record_file_change_conn(&conn, file_id, FpChangeKind::Modified, None)?;
+    }
+    Ok(marked)
+}
+
+/// [`StateDb::mark_subtree_trashing`] inside the caller's transaction.
+pub(super) fn mark_subtree_trashing_conn(conn: &Connection, file_id: &str) -> Result<Vec<PrunedRow>> {
+    // The row itself, plus (for a folder) everything in it (`subtree_conn`).
+    // Deepest-first ordering keeps the returned rows in the
+    // children-before-parent order the placeholder remover expects.
+    let Some(root) = pruned_row_conn(conn, file_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut marked: Vec<PrunedRow> = Vec::new();
+    if root.is_dir {
+        for d in subtree_conn(conn, &root, true)? {
+            if mark_trashing_conn(conn, &d.file_id)? {
+                marked.push(d);
+            }
+        }
+    }
+    if mark_trashing_conn(conn, &root.file_id)? {
+        marked.push(root);
+    }
+    Ok(marked)
+}
+
+/// `row` is live again, with its change-log row. `false`: it was not `Trashing`.
+fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
+    // Flip only Trashing rows: the restore must not touch live rows
+    // that happen to sit in the subtree (e.g. a child the local
+    // flow never parked), and a no-op must not mint a change row.
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM files WHERE file_id = ?1",
+            params![row.file_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    if status != FileStatus::Trashing.as_str() {
+        return Ok(false);
+    }
+    // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
+    conn.execute(
+        "UPDATE files SET status = CASE
+             WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
+                  AND EXISTS (SELECT 1 FROM operation_queue o
+                              WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
+                                AND o.write_id IS NULL AND o.origin != 'backup')
+             THEN ?3 ELSE ?1 END
+         WHERE file_id = ?2",
+        params![
+            FileStatus::CloudOnly.as_str(),
+            row.file_id,
+            FileStatus::Uploading.as_str()
+        ],
+    )?;
+    // Moved to the Trash again it is a new trash, not one of an older version.
+    conn.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
+    record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
+    Ok(true)
+}
+
+/// 0.9.4: the folder `file_id` did not go to the Trash after all: it and what went with it are live again, but for what
+/// has a trash of its own waiting.
+pub(super) fn untrash_folder_conn(conn: &Connection, file_id: &str) -> Result<()> {
+    let Some(root) = pruned_row_conn(conn, file_id)? else {
+        return Ok(());
+    };
+    let mut own_trash = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file')",
+    )?;
+    for row in subtree_conn(conn, &root, true)?.iter().chain(std::iter::once(&root)) {
+        if !own_trash.query_row(params![row.file_id], |r| r.get::<_, bool>(0))? {
+            flip_out_of_trash_conn(conn, row)?;
+        }
+    }
+    Ok(())
 }
 
 impl StateDb {
@@ -98,48 +201,7 @@ impl StateDb {
     pub fn mark_subtree_trashing(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        // The row itself, plus (for a folder) everything in it (`subtree_conn`).
-        // Deepest-first ordering keeps the returned rows in the
-        // children-before-parent order the placeholder remover expects.
-        let Some(root) = pruned_row_conn(&tx, file_id)? else {
-            tx.rollback()?;
-            return Ok(Vec::new());
-        };
-
-        let mut marked: Vec<PrunedRow> = Vec::new();
-        let mark = |tx: &rusqlite::Connection, row: &PrunedRow| -> Result<bool> {
-            // Flip only when it changes anything: a no-op flip must not mint
-            // a duplicate change row (same contract as `set_status`).
-            let status: String = tx
-                .query_row(
-                    "SELECT status FROM files WHERE file_id = ?1",
-                    params![row.file_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
-            if status == FileStatus::Trashing.as_str() {
-                return Ok(false);
-            }
-            tx.execute(
-                "UPDATE files SET status = ?1 WHERE file_id = ?2",
-                params![FileStatus::Trashing.as_str(), row.file_id],
-            )?;
-            record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
-            Ok(true)
-        };
-
-        if root.is_dir {
-            for d in subtree_conn(&tx, &root, true)? {
-                if mark(&tx, &d)? {
-                    marked.push(d);
-                }
-            }
-        }
-        if mark(&tx, &root)? {
-            marked.push(root);
-        }
+        let marked = mark_subtree_trashing_conn(&tx, file_id)?;
         tx.commit()?;
         Ok(marked)
     }
@@ -176,45 +238,10 @@ impl StateDb {
         };
 
         let mut flipped: Vec<PrunedRow> = Vec::new();
-        let flip = |tx: &rusqlite::Connection, row: &PrunedRow| -> Result<bool> {
-            // Flip only Trashing rows: the restore must not touch live rows
-            // that happen to sit in the subtree (e.g. a child the local
-            // flow never parked), and a no-op must not mint a change row.
-            let status: String = tx
-                .query_row(
-                    "SELECT status FROM files WHERE file_id = ?1",
-                    params![row.file_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
-            if status != FileStatus::Trashing.as_str() {
-                return Ok(false);
-            }
-            // 0.9.3: a new file that was not sent yet is an upload again, never an item that is only online.
-            tx.execute(
-                "UPDATE files SET status = CASE
-                     WHEN item_kind != 'folder' AND current_version <= 0 AND remote_updated_at <= 0
-                          AND EXISTS (SELECT 1 FROM operation_queue o
-                                      WHERE o.file_id = files.file_id AND o.kind IN ('upload_version', 'upload_file')
-                                        AND o.write_id IS NULL AND o.origin != 'backup')
-                     THEN ?3 ELSE ?1 END
-                 WHERE file_id = ?2",
-                params![
-                    FileStatus::CloudOnly.as_str(),
-                    row.file_id,
-                    FileStatus::Uploading.as_str()
-                ],
-            )?;
-            // Moved to the Trash again it is a new trash, not one of an older version.
-            tx.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
-            record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
-            Ok(true)
-        };
 
         if root.is_dir {
             for d in subtree_conn(&tx, &root, true)? {
-                if flip(&tx, &d)? {
+                if flip_out_of_trash_conn(&tx, &d)? {
                     flipped.push(d);
                 }
             }
@@ -241,7 +268,7 @@ impl StateDb {
             }
             tx.execute("UPDATE files SET parent_id = NULL WHERE file_id = ?1", params![root.file_id])?;
         }
-        if flip(&tx, &root)? {
+        if flip_out_of_trash_conn(&tx, &root)? {
             flipped.push(root);
         }
         if out_of_a_trashed_folder {
@@ -267,7 +294,8 @@ impl StateDb {
                AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = files.file_id)
              ORDER BY length(path) DESC, path DESC"
         ))?;
-        stmt.query_map([], pruned_row)?.collect()
+        let rows = stmt.query_map([], pruned_row)?.collect::<Result<Vec<_>>>()?;
+        with_places_conn(&conn, rows)
     }
     pub fn delete_file_subtree(&self, file_id: &str) -> Result<Vec<PrunedRow>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -512,7 +540,7 @@ impl StateDb {
             let mut stmt =
                 tx.prepare(&format!("SELECT {PRUNED_ROW_COLUMNS} FROM files WHERE parent_id = ?1 AND status != 'trashing'"))?;
             let rows = stmt.query_map(params![folder_id], pruned_row)?;
-            rows.collect::<Result<Vec<_>>>()?
+            with_places_conn(&tx, rows.collect::<Result<Vec<_>>>()?)?
         };
 
         if direct_children.is_empty() {
@@ -676,10 +704,8 @@ impl StateDb {
         let mut removed_ids: HashSet<String> = HashSet::new();
         let mut pruned: Vec<PrunedRow> = Vec::new();
 
-        for row in candidates {
-            if seen_file_ids.contains(&row.file_id) {
-                continue;
-            }
+        let absent = candidates.into_iter().filter(|row| !seen_file_ids.contains(&row.file_id)).collect();
+        for row in with_places_conn(&tx, absent)? {
             if !removed_ids.insert(row.file_id.clone()) {
                 continue; // already removed as a descendant of an earlier folder
             }

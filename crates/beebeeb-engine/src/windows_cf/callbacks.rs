@@ -1090,7 +1090,9 @@ fn resolve_size_with_path(
             let path_no_nul: Vec<u16> = path.iter().copied().take_while(|&c| c != 0).collect();
             Some(std::path::PathBuf::from(String::from_utf16_lossy(&path_no_nul)))
         }
-        None => db_placeholder_path(bridge, file_id),
+        // Another item's entry at the place is never given this one's size.
+        None => db_placeholder_path(bridge, file_id)
+            .filter(|place| crate::engine_bridge::is_items_own(bridge.db(), place, file_id)),
     };
 
     let Some(os_path) = os_path else {
@@ -1165,7 +1167,9 @@ pub(super) fn db_placeholder_path(
         }
     };
 
-    match crate::stored_path::path_under(&sync_root, &entry.path) {
+    // Where the entry is on disk, which can differ from the row's path (`state_db::moved_places`).
+    let rel = bridge.db().disk_path_of(file_id, &entry.path).ok()?;
+    match crate::stored_path::path_under(&sync_root, &rel) {
         Some(p) => Some(p),
         None => {
             tracing::warn!(file_id = %file_id, "size-resolve fallback: rejecting unsafe/empty relative path");
@@ -1437,7 +1441,8 @@ pub(super) fn rename_refusal(
     };
     let target_rel = sync_root
         .zip(target.as_deref())
-        .and_then(|(root, t)| crate::engine_bridge::relative_db_path(root, t));
+        .and_then(|(root, t)| crate::engine_bridge::relative_db_path(root, t))
+        .map(|rel| db.row_path_at_disk(&rel).unwrap_or(rel));
     crate::backup_protect::move_refusal(db, own, &rel, mutation, target_rel.as_deref())
 }
 
@@ -1455,10 +1460,12 @@ fn callback_rel_path(
     sync_root: Option<&std::path::Path>,
     info: &CF_CALLBACK_INFO,
 ) -> Option<String> {
-    if let Some(row) = file_id_of(info).and_then(|id| db.get_file(&id).ok().flatten()) {
+    let named = file_id_of(info).and_then(|id| crate::engine_bridge::item_id_of(db, &id).ok());
+    if let Some(row) = named.and_then(|id| db.get_file(&id).ok().flatten()) {
         return Some(row.path);
     }
-    crate::engine_bridge::relative_db_path(sync_root?, &notify_full_path(info)?)
+    let rel = crate::engine_bridge::relative_db_path(sync_root?, &notify_full_path(info)?)?;
+    Some(db.row_path_at_disk(&rel).unwrap_or(rel))
 }
 
 /// Answer a pre-operation delete or rename: `refused` answers `STATUS_CLOUD_FILE_ACCESS_DENIED`.
