@@ -1195,7 +1195,7 @@ pub(crate) fn guard_notice(ui: &Ui, t: &Theme) -> Option<El> {
 /// The window with the editor's frame: a text document (`doc`), or what is shown when the editor
 /// did not start (`None`, DW-1556).
 pub fn window(s: &State, cx: &mut Cx<State>, ui: &Ui, doc: Option<&WordDoc>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let keeping = match (doc, &ui.office.over) {
         (None, _) => Keeping::NoEditor,
         (Some(_), Some(super::office_over::Over::Conflict(_))) => Keeping::Conflict,

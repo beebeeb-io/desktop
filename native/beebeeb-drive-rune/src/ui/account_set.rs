@@ -534,6 +534,50 @@ pub fn dialog_with_enter(
     build(24.0, name, width, title, paragraph, extra, foot, enter, t)
 }
 
+/// [`dialog_enter`] as a Mac sheet (A-account-signout-unsaved): it hangs from the top of what it is laid over, and
+/// its buttons keep their own widths at the trailing edge, in the order given.
+pub fn sheet_enter(
+    name: &str,
+    width: f32,
+    title: &str,
+    words: &str,
+    foot: Vec<El>,
+    enter: Option<usize>,
+    t: &Theme,
+) -> El {
+    let text = col()
+        .key("dlg-h")
+        .w_full()
+        .gap(6.0)
+        .child(
+            kit::label("dlg-title", title, DIALOG_TITLE, t.text)
+                .role("heading")
+                .level(2)
+                .wrap()
+                .w_full(),
+        )
+        .child(kit::label("dlg-text-0", words, SUB, t.text_secondary).wrap().w_full());
+    let card = dialog::dialog(
+        Dialog {
+            head: Head::None,
+            body: vec![text],
+            body_top: Some(20.0),
+            foot: Foot::Row(foot),
+            enter,
+            attached: true,
+            ..Dialog::new("dlg", name, width)
+        },
+        t,
+    );
+    row()
+        .key("scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .justify_center()
+        .items_start()
+        .fill(crate::ui::settings_dialog::scrim_color(t))
+        .child(card)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build(
     side: f32,

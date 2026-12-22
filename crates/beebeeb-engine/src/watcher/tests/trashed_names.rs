@@ -109,8 +109,12 @@ impl Fixture {
         run_one_scan(&self.bridge, &self.root);
     }
 
+    /// Every queued op, in the order it was queued: also one that is not due while its new folder is still to be made.
     fn ops(&self) -> Vec<PendingOperation> {
-        self.db.list_due_operations(i64::MAX).unwrap()
+        let conn = rusqlite::Connection::open(self._temp.path().join("state.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT op_id FROM operation_queue ORDER BY rowid").unwrap();
+        let ids: Vec<String> = stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        ids.iter().map(|id| self.db.get_operation(id).unwrap().unwrap()).collect()
     }
 
     /// (kind, file id, parent id) of every queued op at `rel` (its target path).

@@ -138,7 +138,7 @@ fn task_2243_the_hold_summary_reads_an_index_not_the_held_operations() {
         ]
     );
     assert!(
-        reads <= 40,
+        reads <= 60, // of the hundreds the held operations take; the open reads the schema, which grows with it
         "the hold summary (the open and its reads) read {reads} pages from disk"
     );
 }

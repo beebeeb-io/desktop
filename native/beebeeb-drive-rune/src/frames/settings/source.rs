@@ -450,6 +450,13 @@ pub trait SettingsSource {
     /// version on offer, check its signature, and the moment it is verified stop sync, start the verified installer,
     /// and quit (`Pumped::restart`). Never an older version; nothing installs without this press.
     fn restart_to_update(&mut self);
+    /// Engine: asked before the unsaved-changes question. `true`: the update cannot be installed whatever is
+    /// answered, and the row now says why.
+    fn update_refused_before_asking(&mut self) -> bool {
+        false
+    }
+    /// Engine: the window did not quit for the update (`Pumped::restart`): it has unsaved changes to ask about.
+    fn update_held_back(&mut self) {}
     /// Engine: the account's notifications, newest first, grouped by day ("Today",
     /// "Yesterday", "3 Nov"). Empty: nothing to show.
     fn recent_alerts(&self) -> Vec<(String, Vec<RecentAlert>)>;

@@ -11,7 +11,8 @@ mod scenarios {
     use beebeeb_engine::app::SyncStart;
     use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
     use beebeeb_engine::state_db::{PendingOperation, StateDb};
-    use beebeeb_engine::test_api::{Handler, Request};
+    use beebeeb_engine::test_api::fake_account::{FakeAccount, account_handler};
+    use beebeeb_engine::test_api::{Handler, Reply, Request};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -81,12 +82,42 @@ mod scenarios {
         );
     }
 
+    /// The document's row with the version a download gets, as the server names it once a newer one was saved: the
+    /// app learns from it which version refused its save.
+    fn with_download_version(account: &FakeAccount, reply: Reply) -> Reply {
+        let mut row: serde_json::Value = serde_json::from_slice(&reply.body).expect("a row");
+        let (Some(frames), Some(object)) = (account.stored_frames(ID), row["current_object_version_id"].as_str()) else {
+            return reply;
+        };
+        // As the server builds it: from the stored chunks alone, each 28 bytes (nonce and tag) over its content.
+        let sizes: Vec<usize> = frames.iter().map(Vec::len).collect();
+        let wire: usize = sizes.iter().sum();
+        row["download_version"] = serde_json::json!({
+            "object_version_id": object,
+            "version_number": row["version_number"],
+            "chunk_count": sizes.len(),
+            "chunk_size_bytes": sizes[0] - 28,
+            "plaintext_size_bytes": wire - 28 * sizes.len(),
+            "ciphertext_size_bytes": wire,
+            "chunks": sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| serde_json::json!({ "index": index, "size_bytes": size }))
+                .collect::<Vec<_>>(),
+        });
+        Reply::ok(row)
+    }
+
     /// A running, synced engine with the document at version 1. `hold`: the upload's init waits while it is set.
     pub fn start() -> (common::Setup, Arc<AtomicBool>) {
         let hold = Arc::new(AtomicBool::new(false));
         let held = hold.clone();
-        let s = common::setup_with(move |inner, _, _| -> Handler {
+        let s = common::setup_with_account(move |account, _, _| -> Handler {
+            let inner = account_handler(account.clone());
             Arc::new(move |req: &Request| {
+                if req.method == "GET" && req.path == format!("/api/v1/files/{ID}") {
+                    return with_download_version(&account, inner(req));
+                }
                 if req.method == "POST" && req.path.starts_with("/api/v1/uploads/init") {
                     let until = Instant::now() + Duration::from_secs(30);
                     while held.load(Ordering::SeqCst) && Instant::now() < until {

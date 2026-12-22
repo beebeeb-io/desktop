@@ -48,6 +48,20 @@ pub(crate) struct Seen {
     downloads: Vec<crate::frames::files::keeping::Download>,
     notice: Option<crate::frames::files::protected::FolderNotice>,
     conflicts: Vec<crate::frames::files::actions_data::Conflict>,
+    /// The file of the open Version history or Details dialog, and its versions as they stand.
+    versions: Option<OpenVersions>,
+}
+
+/// A dialog's file id, its versions, and where their read stands.
+type OpenVersions = (String, Vec<crate::frames::files::actions_data::Version>, crate::frames::files::source::Read);
+
+/// The file whose versions the open dialog draws.
+fn versions_of(s: &State) -> Option<&crate::source::DriveItem> {
+    use crate::frames::files::dialogs::Dialog;
+    match &s.actions.dialog {
+        Some(Dialog::Versions(item) | Dialog::Details(item)) => Some(item),
+        _ => None,
+    }
 }
 
 impl Seen {
@@ -63,17 +77,22 @@ impl Seen {
             downloads: source.downloads(),
             notice: source.folder_notice(s.listing.folder.id.as_deref()),
             conflicts: if conflict_shown { source.conflicts() } else { Vec::new() },
+            versions: versions_of(s).map(|item| (item.id.clone(), source.versions(item), source.versions_state(item))),
         }
     }
 }
 
 /// At the end of every poll: whether what the views read from the engine moved since it was last compared.
 /// `drawing`: the poll already found something, so the view runs after it and reads the engine itself; what it
-/// reads is kept as seen. Otherwise it is read only after a ring (the engine rings after every change of it), so a
-/// frame without one costs a flag.
+/// reads is kept as seen. Otherwise it is read only after a ring (the engine rings after every change of it), or when
+/// the dialog that draws versions opened or closed (what was seen of an earlier opening says nothing about this one),
+/// so a frame without either costs a flag and that comparison.
 pub(crate) fn follow_engine(s: &mut State, drawing: bool) -> bool {
     let rang = RANG.swap(false, Ordering::AcqRel);
-    if !drawing && !rang && s.shell.seen.is_some() {
+    let same_dialog = |seen: &Seen| {
+        seen.versions.as_ref().map(|(id, ..)| id.as_str()) == versions_of(s).map(|item| item.id.as_str())
+    };
+    if !drawing && !rang && s.shell.seen.as_ref().is_some_and(same_dialog) {
         return false;
     }
     let now = Seen::of(s);

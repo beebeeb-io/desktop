@@ -355,7 +355,7 @@ impl EngineBridge {
         {
             let evicted = self
                 .db
-                .evict_unpinned_cache_until_under(policy.max_unpinned_cache_bytes, now_secs())?;
+                .evict_unpinned_cache_until_under(policy.max_unpinned_cache_bytes)?;
             #[cfg(target_os = "linux")]
             self.remove_linux_freedesktop_thumbnails_for_file_ids(&evicted);
             Ok(CacheCleanupOutcome {

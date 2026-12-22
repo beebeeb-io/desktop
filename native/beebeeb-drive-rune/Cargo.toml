@@ -116,6 +116,9 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-local-authentication = "0.3"
 block2 = "0.6"
+# The update's hand-over to the app's install service (`engine_host/settings/updates_mac.rs`): its `client`. Ours; its
+# `flate2` and `tar` are linked only into what it serves, which this app never calls.
+beebeeb-update-install = { path = "../beebeeb-update-install" }
 # The updater's https client (`net`) on macOS too (see `beebeeb-updater` above).
 beebeeb-updater = { path = "../../crates/beebeeb-updater", features = ["net"] }
 

@@ -68,8 +68,13 @@ fn a_chosen_folder_is_there_and_on_again_when_its_account_comes_back() {
         let pc = Pc::new();
         a_signed_out(&pc, &owner());
         let path = DesktopConfig::path_for(&TEST).unwrap();
+        // The folder itself is on this computer: one that is not reads as unavailable, never as on.
+        let on_disk = tempfile::tempdir().unwrap();
         DesktopConfig::update_at(&path, |config| {
-            config.backup_chosen_folders.push(chosen("Projects", &owner()));
+            config.backup_chosen_folders.push(crate::backup::sources::ChosenFolder {
+                path: on_disk.path().to_path_buf(),
+                ..chosen("Projects", &owner())
+            });
             config.known_folder_backup.push("custom:Projects".to_string());
             (true, ())
         })

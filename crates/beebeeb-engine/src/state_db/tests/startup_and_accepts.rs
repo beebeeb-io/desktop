@@ -635,8 +635,8 @@ fn a_finder_change_waiting_behind_the_close_queues_nothing() {
 #[test]
 fn the_fence_is_read_first_inside_the_transaction_that_queues() {
     let source: Vec<&str> = include_str!("../../state_db/landing.rs").lines().collect();
-    // Delta 3 of desktop#432: the accept's transaction is `accept_finder_write_after` (the queued write a modify may
-    // follow is checked in it); `accept_finder_write` is that same call for any, and nothing else.
+    // The accept's one transaction is `accept_finder_write_superseding` (the queued write a modify may follow is
+    // checked in it, and the refused saves it replaces are retired in it); the two others only hand over to it.
     let start = source
         .iter()
         .position(|line| line.trim_start().starts_with("pub fn accept_finder_write("))
@@ -656,7 +656,15 @@ fn the_fence_is_read_first_inside_the_transaction_that_queues() {
         ["self.accept_finder_write_after(accept, legacy_identifiers, &crate::write_token::ChainAfter::Any)"],
         "accept_finder_write only hands over to the fenced transaction"
     );
-    for definition in ["pub fn accept_finder_write_after(", "pub fn enqueue_finder_change("] {
+    let after = source.join("\n");
+    let after = &after[after.find("pub fn accept_finder_write_after(").expect("accept_finder_write_after")..];
+    let after = &after[after.find('{').unwrap()..after.find("\n    }").unwrap()];
+    assert!(
+        after.contains("self.accept_finder_write_superseding(accept, legacy_identifiers, chain, None)")
+            && !after.contains(".transaction"),
+        "accept_finder_write_after only hands over to the fenced transaction"
+    );
+    for definition in ["pub fn accept_finder_write_superseding(", "pub fn enqueue_finder_change("] {
         let start = source
             .iter()
             .position(|line| line.trim_start().starts_with(definition))

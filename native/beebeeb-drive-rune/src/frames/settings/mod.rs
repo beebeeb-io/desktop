@@ -356,7 +356,8 @@ impl SettingsUi {
         }
     }
 
-    /// The theme the window draws in: the person's choice, or the system's.
+    /// The theme the source holds: the person's choice, or the system's. Views ask `theme::dark`.
+    #[cfg(test)]
     pub fn dark(&self, system_dark: bool) -> bool {
         match self.source.theme() {
             ThemeChoice::System => system_dark,
@@ -428,6 +429,8 @@ impl SettingsUi {
             MenuKind::Theme => {
                 if let Some(theme) = ThemeChoice::ALL.get(index) {
                     self.source.set_theme(*theme);
+                    // Also for a source that keeps its choice to itself (the board's).
+                    crate::theme::set_choice(self.source.theme());
                 }
             }
             MenuKind::Channel => {
@@ -758,6 +761,20 @@ pub fn sync(s: &mut State) {
     }
 }
 
+/// The update's button: with something unsaved in the window it asks first (the one unsaved-changes question), and
+/// the answer presses on.
+pub(crate) fn press_update_asking(s: &mut State, press: source::Press) {
+    use crate::frames::viewers::unsaved_guard::{Then, ask, holds};
+    // Nothing typed is offered for dropping for an update that would be refused anyway.
+    if press != source::Press::Wait && holds(s) && s.settings.source.update_refused_before_asking() {
+        return;
+    }
+    if press != source::Press::Wait && ask(s, Then::Update) {
+        return;
+    }
+    s.settings.press_update(press);
+}
+
 /// How soon the window looks again while a settings source's answer is still out.
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -766,6 +783,7 @@ pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 /// the loop is woken again in `POLL_EVERY`, never otherwise. Never calls the engine, never waits.
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     crate::ui::settings_shell::report_depth(s);
+    crate::frames::viewers::unsaved_guard::publish(s);
     let pumped = s.settings.source.pump();
     // A refusal of Drive's panes (Keep, Free up space, Pause) is the same toast.
     // A toast about the account's notifications belongs to their two panes: one that lands after the person
@@ -800,7 +818,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         s.shell.start_sync();
     }
     if pumped.restart {
-        tx.quit();
+        // Unsaved changes ask first. Sync starts again meanwhile: the installer may give up before the answer.
+        if crate::frames::viewers::unsaved_guard::ask(s, crate::frames::viewers::unsaved_guard::Then::Quit) {
+            s.shell.start_sync();
+            s.settings.source.update_held_back();
+        } else {
+            tx.quit();
+        }
     }
     pumped.changed || toast.is_some() || said.is_some() || checked || pumped.start_sync || pumped.restart
 }
@@ -1003,7 +1027,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Keyboard as Windows has it: Tab visits every control, Space and Enter press the focused
     // one (Rune's default leaves Enter on a button to the default button, as macOS does).
     cx.web_focus();
-    let t = tokens::theme(ui.dark(cx.system_dark()));
+    let t = tokens::theme(crate::theme::dark(cx));
     let (pane_el, overlay) = match pane {
         Pane::General => general::pane(ui, &t),
         Pane::About => about::pane(ui, &t),

@@ -59,6 +59,12 @@ fn deleted_as(events: &mut Events, at: &Path) -> Option<String> {
     file_id
 }
 
+/// A delete or rename as Explorer's, by another process: Windows does not report the provider's own to it.
+fn elsewhere(verb: &str, paths: &[&Path]) {
+    let done = std::process::Command::new("cmd").args(["/d", "/c", verb]).args(paths).output().unwrap();
+    assert!(done.status.success(), "{verb}: {}", String::from_utf8_lossy(&done.stderr));
+}
+
 /// One test: the callback bridge and the event sender are the process's own.
 #[test]
 fn delete_and_rename_completions_name_the_item() {
@@ -85,24 +91,24 @@ fn delete_and_rename_completions_name_the_item() {
 
     // A file from the server.
     placeholders::create_placeholder(&root, "id-file", "a.txt", 5, 1_700_000_000, false).unwrap();
-    std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
+    elsewhere("move", &[&root.join("a.txt"), &root.join("b.txt")]);
     assert_eq!(renamed_as(&mut events, &root.join("b.txt")).as_deref(), Some("id-file"));
-    std::fs::remove_file(root.join("b.txt")).unwrap();
+    elsewhere("del", &[&root.join("b.txt")]);
     assert_eq!(deleted_as(&mut events, &root.join("b.txt")).as_deref(), Some("id-file"));
 
     // A file made on this PC, converted when it was queued.
     std::fs::write(root.join("mine.txt"), b"mine").unwrap();
     placeholders::convert_to_unsynced_placeholder(&root.join("mine.txt"), "id-mine").unwrap();
-    std::fs::rename(root.join("mine.txt"), root.join("mine2.txt")).unwrap();
+    elsewhere("move", &[&root.join("mine.txt"), &root.join("mine2.txt")]);
     assert_eq!(renamed_as(&mut events, &root.join("mine2.txt")).as_deref(), Some("id-mine"));
-    std::fs::remove_file(root.join("mine2.txt")).unwrap();
+    elsewhere("del", &[&root.join("mine2.txt")]);
     assert_eq!(deleted_as(&mut events, &root.join("mine2.txt")).as_deref(), Some("id-mine"));
 
     // A folder from the server.
     placeholders::create_placeholder(&root, "id-folder", "Docs", 0, 1_700_000_000, true).unwrap();
-    std::fs::rename(root.join("Docs"), root.join("Docs2")).unwrap();
+    elsewhere("move", &[&root.join("Docs"), &root.join("Docs2")]);
     assert_eq!(renamed_as(&mut events, &root.join("Docs2")).as_deref(), Some("id-folder"));
-    std::fs::remove_dir(root.join("Docs2")).unwrap();
+    elsewhere("rmdir", &[&root.join("Docs2")]);
     assert_eq!(deleted_as(&mut events, &root.join("Docs2")).as_deref(), Some("id-folder"));
 
     // A leftover folder with a leftover file and a new one in it becomes an ordinary folder; its contents stay.
@@ -122,8 +128,8 @@ fn delete_and_rename_completions_name_the_item() {
     // For the record, not a rule of this test: what a folder made on this PC raises.
     while events.try_recv().is_ok() {}
     std::fs::create_dir(root.join("Plain")).unwrap();
-    std::fs::rename(root.join("Plain"), root.join("Plain2")).unwrap();
-    std::fs::remove_dir(root.join("Plain2")).unwrap();
+    elsewhere("move", &[&root.join("Plain"), &root.join("Plain2")]);
+    elsewhere("rmdir", &[&root.join("Plain2")]);
     std::thread::sleep(Duration::from_secs(2));
     let mut plain = 0;
     while let Ok(event) = events.try_recv() {

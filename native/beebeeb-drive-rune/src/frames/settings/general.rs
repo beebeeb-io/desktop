@@ -277,7 +277,7 @@ fn update_card(version: &str, press: Press, says: Option<&str>, t: &Theme) -> El
     action = if press == Press::Wait {
         action.disabled(true).focusable(false)
     } else {
-        action.on_press(move |s: &mut State| s.settings.press_update(press))
+        action.on_press(move |s: &mut State| super::press_update_asking(s, press))
     };
     let symbol = if failed {
         el().key("summary-update-symbol")

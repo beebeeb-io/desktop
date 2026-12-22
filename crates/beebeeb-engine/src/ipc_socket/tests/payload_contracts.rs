@@ -259,6 +259,31 @@ fn an_op_echo_leaves_the_content_version_unchanged() {
     }
 }
 
+/// After the storage limit evicts a file, Finder's payload says "not downloaded" (the status, which the metadata
+/// version carries) with the file's own date and the same content version: nothing to re-read as changed content.
+#[test]
+fn an_eviction_changes_the_status_and_neither_the_date_nor_the_content_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let entry = live_file_entry(FileStatus::Local);
+    db.upsert_file(&entry).unwrap();
+    db.set_file_contract_state(&live_contract()).unwrap();
+    db.mark_cached(&entry.file_id, "/cache/report", entry.size_bytes, 30)
+        .unwrap();
+    let before = file_entry_payload_for_db(&db, &entry, FP_ROOT_APPLE);
+
+    let evicted = db.evict_unpinned_cache_until_under(0).unwrap();
+    assert_eq!(evicted, vec![entry.file_id.clone()]);
+    let row = db.get_file(&entry.file_id).unwrap().unwrap();
+    let after = file_entry_payload_for_db(&db, &row, FP_ROOT_APPLE);
+
+    assert_eq!(after.status, "cloud_only");
+    assert_eq!(after.modified_at, before.modified_at);
+    assert_eq!(after.content_version, before.content_version);
+    assert_eq!(after.version_identifier, before.version_identifier);
+    assert_ne!(after.metadata_version, before.metadata_version);
+}
+
 #[test]
 fn the_payload_without_a_contract_carries_no_base_version() {
     let (entry, _) = uploaded_row();

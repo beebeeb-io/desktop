@@ -12,6 +12,7 @@
 //! Every answer of the engine is applied only by the wait it answers ([`Ui::apply_sign_up`]:
 //! each arm has a guard), as in `mod.rs` and `steps.rs`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{SecretCopy, TextEdit, Tx};
@@ -20,6 +21,7 @@ use super::create_source::{
     CodeProblem, CodeSent, CreateProblem, PasswordProblem, PasswordVerdict, SendProblem, SignUpEvent,
 };
 use super::source::NextAfterSignIn;
+use crate::shell::platform::{KeySheet, PrintAnswer, PrintJob};
 use super::{Intent, Screen, Ui, EMAIL_KEY, FIRST_BUTTON_KEY, PASSWORD_KEY, TITLE_KEY};
 
 /// The email code's field.
@@ -79,6 +81,16 @@ pub enum EmailProblem {
     Send(SendProblem),
 }
 
+/// The key sheet's print panel while it is up. Dropping it (sign-up reset, the master key left, a lock) stops the
+/// job: the words are wiped and the panel closes.
+pub(super) struct Printing(Arc<PrintJob>);
+
+impl Drop for Printing {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 pub struct Create {
     /// The digits from the email: a secure field, shown as typed.
     pub code: TextEdit,
@@ -110,6 +122,10 @@ pub struct Create {
     not_recorded: bool,
     creating: bool,
     create_problem: Option<CreateProblem>,
+    /// Print was pressed and its panel has not closed yet.
+    pub(super) print: Option<Printing>,
+    /// The print panel could not open: the step says so.
+    print_failed: bool,
     pub(super) pictured: Option<Pictured>,
 }
 
@@ -140,6 +156,8 @@ impl Create {
             creating: false,
             create_problem: None,
             not_recorded: false,
+            print: None,
+            print_failed: false,
             pictured: None,
         }
     }
@@ -590,7 +608,47 @@ impl Ui {
         }
     }
 
+    /// Print: the job the shell hands the platform's panel. `None` when the words are not showing, or while a panel
+    /// is already up. It does not tick "saved".
+    pub fn begin_print(&mut self) -> Option<Arc<PrintJob>> {
+        if self.create.print.is_some() {
+            return None;
+        }
+        let words = self.phrase_text()?;
+        let date = chrono::Local::now().format("%-d %B %Y").to_string();
+        let job = PrintJob::new(KeySheet::new(words, self.email.text.trim().to_string(), date));
+        self.create.print = Some(Printing(job.clone()));
+        self.create.print_failed = false;
+        Some(job)
+    }
+
+    /// The panel goes and its words are wiped (the app locked or is quitting). Nothing else changes.
+    pub fn end_print(&mut self) {
+        self.create.print = None;
+    }
+
+    /// What the shell's poll does about a print panel: a lock ends it, and one that could not open is said on the
+    /// step. `true`: the screen changed.
+    pub fn follow_print(&mut self, locked: bool) -> bool {
+        let Some(printing) = &self.create.print else {
+            return false;
+        };
+        let answer = printing.0.answer();
+        if answer.is_none() && !locked {
+            return false;
+        }
+        self.create.print_failed = answer == Some(PrintAnswer::Failed);
+        self.create.print = None;
+        self.create.print_failed
+    }
+
+    pub fn print_failed(&self) -> bool {
+        self.create.print_failed
+    }
+
     fn hide_phrase(&mut self) {
+        self.create.print = None;
+        self.create.print_failed = false;
         self.create.saved = false;
         self.source.sign_up_phrase_left();
     }

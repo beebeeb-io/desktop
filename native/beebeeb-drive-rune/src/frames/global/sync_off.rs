@@ -278,7 +278,7 @@ pub const WIDE: f32 = 580.0;
 /// The card: the title, what happened, what to do, and the buttons (the fix first, Close last). Enter presses the
 /// first; Esc closes it (the shell's).
 pub fn card(_dialog: &Dialog, s: &State, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let unknown = SyncOff {
         attempt: 0,
         kind: Refused::Other,

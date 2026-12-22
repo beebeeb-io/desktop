@@ -66,7 +66,7 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     if s.crash.is_none() || s.shell.app.gate() != crate::shell::app::GateState::Ready {
         return window;
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let send_button = el()
         .key("crash-notice-send")
         .role("button")

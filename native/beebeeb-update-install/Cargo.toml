@@ -1,0 +1,45 @@
+[package]
+name = "beebeeb-update-install"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The Mac app's install service: replaces the installed app with a checked update, which the sandboxed app itself cannot"
+
+# Design: docs/specs/2026-10-25-macos-sandboxed-updater.md (option A), measured on macOS 26.6.2 (src/lib.rs).
+# Rules:
+#   - this crate holds no trust decision: `serve` is given the check. What ships is given the updater crate's rules;
+#   - no path, target or right is taken from the caller; nothing asks for administrator rights; no `/usr/bin/open`;
+#   - no entitlement and no sandbox on the service (packaging/macos/update-install-Info.plist, scripts/macos/sign-app.sh).
+
+# Its own workspace, like the other helpers: built and tested on its own.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "beebeeb-update-install"   # fixed: bundle-app.sh and sign-app.sh name it
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# The trust decisions and their refusal codes. Without `net`: the service fetches nothing.
+beebeeb-updater = { path = "../../crates/beebeeb-updater" }
+flate2 = "1.1"
+# Without `xattr`: an update carries no extended attribute, and none is set from an archive.
+tar = { version = "0.4", default-features = false }
+libc = "0.2"
+
+# The versions the app's lockfile holds.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSDate", "NSDictionary", "NSError", "NSRunLoop", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "NSRunningApplication", "NSWorkspace"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"

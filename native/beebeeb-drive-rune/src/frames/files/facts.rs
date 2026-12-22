@@ -20,6 +20,10 @@ use crate::ui::{button, kit};
 use crate::State;
 use rune::{col, el, row, El, Tx};
 
+#[cfg(test)]
+#[path = "version_history_tests.rs"]
+mod version_history_tests;
+
 impl State {
     /// The one selected item, when exactly one is.
     fn one_selected(&self) -> Option<DriveItem> {
@@ -263,7 +267,7 @@ pub fn versions(s: &State, item: &DriveItem, t: &Theme) -> El {
             .wrap(),
         );
     }
-    dialogs::shell(
+    dialogs::shell_scrolling(
         "Version history",
         440.0,
         "Version history",

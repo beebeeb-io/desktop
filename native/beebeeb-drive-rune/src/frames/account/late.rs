@@ -76,7 +76,7 @@ pub fn over(s: &State, cx: &mut Cx<State>, behind: El) -> El {
     if s.shell.app.gate() != crate::shell::app::GateState::Ready {
         return window;
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let lead = match late.answer {
         Ok(()) => Lead::Check,
         Err(_) => Lead::Warn,

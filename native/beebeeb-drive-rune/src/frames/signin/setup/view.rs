@@ -30,7 +30,7 @@ const NAV: TextStyle = scale::text::READ;
 const CAP_MONO: TextStyle = TextStyle::new(11.0, 500.0).family(Family::Mono).lh(14.0);
 
 pub fn view(ui: &Ui, name: &str, cx: &mut Cx<State>) -> El {
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     // On Windows, Enter presses the focused button or link (and Space does too).
     cx.web_focus();
     let mut k = Keys::new();

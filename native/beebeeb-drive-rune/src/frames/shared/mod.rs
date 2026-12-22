@@ -989,7 +989,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !s.frames.shared.source.wired() {
         return crate::shell::placeholder::window(s, cx, crate::shell::registry::group_for(&s.shell.app));
     }
-    let t = tokens::theme(cx.system_dark());
+    let t = tokens::theme(crate::theme::dark(cx));
     let ui = &s.frames.shared;
     // A source that answers late: its loading, offline, error and signed-out states instead of an empty list.
     let away = away(ui.source.loaded(), &t);
