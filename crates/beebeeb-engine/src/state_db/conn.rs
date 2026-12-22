@@ -357,8 +357,9 @@ pub(super) fn queued_save_rename_conn(conn: &Connection, file_id: &str) -> Resul
 
 /// Audit S12: whether this device has a rename (first) or a move (second) of `file_id` that the server does not have
 /// yet. A `local_rename` op holds both until it is gone, parked included, as in `upsert_server_file_row`; so does a
-/// Finder rename or move that can still be sent, and a create, whose item the server has no word on. A save holds what
-/// it says it changed; one accepted by an older version did not say, and holds.
+/// Finder rename or move that can still be sent, and a create, whose item the server has no word on. 0.9.4: a rename holds
+/// only the name, but on macOS. A save holds what it says it changed; one accepted by an older version did not say, and
+/// holds.
 pub(super) fn own_place_unsent_conn(conn: &Connection, file_id: &str) -> Result<(bool, bool)> {
     conn.query_row(
         "WITH ops AS (
@@ -371,12 +372,14 @@ pub(super) fn own_place_unsent_conn(conn: &Connection, file_id: &str) -> Result<
                          WHEN kind IN ('upload_version', 'upload_file')
                          THEN COALESCE(json_extract(meta, '$.operation'), '') = 'create_file'
                          ELSE kind = 'create_folder' END AS both,
+                    ?2 AND kind = 'rename_file' AS name_only,
                     kind IN ('upload_version', 'upload_file') AS upload, write_id IS NOT NULL AS accepted, meta
              FROM ops)
          SELECT COALESCE(MAX(both OR (upload AND COALESCE(json_extract(meta, '$.name_changed'), accepted))), 0),
-                COALESCE(MAX(both OR (upload AND COALESCE(json_extract(meta, '$.parent_changed'), accepted))), 0)
+                COALESCE(MAX((both AND NOT name_only)
+                             OR (upload AND COALESCE(json_extract(meta, '$.parent_changed'), accepted))), 0)
          FROM held",
-        params![file_id],
+        params![file_id, super::files::RENAME_HOLDS_THE_NAME_ONLY],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
 }
