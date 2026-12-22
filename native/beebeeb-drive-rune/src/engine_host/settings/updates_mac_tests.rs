@@ -25,6 +25,7 @@ use beebeeb_updater::{Channel as Line, Config, State};
 
 use super::updates_mac::*;
 use super::*;
+use crate::engine_host::settings::build_about;
 use crate::shell::instance::parse_args;
 
 /// What the service was handed: the signature, the version, the archive's length, and whether sync ran then.
@@ -364,7 +365,7 @@ fn an_installed_update_shows_the_new_version() {
         ..Options::default()
     });
     settle(&mut rig.part);
-    let mut about = About::default();
+    let mut about = build_about();
     rig.part.fill(&mut about);
     let says = about.check.says();
     assert!(says.starts_with("Updated to 0.9.1 · checked "), "{says}");
