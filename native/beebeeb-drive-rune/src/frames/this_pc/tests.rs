@@ -631,6 +631,51 @@ fn going_from_one_section_to_the_other_asks_the_source_again() {
     assert_eq!(opened.load(Ordering::SeqCst), 2, "the other section is an opening too");
 }
 
+/// The source is told whether a This PC section is on screen: it follows a running copy only then.
+#[test]
+fn the_source_is_told_when_a_section_is_on_screen() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Told(std::sync::Arc<AtomicBool>);
+    impl ThisPcSource for Told {
+        fn on_screen(&mut self, shown: bool) {
+            self.0.store(shown, Ordering::SeqCst);
+        }
+        fn today(&self) -> chrono::NaiveDate {
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()
+        }
+        fn history(&self) -> Vec<Change> {
+            Vec::new()
+        }
+        fn problems(&self) -> Vec<Change> {
+            Vec::new()
+        }
+        fn retry(&mut self, _: &str) {}
+        fn retry_all(&mut self) {}
+        fn settle(&mut self, _: &str, _: Exit) {}
+        fn kept(&self) -> std::borrow::Cow<'_, [Kept]> {
+            std::borrow::Cow::Borrowed(&[])
+        }
+        fn remove_from_pc(&mut self, _: &str) {}
+        fn remove_all_from_pc(&mut self) {}
+    }
+    let shown = std::sync::Arc::new(AtomicBool::new(false));
+    let mut rt = with_source(super::Section::SyncHistory, Box::new(Told(shown.clone())));
+    for (section, on) in [
+        (super::Section::SyncHistory, true),
+        (super::Section::Files, false),
+        (super::Section::AvailableOffline, true),
+    ] {
+        rt.update(|s, _| {
+            crate::shell::host::dispatch(
+                s,
+                crate::shell::app::Event::Navigate(crate::shell::app::Route::section(section)),
+            );
+        });
+        poll(&mut rt);
+        assert_eq!(shown.load(Ordering::SeqCst), on, "{section:?}");
+    }
+}
+
 #[test]
 fn the_ask_does_not_outlive_its_section() {
     let (mut rt, _, _) = recording(scenes::dw_0715);

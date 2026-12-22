@@ -250,6 +250,8 @@ pub struct EngineBackupsSource<E: BackupsEngine> {
     switching: BTreeMap<String, (bool, u32)>,
     /// What `pass_running` said at the last `pump`: a pass that just ended is read again (its time changed).
     was_running: bool,
+    /// What `pass_requested` said at the last `pump`: the card reads it, so a change of it is drawn.
+    was_requested: bool,
     /// A "Back up now" was sent and its read has not come back: no second one is sent.
     run_out: bool,
     /// Other devices and Delete this backup (`engine_host::backups_devices`).
@@ -277,6 +279,7 @@ impl<E: BackupsEngine> EngineBackupsSource<E> {
             reading: false,
             switching: BTreeMap::new(),
             was_running: false,
+            was_requested: false,
             run_out: false,
             backup_folders: Default::default(),
         }
@@ -520,7 +523,7 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                 self.ask_read();
             }
         }
-        pumped.busy |= running || self.engine.pass_requested();
+        pumped.busy |= running;
         while let Ok(answer) = self.inbox.try_recv() {
             match answer {
                 Answer::Read {
@@ -532,9 +535,11 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                     if generation != self.generation {
                         continue;
                     }
+                    // Drawn again only when what the section reads differs: a redraw is slow without a graphics card.
+                    // "Reading" ends with this answer, whatever it holds.
+                    pumped.changed |= self.loading();
                     self.reading = false;
                     self.run_out = false;
-                    pumped.changed = true;
                     // The switch this read follows is read back: what it asked for is now what the engine has.
                     if let Some(key) = switched
                         && let Some((_, out)) = self.switching.get_mut(&key)
@@ -542,6 +547,7 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                         *out = out.saturating_sub(1);
                         if *out == 0 {
                             self.switching.remove(&key);
+                            pumped.changed = true;
                         }
                     }
                     let mine = self.seen.0 && whose.is_some() && whose == self.seen.1;
@@ -551,18 +557,21 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                     self.read_at = Some(Instant::now());
                     match read {
                         Ok(overview) => {
+                            pumped.changed |= self.held.as_ref() != Some(&overview) || self.refused.is_some();
                             self.held = Some(overview);
                             self.refused = None;
                         }
                         // Another account's local state: nothing of it, and the section says why.
                         Err(BackupsError::Refused(refused)) if refused.not_this_accounts() => {
                             log(format!("backups: not read ({})", refused.kind()));
+                            pumped.changed |= self.held.is_some() || self.refused != Some(NOT_YOURS);
                             self.held = None;
                             self.refused = Some(NOT_YOURS);
                         }
                         // Could not be read: what is held of this account stays, and the section says so.
                         Err(error) => {
                             log(format!("backups: not read ({})", error.kind()));
+                            pumped.changed |= self.refused != Some(NOT_READ);
                             self.refused = Some(NOT_READ);
                         }
                     }
@@ -575,6 +584,10 @@ impl<E: BackupsEngine> BackupsSource for EngineBackupsSource<E> {
                 }
             }
         }
+        // Asked after the answers: the worker asks the runner for a pass before it sends its read.
+        let requested = self.engine.pass_requested();
+        pumped.changed |= std::mem::replace(&mut self.was_requested, requested) != requested;
+        pumped.busy |= requested;
         pumped.busy |= self.pending.load(Ordering::SeqCst) > 0;
         self.backup_folders_pump(&mut pumped);
         let devices = self.devices.pump();
