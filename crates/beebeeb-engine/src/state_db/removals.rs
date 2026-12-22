@@ -206,6 +206,8 @@ impl StateDb {
                     FileStatus::Uploading.as_str()
                 ],
             )?;
+            // Moved to the Trash again it is a new trash, not one of an older version.
+            tx.execute("DELETE FROM settling_trash WHERE file_id = ?1", params![row.file_id])?;
             record_file_change_conn(&tx, &row.file_id, FpChangeKind::Modified, None)?;
             Ok(true)
         };
