@@ -143,7 +143,7 @@ fn flip_out_of_trash_conn(conn: &Connection, row: &PrunedRow) -> Result<bool> {
             FileStatus::Uploading.as_str()
         ],
     )?;
-    record_file_change_conn(conn, &row.file_id, FpChangeKind::Modified, None)?;
+    record_file_change_conn(&conn, &row.file_id, FpChangeKind::Modified, None)?;
     Ok(true)
 }
 
