@@ -200,6 +200,20 @@ fn group_label(grp: &str) -> String {
 }
 
 impl StateDb {
+    /// Whether a new or changed file of the sync folder is still to send, or was sent and is held for review: the
+    /// uninstaller's question (`windows_cf::registration_teardown::uploads`). Backups do not count, their files stay
+    /// where they are. Stops at the first one, so a long backup queue costs one pass over it.
+    pub fn new_or_changed_file_waits(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_queue
+                           WHERE kind IN ('upload_file', 'upload_version') AND origin IS NOT 'backup')
+                 OR EXISTS(SELECT 1 FROM upload_finalizations WHERE review IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// Task 2409: the changes "Not sent" counts, `limit` of them from `offset`, needing-the-person first, then oldest
     /// first. `now` is unix seconds: a waiting change whose retry is still ahead of it carries `retry_at`. One read
     /// transaction, so the total and the page are the same moment's.

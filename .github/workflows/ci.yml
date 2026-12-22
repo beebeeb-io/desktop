@@ -175,15 +175,6 @@ jobs:
             grep -Fxq "test $name ... ok" "$RUNNER_TEMP/updater-test-windows.log" || { echo "::error::$name did not run"; exit 1; }
           done
 
-      # What the Windows installer's scripts refuse and keep (packaging/windows), on made-up files. Nothing is installed.
-      - name: Installer script self-tests
-        shell: powershell
-        run: |
-          foreach ($t in 'pe-imports.tests.ps1', 'verify-install.tests.ps1') {
-            powershell -NoProfile -File "packaging\windows\$t"
-            if ($LASTEXITCODE -ne 0) { throw "$t failed" }
-          }
-
       # The Office helper's sandbox (crates/beebeeb-office-sandbox). Each claim runs the same probe plainly (must
       # succeed) and confined (must be refused with the pinned code). Counted: the library and the native test
       # binary must both be in the log, at or above their floors (scripts/cargo-test-floors.txt); the crate

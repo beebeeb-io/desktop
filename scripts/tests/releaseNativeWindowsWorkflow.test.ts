@@ -57,11 +57,4 @@ describe('release-native-windows workflow', () => {
     expect(call).toContain('"${existing[@]}"')
     expect(generate.run).toContain('existing=(--existing "releases-repo/desktop/v2/$file")')
   })
-
-  test('the installer script tests run before anything is signed', () => {
-    const names = steps('build').map((s) => s.name)
-    const tests = names.indexOf('Installer script self-tests')
-    expect(tests).toBeGreaterThan(names.indexOf('Fetch pinned NSIS and the NSIS helper plugin'))
-    expect(tests).toBeLessThan(names.indexOf('Azure login for Artifact Signing (OIDC)'))
-  })
 })

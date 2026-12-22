@@ -285,7 +285,6 @@ const UPLOADS_LIMIT: Duration = Duration::from_secs(15);
 /// Whether deleting the sync folders of `identity` would lose a file. `state_dir` holds its `state.db`. Read-only: it
 /// changes nothing and fetches nothing, and the app may be running.
 pub fn uploads(identity: &'static EngineIdentity, state_dir: &Path) -> Uploads {
-    let deadline = Instant::now() + UPLOADS_LIMIT;
     let known = known_folders();
     let deleted: Vec<PathBuf> = our_roots(identity)
         .into_iter()
@@ -297,6 +296,7 @@ pub fn uploads(identity: &'static EngineIdentity, state_dir: &Path) -> Uploads {
         return Uploads::AllUploaded;
     }
     let mut answer = uploads_in_state(&state_dir.join(crate::state_paths::STATE_DB_FILENAME));
+    let deadline = Instant::now() + UPLOADS_LIMIT;
     for root in deleted {
         if answer == Uploads::MayNotBeUploaded {
             break;
@@ -313,7 +313,6 @@ pub fn uploads(identity: &'static EngineIdentity, state_dir: &Path) -> Uploads {
 /// is still to be made, so the mark on disk cannot be trusted ([`uploads_in_folder`]). No database: nothing waits.
 fn uploads_in_state(path: &Path) -> Uploads {
     use crate::state_db::{ReadOnlyOpenError, StateDb};
-    const PAGE: u32 = 500;
     let db = match StateDb::open_read_only(path) {
         Ok(db) => db,
         Err(ReadOnlyOpenError::NotFound) => return Uploads::AllUploaded,
@@ -323,17 +322,7 @@ fn uploads_in_state(path: &Path) -> Uploads {
         if !db.mark_pending_ids()?.is_empty() || !db.list_pending_unknown_orphans(1)?.is_empty() {
             return Ok(true);
         }
-        let mut offset = 0;
-        loop {
-            let items = db.unsent_changes(offset, PAGE, 0)?.items;
-            if items.iter().any(|item| !item.backup && matches!(item.kind, "new_file" | "edit")) {
-                return Ok(true);
-            }
-            if items.len() < PAGE as usize {
-                return Ok(false);
-            }
-            offset += PAGE;
-        }
+        db.new_or_changed_file_waits()
     };
     match waits() {
         Ok(true) => Uploads::MayNotBeUploaded,
@@ -343,7 +332,8 @@ fn uploads_in_state(path: &Path) -> Uploads {
 }
 
 /// What the folder says: a file with bytes here that Windows does not hold as in sync (made or changed here and not
-/// sent). Links are not followed, a name the app never uploads does not count, a cloud-only file is on the server.
+/// sent). Links are not followed, a cloud-only file is on the server. Windows' and Office's own small files do not count;
+/// other names the app never uploads (`.part`, `.tmp`, `name~`) do: such a file is only here.
 /// Stops at the first one, and at `deadline`.
 fn uploads_in_folder(root: &Path, deadline: Instant) -> Uploads {
     let mut answer = Uploads::AllUploaded;
@@ -371,8 +361,8 @@ fn uploads_in_folder(root: &Path, deadline: Instant) -> Uploads {
                 EntryAction::Leave | EntryAction::RemoveCloudOnly => {}
                 EntryAction::Revert if metadata.is_dir() => folders.push(entry.path()),
                 EntryAction::Revert => {
-                    let ignored = crate::engine_bridge::is_ignored_finder_name(&entry.file_name().to_string_lossy());
-                    if !ignored && super::placeholders::placeholder_in_sync(&entry.path()) != Some(true) {
+                    let system = crate::engine_bridge::is_system_file_name(&entry.file_name().to_string_lossy());
+                    if !system && super::placeholders::placeholder_in_sync(&entry.path()) != Some(true) {
                         return Uploads::MayNotBeUploaded;
                     }
                 }
@@ -664,7 +654,7 @@ mod tests {
         std::fs::remove_file(qa.root.join("made-here.txt")).unwrap();
         assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::AllUploaded, "one downloaded, one cloud-only");
         std::fs::write(qa.root.join("~$draft.docx"), b"a lock file").unwrap();
-        assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::AllUploaded, "a name the app never uploads");
+        assert_eq!(uploads_in_folder(&qa.root, soon()), Uploads::AllUploaded, "Office's own lock file");
         // Windows clears the in-sync mark on a write; the platform does it here too, no provider is needed.
         let downloaded = qa.root.join("folder").join("downloaded.txt");
         std::fs::write(&downloaded, b"changed bytes").unwrap();

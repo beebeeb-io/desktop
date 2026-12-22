@@ -248,6 +248,10 @@ Function PageReinstall
   ; still refuse an MSI install older than the bridge release).
   Call FindWixInstall
   ${If} $WixMode = 1
+    ; Beebeeb: Back to this page after the MSI was removed: nothing left to compare or remove, so skip the page.
+    ; $WixMode stays 1: the install section still brings the shortcuts and start at login over.
+    ReadRegStr $R0 HKLM "$R6" "UninstallString"
+    ${IfThen} $R0 == "" ${|} Abort ${|}
     Goto compare_version
   ${EndIf}
 

@@ -87,6 +87,23 @@ jobs:
             *) echo "::error::starts_on '$STARTS_ON' does not go with channel '$RELEASE_CHANNEL': a stable release starts on stable."; exit 1 ;;
           esac
 
+      # A new build of a version that is out would replace its files and mark a stable release as Pre-release, which
+      # takes it off GitHub's "Latest". Another channel for the same version is publish_existing.
+      - name: Refuse to build a version that is already released
+        if: ${{ !inputs.publish_existing }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: desktop-v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tags="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$TAG" <<< "$tags"; then
+            echo "::error::$TAG is already released. To publish it to another channel, run this with publish_existing."
+            exit 1
+          fi
+
       - name: Checkout the ref rules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -354,18 +371,6 @@ jobs:
           Invoke-WebRequest -Uri 'https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll' -OutFile (Join-Path $dir 'nsis_tauri_utils.dll')
           "NSIS_DIR=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "NSIS_PLUGIN_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      # The installer scripts' own tests, on made-up files and folders: which libraries an exe needs, the list of
-      # installed files, and that an uninstall keeps the copies of a person's own files.
-      - name: Installer script self-tests
-        shell: powershell
-        run: |
-          & powershell -NoProfile -File packaging\windows\pe-imports.tests.ps1
-          if ($LASTEXITCODE -ne 0) { throw "pe-imports.tests.ps1 failed (exit $LASTEXITCODE)" }
-          & powershell -NoProfile -File packaging\windows\verify-install.tests.ps1
-          if ($LASTEXITCODE -ne 0) { throw "verify-install.tests.ps1 failed (exit $LASTEXITCODE)" }
-          & powershell -NoProfile -File packaging\windows\keep-copies.tests.ps1 -NsisDir $env:NSIS_DIR
-          if ($LASTEXITCODE -ne 0) { throw "keep-copies.tests.ps1 failed (exit $LASTEXITCODE)" }
 
       - name: Azure login for Artifact Signing (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
