@@ -32,7 +32,7 @@ impl<C: CredentialStores> Engine<C> {
             .edit_credentials(state.session())
             .map_err(|_| DriveError::SignedOut)?;
         // The ids queued before an error are told to Finder too: their rows are in the list and their ops are due.
-        let (answer, ids) = state
+        let (answer, ids, containers) = state
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
                 // What the edit logs for the working set is read from here on: the folders a move left are in it.
@@ -40,20 +40,24 @@ impl<C: CredentialStores> Engine<C> {
                 let tip = db.fp_change_tip().unwrap_or(0);
                 let mut ids = Vec::new();
                 let answer = queue(&EngineBridge::new(self.identity, db.clone(), api), &mut ids);
-                // At once, from a thread of its own: the rows and the log are written, so the extension's next read has
-                // the change. A working set that could not be told is owed to the next tick (`tell_finder`).
                 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
-                if !ids.is_empty() {
-                    tell_finder(FinderTell {
-                        working_set: true,
-                        ids: ids.clone(),
-                        containers: containers_of(&db, &ids, tip),
-                    });
-                }
-                (answer, ids)
+                let containers = containers_of(&db, &ids, tip);
+                #[cfg(not(any(target_os = "macos", test, feature = "test-support")))]
+                let containers = ();
+                (answer, ids, containers)
             })
             .map_err(|_| DriveError::SignedOut)?;
         if !ids.is_empty() {
+            // At once, from a thread of its own: the rows and the log are written, so the extension's next read has the
+            // change. A working set that could not be told is owed to the next tick (`tell_finder`).
+            #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+            tell_finder(FinderTell {
+                working_set: true,
+                ids,
+                containers,
+            });
+            #[cfg(not(any(target_os = "macos", test, feature = "test-support")))]
+            let () = containers;
             self.nudge_runner();
         }
         answer
