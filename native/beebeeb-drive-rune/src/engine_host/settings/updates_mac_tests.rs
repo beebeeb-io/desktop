@@ -18,7 +18,7 @@ use beebeeb_engine::host::ChannelHost;
 use beebeeb_engine::identity::TEST;
 use beebeeb_engine::runner::EngineRunner;
 use beebeeb_engine::signin::memory_store::MemoryCredentials;
-use beebeeb_engine::state_db::{OperationKind, WaitingRow, WriteOrigin};
+use beebeeb_engine::state_db::{OperationKind, UnsentChange, WaitingRow, WriteOrigin};
 use beebeeb_engine::sync_view::Start;
 use beebeeb_updater::testkit::{self, FakeClock, FakeHttp, MemStore, Publish, TestKey};
 use beebeeb_updater::{Channel as Line, Config, State};
@@ -243,8 +243,8 @@ fn a_reason_known_before_the_press_downloads_nothing_stops_nothing_and_says_why(
         NOT_WRITABLE,
         TRANSLOCATED,
         DISK_IMAGE,
+        STUCK,
         UPLOADING,
-        UPLOADS_PAUSED,
         FINDER_SAVE,
         UNSAVED,
         UNCHECKED,
@@ -257,10 +257,19 @@ fn a_reason_known_before_the_press_downloads_nothing_stops_nothing_and_says_why(
         assert!(rig.engine.is_syncing(), "{words}: sync runs on");
         assert!(rig.handed.lock().unwrap().is_empty(), "{words}: no install");
         assert_eq!(staged_files(&rig), 0, "{words}: nothing downloaded");
-        assert_eq!(card(&rig.part), (Press::Retry, Some(words.to_string())));
+        let page = only_the_page_helps(words);
+        let press = if page { Press::DownloadPage } else { Press::Retry };
+        assert_eq!(card(&rig.part), (press, Some(words.to_string())));
 
-        // It waits, and the same press installs once the reason is gone.
+        // It waits, and the same press installs once the reason is gone; where only the page helps, after Check now.
         *rig.held_back.lock().unwrap() = None;
+        if page {
+            rig.part.restart_to_update();
+            assert_eq!(settle(&mut rig.part), (0, 0), "{words}: the button is the page's");
+            assert!(rig.handed.lock().unwrap().is_empty(), "{words}");
+            rig.part.check_now();
+            settle(&mut rig.part);
+        }
         rig.part.restart_to_update();
         assert_eq!(settle(&mut rig.part), (1, 0), "{words}: pressed again");
         assert_eq!(rig.handed.lock().unwrap().len(), 1);
@@ -320,18 +329,44 @@ fn each_refusal_of_the_service_says_why_and_asks_sync_back() {
         settle(&mut rig.part);
         rig.part.restart_to_update();
         assert_eq!(settle(&mut rig.part), (0, 1), "{code}: no quit, sync asked back");
-        assert_eq!(
-            card(&rig.part),
-            (Press::Retry, Some(refusal_words(code).to_string())),
-            "{code}"
-        );
+        let words = refusal_words(code);
+        let press = if only_the_page_helps(words) { Press::DownloadPage } else { Press::Retry };
+        assert_eq!(card(&rig.part), (press, Some(words.to_string())), "{code}");
+    }
+}
+
+#[test]
+fn the_page_is_offered_only_where_another_press_cannot_help() {
+    for code in ["not_writable", "wrong_team", "bad_signature", "stuck"] {
+        assert!(only_the_page_helps(refusal_words(code)), "{code}");
+    }
+    for code in ["no_space", "translocated", "disk_image", "swap_failed", "service_unavailable", "not_newer"] {
+        assert!(!only_the_page_helps(refusal_words(code)), "{code}");
+    }
+    for words in [UPLOADING, FINDER_SAVE, UNSAVED, UNCHECKED] {
+        assert!(!only_the_page_helps(words), "{words}");
+    }
+    assert_eq!(refusal_words("no_space"), NO_SPACE);
+    assert_eq!(refusal_words("stuck"), STUCK);
+}
+
+#[test]
+fn an_app_left_in_the_update_folder_is_known_by_its_place() {
+    let at = |path: &str| left_aside(std::path::Path::new(path));
+    assert!(at("/Applications/.beebeeb-update-17/new/Beebeeb.app"));
+    for path in [
+        "/Applications/Beebeeb.app",
+        "/Applications/.beebeeb-update-/new/Beebeeb.app",
+        "/Applications/.beebeeb-update-notes/Beebeeb.app",
+    ] {
+        assert!(!at(path), "{path}");
     }
 }
 
 #[test]
 fn the_download_page_is_the_way_out_after_a_refusal_only() {
     let mut rig = rig(Options {
-        answer: Err("wrong_team"),
+        answer: Err("swap_failed"),
         ..Options::default()
     });
     settle(&mut rig.part);
@@ -417,14 +452,60 @@ fn moving_and_waiting_uploads_hold_the_update_back_and_stopped_ones_do_not() {
         words: "Stopped.".into(),
         retryable: true,
     };
-    assert_eq!(uploads_refusal(&read(vec![], false)), None);
-    assert_eq!(uploads_refusal(&read(vec![upload(stopped)], false)), None);
+    let none = HashSet::new();
+    assert_eq!(uploads_refusal(&read(vec![], false), true, &none), None);
+    assert_eq!(uploads_refusal(&read(vec![upload(stopped)], false), true, &none), None);
     let moving = UploadStands::Moving { sent: 1, total: 2 };
-    assert_eq!(uploads_refusal(&read(vec![upload(moving)], false)), Some(UPLOADING));
-    assert_eq!(
-        uploads_refusal(&read(vec![upload(UploadStands::Waiting)], true)),
-        Some(UPLOADS_PAUSED)
-    );
+    for sends in [true, false] {
+        let read = read(vec![upload(moving.clone())], !sends);
+        assert_eq!(uploads_refusal(&read, sends, &none), Some(UPLOADING), "sync sends: {sends}");
+    }
+    let waiting = read(vec![upload(UploadStands::Waiting)], false);
+    assert_eq!(uploads_refusal(&waiting, true, &none), Some(UPLOADING));
+    assert_eq!(uploads_refusal(&waiting, false, &none), None, "sync is paused: it stays queued");
+    let resting = HashSet::from(["c".to_string()]);
+    assert_eq!(uploads_refusal(&waiting, true, &resting), None, "it waits for its next try");
+}
+
+fn change(id: &str, file: &str, group: &str, retry_at: Option<i64>) -> UnsentChange {
+    UnsentChange {
+        id: id.into(),
+        file_id: Some(file.into()),
+        kind: "edit",
+        path: "Invented.txt".into(),
+        backup: false,
+        group: group.into(),
+        queued_at: 1,
+        retry_at,
+        parked: false,
+        retryable: false,
+        blocked: None,
+        park: None,
+        exits: Vec::new(),
+        version: None,
+    }
+}
+
+/// A save the server refused (the storage is full, the plan has ended) waits for its next try, for as long as the
+/// person does nothing about it: it and the later saves of that file do not hold the update back.
+#[test]
+fn a_change_nothing_sends_now_is_at_rest() {
+    let mut parked = change("parked", "f4", "gave_up", None);
+    parked.parked = true;
+    let mut rename = change("rename", "f5", "auth", None);
+    rename.kind = "rename";
+    let changes = [
+        change("refused", "f1", "waiting", Some(60)),
+        change("behind", "f1", "waiting", None),
+        change("due", "f2", "waiting", None),
+        change("held", "f3", "quota", None),
+        parked,
+        change("after-parked", "f4", "waiting", None),
+        rename,
+        change("save", "f5", "waiting", None),
+    ];
+    let expected = ["refused", "behind", "held", "parked", "rename"].map(String::from);
+    assert_eq!(at_rest(&changes), HashSet::from(expected));
 }
 
 #[test]

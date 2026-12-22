@@ -377,19 +377,16 @@ fn busy(state: &State) -> bool {
 }
 
 /// Fixed words for the updater's log (no path, no URL, no server words: only a status number).
-#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) const LOG_NO_UPDATER_TEST: &str = "updater: no updater: test build";
-#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) const LOG_NO_UPDATER_NOT_RELEASE: &str = "updater: no updater: not a release build";
 
 /// The line for a build that has no updater (a test build, or a build that is not a release).
-#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))] // a Mac build says nothing of this kind
 pub(crate) fn no_updater_words() -> &'static str {
     if cfg!(test) { LOG_NO_UPDATER_TEST } else { LOG_NO_UPDATER_NOT_RELEASE }
 }
 
 /// Where the channel a start used came from.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<ReleaseChannel>) -> &'static str {
     match config {
@@ -400,7 +397,7 @@ pub(crate) fn channel_origin(config: Option<&DesktopConfig>, built: Option<Relea
 }
 
 /// The start line of a build with an updater, or of one that has none (`NotARelease`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn setup_words(setup: &ReleaseSetup, version: Option<&str>, channel: Channel, origin: &str) -> String {
     match setup {
         ReleaseSetup::NotARelease => no_updater_words().to_string(),
@@ -550,11 +547,26 @@ impl UpdatesPart {
         {
             use beebeeb_updater::host::{BUILD_MARK, BUILD_NOT_BEFORE};
             std::hint::black_box(BUILD_MARK);
-            let (channel, from) = channels(config, None);
+            let built = built_channel();
+            if let Ok(path) = DesktopConfig::path_for(identity)
+                && !seed_mac_first_run(&path, built)
+            {
+                log("settings: the release channel of a fresh install was not written down");
+            }
+            let followed = config.cloned().map(|mut config| {
+                let chosen = config.release_channel != ReleaseChannel::Stable;
+                let origin = channel_origin(Some(&config), built.filter(|_| !chosen));
+                follow_build(&mut config, built);
+                (config, origin)
+            });
+            let (channel, from) = channels(followed.as_ref().map(|(config, _)| config), None);
+            let origin = followed.as_ref().map_or_else(|| channel_origin(None, built), |(_, origin)| *origin);
             let folder = rune::dirs::AppDirs::new(crate::shell::identity::AppIdentity::CURRENT.state_dir_id())
                 .map(|dirs| crate::shell::local_data_of(&dirs, "macos"));
             let started = updates_mac::take_started_after();
-            match mac_release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder) {
+            let setup = mac_release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder);
+            log(setup_words(&setup, option_env!("BEEBEEB_RELEASE_VERSION"), channel, origin));
+            match setup {
                 ReleaseSetup::NotARelease => None,
                 ReleaseSetup::Broken => {
                     log("settings: this release build could not set its updater up");
@@ -781,7 +793,7 @@ impl UpdatesPart {
     /// nothing here sends). The press is taken in the session of now ([`Presence::press`]): the hand-off runs only in
     /// that one, with its lock open.
     pub(crate) fn restart_to_update(&mut self) {
-        if self.press() == Press::Wait {
+        if matches!(self.press(), Press::Wait | Press::DownloadPage) {
             return;
         }
         let Some(version) = self.upgrade().map(|offer| offer.version).or_else(|| self.retry()) else {
@@ -830,15 +842,13 @@ impl UpdatesPart {
             return;
         }
         let (identity, saves) = (self.identity, self.saves.clone());
+        let from = self.mac.then(|| release_channel(self.from));
         let started = std::thread::Builder::new()
             .name("settings-channel".into())
             .spawn(move || {
                 let saved = std::panic::catch_unwind(|| {
                     DesktopConfig::update_for(identity, |config| {
-                        let wanted = release_channel(channel);
-                        let changed = config.release_channel != wanted;
-                        config.release_channel = wanted;
-                        (changed, ())
+                        (choose_channel(config, release_channel(channel), from), ())
                     })
                     .is_ok()
                 })
@@ -983,13 +993,14 @@ impl UpdatesPart {
 
     /// What the update's button does now: wait while an order or a channel is out, while the machine works, and after
     /// a stop of sync that was not confirmed in this process (no press can install until Beebeeb restarts); "Try
-    /// again" after a step of the press failed; otherwise the one press.
+    /// again" after a step of the press failed, or the download page where trying again cannot help; otherwise the one
+    /// press.
     fn press(&self) -> Press {
         if self.asked.is_some() || self.saving.is_some() || self.sync_unconfirmed || !self.presence.lock_open() {
             return Press::Wait;
         }
-        if self.presence.said().is_some() {
-            return Press::Retry;
+        if let Some(words) = self.presence.said() {
+            return if page_only(words) { Press::DownloadPage } else { Press::Retry };
         }
         match self.shown() {
             // A verified file at rest: the press's hand-off waited for the person (the session changed or locked).
@@ -1123,6 +1134,19 @@ impl UpdatesPart {
     }
 }
 
+/// A Mac's refusal that no further press can cure (`updates_mac`).
+fn page_only(words: &str) -> bool {
+    #[cfg(any(target_os = "macos", test))]
+    {
+        updates_mac::only_the_page_helps(words)
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    {
+        let _ = words;
+        false
+    }
+}
+
 /// A verified file that waits for the person's press, as the row says it.
 fn waits_for_you(offer: &beebeeb_updater::Offer) -> String {
     format!("Version {} is downloaded and verified. {WAITS_FOR_YOU}", offer.version)
@@ -1195,12 +1219,12 @@ pub(crate) fn refused(refusal: Refusal) -> &'static str {
 
 /// The channel this build was cut on (`BEEBEEB_RELEASE_CHANNEL`, set by the release workflow from its channel
 /// input), when it names one. A fresh install of an alpha build starts on alpha, a beta one on beta.
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
 fn built_channel() -> Option<ReleaseChannel> {
     parse_built(option_env!("BEEBEEB_RELEASE_CHANNEL"))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn parse_built(word: Option<&str>) -> Option<ReleaseChannel> {
     match word?.trim() {
         "stable" => Some(ReleaseChannel::Stable),
@@ -1241,6 +1265,40 @@ pub(crate) fn seed_first_run(path: &std::path::Path, built: Option<ReleaseChanne
         (true, ())
     })
     .is_ok()
+}
+
+/// The first start of a Mac install: it follows the channel its build was cut on, and that is written down as the
+/// installed channel. 0.9.2 kept a choice without one, so an alpha or beta in the file is the person's and stays.
+/// Stable there is also what a file nobody chose in says, and is taken for that. `true` when `config` changed.
+#[cfg(any(target_os = "macos", test))]
+fn follow_build(config: &mut DesktopConfig, built: Option<ReleaseChannel>) -> bool {
+    let Some(built) = built.filter(|_| config.installed_release_channel.is_none()) else {
+        return false;
+    };
+    if config.release_channel == ReleaseChannel::Stable {
+        config.release_channel = built;
+    }
+    config.installed_release_channel = Some(built);
+    true
+}
+
+/// [`follow_build`] on the settings file. `false`: the file did not take it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn seed_mac_first_run(path: &std::path::Path, built: Option<ReleaseChannel>) -> bool {
+    built.is_none() || DesktopConfig::update_at(path, |config| (follow_build(config, built), ())).is_ok()
+}
+
+/// The person's choice of a channel. A Mac hands in the channel its build came from: written down with the choice when
+/// the first start could not, so the next start does not take the choice for a fresh install's. `true` when `config`
+/// changed.
+fn choose_channel(config: &mut DesktopConfig, wanted: ReleaseChannel, from: Option<ReleaseChannel>) -> bool {
+    let unrecorded = from.is_some() && config.installed_release_channel.is_none();
+    if unrecorded {
+        config.installed_release_channel = from;
+    }
+    let changed = config.release_channel != wanted;
+    config.release_channel = wanted;
+    changed || unrecorded
 }
 
 #[cfg(any(target_os = "macos", test))]

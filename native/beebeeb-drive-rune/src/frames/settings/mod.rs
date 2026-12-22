@@ -352,6 +352,7 @@ impl SettingsUi {
                 self.source.restart_to_update();
                 self.ask(Intent::RestartToUpdate);
             }
+            source::Press::DownloadPage => self.ask(Intent::Web("download")),
             source::Press::Wait => {}
         }
     }
@@ -765,6 +766,10 @@ pub fn sync(s: &mut State) {
 /// the answer presses on.
 pub(crate) fn press_update_asking(s: &mut State, press: source::Press) {
     use crate::frames::viewers::unsaved_guard::{Then, ask, holds};
+    // A page in the browser ends nothing here.
+    if press == source::Press::DownloadPage {
+        return s.settings.press_update(press);
+    }
     // Nothing typed is offered for dropping for an update that would be refused anyway.
     if press != source::Press::Wait && holds(s) && s.settings.source.update_refused_before_asking() {
         return;

@@ -270,9 +270,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
 
 /// The update card: the one primary action of this view, Amber. One press, Restart to update: download, check,
 /// install (owner ruling 2026-11-15); while it is worked on the button waits and the line says the step it is at.
-/// After a step failed the symbol is red and the button says Try again.
+/// After a step failed the symbol is red and the button says Try again, or Open download page where that cannot help.
 fn update_card(version: &str, press: Press, says: Option<&str>, t: &Theme) -> El {
-    let failed = press == Press::Retry;
+    let failed = matches!(press, Press::Retry | Press::DownloadPage);
     let mut action = controls::button(0, press.label(), None, Emphasis::Primary, t);
     action = if press == Press::Wait {
         action.disabled(true).focusable(false)

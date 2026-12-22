@@ -70,6 +70,20 @@ fn general_offers_the_one_press_and_a_click_asks_for_it() {
     assert_eq!(rt.state.settings.intents, vec![Intent::RestartToUpdate]);
 }
 
+/// Where another press cannot help: the button opens the download page and asks for nothing else, from General and from
+/// the notes.
+#[test]
+fn the_download_page_takes_the_place_of_try_again() {
+    let says = "The update did not pass Beebeeb’s check. Download it from beebeeb.io/download.";
+    for (frame, button) in [("DW-0781", "btn-0"), ("DW-0789b", "btn-2")] {
+        let source = BoardSettings::new().with_update_press(Press::DownloadPage, Some(says));
+        let mut rt = on(frame, source);
+        assert_eq!(text(&rt, &format!("{button}-label")), "Open download page");
+        click(&mut rt, button);
+        assert_eq!(rt.state.settings.intents, vec![Intent::Web("download")], "{frame}");
+    }
+}
+
 /// While a press is worked on the banner says what is happening in the caption's place, and the button takes no
 /// press.
 #[test]

@@ -1030,6 +1030,58 @@ fn a_fresh_install_starts_on_the_channel_its_build_was_cut_on() {
     assert!(!seed_first_run(&path, None));
 }
 
+/// A Mac: a fresh install follows its build's channel, written once. An alpha or beta that 0.9.2 wrote down without an
+/// installed channel is a choice and stays, whatever the build; a choice made later stays too.
+#[test]
+fn a_mac_follows_its_build_until_the_person_chose() {
+    use ReleaseChannel::{Alpha, Beta, Stable};
+    let folder = tempfile::tempdir().expect("a temp dir");
+    let path = folder.path().join("desktop.toml");
+    let held = || {
+        let config = DesktopConfig::load_from(&path).expect("the file");
+        (config.release_channel, config.installed_release_channel)
+    };
+    assert!(seed_mac_first_run(&path, None));
+    assert!(!path.exists(), "a build cut on no channel writes nothing");
+    assert!(seed_mac_first_run(&path, Some(Alpha)));
+    assert_eq!(held(), (Alpha, Some(Alpha)), "no file yet");
+
+    DesktopConfig::update_at(&path, |c| (choose_channel(c, Stable, Some(Alpha)), ())).expect("saved");
+    assert!(seed_mac_first_run(&path, Some(Alpha)));
+    assert_eq!(held(), (Stable, Some(Alpha)), "the person's Stable stays");
+
+    for (chosen, built, follows) in [
+        (Stable, Alpha, Alpha),
+        (Alpha, Stable, Alpha),
+        (Beta, Alpha, Beta),
+        (Stable, Stable, Stable),
+    ] {
+        let mut config = DesktopConfig {
+            release_channel: chosen,
+            ..DesktopConfig::default()
+        };
+        assert!(follow_build(&mut config, Some(built)));
+        assert_eq!(channels(Some(&config), None), (channel_of(follows), channel_of(built)));
+        assert!(!follow_build(&mut config, Some(built)), "once");
+    }
+}
+
+/// The first start could not write the build's channel down: a choice made after it is written with that channel, also
+/// Stable, which the file already says, so the next start keeps it. Windows writes the choice alone.
+#[test]
+fn a_choice_after_an_unwritten_first_start_is_kept_on_a_mac() {
+    use ReleaseChannel::{Alpha, Stable};
+    let mut config = DesktopConfig::default();
+    assert!(choose_channel(&mut config, Stable, Some(Alpha)), "written although the file says Stable");
+    assert!(!follow_build(&mut config, Some(Alpha)));
+    assert_eq!(config.release_channel, Stable);
+
+    let mut windows = DesktopConfig::default();
+    assert!(!choose_channel(&mut windows, Stable, None));
+    assert!(choose_channel(&mut windows, Alpha, None));
+    assert_eq!(windows.installed_release_channel, None);
+}
+
 #[path = "updates_handoff_tests.rs"]
 mod handoff;
 
