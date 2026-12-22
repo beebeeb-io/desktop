@@ -345,6 +345,10 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_unsent_folder: Option<String>,
 
+    /// Each account's own kept folder, by its owner tag (`config/kept_unsent.rs`): nobody else is shown it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kept_unsent_of: std::collections::BTreeMap<String, String>,
+
     /// Spec 2026-10-10 W13 (task 1887): every folder whose sign-out was interrupted after its keep step, oldest first.
     /// Saved with `kept_unsent_folder` in one durable write before the purge's first deletion; a later keep adds to
     /// it; only a purge that cleared the rows clears it. Absent from the file while empty.
@@ -508,6 +512,7 @@ impl Default for DesktopConfig {
             installed_release_channel: None,
             kept_unsynced_folder: None,
             kept_unsent_folder: None,
+            kept_unsent_of: std::collections::BTreeMap::new(),
             kept_unsent_unfinished: Vec::new(),
             kept_conflict_copies: Vec::new(),
             finder_signed_out_by_choice: false,

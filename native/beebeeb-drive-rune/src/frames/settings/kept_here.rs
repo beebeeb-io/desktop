@@ -15,11 +15,13 @@ use crate::shell::app::{Screen, SettingsPane};
 use crate::theme::tokens::Theme;
 use crate::ui::settings_grid::{self as g, Notice, NoticeTone};
 
-/// Which of the two folders a line names.
+/// Which folder a line names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
-    /// "Changes not sent": kept by a sign-out, a switch of account or a lost Beebeeb folder.
+    /// "Changes not sent": kept by a switch of account or a lost Beebeeb folder.
     Unsent,
+    /// The same, kept by an older version, on a PC more than one account used: nobody can say whose they are.
+    UnsentOfSomebody,
     /// "Beebeeb - not uploaded": kept by "Keep on this PC only".
     NotUploaded,
 }
@@ -37,6 +39,11 @@ impl KeptFolder {
                 "Files kept on ",
                 beebeeb_engine::device_word!(),
                 ". They hadn\u{2019}t reached Beebeeb yet, and are in this folder:"
+            ),
+            Which::UnsentOfSomebody => concat!(
+                "Files kept on ",
+                beebeeb_engine::device_word!(),
+                ". They hadn\u{2019}t reached Beebeeb yet, and may be of another account used here. They are in this folder:"
             ),
             Which::NotUploaded => concat!(
                 "Files kept on ",

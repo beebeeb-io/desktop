@@ -18,7 +18,6 @@ use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::{CredentialStores, Engine};
-use beebeeb_engine::config::DesktopConfig;
 use beebeeb_engine::found_while_paused::{KeepResult, Review};
 
 use super::on_worker;
@@ -38,9 +37,10 @@ pub trait Decisions: Send + Sync + 'static {
     fn kept_folder(&self, turn: SessionGeneration) -> Result<PathBuf, String>;
     /// Open a folder the engine named. A worker's.
     fn open_folder(&self, folder: &std::path::Path) -> bool;
-    /// The folder a sign-out, a switch of account or a lost folder last kept files in that were not sent.
-    fn unsent_folder(&self) -> Option<String> {
-        None
+    /// The folders a switch of account or a lost folder kept files in that were not sent, each with whether they are
+    /// certainly this account's.
+    fn unsent_folders(&self, _turn: SessionGeneration) -> Vec<(String, bool)> {
+        Vec::new()
     }
     /// The person dismissed the line of `folder`: it is not named again, and nothing in it changes.
     fn forget_folder(&self, _turn: SessionGeneration, _which: Which, _folder: &str) {}
@@ -65,22 +65,13 @@ impl<C: CredentialStores> Decisions for Engine<C> {
     fn open_folder(&self, folder: &std::path::Path) -> bool {
         super::open_path(folder, &|| true).is_ok()
     }
-    fn unsent_folder(&self) -> Option<String> {
-        DesktopConfig::load_for(crate::shell::identity::engine_identity())
-            .ok()?
-            .kept_unsent_folder
+    fn unsent_folders(&self, turn: SessionGeneration) -> Vec<(String, bool)> {
+        self.kept_unsent_folders_for(turn)
     }
     fn forget_folder(&self, turn: SessionGeneration, which: Which, folder: &str) {
         let done = match which {
             Which::NotUploaded => self.forget_kept_folder_for(turn),
-            // Only the folder the line named: a newer one stays.
-            Which::Unsent => DesktopConfig::update_for(crate::shell::identity::engine_identity(), |config| {
-                let shown = config.kept_unsent_folder.as_deref() == Some(folder);
-                if shown {
-                    config.kept_unsent_folder = None;
-                }
-                (shown, ())
-            }),
+            Which::Unsent | Which::UnsentOfSomebody => self.forget_kept_unsent_folder_for(turn, folder),
         };
         if done.is_err() {
             tracing::warn!("settings: the kept folder could not be dismissed");
@@ -262,11 +253,12 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         on_worker("kept-folders", move || {
             let turn = engine.turn();
             let there = |folder: &str| std::path::Path::new(folder).is_dir();
-            let unsent = engine.unsent_folder().filter(|folder| there(folder));
+            let unsent = engine.unsent_folders(turn).into_iter().filter(|(folder, _)| there(folder));
             let kept = engine.kept_folder(turn).ok().map(|folder| folder.to_string_lossy().into_owned());
-            let folders = [(Which::Unsent, unsent), (Which::NotUploaded, kept)]
-                .into_iter()
-                .filter_map(|(which, folder)| Some(KeptFolder { which, folder: folder? }))
+            let folders = unsent
+                .map(|(folder, own)| (if own { Which::Unsent } else { Which::UnsentOfSomebody }, folder))
+                .chain(kept.map(|folder| (Which::NotUploaded, folder)))
+                .map(|(which, folder)| KeptFolder { which, folder })
                 .collect();
             let _ = tx.send(Answer::Folders(turn, folders));
         });

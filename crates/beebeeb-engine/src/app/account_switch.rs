@@ -500,7 +500,7 @@ impl<C: CredentialStores> Engine<C> {
                 tracing::warn!(why, "discard and switch: nothing was removed");
                 DiscardRefused::KeepFailed
             })?;
-            self.record_kept_folder(&kept_in)?;
+            self.record_kept_folder(&kept_in, &previous)?;
             // Every copy is proven before the first original goes: a file that changed since keeps everything here.
             if !every_copy_holds_the_same(&sources, &copies) {
                 return Err(DiscardRefused::Changed);
@@ -631,14 +631,51 @@ impl<C: CredentialStores> Engine<C> {
         crate::sign_out::kept_names::kept_root_for_this_app(self.identity)
     }
 
+    /// The folders with unsent files that the signed-in account is shown, read in the session `turn`, each with whether it
+    /// is certainly this account's: its own, or one an older version kept while no other account was used on this PC.
+    /// Empty for any other session, or while its keys are not in memory. BLOCKS (the disk): a worker's.
+    pub fn kept_unsent_folders_for(&self, turn: crate::account::SessionGeneration) -> Vec<(String, bool)> {
+        let Ok(owner) = self.session_identity() else {
+            return Vec::new();
+        };
+        let mut folders = DesktopConfig::load_for(self.identity)
+            .map(|config| config.kept_unsent_for(&owner))
+            .unwrap_or_default();
+        if folders.iter().any(|(_, own)| !own) {
+            let alone = self.parked_ids().iter().all(|id| owner.user_id.as_deref() == Some(id.as_str()))
+                && self
+                    .local_state()
+                    .is_ok_and(|state| matches!(state.with(|db| db.finder_domain_gone()), Ok(Ok(false))));
+            folders.iter_mut().for_each(|(_, own)| *own |= alone);
+        }
+        if self.session_turn() != turn {
+            return Vec::new();
+        }
+        folders
+    }
+
+    /// Dismiss of the line of `folder`, shown by [`Self::kept_unsent_folders_for`] in the session `turn`: it is not named
+    /// again. Never another account's; the folder and what is in it stay. BLOCKS (the disk): a worker's.
+    pub fn forget_kept_unsent_folder_for(
+        &self,
+        turn: crate::account::SessionGeneration,
+        folder: &str,
+    ) -> Result<(), String> {
+        let owner = self.session_identity().map_err(|refused| refused.kind().to_string())?;
+        if self.session_turn() != turn {
+            return Ok(());
+        }
+        DesktopConfig::update_for(self.identity, |config| (config.forget_kept_unsent(&owner, folder), ()))
+    }
+
     /// 1887 W9: the folder is recorded with a write that survives a power loss, before anything is removed.
-    fn record_kept_folder(&self, kept_in: &Path) -> Result<(), DiscardRefused> {
+    fn record_kept_folder(&self, kept_in: &Path, whose: &Identity) -> Result<(), DiscardRefused> {
         let path = DesktopConfig::path_for(self.identity).map_err(|_| DiscardRefused::KeepFailed)?;
         let folder = kept_in.to_string_lossy().into_owned();
         DesktopConfig::update_at_durable_with(
             &path,
             |config| {
-                config.kept_unsent_folder = Some(folder);
+                config.note_kept_unsent(Some(whose), folder);
                 (true, ())
             },
             &KeptRecordFs,
