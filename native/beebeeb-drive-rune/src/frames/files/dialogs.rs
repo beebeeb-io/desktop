@@ -621,7 +621,7 @@ pub(super) fn shell_scrolling(name: &str, width: f32, title: &str, sub: Option<&
 
 /// [`shell_scrolling`] on a Mac: the board's `.mk-sheet` (DM-0413), hanging from the title bar.
 fn sheet_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body: Vec<El>, foot: El, t: &Theme) -> El {
-    let mut head = col().key("dlg-head").gap(2.0).pt(16.0).px(20.0).pb(6.0).child(
+    let mut head = col().key("dlg-head").gap(scale::space::S2).pt(scale::space::S16).px(scale::space::S20).pb(scale::space::S6).child(
         kit::label("dlg-title", title, settings_dialog::DIALOG_TITLE, t.text)
             .role("heading")
             .level(2)
@@ -630,13 +630,13 @@ fn sheet_scrolling(name: &str, width: f32, title: &str, sub: Option<&str>, body:
     if let Some(sub) = sub {
         head = head.child(kit::label("dlg-sub", sub, dialog::ATTACHED_SUB, t.text_secondary).truncate());
     }
-    let mut inner = col().w_full().pt(8.0).px(20.0).pb(14.0).gap(12.0);
+    let mut inner = col().w_full().pt(scale::space::S8).px(scale::space::S20).pb(scale::space::S14).gap(scale::space::S12);
     for child in body {
         inner = inner.child(child);
     }
     let foot = foot
-        .py(12.0)
-        .px(20.0)
+        .py(scale::space::S12)
+        .px(scale::space::S20)
         .border_sides([kit::HAIR, 0.0, 0.0, 0.0], t.separator)
         .border_layout();
     let card = dialog::dialog(

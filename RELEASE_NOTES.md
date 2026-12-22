@@ -34,7 +34,7 @@
 
 ### Verification
 
-- Test suite: every required check of the release (Windows, macOS and Linux) passed before the merge.
+- Test suite: run on Windows, Linux and macOS before the merge. Of the Mac tests, one timing test passed only on a second run, and those of the install service ran on our own Mac.
 - Real hardware smoke test: one run on a Windows 11 test machine, installed over an earlier build. Saving the way Word, Excel and Notepad do, deleting with the Delete key, Undo, renaming, moving and using the name of a deleted item again all reached the server with the right content.
 - Known on that machine, which has no graphics card: the open window uses about a fifth of one processor core while nothing happens, and the Storage page takes 1.9 seconds to open.
 - Not verified: the Mac version was reviewed, compiled and tested automatically, but not used by hand. Linux on real hardware. Memory use with a large library.
