@@ -403,6 +403,47 @@ fn group_titles(source: &Source) -> Vec<String> {
         .collect()
 }
 
+/// A switch is drawn only when something sends what it switches: the engine raises a finished sync, a conflict and
+/// a full cache, and Beebeeb pushes the three account alerts. No notice is raised for a stopped sync or a backup.
+#[test]
+fn no_switch_is_drawn_for_an_alert_nothing_sends() {
+    let fake = fake("senders");
+    let mut source = Source::new(signed_in(&fake));
+    opened(&mut source, Pane::Notifications);
+    let titles: Vec<String> = source
+        .notifications()
+        .groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|row| row.title.clone()))
+        .collect();
+    let want = [
+        "Share links",
+        "File updates",
+        "Storage warnings",
+        "Files need a decision",
+        "Sync finished",
+        "Space on this PC",
+    ]
+    .map(|words| beebeeb_engine::os_words::for_this_os(words).as_str().to_string());
+    assert_eq!(titles, want);
+}
+
+/// The OS's own switch: read when the pane opens (never from a draw), and said by the pane.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn notifications_turned_off_in_the_os_are_read_when_the_pane_opens() {
+    let fake = fake("os-off");
+    let mut source = Source::new(signed_in(&fake));
+    source.alerts.os_reads = || false;
+    assert!(source.notifications().allowed_in_windows, "a draw asks nothing");
+    opened(&mut source, Pane::Notifications);
+    assert!(!source.notifications().allowed_in_windows);
+    source.alerts.os_reads = || true;
+    opened(&mut source, Pane::General);
+    opened(&mut source, Pane::Notifications);
+    assert!(source.notifications().allowed_in_windows, "back on: the choices are live again");
+}
+
 /// Every group with its count of rows.
 fn places(source: &Source) -> Vec<(String, usize)> {
     source
@@ -416,8 +457,7 @@ fn places(source: &Source) -> Vec<(String, usize)> {
 fn all_places() -> Vec<(String, usize)> {
     vec![
         ("Your account".to_string(), 3),
-        (beebeeb_engine::os_words::for_this_os("Sync on this PC").as_str().to_string(), 4),
-        (beebeeb_engine::os_words::for_this_os("Backups on this PC").as_str().to_string(), 2),
+        (beebeeb_engine::os_words::for_this_os("Sync on this PC").as_str().to_string(), 3),
     ]
 }
 
@@ -650,15 +690,20 @@ fn this_pcs_switches_are_in_its_settings_file_across_a_restart() {
     let engine = signed_in(&fake);
     let mut source = Source::new(engine.clone());
     opened(&mut source, Pane::Notifications);
-    let (allow, backup) = (source.notifications().allow, switch(&source, 2, 0));
+    let (allow, finished) = (source.notifications().allow, switch(&source, 1, 1));
 
     source.set_allow_notifications(!allow);
-    source.set_alert(2, 0, !backup);
+    source.set_alert(1, 1, !finished);
     assert_eq!(source.notifications().allow, !allow, "applies at once");
-    assert_eq!(switch(&source, 2, 0), !backup);
+    assert_eq!(switch(&source, 1, 1), !finished);
     assert!(settle(&mut source).is_empty());
     let file = DesktopConfig::load_for(crate::shell::identity::engine_identity()).expect("the file reads");
-    assert_eq!((file.notify_allow, file.notify_backup_finished), (!allow, !backup));
+    assert_eq!((file.notify_allow, file.notify_sync_complete), (!allow, !finished));
+    // The three switches that are not drawn keep what the file held.
+    assert_eq!(
+        (file.notify_sync_stopped, file.notify_backup_finished, file.notify_backup_attention),
+        (true, true, true)
+    );
     assert!(
         fake.writes.lock().unwrap().is_empty(),
         "nothing of this PC is sent to Beebeeb"
@@ -667,14 +712,14 @@ fn this_pcs_switches_are_in_its_settings_file_across_a_restart() {
     let mut restarted = Source::new(engine.clone());
     opened(&mut restarted, Pane::Notifications);
     assert_eq!(
-        (restarted.notifications().allow, switch(&restarted, 2, 0)),
-        (!allow, !backup)
+        (restarted.notifications().allow, switch(&restarted, 1, 1)),
+        (!allow, !finished)
     );
     restarted.set_allow_notifications(allow);
-    restarted.set_alert(2, 0, backup);
+    restarted.set_alert(1, 1, finished);
     settle(&mut restarted);
     let file = DesktopConfig::load_for(crate::shell::identity::engine_identity()).expect("the file reads");
-    assert_eq!((file.notify_allow, file.notify_backup_finished), (allow, backup));
+    assert_eq!((file.notify_allow, file.notify_sync_complete), (allow, finished));
 }
 
 #[test]
@@ -900,7 +945,7 @@ fn a_press_while_the_read_lands_changes_only_the_switch_drawn_there() {
         "this PC's switches need no read"
     );
     let stopped = switch(&source, 1, 0);
-    // A press on the account's group before it is read changes nothing; one on "Sync stopped" changes that one.
+    // A press on the account's group before it is read changes nothing; one on "Files need a decision" changes that one.
     source.set_alert(0, 0, false);
     source.set_alert(1, 0, !stopped);
     assert!(settle(&mut source).is_empty());
@@ -908,7 +953,7 @@ fn a_press_while_the_read_lands_changes_only_the_switch_drawn_there() {
     assert_eq!(source.alerts_state(0), ReadState::Ready);
     assert_eq!(source.recent_state(), ReadState::Ready);
     assert_eq!(switch(&source, 1, 0), !stopped, "the switch drawn there changed");
-    assert!(switch(&source, 0, 0), "Shared with you is as Beebeeb holds it");
+    assert!(switch(&source, 0, 0), "Share links is as Beebeeb holds it");
     // The same press after the read lands still means the same switch.
     source.set_alert(1, 0, stopped);
     assert!(settle(&mut source).is_empty());

@@ -69,6 +69,21 @@ fn show_kind(identity: AppIdentity, kind: Kind) -> Result<(), String> {
     notifier.Show(&toast).map_err(|e| e.to_string())
 }
 
+/// Whether Windows shows this app's toasts (`ToastNotifier.Setting`: off for this app, for everyone, or by a
+/// policy). Not known (no identity yet, or Windows has nothing on an app that never showed one) is yes: never a
+/// warning that may not be so.
+pub(crate) fn allowed() -> bool {
+    use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    let Some(identity) = KEPT_IDENTITY.get().copied() else {
+        return true;
+    };
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(aumid(identity)))
+        .and_then(|notifier| notifier.Setting())
+        .map_or(true, |setting| setting == NotificationSetting::Enabled)
+}
+
 /// The identity `start` was handed by the shell; `show` reads it. Unset: no toast.
 static KEPT_IDENTITY: std::sync::OnceLock<AppIdentity> = std::sync::OnceLock::new();
 

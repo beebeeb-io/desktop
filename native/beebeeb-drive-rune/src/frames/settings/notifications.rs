@@ -1,5 +1,5 @@
 //! Notifications (DW-0750, NTF-01..13) on the settings kit of variant A (`design/desktop-settings-2026-12/A-notifications-*`):
-//! one card with Allow notifications and Recent notifications, Security, then the account's, this Mac's sync and backup
+//! one card with Allow notifications and Recent notifications, Security, then the account's and this Mac's sync
 //! switches, each row ending with one thing (a switch, a value, an arrow) at -16 (-32 before an arrow). Notifications
 //! turned off for Beebeeb in the OS (DW-0750b): a notice with "Open System Settings", the choices kept and dimmed.
 //! What could not be read or confirmed is a grey notice above the first card, with "Try again".
@@ -22,6 +22,10 @@ pub const UNCONFIRMED: &str = "Couldn't check with Beebeeb. What's shown here ma
 /// The account's switches could not be read: the rows say so, and this offers the way to ask again. Nothing
 /// about the other switches: whether they can be pressed is theirs to show.
 pub const NOT_READ: &str = "Couldn't load your account's alerts.";
+/// Under Security: these have no switch, and no pop-up.
+pub const SECURITY_NOTE: &str = concat!("They don't pop up on ", beebeeb_engine::device_word!(), ".");
+/// Under the account's switches: where what they switch arrives.
+pub const FOR_YOUR_PHONE: &str = "These are alerts from the Beebeeb app on your phone.";
 /// What the source's toasts about the account's notifications say. They are these panes' own: drawn only over
 /// Notifications and Recent notifications (`super::poll`), each as what it is ([`toast_worked`]).
 pub const SAVED: &str = "Notification setting updated";
@@ -134,15 +138,13 @@ fn slug(words: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// The symbol of the account's, this Mac's sync and this Mac's backup alerts, as the board draws them.
+/// The symbol of the account's and this Mac's sync alerts, as the board draws them.
 fn alert_icon(group: usize, index: usize) -> &'static rune::Icon {
     const ACCOUNT: [&rune::Icon; 3] = [&ic::PEOPLE, &ic::DOCUMENT, &ic::DATABASE];
-    const SYNC: [&rune::Icon; 4] = [&ic::WARN_CIRCLE, &ic::COPY, &ic::CHECK, &ic::DOWNLOAD_TRAY];
-    const BACKUPS: [&rune::Icon; 2] = [&ic::CLOCK, &ic::WARN_CIRCLE];
+    const SYNC: [&rune::Icon; 3] = [&ic::COPY, &ic::CHECK, &ic::DOWNLOAD_TRAY];
     let set: &[&rune::Icon] = match group {
         0 => &ACCOUNT,
         1 => &SYNC,
-        2 => &BACKUPS,
         _ => &[],
     };
     set.get(index).copied().unwrap_or(&ic::BELL)
@@ -153,7 +155,7 @@ const SHAPE: [SkelGroup; 4] = [
     SkelGroup { title: false, rows: 2 },
     SkelGroup { title: false, rows: 1 },
     SkelGroup { title: false, rows: 3 },
-    SkelGroup { title: false, rows: 4 },
+    SkelGroup { title: false, rows: 3 },
 ];
 
 pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
@@ -182,7 +184,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         "Recent notifications",
         End::Arrow((n.new_recent > 0).then(|| format!("{} new", n.new_recent))),
     )
-    .description("Sign-ins, shares and storage warnings");
+    .description("Sign-ins, security changes and shares");
     let recent = row("row-notifications-recent", recent, t).on_press(|s: &mut State| super::go(s, "DW-0791"));
     if n.allowed_in_windows {
         let on = n.allow;
@@ -220,8 +222,9 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             Notice {
                 tone: NoticeTone::Error,
                 text: format!(
-                    "Notifications are off. Turned off for Beebeeb in {}. Nothing below arrives until they're on.",
-                    super::source::settings_app()
+                    "Notifications are off. Turned off for Beebeeb in {}. {} shows none until they're on.",
+                    super::source::settings_app(),
+                    beebeeb_engine::device_word_cap()
                 ),
                 action: Some(open),
             },
@@ -230,20 +233,18 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         body.push(group("group-notifications-app", None, vec![recent], None, t));
     }
 
-    let security = if n.allowed_in_windows {
-        "Always on".to_string()
-    } else {
-        format!("Off in {}", super::source::os_name())
-    };
+    // Nothing raises a pop-up for these on this computer (Beebeeb pushes them to a phone); what reaches it is the
+    // entry in Recent notifications, so the row says that and promises nothing else.
     body.push(group(
         "group-notifications-security",
         Some("Security"),
         vec![row(
             "row-notifications-security",
-            Row::new(&ic::SHIELD, "New sign-ins and security changes", End::Value(security)),
+            Row::new(&ic::SHIELD, "New sign-ins and security changes", End::None)
+                .description("Listed in Recent notifications"),
             t,
         )],
-        Some("These can't be turned off here, so you always hear if someone else gets in."),
+        Some(SECURITY_NOTE),
         t,
     ));
 
@@ -291,7 +292,10 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 }
             })
             .collect();
-        let grp = group(&format!("group-notifications-{g}"), Some(title), rows, None, t);
+        // The account's switches are what Beebeeb pushes to a phone; this computer registers for none, so the
+        // group says where they arrive.
+        let note = (g == 0).then_some(FOR_YOUR_PHONE);
+        let grp = group(&format!("group-notifications-{g}"), Some(title), rows, note, t);
         // Off in the OS: the choices stay, dimmed, so nothing is lost when they come back.
         body.push(if n.allowed_in_windows { grp } else { grp.opacity(0.45) });
     }

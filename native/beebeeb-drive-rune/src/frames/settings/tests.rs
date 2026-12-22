@@ -635,7 +635,7 @@ fn locations_that_could_not_load_say_so_and_try_again_loads_them() {
 #[test]
 fn alert_switches_turn_by_keyboard_and_only_an_on_switch_is_amber() {
     let mut rt = runtime("DW-0750");
-    let shared = "row-notifications-0-shared-with-you";
+    let shared = "row-notifications-0-share-links";
     let on = info(&rt, shared);
     assert_eq!(on.role, "switch");
     assert_eq!(on.label.as_deref(), Some(names(&rt, shared).as_str()));
@@ -667,14 +667,14 @@ fn an_account_switch_without_a_value_is_never_drawn_as_a_switch() {
     assert!(super::scene("DW-0750", &mut state));
     state.settings.source = Box::new(source::BoardSettings::new().with_account_alerts_not_read());
     let mut rt = window(state, (958.0, 638.0));
-    for slug in ["shared-with-you", "file-updates", "storage-warnings"] {
+    for slug in ["share-links", "file-updates", "storage-warnings"] {
         let row = format!("row-notifications-0-{slug}");
         assert_ne!(info(&rt, &row).role, "switch", "{row} is a switch");
         assert!(find(&rt, &format!("{row}-track")).is_none(), "{row} draws a switch");
         assert_eq!(part(&rt, &row, "value"), "Couldn't load");
     }
     // This PC's switches are still switches.
-    assert_eq!(info(&rt, "row-notifications-1-sync-stopped").role, "switch");
+    assert_eq!(info(&rt, "row-notifications-1-files-need-a-decision").role, "switch");
     let said = info(&rt, "notice");
     assert_eq!(said.role, "status");
     assert!(
@@ -697,17 +697,37 @@ fn an_account_switch_without_a_value_is_never_drawn_as_a_switch() {
     assert_eq!(info(&rt, "notice-retry").label.as_deref(), Some("Try again"));
 }
 #[test]
+fn the_accounts_switches_say_they_are_for_the_phone_and_no_dead_switch_is_drawn() {
+    let rt = runtime("DW-0750");
+    assert_eq!(
+        info(&rt, "group-notifications-0-note").text.as_deref(),
+        Some("These are alerts from the Beebeeb app on your phone.")
+    );
+    assert!(find(&rt, "group-notifications-1-note").is_none());
+    assert!(find(&rt, "row-notifications-1-sync-stopped").is_none());
+    // Nothing pops these up here: the row says where they are listed, not "Always on".
+    let security = "row-notifications-security";
+    assert_eq!(part(&rt, security, "desc"), "Listed in Recent notifications");
+    assert!(find(&rt, &format!("{security}-value")).is_none());
+    assert!(info(&rt, "group-notifications-security-note")
+        .text
+        .is_some_and(|words| words.starts_with("They don't pop up on ")));
+    assert!(find(&rt, "group-notifications-2").is_none(), "nothing sends a backup alert");
+}
+
+#[test]
 fn notifications_off_in_windows_keep_the_choices_out_of_reach_and_open_windows_settings() {
     let mut rt = runtime("DW-0750b");
     assert_eq!(info(&rt, "notice-off").role, "status");
-    let first = "row-notifications-0-shared-with-you";
+    let first = "row-notifications-0-share-links";
     assert!(!info(&rt, first).focusable, "a dimmed switch does not take focus");
     click(&mut rt, first);
     assert!(
         rt.state.settings.source.notifications().groups[0].1[0].on == Some(true),
         "and a press changes nothing"
     );
-    assert!(part(&rt, "row-notifications-security", "value").starts_with("Off in "));
+    let off = info(&rt, "notice-off-text").text.unwrap_or_default();
+    assert!(off.ends_with("shows none until they're on."), "{off}");
     tab_to(&mut rt, "notifications-open-os");
     key(&mut rt, Key::Enter);
     assert_eq!(rt.state.settings.intents, vec![Intent::OpenWindowsNotificationSettings]);
@@ -1199,11 +1219,14 @@ fn nothing_stays_open_across_leaving_settings_and_coming_back() {
 #[test]
 fn a_pane_taller_than_the_window_scrolls_to_the_focused_control() {
     let mut rt = runtime("DW-0750");
-    let last = "row-notifications-2-backup-needs-attention";
+    let last = &format!(
+        "row-notifications-1-space-on-{}",
+        beebeeb_engine::device_word!().to_lowercase().replace(' ', "-")
+    );
     let below = info(&rt, last).rect;
     assert!(
         below[1] + below[3] > 638.0,
-        "Backup needs attention starts below the window"
+        "Space on this PC starts below the window"
     );
     tab_to(&mut rt, last);
     settle(&mut rt);
@@ -1214,7 +1237,7 @@ fn a_pane_taller_than_the_window_scrolls_to_the_focused_control() {
     );
     key(&mut rt, space());
     assert!(
-        rt.state.settings.source.notifications().groups[2].1[1].on == Some(false),
+        rt.state.settings.source.notifications().groups[1].1[2].on == Some(false),
         "and it turns"
     );
 }
