@@ -226,6 +226,8 @@ pub struct AwayLock {
     /// Whether the cover was on when the last poll ended: a cover turned on between two polls (the tray's resume, a
     /// click on the b) still gets the instant commit of the poll that follows.
     polled_cover: bool,
+    /// [`AwayLock::sign_in_offered`] at the last poll's end.
+    polled_sign_in: bool,
     /// The engine's last idle answer said an idle time could lock (app lock on). `true` until it answered: a gap
     /// found before is covered.
     could_lock: bool,
@@ -256,6 +258,7 @@ impl Default for AwayLock {
             failed_wake: false,
             no_check: false,
             polled_cover: false,
+            polled_sign_in: false,
             could_lock: true,
             tells: WakeCover::shell(),
             looks: 0,
@@ -320,8 +323,9 @@ impl AwayLock {
     }
 
     /// The main window's poll. `open`: the engine's lock is open ([`ShellActions::screen_open`]).
-    /// `pc_idle`: [`Platform::idle_for`](super::platform::Platform::idle_for). Returns whether a look's answer came or
-    /// the cover went on or off (either way the window draws again).
+    /// `pc_idle`: [`Platform::idle_for`](super::platform::Platform::idle_for). Returns whether the window has
+    /// something else to draw: the cover went on or off, its sign-in path came or went, or a look locked. A look that
+    /// locked nothing changed nothing on screen: it comes at least once a minute and must not draw (win/094).
     pub fn poll(
         &mut self,
         open: bool,
@@ -330,7 +334,7 @@ impl AwayLock {
         wake: Option<&AppHandle<State>>,
         tx: &mut Tx,
     ) -> bool {
-        let came = self.measure(open, pc_idle, actions, wake, tx);
+        let locked = self.measure(open, pc_idle, actions, wake, tx);
         self.tell();
         let covers = self.covers();
         // Compared with the last poll's end, not this poll's start: a cover turned on between two polls (an event)
@@ -341,9 +345,12 @@ impl AwayLock {
             // the files would still show under the cover while they fade.
             tx.instant();
         }
-        came || covers != covered
+        let sign_in = self.sign_in_offered();
+        let offered = std::mem::replace(&mut self.polled_sign_in, sign_in);
+        locked || covers != covered || sign_in != offered
     }
 
+    /// Whether an answer that came in locked: this poll may have read the gate before it did.
     fn measure(
         &mut self,
         open: bool,
@@ -355,11 +362,11 @@ impl AwayLock {
         let (now, wall) = (Instant::now(), SystemTime::now());
         // A lock under the cover that an earlier poll took in: the window has read the gate since.
         let mut lift_if_open = self.cover == Cover::Locked;
-        let mut came = false;
+        let mut locked = false;
         while let Ok(looked) = self.rx.try_recv() {
-            came = true;
             self.answered += 1;
             let answer = looked.answer.unwrap_or_default();
+            locked |= answer.locked;
             if looked.idle {
                 self.looking = false;
                 let next = answer.check_again_in.unwrap_or(LOOK_AT_MOST_EVERY);
@@ -417,7 +424,7 @@ impl AwayLock {
             if self.cover != Cover::Off {
                 self.cover = Cover::Locked;
             }
-            return came;
+            return locked;
         }
         if lift_if_open {
             // Open again after the lock (an unlock, or another session): the lock screen was the window's.
@@ -446,7 +453,7 @@ impl AwayLock {
         self.seen = Some(Seen { at: now, wall, idle });
         self.resumed = false;
         if self.without || self.looking {
-            return came;
+            return locked;
         }
         // A gap just found waits for a resume of the same wake, which would replace it.
         if let Some(grace_ends) = self
@@ -455,7 +462,7 @@ impl AwayLock {
             .filter(|grace_ends| *grace_ends > now)
         {
             self.arm(grace_ends, now, tx);
-            return came;
+            return locked;
         }
         // A cover with no look for its wake (the resume's did not start) does not wait for the due look either.
         if self.away.is_none()
@@ -463,7 +470,7 @@ impl AwayLock {
             && let Some(due) = self.due.filter(|due| *due > now)
         {
             self.arm(due, now, tx);
-            return came;
+            return locked;
         }
         // A cover that failed closed asks again as the longest time away (unknown: it locks unless nothing can).
         let idle = if self.cover == Cover::Failed {
@@ -484,7 +491,7 @@ impl AwayLock {
             self.due = Some(due);
             self.arm(due, now, tx);
         }
-        came
+        locked
     }
 
     /// An event the engine is told at once: Windows' session lock, the main window closing to the tray, a wake from
@@ -551,7 +558,9 @@ impl AwayLock {
                 let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok();
                 let _ = answers.send(Looked { idle, number, answer });
                 if let Some(main) = wake {
-                    main.update(|_, _| {});
+                    // The window's poll takes the answer in, and draws only when it says so (an empty `update` drew the
+                    // whole window once a minute, for nothing).
+                    main.update_if(super::redraw::engine_woke);
                 }
             })
             .is_ok();

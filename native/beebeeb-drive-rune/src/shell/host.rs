@@ -123,6 +123,8 @@ pub struct Shell {
     /// w31: the last [`poll`] saw the account's first file list still on its way (or failed). When it is no longer,
     /// the list landed: the windows read again at once, not at the end of the (long) tick that brought it.
     first_list_awaited: bool,
+    /// This PC's date at the last poll: "Today" on a row is yesterday's once it moves ([`a_new_day`]).
+    day: Option<chrono::NaiveDate>,
     /// A finished check whose read of the folder shown waits for what is open over the rows to close
     /// (`State::reread_waits`).
     files_reread_due: bool,
@@ -188,6 +190,7 @@ impl Shell {
             sync_off_opened: 0,
             check_finished: false,
             first_list_awaited: false,
+            day: None,
             files_reread_due: false,
             away: super::away::AwayLock::default(),
             flyout_covered: None,
@@ -653,6 +656,7 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     poll_packet_text(s, tx);
     let mut changed = poll_screen(s, _seconds, tx);
     changed |= poll_capture(s, tx);
+    changed |= a_new_day(s, chrono::Local::now().date_naive());
     // Last, so a clear that `media::stop_all` posted above (a lock, a sign-out) reaches Windows in this same poll.
     // The poll also runs for a hidden window whenever it is woken (rune's `poll_hidden`), so the tray case is covered.
     (s.shell.media_pump)();
@@ -662,6 +666,12 @@ pub fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     follow_menu(s);
     super::frame_stats::note(&s.shell, changed);
     changed
+}
+
+/// The date moved since the last poll: the words made from it while drawing ("Today, 14:02") are old, and a window that
+/// draws nothing while idle would keep them. One draw a day; the engine's own rings bring the poll that finds it.
+fn a_new_day(s: &mut State, today: chrono::NaiveDate) -> bool {
+    s.shell.day.replace(today).is_some_and(|day| day != today)
 }
 
 thread_local! {
@@ -1160,7 +1170,7 @@ pub fn reopen_sync_refusal(s: &mut State) {
 /// the selection, the focused row, the sort and the rows in view stay with their items; an item that left goes from
 /// the selection. While something is open over the rows (a name typed in a row, a menu, a drag, a dialog) the read
 /// waits, and runs on the first poll after it closed. Nothing is read while the session gate is closed: a gate that
-/// opens reads the root itself ([`on_gate_change`]). `true`: it was read.
+/// opens reads the root itself ([`on_gate_change`]). `true`: it was read here, and the window changed.
 fn read_again_after_a_check(s: &mut State, tx: &mut Tx) -> bool {
     s.shell.files_reread_due |= std::mem::take(&mut s.shell.check_finished);
     if !s.shell.files_reread_due {
@@ -1185,9 +1195,9 @@ fn read_again_after_a_check(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     let (read, error) = super::state::load(s.source.as_ref(), folder.as_deref());
-    let scroll = s.take_reread(read, error);
+    let (moved, scroll) = s.take_reread(read, error);
     scroll_files_to(s, tx, scroll);
-    true
+    moved
 }
 
 /// Only while the Files list shows: the lists of other sections use the same key.
@@ -1232,8 +1242,9 @@ fn take_folder_read(s: &mut State, tx: &mut Tx) -> bool {
                 s.shell.files_reread_due = true;
                 return false;
             }
-            let scroll = s.take_reread(read, error);
+            let (moved, scroll) = s.take_reread(read, error);
             scroll_files_to(s, tx, scroll);
+            return moved;
         }
         ReadFor::Open => {
             let scroll = s.take_opened(read, error);

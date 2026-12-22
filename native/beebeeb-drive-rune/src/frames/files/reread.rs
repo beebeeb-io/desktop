@@ -71,17 +71,24 @@ impl State {
     /// A read that failed: a list with rows keeps them when the data could not be read for a moment (the next check
     /// reads again); a folder that is gone, or data that is not this account's, shows what navigation shows, and
     /// nothing of the rows stays.
-    pub(crate) fn take_reread(&mut self, read: Listing, error: Option<SourceError>) -> Option<f32> {
+    ///
+    /// Whether the window shows something else for it, and the scroll that keeps the rows in view in place. A read that
+    /// says what is shown already changes nothing (win/094: each check that found nothing drew the whole window).
+    pub(crate) fn take_reread(&mut self, read: Listing, error: Option<SourceError>) -> (bool, Option<f32>) {
         if let Some(error) = error {
             if error == SourceError::Unreadable && self.list_error.is_none() && !self.listing.items.is_empty() {
-                return None;
+                return (false, None);
             }
+            let same = self.list_error == Some(error)
+                && self.listing == read
+                && self.selected.is_none()
+                && self.actions.selection.is_empty();
             self.listing = read;
             self.list_error = Some(error);
             self.selected = None;
             self.actions.selection.clear();
             self.actions.anchor = None;
-            return None;
+            return (!same, None);
         }
         let id_of = |s: &State, row: usize| s.listing.items.get(row).map(|item| item.id.clone());
         let focus = self.selected.and_then(|row| id_of(self, row));
@@ -142,7 +149,15 @@ impl State {
             rows.extend(kept);
             rows
         };
-        self.listing = Listing { folder, path, items };
+        let merged = Listing { folder, path, items };
+        if self.list_error.is_none() && self.listing == merged {
+            // The same rows in the same places: the selection, the rows in view and the cache stand as they are. Only an
+            // item still waiting to be shown (`reveal`) can be found now.
+            let waited = self.actions.reveal.is_some();
+            let scroll = self.apply_reveal();
+            return (waited && self.actions.reveal.is_none(), scroll);
+        }
+        self.listing = merged;
         self.list_error = None;
         self.remember_listing();
         let row_of = |s: &State, id: &str| s.listing.items.iter().position(|item| item.id == id);
@@ -150,11 +165,13 @@ impl State {
         self.actions.anchor = anchor.and_then(|id| row_of(self, id.as_str()));
         self.actions.selection = chosen.iter().filter_map(|id| row_of(self, id.as_str())).collect();
         if let Some(y) = self.apply_reveal() {
-            return Some(y);
+            return (true, Some(y));
         }
-        let (before, id) = held?;
-        let now = row_of(self, id.as_str())?;
-        (now != before).then(|| (scrolled + (now as f32 - before as f32) * ROW_H).max(0.0))
+        let scroll = held.and_then(|(before, id)| {
+            let now = row_of(self, id.as_str())?;
+            (now != before).then(|| (scrolled + (now as f32 - before as f32) * ROW_H).max(0.0))
+        });
+        (true, scroll)
     }
 }
 
