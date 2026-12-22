@@ -365,7 +365,10 @@ impl State {
         let event = match frame {
             "DW-0712" => Some(Event::OpenSettings(SettingsPane::Storage)),
             "DW-0741" => Some(Event::OpenSettings(SettingsPane::Backups)),
-            "DW-0428" => Some(Event::Navigate(Route::section(Section::SyncHistory))),
+            "DW-0428" => {
+                crate::frames::this_pc::open_history(self, true);
+                None
+            }
             _ => None,
         };
         if let Some(event) = event {

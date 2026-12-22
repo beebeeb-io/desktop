@@ -41,9 +41,9 @@ const REPAIR_SUB: &str = concat!(
 );
 const REPAIR_ASK: &str = concat!("Repair Beebeeb in ", beebeeb_engine::file_manager!(), "?");
 const REPAIR_BODY: &str = concat!(
-    "Beebeeb takes itself out of ",
+    "Beebeeb stops syncing, connects to ",
     beebeeb_engine::file_manager!(),
-    " and adds itself back. Files waiting to upload are kept."
+    " again and starts syncing. Files waiting to upload are kept."
 );
 const REPAIR_FAILED: &str = concat!("Couldn't repair Beebeeb in ", beebeeb_engine::file_manager!());
 const RESTART_ROW: &str = "Restart syncing";
@@ -104,7 +104,10 @@ impl Act {
                 s.settings.drive.sync_anyway();
                 s.settings.ask(Intent::Show("DW-1203"));
             }
-            Act::Review => super::go(s, "DW-0791"),
+            Act::Review => {
+                s.settings.reset();
+                crate::frames::this_pc::open_history(s, true);
+            }
             Act::Fix => crate::shell::host::reopen_sync_refusal(s),
             Act::None => {}
         }
@@ -171,8 +174,14 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
                     act: Act::TryAgain,
                 }
             } else if head == SYNC_STOPPED {
+                // The engine says a check failed, never which file: no file is blamed.
                 let line = if tail.is_empty() {
-                    "Some files couldn't upload. They are still on this Mac.".into()
+                    concat!(
+                        "Beebeeb ran into a problem while syncing. Files on ",
+                        beebeeb_engine::device_word!(),
+                        " are unchanged."
+                    )
+                    .into()
                 } else {
                     tail
                 };

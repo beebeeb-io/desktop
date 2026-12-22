@@ -495,17 +495,45 @@ pub fn search_edit(s: &mut State) -> &mut TextEdit {
     &mut s.settings.search
 }
 
-/// What shows under the search field while something is typed. A stub until set-20 fills it with the results: the
-/// pages whose name holds the words typed.
+/// What shows under the search field while something is typed: the pages that hold what the words name.
 pub struct SearchResults;
+
+/// What each page and its sub-pages hold, by their rows' names and the words people use for them. Lowercase, one per
+/// `|`. A row that is renamed, added or gone is changed here too.
+fn holds(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::Account => {
+            "name|sign-in email|plan|subscription|export my data|privacy|sign out of drive|log out|delete your beebeeb \
+             account"
+        }
+        SettingsPage::Security => {
+            "password|two-factor authentication|2fa|authenticator|backup codes|passkeys|windows hello|touch id|sign-in \
+             activity|devices and sessions|approve a sign-in|lock beebeeb|app lock|screen capture"
+        }
+        SettingsPage::General => {
+            "theme|appearance|dark|light|open beebeeb when you log in|startup|check for updates|version|release \
+             channel|beta|release notes|about beebeeb|licences|source code|terms and privacy policy|help and report a \
+             problem|guide|diagnostics|support bundle|log file"
+        }
+        SettingsPage::Notifications => "allow notifications|recent notifications|alerts|sync finished",
+        SettingsPage::Sync => {
+            "available offline|downloaded files|free up space|bandwidth|upload limit|download limit|speed|metered \
+             connections|pause|resume|restart syncing|repair|file explorer|finder|turn off"
+        }
+        SettingsPage::Storage => {
+            "what uses your space|storage insights|largest files|storage location|trash|thumbnails|photo previews|plan"
+        }
+        SettingsPage::Backups => "desktop|documents|pictures|folders|other devices|skipped folders",
+    }
+}
 
 impl SearchResults {
     /// The pages the typed words name, in the sidebar's order.
-    pub fn stub(text: &str) -> Vec<SettingsPage> {
+    pub fn of(text: &str) -> Vec<SettingsPage> {
         let needle = text.trim().to_lowercase();
         SettingsPage::ALL
             .into_iter()
-            .filter(|p| p.label().to_lowercase().contains(&needle))
+            .filter(|p| p.label().to_lowercase().contains(&needle) || holds(*p).split('|').any(|row| row.contains(&needle)))
             .collect()
     }
 }
@@ -716,7 +744,7 @@ pub fn app_sidebar(selected: SettingsPage, head: AccountHead, search: SearchFiel
         }
     } else {
         let mut list = col().key("side-search-results").role("group").label("Search results").gap(1.0);
-        let found = SearchResults::stub(&search.text);
+        let found = SearchResults::of(&search.text);
         if found.is_empty() {
             list = list.child(kit::label("side-search-none", "No results", type_::LIST_ITEM, t.text_tertiary).px(10.0));
         }

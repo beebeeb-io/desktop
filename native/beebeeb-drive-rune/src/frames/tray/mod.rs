@@ -336,7 +336,14 @@ fn carry_out(s: &mut FlyoutState, tx: &mut Tx) {
         match intent {
             Intent::OpenBeebeeb | Intent::OpenWindow => go(s, Go::Go(Route::section(Section::Files))),
             Intent::OpenSettings => go(s, Go::Settings(SettingsPane::General)),
-            Intent::OpenSyncHistory { .. } => go(s, Go::Go(Route::section(Section::SyncHistory))),
+            Intent::OpenSyncHistory { problems } => {
+                if let Some(main) = &s.main {
+                    main.update(move |state: &mut State, _| {
+                        state.this_pc.start_on(problems);
+                        host::request(state, Go::Go(Route::section(Section::SyncHistory)));
+                    });
+                }
+            }
             Intent::OpenTrash => go(s, Go::Go(Route::section(Section::Trash))),
             Intent::ReviewConflict => go(s, Go::ReviewConflict { file: None }),
             Intent::OpenInFileExplorer => {

@@ -108,6 +108,13 @@ pub struct Asking {
 /// The order the two-versions question draws its answers in: Keep both, the default, first.
 const ANSWER_ORDER: [Exit; 4] = [Exit::KeepBoth, Exit::KeepOther, Exit::KeepThisPcs, Exit::RemoveFromList];
 
+/// Sync history, as another section opens it ([`Ui::start_on`]).
+pub fn open_history(s: &mut State, problems: bool) {
+    s.this_pc.start_on(problems);
+    use crate::shell::app::{Event, Route};
+    crate::shell::host::dispatch(s, Event::Navigate(Route::section(Section::SyncHistory)));
+}
+
 pub struct Ui {
     source: Box<dyn ThisPcSource>,
     pub filter: Filter,
@@ -251,6 +258,15 @@ impl Ui {
     /// The history has nothing at all (DW-1305), whatever the filter and the search say.
     pub fn no_history(&self) -> bool {
         self.source.history().is_empty() && self.source.problems().is_empty()
+    }
+
+    /// The filter Sync history opens on: Problems (DW-0428) when that is asked and there is a problem to list, else All.
+    pub fn start_on(&mut self, problems: bool) {
+        self.filter = if problems && self.problem_count() > 0 {
+            Filter::Problems
+        } else {
+            Filter::All
+        };
     }
 
     pub fn set_filter(&mut self, filter: Filter) {

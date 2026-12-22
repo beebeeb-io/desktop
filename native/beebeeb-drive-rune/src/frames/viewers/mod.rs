@@ -122,8 +122,6 @@ pub enum Intent {
     CreateFile { folder: Option<String>, name: String },
     /// DW-1521's Continue on an office type: New document with that app's templates (DW-1558).
     NewDocument(new_file::Kind),
-    /// DW-1508: a CSV's Edit opens it in Sheets (saved back as CSV).
-    EditInSheets,
     /// Move this file to Trash (a photo's Trash; Undo is the toast's, in Files).
     Trash,
     /// Rename this file: Files' own rename of its row.
@@ -175,7 +173,6 @@ impl Intent {
             Intent::SaveCopy => "Save a copy",
             Intent::Edit => "Edit and save from here",
             Intent::KeepOffline => "Available offline from here",
-            Intent::EditInSheets => "Edit in Sheets",
             Intent::VersionHistory => "Version history",
             Intent::Rename => "Rename",
             Intent::Office(command) => command,
@@ -1315,7 +1312,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
             return chrome::window(s, cx, ui, pdf::head(ui, doc), tools, bar, body, &pdf::status(ui), &t);
         }
         Body::Table(doc) => {
-            let (tools, body) = (table::tools(&t), table::body(ui, doc, &t));
+            let (tools, body) = (table::tools(), table::body(ui, doc, &t));
             return chrome::window(s, cx, ui, head, tools, None, body, &table::status(), &t);
         }
         Body::Archive(doc) => {

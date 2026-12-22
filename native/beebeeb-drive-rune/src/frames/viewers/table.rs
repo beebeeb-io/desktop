@@ -1,6 +1,6 @@
 //! A CSV or TSV as a table (DW-1514): the first row as the columns' names, numbers right-aligned
 //! in tabular figures, one cell selected (outlined, neutral). A press on a column's name sorts by
-//! it; the rows scroll under the names. Edit opens it in Sheets (DW-1508).
+//! it; the rows scroll under the names.
 
 use rune::tok::Family;
 use rune::{col, row, Align, El, TextStyle};
@@ -8,7 +8,7 @@ use rune::{col, row, Align, El, TextStyle};
 use super::chrome::{Dot, Status};
 use super::media::TABLE_KEY;
 use super::source::TableDoc;
-use super::{details, icons, style, text, ui, Intent, Ui};
+use super::{details, style, ui, Ui};
 use crate::theme::scale;
 use crate::theme::tokens::Theme;
 use crate::ui::kit;
@@ -23,29 +23,16 @@ const ROW_H: f32 = 29.5;
 /// A cell's padding left and right (`px-3`).
 const PAD: f32 = 12.0;
 
-pub fn tools(t: &Theme) -> Vec<El> {
-    vec![text::tool_action(
-        "tb-btn-0",
-        "Edit",
-        Some(&icons::EDIT),
-        Some(crate::frames::files::key_label("E")),
-        t,
-    )
-    .on_press(|s: &mut State| {
-        if let Some(ui) = ui(s) {
-            ui.intent(Intent::EditInSheets);
-        }
-    })]
+/// None: the frame's Edit opens the table in Sheets (DW-1508), which is not built.
+pub fn tools() -> Vec<El> {
+    Vec::new()
 }
 
 pub fn status() -> Status {
     Status {
         dot: Dot::Green,
         text: details::DECRYPTED_HERE.into(),
-        details: format!(
-            "Space for Preview \u{00B7} {} to edit",
-            crate::frames::files::key_label("E")
-        ),
+        details: "Space for Preview".into(),
     }
 }
 
@@ -95,7 +82,7 @@ pub fn body_in(ui: &Ui, doc: &TableDoc, t: &Theme, root_key: &str, table_rows: V
                 .focus_ring(2.0, -2.0, t.accent_deep)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut State| {
-                    if let Some(ui) = super::ui(s) {
+                    if let Some(ui) = ui(s) {
                         ui.sort_by(c);
                     }
                 }),
@@ -128,7 +115,7 @@ pub fn body_in(ui: &Ui, doc: &TableDoc, t: &Theme, root_key: &str, table_rows: V
             .border_sides([0.0, 0.0, kit::HAIR, 0.0], t.separator)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut State| {
-                if let Some(ui) = super::ui(s) {
+                if let Some(ui) = ui(s) {
                     ui.select_cell(r, c);
                 }
             });
