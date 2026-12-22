@@ -393,6 +393,13 @@ impl EngineBridge {
                 };
                 // The leftover of a trashed item, at its own place: settled while its row stands, as before.
                 if let Some(row) = rows.iter().find(|row| row.file_id == named) {
+                    // 0.9.4: or the item itself, back before its trash was sent.
+                    if row.status == FileStatus::Trashing
+                        && self.undo_delete_at(sync_root, path)
+                        && let Ok(Some(row)) = self.db.get_file(&named)
+                    {
+                        return self.classify_tracked_edit(path, row, os_in_sync);
+                    }
                     return self.classify_tracked_edit(path, row.clone(), os_in_sync);
                 }
                 // An id nothing here knows: its place says which file it is.

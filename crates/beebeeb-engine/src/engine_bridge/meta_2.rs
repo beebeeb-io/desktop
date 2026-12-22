@@ -904,6 +904,18 @@ fn process_metadata_row_decided(
                 bridge.db().forget_settling(file_id)?;
                 return apply(bridge);
             }
+            // 0.9.4: nor when it went to the Trash with its folder here, while another device had moved it out of that
+            // folder: the server did not trash it. A list that lags is put right by the later `file_trash`. (An op's row
+            // names no parent for the top level.)
+            let parent = f["parent_id"].as_str().filter(|parent| !parent.is_empty());
+            if cfg!(any(target_os = "windows", test))
+                && (source == RowSource::Op || f.get("parent_id").is_some())
+                && parent != entry.parent_id.as_deref().filter(|parent| !parent.is_empty())
+                && bridge.db().moved_out_of_the_trash(file_id, parent)?
+            {
+                tracing::info!(file_id = %file_id, "an item in a folder deleted here was moved out of it elsewhere; it is not in the Trash");
+                return apply(bridge);
+            }
             // Still report path/kind so a (rare) trashing folder's independent
             // children continue to enumerate; do NOT touch this row's status.
             Ok(Some((entry.path, entry.item_kind)))

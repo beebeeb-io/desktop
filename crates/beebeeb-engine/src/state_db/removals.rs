@@ -3,10 +3,10 @@
 use super::*;
 
 /// A `files` row as a [`PrunedRow`]: these columns, through [`pruned_row`].
-const PRUNED_ROW_COLUMNS: &str = "file_id, path, item_kind, local_hash,
+pub(super) const PRUNED_ROW_COLUMNS: &str = "file_id, path, item_kind, local_hash,
      CASE WHEN fetched_min_version > 0 THEN fetched_hash END, status = 'trashing'";
 
-fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
+pub(super) fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
     Ok(PrunedRow {
         file_id: row.get(0)?,
         path: row.get(1)?,
@@ -19,7 +19,7 @@ fn pruned_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrunedRow> {
 }
 
 /// 0.9.4: say of each of `rows`, not deleted or marked yet, where its entry is ([`PrunedRow::disk`]).
-fn with_places_conn(conn: &Connection, mut rows: Vec<PrunedRow>) -> rusqlite::Result<Vec<PrunedRow>> {
+pub(super) fn with_places_conn(conn: &Connection, mut rows: Vec<PrunedRow>) -> rusqlite::Result<Vec<PrunedRow>> {
     for row in &mut rows {
         let disk = super::moved_places::disk_path_conn(conn, &row.file_id, &row.path)?;
         row.disk = Some(disk).filter(|disk| disk.trim_matches('/') != row.path.trim_matches('/'));

@@ -293,6 +293,10 @@ pub(crate) fn run_scan(
             }
             // 0.9.3: only a trashed folder has this name: a new folder is made, a leftover of the trashed one is not.
             if row.is_some_and(|row| row.status == crate::state_db::FileStatus::Trashing) {
+                // 0.9.4: or that folder itself, back before its trash was sent.
+                if bridge.undo_delete_at(sync_root, dir_path) {
+                    return;
+                }
                 if bridge.folder_over_trashed(sync_root, dir_path, false).is_none()
                     && (bridge.db().trash_list_owed().unwrap_or(false)
                         || rel.is_some_and(|rel| bridge.trash_waits_at(&rel)))
@@ -721,6 +725,9 @@ pub(crate) async fn handle_delete_with(
         tracing::info!("upload driver: a safe save kept the file (its rename is not sent)");
         return;
     }
+    if a_save_took_its_place(bridge, sync_root, &entry) {
+        return;
+    }
     // The drive rule was applied above (or skipped on purpose for the engine's own change).
     match bridge.queue_finder_delete_decided(&entry.file_id) {
         Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
@@ -810,6 +817,34 @@ fn fold_a_safe_save(
     }
     tracing::info!("upload driver: a safe save kept the file (rename folded back)");
     handle_settled_path(bridge, sync_root, &new_bytes);
+    true
+}
+
+/// 0.9.4: a program saved by delete and write (or by delete and rename), and the new bytes are at `entry`'s own place
+/// already: they are its newest save, and nothing goes to the Trash. Only when they can be sent as its edit, and no other
+/// item of this PC is there. A program that writes later is met by `saved_over_a_delete`, while the trash waits.
+fn a_save_took_its_place(bridge: &EngineBridge, sync_root: &std::path::Path, entry: &crate::state_db::FileEntry) -> bool {
+    use crate::state_db::FileStatus;
+    if entry.is_dir() || !matches!(entry.status, FileStatus::Local | FileStatus::Uploading | FileStatus::Error) {
+        return false;
+    }
+    let db = bridge.db();
+    let Some(place) = entry_place(db, sync_root, &entry.file_id, &entry.path).filter(|place| place.is_file()) else {
+        return false;
+    };
+    let its_alone = crate::unknown_check::entry_identity_at(&place) == crate::unknown_check::EntryIdentity::NotPlaceholder
+        && crate::engine_bridge::relative_db_path(sync_root, &place)
+            .and_then(|rel| db.file_rows_at_disk(&rel).ok())
+            .is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    row.file_id == entry.file_id || matches!(row.status, FileStatus::Trashing | FileStatus::CloudOnly)
+                })
+            });
+    if !its_alone || !bridge.can_be_its_edit(&entry.file_id, &place).unwrap_or(false) {
+        return false;
+    }
+    tracing::info!("upload driver: a deleted file has new bytes at its place; they are its edit, nothing is trashed");
+    handle_settled_path(bridge, sync_root, &place);
     true
 }
 
