@@ -180,15 +180,21 @@ pub struct DesktopConfig {
     // TODO(0797-onboarding): add a first-run "Back up these folders?" step
     //   that pre-checks Desktop/Documents/Pictures and writes them here on
     //   accept. Until then the Manage-backup panel is the only enable path.
-    /// Known-folder keys the user has opted into backing up. Empty = none.
+    /// The `custom:<name>` switches of the chosen folders. Known-folder keys here are an older version's, without an
+    /// owner: nothing reads them as on (S13, `config/backup_accounts.rs`).
     #[serde(default)]
     pub known_folder_backup: Vec<String>,
 
     /// LD-0113 Amendment 9 (owner, decision 2338, "Ask once"): for a known folder OneDrive's Known Folder Move has
     /// moved, which folder the person chose to back up (`onedrive`: where the files are; `default`: the default
-    /// location). A moved folder with no answer here is not backed up until the person answers.
+    /// location). A moved folder with no answer is not backed up until the person answers. This field holds only an
+    /// older version's answers, without an owner; an account's own are in `backup_accounts` (S13).
     #[serde(default)]
     pub known_folder_source: std::collections::BTreeMap<String, KnownFolderSource>,
+
+    /// S13: each account's known-folder switches and answers, by its owner tag (a digest of its user id).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backup_accounts: std::collections::BTreeMap<String, super::AccountBackups>,
 
     /// DW-0737/DW-0738: the folders the person chose to back up beside the six known folders, each with its core
     /// custom name and where it is on this PC. Whether each is backed up now is its key (`custom:<name>`) in
@@ -466,6 +472,7 @@ impl Default for DesktopConfig {
             excluded_folder_ids: None,
             known_folder_backup: Vec::new(),
             known_folder_source: std::collections::BTreeMap::new(),
+            backup_accounts: std::collections::BTreeMap::new(),
             backup_chosen_folders: Vec::new(),
             known_folder_onboarding_seen: false,
             native_setup_done: None,

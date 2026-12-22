@@ -220,25 +220,4 @@ impl DesktopConfig {
             Some(self.local_cache_limit_bytes)
         }
     }
-
-    // ── Known-folder backup helpers (task 0797) ───────────────────────────
-
-    /// `true` if `key` is currently opted into known-folder backup.
-    pub fn known_folder_enabled(&self, key: &str) -> bool {
-        self.known_folder_backup.iter().any(|k| k == key)
-    }
-
-    /// Add or remove a known-folder key from the backup set. Idempotent:
-    /// enabling an already-enabled key (or disabling an absent one) is a
-    /// no-op. Keeps the list de-duplicated. Does NOT persist — the caller
-    /// (the `set_known_folder_backup` IPC) saves.
-    pub fn set_known_folder(&mut self, key: &str, backup: impl Into<KnownFolderBackup>) {
-        match backup.into() {
-            KnownFolderBackup::Enabled if !self.known_folder_enabled(key) => {
-                self.known_folder_backup.push(key.to_string());
-            }
-            KnownFolderBackup::Disabled => self.known_folder_backup.retain(|k| k != key),
-            KnownFolderBackup::Enabled => {}
-        }
-    }
 }

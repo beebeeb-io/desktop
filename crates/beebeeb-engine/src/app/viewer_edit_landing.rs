@@ -33,8 +33,8 @@ pub(super) fn link_down_since(
 pub(super) enum Fate {
     /// The upload landed as this version (the one its own write recorded).
     Landed(i64),
-    /// The server's version moved past the base; the save was taken out of the queue (nothing is sent, the bytes stay
-    /// with the editor) and the person decides. `theirs`: the version the file is at now.
+    /// The server's version moved past the base: nothing is sent and the person decides. `theirs`: the version the file
+    /// is at now. The save is out of the queue ([`Refused::Retire`]) or parked in it ([`Refused::Keep`]).
     Conflict { theirs: i64 },
     /// The save will not be sent by itself (its tries are used up for another reason): not saved.
     Failed,
@@ -46,9 +46,32 @@ pub(super) enum Fate {
     Waiting,
 }
 
-/// The fate of `queued`, saved from `base`. A stale-base park is retired here (the same transaction as Keep the other:
-/// the op, its session row and the file's held write go), so a Keep mine that follows queues behind nothing.
+/// What a look does with a save the server refused as stale once the newer version is known here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// The window that saved is waiting for this very answer and holds the text as not saved: the refused save leaves
+    /// the queue (the same transaction as Keep the other: the op, its session row and the file's held write go), so a
+    /// Keep mine that follows queues behind nothing.
+    Retire,
+    /// Nobody may be waiting (the background watch): the save stays parked with its staged copy. It is retired only
+    /// by what replaces it, in that write's own transaction (the person's answer, `state_db/superseded.rs`).
+    Keep,
+}
+
+/// The fate of `queued`, saved from `base`, with the refused save retired ([`Refused::Retire`]).
+#[cfg(test)]
 pub(super) fn look(db: &StateDb, file_id: &str, queued: &QueuedSave, base: i64) -> Result<Fate, rusqlite::Error> {
+    look_as(db, file_id, queued, base, Refused::Retire)
+}
+
+/// The fate of `queued`, saved from `base`; `refused` says what becomes of a save refused as stale.
+fn look_as(
+    db: &StateDb,
+    file_id: &str,
+    queued: &QueuedSave,
+    base: i64,
+    refused: Refused,
+) -> Result<Fate, rusqlite::Error> {
     if let Some(version) = landed_version(db, file_id, queued).filter(|version| *version > base) {
         return Ok(Fate::Landed(version));
     }
@@ -64,6 +87,9 @@ pub(super) fn look(db: &StateDb, file_id: &str, queued: &QueuedSave, base: i64) 
     let theirs = db.get_file_contract_state(file_id)?.map_or(0, |contract| contract.current_version);
     if theirs <= base {
         return Ok(Fate::ParkedStale);
+    }
+    if refused == Refused::Keep {
+        return Ok(Fate::Conflict { theirs });
     }
     match db.drop_parked(&queued.op_id, theirs)? {
         Some(released) => {
@@ -88,8 +114,9 @@ pub(super) fn look_with_head(
     queued: &QueuedSave,
     base: i64,
     head: Option<(i64, i64)>,
+    refused: Refused,
 ) -> Result<Fate, rusqlite::Error> {
-    let fate = look(db, file_id, queued, base)?;
+    let fate = look_as(db, file_id, queued, base, refused)?;
     let (Fate::ParkedStale, Some((version, size))) = (fate, head) else {
         return Ok(fate);
     };
@@ -97,5 +124,5 @@ pub(super) fn look_with_head(
         return Ok(fate);
     }
     db.apply_snapshot_version(file_id, version, size, false)?;
-    look(db, file_id, queued, base)
+    look_as(db, file_id, queued, base, refused)
 }

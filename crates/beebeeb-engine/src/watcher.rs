@@ -194,7 +194,7 @@ pub(crate) fn run_scan(
     let enabled_backup_keys: Option<std::collections::HashSet<String>> =
         crate::config::DesktopConfig::load_for(bridge.identity)
             .ok()
-            .map(|cfg| cfg.known_folder_backup.iter().cloned().collect());
+            .map(|cfg| cfg.backup_keys_of(bridge.db()).into_iter().collect());
     memo.backup_keys = enabled_backup_keys.clone();
 
     // `true` if `rel`-derived path belongs to a backup folder that is currently

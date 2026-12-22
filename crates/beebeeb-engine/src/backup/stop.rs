@@ -294,12 +294,13 @@ pub fn reconcile_stopped_switches(
     // The owner's own switches alone (P3-8): a stop row of this owner's can name a chosen folder's key that another
     // account's folder holds now (this owner's folder of that name was removed after it stopped). Settings that cannot
     // be read tell no chosen folder's owner: only the known folders' switches are tried then.
+    let owner = db.owner()?;
     let still_on: Vec<String> = match crate::config::DesktopConfig::load_for(identity) {
         Ok(cfg) => {
             let owners = crate::app::bindings::backup_folders::runner_chosen(db, &cfg);
             stopped
                 .iter()
-                .filter(|key| cfg.known_folder_enabled(key) && crate::backup::host::owners_switch(key, &owners))
+                .filter(|key| cfg.backup_enabled_for(owner.as_ref(), key) && crate::backup::host::owners_switch(key, &owners))
                 .cloned()
                 .collect()
         }
@@ -310,7 +311,7 @@ pub fn reconcile_stopped_switches(
             .collect(),
     };
     if !still_on.is_empty() {
-        let switched = crate::backup::host::switch_off_in_settings(identity, &still_on);
+        let switched = crate::backup::host::switch_off_in_settings(identity, owner.as_ref(), &still_on);
         tracing::warn!(
             still_on = still_on.len(),
             switched,
@@ -349,7 +350,7 @@ pub struct StopView {
     pub check_note: Option<&'static str>,
 }
 
-/// The stops the card needs, read once: none (and no state DB opened) while every folder is on.
+/// The stops the card needs, read once: none while every folder is on for the local data's owner.
 ///
 /// Task 2488: `pub` only with the `direct-state-db` feature (the Tauri shell): it opens the state database itself,
 /// asking nobody whose it is. The native shell has no such reader.
@@ -358,16 +359,20 @@ pub fn stopped_backups(
     identity: &'static crate::identity::EngineIdentity,
     cfg: &crate::config::DesktopConfig,
 ) -> Vec<BackupStop> {
+    let Some(db) = crate::local_state::state_db_for_config_unbound(identity, cfg)
+        .ok()
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    let owner = db.owner().ok().flatten();
     if crate::known_folder::KNOWN_FOLDERS
         .iter()
-        .all(|kf| cfg.known_folder_enabled(kf.key))
+        .all(|kf| cfg.backup_enabled_for(owner.as_ref(), kf.key))
     {
         return Vec::new();
     }
-    let db = crate::local_state::state_db_for_config_unbound(identity, cfg)
-        .ok()
-        .flatten();
-    db.and_then(|db| db.backup_stops().ok()).unwrap_or_default()
+    db.backup_stops().unwrap_or_default()
 }
 
 /// The card's view of `key`'s backup.

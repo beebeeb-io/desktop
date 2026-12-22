@@ -786,18 +786,14 @@ async fn run(
                 // An unreadable config runs no pass, as the mirror did.
                 match crate::config::DesktopConfig::load_for(identity) {
                     Ok(cfg) => {
-                        let mut sources = crate::backup::sources::backup_sources(
+                        // The folders of the account this local data is bound to, and no other's (S13, P3-8).
+                        let sources = crate::backup::sources_for_database(
                             &db,
-                            &cfg.known_folder_backup,
-                            &cfg.known_folder_source,
-                        );
-                        // DW-0737: the folders the person chose, passed like a known folder: this local data's
-                        // owner's alone (P3-8; an untagged one is nobody's).
-                        sources.extend(crate::backup::sources::chosen_sources(
-                            &crate::app::bindings::backup_folders::runner_chosen(&db, &cfg),
-                            &cfg.known_folder_backup,
+                            &cfg,
+                            Some(&db),
                             Some(&sync_root),
-                        ));
+                            crate::backup::kfm::known_folder_paths,
+                        );
                         // LD-0113 §6.2: a moved original (a Known Folder Move) or a newly resolved device folder
                         // changes what is protected; the folder switch refreshes at once (`set_known_folder_backup`).
                         crate::backup_protect::set_own_backups(crate::backup::own_backups_for(&db, &sources));

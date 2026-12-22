@@ -99,6 +99,9 @@ pub struct EngineBridge {
     /// Which queued write of a file a content modify may be queued after ([`Self::chained_after`]): any, unless the
     /// caller says otherwise (the viewer's save: its own opening's only).
     chain_after: crate::write_token::ChainAfter,
+    /// The window's own saves that the next content write replaces, as `(file id, op ids)`: retired in that write's
+    /// accept ([`crate::state_db::Superseded`]). Empty for everything but a save made in the app.
+    superseded: (String, Vec<String>),
     #[cfg(any(test, feature = "test-support"))]
     pub seams: Seams,
 }

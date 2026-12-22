@@ -950,6 +950,8 @@ impl<C: CredentialStores> Engine<C> {
             }
             // (7) The local data is bound to the session's account (another account's data refuses, nothing reset).
             let data = self.local_data_for_start(&sync_root, &identity)?;
+            // An older version's folder backups get their owner before anything records a new one (S13).
+            self.settle_older_backup_settings(&data, &identity)?;
             // Another account's data goes first.
             let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {

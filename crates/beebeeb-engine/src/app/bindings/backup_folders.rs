@@ -47,7 +47,7 @@ use beebeeb_core::backup::custom_category_name;
 use sha2::{Digest, Sha256};
 
 use crate::account::SessionGeneration;
-use crate::account_binding::{canonical_email, Identity};
+use crate::account_binding::{canonical_email, same_account, Identity};
 use crate::app::backups_api::BackupsError;
 use crate::app::{CredentialStores, Engine, LocalStateRefused, OwnedState};
 use crate::backup::kfm::{self, KnownFolderPaths};
@@ -390,7 +390,7 @@ fn places(config: &DesktopConfig, owner: Option<&Identity>, paths: impl Fn(&str)
         .into_iter()
         .map(|folder| Place {
             key: folder.key(),
-            on: config.known_folder_enabled(&folder.key()),
+            on: config.backup_enabled_for(owner, &folder.key()),
             name: folder.name,
             path: folder.path,
             known: false,
@@ -404,7 +404,7 @@ fn places(config: &DesktopConfig, owner: Option<&Identity>, paths: impl Fn(&str)
                 name: folder.display_name.to_string(),
                 path,
                 known: true,
-                on: config.known_folder_enabled(folder.key),
+                on: config.backup_enabled_for(owner, folder.key),
             });
         }
     }
@@ -589,7 +589,7 @@ pub fn add_to_with(
     };
     let key = folder.key();
     config.backup_chosen_folders.push(folder);
-    config.set_known_folder(&key, true);
+    config.set_backup_for(None, &key, true);
     Ok(key)
 }
 
@@ -610,8 +610,8 @@ pub fn remove_from(config: &mut DesktopConfig, key: &str) -> Option<Removed> {
         .iter()
         .position(|folder| folder.key() == key)?;
     let folder = config.backup_chosen_folders.remove(at);
-    let was_on = config.known_folder_enabled(key);
-    config.set_known_folder(key, false);
+    let was_on = config.known_folder_backup.iter().any(|on| on == key);
+    config.set_backup_for(None, key, false);
     Some(Removed { folder, at, was_on })
 }
 
@@ -622,7 +622,7 @@ pub fn put_back_into(config: &mut DesktopConfig, removed: &Removed) {
         let at = removed.at.min(config.backup_chosen_folders.len());
         config.backup_chosen_folders.insert(at, removed.folder.clone());
     }
-    config.set_known_folder(&key, removed.was_on);
+    config.set_backup_for(None, &key, removed.was_on);
 }
 
 /// Record `folder_id` as the folder of `owner`'s chosen folder `key`'s backup (the pass, before it creates that
@@ -823,8 +823,17 @@ impl<C: CredentialStores> Engine<C> {
     /// Whose folders a switch under `handle` compares with (P3-3, [`switch_on_refusal`]): the local data's owner, or
     /// the session's account while nothing has synced. `None` when that cannot be told: then no chosen folder is
     /// compared (none is passed for an owner that cannot be told either).
+    /// A local state whose owner is recorded by an email alone takes the session's user id for the same account: the
+    /// known folders' switches are kept by it (S13).
     pub(crate) fn switch_asker(&self, handle: Option<&OwnedState<'_>>) -> Option<Identity> {
-        self.chosen_asker(handle).ok()
+        let mut asker = self.chosen_asker(handle).ok()?;
+        if asker.user_id.is_none()
+            && let Ok(session) = self.session_identity()
+            && same_account(&asker, &session) == Some(true)
+        {
+            asker.user_id = session.user_id;
+        }
+        Some(asker)
     }
 
     /// The words for a switch of `key` that was refused with `BackupsError::Nested` (P3-3): the folder it nests with,
@@ -950,7 +959,8 @@ impl<C: CredentialStores> Engine<C> {
     /// S11 (wave 3, folded into A7): which folder the known folder `key`, moved by OneDrive's Known Folder Move, is
     /// backed up from (LD-0113 Amendment 9, "Ask once"), for the session a person pressed under (P3-14: bound to that
     /// session like its neighbours). The answer is written to the settings file (`known_folder_source`), its question
-    /// is settled and the protection follows. Refused, with nothing written, for a key that is not one of the six, once
+    /// is settled and the protection follows. The answer is the asking account's alone (S13). Refused, with nothing
+    /// written, while that account's user id is not known, for a key that is not one of the six, once
     /// `session` is not the one in memory, and unless the local state is the signed-in account's or nothing has
     /// synced on this computer yet. BLOCKS: a worker's.
     pub fn choose_backup_source_for(
@@ -964,10 +974,11 @@ impl<C: CredentialStores> Engine<C> {
         }
         let handle = self.backup_folders_state(session)?;
         let identity = self.identity;
-        DesktopConfig::update_for(identity, |config| {
-            let was = config.known_folder_source.insert(key.to_string(), choice);
-            (was != Some(choice), ())
-        })
+        let asker = self
+            .switch_asker(handle.as_ref())
+            .filter(|asker| owner_tag(asker).is_some())
+            .ok_or(BackupsError::Refused(LocalStateRefused::IdentityUnknown))?;
+        DesktopConfig::update_for(identity, |config| (config.set_backup_source_for(&asker, key, choice), ()))
         .map_err(|_| BackupsError::Settings)?;
         if let Some(handle) = &handle {
             handle
