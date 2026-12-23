@@ -173,7 +173,8 @@ pub fn sync_refusal(view: &SyncView, folder: Option<String>) -> Option<SyncOff> 
 const KEPT_NOTICE: u64 = u64::MAX;
 
 /// M11: what `word` adds to the modal: the card that says what was kept (whatever the view says: the start that
-/// follows has its own turn), or, while the folder is still gone, that its changes could not be kept.
+/// follows has its own turn), or, while the folder is still gone, that its changes could not be kept. On a Mac also, when
+/// the question about another account's changes opens again, that they could not be kept.
 pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWord>) -> Option<SyncOff> {
     match word {
         Some(LostFolderWord::Kept(kept)) => Some(SyncOff {
@@ -182,6 +183,7 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 files: kept.files,
                 others: kept.others,
                 sealed: kept.sealed,
+                damaged: kept.damaged,
                 of_another_account: kept.of_another_account,
             },
             // The dated folder is in a folder whose name a person can look for.
@@ -197,10 +199,32 @@ pub fn with_lost_folder_word(refusal: Option<SyncOff>, word: Option<LostFolderWo
                 kind: Refused::LostFolderNotKept,
                 ..off
             },
+            Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => SyncOff {
+                kind: Refused::OtherAccountsChangesNotKept,
+                ..off
+            },
             _ => off,
         }),
         None => refusal,
     }
+}
+
+/// The attempt number of the card about files macOS kept: no start's.
+const FINDER_KEPT_NOTICE: u64 = u64::MAX - 1;
+
+/// What `folder`, where macOS kept files when the Finder location went, adds to the modal: its card, unless a lost
+/// folder's or another account's changes are told first.
+pub fn with_finders_folder(off: Option<SyncOff>, folder: Option<String>) -> Option<SyncOff> {
+    let Some(folder) = folder.filter(|_| !off.as_ref().is_some_and(|off| off.kind.is_a_word())) else {
+        return off;
+    };
+    Some(SyncOff {
+        attempt: FINDER_KEPT_NOTICE,
+        kind: Refused::KeptByFinder,
+        folder: std::path::Path::new(&folder)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    })
 }
 
 /// The engine's refusal in the modal's terms, one for one.

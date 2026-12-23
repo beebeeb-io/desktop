@@ -12,6 +12,10 @@
 //! folder. M11: once a lost sync folder is let go of, the same card says how many changes that were never sent were
 //! kept, and where; and when they could not be kept, that nothing was changed.
 //!
+//! macOS: the previous account's synced files are the system's, so what can be left of it is changes that were never
+//! sent. "Keep them aside" copies those into the app's kept folder, and the card above says what was kept. A card of the
+//! same kind names the folder macOS kept files in when it took a Finder location out.
+//!
 //! The shell opens it once per refused attempt (`shell::host::poll`) and draws it over whatever the window shows
 //! (`registry::DIALOGS`); this file is its words and its card, drawn with the one dialog card (`ui::dialog`). The
 //! board has no frame for it: a UI test and a look at the headless render stand in for a frame gate.
@@ -26,6 +30,9 @@ use crate::shell::registry::{DialogFrame, FeedbackPolicy, FrameGroup};
 use crate::theme::tokens::{self, type_};
 use crate::ui::settings_dialog::{self, Weight};
 use crate::ui::{banner, dialog, kit};
+
+/// "this Mac" or "this PC".
+const HERE: &str = beebeeb_engine::device_word!();
 
 /// Why the start was refused, as the engine said it (`SyncStartRefused`, one for one), and the two words on a lost
 /// sync folder's changes (`LostFolderWord`).
@@ -42,19 +49,25 @@ pub enum Refused {
     UnsentFileOfAnotherAccount,
     /// dc-RC-b: the previous account left files of its own in the sync folder (no synced copies).
     LeftoverFilesOfAnotherAccount,
+    /// macOS: the previous account's unsent changes could not be copied when the person asked for it.
+    OtherAccountsChangesNotKept,
     /// S14: a new install found files in the sync folder.
     FilesFoundInFolder,
     /// M11: the folder is gone and its unsent changes could not be copied, so it was not let go of.
     LostFolderNotKept,
     /// M11, no refusal: the lost folder was let go of. The files that were kept (`SyncOff::folder` names the folder
-    /// they are in), the changes there was nothing to keep of, the documents that stay sealed, and whether they are
-    /// not known to be the signed-in account's own.
+    /// they are in), the changes there was nothing to keep of, the documents that stay sealed, the files kept that may be
+    /// damaged, and whether they are not known to be the signed-in account's own.
     LostFolderKept {
         files: usize,
         others: usize,
         sealed: usize,
+        damaged: usize,
         of_another_account: bool,
     },
+    /// No refusal (macOS): the Finder location went, and macOS kept files that hadn't been handed over yet
+    /// (`SyncOff::folder` names the folder).
+    KeptByFinder,
     IdentityUnknown,
     StopUnconfirmed,
     /// A stopped proof still holds its client: the refusal ends by itself, so it is a retry.
@@ -65,7 +78,7 @@ pub enum Refused {
 
 impl Refused {
     /// Every kind, for the tests (a code where one is carried).
-    pub const ALL: [Refused; 15] = [
+    pub const ALL: [Refused; 17] = [
         Refused::FolderOfAnotherProvider,
         Refused::FolderUnreadable,
         Refused::FolderMissing,
@@ -75,20 +88,28 @@ impl Refused {
         Refused::OtherAccountsData,
         Refused::UnsentFileOfAnotherAccount,
         Refused::LeftoverFilesOfAnotherAccount,
+        Refused::OtherAccountsChangesNotKept,
         Refused::FilesFoundInFolder,
         Refused::LostFolderNotKept,
         Refused::LostFolderKept {
             files: 3,
             others: 2,
             sealed: 1,
+            damaged: 1,
             of_another_account: false,
         },
+        Refused::KeptByFinder,
         Refused::IdentityUnknown,
         Refused::StopUnconfirmed,
         Refused::StopFinishing,
         Refused::StateInUse,
         Refused::Other,
     ];
+
+    /// The card only tells what was kept: no start was refused, so it waits for the window and is shown once.
+    pub fn is_a_word(self) -> bool {
+        matches!(self, Refused::LostFolderKept { .. } | Refused::KeptByFinder)
+    }
 }
 
 /// One refused start attempt: what the modal shows.
@@ -154,6 +175,8 @@ const RESTART: &[Action] = &[Action::Quit, Action::Close];
 const NO_FIX: &[Action] = &[Action::Close];
 const UNSENT: &[Action] = &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close];
 const LEFTOVER: &[Action] = &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close];
+/// A Mac: the changes are copies outside any folder of a person's, so a discard would keep the same copies.
+const LEFTOVER_ON_A_MAC: &[Action] = &[Action::KeepAside, Action::Close];
 const FOUND: &[Action] = &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close];
 const KEPT: &[Action] = &[Action::ShowKept, Action::Close];
 const LOST: &[Action] = &[
@@ -193,7 +216,7 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         Refused::FolderMissing => (
             "The sync folder is gone".to_string(),
             format!(
-                "The folder {folder} isn\u{2019}t where {product} synced it. Nothing was changed on this PC or in \
+                "The folder {folder} isn\u{2019}t where {product} synced it. Nothing was changed on {HERE} or in \
                  your account."
             ),
             "If you moved or renamed it, put it back, then try again. Or make a new folder in the same place, or \
@@ -212,13 +235,20 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
             RETRY,
         ),
         Refused::OtherAccountsData => (
-            "Sync can\u{2019}t start on this PC".to_string(),
+            format!("Sync can\u{2019}t start on {HERE}"),
             format!(
-                "{product} couldn\u{2019}t confirm that the files on this PC belong to the account you\u{2019}re \
+                "{product} couldn\u{2019}t confirm that the files on {HERE} belong to the account you\u{2019}re \
                  signed in to, so it didn\u{2019}t sync. Nothing was uploaded or deleted."
             ),
-            no_fix,
-            NO_FIX,
+            if cfg!(target_os = "macos") {
+                format!(
+                    "Try again. If it keeps happening, quit {product} and open it again, or sign in to the account that \
+                     was used here before."
+                )
+            } else {
+                no_fix
+            },
+            if cfg!(target_os = "macos") { RETRY } else { NO_FIX },
         ),
         Refused::UnsentFileOfAnotherAccount => (
             "A file may hold changes that were never sent".to_string(),
@@ -230,6 +260,30 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
              sync folder, then try again. Or discard them: a copy of each is kept first."
                 .to_string(),
             UNSENT,
+        ),
+        Refused::LeftoverFilesOfAnotherAccount if cfg!(target_os = "macos") => (
+            "Another account has changes that were never sent".to_string(),
+            format!(
+                "The account that was signed in before on {HERE} has changes that were never sent, so {product} \
+                 didn\u{2019}t sync. Nothing was uploaded or deleted."
+            ),
+            "Keep them aside: the files are copied to a new folder in \u{201c}Changes not sent\u{201d} on this Mac, \
+             which you can open right after, and sync starts. Renames, moves and deletes can\u{2019}t be kept. Or sign \
+             in to that account again so it can send them."
+                .to_string(),
+            LEFTOVER_ON_A_MAC,
+        ),
+        Refused::OtherAccountsChangesNotKept => (
+            "Another account\u{2019}s changes couldn\u{2019}t be kept".to_string(),
+            format!(
+                "{product} couldn\u{2019}t copy the changes of the account that was signed in before on {HERE}, so it \
+                 didn\u{2019}t sync. Nothing was uploaded or deleted."
+            ),
+            format!(
+                "Make sure {HERE} has free disk space, then keep them aside again. Or sign in to that account again so it \
+                 can send them."
+            ),
+            LEFTOVER_ON_A_MAC,
         ),
         Refused::LeftoverFilesOfAnotherAccount => (
             "Files from another account are in the sync folder".to_string(),
@@ -259,26 +313,41 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
             "Changes that were never sent couldn\u{2019}t be kept".to_string(),
             format!(
                 "The folder {folder} is gone, and {product} couldn\u{2019}t copy the changes in it that were never \
-                 sent. Nothing was changed on this PC or in your account."
+                 sent. Nothing was changed on {HERE} or in your account."
             ),
-            "Make sure this PC has free disk space, then make a new folder or choose another again. If you moved or \
-             renamed the folder, put it back, then try again."
-                .to_string(),
+            format!(
+                "Make sure {HERE} has free disk space, then make a new folder or choose another again. If you moved or \
+                 renamed the folder, put it back, then try again."
+            ),
             LOST,
         ),
         Refused::LostFolderKept {
             files,
             others,
             sealed,
+            damaged,
             of_another_account: false,
-        } => lost_folder_kept(files, others, sealed, &folder),
-        Refused::LostFolderKept { files, others, sealed, .. } => {
-            another_accounts_lost_folder_kept(files, others, sealed, &folder)
-        }
+        } => lost_folder_kept(files, others, sealed, damaged, &folder),
+        Refused::LostFolderKept {
+            files,
+            others,
+            sealed,
+            damaged,
+            ..
+        } => another_accounts_lost_folder_kept(files, others, sealed, damaged, &folder),
+        Refused::KeptByFinder => (
+            format!("Files kept on {HERE}"),
+            format!(
+                "Files that hadn\u{2019}t reached Beebeeb yet were kept on {HERE}, in the folder {folder}. They may be of \
+                 another account that was signed in here."
+            ),
+            "If you still need them, copy them to a folder of your own.".to_string(),
+            KEPT,
+        ),
         Refused::IdentityUnknown => (
             "Sync can\u{2019}t confirm your account".to_string(),
             format!(
-                "{product} couldn\u{2019}t confirm which account the files on this PC belong to, so it \
+                "{product} couldn\u{2019}t confirm which account the files on {HERE} belong to, so it \
                  didn\u{2019}t sync. Nothing was uploaded or deleted."
             ),
             no_fix,
@@ -305,7 +374,7 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         Refused::StateInUse => (
             "Another program is syncing".to_string(),
             format!(
-                "Another {product} program, such as an older version or the command line, is syncing on this PC, \
+                "Another {product} program, such as an older version or the command line, is syncing on {HERE}, \
                  so this one didn\u{2019}t start. Nothing was changed."
             ),
             "Quit the other one, then try again.".to_string(),
@@ -313,7 +382,7 @@ pub fn words(off: &SyncOff, product: &str) -> Words {
         ),
         Refused::Other => (
             "Sync didn\u{2019}t start".to_string(),
-            "Sync stopped as it started, or couldn\u{2019}t open its data on this PC. Nothing was changed.".to_string(),
+            format!("Sync stopped as it started, or couldn\u{2019}t open its data on {HERE}. Nothing was changed."),
             format!("Try again. If it keeps happening, quit {product} and open it again."),
             RETRY,
         ),
@@ -335,11 +404,25 @@ fn some(n: usize, one: &str, more: &str) -> Option<String> {
     }
 }
 
+/// The files that may be damaged, and where they are: beside the other ones when there are any.
+fn may_be_damaged(damaged: usize, files: usize, folder: &str) -> Option<String> {
+    let place = match files {
+        0 => format!("a new folder in {folder}"),
+        _ => "the same folder".to_string(),
+    };
+    some(
+        damaged,
+        &format!("1 file may be damaged. It is in {place}, with \u{201c}may be damaged\u{201d} in its name."),
+        &format!("{{n}} files may be damaged. They are in {place}, with \u{201c}may be damaged\u{201d} in their names."),
+    )
+}
+
 /// M11: what became of a lost sync folder's changes: what was kept and where, and what could not be, never a zero.
 fn lost_folder_kept(
     files: usize,
     others: usize,
     sealed: usize,
+    damaged: usize,
     folder: &str,
 ) -> (String, String, String, &'static [Action]) {
     let happened = [
@@ -348,10 +431,13 @@ fn lost_folder_kept(
             &format!("1 file with changes that were never sent is now in a new folder in {folder}."),
             &format!("{{n}} files with changes that were never sent are now in a new folder in {folder}."),
         ),
+        may_be_damaged(damaged, files, folder),
         some(
             sealed,
-            "1 document that was never sent is still encrypted and couldn\u{2019}t be opened. It stays on this PC.",
-            "{n} documents that were never sent are still encrypted and couldn\u{2019}t be opened. They stay on this PC.",
+            &format!("1 document that was never sent is still encrypted and couldn\u{2019}t be opened. It stays on {HERE}."),
+            &format!(
+                "{{n}} documents that were never sent are still encrypted and couldn\u{2019}t be opened. They stay on {HERE}."
+            ),
         ),
         some(
             others,
@@ -375,7 +461,7 @@ fn lost_folder_kept(
         "Changes that were never sent".to_string(),
         happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
         fix.join(" "),
-        if files > 0 { KEPT } else { NO_FIX },
+        if files + damaged > 0 { KEPT } else { NO_FIX },
     )
 }
 
@@ -385,6 +471,7 @@ fn another_accounts_lost_folder_kept(
     files: usize,
     others: usize,
     sealed: usize,
+    damaged: usize,
     folder: &str,
 ) -> (String, String, String, &'static [Action]) {
     let happened = [
@@ -394,10 +481,11 @@ fn another_accounts_lost_folder_kept(
             &format!("1 file is now in a new folder in {folder}."),
             &format!("{{n}} files are now in a new folder in {folder}."),
         ),
+        may_be_damaged(damaged, files, folder),
         some(
             sealed,
-            "1 document is still encrypted and couldn\u{2019}t be opened. It stays on this PC.",
-            "{n} documents are still encrypted and couldn\u{2019}t be opened. They stay on this PC.",
+            &format!("1 document is still encrypted and couldn\u{2019}t be opened. It stays on {HERE}."),
+            &format!("{{n}} documents are still encrypted and couldn\u{2019}t be opened. They stay on {HERE}."),
         ),
         some(
             others,
@@ -409,7 +497,7 @@ fn another_accounts_lost_folder_kept(
         "Another account\u{2019}s changes were never sent".to_string(),
         happened.into_iter().flatten().collect::<Vec<_>>().join(" "),
         "Nothing was changed in your account.".to_string(),
-        if files > 0 { KEPT } else { NO_FIX },
+        if files + damaged > 0 { KEPT } else { NO_FIX },
     )
 }
 

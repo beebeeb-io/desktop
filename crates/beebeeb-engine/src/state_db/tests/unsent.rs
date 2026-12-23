@@ -800,3 +800,42 @@ fn a_queued_save_from_the_app_is_not_work_in_the_folder() {
             .unwrap();
     assert_eq!(queued, 1, "the save is still queued");
 }
+
+/// An item in the account's Trash with nothing queued for it is at rest: it keeps no other account out, and a sign-out
+/// counts no work for it. A move to the Trash that was not sent is a queued change, and does.
+#[test]
+fn an_item_in_the_trash_is_no_work_and_a_trash_that_was_not_sent_is() {
+    let (_dir, db) = db();
+    queue(&db, "gone", ("trash_file", None), (None, 0, 0), None, 1);
+    sql(&db, "UPDATE files SET status = 'trashing'", []);
+    assert_eq!(db.work_waiting_for_a_person().unwrap(), Some("queued change"));
+    assert_eq!(db.work_in_the_folder().unwrap(), None, "a trash is no item in the folder");
+    assert!(db.windows_signout_preflight().is_err());
+
+    sql(&db, "DELETE FROM operation_queue", []);
+
+    assert_eq!(db.work_waiting_for_a_person().unwrap(), None);
+    assert_eq!(db.work_in_the_folder().unwrap(), Some(Vec::new()));
+    assert!(db.windows_signout_preflight().is_ok());
+    assert_eq!(db.windows_signout_counts().unwrap().waiting, 0);
+}
+
+/// A new file that went to the Trash with its folder before it was sent has its only bytes in the staged copy: an
+/// account switch neither counts it as work in the folder nor forgets it.
+#[test]
+fn a_new_file_in_the_trash_that_was_never_sent_keeps_its_staged_copy() {
+    let (dir, db) = db();
+    let staged = dir.path().join("staged");
+    std::fs::write(&staged, b"never sent").unwrap();
+    queue(&db, "new", ("upload_version", None), (None, 0, 0), None, 1);
+    let path = staged.to_string_lossy().into_owned();
+    sql(&db, "UPDATE operation_queue SET payload_path = ?1", params![path]);
+    assert!(db.work_in_the_folder().unwrap().is_some(), "a live new file is an item in the folder");
+
+    sql(&db, "UPDATE files SET status = 'trashing', current_version = 0", []);
+
+    assert_eq!(db.work_in_the_folder().unwrap(), None);
+    assert_eq!(db.forget_work_in_the_folder().unwrap(), None);
+    assert_eq!(db.staged_copy_of_new_file("file-new").unwrap(), Some(path), "it is still queued");
+    assert!(staged.exists());
+}

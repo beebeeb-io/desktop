@@ -32,6 +32,12 @@ pub trait SyncRootPort: Send + Sync {
     fn remove_synced_items(&self, _db: &StateDb, _folder: &Path, _unasked: &[String]) -> Result<(), String> {
         Err("this OS cannot remove another account's synced items".to_string())
     }
+    /// Whether the synced items are in storage of the system's own, not in `folder` (macOS: a File Provider domain).
+    /// Then nothing of a person's is in `folder`, and [`remove_synced_items`](Self::remove_synced_items) takes the whole
+    /// place out of the system, which itself keeps every file in it that was never handed over.
+    fn items_are_in_system_storage(&self) -> bool {
+        false
+    }
     /// Whether the item at `path` (as the database writes it, under `folder`) may hold bytes on this PC. Asked for a
     /// file of unknown content before an account switch: one that may is never deleted unasked (sign-out's D11 rule).
     /// `false` only when the OS proves there are none: no item is there. An OS that cannot tell says `true`.
@@ -100,6 +106,16 @@ impl SyncRootPort for OsSyncRoots {
         )
         .map(|_| ())
         .map_err(|_| "the purge refused".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    fn items_are_in_system_storage(&self) -> bool {
+        true
+    }
+    /// The Finder location of the previous account goes, whole; macOS keeps what was never handed over in a folder of
+    /// its own. `Ok` also when there was none.
+    #[cfg(target_os = "macos")]
+    fn remove_synced_items(&self, _db: &StateDb, _folder: &Path, _unasked: &[String]) -> Result<(), String> {
+        crate::file_provider_port::remove_location().map_err(|_| "the Finder location stays".to_string())
     }
     /// No item at the path: no bytes. A placeholder with no byte on disk (never fetched into) holds none either (w29:
     /// proven through a handle that fetches nothing). Any other item (an ordinary file, a placeholder with anything

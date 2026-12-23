@@ -156,7 +156,7 @@ pub(super) const OWED_SIGNAL_MAX_IDS: usize = 2000;
 
 /// What the debt becomes past the cap: one id no row has. `working_set_signal_needed` treats the
 /// unknown parent as a change that always signals, so the signal still goes out, unfiltered.
-pub(super) const OWED_SIGNAL_UNKNOWN_ID: &str = "__owed-working-set-signal__";
+pub(crate) const OWED_SIGNAL_UNKNOWN_ID: &str = "__owed-working-set-signal__";
 
 /// Working-set signals that met a busy bridge gate and are owed to the next tick (Task 9 fix round 1,
 /// item B). The signal is the daemon's ONLY replica-refresh channel; the gate never queues, so a signal

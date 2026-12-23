@@ -160,6 +160,11 @@ pub use held_exits::HeldSettled;
 mod local_classify;
 mod local_layout;
 mod trashed_place;
+// 0.9.4: a delete in the app that can still be taken back.
+#[cfg(target_os = "windows")]
+mod trash_waits;
+#[cfg(target_os = "windows")]
+pub(crate) use trash_waits::take_back_waiting_trash;
 mod over_placeholder; // W4: a plain file put over an online-only one.
 mod staged_damage; // M13: an upload whose staged copy is damaged.
 pub(crate) use trashed_place::{ParentFolder, trash_in_place, trash_landing};
@@ -176,6 +181,7 @@ mod release_refused;
 mod retry_rule;
 mod shared_roots;
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
+use shared_roots::own_key_of_shared_name;
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;
 #[cfg(all(target_os = "windows", test))]
@@ -184,6 +190,8 @@ pub(crate) use kept_refetch::fetch_kept_placeholder;
 pub(crate) use kept_refetch::queue_kept_step;
 #[cfg(target_os = "windows")]
 pub(crate) use kept_refetch::spawn_kept_batch;
+#[cfg(target_os = "macos")]
+pub(crate) use kept_refetch::{press_waits, spawn_finder_step};
 pub use kept_refetch::{
     KEPT_REFETCH_PER_TICK, KEPT_REFETCH_READ_PER_TICK, KeptBatch, KeptFetch, KeptPlace, KeptRefetch, RunningGuard,
 };

@@ -11,9 +11,15 @@
 //!
 //! Changes with no bytes here (a rename, a delete, a new folder, an edit that was held in the lost folder, a save
 //! whose staged copy is gone) are only counted. So is a save whose staged copy cannot be read, or no longer holds what
-//! was staged (M13): that copy stays where it is.
+//! was staged (M13): that copy stays where it is. On a Mac it would not (the engine's next start removes a staged copy no
+//! row names), so there it is kept too, as it is, with "may be damaged" in its name, and counted apart; when even that
+//! copy cannot be made, nothing is changed. What was kept is also saved in desktop.toml until the window told it.
 //!
 //! Another account can be the one that signed in since: what is told then says that the changes are not its own.
+//!
+//! A Mac's account switch keeps the previous account's changes the same way ([`Engine::keep_what_waits`]). There, and
+//! for a lost folder on a Mac, the copies always go in the app's own kept folder: the folder the engine is given is
+//! private to the app, so nobody would find a folder beside it.
 //!
 //! Must not: log a name or a path, remove a staged copy before the database is set aside.
 
@@ -23,6 +29,7 @@ use super::account_switch::{copy_new, same_bytes};
 use super::found_files::new_kept_folder;
 use super::{CredentialStores, Engine};
 use crate::account_binding::same_account;
+use crate::config::{DesktopConfig, KeptUnsentNote};
 use crate::sign_out::kept_names::{KeptRole, event_folder_name, kept_relative_path, with_suffix};
 use crate::sign_out::waiting::{WaitingChanges, WriteState};
 use crate::state_db::StateDb;
@@ -44,16 +51,48 @@ pub struct KeptFromLostFolder {
     pub others: usize,
     /// Sealed Office saves that could not be opened: kept, still sealed, beside the database set aside.
     pub sealed: usize,
+    /// Files now in `folder` whose bytes are not the ones that were saved: kept as they are, not counted in `files`.
+    pub damaged: usize,
     /// The dated folder the files are in; `None` when there were none.
     pub folder: Option<PathBuf>,
     /// The changes are not proven to be the signed-in account's own.
     pub of_another_account: bool,
 }
 
+impl KeptFromLostFolder {
+    /// As desktop.toml holds it until it is told.
+    pub(super) fn to_note(&self) -> KeptUnsentNote {
+        KeptUnsentNote {
+            files: self.files,
+            others: self.others,
+            sealed: self.sealed,
+            damaged: self.damaged,
+            folder: self.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned()),
+            of_another_account: self.of_another_account,
+        }
+    }
+
+    fn of_note(note: KeptUnsentNote) -> Self {
+        Self {
+            files: note.files,
+            others: note.others,
+            sealed: note.sealed,
+            damaged: note.damaged,
+            folder: note.folder.map(PathBuf::from),
+            of_another_account: note.of_another_account,
+        }
+    }
+}
+
+/// What a damaged copy has in its name.
+const DAMAGED: &str = " (may be damaged)";
+
 /// A keep that was made and can still be taken back.
 #[derive(Default)]
 pub(super) struct Keeping {
     pub(super) kept: KeptFromLostFolder,
+    /// The copies go in the app's own kept folder, never beside the sync folder.
+    in_kept_root: bool,
     /// The staged copies that now have a copy.
     staged: Vec<PathBuf>,
     /// The sealed copies this call made, and the folder they are in when this call made it.
@@ -88,9 +127,33 @@ impl<C: CredentialStores> Engine<C> {
             .clone()
     }
 
+    /// The app's start: what a run before this one kept and nobody was told of is told in this one.
+    pub fn recall_lost_folder_word(&self) {
+        let note = DesktopConfig::load_for(self.identity).ok().and_then(|config| config.kept_unsent_untold);
+        if let Some(note) = note {
+            self.set_lost_folder_word(Some(LostFolderWord::Kept(KeptFromLostFolder::of_note(note))));
+        }
+    }
+
     /// The person was told, or a new release starts.
     pub fn forget_lost_folder_word(&self) {
+        let was = self.lost_folder_word();
         self.set_lost_folder_word(None);
+        if matches!(was, Some(LostFolderWord::Kept(_)))
+            && DesktopConfig::update_for(self.identity, |config| (config.kept_unsent_untold.take().is_some(), ())).is_err()
+        {
+            tracing::warn!("that the kept changes were told could not be saved");
+        }
+    }
+
+    /// Whether the last answer about another account's changes could not keep them ([`LostFolderWord::NotKept`]). What was
+    /// kept and not told yet stays to be told.
+    pub(super) fn set_changes_not_kept(&self, not_kept: bool) {
+        match self.lost_folder_word() {
+            None if not_kept => self.set_lost_folder_word(Some(LostFolderWord::NotKept)),
+            Some(LostFolderWord::NotKept) if !not_kept => self.set_lost_folder_word(None),
+            _ => (),
+        }
     }
 
     pub(super) fn set_lost_folder_word(&self, word: Option<LostFolderWord>) {
@@ -113,9 +176,24 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => return Ok(Keeping::default()),
             Err(_) => return Err("the local list could not be read"),
         };
-        let mut keeping = Keeping::default();
-        keeping.kept.of_another_account = !self.is_the_sessions_own(&db);
-        match self.keep_all(&db, root, sealed_to, &mut keeping) {
+        self.keep_what_waits(&db, root, sealed_to, cfg!(target_os = "macos"), !self.is_the_sessions_own(&db))
+    }
+
+    /// Copies what `db` still has to send, or leaves nothing behind (`Err`, a fixed word). Changes nothing in `db`.
+    pub(super) fn keep_what_waits(
+        &self,
+        db: &StateDb,
+        root: &Path,
+        sealed_to: &Path,
+        in_kept_root: bool,
+        of_another_account: bool,
+    ) -> Result<Keeping, &'static str> {
+        let mut keeping = Keeping {
+            in_kept_root,
+            ..Keeping::default()
+        };
+        keeping.kept.of_another_account = of_another_account;
+        match self.keep_all(db, root, sealed_to, &mut keeping) {
             Ok(()) => Ok(keeping),
             Err(why) => {
                 keeping.undo();
@@ -142,10 +220,7 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<(), &'static str> {
         const UNREADABLE: &str = "the local list could not be read";
         let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
-        let held = db.list_held_edits().map_err(|_| UNREADABLE)?;
-        // Every reason but this one is a change the person made.
-        let held = held.iter().filter(|(_, _, reason, _)| reason != "content_unknown").count();
-        keeping.kept.others = waiting.others.len() + held;
+        keeping.kept.others = waiting.others.len() + held_changes(db).map_err(|_| UNREADABLE)?;
         for file in &waiting.files {
             let mut earlier = 0;
             // The newest copy could not be handed over: the save before it is then the best there is.
@@ -173,16 +248,32 @@ impl<C: CredentialStores> Engine<C> {
                 {
                     continue;
                 }
-                // Before a folder is made for it: a copy that cannot be read, or is damaged, is nothing to hand over.
+                // Before a folder is made for it: a copy that cannot be read, or is damaged, is no file to hand over.
                 let recorded = db.staged_payload_hash(&staged.to_string_lossy()).map_err(|_| UNREADABLE)?;
-                if hash_of_staged(staged).is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash)) {
+                let damaged = hash_of_staged(staged).is_none_or(|hash| recorded.is_some_and(|recorded| recorded != hash));
+                if damaged && !keeping.in_kept_root {
                     keeping.kept.others += 1;
                     newer_given_up = true;
                     continue;
                 }
                 let role = if earlier == 0 { KeptRole::Newest } else { KeptRole::EarlierSave(earlier) };
-                let name = kept_relative_path(file.path.as_deref(), &write.op_id, role);
-                if is_sealed(op.metadata_json.as_deref()) {
+                let mut name = kept_relative_path(file.path.as_deref(), &write.op_id, role);
+                let sealed = is_sealed(op.metadata_json.as_deref());
+                if damaged && !sealed {
+                    if let Some(last) = name.last_mut() {
+                        *last = with_suffix(last, DAMAGED);
+                    }
+                    let (folder, name) = self.place_for(keeping, root, name)?;
+                    let copy = copy_new(staged, &folder, &name).map_err(|_| "a damaged copy could not be kept")?;
+                    if !same_bytes(staged, &copy).unwrap_or(false) {
+                        return Err("a damaged copy could not be kept");
+                    }
+                    keeping.kept.damaged += 1;
+                    keeping.staged.push(staged.clone());
+                    newer_given_up = true;
+                    continue;
+                }
+                if sealed {
                     let sealed = std::fs::read(staged).map_err(|_| "a staged copy could not be read")?;
                     match self.open_sealed(op.file_id.as_deref(), &sealed) {
                         Some(plain) => {
@@ -198,7 +289,7 @@ impl<C: CredentialStores> Engine<C> {
                             keeping.sealed.push(copy);
                             keeping.kept.sealed += 1;
                             keeping.staged.push(staged.clone());
-                            newer_given_up = false;
+                            newer_given_up = damaged;
                             continue;
                         }
                     }
@@ -230,7 +321,7 @@ impl<C: CredentialStores> Engine<C> {
             Some(folder) => folder.clone(),
             None => {
                 let folder = self
-                    .new_folder_for_a_lost_one(root)
+                    .new_folder_for_a_lost_one((!keeping.in_kept_root).then_some(root))
                     .ok_or("the folder for the copies could not be made")?;
                 keeping.kept.folder = Some(folder.clone());
                 folder
@@ -247,9 +338,10 @@ impl<C: CredentialStores> Engine<C> {
         Ok((folder, name))
     }
 
-    /// Beside where the sync folder was, else the nearest folder above it that is there, else this app's kept folder.
-    fn new_folder_for_a_lost_one(&self, root: &Path) -> Option<PathBuf> {
-        let there = root.ancestors().skip(1).find(|folder| folder.is_dir());
+    /// Beside where the sync folder was, else the nearest folder above it that is there, else this app's kept folder
+    /// (always that one without a `root`).
+    fn new_folder_for_a_lost_one(&self, root: Option<&Path>) -> Option<PathBuf> {
+        let there = root.and_then(|root| root.ancestors().skip(1).find(|folder| folder.is_dir()));
         if let Some(folder) = there.and_then(|folder| new_kept_folder(folder).ok()) {
             return Some(folder);
         }
@@ -282,6 +374,19 @@ impl<C: CredentialStores> Engine<C> {
             }
         }
     }
+}
+
+/// Whether `db` holds a change of a person's that was not sent: what [`Engine::keep_what_waits`] keeps or counts.
+pub(super) fn has_unsent_changes(db: &StateDb) -> Result<bool, &'static str> {
+    const UNREADABLE: &str = "the local list could not be read";
+    let waiting = WaitingChanges::read(db).map_err(|_| UNREADABLE)?;
+    Ok(!waiting.is_empty() || held_changes(db).map_err(|_| UNREADABLE)? > 0)
+}
+
+/// The edits held for the person: every reason but "content_unknown" is a change they made.
+fn held_changes(db: &StateDb) -> rusqlite::Result<usize> {
+    let held = db.list_held_edits()?;
+    Ok(held.iter().filter(|(_, _, reason, _)| reason != "content_unknown").count())
 }
 
 /// The hash of a staged copy; `None` when it cannot be read. Tried a few times: a virus scanner can hold it a moment.

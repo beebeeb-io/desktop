@@ -245,7 +245,7 @@ pub struct FileProviderItemPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileProviderChangePayload {
     pub file_id: String,
-    /// created | modified | deleted | reparented
+    /// created | modified | deleted | reparented | kept
     pub kind: String,
     #[serde(default)]
     pub old_parent_id: Option<String>,

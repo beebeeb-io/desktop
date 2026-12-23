@@ -4,8 +4,9 @@
 //! trashes of what is in it that nobody sent yet.
 //!
 //! While it waits the delete can be taken back ([`StateDb::undo_unsent_trash`]): Ctrl+Z, a restore from the Recycle Bin,
-//! or a program that saves by delete and write. Also when it was tried and failed (no connection): the server may have
-//! it all the same, so a restore is queued then. A new delete drops that restore.
+//! or a program that saves by delete and write. Also when it was tried and failed: the server may have
+//! it all the same, so a restore is queued then. A new delete drops that restore. An item somebody else shared cannot be
+//! restored from here: its delete is taken back only while no try of it reached the server ([`NO_CONNECTION`]).
 
 use super::removals::{PRUNED_ROW_COLUMNS, pruned_row, with_places_conn};
 use super::*;
@@ -166,8 +167,8 @@ fn rows_of_trash_conn(conn: &Connection, file_id: &str, before: &str) -> Result<
 }
 
 /// The rows an undo of `file_id`'s delete brings back. `None`: its trash is not one that waits (it is being sent, or was
-/// refused), or the folder it was in is not live. Nor for an item someone shared with this person once its trash was
-/// tried: it may be in its owner's Trash by then.
+/// refused), or the folder it was in is not live. Nor for an item someone shared with this person once its trash may
+/// have reached the server: it may be in its owner's Trash by then.
 fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec<PrunedRow>>> {
     let before: Option<String> = conn
         .prepare_cached(
@@ -177,7 +178,8 @@ fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec
               WHERE o.file_id = ?1 AND o.kind = 'trash_file' AND f.status = 'trashing'
                 AND (f.namespace = 'my_files'
                      OR NOT EXISTS (SELECT 1 FROM operation_queue t
-                                     WHERE t.file_id = ?1 AND t.kind = 'trash_file' AND t.attempts != 0))
+                                     WHERE t.file_id = ?1 AND t.kind = 'trash_file' AND t.attempts != 0
+                                        AND t.last_error IS NOT ?2))
                 AND (COALESCE(f.parent_id, '') = ''
                      OR EXISTS (SELECT 1 FROM files p WHERE p.file_id = f.parent_id AND p.status != 'trashing'))
                 AND NOT EXISTS (SELECT 1 FROM operation_queue t WHERE t.file_id = ?1 AND t.kind = 'trash_file'
@@ -185,7 +187,7 @@ fn rows_to_take_back_conn(conn: &Connection, file_id: &str) -> Result<Option<Vec
                                         OR t.paused_reason IS NOT NULL))
               LIMIT 1",
         )?
-        .query_row(params![file_id], |row| row.get(0))
+        .query_row(params![file_id, NO_CONNECTION], |row| row.get(0))
         .optional()?;
     before.map(|before| rows_of_trash_conn(conn, file_id, &before)).transpose()
 }
@@ -351,21 +353,21 @@ impl StateDb {
     /// is live again, a folder with what went with it. `here`: the files whose bytes are wholly on this PC. `false`:
     /// nothing is written; the trash is being sent, was folded into a folder's, or its folder is not live. One that was
     /// tried may have reached the server, its answer lost: a restore goes there then, which does nothing for an item that
-    /// is not in the Trash.
+    /// is not in the Trash. Not for one of which no try got a connection ([`NO_CONNECTION`]).
     pub fn undo_unsent_trash(&self, file_id: &str, here: &HashSet<String>) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
             return Ok(false);
         };
-        // The tried trash becomes the restore, due at once.
+        // The trash that may have been sent becomes the restore, due at once.
         tx.execute(
             "UPDATE operation_queue
                 SET kind = 'restore_file', attempts = 0, next_retry_at = CAST(strftime('%s', 'now') AS INTEGER),
                     last_error = NULL, metadata_json = '{\"operation\":\"restore_file\"}',
                     base_version = NULL, base_object_version_id = NULL
-              WHERE file_id = ?1 AND kind = 'trash_file' AND attempts != 0",
-            params![file_id],
+              WHERE file_id = ?1 AND kind = 'trash_file' AND attempts != 0 AND last_error IS NOT ?2",
+            params![file_id, NO_CONNECTION],
         )?;
         tx.execute(
             "DELETE FROM operation_queue WHERE file_id = ?1 AND kind = 'trash_file'",
@@ -404,6 +406,37 @@ impl StateDb {
         Ok(true)
     }
 
+    /// The person took back a delete made in the app of `file_id`, whose trash waits in the queue and was never tried: it
+    /// leaves the queue, and the item is live again, a folder with what went with it. The app took their entries out of
+    /// the sync folder itself, but for those of `stays`; `here` are the files whose bytes are wholly on this PC. `false`:
+    /// nothing is written; the trash was sent or tried, was folded into a folder's, or its folder is not live.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn take_back_app_trash(
+        &self,
+        file_id: &str,
+        here: &HashSet<String>,
+        stays: &HashSet<String>,
+    ) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rows) = rows_to_take_back_conn(&tx, file_id)? else {
+            return Ok(false);
+        };
+        let taken = tx.execute(
+            "DELETE FROM operation_queue
+              WHERE file_id = ?1 AND kind = 'trash_file' AND attempts = 0 AND claim_id IS NULL",
+            params![file_id],
+        )?;
+        if taken == 0 || has_trash_conn(&tx, file_id)? {
+            return Ok(false);
+        }
+        for row in &rows {
+            take_back_conn(&tx, row, here.contains(&row.file_id), stays.contains(&row.file_id))?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// What someone shared with this person, the folder or file `share`, was deleted here as a whole. That is no wish to
     /// delete it for its owner: the trashes in it that nobody sent yet leave the queue, and their items are live again,
     /// only online. So does one of `share` itself. Found by `parent_id`, so with the new files made here that the account
@@ -421,10 +454,10 @@ impl StateDb {
                  SELECT o.op_id, o.file_id, COALESCE(CASE WHEN json_valid(o.metadata_json)
                                                          THEN json_extract(o.metadata_json, '$.trashed_before') END, '[]')
                    FROM inside CROSS JOIN operation_queue o ON o.file_id = inside.file_id
-                  WHERE o.kind = 'trash_file' AND (o.attempts = 0 OR o.file_id = ?1)
+                  WHERE o.kind = 'trash_file' AND (o.attempts = 0 OR o.last_error = ?2 OR o.file_id = ?1)
                     AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
             )?
-            .query_map(params![share], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map(params![share, NO_CONNECTION], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_>>()?;
         for (_, file_id, before) in &waiting {
             for row in rows_of_trash_conn(&tx, file_id, before)? {
@@ -445,10 +478,10 @@ impl StateDb {
         conn.prepare_cached(
             "SELECT DISTINCT f.shared_root_id FROM operation_queue o CROSS JOIN files f ON f.file_id = o.file_id
               WHERE o.kind = 'trash_file' AND f.namespace = 'shared_with_me' AND f.shared_root_id IS NOT NULL
-                AND (o.attempts = 0 OR f.file_id = f.shared_root_id)
+                AND (o.attempts = 0 OR o.last_error = ?1 OR f.file_id = f.shared_root_id)
                 AND o.claim_id IS NULL AND o.claimed_at IS NULL AND o.paused_reason IS NULL",
         )?
-        .query_map([], |row| row.get(0))?
+        .query_map(params![NO_CONNECTION], |row| row.get(0))?
         .collect()
     }
 
@@ -483,12 +516,18 @@ impl StateDb {
         Ok(true)
     }
 
-    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]). Returns how many.
-    pub fn release_held_trashes(&self, now: i64) -> Result<usize> {
+    /// The trashes that waited for the deletes to end go now ([`HELD_TRASH_SQL`]); those of items somebody else shared
+    /// only when `in_shares`. Returns how many.
+    pub fn release_held_trashes(&self, now: i64, in_shares: bool) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
-            &format!("UPDATE operation_queue SET next_retry_at = ?1, updated_at = ?1 WHERE {HELD_TRASH_SQL}"),
-            params![now],
+            &format!(
+                "UPDATE operation_queue SET next_retry_at = ?1, updated_at = ?1
+                  WHERE {HELD_TRASH_SQL}
+                    AND (?2 OR NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = operation_queue.file_id
+                                              AND f.namespace = 'shared_with_me'))"
+            ),
+            params![now, in_shares],
         )
     }
 }

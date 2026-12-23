@@ -207,6 +207,9 @@ pub enum FpChangeKind {
     Modified,
     Deleted,
     Reparented,
+    /// Whether the item is kept on this Mac changed (on or off), or Finder must know it for something kept in it. The
+    /// extension reports it whatever folder it is in.
+    Kept,
 }
 
 impl FpChangeKind {
@@ -216,6 +219,7 @@ impl FpChangeKind {
             FpChangeKind::Modified => "modified",
             FpChangeKind::Deleted => "deleted",
             FpChangeKind::Reparented => "reparented",
+            FpChangeKind::Kept => "kept",
         }
     }
 
@@ -225,6 +229,7 @@ impl FpChangeKind {
             "modified" => Some(FpChangeKind::Modified),
             "deleted" => Some(FpChangeKind::Deleted),
             "reparented" => Some(FpChangeKind::Reparented),
+            "kept" => Some(FpChangeKind::Kept),
             _ => None,
         }
     }
@@ -264,6 +269,9 @@ pub const WAITS_FOR_ACCOUNT: &str = "account_refused";
 /// The `last_error` of a change that was not sent because the key of its item is not on this device yet. It is asked
 /// again on the queue's backoff.
 pub const WAITS_FOR_ITEM_KEY: &str = "item_key_not_here";
+/// 0.9.4: the `last_error` of a trash of an item somebody else shared of which no try reached the server: each one met
+/// no connection. It can be taken back as one that was never tried. The next failure of another kind takes its place.
+pub const NO_CONNECTION: &str = "no_connection";
 
 /// A row removed by [`StateDb::prune_absent`] (task 0806). Carries the minimum
 /// needed to locate and delete the row's on-disk Cloud Files placeholder on

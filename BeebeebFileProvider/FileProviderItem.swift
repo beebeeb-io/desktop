@@ -282,7 +282,10 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     /// materialized+uploaded item the user PINNED must say "keep me":
     /// `.downloadEagerlyAndKeepDownloaded`. The root (always here, never a
     /// system-managed item) reports `.downloadLazily` — dataless until opened
-    /// is the single-root default. Everything else inherits.
+    /// is the single-root default. Everything else reports that same default
+    /// itself, never `.inherited`: the daemon settles what a folder's items
+    /// inherit, and an item a person took out of a kept folder must not be
+    /// kept by that folder's policy.
     var contentPolicy: NSFileProviderContentPolicy {
         if model.identifier == NSFileProviderItemIdentifier.rootContainer.rawValue {
             return .downloadLazily
@@ -290,7 +293,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         if model.pinned {
             return .downloadEagerlyAndKeepDownloaded
         }
-        return .inherited
+        return .downloadLazily
     }
 
     var capabilities: NSFileProviderItemCapabilities {

@@ -631,6 +631,7 @@ pub mod fp_listing;
 mod kept;
 pub use kept::{KeptRow, KeptSummary};
 mod guide_mark;
+mod kept_marks;
 mod landing;
 mod missing_files;
 pub use missing_files::LocalFile;
@@ -736,7 +737,7 @@ pub use types::{
     FileContractState, FileEntry, FileStatus, FinderAccept, FinderAcceptKind, FinderEnqueue, QueuedRow,
     FinderWrite, FpChangeKind, ItemKind, ItemPresentation, KeptCopy, KeptCopyInput, KeptReason, LandingInput,
     LandingOutcome, LocalActivityEvent, LocalActivityEventInput, LocalActivityKind, LocalStatePurge, Namespace,
-    NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
+    NO_CONNECTION, NewBackupUpload, OpOrigin, OperationKind, OperationPauseReason, PERMISSION_OWNER, PERMISSION_READ,
     PERMISSION_SHARE, PERMISSION_WRITE, ParkReason, PendingOperation, PinState, PrunedRow, PurgeGuardRead,
     QueueDiagnostics, RetireParked, RevokedSharedCache, STOPPED_PARENT_TRASHED, SnapshotVersion, TookOver, TransferActivity,
     TransferActivityInput, TransferBacklog, UploadFinalization, UploadResume, WAITS_FOR_ACCOUNT, WAITS_FOR_ITEM_KEY,

@@ -8,7 +8,7 @@ use crate::ui::settings_dialog::{self as dialogs, Weight};
 use crate::ui::settings_grid::{self as grid_kit, grid, Back, End, Header, Row, Summary};
 use crate::ui::settings_notice as notices;
 use crate::State;
-use rune::El;
+use rune::{El, Span};
 
 /// A test or local build (no release version or build time): the updates section says so, disabled.
 pub const NO_UPDATER_LINE: &str = "This test build doesn't update itself. Release builds check for updates here.";
@@ -163,7 +163,58 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
     )
 }
 
-/// What a version changes, before downloading it (DW-0789b).
+/// A line of the release notes as it is drawn: the Markdown marks the notes are written with become styles or are
+/// left out. A `#` heading is semibold, `**bold**` is semibold, a list mark, a code mark and a rule are dropped.
+/// `None`: nothing is left to draw. The notes are data: nothing in them is opened or followed.
+fn note_line(line: &str, t: &Theme) -> Option<(String, Vec<Span>)> {
+    let mut rest = line.trim();
+    let after_hashes = rest.trim_start_matches('#');
+    let heading = after_hashes.len() < rest.len() && after_hashes.starts_with(' ');
+    if heading {
+        rest = after_hashes.trim_start();
+    } else if matches!(rest, "---" | "***" | "___") {
+        return None;
+    } else {
+        let after_number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let numbered = (after_number.len() < rest.len())
+            .then(|| after_number.strip_prefix(". "))
+            .flatten();
+        if let Some(item) = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|mark| rest.strip_prefix(mark))
+            .or(numbered)
+        {
+            rest = item.trim_start();
+        }
+    }
+    let plain = rest.replace('`', "");
+    let parts: Vec<&str> = plain.split("**").collect();
+    let mut words = String::new();
+    let mut bold = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let start = words.len();
+        words.push_str(part);
+        // Odd parts sit between two marks; the last one has no closing mark.
+        if i % 2 == 1 && i + 1 < parts.len() && !part.is_empty() {
+            bold.push(start..words.len());
+        }
+    }
+    if words.trim().is_empty() {
+        return None;
+    }
+    if heading {
+        bold.clear();
+        bold.push(0..words.len());
+    }
+    let spans = bold
+        .into_iter()
+        .map(|r| Span::new(r.start, r.end).weight(600.0).color(t.text))
+        .collect();
+    Some((words, spans))
+}
+
+/// What a version changes, before downloading it (DW-0789b). Long notes scroll: the head and the buttons stay in
+/// the window.
 pub(super) fn release_notes(ui: &SettingsUi, t: &Theme) -> El {
     let n = ui.source.about().notes;
     let title = format!("Beebeeb {}", n.version);
@@ -173,11 +224,11 @@ pub(super) fn release_notes(ui: &SettingsUi, t: &Theme) -> El {
     } else {
         format!("{} channel · released {}", n.channel.label(), n.released)
     };
-    let notes = if n.lines.is_empty() {
-        dialogs::bullets(&["No release notes were provided for this version.".to_string()], t)
-    } else {
-        dialogs::bullets(&n.lines, t)
-    };
+    let mut lines: Vec<_> = n.lines.iter().filter_map(|line| note_line(line, t)).collect();
+    if lines.is_empty() {
+        lines.push(("No release notes were provided for this version.".to_string(), Vec::new()));
+    }
+    let notes = dialogs::bullets(&lines, t);
     // One press: Restart to update downloads, checks and installs (owner ruling 2026-11-15); a newer version's notes
     // only (an older one is never offered: the source puts no older version's notes here). While the press has words
     // (its step, what failed, why it waits), the caption says them, as General's banner does.
@@ -200,7 +251,7 @@ pub(super) fn release_notes(ui: &SettingsUi, t: &Theme) -> El {
         action,
         dialogs::button(3, "Close", Weight::Quiet, t).on_press(|s: &mut State| s.settings.dialog = None),
     ];
-    dialogs::pane::dialog(&title, 480.0, &title, Some(&sub), body, foot, t)
+    dialogs::pane::dialog_scrolling(&title, 480.0, &title, Some(&sub), body, foot, t)
         .modal(false, |s: &mut State| s.settings.dialog = None)
 }
 
@@ -281,6 +332,22 @@ mod about_tests {
         let other = a_file("notice.bin");
         assert_eq!(open_licences_at(&mut s, Some(other.clone())), Ok(()));
         assert_eq!(*calls.lock().unwrap(), [Call::OpenPathDefault(other)]);
+    }
+
+    #[test]
+    fn about_note_lines_show_markdown_as_styles_and_never_as_marks() {
+        let t = crate::theme::tokens::theme(false);
+        let words = |line: &str| note_line(line, &t).map(|(words, spans)| (words, spans.len()));
+        let is = |w: &str, spans: usize| Some((w.to_string(), spans));
+        assert_eq!(words("### What's new"), is("What's new", 1));
+        assert_eq!(words("- **Restore:** it comes back."), is("Restore: it comes back.", 1));
+        assert_eq!(words("* a `.dmg` file"), is("a .dmg file", 0));
+        assert_eq!(words("12. twelfth"), is("twelfth", 0));
+        assert_eq!(words("an open ** mark"), is("an open  mark", 0));
+        assert_eq!(words("0.9.4 is out, #1 too"), is("0.9.4 is out, #1 too", 0));
+        for nothing in ["###  ", "---", "****"] {
+            assert_eq!(words(nothing), None, "{nothing}");
+        }
     }
 
     #[test]

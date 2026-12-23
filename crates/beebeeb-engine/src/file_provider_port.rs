@@ -67,6 +67,23 @@ pub trait FileProviderPort: Send + Sync + 'static {
         false
     }
 
+    /// Whether Finder holds the bytes of every one of `item_ids`, by what the shell knows of Finder now: never waits for the
+    /// system. `false` also while Finder has not said. `None`: this port has nobody to ask.
+    fn copies_are_here(&self, item_ids: &[String]) -> Option<bool> {
+        let _ = item_ids;
+        None
+    }
+
+    /// Takes the app's location out of Finder, for another account's start over this data. The system keeps every file in
+    /// it that was never handed to the app, and the shell tells the person where. `Ok` only when no location is registered
+    /// now (also when there was none). May wait for the system some seconds: call it from a worker.
+    fn remove_location(&self) -> Result<(), FpError> {
+        Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            "this port cannot remove the location",
+        ))
+    }
+
     /// Mac-269: asks the system to download the whole item into Finder (materialise it), so it stays there as a normal
     /// downloaded file after an open. May wait for the system: call it from a worker. `false`: not asked.
     fn request_download(&self, item_id: &str) -> bool {
@@ -82,23 +99,59 @@ pub(crate) fn request_finder_download(item_id: &str) {
     if !local_copies_are_finders() {
         return;
     }
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
-        port.request_download(item_id);
-        return;
-    }
-    let Some(port) = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else {
-        return;
-    };
     let id = item_id.to_string();
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = std::thread::Builder::new()
         .name("beebeeb-keep-open".into())
         .spawn(move || {
-            port.request_download(&id);
+            request_download(&id);
         });
     #[cfg(any(test, feature = "test-support"))]
-    port.request_download(&id);
+    request_download(&id);
+}
+
+/// [`FileProviderPort::request_download`] through the installed port. `false`: refused, or no port is installed. Waits
+/// for the system: a worker's.
+pub(crate) fn request_download(item_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        return port.request_download(item_id);
+    }
+    let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    port.is_some_and(|port| port.request_download(item_id))
+}
+
+/// [`FileProviderPort::copies_are_here`] through the installed port. `None`: nobody to ask.
+pub(crate) fn copies_are_here(item_ids: &[String]) -> Option<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        return port.copies_are_here(item_ids);
+    }
+    let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    port.and_then(|port| port.copies_are_here(item_ids))
+}
+
+/// Whether Finder's own copy of `item_id` has its bytes on this Mac, by its attributes: nothing is opened, so nothing is
+/// downloaded by the look. `false` also when Finder names no place for it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac asks (and the tests, as one does)
+pub(crate) fn finder_holds_the_bytes(item_id: &str) -> bool {
+    let mut held = false;
+    with_finder_copy(item_id, &mut |path| {
+        held = std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::macos::fs::MetadataExt;
+                /// `SF_DATALESS` (`sys/stat.h`): the file's bytes are not on this Mac.
+                const SF_DATALESS: u32 = 0x4000_0000;
+                meta.is_file() && meta.st_flags() & SF_DATALESS == 0
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                meta.is_file()
+            }
+        });
+    });
+    held
 }
 
 /// Pure decision core for the runner's signal path: an operation batch that
@@ -117,7 +170,7 @@ pub fn is_gate_busy(error: &FpError) -> bool {
 /// The bridge is one per process (like its gate), so the port is too. The last runner start wins.
 static PORT: Mutex<Option<Arc<dyn FileProviderPort>>> = Mutex::new(None);
 
-/// The runner starts: take the host's port. A host without one (a platform with no File Provider) leaves the
+/// The runner starts, or an account switch does before it: take the host's port. A host without one (a platform with no File Provider) leaves the
 /// slot as it was.
 pub(crate) fn install_from(host: &dyn EngineHost) {
     if let Some(port) = host.file_provider() {
@@ -159,6 +212,24 @@ pub(crate) fn signal_container(container: &Container) -> Result<(), FpError> {
     let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     match port {
         Some(port) => port.signal_container(container),
+        None => Err(FpError::app(
+            app_code::UNEXPECTED_BRIDGE_RETURN,
+            "no File Provider port is installed",
+        )),
+    }
+}
+
+/// The app's Finder location removed through the installed port ([`FileProviderPort::remove_location`]). No port
+/// installed fails, as for the signals.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac has a location (and the tests)
+pub(crate) fn remove_location() -> Result<(), FpError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(port) = TEST_PORT.with(|port| port.borrow().clone()) {
+        return port.remove_location();
+    }
+    let port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    match port {
+        Some(port) => port.remove_location(),
         None => Err(FpError::app(
             app_code::UNEXPECTED_BRIDGE_RETURN,
             "no File Provider port is installed",
@@ -297,6 +368,18 @@ pub(crate) fn tell_finder(tell: FinderTell) {
     signaller().push(tell);
 }
 
+/// Tells Finder that what is kept changed: the change rows are written. `containers`: the folder the change was made in.
+/// The ids are not carried (a kept folder may hold thousands): a signal that could not be sent is owed without them.
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only a Mac tells Finder (and the tests, as one does)
+pub(crate) fn tell_finder_of_kept(containers: Vec<Container>) {
+    tell_finder(FinderTell {
+        working_set: true,
+        ids: vec![crate::runner::OWED_SIGNAL_UNKNOWN_ID.to_string()],
+        containers,
+    });
+}
+
 /// The one thread that tells Finder: what is asked while it is busy is merged and sent when it is free.
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 struct Signaller {
@@ -390,10 +473,17 @@ pub struct FinderCopiesPort {
     signals: std::sync::atomic::AtomicUsize,
     requested: Mutex<Vec<String>>,
     containers: Mutex<Vec<Container>>,
+    here: Mutex<Option<Vec<String>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl FinderCopiesPort {
+    /// The shell knows Finder's state: it holds the bytes of exactly these.
+    pub fn holds_only(&self, item_ids: &[&str]) {
+        let ids = item_ids.iter().map(|id| id.to_string()).collect();
+        *self.here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ids);
+    }
+
     /// Finder holds `item_id` at `path` (a file with or without its bytes).
     pub fn put(&self, item_id: &str, path: &std::path::Path) {
         let mut copies = self.copies.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -444,6 +534,11 @@ impl FileProviderPort for FinderCopiesPort {
         drop(copies);
         read(&path);
         true
+    }
+
+    fn copies_are_here(&self, item_ids: &[String]) -> Option<bool> {
+        let here = self.here.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        here.as_ref().map(|here| item_ids.iter().all(|id| here.contains(id)))
     }
 
     fn request_download(&self, item_id: &str) -> bool {

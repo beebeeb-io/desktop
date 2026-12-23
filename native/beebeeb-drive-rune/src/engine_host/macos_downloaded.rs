@@ -314,6 +314,7 @@ fn parse(text: &str) -> Vec<Item> {
 ///   window's poll reads its lists again then, as after a finished check, and the marks and the counts are new.
 pub(crate) mod finder_state {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::ops::Bound;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -356,6 +357,8 @@ pub(crate) mod finder_state {
         looked: BTreeMap<String, bool>,
         /// Dm-83: the files rows asked about since the reader last looked.
         to_look: BTreeSet<String>,
+        /// The last file taken to look at: the next round goes on after it, also when the rows asked for all again.
+        looked_up_to: String,
         /// The count was logged since Finder setup turned ready.
         counted: bool,
     }
@@ -373,6 +376,7 @@ pub(crate) mod finder_state {
         failed: 0,
         looked: BTreeMap::new(),
         to_look: BTreeSet::new(),
+        looked_up_to: String::new(),
         counted: false,
     });
 
@@ -395,6 +399,19 @@ pub(crate) mod finder_state {
                     .any(|(held, at)| held == id && at.elapsed() < LANDED_FOR)
                     .then_some(true)
             })
+        }
+
+        /// Whether every one of `ids` is here ([`Self::answer`]; not known is not here). The reader looks in Finder at the
+        /// ones that are not, then at the ones only an earlier look saw (the list never names them, so it cannot say
+        /// that they went), at most [`LOOKS_PER_READ`] per ask: a kept folder may hold thousands.
+        pub(in crate::engine_host) fn all_here(&mut self, ids: &[String]) -> bool {
+            let (here, missing): (Vec<_>, Vec<_>) = ids.iter().partition(|id| self.answer(id) == Some(true));
+            let unlisted = here.into_iter().filter(|id| self.here(id) != Some(true));
+            let look: Vec<&String> = missing.iter().copied().chain(unlisted).take(LOOKS_PER_READ).collect();
+            for id in look {
+                self.want(id);
+            }
+            missing.is_empty()
         }
 
         /// One look at the system, as the reader makes it: its list when Finder setup is ready, nothing when it is
@@ -420,11 +437,18 @@ pub(crate) mod finder_state {
             }
         }
 
-        /// The files to look at in this read: at most [`LOOKS_PER_READ`]; the rest wait for the next.
+        /// The files to look at in this read: at most [`LOOKS_PER_READ`]; the rest wait for the next. Each read goes on
+        /// where the last one stopped and then starts over, so every file has its turn.
         pub(in crate::engine_host) fn take_looks(&mut self) -> Vec<String> {
-            let ids: Vec<String> = self.to_look.iter().take(LOOKS_PER_READ).cloned().collect();
+            let after = (Bound::Excluded(self.looked_up_to.as_str()), Bound::Unbounded);
+            let up_to = (Bound::Unbounded, Bound::Included(self.looked_up_to.as_str()));
+            let in_turn = self.to_look.range::<str, _>(after).chain(self.to_look.range::<str, _>(up_to));
+            let ids: Vec<String> = in_turn.take(LOOKS_PER_READ).cloned().collect();
             for id in &ids {
                 self.to_look.remove(id);
+            }
+            if let Some(last) = ids.last() {
+                self.looked_up_to.clone_from(last);
             }
             ids
         }
@@ -520,6 +544,16 @@ pub(crate) mod finder_state {
             if self.here.as_deref() == Some(&now) {
                 return false;
             }
+            // A file the list named and names no more may have been made online only: a look that saw it here is old.
+            for id in self.here.iter().flat_map(|was| was.iter()) {
+                if !now.contains(id) && self.looked.get(id) == Some(&true) {
+                    self.to_look.insert(id.clone());
+                }
+            }
+            // The other way: a file the list names only now has arrived, so a look that saw it dataless is old.
+            let was = self.here.as_deref();
+            self.looked
+                .retain(|id, here| *here || !now.contains(id) || was.is_some_and(|was| was.contains(id)));
             self.here = Some(Arc::new(now));
             self.changed = true;
             true
@@ -648,6 +682,22 @@ pub(crate) mod finder_state {
         held.answer(id)
     }
 
+    /// Whether Finder holds the bytes of every one of `ids` ([`Held::all_here`]), by the same answers as [`here`]: the
+    /// mark of a kept folder. A read that begins after this ask follows. Never waits.
+    #[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))] // only the Mac shell calls it
+    pub(crate) fn all_here(ids: &[String]) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let Some(source) = super::system() else {
+            return false;
+        };
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = held.all_here(ids);
+        ask(&mut held, source);
+        all
+    }
+
     /// Dm-77: a materialise saw the file `id` land on this Mac (`macos_fp::materialise`). It is held as here at
     /// once, the window is woken, and the system's list is read again. Never waits.
     #[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))] // the Mac's own finder calls it
@@ -711,13 +761,18 @@ pub(crate) mod finder_state {
     /// whatever the engine holds, and one Finder holds is on this Mac. While Finder has not said (`here` is `None`
     /// on a Mac: setup is not ready, no list was read yet) the file has NO mark: not the engine's own record of a
     /// copy, and not "online only" for everything either. Without a system to ask, the engine's mark stands. A kept
-    /// file keeps its own mark, and so does a row the engine marks another way (a shared place, nothing yet).
+    /// file stays marked as kept: available offline once Finder holds its bytes, and until then (also while Finder has
+    /// not said, or is not set up) "keeping", never a copy that may not be there. A row the engine marks another way (a
+    /// shared place, nothing yet) keeps that mark.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the Mac shell calls it
     pub(in crate::engine_host) fn mark_on(mark: Option<String>, here: Option<bool>, finder: bool) -> Option<String> {
         match (mark.as_deref(), here) {
             (Some("on_this_pc"), Some(false)) => Some("online_only".to_string()),
             (Some("online_only"), Some(true)) => Some("on_this_pc".to_string()),
             (Some("on_this_pc" | "online_only"), None) if finder => None,
+            (Some("available_offline"), Some(false)) => Some("keeping".to_string()),
+            (Some("available_offline"), None) if finder => Some("keeping".to_string()),
+            (Some("keeping"), Some(true)) => Some("available_offline".to_string()),
             _ => mark,
         }
     }
@@ -826,8 +881,12 @@ mod tests {
         // And the other way: Finder downloaded a file the engine still calls online only.
         assert_eq!(mark(on("online_only"), held.here("a")), on("on_this_pc"));
         assert_eq!(mark(on("on_this_pc"), held.here("a")), on("on_this_pc"));
-        // A kept file's mark, a shared place's and no mark at all are the engine's.
-        assert_eq!(mark(on("available_offline"), held.here("mov")), on("available_offline"));
+        // A kept file says which of the two it is, whatever the engine records.
+        assert_eq!(mark(on("available_offline"), held.here("mov")), on("keeping"));
+        assert_eq!(mark(on("available_offline"), held.here("kept")), on("available_offline"));
+        assert_eq!(mark(on("keeping"), held.here("kept")), on("available_offline"));
+        assert_eq!(mark(on("keeping"), held.here("mov")), on("keeping"));
+        // A shared place's mark and no mark at all are the engine's.
         assert_eq!(mark(on("name_shared"), held.here("mov")), on("name_shared"));
         assert_eq!(mark(None, held.here("mov")), None);
         // Where there is no system to ask (not a Mac), the engine's word stands.
@@ -1013,12 +1072,15 @@ mod tests {
         }
         assert!(!held.reads_on(began));
         assert_eq!(row(&held, "on_this_pc", "zip"), None);
-        // A kept file's own mark, a shared place's and no mark are the engine's, as ever.
-        assert_eq!(row(&held, "available_offline", "zip"), on("available_offline"));
+        // A kept file is still kept, and no copy of it is promised.
+        assert_eq!(row(&held, "available_offline", "zip"), on("keeping"));
+        assert_eq!(row(&held, "keeping", "zip"), on("keeping"));
+        // A shared place's mark and no mark are the engine's, as ever.
         assert_eq!(row(&held, "name_shared", "zip"), on("name_shared"));
         // Where there is no system to ask (not a Mac), the engine's word stands.
         assert_eq!(mark_on(on("on_this_pc"), None, false), on("on_this_pc"));
         assert_eq!(mark_on(on("online_only"), None, false), on("online_only"));
+        assert_eq!(mark_on(on("available_offline"), None, false), on("available_offline"));
 
         // A materialise saw "mov" land meanwhile, by its own attributes: that is Finder's state, so it is marked,
         // and the window is told. Nothing else is.
@@ -1265,5 +1327,80 @@ mod tests {
         mac.set_ready(false);
         assert!(held.take(&mac));
         assert_eq!(held.answer("eps"), None);
+    }
+
+    /// A kept folder is here only when each of its files is, by the files' own answers, and a copy made online only in
+    /// Finder is noticed also when nobody looks at its row.
+    #[test]
+    fn a_folder_is_here_when_every_file_of_it_is_and_no_longer_once_finder_let_one_go() {
+        use super::finder_state::{Held, LOOKS_PER_READ};
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let files = ids(&["a", "b", "shell"]);
+        let mac = Mac::setting_up();
+        mac.set_ready(true);
+        // The list does not name "shell" (a shell's read brought it), and "b" is not here.
+        mac.holds(&["a"]);
+        mac.on_disk(&[("a", true), ("b", false), ("shell", true)]);
+        let mut held = Held::default();
+        assert!(!held.all_here(&files), "nothing is known yet");
+        held.take(&mac);
+        assert!(!held.all_here(&files), "one is missing");
+        mac.holds(&["a", "b"]);
+        mac.on_disk(&[("a", true), ("b", true), ("shell", true)]);
+        held.take(&mac);
+        assert!(held.all_here(&files));
+        // "b" is made online only in Finder: the list drops it, and the look that saw it is made again.
+        mac.holds(&["a"]);
+        mac.on_disk(&[("a", true), ("b", false), ("shell", true)]);
+        held.take(&mac);
+        held.take(&mac);
+        assert!(!held.all_here(&files));
+
+        // A large folder that is not here asks for a few looks at a time.
+        let many: Vec<String> = (0..LOOKS_PER_READ * 3).map(|n| format!("f-{n}")).collect();
+        let mut held = Held::default();
+        assert!(!held.all_here(&many));
+        assert_eq!(held.take_looks().len(), LOOKS_PER_READ);
+        assert!(held.take_looks().is_empty());
+    }
+
+    /// A big kept folder whose files were all looked at before they came is here with the read that lists them, while
+    /// the window asks for every file again at each round.
+    #[test]
+    fn a_folder_looked_at_before_it_came_is_here_with_the_read_that_lists_it() {
+        use super::finder_state::{Held, LOOKS_PER_READ};
+        let files: Vec<String> = (0..600).map(|n| format!("f-{n:03}")).collect();
+        let names: Vec<&str> = files.iter().map(String::as_str).collect();
+        let on_disk = |here: bool| files.iter().map(|id| (id.as_str(), here)).collect::<Vec<_>>();
+        let mac = Mac::setting_up();
+        mac.set_ready(true);
+        mac.on_disk(&on_disk(false));
+        let mut held = Held::default();
+        // Every row asks again before each round, and still every file has its turn.
+        for _ in 0..files.len().div_ceil(LOOKS_PER_READ) {
+            names.iter().for_each(|id| held.want(id));
+            held.take(&mac);
+        }
+        let looked: std::collections::HashSet<String> = mac.looked.lock().unwrap().iter().cloned().collect();
+        assert_eq!(looked.len(), files.len());
+        assert!(!held.all_here(&files));
+
+        // The system has them all, and its list names them.
+        mac.on_disk(&on_disk(true));
+        mac.holds(&names);
+        names.iter().for_each(|id| held.want(id));
+        assert!(held.take(&mac));
+        assert!(held.all_here(&files));
+
+        // A listed file Finder made dataless keeps the look that saw it, also when the list changes for another file.
+        mac.on_disk(&[("f-000", false)]);
+        while !held.take_looks().is_empty() {}
+        held.want("f-000");
+        held.take(&mac);
+        assert_eq!(held.answer("f-000"), Some(false));
+        mac.holds(&[&names[..], &["other"]].concat());
+        assert!(held.take(&mac));
+        assert_eq!(held.answer("f-000"), Some(false));
+        assert!(!held.all_here(&files));
     }
 }

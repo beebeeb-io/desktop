@@ -197,6 +197,8 @@ pub enum Left {
     Failed,
     /// A change of one of these is still on its way: nothing was sent a second time.
     InFlight,
+    /// It was not done, and asking again changes nothing.
+    ForGood,
 }
 
 /// What a source that answers later says a change did, once Beebeeb or this PC answered. Per item: `None`: it was
@@ -323,6 +325,10 @@ pub trait PhotosSource {
     fn details(&self, id: PhotoId) -> Vec<Detail>;
     /// Whether the original is kept on this PC.
     fn kept_offline(&self, id: PhotoId) -> bool;
+    /// Of a kept original: are its bytes here? On a Mac Finder may still have to download it.
+    fn kept_is_here(&self, _id: PhotoId) -> bool {
+        true
+    }
     /// `Ok`: made (a fixture) or accepted ([`Self::answers_later`]). `Err`: nothing was asked.
     fn keep_offline(&mut self, id: PhotoId, keep: bool) -> Result<(), Left>;
     /// Whether the account may delete the photo: not one somebody shared itself, nor one shared to be looked at only.

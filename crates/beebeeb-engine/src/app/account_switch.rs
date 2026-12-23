@@ -53,8 +53,19 @@
 //! only; the current account and every other one are left alone. The ids of parked accounts are listed in
 //! [`PARKED_INDEX`] beside state.db (ids only: the emails stay in the credential store).
 
+//!
+//! macOS: the synced files are in a File Provider domain, not in the sync folder, so nothing is looked for in that
+//! folder ([`SyncRootPort::items_are_in_system_storage`]). First A's Finder location goes, whole; macOS keeps what it
+//! never handed over in a folder of its own, and the shell tells where. Then only the queue can hold unsent work. None:
+//! the switch goes on. Some: the start is refused as `LeftoverFilesOfAnotherAccount`, and "Keep them aside" copies it
+//! into the app's kept folder ([`Engine::keep_unsent_and_switch`]). A crash before the one transaction that clears A's
+//! rows leaves them as they were, and the next start asks again; after it B's start finds no data. What was kept is saved
+//! in desktop.toml before that transaction, so it is told also after a restart. When A stays signed in on this Mac, that
+//! transaction saves its "Available offline" marks for its return (`state_db::kept_marks`).
+
 use std::path::{Path, PathBuf};
 
+use super::lost_folder_keep::{KeptFromLostFolder, LostFolderWord, has_unsent_changes};
 use super::{CredentialStores, Engine, LocalState};
 use crate::account::SessionTransition;
 use crate::account_binding::{DiscardAsk, DiscardDone, DiscardRefused, Identity, canonical_email, same_account};
@@ -72,6 +83,8 @@ const ITEMS_STAY: &str = "the folder's items stay";
 const ITS_CHANGES_STAY: &str = "its changes stay in the folder";
 /// RC2-5: the previous account's waiting work is new folders, and nothing of it holds a file.
 const ITS_FOLDERS_STAY: &str = "its new folders stay";
+/// macOS: the previous account's queue holds changes that were never sent.
+const ITS_QUEUE_STAYS: &str = "its unsent changes stay";
 
 impl<C: CredentialStores> Engine<C> {
     /// Step 7's part, first (S13): a folder backup an older version switched on has no owner. It goes to the account
@@ -197,6 +210,10 @@ impl<C: CredentialStores> Engine<C> {
             _ => false,
         };
         if !other_account {
+            if port.items_are_in_system_storage() {
+                // An answer that failed for the other account says nothing about this one.
+                self.set_changes_not_kept(false);
+            }
             return None;
         }
         let previous = owner.as_ref()?;
@@ -217,14 +234,13 @@ impl<C: CredentialStores> Engine<C> {
         match removed {
             Ok(()) => {
                 tracing::info!("account switch: the previous account's local data was removed");
-                self.wipe_thumb_cache_at_session_end(); // A's thumbnails (079); the cache is keyed by this install's slot.
-                self.wipe_preview_store_at_session_end();
                 None
             }
             Err(why) => {
                 tracing::warn!(why, "account switch: the previous account's local data stays");
                 match why {
                     GUARDED_FILE => Some(super::SyncStartRefused::UnsentFileOfAnotherAccount),
+                    ITS_QUEUE_STAYS => Some(super::SyncStartRefused::LeftoverFilesOfAnotherAccount),
                     // Only where the person's answer can finish the switch, and only when something of theirs is
                     // there to answer for: any other refusal of the removal stays the plain one.
                     ITEMS_STAY
@@ -254,6 +270,14 @@ impl<C: CredentialStores> Engine<C> {
         port: &dyn SyncRootPort,
     ) -> Result<(), &'static str> {
         let db = &data.db;
+        if port.items_are_in_system_storage() {
+            // The location first: while it is there, Finder can still hand over a change.
+            port.remove_synced_items(db, sync_root, &[]).map_err(|_| ITEMS_STAY)?;
+            if has_unsent_changes(db)? {
+                return Err(ITS_QUEUE_STAYS);
+            }
+            return self.forget_its_data_then_its_copies(db, previous, sync_root);
+        }
         let mut unasked = Vec::new();
         let mut answered = false;
         if let Some(kind) = db.work_waiting_for_a_person().map_err(|_| "unreadable")? {
@@ -314,20 +338,37 @@ impl<C: CredentialStores> Engine<C> {
         // be removed leaves A's rows and owner record as they were, so the switch is refused and can be tried again.
         let files = db.local_state_file_paths().map_err(|_| "unreadable")?;
         self.remove_its_copies(&files, sync_root)?;
-        let purge = db.purge_all_local_state().map_err(|_| "the rows stay")?;
-        let mut copies = purge.payload_paths;
-        copies.extend(purge.cache_paths);
-        self.remove_its_copies(&copies, sync_root)?;
-        // The owner record goes in this transaction: until it commits, B is still refused, and A's settings, share
-        // pins and key are all still here (dc-014), so A signs back in to exactly what it left.
-        if db.clear_account_data(false).is_err() {
-            // The purge forgot the owner record; A's rows are still here, so it is put back:
-            // A signs in again to its own data, and B stays refused as before.
-            if db.set_owner(previous).is_err() {
-                tracing::warn!("account switch: the previous account's owner record could not be put back");
-            }
-            return Err("the rows stay");
+        db.clear_account_data(false).map_err(|_| "the rows stay")?;
+        self.forget_the_rest_of(db, previous);
+        Ok(())
+    }
+
+    /// macOS: the rows first. Until they are gone the staged copies are the previous account's to send; a copy that is
+    /// left after them is no row's, and the engine's next start removes it.
+    fn forget_its_data_then_its_copies(
+        &self,
+        db: &StateDb,
+        previous: &Identity,
+        sync_root: &Path,
+    ) -> Result<(), &'static str> {
+        let files = db.local_state_file_paths().map_err(|_| "unreadable")?;
+        let user_id = previous.user_id.as_deref().unwrap_or_default();
+        let stays_signed_in = self.parked_ids().iter().any(|id| id == user_id);
+        db.clear_account_data_of(user_id, stays_signed_in).map_err(|_| "the rows stay")?;
+        self.forget_the_rest_of(db, previous);
+        if let Err(why) = self.remove_its_copies(&files, sync_root) {
+            tracing::warn!(why, "account switch: a copy of the previous account's is left for the next start");
         }
+        Ok(())
+    }
+
+    /// The last part of the switch, after the one transaction that cleared every row and the owner record: what is kept of
+    /// the previous account elsewhere on this PC. Until that transaction commits, B is still refused, and A's settings,
+    /// share pins and key are all still here (dc-014), so A signs back in to what it left. The app ending at any moment
+    /// leaves A's data with its owner, or none of it.
+    fn forget_the_rest_of(&self, db: &StateDb, previous: &Identity) {
+        self.wipe_thumb_cache_at_session_end(); // A's thumbnails (079); the cache is keyed by this install's slot.
+        self.wipe_preview_store_at_session_end();
         // Forgotten last, only once A's data is gone. A failure here no longer keeps B out (the owner record is B's
         // to take now): what is left is A's alone, keyed by A's id, and B never reads it.
         if let Err(why) = self.forget_its_settings(previous) {
@@ -339,7 +380,6 @@ impl<C: CredentialStores> Engine<C> {
             }
             self.forget_its_key(user_id);
         }
-        Ok(())
     }
 
     /// The staged and cached copies the forgotten rows named, outside the sync folder. RC2-5: a queued change's
@@ -350,6 +390,10 @@ impl<C: CredentialStores> Engine<C> {
         for path in paths {
             let path = Path::new(path);
             if path.starts_with(sync_root) {
+                continue;
+            }
+            // Gone already, also when the system cleaned up its whole folder: there is nothing to ask about it.
+            if matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
                 continue;
             }
             if !crate::is_disposable_cache_path(self.identity, path) {
@@ -485,7 +529,7 @@ impl<C: CredentialStores> Engine<C> {
                 tracing::warn!(why, "discard and switch: nothing was removed");
                 DiscardRefused::KeepFailed
             })?;
-            self.record_kept_folder(&kept_in)?;
+            self.record_kept(Some(&kept_in), None)?;
             // Every copy is proven before the first original goes: a file that changed since keeps everything here.
             let Some(originals) = every_copy_holds_the_same(&sources, &copies) else {
                 return Err(DiscardRefused::Changed);
@@ -508,9 +552,10 @@ impl<C: CredentialStores> Engine<C> {
     /// after `KeepFailed` from a removal that stopped midway, refused by the OS or at a file saved in that moment (every
     /// file is then in the new folder, some in both).
     pub fn keep_aside_and_switch(&self, sync_root: PathBuf) -> Result<DiscardDone, DiscardRefused> {
-        if !discard_offered_on_this_os() {
+        if !discard_offered_on_this_os() && !cfg!(target_os = "macos") {
             return Err(DiscardRefused::Unsupported);
         }
+        crate::file_provider_port::install_from(&*self.host);
         self.keep_aside_on(sync_root, &OsSyncRoots::new(self.identity))
     }
 
@@ -524,7 +569,64 @@ impl<C: CredentialStores> Engine<C> {
         self.keep_aside_on(sync_root, port)
     }
 
+    /// "Keep them aside" on a Mac: every change in the previous account's queue is copied into a new folder in the app's
+    /// kept folder, that folder and what is in it are recorded, then its data goes and the start runs. What was kept, and
+    /// what could not be, is told as a lost folder's changes are ([`Engine::lost_folder_word`]). `Err`: the queue and its
+    /// copies are as they were; after `KeepFailed` the question that opens again says so.
+    fn keep_unsent_and_switch(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+        let kept = self.runtime.block_on(async {
+            let _step = self.transition.lock().await;
+            let slot = self.acct.engine.lock().await;
+            if slot.as_ref().is_some_and(|runner| runner.is_running()) {
+                return Err(DiscardRefused::SyncRunning);
+            }
+            let (db, previous) = self.previous_accounts_data()?;
+            port.remove_synced_items(&db, &sync_root, &[]).map_err(|_| DiscardRefused::KeepFailed)?;
+            if !has_unsent_changes(&db).map_err(|_| DiscardRefused::Unreadable)? {
+                return Err(DiscardRefused::NothingToDiscard);
+            }
+            self.keep_its_key_in_its_slot(&previous)?;
+            let sealed_to = self
+                .config
+                .state_dir
+                .join(format!("unsent-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            let keeping = self.keep_what_waits(&db, &sync_root, &sealed_to, true, true).map_err(|why| {
+                tracing::warn!(why, "keep aside: nothing was removed");
+                DiscardRefused::KeepFailed
+            })?;
+            if let Err(why) = self.record_kept(keeping.kept.folder.as_deref(), Some(&keeping.kept)) {
+                self.take_kept_record_back(keeping.kept.folder.as_deref());
+                keeping.undo();
+                return Err(why);
+            }
+            self.forget_its_data_then_its_copies(&db, &previous, &sync_root).map_err(|why| {
+                tracing::warn!(why, "keep aside: the copies were made; the previous account's local data stays");
+                self.take_kept_record_back(None);
+                DiscardRefused::KeepFailed
+            })?;
+            Ok(keeping.kept)
+        });
+        let kept = kept.inspect_err(|why| {
+            tracing::warn!(kind = refusal_kind(why), "keep aside: refused");
+            self.set_changes_not_kept(*why == DiscardRefused::KeepFailed);
+        })?;
+        tracing::info!(
+            files = kept.files,
+            others = kept.others,
+            sealed = kept.sealed,
+            damaged = kept.damaged,
+            "keep aside: the previous account's unsent changes were kept; the switch goes on"
+        );
+        let (kept_in, files) = (kept.folder.clone().unwrap_or_default(), kept.files + kept.damaged);
+        self.set_lost_folder_word(Some(LostFolderWord::Kept(kept)));
+        let start = self.start_on(sync_root, port);
+        Ok(DiscardDone { kept_in, kept: files, start })
+    }
+
     fn keep_aside_on(&self, sync_root: PathBuf, port: &dyn SyncRootPort) -> Result<DiscardDone, DiscardRefused> {
+        if port.items_are_in_system_storage() {
+            return self.keep_unsent_and_switch(sync_root, port);
+        }
         // S14: files found by a new install are no other account's; they have a way aside of their own.
         if let Some((kept_in, kept)) = self.keep_found_files_aside(&sync_root, port)? {
             let start = self.start_on(sync_root, port);
@@ -618,18 +720,42 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// 1887 W9: the folder is recorded with a write that survives a power loss, before anything is removed.
-    fn record_kept_folder(&self, kept_in: &Path) -> Result<(), DiscardRefused> {
+    /// `kept`: what the window still has to tell of it, in the same write.
+    fn record_kept(&self, kept_in: Option<&Path>, kept: Option<&KeptFromLostFolder>) -> Result<(), DiscardRefused> {
         let path = DesktopConfig::path_for(self.identity).map_err(|_| DiscardRefused::KeepFailed)?;
-        let folder = kept_in.to_string_lossy().into_owned();
+        let folder = kept_in.map(|folder| folder.to_string_lossy().into_owned());
+        let untold = kept.map(KeptFromLostFolder::to_note);
         DesktopConfig::update_at_durable_with(
             &path,
             |config| {
-                config.kept_unsent_folder = Some(folder);
+                if folder.is_some() {
+                    config.kept_unsent_folder = folder;
+                }
+                if untold.is_some() {
+                    config.kept_unsent_untold = untold;
+                }
                 (true, ())
             },
             &KeptRecordFs,
         )
         .map_err(|_| DiscardRefused::KeepFailed)
+    }
+
+    /// The keep did not finish: there is nothing to tell, and `undone`, its folder, goes again. (A durable write can fail
+    /// after its change is in the file.)
+    fn take_kept_record_back(&self, undone: Option<&Path>) {
+        let undone = undone.map(|folder| folder.to_string_lossy().into_owned());
+        let taken = DesktopConfig::update_for(self.identity, |config| {
+            let mut changed = config.kept_unsent_untold.take().is_some();
+            if undone.is_some() && config.kept_unsent_folder == undone {
+                config.kept_unsent_folder = None;
+                changed = true;
+            }
+            (changed, ())
+        });
+        if taken.is_err() {
+            tracing::warn!("keep aside: the record of a keep that did not finish stays");
+        }
     }
 }
 
@@ -1190,6 +1316,7 @@ impl<C: CredentialStores> Engine<C> {
             return Err(SwitchRefused::Store);
         }
         self.unlist_parked(user_id.trim());
+        self.forget_kept_marks_of(user_id);
         self.wipe_office_recovery_aside(user_id);
         if let Some(token) = token {
             // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
@@ -1205,6 +1332,14 @@ impl<C: CredentialStores> Engine<C> {
         tracing::info!("account switch: an account signed in on this PC was signed out");
         self.publish();
         Ok(())
+    }
+
+    /// The "Available offline" marks a switch saved for `user_id` go: it does not come back to them.
+    fn forget_kept_marks_of(&self, user_id: &str) {
+        let path = crate::state_paths::state_db_path_from_state_dir(&self.config.state_dir);
+        if path.exists() && StateDb::open_for_save(&path).and_then(|db| db.forget_kept_marks(user_id)).is_err() {
+            tracing::warn!("account switch: the saved Available offline marks of a signed-out account stay");
+        }
     }
 
     /// The current session out of the install slot and memory, kept whole in its parked slot; its key kept in its R4

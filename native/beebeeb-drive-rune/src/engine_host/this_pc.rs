@@ -125,19 +125,6 @@ pub const SETTLED_SENT_AS_NEW: &str = "A copy is next to it and is sent as a new
 pub const SETTLED_SENT_AGAIN: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued to be sent.");
 pub const SETTLED_REMOVED: &str = "Removed from the list. The file on Beebeeb is as it was.";
 
-/// Dm-71: keep offline on a Mac goes through the File Provider only. The pin (the engine's, which on a Mac queues no
-/// fetch of its own) makes the item's content policy "keep downloaded"; this asks the system to fetch it now, by the
-/// bridge's pin call. The extension's fetch is the one download and the one copy on disk.
-#[cfg(all(target_os = "macos", not(test)))]
-mod macos_keep {
-    /// `false`: the system refused (a folder is one it may refuse: its files are fetched by their own content
-    /// policy). Dm-75: the one request the viewer and Open with make too (`materialise::request_download`). Waits up
-    /// to ten seconds: a worker's.
-    pub(super) fn ask_for_download(id: &str) -> bool {
-        crate::shell::platform::macos::macos_fp::materialise::request_download(id).is_ok()
-    }
-}
-
 /// What the adapter asks of the engine handle. The app's is `Engine`; a test's is a state database in a folder of
 /// its own.
 pub trait ThisPcEngine: Send + Sync + 'static {
@@ -476,11 +463,6 @@ fn run<E: ThisPcEngine>(engine: &E, answers: &mpsc::Sender<Answer>, job: Job) {
         },
         Ask::Keep(id) => {
             let kept = engine.syncing() && owns_state(engine, &whose) && engine.set_kept_for(whose.session, &id, true).is_ok();
-            // Dm-71: on a Mac the kept bytes come by the system's one fetch; it is asked for it now.
-            #[cfg(all(target_os = "macos", not(test)))]
-            if kept && !macos_keep::ask_for_download(&id) {
-                log("this pc: the system was not asked for a kept item's download (it fetches it at its next look)");
-            }
             (!kept).then_some(NOT_KEPT_AGAIN)
         }
         Ask::Release(ids) => {
@@ -869,14 +851,20 @@ fn kept(db: &StateDb, backups: &BackupsTree) -> Result<(Vec<Kept>, KeptFiles), S
 
 /// Dm-75: a kept file's state as Available offline counts it. On a Mac that is Finder's real state (the system's
 /// list of materialised items, `macos_downloaded::finder_state`): a file Finder holds no bytes of is not on this
-/// Mac yet whatever the engine records, and one Finder holds is. A file on its way, and every file elsewhere or
-/// until the system has answered, keeps the engine's state.
+/// Mac yet whatever the engine records, and one Finder holds is, also while a change of it is on its way up. The same
+/// answer as the file list's mark (`source_engine::kept_is_here`). A file on its way down, and every file elsewhere,
+/// keeps the engine's state.
 fn finder_status(file_id: &str, status: &FileStatus) -> FileStatus {
-    #[cfg(target_os = "macos")]
-    match (status, super::macos_downloaded::finder_state::here(file_id)) {
-        (FileStatus::Local, Some(false)) => return FileStatus::CloudOnly,
-        (FileStatus::CloudOnly, Some(true)) => return FileStatus::Local,
-        _ => {}
+    #[cfg(all(target_os = "macos", not(test)))]
+    if matches!(
+        status,
+        FileStatus::Local | FileStatus::CloudOnly | FileStatus::Uploading | FileStatus::Conflict
+    ) {
+        return if crate::source_engine::kept_is_here(file_id) {
+            FileStatus::Local
+        } else {
+            FileStatus::CloudOnly
+        };
     }
     let _ = file_id;
     status.clone()

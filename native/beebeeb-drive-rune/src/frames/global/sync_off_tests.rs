@@ -16,6 +16,8 @@ use crate::shell::{registry, state};
 const PRODUCT: &str = "Beebeeb Test";
 const FOLDER: &str = "Beebeeb Test";
 
+const MAC: bool = cfg!(target_os = "macos");
+
 fn off(attempt: u64, kind: Refused) -> SyncOff {
     SyncOff {
         attempt,
@@ -38,7 +40,7 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
     sentences.dedup();
     assert_eq!(
         (titles.len(), sentences.len()),
-        (15, 15),
+        (17, 17),
         "one title and one sentence per kind"
     );
     for (kind, words) in Refused::ALL.iter().zip(&all) {
@@ -55,12 +57,15 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
             "{kind:?}: Close is the way out"
         );
         let expected: &[Action] = match kind {
+            Refused::OtherAccountsData if MAC => &[Action::TryAgain, Action::Close],
             Refused::OtherAccountsData | Refused::IdentityUnknown => &[Action::Close],
             Refused::StopUnconfirmed => &[Action::Quit, Action::Close],
             Refused::UnsentFileOfAnotherAccount => &[Action::TryAgain, Action::DiscardAndSwitch, Action::Close],
+            Refused::OtherAccountsChangesNotKept => &[Action::KeepAside, Action::Close],
+            Refused::LeftoverFilesOfAnotherAccount if MAC => &[Action::KeepAside, Action::Close],
             Refused::LeftoverFilesOfAnotherAccount => &[Action::KeepAside, Action::DiscardAndSwitch, Action::Close],
             Refused::FilesFoundInFolder => &[Action::KeepAside, Action::ChooseAnotherFolder, Action::Close],
-            Refused::LostFolderKept { .. } => &[Action::ShowKept, Action::Close],
+            Refused::LostFolderKept { .. } | Refused::KeptByFinder => &[Action::ShowKept, Action::Close],
             Refused::FolderMissing | Refused::LostFolderNotKept => &[
                 Action::MakeNewFolder,
                 Action::ChooseAnotherFolder,
@@ -72,6 +77,16 @@ fn each_refusal_says_what_happened_and_offers_a_fix_only_where_one_exists() {
         assert_eq!(words.actions, expected, "{kind:?}");
         let no_fix = words.fix.contains("no fix");
         assert_eq!(no_fix, words.actions == [Action::Close], "{kind:?}: {}", words.fix);
+        // A Mac is never called a PC. The three kinds left out are answers only Windows gives.
+        let of_windows = matches!(
+            kind,
+            Refused::RegistrationFailed { .. } | Refused::FolderOfAnotherProvider | Refused::FolderUnreadable
+        );
+        if MAC && !of_windows {
+            for text in [&words.title, &words.happened, &words.fix] {
+                assert!(!text.contains("PC") && !text.contains("Windows"), "{kind:?}: {text}");
+            }
+        }
     }
     // The folder by its name where the kind is about the folder; the code Windows gave.
     let another = words(&off(1, Refused::FolderOfAnotherProvider), PRODUCT);
@@ -233,9 +248,42 @@ fn the_modals_try_again_asks_for_one_start() {
     assert_eq!(starts(&engine), 1, "Close asks for nothing");
 }
 
+/// A Mac's question about another account's unsent changes: what becomes of them, and that some cannot be kept.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_offers_to_keep_the_other_accounts_unsent_changes_or_to_close() {
+    let w = words(&off(1, Refused::LeftoverFilesOfAnotherAccount), PRODUCT);
+    assert_eq!(w.actions, [Action::KeepAside, Action::Close]);
+    assert!(w.fix.contains("\u{201c}Changes not sent\u{201d}"), "{}", w.fix);
+    assert!(w.fix.contains("can\u{2019}t be kept"), "{}", w.fix);
+    assert!(!w.fix.contains("next to the sync folder"), "{}", w.fix);
+}
+
+/// What the card says of kept files that may be damaged: where they are and how to tell them, and the folder's button.
+#[test]
+fn files_that_may_be_damaged_are_named_apart() {
+    let kept = |files, damaged| {
+        let kind = Refused::LostFolderKept {
+            files,
+            others: 0,
+            sealed: 0,
+            damaged,
+            of_another_account: true,
+        };
+        words(&off(1, kind), PRODUCT)
+    };
+    let alone = kept(0, 1);
+    assert_eq!(alone.actions, [Action::ShowKept, Action::Close]);
+    assert!(alone.happened.contains("1 file may be damaged. It is in a new folder in"), "{}", alone.happened);
+    let more = kept(2, 3);
+    assert!(more.happened.contains("3 files may be damaged. They are in the same folder"), "{}", more.happened);
+    assert!(!kept(1, 0).happened.contains("damaged"));
+}
+
 /// dc-RC-b, the red test (the Windows test machine, RC1: "no fix in this version", Close only): files the previous account left offer
 /// both answers, "Keep them aside" first, and never the sentence that there is no fix. "Keep them aside" asks the
 /// engine once and closes the modal; "Close" asks for nothing, so nothing moves without the person's choice.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn leftover_files_offer_keep_aside_and_discard_and_keep_aside_asks_the_engine_once() {
     let w = words(&off(1, Refused::LeftoverFilesOfAnotherAccount), PRODUCT);
@@ -276,6 +324,7 @@ fn leftover_files_offer_keep_aside_and_discard_and_keep_aside_asks_the_engine_on
 
 /// dc-175 (the Windows test machine): "Discard and switch" when the engine offers nothing to discard (the previous account left only
 /// empty folders) is a plain start that closes the modal, never a press that does nothing.
+#[cfg(not(target_os = "macos"))] // a Mac has no discard here
 #[test]
 fn discard_with_nothing_to_discard_starts_instead_of_doing_nothing() {
     let engine = Arc::new(FixtureEngine::ready());

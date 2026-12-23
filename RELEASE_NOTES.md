@@ -63,6 +63,16 @@ On macOS the in-app update cannot install: download the `.dmg` from this release
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
+<!-- app-notes 0.9.3
+- Files whose names Windows does not allow say so, and can be renamed in the app.
+- Files show in the app while they upload.
+- The Mac app installs its own updates from this version on.
+- Unsaved text in the editor is kept, also after a crash.
+- A new file with the name of one in the Trash is a new file.
+- A document someone else saved first is kept until you choose.
+- Backup switches belong to the account that turned them on.
+-->
+
 <!-- changelog
 title: Desktop 0.9.3: your files stay where they belong
 date: 2026-12-23

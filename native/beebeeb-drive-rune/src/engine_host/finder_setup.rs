@@ -82,6 +82,9 @@ pub(crate) trait Session: Send + Sync + 'static {
 
 static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(false);
 static KEPT_FOLDER: Mutex<Option<String>> = Mutex::new(None);
+/// The same folder until the window told the person of it ([`untold_folder`]). Mirrored in
+/// `DesktopConfig::kept_unsynced_untold`.
+static KEPT_UNTOLD: Mutex<Option<String>> = Mutex::new(None);
 static LAST_FACTS: Mutex<SessionFacts> = Mutex::new(SessionFacts {
     keys: false,
     auth: false,
@@ -176,14 +179,86 @@ pub(crate) fn window_on_screen() -> bool {
     WINDOW_VISIBLE.load(Ordering::SeqCst) || WINDOW_PROBE.get().is_some_and(|probe| probe())
 }
 
-/// A folder macOS kept on a removal, for Settings › Sync, once.
+/// A folder macOS kept on a removal, for Settings › Sync, once. That page shows it, so the window has nothing to tell.
 pub fn take_kept_folder() -> Option<String> {
-    KEPT_FOLDER.lock().unwrap_or_else(PoisonError::into_inner).take()
+    let folder = KEPT_FOLDER.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if folder.is_some() {
+        folder_told();
+    }
+    folder
 }
 
-fn note_kept(location: Option<String>) {
-    if let Some(location) = location {
-        *KEPT_FOLDER.lock().unwrap_or_else(PoisonError::into_inner) = Some(location);
+/// macOS kept files in `location`: saved at once in the settings file at `config` (the app can be closed before anybody
+/// opens Settings), and to be told by the window.
+fn note_kept(config: Option<&Path>, location: Option<String>) {
+    let Some(location) = location else { return };
+    let saved = config.is_some_and(|path| {
+        beebeeb_engine::config::DesktopConfig::try_update_at(path, |cfg| {
+            cfg.kept_unsynced_folder = Some(location.clone());
+            cfg.kept_unsynced_untold = true;
+            (true, ())
+        })
+        .is_ok()
+    });
+    if !saved {
+        tracing::warn!("finder setup: the kept folder could not be saved");
+    }
+    *KEPT_UNTOLD.lock().unwrap_or_else(PoisonError::into_inner) = Some(location.clone());
+    *KEPT_FOLDER.lock().unwrap_or_else(PoisonError::into_inner) = Some(location);
+}
+
+/// The folder macOS kept files in that the person was not told of yet.
+pub fn untold_folder() -> Option<String> {
+    KEPT_UNTOLD.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The person was told of [`untold_folder`].
+pub fn folder_told() {
+    let was = KEPT_UNTOLD.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if was.is_some() {
+        told_in(current().and_then(|running| running.config_path.as_deref()));
+    }
+}
+
+fn told_in(config: Option<&Path>) {
+    let saved = config.map(|path| {
+        beebeeb_engine::config::DesktopConfig::try_update_at(path, |cfg| {
+            (std::mem::take(&mut cfg.kept_unsynced_untold), ())
+        })
+    });
+    if matches!(saved, Some(Err(_))) {
+        tracing::warn!("finder setup: that the kept folder was told could not be saved");
+    }
+}
+
+/// Launch: a folder a previous run kept and nobody was told of is told in this one.
+fn restore_untold(config: Option<&beebeeb_engine::config::DesktopConfig>) {
+    if let Some(folder) = config.filter(|cfg| cfg.kept_unsynced_untold).and_then(|cfg| cfg.kept_unsynced_folder.clone()) {
+        *KEPT_UNTOLD.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder);
+    }
+}
+
+/// The engine's start for another account took the previous one's location out of Finder, or tried to
+/// (`macos_fp::ports::remove_location`): what macOS kept is noted, and once the location is `gone` the reconciler runs a
+/// fresh check, which adds it for this account.
+#[cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))]
+pub(crate) fn location_taken_out(kept: Option<String>, gone: bool) {
+    let config = current()
+        .and_then(|running| running.config_path.clone())
+        .or_else(|| beebeeb_engine::config::DesktopConfig::path_for(crate::shell::identity::engine_identity()).ok());
+    note_kept(config.as_deref(), kept);
+    if gone {
+        set_removal_owed(config.as_deref(), false);
+        trigger(Trigger::Repair);
+    }
+}
+
+/// A start of the app's own worked after one that was refused: a check that gave up on that refusal runs again, or
+/// Finder would have no location until the next launch.
+pub fn after_a_start() {
+    use beebeeb_engine::surfaces::phase::FinderSetup;
+    if view().setup == FinderSetup::Failed {
+        let _ = try_again();
     }
 }
 
@@ -250,7 +325,7 @@ fn remove_on(
     match wait(handle.remove(trigger, REMOVE_WAIT)) {
         Ok(removal) => {
             set_removal_owed(config, false);
-            note_kept(removal.kept_location("finder setup removal"));
+            note_kept(config, removal.kept_location("finder setup removal"));
             Ok(())
         }
         Err(failure) => {
@@ -258,7 +333,7 @@ fn remove_on(
             if matches!(trigger, Trigger::SignOut) {
                 set_removal_owed(config, true);
             }
-            note_kept(failure.kept_location("finder setup removal"));
+            note_kept(config, failure.kept_location("finder setup removal"));
             Err(message)
         }
     }
@@ -438,7 +513,7 @@ mod macos {
             self.session.window_visible()
         }
         fn surface_kept_folder(&self, location: Option<String>) {
-            note_kept(location);
+            note_kept(self.session.config_path().as_deref(), location);
             self.session.changed();
         }
         fn clear_removal_owed(&self) {
@@ -501,6 +576,7 @@ mod macos {
             .as_deref()
             .and_then(|path| beebeeb_engine::config::DesktopConfig::load_from(path).ok());
         // Before the driver exists: its `Launch` check must already see a debt a previous run saved (dm-90).
+        restore_untold(config.as_ref());
         restore_removal_owed(config.as_ref());
         let persisted = config.and_then(|cfg| cfg.finder_last_failure);
         *LAST_FACTS.lock().unwrap_or_else(PoisonError::into_inner) = session.facts();

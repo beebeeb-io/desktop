@@ -44,6 +44,10 @@ mod account_switch_discard;
 #[path = "account_switch_keep_aside_tests.rs"]
 mod account_switch_keep_aside;
 
+/// A second account where the synced files are in the system's own storage (macOS).
+#[path = "account_switch_mac_tests.rs"]
+mod account_switch_mac;
+
 type TestEngine = Engine<MemoryCredentials>;
 type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = Listing> + Send>>;
 

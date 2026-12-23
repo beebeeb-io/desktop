@@ -3,15 +3,21 @@
 //! of its own in the Trash. The wait is the retry time of the queued trash, so nothing asks per operation, and when the
 //! app ends meanwhile the trash goes by itself ([`release`] at the next start, or its own time). A folder's trash takes
 //! the place of the ones in it (`state_db/trash_fold.rs`).
+//!
+//! What is in a folder somebody else shared waits longer: when that whole folder is being deleted here, none of it is
+//! sent ([`keep_shares_that_are_gone`]), and Explorer can stop half way to ask about a file that is open.
 
 use super::*;
 use crate::state_db::{OperationKind, PendingOperation};
 
 /// How long after the last delete the trashes still wait, once a scan that began after it has ended. Longer than two
 /// scans: a folder without a callback is found gone by the first and handled as deleted at the second.
-const QUIET: Duration = Duration::from_secs(25);
+pub(crate) const QUIET: Duration = Duration::from_secs(25);
 /// The longest wait after the first delete.
 const LONGEST: Duration = Duration::from_secs(10 * 60);
+/// How long after the last delete in a shared folder its trashes still wait. No longest wait: only quiet ends it, or the
+/// trash's own time.
+const QUIET_IN_A_SHARE: Duration = Duration::from_secs(3 * 60);
 /// The retry time a waiting trash gets, for when nothing releases it. Far past [`LONGEST`]: the deletes of a large folder
 /// can take longer than that to handle, and none of them may be sent before the folder's own is.
 const HELD_SECS: i64 = 60 * 60;
@@ -24,12 +30,20 @@ struct Burst {
     scanned: bool,
 }
 
-/// The deletes arriving now, if any. One per bridge; only [`debounce_loop`] and an undo of a delete start it.
 #[derive(Debug, Default)]
-pub(crate) struct TrashHold(Mutex<Option<Burst>>);
+struct Deletes {
+    /// The deletes arriving now, if any.
+    burst: Option<Burst>,
+    /// The last trash of a shared item that was made to wait, while such trashes wait.
+    in_shares: Option<Instant>,
+}
+
+/// The deletes that wait. One per bridge; only [`debounce_loop`] and an undo of a delete start it.
+#[derive(Debug, Default)]
+pub(crate) struct TrashHold(Mutex<Deletes>);
 
 impl TrashHold {
-    fn burst(&self) -> std::sync::MutexGuard<'_, Option<Burst>> {
+    fn deletes(&self) -> std::sync::MutexGuard<'_, Deletes> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -37,9 +51,9 @@ impl TrashHold {
     /// is not released while that looks at the files.
     pub(crate) fn delete_arrived(&self) {
         let now = Instant::now();
-        let mut burst = self.burst();
-        let first = burst.as_ref().map_or(now, |burst| burst.first);
-        *burst = Some(Burst {
+        let mut deletes = self.deletes();
+        let first = deletes.burst.as_ref().map_or(now, |burst| burst.first);
+        deletes.burst = Some(Burst {
             first,
             last: now,
             scanned: false,
@@ -48,7 +62,7 @@ impl TrashHold {
 
     /// A scan that began at `began` ran to its end.
     pub(super) fn scan_ended(&self, began: Instant) {
-        if let Some(burst) = self.burst().as_mut()
+        if let Some(burst) = self.deletes().burst.as_mut()
             && began > burst.last
         {
             burst.scanned = true;
@@ -57,39 +71,55 @@ impl TrashHold {
 
     /// Deletes are still arriving, or the scan after them is not done.
     pub(super) fn is_armed(&self) -> bool {
-        self.burst().is_some()
+        self.deletes().burst.is_some()
     }
 
-    /// `true` once, when the deletes ended (or took too long): what waited is released now. Not while a folder's own
+    /// `true` once, when the deletes ended (or took too long): what waited is released now, but for the
+    /// trashes of shared items ([`Self::ended_in_shares`]). Not while a folder's own
     /// delete waits to be judged: its trash takes the place of the ones in it.
     pub(super) fn ended(&self) -> bool {
-        let mut burst = self.burst();
-        let over = burst.as_ref().is_some_and(|burst| {
+        let mut deletes = self.deletes();
+        let over = deletes.burst.as_ref().is_some_and(|burst| {
             (burst.scanned && burst.last.elapsed() >= QUIET && !local_folders::a_folder_waits())
                 || burst.first.elapsed() >= LONGEST
         });
         if over {
-            *burst = None;
+            deletes.burst = None;
         }
         over
     }
 
-    /// `op` waits when it is a trash queued while deletes are arriving.
-    pub(crate) fn hold(&self, op: &mut PendingOperation) {
-        if op.kind == OperationKind::TrashFile && self.is_armed() {
+    /// `true` once, when no delete arrives any more and the last one of a shared item is [`QUIET_IN_A_SHARE`] ago: the
+    /// trashes of shared items are released too.
+    pub(super) fn ended_in_shares(&self) -> bool {
+        let mut deletes = self.deletes();
+        let over = deletes.burst.is_none() && deletes.in_shares.is_some_and(|last| last.elapsed() >= QUIET_IN_A_SHARE);
+        if over {
+            deletes.in_shares = None;
+        }
+        over
+    }
+
+    /// `op` waits when it is a trash queued while deletes are arriving. `shared`: of an item somebody else shared.
+    pub(crate) fn hold(&self, op: &mut PendingOperation, shared: bool) {
+        let mut deletes = self.deletes();
+        if op.kind == OperationKind::TrashFile && deletes.burst.is_some() {
             op.next_retry_at += HELD_SECS;
+            if shared {
+                deletes.in_shares = Some(Instant::now());
+            }
         }
     }
 }
 
-/// The trashes that waited are due now, but for those in a shared folder that was deleted as a whole. A failure leaves
-/// them to their own time.
-pub(super) fn release(bridge: &EngineBridge, sync_root: &Path) {
+/// The trashes that waited are due now, but for those in a shared folder that was deleted as a whole.
+/// `in_shares`: those of shared items too, else they wait on. A failure leaves them to their own time.
+pub(super) fn release(bridge: &EngineBridge, sync_root: &Path, in_shares: bool) {
     keep_shares_that_are_gone(bridge, sync_root);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
-    match bridge.db().release_held_trashes(now) {
+    match bridge.db().release_held_trashes(now, in_shares) {
         Ok(0) => {}
         Ok(released) => tracing::info!(released, "upload driver: the deletes ended; their trashes are due"),
         Err(e) => tracing::warn!(error = %e, "upload driver: the waiting trashes could not be made due; they go later"),

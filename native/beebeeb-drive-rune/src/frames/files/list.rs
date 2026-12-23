@@ -259,6 +259,7 @@ pub fn row_name(item: &DriveItem, date: &str, size: &str) -> String {
                 PcState::OnlineOnly => "online only",
                 PcState::Downloaded => concat!("on ", beebeeb_engine::device_word!()),
                 PcState::AvailableOffline => "available offline",
+                PcState::Keeping => concat!("not on ", beebeeb_engine::device_word!(), " yet"),
             }
             .to_string(),
         );

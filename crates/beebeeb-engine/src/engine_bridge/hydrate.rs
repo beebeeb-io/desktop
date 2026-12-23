@@ -663,7 +663,7 @@ impl EngineBridge {
         if chunk_count == 0 || stride == 0 || stride % STREAM_PAGE != 0 {
             return Ok(None);
         }
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, &meta).await?;
         let record = recorded_content_format(&name_key, &meta)?;
         let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.download_kbps_limit)
@@ -864,7 +864,7 @@ impl EngineBridge {
             let (plain, _) = self.hydrate_whole_file(file_id, &meta, None).await?;
             return Ok(ServerContent::Hash(version, sha256_hex(&plain)));
         }
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, &meta).await?;
         let record = recorded_content_format(&name_key, &meta)?;
         let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.download_kbps_limit)
@@ -954,17 +954,30 @@ impl EngineBridge {
     /// under. For an ordinary row both are the same. A request row's content is
     /// under `C` while a rename by an old client seals the name under the
     /// derived string key, so the chunk-format pin must come from the name key
-    /// (A9c).
+    /// (A9c). `meta` is the served metadata the download reads: a shared item whose name in it opens under this
+    /// account's own key (`shared_roots::own_key_of_shared_name`) is read with that one, any other with the share's.
     pub(super) async fn file_keys_for_download(
         &self,
         file_id: &str,
+        meta: &serde_json::Value,
     ) -> Result<(beebeeb_core::kdf::FileKey, beebeeb_core::kdf::FileKey), EngineError> {
         if self.is_request_row(file_id) {
             let row = self.api.get_file(file_id).await?;
             let found = self.request_row_keys(&row).await.map_err(EngineError::from)?;
             return Ok((found.content_key, found.name_key));
         }
-        let key = self.file_key_for_download(file_id).await?;
+        let shared = self
+            .db
+            .get_file_contract_state(file_id)?
+            .is_some_and(|contract| contract.namespace == Namespace::SharedWithMe && contract.can_read());
+        let own = meta["name_encrypted"]
+            .as_str()
+            .filter(|_| shared)
+            .and_then(|served| own_key_of_shared_name(self.api.master_key(), file_id, served));
+        let key = match own {
+            Some((key, _)) => key,
+            None => self.file_key_for_download(file_id).await?,
+        };
         // `FileKey` is not `Copy`; the content key keeps this instance.
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes());
         Ok((key, name_key))
@@ -1206,7 +1219,7 @@ impl EngineBridge {
                 .ok_or_else(|| anyhow::anyhow!("server response missing chunk_count"))? as u32,
         };
 
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, meta).await?;
         let record = recorded_content_format(&name_key, meta)?;
 
         // Rate-limit ceiling for downloads, and the transport (task 2173).
@@ -1481,7 +1494,7 @@ impl EngineBridge {
 
         self.db.set_status(file_id, FileStatus::Downloading)?;
 
-        let (file_key, name_key) = self.file_keys_for_download(file_id).await?;
+        let (file_key, name_key) = self.file_keys_for_download(file_id, meta).await?;
         let record = recorded_content_format(&name_key, meta)?;
         let download_kbps_limit = crate::config::DesktopConfig::load_for(self.identity)
             .map(|c| c.download_kbps_limit)

@@ -56,16 +56,23 @@ pub fn caption(index: usize, words: &str, t: &Theme) -> El {
 }
 
 /// A list of lines in a dialog's body (`ul.t-sub` > `li`): indented, and without a marker,
-/// as the board draws it. Keys: `dlg-li-<I>`.
-pub fn bullets(lines: &[String], t: &Theme) -> El {
+/// as the board draws it. A line's spans give parts of it their own style. Keys: `dlg-li-<I>`.
+pub fn bullets(lines: &[(String, Vec<Span>)], t: &Theme) -> El {
     let mut list = col().key("dlg-list").role("list").w_full().pl(18.0).gap(6.0);
-    for (i, line) in lines.iter().enumerate() {
+    for (i, (line, spans)) in lines.iter().enumerate() {
+        let key = format!("dlg-li-{i}");
+        let words = if spans.is_empty() {
+            kit::label(key, line.clone(), SUB, t.text_secondary)
+        } else {
+            kit::note_text(&key, &key, line, SUB, t.text_secondary);
+            rich(line.clone(), spans.clone()).key(key).font(SUB).color(t.text_secondary)
+        };
         list = list.child(
-            row().key(format!("dlg-li-{i}-row")).role("listitem").w_full().child(
-                kit::label(format!("dlg-li-{i}"), line.clone(), SUB, t.text_secondary)
-                    .wrap()
-                    .grow(1.0),
-            ),
+            row()
+                .key(format!("dlg-li-{i}-row"))
+                .role("listitem")
+                .w_full()
+                .child(words.wrap().grow(1.0)),
         );
     }
     list

@@ -8,9 +8,10 @@ use super::*;
 /// local data removes the share rows and the guide marks first ([`StateDb::forget_share_trust_rows`]).
 fn sign_out_sync_state_purge() -> String {
     format!(
-        "DELETE FROM sync_state WHERE key NOT LIKE 'shared_folder_custody_seen:%'{}{}",
+        "DELETE FROM sync_state WHERE key NOT LIKE 'shared_folder_custody_seen:%'{}{}{}",
         share_marks::keep_share_trust_rows_sql(),
-        guide_mark::keep_guide_rows_sql()
+        guide_mark::keep_guide_rows_sql(),
+        kept_marks::keep_kept_marks_sql()
     )
 }
 
@@ -190,12 +191,13 @@ impl StateDb {
     /// dc-005: what a sign-out holds, counted apart: uploads waiting (queue rows and unsynced files) and sealed
     /// staged copies no queue row names (kept encrypted, opened again after sign-in). Office recovery copies live
     /// on disk, not here; the host adds them.
+    /// An item in the account's Trash waits for nothing: a move to the Trash that was not sent is in the queue.
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn windows_signout_counts(&self) -> Result<SignoutCounts> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let waiting: i64 = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM operation_queue)
-                  + (SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error', 'trashing'))",
+                  + (SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error'))",
             [],
             |r| r.get(0),
         )?;
@@ -211,12 +213,13 @@ impl StateDb {
             sealed_copies: u64::try_from(sealed).unwrap_or(0),
         })
     }
+    /// No queued change, and no file with work of its own (an item in the Trash has none, see above).
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     pub fn windows_signout_preflight(&self) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let pending: i64 = conn.query_row("SELECT COUNT(*) FROM operation_queue", [], |r| r.get(0))?;
         let dirty: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error', 'trashing')",
+            "SELECT COUNT(*) FROM files WHERE status IN ('uploading', 'conflict', 'error')",
             [],
             |r| r.get(0),
         )?;
@@ -713,9 +716,24 @@ impl StateDb {
     /// `false` also clears a debt that was already recorded, because the caller only passes it once a removal
     /// was confirmed or none is needed.
     pub fn clear_account_data(&self, owe_finder_removal: impl Into<SignOutMarker>) -> Result<()> {
-        let owe_finder_removal: SignOutMarker = owe_finder_removal.into();
+        self.clear_account_data_after(owe_finder_removal.into(), |_| Ok(()))
+    }
+    /// [`Self::clear_account_data`] at a Mac's account switch: `account`'s "Available offline" marks are saved for its
+    /// return in the same transaction (`kept_marks`), or forgotten when it does not stay signed in on this computer.
+    pub fn clear_account_data_of(&self, account: &str, stays_signed_in: bool) -> Result<()> {
+        self.clear_account_data_after(false.into(), |tx| match stays_signed_in {
+            true => kept_marks::save_conn(tx, account),
+            false => kept_marks::forget_conn(tx, account),
+        })
+    }
+    fn clear_account_data_after(
+        &self,
+        owe_finder_removal: SignOutMarker,
+        first: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<()> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction()?;
+        first(&tx)?;
         for table in ACCOUNT_TABLES.iter().chain(DEVICE_TABLES.iter()) {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }

@@ -509,7 +509,7 @@ pub fn status_words(s: &State) -> Option<String> {
         .listing
         .items
         .iter()
-        .filter(|i| i.pc_status.as_deref() == Some("online_only"))
+        .filter(|i| i.is_online_only())
         .count();
     Some(format!(
         concat!("{} on ", beebeeb_engine::device_word!(), " \u{00B7} {} online only"),
@@ -621,6 +621,7 @@ pub fn row_of(s: &State, i: usize, item: &DriveItem, t: &Theme) -> Option<El> {
             PcState::OnlineOnly => "online only",
             PcState::Downloaded => concat!("on ", beebeeb_engine::device_word!()),
             PcState::AvailableOffline => "available offline",
+            PcState::Keeping => concat!("not on ", beebeeb_engine::device_word!(), " yet"),
         }
         .to_string()
     }));

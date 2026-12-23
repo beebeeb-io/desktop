@@ -46,7 +46,7 @@ impl StateDb {
     // per-tick full-tree `/files` re-walk and is what fixes the silent
     // deletion-reconciliation bug (the snapshot path prunes server-deleted
     // rows; the ops path applies trash/delete ops).
-    const SYNC_CURSOR_KEY: &'static str = "sync_ops_cursor";
+    pub(super) const SYNC_CURSOR_KEY: &'static str = "sync_ops_cursor";
     pub(super) const NEEDS_RESNAPSHOT_KEY: &'static str = "sync_needs_resnapshot";
     /// mac-250: the key tag the unreadable names were last tried under.
     pub(super) const UNREADABLE_TRIED_KEY: &'static str = "unreadable_names_tried_key";

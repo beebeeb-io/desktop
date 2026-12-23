@@ -123,6 +123,7 @@ pub(crate) fn display_item(id: &str, name: &str, is_folder: bool, pc: Option<PcS
                 PcState::OnlineOnly => "online_only",
                 PcState::Downloaded => "on_this_pc",
                 PcState::AvailableOffline => "available_offline",
+                PcState::Keeping => "keeping",
             }
             .to_string()
         }),
@@ -135,7 +136,7 @@ fn on_this_pc(pc: Option<PcState>) -> Option<Fact> {
     pc.map(|pc| {
         Fact::Words(match pc {
             PcState::Downloaded | PcState::AvailableOffline => "Yes".into(),
-            PcState::OnlineOnly => "No".into(),
+            PcState::OnlineOnly | PcState::Keeping => "No".into(),
         })
     })
 }

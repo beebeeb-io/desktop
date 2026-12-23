@@ -358,7 +358,7 @@ fn blank(item: &DriveItem, state: &Previewed, mode: &Mode, t: &Theme) -> El {
     if read_only {
         return blank;
     }
-    let kept = item.pc_status.as_deref() == Some("available_offline");
+    let kept = item.is_kept();
     let mut keep = button::outline_button("pv-keep", "Make available offline", Some(&icons::AVAILABLE_OFFLINE), t);
     keep = if kept {
         // It is kept already: the button has nothing to do.

@@ -341,6 +341,16 @@ pub(super) fn shared_name_from_metadata(
     shared_placeholder_name(item_kind).to_string()
 }
 
+/// The last name in the path `row` has here, for a shared file whose served name does not open now. `None`: it has none,
+/// or one that only stood in until the share's key came.
+pub(super) fn kept_shared_leaf(row: &FileEntry) -> Option<String> {
+    let leaf = row.path.trim_matches('/').rsplit('/').next().and_then(safe_shared_leaf_name)?;
+    (leaf != shared_claimed_name(&ItemKind::File)).then_some(leaf)
+}
+
+/// `file_key`: the key that opens the served name (`shared_roots::key_of_served_shared_name`). `None`: none does, and
+/// a file this PC knows keeps its name, version, size and times, so the copy here is not replaced by one that cannot be
+/// opened. It is marked until a name opens.
 pub(super) fn apply_shared_metadata_file_row(
     db: &StateDb,
     f: &serde_json::Value,
@@ -378,12 +388,17 @@ pub(super) fn apply_shared_metadata_file_row(
     let mut size = f["size_bytes"].as_i64().or_else(|| f["size"].as_i64()).unwrap_or(0);
     let mut remote_updated = json_timestamp_secs(f, &["updated_at", "uploaded_at", "created_at"]).unwrap_or(now);
     let mut modified_at = remote_updated;
+    let item_kind = item_kind_from_metadata(f);
+    let unreadable = item_kind == ItemKind::File && file_key.is_none();
+    let kept = existing.as_ref().filter(|_| unreadable);
     // A list from before a save of this device landed: the version, the size and the times stay the landed ones.
-    if let Some(row) = existing.as_ref().filter(|_| version.is_some_and(|version| version < held_version)) {
+    let older = existing.as_ref().filter(|_| version.is_some_and(|version| version < held_version));
+    if let Some(row) = kept.or(older) {
         (size, modified_at, remote_updated) = (row.size_bytes, row.modified_at, row.remote_updated_at);
     }
-    let item_kind = item_kind_from_metadata(f);
-    let leaf = shared_name_from_metadata(f, &item_kind, file_key);
+    let leaf = kept
+        .and_then(kept_shared_leaf)
+        .unwrap_or_else(|| shared_name_from_metadata(f, &item_kind, file_key));
     let path = if parent_rel_path.is_empty() {
         leaf
     } else {
@@ -407,10 +422,11 @@ pub(super) fn apply_shared_metadata_file_row(
         item_kind: item_kind.clone(),
     };
     // As for an own row: a change that is still to be sent, or a delete, has its own way to the version it needs.
-    let takes_version = matches!(
-        entry.status,
-        FileStatus::Local | FileStatus::CloudOnly | FileStatus::Downloading
-    );
+    let takes_version = kept.is_none()
+        && matches!(
+            entry.status,
+            FileStatus::Local | FileStatus::CloudOnly | FileStatus::Downloading
+        );
     // Spec §7.2 (final review): the row and its contract in one transaction, so no listing
     // sees a new shared row in the person's own namespace.
     // The path written: what is in a folder renamed or moved here is listed under it.
@@ -435,6 +451,7 @@ pub(super) fn apply_shared_metadata_file_row(
         }
         contract.last_sync_at = now;
     })?;
+    record_name_readability(db, file_id, unreadable, false, &entry.path)?;
     new_items_follow_a_shared_folder(db, existing.as_ref(), &entry.path)?;
     row_and_contract.finish()?;
     Ok(Some(entry))
@@ -795,7 +812,7 @@ fn read_server_name(
 /// `process_metadata_row` applies a marked row from it whatever its times say.
 /// Task 2413: a name that decrypts but is not one name (`undecryptable` is `false`) is marked the same and asks for no
 /// list: that would say the same name again.
-fn record_name_readability(
+pub(super) fn record_name_readability(
     db: &StateDb,
     file_id: &str,
     unreadable: bool,
