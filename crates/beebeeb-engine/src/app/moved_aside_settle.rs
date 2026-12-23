@@ -5,7 +5,8 @@
 //! version left it): in the app's kept folder, told like a lost folder's. After that its content is needed for two more
 //! things: the check of the files on disk that a fresh database owes, and the sealed copies kept beside it. It goes when
 //! neither is left, or, whatever that check still owes, when the account's data was thrown away. A corrupt one cannot
-//! say what it had to send: it stays while a staging folder holds a copy nothing names. Every doubt keeps it.
+//! say what it had to send: every staged copy nothing names is then taken for a change of it, and kept and told the same
+//! way. It stays while one of those cannot be read or is still being made. Every doubt keeps it.
 //!
 //! The order, so that a stop in between loses nothing: the copies for the person, the note that tells of them, the mark
 //! in the database that says so, the staged copies, and the database itself last.
@@ -17,6 +18,7 @@ use crate::config::DesktopConfig;
 use crate::local_state::RebuiltCheck;
 use crate::moved_aside::{self, MovedAside, Why};
 use crate::sign_out::waiting::{WaitingChanges, WriteState};
+use crate::staged_payload::unfinished::is_being_made;
 use crate::state_db::StateDb;
 use std::path::{Path, PathBuf};
 
@@ -31,8 +33,10 @@ impl<C: CredentialStores> Engine<C> {
             return;
         };
         let may_go = thrown_away || matches!(RebuiltCheck::read(state_dir), Ok(None));
-        for aside in asides {
-            match self.settle_one(&aside, live, session, sync_root, may_go) {
+        // Whose the changes in a corrupt one are cannot be read: the session's, unless another account was used here.
+        let another = thrown_away || self.parked_ids().iter().any(|id| session.user_id.as_deref() != Some(id.as_str()));
+        for aside in &asides {
+            match self.settle_one(aside, &asides, live, session, sync_root, another, may_go) {
                 Ok(true) => tracing::info!("a database moved aside was removed"),
                 Ok(false) => {}
                 Err(reason) => tracing::info!(reason, "a database moved aside stays"),
@@ -41,14 +45,23 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// `true`: `aside` is gone. `Err` (a fixed word): it is still needed.
+    #[allow(clippy::too_many_arguments)] // what one database is judged by
     fn settle_one(
         &self,
         aside: &MovedAside,
+        asides: &[MovedAside],
         live: &StateDb,
         session: &Identity,
         sync_root: &Path,
+        another: bool,
         mut may_go: bool,
     ) -> Result<bool, &'static str> {
+        let staging = self.staging_folders();
+        // In this order: a copy made after the listing is not in it, and one that is not being made any more was named in
+        // the database in use before that is read, or never.
+        let staged = moved_aside::files_in(&staging);
+        let being_made: Vec<bool> =
+            staged.iter().flatten().map(|copy| is_being_made(&copy.to_string_lossy())).collect();
         let mut named = moved_aside::copies_of(live).map_err(|_| "the local list could not be read")?;
         let mut left = Vec::new();
         // Closed again before its file goes.
@@ -66,11 +79,25 @@ impl<C: CredentialStores> Engine<C> {
             Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => false,
             Err(_) => return Err(UNREADABLE),
         };
-        let staging = crate::engine_bridge::finder_staging_candidates(self.identity);
         // One that was left where it is has a note instead of a row.
         named.extend(crate::left_in_place::names_in(staging.iter().map(|root| root.as_path())).map_err(|_| UNREADABLE)?);
-        if !names_all && moved_aside::has_loose_copies(&named, &staging) {
-            return Err("staged copies are there that nothing names");
+        if !names_all {
+            for other in asides.iter().filter(|other| other.path != aside.path && other.path.exists()) {
+                match StateDb::open(&other.path).and_then(|db| moved_aside::copies_of(&db)) {
+                    Ok(names) => named.extend(names),
+                    Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => {}
+                    Err(_) => return Err(UNREADABLE),
+                }
+            }
+            let staged = staged.map_err(|_| "a staging folder could not be read")?;
+            let is_loose = |copy: &Path| copy.file_name().is_some_and(|name| !named.contains(name));
+            let (making, loose): (Vec<_>, Vec<_>) =
+                staged.into_iter().zip(being_made).filter(|(copy, _)| is_loose(copy)).partition(|(_, making)| *making);
+            let loose: Vec<PathBuf> = loose.into_iter().map(|(copy, _)| copy).collect();
+            self.keep_loose_copies(live, &loose, sync_root, another)?;
+            if !making.is_empty() {
+                return Err("a staged copy is still being made");
+            }
         }
         // Only an empty folder goes this way.
         match std::fs::remove_dir(aside.sealed_folder()) {
@@ -88,6 +115,20 @@ impl<C: CredentialStores> Engine<C> {
         }
         moved_aside::remove(&aside.path).map_err(|_| "it could not be removed")?;
         Ok(true)
+    }
+
+    /// The folders a staged copy can be in. The tests of one process share those, so there each engine has its own.
+    pub(super) fn staging_folders(&self) -> Vec<PathBuf> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            crate::engine_bridge::finder_staging_candidates(self.identity)
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let own = self.config.state_dir.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+            let scratch = self.identity.scratch_dir_in(&std::env::temp_dir());
+            vec![scratch.join(format!("staging-{}", std::process::id())).join(own)]
+        }
     }
 
     /// Keeps the changes of `db` that have a staged copy, once. A no-op when none has one: they were kept as the database

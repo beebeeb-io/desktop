@@ -8,10 +8,13 @@
 //! beside the sync folder, a sealed one, as it is, in a folder beside `state.db`. The order, so that a stop in between
 //! loses nothing: all the copies, compared; the note that tells of them; the staged copies and their rows. A copy that
 //! cannot be read is not touched, and keeps the other account out.
+//!
+//! The copies a corrupt database can have named are kept in the same order ([`Engine::keep_loose_copies`]), the plain ones
+//! in the app's own kept folder, whoever is signed in.
 
 use super::account_switch::{copy_new, same_bytes};
 use super::found_files::new_kept_folder;
-use super::lost_folder_keep::KeptFromLostFolder;
+use super::lost_folder_keep::{KeptFromLostFolder, hash_of_staged};
 use super::{CredentialStores, Engine};
 use crate::account_binding::Identity;
 use crate::staged_payload::unfinished::is_being_made;
@@ -23,6 +26,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 struct Made {
     kept: KeptFromLostFolder,
+    /// The plain copies go in the app's own kept folder, not beside the sync folder.
+    in_kept_root: bool,
     sealed_in: Option<PathBuf>,
 }
 
@@ -41,13 +46,14 @@ impl Made {
 
 impl<C: CredentialStores> Engine<C> {
     /// See the module. A no-op when the data in `db` is not proven to be another account's than `session`'s. A failure
-    /// changes nothing: the switch then refuses as before.
-    pub(super) fn set_copies_apart(&self, db: &StateDb, session: &Identity, sync_root: &Path) {
+    /// changes nothing. `true`: copies are left that a next try can keep, once what was kept earlier is shown or there is
+    /// room on the disk. One that cannot be read is no such copy.
+    pub(super) fn set_copies_apart(&self, db: &StateDb, session: &Identity, sync_root: &Path) -> bool {
         let owner = db.owner().ok().flatten().and_then(|owner| owner.user_id);
         if !matches!((&owner, &session.user_id), (Some(owner), Some(session)) if owner != session) {
-            return;
+            return false;
         }
-        let Ok(copies) = db.unfinished_copies() else { return };
+        let Ok(copies) = db.unfinished_copies() else { return false };
         let copies: Vec<(UnfinishedCopy, bool)> = copies
             .into_iter()
             .filter(|copy| self.is_a_staged_copy(Path::new(&copy.path), sync_root))
@@ -58,23 +64,77 @@ impl<C: CredentialStores> Engine<C> {
             })
             .collect();
         if copies.is_empty() {
-            return;
+            return false;
         }
         if self.a_word_waits() {
             tracing::info!("account switch: staged copies wait until what was kept earlier is shown");
-            return;
+            return true;
         }
         let mut made = Made::default();
         made.kept.of_another_account = true;
-        let kept = self.copy_each(&copies, sync_root, &mut made).and_then(|()| {
+        if let Err(why) = self.keep_then_let_go(db, &copies, sync_root, made) {
+            tracing::warn!(why, "account switch: staged copies could not be kept");
+            return copies.iter().all(|(copy, _)| hash_of_staged(Path::new(&copy.path)).is_some());
+        }
+        false
+    }
+
+    /// Keeps `loose`, staged copies no database names, and tells the person: what the corrupt database they are from still
+    /// had to send. `live`: the database in use. `Err` (a fixed word): one is left, so that database is still needed. One
+    /// that cannot be read is left as it is, and the others are kept.
+    pub(super) fn keep_loose_copies(
+        &self,
+        live: &StateDb,
+        loose: &[PathBuf],
+        sync_root: &Path,
+        of_another_account: bool,
+    ) -> Result<(), &'static str> {
+        let copies: Vec<(UnfinishedCopy, bool)> = loose
+            .iter()
+            .filter(|path| self.is_a_staged_copy(path, sync_root))
+            .filter_map(|path| {
+                // Read to its end before anything is made: one bad copy does not hold up the others.
+                hash_of_staged(path)?;
+                let copy = UnfinishedCopy {
+                    path: path.to_str()?.to_string(),
+                    source: None,
+                };
+                Some((copy, is_sealed(path)?))
+            })
+            .collect();
+        if !copies.is_empty() {
+            if self.a_word_waits() {
+                return Err("changes kept earlier are not shown yet");
+            }
+            let mut made = Made {
+                in_kept_root: true,
+                ..Made::default()
+            };
+            made.kept.of_another_account = of_another_account;
+            self.keep_then_let_go(live, &copies, sync_root, made)?;
+        }
+        if copies.len() < loose.len() {
+            return Err("a staged copy could not be read");
+        }
+        Ok(())
+    }
+
+    /// The order of the module. `Err` (a fixed word): nothing was changed.
+    fn keep_then_let_go(
+        &self,
+        db: &StateDb,
+        copies: &[(UnfinishedCopy, bool)],
+        sync_root: &Path,
+        mut made: Made,
+    ) -> Result<(), &'static str> {
+        let kept = self.copy_each(copies, sync_root, &mut made).and_then(|()| {
             self.note_for_the_person(&made.kept).map_err(|_| "the settings stay")
         });
         if let Err(why) = kept {
-            tracing::warn!(why, "account switch: staged copies could not be kept");
             made.undo();
-            return;
+            return Err(why);
         }
-        for (copy, _) in &copies {
+        for (copy, _) in copies {
             let gone = match std::fs::remove_file(&copy.path) {
                 Err(error) => error.kind() == std::io::ErrorKind::NotFound,
                 Ok(()) => true,
@@ -86,10 +146,11 @@ impl<C: CredentialStores> Engine<C> {
                 db.track_staged_payload(&copy.path, copy.source.as_deref(), true)
             };
             if settled.is_err() {
-                tracing::warn!("account switch: the row of a staged copy stays");
+                tracing::warn!("the row of a staged copy stays");
             }
         }
         self.tell_kept(made.kept);
+        Ok(())
     }
 
     fn copy_each(
@@ -109,8 +170,12 @@ impl<C: CredentialStores> Engine<C> {
                 let folder = match &made.kept.folder {
                     Some(folder) => folder.clone(),
                     None => {
-                        let beside = sync_root.parent().ok_or("the folder for the copies could not be made")?;
-                        let folder = new_kept_folder(beside).map_err(|_| "the folder for the copies could not be made")?;
+                        let folder = if made.in_kept_root {
+                            self.new_folder_for_a_lost_one(None)
+                        } else {
+                            sync_root.parent().and_then(|beside| new_kept_folder(beside).ok())
+                        };
+                        let folder = folder.ok_or("the folder for the copies could not be made")?;
                         made.kept.folder.insert(folder).clone()
                     }
                 };

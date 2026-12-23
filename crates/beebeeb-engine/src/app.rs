@@ -979,18 +979,20 @@ impl<C: CredentialStores> Engine<C> {
             self.settle_older_backup_settings(&data, &identity)?;
             // Staged copies that hold nothing of their own keep no other account out.
             self.settle_unfinished_copies(&data.db);
-            if account_switch::discard_offered_on_this_os() && !port.items_are_in_system_storage() {
-                self.set_copies_apart(&data.db, &identity, &sync_root);
-            }
+            let try_again = account_switch::discard_offered_on_this_os()
+                && !port.items_are_in_system_storage()
+                && self.set_copies_apart(&data.db, &identity, &sync_root);
             // Another account's data goes first.
             let owned = matches!(data.db.owner(), Ok(Some(_)));
-            let kept_out_by = self.clear_the_previous_account(&data, &identity, &sync_root, port);
+            let kept_out_by = self
+                .clear_the_previous_account(&data, &identity, &sync_root, port)
+                .or(try_again.then_some(SyncStartRefused::Other));
             let thrown_away = owned && matches!(data.db.owner(), Ok(None));
             // S14: files found in the folder of a new install are asked about before anything is recorded.
             self.refuse_found_files(&data, &identity, &sync_root, port)?;
             account_binding::bind_before_engine_start(&data, &identity, false).map_err(|error| {
                 let refused = match (kept_out_by, SyncStartRefused::of_binding(&error)) {
-                    (Some(its_files), SyncStartRefused::OtherAccountsData) => its_files,
+                    (Some(why), SyncStartRefused::OtherAccountsData) => why,
                     (_, other) => other,
                 };
                 self.proof_owed_on(refused, &sync_root)

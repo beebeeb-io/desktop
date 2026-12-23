@@ -302,9 +302,11 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 (true, ())
             });
-            // After what was kept is saved to be told: a stop in between keeps them once more at a later start
-            // (`moved_aside_settle`), never untold.
-            self.drop_kept_staged_copies(&keeping);
+            // Only once what was kept is saved to be told. While it is not, or after a stop in between, the staged copies
+            // are there for a later start, which keeps them once more and tells it (`moved_aside_settle`).
+            if saved.is_ok() {
+                self.drop_kept_staged_copies(&keeping);
+            }
             saved.map_err(|_| LostFolderRefused::Failed)
         })
     }

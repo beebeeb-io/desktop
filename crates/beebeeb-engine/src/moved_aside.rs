@@ -183,18 +183,19 @@ pub fn copies_of(db: &StateDb) -> rusqlite::Result<HashSet<OsString>> {
     Ok(paths.iter().filter_map(|path| Path::new(path).file_name().map(OsStr::to_os_string)).collect())
 }
 
-/// Whether a staging folder of `roots` holds a file that is not in `named`: a corrupt database can be the one that named
-/// it. A folder that cannot be read may hold one.
-pub fn has_loose_copies(named: &HashSet<OsString>, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| {
-        names_in(root).map_or(true, |names| {
-            names.iter().any(|name| {
-                !named.contains(name)
-                    && !name.to_string_lossy().starts_with('.')
-                    && !root.join(name).symlink_metadata().is_ok_and(|metadata| !metadata.is_file())
-            })
-        })
-    })
+/// The files in the staging folders `roots`, named by a database or not; one that cannot be asked about is listed too.
+/// Not a hidden one, a folder or a link.
+pub fn files_in(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for root in roots {
+        let names = names_in(root)?.into_iter().filter(|name| !name.to_string_lossy().starts_with('.'));
+        files.extend(
+            names
+                .map(|name| root.join(name))
+                .filter(|path| !path.symlink_metadata().is_ok_and(|metadata| !metadata.is_file())),
+        );
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -337,19 +338,14 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_the_live_database_does_not_name_is_loose() {
+    fn only_the_plain_files_of_the_staging_folders_are_listed() {
         let dir = tempfile::tempdir().unwrap();
-        let live = StateDb::open(dir.path().join("state.db")).unwrap();
         let root = dir.path().join("staging");
         let roots = [root.clone(), dir.path().join("not-there")];
-        assert!(!has_loose_copies(&copies_of(&live).unwrap(), &roots));
+        assert_eq!(files_in(&roots).unwrap(), Vec::<PathBuf>::new());
         std::fs::create_dir_all(root.join("a-folder")).unwrap();
         write(&root.join(".hidden"), "the system's");
-        write(&root.join("named"), "x");
-        live.track_staged_payload(&root.join("named").to_string_lossy(), None, false)
-            .unwrap();
-        assert!(!has_loose_copies(&copies_of(&live).unwrap(), &roots));
-        write(&root.join("loose"), "x");
-        assert!(has_loose_copies(&copies_of(&live).unwrap(), &roots));
+        write(&root.join("a-copy"), "x");
+        assert_eq!(files_in(&roots).unwrap(), [root.join("a-copy")]);
     }
 }
