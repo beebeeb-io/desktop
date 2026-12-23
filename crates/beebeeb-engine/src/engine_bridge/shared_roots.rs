@@ -607,7 +607,7 @@ impl EngineBridge {
         let removed = self.db.purge_revoked_shared_content(&active_shared_root_ids)?;
         #[cfg(not(target_os = "macos"))]
         let removed = {
-            let mut only_staged = self.db.failed_edits_of_ended_shares(&active_shared_root_ids)?;
+            let mut only_staged = self.db.edits_of_ended_shares_to_look_at(&active_shared_root_ids)?;
             only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
             let only_staged: Vec<String> = only_staged.into_iter().map(|(file_id, _)| file_id).collect();
             let ended = self.db.purge_ended_shares(&active_shared_root_ids, &only_staged, now)?;

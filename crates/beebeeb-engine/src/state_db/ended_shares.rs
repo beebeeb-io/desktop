@@ -12,8 +12,9 @@
 //!
 //! A change of a file of the share made in the sync folder needs none of this: the file with its bytes stays there, and the
 //! scan lists it. But when the file is only online again (its folder was deleted here and came back), the staged copy is
-//! the only one that has the change: it is kept as a save made in the app is. After an attempt that failed the row does not
-//! say so any more; the caller looks at the file's place then ([`StateDb::failed_edits_of_ended_shares`]).
+//! the only one that has the change: it is kept as a save made in the app is. After an attempt that failed, or once the file
+//! was opened again, the row does not say so any more; the caller looks at the file's place then
+//! ([`StateDb::edits_of_ended_shares_to_look_at`]).
 
 use super::files::{ended_shared_rows_conn, purge_shared_rows_conn};
 use super::parked_exit::staged_copy_here;
@@ -30,7 +31,7 @@ pub struct EndedShares {
 
 impl StateDb {
     /// Remove what is here of the shares that are not in `active_shared_root_ids`, but for the changes that were not sent
-    /// (the module's doc). `only_staged`: the files of [`Self::failed_edits_of_ended_shares`] whose change is not in the
+    /// (the module's doc). `only_staged`: the files of [`Self::edits_of_ended_shares_to_look_at`] whose change is not in the
     /// sync folder.
     pub fn purge_ended_shares(
         &self,
@@ -75,26 +76,32 @@ impl StateDb {
         })
     }
 
-    /// The files of the shares that are not in `active_shared_root_ids` with a queued edit from the sync folder that was
-    /// tried and failed (the row is `error` then, or still `uploading`), each with its path: whether the file is only
-    /// online is not in the row, so the caller looks at its place. Nearly always none.
-    pub fn failed_edits_of_ended_shares(&self, active_shared_root_ids: &[String]) -> Result<Vec<(String, String)>> {
+    /// The files of the shares that are not in `active_shared_root_ids` with a queued edit from the sync folder whose row
+    /// does not say that the file is only online, each with its path: an attempt that failed leaves it `error` or
+    /// `uploading`, and opening the file since makes it `local` with the account's bytes. The caller looks at its place.
+    /// Nearly always there is no edit in the queue, or no share ended.
+    pub fn edits_of_ended_shares_to_look_at(&self, active_shared_root_ids: &[String]) -> Result<Vec<(String, String)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        // By the status: few rows have one of these, while a share can hold very many.
-        let rows = conn
-            .prepare_cached(&format!(
-                "SELECT item.file_id, item.path, item.shared_root_id FROM files AS item
-                 WHERE item.status IN ('error', 'uploading') AND +item.namespace = 'shared_with_me'
-                   AND EXISTS (SELECT 1 FROM operation_queue
-                               WHERE operation_queue.file_id = item.file_id AND {SYNC_FOLDER_EDIT_SQL})"
-            ))?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<Result<Vec<(String, String, Option<String>)>>>()?;
-        Ok(rows
-            .into_iter()
-            .filter(|(file_id, _, root)| !active_shared_root_ids.contains(root.as_ref().unwrap_or(file_id)))
-            .map(|(file_id, path, _)| (file_id, path))
-            .collect())
+        // The kind alone is in an index: a long queue of new files is not read here.
+        let edits: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM operation_queue WHERE kind = 'upload_version')")?
+            .query_row([], |row| row.get(0))?;
+        if !edits {
+            return Ok(Vec::new());
+        }
+        let ended = ended_shared_rows_conn(&conn, active_shared_root_ids)?;
+        let mut with_edit = conn.prepare_cached(&format!(
+            "SELECT path FROM files WHERE file_id = ?1 AND status NOT IN ('cloud_only', 'trashing')
+               AND EXISTS (SELECT 1 FROM operation_queue
+                           WHERE operation_queue.file_id = files.file_id AND {SYNC_FOLDER_EDIT_SQL})"
+        ))?;
+        let mut found = Vec::new();
+        for row in ended {
+            if let Some(path) = with_edit.query_row(params![row.file_id], |r| r.get(0)).optional()? {
+                found.push((row.file_id, path));
+            }
+        }
+        Ok(found)
     }
 }
 
