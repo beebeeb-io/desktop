@@ -62,20 +62,23 @@ impl Holds {
         !self.nothing() && (self.modified > 0 || !self.in_sync)
     }
 
-    /// Whether the time of the last write says that nobody wrote into this partly downloaded file. One of these is enough:
-    /// - It is a whole second. The engine makes and empties every placeholder with one, no fetch, mark or pin moves it,
-    ///   and a program's write leaves the time of that moment, which has a fraction.
-    /// - The file was made on this PC (so its creation has a fraction) and was last written before the account had it.
-    ///   Only part of it is here, so it was emptied since, which came after the account had it.
+    /// Whether the file's times say that nobody wrote into this partly downloaded file. A whole second alone says
+    /// nothing: archivers, copy tools and other drives leave one too. One of these is enough:
+    /// - Its last write is the moment it was made. The engine makes a placeholder with one time for both, and no fetch,
+    ///   mark, pin or freeing moves either; a write moves the last one.
+    /// - Its last write is the time of the row's version, which the engine gives a placeholder it empties.
+    /// - It was made on this PC (so its creation has a fraction) and was last written before the account had it. Only
+    ///   part of it is here, so it was freed since, and what came back is the account's.
     fn unwritten(&self, db: &StateDb, file_id: &str) -> bool {
         const SECOND: u64 = 10_000_000;
+        let ticks = |at: i64| super::placeholders::unix_to_filetime(at) as u64;
         if self.written == 0 {
             return false;
         }
-        self.written.is_multiple_of(SECOND)
+        self.written == self.created
+            || matches!(db.get_file(file_id), Ok(Some(row)) if ticks(row.modified_at) == self.written)
             || (!self.created.is_multiple_of(SECOND)
-                && matches!(db.server_created_at(file_id), Ok(Some(at))
-                    if super::placeholders::unix_to_filetime(at) as u64 > self.written))
+                && matches!(db.server_created_at(file_id), Ok(Some(at)) if ticks(at) > self.written))
     }
 
     /// See [`marked_by_the_engine`].
@@ -150,11 +153,13 @@ fn read(file: &std::fs::File) -> Option<(Holds, Vec<u8>)> {
     Some((holds, identity.to_vec()))
 }
 
-/// Whether `file`, only partly on disk and not in sync, was marked so by the engine and by nobody's change. The
-/// start-up guard marks every file whose content it does not know, so that nothing frees it; a file that an older version
-/// downloaded in part, or gave up on, got that mark too, and would never open again if it counted as a change.
-/// All of it has to hold: no modified data, a last write that is not a person's ([`Holds::unwritten`]), and no save of
-/// this PC's own placed there. In doubt it is a change.
+/// Whether `file`, only partly on disk and not in sync, was marked so by the engine and by nobody's change. The start-up
+/// guard marks every file whose content it does not know, so that nothing frees it; a partly downloaded one among them
+/// would never open again if the mark counted as a change. All of it has to hold; in doubt it is a change:
+/// - No modified data. Windows counts the bytes written since the file was last marked in sync; marking it not in sync,
+///   pinning it or setting its times leaves the count as it is. A mark in sync ends it, so this alone is no proof:
+/// - its times say that nobody wrote into it ([`Holds::unwritten`]);
+/// - no save of this PC's own was placed there.
 pub(super) fn marked_by_the_engine(db: &StateDb, file: &std::fs::File, file_id: &str) -> bool {
     read(file).is_some_and(|(holds, _)| holds.marked_by_the_engine(db, file_id))
 }
