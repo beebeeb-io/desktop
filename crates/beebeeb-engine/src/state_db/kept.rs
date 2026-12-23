@@ -66,6 +66,7 @@ impl StateDb {
     /// On a Mac: the kept files the engine holds no copy of (oldest row first, at most `limit`), for Finder to download:
     /// also an empty file (Finder shows it as online only too) and one whose last download failed. Not one with
     /// something queued or an edit held, and not one another person shares: Finder does not hold those.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_for_finder(&self, limit: usize) -> Result<Vec<KeptRow>> {
         self.kept_finder_rows("status IN ('cloud_only', 'error')", 0, limit)
             .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
@@ -73,6 +74,7 @@ impl StateDb {
 
     /// On a Mac: the kept files the engine records a copy of, after the row `after`, at most `limit`, each with its row
     /// number. Finder may have let such a copy go.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn kept_files_held_after(&self, after: i64, limit: usize) -> Result<Vec<(i64, KeptRow)>> {
         self.kept_finder_rows("status = 'local'", after, limit)
     }
