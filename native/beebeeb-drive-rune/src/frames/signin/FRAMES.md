@@ -222,7 +222,8 @@ of `FrameGroup::SignIn`, which is excluded from capture as a whole (`shell/host_
   sign-up ends. Save as file and Print are `Intent`s that carry no word; the shell asks the screen for the words itself.
 - Print (mac-093-08): on a Mac the system's print panel opens as a sheet with a one-page key sheet
   (`shell/platform/macos_key_sheet.rs`); a lock or the end of the attempt closes it and wipes the words. It never
-  ticks "saved". Windows draws the button and only logs the press until its dialog is built.
+  ticks "saved". Windows and Linux do not draw the button until they have
+  a print path (`Platform::can_print_key_sheet`).
 - Decision (lane, 2026-11-12): Back from the terms goes to the email step, as "Use a different email" does,
   because the board names no target and a verified code is spent.
 - Decision (lane, 2026-11-12): "the other apps can continue as Anna" takes the name from the part of the

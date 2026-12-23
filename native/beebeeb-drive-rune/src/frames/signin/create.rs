@@ -993,7 +993,12 @@ fn drawn(frame: &str) -> Option<Ui> {
             ui.create.pictured = Some(Pictured::Password);
             ui
         }
-        "DW-A39" => at_phrase(SignUpScript::default()),
+        // Print is drawn, as on a system that can print.
+        "DW-A39" => {
+            let mut ui = at_phrase(SignUpScript::default());
+            ui.offer_print(true);
+            ui
+        }
         "DW-A42" => at_device(SignUpScript::default()),
         // The account is being made: no answer yet.
         "DW-A43" => {
