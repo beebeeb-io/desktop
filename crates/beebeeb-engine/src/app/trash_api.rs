@@ -19,7 +19,7 @@ use super::settings_api::{kind_of, AccountCallError};
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
 use crate::account_dto::DesktopTrashItem;
-use crate::api_client::{ApiClient, ProtectedFolderRefused};
+use crate::api_client::{ApiClient, ProtectedFolderRefused, SealedFor};
 use crate::owner_keys;
 
 /// The account's Trash as the server listed it, and the session it was listed for.
@@ -175,8 +175,9 @@ impl<C: CredentialStores> Engine<C> {
         for id in file_ids {
             let id_str = *id;
             let id = id.to_string();
+            let whose = self.whose_item(id_str);
             let sent = self.account_call_for(session, move |api| async move {
-                match api.trash_file_sent(&id).await {
+                match api.trash_file_sent(&id, whose).await {
                     Ok(()) => Ok(true),
                     Err(error) if error.chain().any(|cause| cause.is::<ProtectedFolderRefused>()) => Ok(false),
                     Err(error) => Err(error),
@@ -205,6 +206,18 @@ impl<C: CredentialStores> Engine<C> {
         #[cfg(target_os = "macos")]
         self.tell_finder_of_the_trash(moved);
         outcome
+    }
+
+    /// Whose item a trash of `id` says it is: somebody else's when this account's local state has it from a share.
+    fn whose_item(&self, id: &str) -> SealedFor {
+        let shared = self.local_state().is_ok_and(|state| {
+            state.with(|db| {
+                db.get_file_contract_state(id)
+                    .is_ok_and(|item| item.is_some_and(|item| item.is_shared()))
+            })
+            .unwrap_or(false)
+        });
+        if shared { SealedFor::ItsOwner } else { SealedFor::ThisAccount }
     }
 
     /// After the server accepted a trash: park the item (and a folder's subtree) `Trashing` in this account's

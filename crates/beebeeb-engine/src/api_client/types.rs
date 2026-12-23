@@ -241,6 +241,9 @@ pub(super) async fn upload_response(resp: reqwest::Response) -> ApiResult<reqwes
     };
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
     let error = body.get("error").and_then(|value| value.as_str());
+    if status_error.status() == Some(reqwest::StatusCode::FORBIDDEN) && error == Some(SHARED_WRITE_UNSUPPORTED) {
+        return Err(DesktopApiError::SharedWriteUnsupported(SharedWriteUnsupported { status_error }));
+    }
     let code = error.and_then(UploadRefusalCode::from_code);
     let file_changed =
         status_error.status() == Some(reqwest::StatusCode::CONFLICT) && error == Some(FILE_CHANGED_DURING_UPLOAD);
@@ -249,6 +252,28 @@ pub(super) async fn upload_response(resp: reqwest::Response) -> ApiResult<reqwes
         file_changed,
         status_error,
     }))
+}
+
+const SHARED_WRITE_UNSUPPORTED: &str = "shared_write_unsupported";
+
+/// The server refused a write into somebody else's item because the call did not say that it is sealed for the item's
+/// owner ([`SealedFor`]): `403 {"error": "shared_write_unsupported"}`. The person's rights have not changed, so it is
+/// not a refusal of permission. Shown, and with the source, as [`ProtectedFolderRefused`] is.
+#[derive(Debug)]
+pub struct SharedWriteUnsupported {
+    pub(super) status_error: reqwest::Error,
+}
+
+impl std::fmt::Display for SharedWriteUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.status_error.fmt(f)
+    }
+}
+
+impl std::error::Error for SharedWriteUnsupported {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status_error)
+    }
 }
 
 /// LD-0113 (spec §5.3): a change the server refused because its item is a protected folder (the
@@ -275,7 +300,8 @@ impl std::error::Error for ProtectedFolderRefused {
 }
 
 /// `resp` when it is a 2xx; a 409 whose body names `protected_folder` is a
-/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; any status whose body names a
+/// [`ProtectedFolderRefused`], one that names `parent_trashed` a [`ParentTrashed`]; a 403 that names
+/// `shared_write_unsupported` a [`SharedWriteUnsupported`]; any status whose body names a
 /// refusal the person cures ([`UploadRefusalCode`]) an [`AccountRefused`]; any other is `error_for_status`'s error.
 pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     let Some(status_error) = resp.error_for_status_ref().err() else {
@@ -288,6 +314,11 @@ pub(super) async fn typed_refusal_response(resp: reqwest::Response) -> anyhow::R
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
     if let Some(code) = body["error"].as_str().and_then(UploadRefusalCode::from_code) {
         return Err(AccountRefused { code, status_error }.into());
+    }
+    if status_error.status() == Some(reqwest::StatusCode::FORBIDDEN)
+        && body["error"].as_str() == Some(SHARED_WRITE_UNSUPPORTED)
+    {
+        return Err(SharedWriteUnsupported { status_error }.into());
     }
     if !conflict {
         return Err(status_error.into());

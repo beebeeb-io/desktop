@@ -336,7 +336,10 @@ impl EngineBridge {
                         Err(error) => return Err(error),
                     }
                 }
-                let upload = self.api.init_upload(&init_request).await?;
+                let upload = self
+                    .api
+                    .init_upload_for(&init_request, upload_v2::sealed_for(shared))
+                    .await?;
                 if upload.chunk_size_bytes <= 0 || upload.chunk_count <= 0 {
                     return Err(anyhow::anyhow!("upload init returned invalid chunk plan").into());
                 }
@@ -771,6 +774,8 @@ impl EngineBridge {
         // SF-0001 (L13): never seal a name or send a chunk under an id this device
         // did not choose, even when the session was read back from disk.
         ensure_session_item_id(session, local_file_id)?;
+        // Everything below is sealed with this material, so every call says so.
+        let whose = upload_v2::sealed_for(shared);
         let server_file_id = session.server_file_id.clone();
         if !session.metadata_applied {
             // The move this upload carries (never the name: `complete` publishes the name together
@@ -793,7 +798,9 @@ impl EngineBridge {
                     .await?;
             }
             if parent_change != crate::api_client::ParentChange::Unchanged {
-                self.api.update_metadata(&server_file_id, None, parent_change).await?;
+                self.api
+                    .update_metadata_for(&server_file_id, None, parent_change, whose)
+                    .await?;
             }
             self.db.set_upload_resume_metadata_applied(&op.op_id)?;
         }
@@ -937,7 +944,7 @@ impl EngineBridge {
                     let chunk_start = std::time::Instant::now();
                     let len = frame.len();
                     self.api
-                        .upload_session_chunk_shared(upload_session_id, chunk_index as u32, frame)
+                        .upload_session_chunk_for(upload_session_id, chunk_index as u32, frame, whose)
                         .await?;
                     // E — token-bucket pacing (one lane when a limit is set): the lanes sleep the remainder
                     // after the ack is persisted.
@@ -968,7 +975,7 @@ impl EngineBridge {
 
         let completed = self
             .api
-            .complete_upload_session(&session.upload_session_id, completion_name.as_deref())
+            .complete_upload_session_for(&session.upload_session_id, completion_name.as_deref(), whose)
             .await
             .map_err(EngineError::from)?;
         progress.finish();
@@ -1004,7 +1011,7 @@ impl EngineBridge {
         self.publish_completion_name(
             &self.api,
             &session.server_file_id,
-            &name_key,
+            (&name_key, upload_v2::sealed_for(shared)),
             &sent,
             &session.object_version_id,
             answer,
@@ -1190,7 +1197,8 @@ impl EngineBridge {
     /// is keyed by FILE, not by session: for a replacement it would discard whatever upload of the
     /// file is in flight, which may be another device's once this session was reaped. So a
     /// replacement's is sent only when the server just answered that THIS session is live (a file
-    /// has one upload in flight). A create's row is this device's own.
+    /// has one upload in flight). A create's row is this device's own. A session for somebody else's item ends with
+    /// that question itself (`upload_session_is_live`).
     pub(super) async fn abandon_own_session(&self, session: &UploadResume) -> Result<(), EngineError> {
         // A liveness question that got no answer fails the attempt and keeps the row for the next.
         if !session.is_create && self.api.upload_session_is_live(&session.upload_session_id).await? {

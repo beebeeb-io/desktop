@@ -364,7 +364,7 @@ impl EngineBridge {
         self.publish_completion_name(
             self.backup_api(),
             &session.server_file_id,
-            &name_key,
+            (&name_key, crate::api_client::SealedFor::ThisAccount),
             &completion_name,
             &session.object_version_id,
             &completed,

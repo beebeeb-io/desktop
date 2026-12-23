@@ -1065,7 +1065,9 @@ impl EngineBridge {
                     OperationKind::MoveFile => crate::api_client::ParentChange::to(op.parent_id.as_deref()),
                     _ => crate::api_client::ParentChange::Unchanged,
                 };
-                self.api.update_metadata(file_id, name, parent).await?;
+                self.api
+                    .update_metadata_for(file_id, name, parent, upload_v2::sealed_for(shared.as_ref()))
+                    .await?;
                 Ok(OpDone::Remove { release: None })
             }
             OperationKind::TrashFile => {
@@ -1095,7 +1097,14 @@ impl EngineBridge {
                 // `prune_absent` removes the (now op-less) `Trashing` row. If the
                 // `file_trash` op echo arrives first, `apply_sync_op` deletes the
                 // row directly — either path converges.
-                self.api.trash_file(file_id).await?;
+                // Nothing is sealed for a trash. Somebody else's item is said to be that; the same goes for one queued as
+                // part of a share whose row is not here any more.
+                let whose = if is_shared_item(&self.db, file_id)? || super::parent_trashed::is_shared(op) {
+                    crate::api_client::SealedFor::ItsOwner
+                } else {
+                    crate::api_client::SealedFor::ThisAccount
+                };
+                self.api.trash_file(file_id, whose).await?;
                 if let Some(entry) = activity_entry {
                     record_moved_to_trash_activity(self.db.as_ref(), file_id, &entry.path, now)?;
                 }

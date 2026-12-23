@@ -13,6 +13,7 @@
 //! Tests: `engine_bridge/tests/format_v2.rs`.
 
 use super::*;
+use crate::api_client::SealedFor;
 use crate::content_record::ContentRecord;
 use beebeeb_core::chunk_stream::{ChunkEncryptor, ExpectedChunkFormat};
 use beebeeb_core::kdf::FileKey;
@@ -273,12 +274,18 @@ fn item_key_not_here() -> EngineError {
     anyhow::Error::new(ItemKeyNotHere).into()
 }
 
-/// What a change of an item from a share is sealed with: the item's key, and the record and sealed name of its
-/// current version. The name opens under the key.
+/// What a change of an item from a share is sealed with: the item's key from the share, and the record and sealed name
+/// of its current version. The name opens under the key. Its owner has that key, so a call that sends what this sealed
+/// says so ([`sealed_for`]).
 pub(super) struct SharedMaterial {
     pub(super) key: FileKey,
     pub(super) record: ContentRecord,
     pub(super) name: String,
+}
+
+/// What the calls of a change declare: a write into somebody else's item only for one sealed with the key of its share.
+pub(super) fn sealed_for(shared: Option<&SharedMaterial>) -> SealedFor {
+    if shared.is_some() { SealedFor::ItsOwner } else { SealedFor::ThisAccount }
 }
 
 impl SharedMaterial {
@@ -323,13 +330,14 @@ impl EngineBridge {
     }
 
     /// The key of `id` from its share, as a read takes it, with the record and name the server holds now. The served
-    /// name must open under that key. An item the share has no key for is this account's own upload into the shared
-    /// folder when the served name is this account's ([`name_opens`]). An item with a key record is this account's own,
-    /// whatever its row says now: it takes no other key than its own.
+    /// name must open under that key. An item the share has no key for waits, also this account's own upload into the
+    /// shared folder: for the server it is the folder owner's, who cannot open it as long as its key is not in the share.
+    /// An item with a key record is this account's own, whatever its row says now: it takes no other key than its own.
     async fn shared_row_material(&self, api: &ApiClient, id: &str) -> Result<SharedMaterial, EngineError> {
         let contract = self.db.get_file_contract_state(id)?.ok_or_else(item_key_not_here)?;
-        let from_share = match self.shared_item_key(id, &contract).await {
-            Ok(key) => key,
+        let key = match self.shared_item_key(id, &contract).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Err(item_key_not_here()),
             Err(error) => {
                 let error = land_error_to_anyhow(error);
                 // A request that failed is the queue's to judge, as any other.
@@ -343,13 +351,6 @@ impl EngineBridge {
         // Read last: what is sent is sealed on the record the server holds just before it.
         let row = api.get_file(id).await?;
         let served = row["name_encrypted"].as_str().ok_or_else(item_key_not_here)?;
-        let key = match from_share {
-            Some(key) => key,
-            None if name_opens(self.api.master_key(), id, served) => {
-                new_item_material(&self.db, self.api.master_key(), id)?.0
-            }
-            None => return Err(item_key_not_here()),
-        };
         if self.db.get_owned_key_record(id)?.is_some()
             && !owned_key_and_record(&self.db, self.api.master_key(), id)
                 .is_ok_and(|(own, _)| own.as_bytes() == key.as_bytes())
@@ -447,12 +448,12 @@ impl EngineBridge {
     /// names another name is a server that ignored it (`BB_VERSION_METADATA` off): the commitment
     /// goes onto that name as a metadata update. A repeat (`already_completed`, which names
     /// nothing) is decided from the row as it is NOW: another upload or a restore may have followed,
-    /// and this upload's name is never written over a newer one.
+    /// and this upload's name is never written over a newer one. `whose`: for whom `name_key` seals, as the upload declared it.
     pub(super) async fn publish_completion_name(
         &self,
         api: &ApiClient,
         file_id: &str,
-        name_key: &FileKey,
+        (name_key, whose): (&FileKey, SealedFor),
         sent: &str,
         session_object_version_id: &str,
         answer: &serde_json::Value,
@@ -470,7 +471,7 @@ impl EngineBridge {
         match step {
             PublishStep::Held(name) => self.remember_published_name(file_id, name_key, &name),
             PublishStep::Write(name) => {
-                api.update_metadata(file_id, Some(&name), crate::api_client::ParentChange::Unchanged)
+                api.update_metadata_for(file_id, Some(&name), crate::api_client::ParentChange::Unchanged, whose)
                     .await?;
                 self.remember_published_name(file_id, name_key, &name)
             }

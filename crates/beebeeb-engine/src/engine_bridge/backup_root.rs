@@ -119,7 +119,9 @@ impl EngineBridge {
 
     /// The merge's last step: an emptied duplicate root goes to Trash (never a permanent delete).
     pub(crate) async fn backup_trash(&self, id: &str) -> Result<(), EngineError> {
-        self.backup_api().trash_file(id).await?;
+        self.backup_api()
+            .trash_file(id, crate::api_client::SealedFor::ThisAccount)
+            .await?;
         tracing::info!(file_id = %id, "backup: emptied duplicate moved to Trash");
         Ok(())
     }
@@ -198,7 +200,7 @@ impl EngineBridge {
         self.publish_completion_name(
             self.backup_api(),
             &id,
-            &name_key,
+            (&name_key, crate::api_client::SealedFor::ThisAccount),
             &completion_name,
             &upload.object_version_id,
             &completed,
