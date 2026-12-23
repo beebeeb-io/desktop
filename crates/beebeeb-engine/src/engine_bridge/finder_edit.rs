@@ -198,9 +198,10 @@ impl EngineBridge {
         item_contract: Option<FileContractState>,
     ) -> anyhow::Result<FinderWriteOutcome> {
         let (kind, payload) = self.metadata_update_payload(&file_id, &target, item_contract.as_ref())?;
-        self.enqueue_finder_operation(
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), None);
+        let outcome = self.enqueue_finder_operation(
             kind,
-            Some(file_id),
+            Some(file_id.clone()),
             target.parent_id,
             Some(target.filename),
             payload,
@@ -211,7 +212,37 @@ impl EngineBridge {
                 .and_then(|contract| contract.current_object_version_id.clone()),
             crate::state_db::QueuedRow::Unchanged,
         )
-        .map_err(land_error_to_anyhow)
+        .map_err(land_error_to_anyhow)?;
+        self.owe_members_a_moved_item(moved, &file_id);
+        Ok(outcome)
+    }
+
+    /// A move of `file_id` to the folder `parent`, before it is queued: the shared folders it goes into and the folder it
+    /// comes from. `None`: a rename, or into no shared folder. `place` as [`Self::for_members`] takes it.
+    fn move_for_members(
+        &self,
+        kind: &OperationKind,
+        file_id: &str,
+        parent: Option<&str>,
+        place: Option<&str>,
+    ) -> Option<(crate::owner_keys::ForMembers, Option<String>)> {
+        if *kind != OperationKind::MoveFile {
+            return None;
+        }
+        let to = self.for_members(parent, place);
+        if to.is_empty() {
+            return None;
+        }
+        let from = self.db.get_file(file_id).ok().flatten().and_then(|row| row.parent_id);
+        Some((to, from))
+    }
+
+    /// The move is queued: the keys of the item, and of all in it, are owed to those members.
+    fn owe_members_a_moved_item(&self, moved: Option<(crate::owner_keys::ForMembers, Option<String>)>, file_id: &str) {
+        if let Some((to, from)) = moved {
+            let from = from.as_deref();
+            self.owe_member_keys(&to, file_id, crate::owner_keys::Added::Moved { from });
+        }
     }
 
     /// A metadata-only modify's kind and payload: a move is a change of parent, read against
@@ -335,6 +366,7 @@ impl EngineBridge {
             None,
             item_contract.and_then(|contract| contract.current_object_version_id),
         )?;
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
         // S0.4: a safe save's rename, new file and delete arrive within this; until then the
         // rename is not sent, and a file at the vacated path waits.
         op.next_retry_at = now_secs() + RENAME_SETTLE_SECS;
@@ -345,13 +377,16 @@ impl EngineBridge {
             .enqueue_local_rename(&op, &file_id, new_path, target.parent_id.as_deref(), entry_at)?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id: op.op_id,
-                file_id: Some(file_id),
-                kind,
-                ignored: false,
-                message: "queued for encrypted sync".to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                self.owe_members_a_moved_item(moved, &file_id);
+                Ok(FinderWriteOutcome::Queued {
+                    op_id: op.op_id,
+                    file_id: Some(file_id),
+                    kind,
+                    ignored: false,
+                    message: "queued for encrypted sync".to_string(),
+                })
+            }
         }
     }
 
@@ -382,6 +417,7 @@ impl EngineBridge {
         // judged against its old parent when the op is sent (`owner_keys/moves.rs`).
         payload["vacated_path"] = row.as_ref().map(|row| row.path.clone()).into();
         payload["vacated_parent_id"] = row.and_then(|row| row.parent_id).into();
+        let moved = self.move_for_members(&kind, &file_id, target.parent_id.as_deref(), Some(new_path));
         let op = self.finder_operation(
             kind.clone(),
             Some(file_id.clone()),
@@ -397,13 +433,16 @@ impl EngineBridge {
             .enqueue_app_rename(&op, &file_id, old_path, new_path, target.parent_id.as_deref())?
         {
             crate::state_db::FinderEnqueue::AcceptsClosed => Err(anyhow::Error::new(AcceptsClosed)),
-            crate::state_db::FinderEnqueue::Queued => Ok(FinderWriteOutcome::Queued {
-                op_id: op.op_id,
-                file_id: Some(file_id),
-                kind,
-                ignored: false,
-                message: "queued for encrypted sync".to_string(),
-            }),
+            crate::state_db::FinderEnqueue::Queued => {
+                self.owe_members_a_moved_item(moved, &file_id);
+                Ok(FinderWriteOutcome::Queued {
+                    op_id: op.op_id,
+                    file_id: Some(file_id),
+                    kind,
+                    ignored: false,
+                    message: "queued for encrypted sync".to_string(),
+                })
+            }
         }
     }
 

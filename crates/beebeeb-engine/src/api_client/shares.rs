@@ -7,6 +7,18 @@
 
 use super::*;
 
+/// The most keys the server takes in one [`ApiClient::publish_shared_folder_keys`].
+pub const SHARED_KEYS_PER_CALL: usize = 1_000;
+
+/// The route serves folders with a custody record only, so its keys are always in the bound format and say so.
+fn shared_folder_keys_body(keys: &[(String, String)]) -> serde_json::Value {
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|(id, wrapped)| serde_json::json!({"file_id": id, "encrypted_file_key": wrapped}))
+        .collect();
+    serde_json::json!({"keys": keys, "format": "l7"})
+}
+
 impl ApiClient {
     /// `GET /api/v1/file-requests` — the owner's upload requests, with their
     /// master-wrapped request private keys. Read-only: nothing here is ever
@@ -142,6 +154,17 @@ impl ApiClient {
             path.push_str(&format!("&cursor={}", encode(cursor)));
         }
         Ok(self.get_typed(&path).await?)
+    }
+
+    /// `POST /api/v1/shared-folders/{id}/keys`: stores the keys of items in the caller's own shared folder for its
+    /// members, each `(item id, base64 of the wrapped key)`. A key that is there already stays. At most
+    /// [`SHARED_KEYS_PER_CALL`] in one call. Answers how many were new.
+    pub async fn publish_shared_folder_keys(&self, id: &str, keys: &[(String, String)]) -> anyhow::Result<usize> {
+        let url = self.url(&format!("/api/v1/shared-folders/{}/keys", encode(id)));
+        let body = shared_folder_keys_body(keys);
+        let response = self.send_with_retry(|| self.client.post(&url).json(&body)).await?;
+        let answer: serde_json::Value = response.json().await?;
+        Ok(answer["written"].as_u64().unwrap_or(0) as usize)
     }
 
     pub async fn adopt_owner_key(&self, id: &str, owner_wrap_b64: &str) -> anyhow::Result<bool> {

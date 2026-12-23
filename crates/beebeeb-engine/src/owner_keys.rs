@@ -310,9 +310,11 @@ pub fn safe_display_name(name: &str) -> bool {
 
 mod activity;
 mod moves;
+mod publish;
 mod requests;
 mod scope;
 
+pub(crate) use publish::{Added, ForMembers, MemberKeyPasses};
 pub use scope::{AccountScope, normalize_wrap};
 
 #[allow(unused_imports)]
@@ -732,6 +734,7 @@ impl crate::engine_bridge::EngineBridge {
                 scope.check()?;
             }
         }
+        self.store_owed_member_keys(now).await;
         Ok(())
     }
 
@@ -1205,8 +1208,8 @@ mod tests;
 /// server field, says someone else added it.
 pub const ADDED_BY_SOMEONE_ELSE: &str = "Added by someone else";
 
-/// L15 (option A): the desktop never publishes an owner key, so an owner
-/// write into a shared folder stays owner-only. The exact copy both clients
+/// L15 (option A): the desktop never publishes an owner key (`publish.rs`, where that
+/// is one switch), so an owner write into a shared folder stays owner-only. The exact copy both clients
 /// owe the person (A14b).
 pub const OWNER_ONLY_NOTICE: &str = "Only you can open this. Share it from the web or the app.";
 

@@ -31,6 +31,7 @@ impl EngineBridge {
         let Some(start) = self.start_finder_create(&target)? else {
             return Ok(ignored_finder_item(&target.filename));
         };
+        let members = self.for_members(target.parent_id.as_deref(), target.rel_path.as_deref());
         match target.kind {
             FinderWriteItemKind::Folder => {
                 let FinderCreateStart {
@@ -74,7 +75,7 @@ impl EngineBridge {
                     "name_encrypted": metadata,
                 });
                 apply_shared_context(&mut payload, parent_contract.as_ref());
-                self.enqueue_finder_operation(
+                let mut outcome = self.enqueue_finder_operation(
                     OperationKind::CreateFolder,
                     Some(file_id),
                     target.parent_id.clone(),
@@ -91,7 +92,9 @@ impl EngineBridge {
                         parent_id: target.parent_id.as_deref(),
                     },
                 )
-                .map_err(land_error_to_anyhow)
+                .map_err(land_error_to_anyhow)?;
+                self.owe_members_a_new_item(&members, &mut outcome);
+                Ok(outcome)
             }
             FinderWriteItemKind::File => {
                 let PreparedFinderCreate {
@@ -103,7 +106,7 @@ impl EngineBridge {
                     payload,
                     ..
                 } = self.prepare_finder_create(&target, contents, start)?;
-                let outcome = self
+                let mut outcome = self
                     .enqueue_finder_operation(
                         OperationKind::UploadVersion,
                         Some(file_id),
@@ -126,8 +129,23 @@ impl EngineBridge {
                     )
                     .map_err(land_error_to_anyhow)?;
                 staged.retain();
+                self.owe_members_a_new_item(&members, &mut outcome);
                 Ok(outcome)
             }
+        }
+    }
+
+    /// A create that was queued: its key is owed to the members of the shared folders in `to`, and the answer no longer
+    /// says that only the owner can open it.
+    fn owe_members_a_new_item(&self, to: &crate::owner_keys::ForMembers, outcome: &mut FinderWriteOutcome) {
+        if let FinderWriteOutcome::Queued {
+            file_id: Some(id),
+            message,
+            ..
+        } = outcome
+            && self.owe_member_keys(to, id, crate::owner_keys::Added::Made)
+        {
+            *message = "queued for encrypted sync".to_string();
         }
     }
 
@@ -276,6 +294,7 @@ impl EngineBridge {
             return Ok(Some((FpWrite::plain(ignored_finder_item(&target.filename)), None)));
         };
         let prepared = self.prepare_finder_create(&target, contents, start)?;
+        let members = self.for_members(target.parent_id.as_deref(), target.rel_path.as_deref());
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;
         let backup_source_key = crate::known_folder::backup_source_key_for_this_device(&prepared.rel_path);
@@ -324,15 +343,17 @@ impl EngineBridge {
         prepared.staged.retain();
         // L15/A14b: a create under a shared folder stays owner-only.
         let notice = self.owner_only_notice(Some(&prepared.file_id), target.parent_id.as_deref());
+        let mut outcome = FinderWriteOutcome::Queued {
+            op_id,
+            file_id: Some(prepared.file_id),
+            kind: OperationKind::UploadVersion,
+            ignored: false,
+            message: notice.unwrap_or("queued for encrypted sync").to_string(),
+        };
+        self.owe_members_a_new_item(&members, &mut outcome);
         Ok(Some((
             FpWrite {
-                outcome: FinderWriteOutcome::Queued {
-                    op_id,
-                    file_id: Some(prepared.file_id),
-                    kind: OperationKind::UploadVersion,
-                    ignored: false,
-                    message: notice.unwrap_or("queued for encrypted sync").to_string(),
-                },
+                outcome,
                 token: Some(token),
                 present_as: None,
             },

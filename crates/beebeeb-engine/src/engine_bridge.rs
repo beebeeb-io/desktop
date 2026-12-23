@@ -84,6 +84,8 @@ pub struct EngineBridge {
     /// The owner's request keys, loaded once per account pass instead of once
     /// per download (P2-2).
     pub(crate) request_keys: std::sync::Mutex<Option<crate::owner_keys::RequestKeys>>,
+    /// What the passes that store keys for the members of a shared folder remember while the engine runs.
+    pub(crate) member_keys: std::sync::Mutex<crate::owner_keys::MemberKeyPasses>,
     /// 0.9.4: the shares whose items the queue pass that runs now changes, with their keys ([`shared_roots::KeysOfPass`]).
     keys_of_pass: std::sync::Mutex<shared_roots::KeysOfPass>,
     /// Re-snapshots that failed in a row (spec §6.3.2, macOS): from

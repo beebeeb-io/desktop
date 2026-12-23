@@ -80,6 +80,7 @@ pub use digests::DigestsAnswer;
 mod files;
 mod search;
 mod shares;
+pub use shares::SHARED_KEYS_PER_CALL;
 mod tracking;
 pub use tracking::{MyActivity, MyActivityEvent};
 mod two_factor;

@@ -1176,16 +1176,19 @@ impl EngineBridge {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
             .and_then(|metadata| metadata["content_type"].as_str().map(str::to_string));
-        self.queue_finder_create(FinderWriteTarget {
-            file_id: None,
-            parent_id: entry.parent_id.clone(),
-            filename: rel.rsplit('/').next().unwrap_or(&leaf).to_string(),
-            rel_path: Some(rel),
-            kind: crate::engine_bridge::FinderWriteItemKind::File,
-            contents_path: Some(dest.to_string_lossy().into_owned()),
-            content_type,
-            base_version_identifier: None,
-        })?;
+        let copy =
+            self.queue_finder_create(FinderWriteTarget {
+                file_id: None,
+                parent_id: entry.parent_id.clone(),
+                filename: rel.rsplit('/').next().unwrap_or(&leaf).to_string(),
+                rel_path: Some(rel),
+                kind: crate::engine_bridge::FinderWriteItemKind::File,
+                contents_path: Some(dest.to_string_lossy().into_owned()),
+                content_type,
+                base_version_identifier: None,
+            })?;
+        // The queue made this item, long after the person saved: they did not add it to a folder themselves.
+        self.owe_no_member_key(&copy);
         // The edited bytes now belong to the queued create; the original op is
         // done and the request row keeps its server row and version.
         Ok(OpDone::Remove { release: None })
