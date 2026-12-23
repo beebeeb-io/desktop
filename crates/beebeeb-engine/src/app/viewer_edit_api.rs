@@ -222,10 +222,10 @@ impl ViewerSavesStore {
 
     /// The opening `epoch` of `file_id` holds nothing any more of the saves it queued.
     fn forget_ops(&self, file_id: &str, epoch: u64) {
-        if let Ok(mut all) = self.2.lock() {
-            if all.get(&epoch).is_some_and(|(file, _)| file == file_id) {
-                all.remove(&epoch);
-            }
+        if let Ok(mut all) = self.2.lock()
+            && all.get(&epoch).is_some_and(|(file, _)| file == file_id)
+        {
+            all.remove(&epoch);
         }
     }
 
