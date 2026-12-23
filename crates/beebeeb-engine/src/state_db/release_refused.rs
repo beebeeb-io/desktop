@@ -6,6 +6,12 @@ use super::*;
 
 const KEY: &str = "old_stops_released";
 
+/// A save an older version accepted, which does not say whether it renamed its file.
+const OLD_SAVE_SQL: &str = "write_id IS NOT NULL AND kind IN ('upload_version', 'upload_file')
+    AND CASE WHEN json_valid(metadata_json)
+             THEN json_extract(metadata_json, '$.operation') IS NOT 'create_file'
+                  AND json_type(metadata_json, '$.name_changed') IS NULL END";
+
 /// The changes an older version stopped that are sent again: paused for a reason waiting or the person cures, or out of
 /// tries. Never a park (its class is recorded and the bytes wait for a decision), a change held for the person, the
 /// session or the key, or one whose folder is in the Trash. A backup's that is out of tries is queued afresh by the
@@ -36,6 +42,58 @@ impl StateDb {
             params![KEY],
         )?;
         Ok(())
+    }
+
+    /// The saves an older version accepted do not say whether they renamed or moved their file. Not on macOS a save is
+    /// always the app's own, which does neither: they say so from now on, so they go up under the name the server has and
+    /// the pull may give their file a new name or folder. On macOS one can come from Finder with a new name:
+    /// [`Self::mark_old_saves_of_as_edits`], for the files whose name tells.
+    pub fn mark_old_saves_as_edits(&self) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            &format!(
+                "UPDATE operation_queue
+                    SET metadata_json = json_insert(metadata_json, '$.name_changed', json('false'),
+                                                                   '$.parent_changed', json('false'))
+                  WHERE {OLD_SAVE_SQL}"
+            ),
+            [],
+        )
+    }
+
+    /// The next `limit` files behind `after` with a save that does not say whether it renamed its file.
+    pub fn files_with_old_saves(&self, after: &str, limit: usize) -> Result<Vec<String>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT file_id FROM operation_queue
+             WHERE file_id > ?1 AND {OLD_SAVE_SQL} ORDER BY file_id LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![after, i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// The sealed name of every waiting save, rename and move of `file_id`, stopped ones included. `None`: one without.
+    pub fn waiting_sealed_names(&self, file_id: &str) -> Result<Vec<Option<String>>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.name_encrypted') END
+             FROM operation_queue
+             WHERE file_id = ?1 AND kind IN ('upload_version', 'upload_file', 'rename_file', 'move_file')",
+        )?;
+        let rows = stmt.query_map(params![file_id], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// The old saves of `file_id` say from now on that they did not rename it. Whether they moved it stays as recorded.
+    pub fn mark_old_saves_of_as_edits(&self, file_id: &str) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            &format!(
+                "UPDATE operation_queue SET metadata_json = json_insert(metadata_json, '$.name_changed', json('false'))
+                  WHERE file_id = ?1 AND {OLD_SAVE_SQL}"
+            ),
+            params![file_id],
+        )
     }
 
     /// The next `limit` stopped changes behind the row `after`, each with its row number.
