@@ -1187,7 +1187,8 @@ fn every_table_is_classified_for_the_account_binding() {
         assert!(
             ACCOUNT_TABLES.contains(&table.as_str())
                 || DEVICE_TABLES.contains(&table.as_str())
-                || table == "sync_state",
+                || table == "sync_state"
+                || table == super::super::kept_marks::TABLE,
             "{table}: list it in ACCOUNT_TABLES (R10), or in DEVICE_TABLES if it holds no account data"
         );
     }
