@@ -22,7 +22,8 @@ fn folder_of(path: &str) -> &str {
 
 impl EngineBridge {
     /// The File Provider's rename or move of an item that has a row. A tag or a date alone names the item's own place
-    /// and queues nothing.
+    /// and queues nothing. Any name is taken, one that a new item is ignored under too: the item is in the account, and
+    /// an answer without an item makes the system delete it on disk.
     pub(super) fn queue_finder_place(
         &self,
         target: FinderWriteTarget,

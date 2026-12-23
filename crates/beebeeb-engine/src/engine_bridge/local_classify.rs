@@ -75,7 +75,7 @@ impl EngineBridge {
     ///
     /// 1. **Engine-internal paths + OS junk** — anything under `<root>/.beebeeb/`,
     ///    the `<root>/.beebeeb-sync.lock`, any `.beebeeb` path component, and the
-    ///    ignored-name set ([`is_ignored_finder_name`]: `.tmp`, `~$…`, `.DS_Store`,
+    ///    ignored-name set ([`is_ignored_finder_name`]: `~$…`, `desktop.ini`, `.tmp`,
     ///    …). These are writes the engine itself (or the OS) makes constantly.
     /// 2. **Cloud Files placeholders** (Windows only) — a reparse point under the
     ///    sync root is something WE minted (placeholder seed or post-upload

@@ -315,6 +315,7 @@ mod tests {
     mod metadata;
     mod shared;
     mod trash_ops;
+    mod unfinished_names;
     mod uploads;
     mod uploads_2;
     mod uploads_3;
@@ -637,9 +638,11 @@ use landing::*;
 pub use landing::{finder_staging_candidates, keep_both_name};
 mod staging_bases;
 pub use landing::{
-    FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, is_ignored_finder_name, is_system_file_name,
-    version_conflict_feed_from_db,
+    FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, VersionConflictEntry, version_conflict_feed_from_db,
 };
+mod ignored_names;
+use ignored_names::wait_for_an_unfinished_file;
+pub use ignored_names::{is_ignored_finder_name, is_system_file_name};
 pub use staging_bases::FinderStagingBases;
 
 pub mod syncflow;

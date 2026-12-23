@@ -575,15 +575,23 @@ which has no content to modify, so a second server folder appears.
   nothing. The extension reports `cannotSynchronize`: the system shows an error,
   keeps the edit on disk and backs off. It is never `NoSuchItem`, which would
   make the system delete the item on disk.
-- A create under a name that is never sent (`.DS_Store`, `~$…`, `….tmp` and the
-  like) is answered `Ignored`. The extension completes it with `excludedFromSync`:
-  the system keeps the file or folder on disk, sends one delete for it (an unknown
-  id: a success), and creates it again when its metadata changes, a rename included.
+- A create under a name that is never sent is answered `Ignored`
+  (`engine_bridge/ignored_names.rs`; on a Mac only what the system, Office and
+  LibreOffice make for themselves: `.DS_Store`, `._…`, `Icon\r`, `~$…`,
+  `.~lock.…#`). The extension completes it with `excludedFromSync`: the system
+  keeps the file or folder on disk, sends one delete for it (an unknown id: a
+  success), and creates it again when its metadata changes, a rename included.
 - A modify is never `Ignored`, whatever the name: the item is in the account, so
   the rename or the edit is queued. An app from another build may still answer
   so; the extension then reports `cannotSynchronize`, which keeps the item and
   its change on disk, and never `excludedFromSync`, whose delete would name the
   account's item.
+- On a Mac a create or modify under an unfinished name (`….crdownload`, `….part`, `….tmp`,
+  `….temp`, `….swp`, `….swo`, `…~`) is an ordinary write that waits in the queue
+  until a minute passed without a newer one, half an hour at most. A newer one
+  takes its place, also when the earlier one was refused for space or found no
+  connection; a rename or a move of the file, or a trash of it or of a folder
+  above it, ends the wait (`state_db/settling.rs`).
 - A delete of an unknown id stays an idempotent success (see "Trash semantics").
 - No create or modify reply carries `item: None` unless it is an ignored create. A
   queued create or modify whose row cannot be read back answers `Error`
