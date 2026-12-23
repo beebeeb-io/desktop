@@ -194,6 +194,7 @@ impl Switcher for TwoAccounts {
 
 #[test]
 fn rc2_keys_the_switcher_opens_with_enter_and_its_arrows_reach_the_last_row() {
+    let _list = switcher_list();
     switcher::install(Arc::new(TwoAccounts));
     let mut rt = fixture();
     assert!(rt.find("account-pill").is_some(), "the pill shows");
@@ -269,6 +270,7 @@ fn cmd_backspace_is_a_plain_delete_on_a_mac_only() {
 
 #[test]
 fn a_list_is_in_front_only_with_nothing_over_it() {
+    let _list = switcher_list();
     let mut rt = fixture();
     for section in Section::ALL {
         dispatch(&mut rt.state, Event::Navigate(Route::section(section)));
@@ -284,6 +286,13 @@ fn a_list_is_in_front_only_with_nothing_over_it() {
     assert!(list_in_front(&rt.state));
     dispatch(&mut rt.state, Event::OpenDialog(Dialog::Shortcuts));
     assert!(!list_in_front(&rt.state), "a dialog");
+}
+
+/// The account switcher's list is one per process: a test that opens it, or that needs it closed, holds this.
+static SWITCHER_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn switcher_list() -> std::sync::MutexGuard<'static, ()> {
+    SWITCHER_LIST.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What a key did to the Files window: the folder, how deep Back goes, the toast, and the selection.
@@ -302,6 +311,7 @@ fn left(rt: &Runtime<State>) -> (Option<String>, usize, String, Vec<usize>) {
 #[cfg(target_os = "macos")]
 #[test]
 fn cmd_backspace_in_files_does_what_delete_does_and_never_goes_back() {
+    let _list = switcher_list();
     let run = |key: Key, mods: Mods, on_the_list: bool| {
         let mut rt = fixture();
         let folder = rt.state.listing.items.iter().find(|i| i.name == "Lisbon trip").map(|i| i.id.clone());
@@ -336,6 +346,7 @@ fn cmd_backspace_in_files_does_what_delete_does_and_never_goes_back() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cmd_backspace_in_an_empty_field_moves_nothing() {
+    let _list = switcher_list();
     let mut rt = fixture();
     rt.update(|s, _| s.select_only(0));
     focus(&mut rt, crate::ui::keys::SEARCH_KEY);
