@@ -1,4 +1,4 @@
-//! A file an app is still writing (a browser's `.crdownload`, an editor's `.swp`) comes as one save after another, and
+//! A file an app is still writing (a browser's `.crdownload`, an app's `.tmp`) comes as one save after another, and
 //! each save is the whole file. Such a save waits in the queue ([`mark`]), and the next one takes the place of one that
 //! still waits, so the file is sent once it rests and not once for every piece.
 //!
@@ -101,8 +101,7 @@ pub(super) fn settle_conn(
 }
 
 /// The save of an unfinished file this one follows, when this one can take its place: nothing of it was sent, it is not
-/// due, it is the last change of the file, and this one is for the same folder. A new file is created under the name of
-/// its first save, so there the name is the same too.
+/// due, it is the last change of the file, and this one is for the same folder.
 fn replaceable_conn(
     conn: &Connection,
     accept: &FinderAccept<'_>,
@@ -115,14 +114,6 @@ fn replaceable_conn(
         return Ok(None);
     };
     if earlier.origin != Some(WriteOrigin::Minted) || earlier.parent_id.as_deref() != accept.parent_id {
-        return Ok(None);
-    }
-    let creates = earlier
-        .metadata_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .is_none_or(|metadata| metadata["operation"] == "create_file");
-    if creates && earlier.target_path.as_deref().map(path_leaf) != accept.target_path.map(path_leaf) {
         return Ok(None);
     }
     Ok(unsent_conn(conn, &earlier.op_id, accept.now)?.map(|unsent| (earlier, unsent)))
@@ -154,7 +145,8 @@ fn unsent_conn(conn: &Connection, op_id: &str, now: i64) -> Result<Option<Unsent
 }
 
 /// The save just inserted has the earlier one's bytes and what was written since: it takes that one's role, and its place
-/// in the queue, so what waits for the earlier one waits for this one. Returns the staged copy to unlink after the commit.
+/// in the queue, so what waits for the earlier one waits for this one. A new file is made under the name it has now.
+/// Returns the staged copy to unlink after the commit.
 pub(super) fn take_the_place_conn(
     conn: &Connection,
     op_id: &str,
@@ -172,9 +164,9 @@ pub(super) fn take_the_place_conn(
     hand_over_conn(conn, op_id, write_id, &op, &earlier)?;
     conn.execute(
         "UPDATE operation_queue
-            SET rowid = ?2, attempts = ?3, last_error = CASE WHEN ?3 > 0 THEN ?4 ELSE last_error END
+            SET rowid = ?2, attempts = ?3, last_error = CASE WHEN ?3 > 0 THEN ?4 ELSE last_error END, target_path = ?5
           WHERE op_id = ?1",
-        params![op_id, unsent.rowid, unsent.attempts, unsent.last_error],
+        params![op_id, unsent.rowid, unsent.attempts, unsent.last_error, op.target_path],
     )?;
     Ok(earlier.payload_path)
 }
@@ -508,14 +500,18 @@ mod tests {
         }
     }
 
-    /// The last bytes and the final name of a new file in one save: it goes after the one that waited, and neither is lost.
+    /// The last bytes and the final name of a new file in one save: one create, under that name.
     #[test]
-    fn a_new_files_save_under_its_final_name_ends_the_wait_and_replaces_nothing() {
+    fn a_new_files_save_under_its_final_name_is_its_create() {
         let (_dir, db) = db();
         let (token, _) = save(&db, "op-0", NAME, None, 1_000, true);
         let (_, replaced) = save(&db, "op-1", "Film.zip", Some(&token), 1_010, false);
-        assert!(replaced.is_empty());
-        assert_eq!(due(&db, 1_010), vec!["op-0", "op-1"]);
+        assert_eq!(replaced, vec!["/staged/op-0"]);
+        assert_eq!(due(&db, 1_010), vec!["op-1"]);
+        let op = ops(&db).remove(0);
+        assert_eq!(op.target_path.as_deref(), Some("Film.zip"));
+        let metadata: serde_json::Value = serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["operation"], "create_file");
         assert_eq!(db.get_file("f").unwrap().unwrap().path, "Film.zip");
     }
 
